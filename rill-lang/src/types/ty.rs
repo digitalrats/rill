@@ -1227,6 +1227,12 @@ denominator r :: Ratio a -> a = r.den;
 --  Integer) 18` is `Integer` (GHC measures both).
 gcd a b :: Integral a => a -> a -> a = __gcd a b;
 
+--  `fromIntegral :: (Integral a, Num b) => a -> b` — Report §9's own
+--  definition, `fromInteger . toInteger`, so it needs no new machinery: both
+--  halves are methods of classes rill has. `realToFrac` is its `Ratio`
+--  companion, `fromRational . toRational`.
+fromIntegral a :: (Integral a, Num b) => a -> b = fromInteger (toInteger a);
+
 --  `(%) :: Integer -> Integer -> Ratio Integer` — `Data.Ratio`'s smart
 --  constructor, and like `gcd` an ORDINARY, SHADOWABLE prelude definition over
 --  the reserved `__ratio_percent` kernel. The `Ratio` arithmetic bodies call

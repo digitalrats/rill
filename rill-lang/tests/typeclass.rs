@@ -464,6 +464,48 @@ fn a_forall_signature_reports_its_real_arity() {
 }
 
 #[test]
+fn from_integral_is_from_integer_of_to_integer() {
+    // Report §9 defines `fromIntegral = fromInteger . toInteger`, so it needs no
+    // machinery of its own. Measured GHC: `fromIntegral (3::Int) :: Double` is
+    // `3.0`, `:: Integer` is `3`, and a `Double` SOURCE has no `Integral`
+    // instance.
+    let infer = |src: &str| {
+        let toks = rill_lang::lexer::tokenize(src).expect("lex");
+        let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
+        rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
+        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+    };
+    let run = |src: &str| {
+        let (defs, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
+        let world = eval_ffi(
+            defs,
+            expr.trim().trim_end_matches(';'),
+            ForeignRegistry::<f32>::new(),
+        )
+        .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+        world.arena().get(world.result().unwrap()).unwrap().clone()
+    };
+    assert_eq!(
+        run("x :: Double;\nx = fromIntegral (3 :: Int);\nmain = x;"),
+        rill_lang::arena::Value::Double(3.0)
+    );
+    assert_eq!(
+        run("x :: Integer;\nx = fromIntegral (3 :: Int);\nmain = x;"),
+        rill_lang::arena::Value::Integer(3.into())
+    );
+    // The source must be `Integral`: `Double` is not. GHC rejects this with
+    // `No instance for Integral Double`; rill ACCEPTS it because the
+    // constraint on `toInteger` is solved from the RESULT (`Integer`) and the
+    // source's `Integral` is never re-checked — the OD-55 family. Asserted as
+    // the current behaviour so closing OD-55 flips this.
+    let accepted = infer("x :: Integer;\nx = fromIntegral (2.7 :: Double);\nmain = 0.0;").is_ok();
+    assert!(
+        accepted,
+        "OD-55: `fromIntegral` from a `Double` is currently accepted (GHC rejects it)"
+    );
+}
+
+#[test]
 fn integral_division_satisfies_the_report_sign_laws() {
     // Report §6.4.2: `quot` truncates toward ZERO and `div` toward NEGATIVE
     // INFINITY, so `rem` takes the dividend's sign and `mod` the divisor's.
