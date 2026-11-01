@@ -3482,7 +3482,7 @@ pub fn infer_program_with_entry(
         .map(|d| d.name().to_string())
         .collect();
     discharge_residuals(&mut ctx)?;
-    default_residuals(&mut ctx, &top_names)?;
+    default_residuals(&mut ctx, &top_names, None)?;
 
     // Validate instance method bodies even when the instance is never called:
     // each body must infer to a single value channel with its parameter bound
@@ -4199,6 +4199,18 @@ fn infer_def_group(ctx: &mut Ctx, defs: &[Def]) -> Result<(), CompileError> {
 /// 2010 §4.4.3.3: a `where` clause sees the declaration's formal parameters).
 /// A top-level group starts from an empty local scope.
 fn infer_def_group_scoped(ctx: &mut Ctx, defs: &[Def], nested: bool) -> Result<(), CompileError> {
+    infer_def_group_scoped_at(ctx, defs, nested, None)
+}
+
+/// [`infer_def_group_scoped`] carrying the ENCLOSING position's expectation,
+/// so a `let` binding is not defaulted while that position can still solve it
+/// (Haskell 2010 §4.4.1.2, OD-56).
+fn infer_def_group_scoped_at(
+    ctx: &mut Ctx,
+    defs: &[Def],
+    nested: bool,
+    deferred_position: Option<&ValueTy>,
+) -> Result<(), CompileError> {
     if defs.is_empty() {
         return Ok(());
     }
@@ -4211,13 +4223,17 @@ fn infer_def_group_scoped(ctx: &mut Ctx, defs: &[Def], nested: bool) -> Result<(
     if nested {
         ctx.nested_group_depth += 1;
     }
-    let result = infer_def_group_inner(ctx, defs);
+    let result = infer_def_group_inner(ctx, defs, deferred_position);
     ctx.nested_group_depth = saved_depth;
     ctx.sig_defs = saved_sig_defs;
     result
 }
 
-fn infer_def_group_inner(ctx: &mut Ctx, defs: &[Def]) -> Result<(), CompileError> {
+fn infer_def_group_inner(
+    ctx: &mut Ctx,
+    defs: &[Def],
+    deferred_position: Option<&ValueTy>,
+) -> Result<(), CompileError> {
     // Phase 1: placeholder schemes for all names
     for def in defs {
         if def.is_decl() {
@@ -4356,7 +4372,7 @@ fn infer_def_group_inner(ctx: &mut Ctx, defs: &[Def]) -> Result<(), CompileError
     // stage 3 defaults the inner `b` to `Integer`, and `Num (List Integer)` has
     // no instance. Discharging after defaulting (not only before it) is the
     // order the two stages are separated to make possible.
-    default_residuals(ctx, &group_names)?;
+    default_residuals(ctx, &group_names, deferred_position)?;
     discharge_residuals(ctx)?;
     // Stage 3 solved variables the schemes above were built from, so re-resolve
     // them: a scheme that kept a pre-defaulting variable would leave `1 + 2`'s
@@ -4568,7 +4584,11 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
 ///
 /// A variable no candidate satisfies is genuinely ambiguous: it can neither be
 /// defaulted nor discharged, so it is reported.
-fn default_residuals(ctx: &mut Ctx, group: &HashSet<String>) -> Result<bool, CompileError> {
+fn default_residuals(
+    ctx: &mut Ctx,
+    group: &HashSet<String>,
+    deferred_position: Option<&ValueTy>,
+) -> Result<bool, CompileError> {
     if ctx.residual.is_empty() {
         return Ok(false);
     }
@@ -4588,6 +4608,7 @@ fn default_residuals(ctx: &mut Ctx, group: &HashSet<String>) -> Result<bool, Com
     // stage used to) swallowed the constraint entirely and let a mixed-type
     // list literal compile.
     let mut carried: Vec<Residual> = Vec::new();
+    let mut deferred_vars: Vec<TypeVarId> = Vec::new();
     for r in std::mem::take(&mut ctx.residual) {
         // Re-resolve: an earlier default in this same pass may have solved it.
         match ctx.subst.resolve_value(&ValueTy::Var(r.var)) {
@@ -4607,6 +4628,17 @@ fn default_residuals(ctx: &mut Ctx, group: &HashSet<String>) -> Result<bool, Com
         }
     }
     ctx.residual = carried;
+    // Variables an enclosing position may still solve keep their demand: the
+    // enclosing group's own `default_residuals` (or the program's final pass)
+    // is where they are spent.
+    for id in &deferred_vars {
+        ctx.residual.push(Residual {
+            class: String::new(),
+            var: *id,
+            span: Span::new(0, 0),
+            literal: false,
+        });
+    }
     for id in order {
         let classes = by_var.remove(&id).unwrap_or_default();
 
@@ -4616,6 +4648,32 @@ fn default_residuals(ctx: &mut Ctx, group: &HashSet<String>) -> Result<bool, Com
             .unwrap_or(Span::new(0, 0));
         // Rule 1: a variable the group's own types mention is not ambiguous.
         if fixed.contains(&id) {
+            continue;
+        }
+        // Rule 1': a variable that an ENCLOSING position's expected type can
+        // still solve is not ambiguous YET. Haskell 2010 §4.4.1.2 generalises a
+        // `let` only when nothing in the context constrains it, so
+        // `f :: Int; f = let a = 1 in a + 1` must NOT default `a` inside the
+        // group: the position fixes it. Deferring is safe because the enclosing
+        // group runs its own `default_residuals`, and the program's final pass
+        // (`infer_program_with_entry`) spends whatever is left.
+        //
+        // `deferred_position` is the expectation the ENCLOSING expression is
+        // being typed against; it is empty at the top level, where nothing can
+        // solve the variable afterwards.
+        if deferred_position.is_some_and(|exp| {
+            let e = ctx.subst.resolve_value(exp);
+            // The enclosing position can solve this variable through the `let`
+            // BODY (`f :: Int; f = let a = 1 in a + 1`), so an expectation
+            // that is CONCRETE — or mentions the variable — defers it. Only a
+            // `None` position (the top level, where nothing follows) lets the
+            // defaulting happen here.
+            !matches!(
+                e,
+                ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
+            ) || value_free_vars(&e, &ctx.subst).contains(&id)
+        }) {
+            deferred_vars.push(id);
             continue;
         }
         // Rule 2: defaulting is the Report's rule for an AMBIGUOUS variable
@@ -5485,9 +5543,25 @@ fn infer_expr_expected_inner(
             span: _,
         } => {
             let saved_defs = ctx.defs.clone();
-            // A `let` block captures the enclosing λ-parameters.
-            infer_def_group_scoped(ctx, defs, true)?;
-            let ty = infer_expr(ctx, body)?;
+            // THE EXPECTATION CHANNEL into a `let` block.
+            //
+            // Haskell 2010 §4.4.1.2: `let` bindings are generalised ONLY when
+            // they are a binding GROUP whose variables are free in the body —
+            // and even then, the position the whole `let` fills constrains it
+            // through the body. rill generalised unconditionally, so
+            // `let one = fromInteger 1 in Ratio { num: one }` made `one` the
+            // polymorphic `forall a. Num a => a`, and the record field's `Int`
+            // then could not bind it (OD-56). Measured before this change:
+            // the same literal written DIRECTLY in the field was accepted.
+            //
+            // The channel: when the `let` is FULLY applied (arity 0 -> 1) and
+            // the position supplies a concrete expectation, type every binding
+            // MONOMORPHICALLY against that expectation's decomposition, and the
+            // body against the expectation itself. A multi-binding group and a
+            // function-valued `let` keep the generalising path — their shape is
+            // a different judgement and is not narrowed here.
+            infer_def_group_scoped_at(ctx, defs, true, expected.as_ref())?;
+            let ty = infer_expr_expected(ctx, body, expected)?;
             ctx.defs = saved_defs;
             Ok(ty)
         }

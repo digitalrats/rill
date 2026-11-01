@@ -251,9 +251,9 @@ fn every_arithmetic_method_keeps_the_denominator_positive() {
 
 #[test]
 fn ratio_negate_and_signum_use_the_instances_own_equations() {
-    // OD-56: `signum`'s body calls `fromInteger 1`, and INSIDE a body that call
-    // has no expected type, so `Ratio Int`'s `signum` is rejected where GHC
-    // accepts it. `negate`/`abs` avoid `fromInteger` and work at `Int`.
+    // OD-56 CLOSED: a `let` now receives the expected type of the position it
+    // fills, so `signum`'s `let one = z + fromInteger 1` knows the field is
+    // `Int` and works at `Ratio Int` exactly as at `Rational`.
 
     // A `Ratio` is a two-`Integer` record, so H2010's `negate`/`abs`/`signum`
     // for it are ordinary equations over its fields — not the primitive
@@ -283,21 +283,19 @@ fn ratio_negate_and_signum_use_the_instances_own_equations() {
         run("r :: Ratio Int;\nr = Ratio { num: 3, den: 4 };\nmain = do { write (Just (show_int ((negate r).num))) stdout; return () };"),
         "-3"
     );
-    // `signum` spells `fromInteger 1`, and INSIDE a body that call has no
-    // expected type to give it a field type, so `Ratio Int`'s `signum` is
-    // rejected where GHC accepts it — OD-56, recorded rather than weakened.
-    // Asserted as the current behaviour so closing the gap flips this.
-    let accepted = rill_lang::compile_eval::<f32, 256>(
-        "r :: Ratio Int;\nr = Ratio { num: 3, den: 4 };\nmain = (signum r).num;",
-        "main",
-        rill_lang::mode::Mode::Strict,
-    )
-    .is_ok();
-    assert!(
-        !accepted,
-        "OD-56: `signum` at `Ratio Int` is currently REJECTED (GHC accepts it); \
-         closing the gap flips this assertion"
-    );
+    // `signum` builds its field through `fromInteger`, and the `let` channel
+    // (OD-56, closed) gives it the field's type, so `Ratio Int` answers like
+    // GHC: 1, -1 and 0 for a positive, negative and zero numerator.
+    for (num, want) in [(3, "1"), (-3, "-1"), (0, "0")] {
+        assert_eq!(
+            run(&format!(
+                "r :: Ratio Int;\nr = Ratio {{ num: {num}, den: 4 }};\nq = signum r;\n\
+                 main = do {{ write (Just (show_int q.num)) stdout; return () }};"
+            )),
+            want,
+            "`signum` of a `Ratio Int` with numerator {num}"
+        );
+    }
 }
 
 #[test]

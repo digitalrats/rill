@@ -464,6 +464,60 @@ fn a_forall_signature_reports_its_real_arity() {
 }
 
 #[test]
+fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
+    // Haskell 2010 §4.4.1.2: a `let` is generalised only when nothing in the
+    // context constrains it. `f :: Int; f = let a = 1 in a + 1` must therefore
+    // keep `a` open, so the POSITION's `Int` solves it; GHC accepts this and
+    // reports `Integer` only when nothing constrains it.
+    let infer = |src: &str| {
+        let toks = rill_lang::lexer::tokenize(src).expect("lex");
+        let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
+        rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
+        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+    };
+    let run = |src: &str| {
+        let (defs, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
+        let world = eval_ffi(
+            defs,
+            expr.trim().trim_end_matches(';'),
+            ForeignRegistry::<f32>::new(),
+        )
+        .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+        world.arena().get(world.result().unwrap()).unwrap().clone()
+    };
+    // The position solves the binding's variable.
+    for (why, src) in [
+        (
+            "`Int` position",
+            "f :: Int;\nf = let a = 1 in a + 1;\nmain = 0.0;",
+        ),
+        (
+            "`Double` position",
+            "f :: Double;\nf = let a = 1 in a + 1.0;\nmain = 0.0;",
+        ),
+    ] {
+        assert!(infer(src).is_ok(), "`{src}` must typecheck ({why})");
+    }
+    // With NO position the binding is still defaulted, so the value is exact.
+    assert_eq!(
+        run("main = let a = 1 in a + 2;"),
+        rill_lang::arena::Value::Integer(3.into()),
+        "an unconstrained `let` literal defaults to `Integer` (Report §4.3.4)"
+    );
+    // A genuinely polymorphic binding is untouched by the channel.
+    assert!(
+        infer("f :: a -> a;\nf x = let y = x in y;\nmain = f 1.0 + 0.0;").is_ok(),
+        "a polymorphic `let` binding must keep working"
+    );
+    // The `Ratio` case that motivated the channel: `signum` spells its field
+    // through `fromInteger`, so it needs the field's type at `Ratio Int`.
+    assert_eq!(
+        run("r :: Ratio Int;\nr = Ratio { num: 3, den: 4 };\nq = signum r;\nmain = q.num;"),
+        rill_lang::arena::Value::Int(1)
+    );
+}
+
+#[test]
 fn from_integral_is_from_integer_of_to_integer() {
     // Report §9 defines `fromIntegral = fromInteger . toInteger`, so it needs no
     // machinery of its own. Measured GHC: `fromIntegral (3::Int) :: Double` is
