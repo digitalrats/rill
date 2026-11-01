@@ -1018,6 +1018,31 @@ fn a_point_free_definition_is_its_remaining_function() {
             "expected `{needle}` ({why}), got: {err}"
         );
     }
+    // A CONSTRAINED signature's variables are rigid in its body too. `a`, `b`
+    // and `c` are three declared types, so a body returning `x : a` cannot
+    // inhabit `c`: GHC reports "Couldn't match expected type ‘c’ with actual
+    // type ‘a’ — ‘a’ is a rigid type variable bound by the type signature".
+    // Without the provenance the constrained path unified `c := a` and accepted
+    // it, which is a signature the definition contradicts.
+    for (why, src, needle) in [(
+        "a constrained result variable is rigid",
+        "f :: Num a => a -> b -> c;\nf x y = x;\nmain = 0.0;",
+        "cannot unify signature type variable",
+    )] {
+        let err = match infer(src) {
+            Ok(_) => panic!("`{src}` must be rejected ({why})"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains(needle),
+            "expected `{needle}` ({why}), got: {err}"
+        );
+    }
+    // The same shape IS well typed when the result is the declared variable.
+    assert!(
+        infer("f :: Num a => a -> b -> a;\nf x y = x;\nmain = 0.0;").is_ok(),
+        "`a -> b -> a` with body `x` is well typed (GHC accepts)"
+    );
     // The same obligation at an UNDER-APPLIED body: the definition binds one of
     // the two arrows it declares, so the right-hand side owes `Int -> Int` and
     // `x : Int` does not inhabit it. GHC: `Couldn't match expected type

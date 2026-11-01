@@ -4192,6 +4192,19 @@ fn infer_constrained_def_body(
             id,
         });
     }
+    // The signature's variables are RIGID inside this body, exactly as they are
+    // for an unconstrained definition: `f :: Num a => a -> b -> c; f x y = x` is
+    // ill-typed because `a` and `c` are DIFFERENT declared types (GHC: "‘a’ is a
+    // rigid type variable bound by the type signature"). Without the provenance
+    // the constrained path unified `c := a` and accepted the definition.
+    let saved_rigid = ctx.subst.rigid_name.clone();
+    for (letter, t) in vars.iter() {
+        if let ValueTy::Var(v) | ValueTy::TyConVar(v) = t {
+            ctx.subst
+                .rigid_name
+                .insert(*v, (def.name().to_string(), letter.clone()));
+        }
+    }
     let saved_locals = ctx.locals.clone();
     let saved_given = ctx.given.clone();
     let saved_subst = ctx.subst.clone();
@@ -4234,6 +4247,7 @@ fn infer_constrained_def_body(
     let given_ids: Vec<TypeVarId> = ctx.given.iter().filter_map(|g| g.id).collect();
     ctx.locals = saved_locals;
     ctx.given = saved_given;
+    ctx.subst.rigid_name = saved_rigid;
     if result.is_err() {
         // Roll the substitution back so a rejected body leaves no bindings
         // behind (the same hygiene the unconstrained retry applies).
