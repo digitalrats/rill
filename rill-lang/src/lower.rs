@@ -1030,20 +1030,52 @@ impl<'a> Lowerer<'a> {
         v: &BigRational,
         expected: Option<ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
+        // `fromRational`'s target: a scalar `Double`, a buffer constant, or a
+        // `Ratio` RECORD. Stage 3 never lands a fractional literal on `Integer`
+        // (it has no `Fractional` instance), so `Double` is the fallback only
+        // when the position was not resolved to a buffer or a `Ratio`.
+        let target = match expected {
+            Some(t) => match &t {
+                ValueTy::Buffer(_) => t,
+                ValueTy::Con(n, _) if n == "Ratio" => t,
+                _ => ValueTy::Double,
+            },
+            None => ValueTy::Double,
+        };
+        // A `Ratio` target is the literal's EXACT rational as `num :% den`
+        // (Report §6.4.1's literal IS a `Rational`; `Fractional (Ratio a)`'s
+        // `fromRational r = r` is the identity). Emitting the `Double` track and
+        // hoping a later projection recovers the fields produced a `Double`
+        // where a record was needed, so `numerator (2.0 :: Ratio Integer)`
+        // faulted at run time. The fields are converted from the exact payload,
+        // so `0.1 :: Ratio Integer` is `1 % 10`, not a rounded `f64`.
+        if let ValueTy::Con(_, args) = &target {
+            let field = args.first().cloned().unwrap_or(ValueTy::Integer);
+            let (numerator, denominator) = (v.numer().clone(), v.denom().clone());
+            let mut fields = Vec::with_capacity(2);
+            for part in [numerator, denominator] {
+                let part_reg = if matches!(field, ValueTy::Int) {
+                    let r = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueConstInt {
+                        dst: r,
+                        value: literal_to_i64(&part),
+                    });
+                    r
+                } else {
+                    self.emitter_integer(&part)
+                };
+                fields.push(part_reg);
+            }
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstructRecord { dst, fields });
+            return Ok((dst, target));
+        }
         // The exact payload the source digits denote (Task 6 keeps it exact).
         let exact = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueConstRational {
             dst: exact,
             value: Box::new(v.clone()),
         });
-        // `fromRational`'s target: `Fractional`'s only scalar instance is
-        // `Double`, plus the buffer constant. Stage 3 never lands a fractional
-        // literal on `Integer` (it has no `Fractional` instance), so `Double` is
-        // the fallback only when the position was not resolved to a buffer.
-        let target = match expected {
-            Some(t @ ValueTy::Buffer(_)) => t,
-            _ => ValueTy::Double,
-        };
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueFromRational {
             dst,

@@ -725,6 +725,47 @@ fn percent_and_gcd_reject_a_non_integer_payload() {
 }
 
 #[test]
+fn a_fractional_literal_in_a_ratio_position_is_an_exact_rational() {
+    // Report §6.4.1: a fractional literal denotes `fromRational (r :: Rational)`
+    // — the value the digits spell EXACTLY — and `Fractional (Ratio a)`'s
+    // `fromRational r = r` is the identity, so a `Ratio` position holds `num :%
+    // den` in lowest terms. Every pair below is GHC 9.10.3's, measured with
+    // `numerator`/`denominator`.
+    let pair = |src: &str| {
+        let mut prog = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new())
+            .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+        prog.run()
+            .unwrap_or_else(|e| panic!("`{src}` must run: {e:?}"));
+        (prog.stdout()[0].clone(), prog.stdout()[2].clone())
+    };
+    for (literal, numerator, denominator) in [
+        ("2.0", "2", "1"),
+        ("0.5", "1", "2"),
+        ("0.1", "1", "10"),
+        ("3.0", "3", "1"),
+    ] {
+        let src = format!(
+            "x :: Ratio Integer;\nx = {literal};\nmain = do {{ write (Just (show_integer (numerator x))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator x))) stdout; return () }};"
+        );
+        assert_eq!(
+            pair(&src),
+            (numerator.to_string(), denominator.to_string()),
+            "`{literal} :: Ratio Integer`"
+        );
+    }
+    // The exact payload is what makes `0.1` reach `1/10` rather than a rounded
+    // `Double`'s field: the conversion happens on the rational, not on `f64`.
+    // A `Double` position is unaffected.
+    let mut prog = rill_lang::compile::<f32, 256>(
+        "x :: Double;\nx = 0.1;\nmain = do { write (Just (show_double x)) stdout; return () };",
+        ForeignRegistry::new(),
+    )
+    .expect("a `Double` literal still compiles");
+    prog.run().expect("a `Double` literal still runs");
+    assert_eq!(prog.stdout(), vec!["0.1".to_string()]);
+}
+
+#[test]
 fn from_integer_is_a_num_method_now() {
     // `Num (Ratio a)` DOES supply `fromInteger` now that `Integral` exists: the
     // body builds `n/1` through the normalisation, and the Prelude's signature
@@ -740,21 +781,12 @@ fn from_integer_is_a_num_method_now() {
         run("main = do { write (Just (show_integer (fromInteger 2).num)) stdout; return () };"),
         "2"
     );
-    // OD-57: `fromRational` at `Ratio` is a NAME now (a `Fractional` method)
-    // but it does not answer: the instance body is not the field-generic
-    // identity, so the result type `Ratio a` meets a `Ratio Integer` and the
-    // call is rejected. GHC answers `2 % 1` here (measured). Asserted as the
-    // current behaviour so closing the gap flips this.
-    let rejected = rill_lang::compile_eval::<f32, 256>(
-        "main = do { write (Just (show_integer (fromRational 2.0).num)) stdout; return () };",
-        "main",
-        rill_lang::mode::Mode::Strict,
-    )
-    .is_err();
-    assert!(
-        rejected,
-        "OD-57: `fromRational` at `Ratio` is currently REJECTED (GHC answers 2 % 1); \
-         closing the gap flips this assertion"
+    // `fromRational` at `Ratio` answers the identity: Report §6.4.1's literal IS
+    // a `Rational`, so `Fractional (Ratio a)`'s `fromRational r = r` takes the
+    // value as it stands and GHC measures `2 % 1` here.
+    assert_eq!(
+        run("main = do { write (Just (show_integer (fromRational 2.0).num)) stdout; write (Just \"/\") stdout; write (Just (show_integer (fromRational 2.0).den)) stdout; return () };"),
+        "2/1"
     );
 }
 
