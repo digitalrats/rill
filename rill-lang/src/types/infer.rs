@@ -7151,10 +7151,10 @@ fn infer_constrained_apply(
 ) -> Result<ArrowTy, CompileError> {
     let (param_tys, ret_ty, vars) = def_sig_tys(ctx, sig)?;
     // No arity comparison with the definition here: that judgement is made ONCE
-    // at the declaration (`infer_constrained_def_body`, which HAS the body to
-    // count λ-parameters from), and a declaration whose body cannot be typed is
+    // at the declaration ([`infer_def_body`], which HAS the body to count
+    // λ-parameters from), and a declaration whose body cannot be typed is
     // rejected before any call site exists. Repeating it here would need the
-    // definition back, which is precisely what this path no longer takes.
+    // definition back, which is precisely what this path never takes.
     // Pin the result to the caller's expected type before the arguments infer,
     // so a result-directed method inside an argument resolves by the container
     // this call must produce (mirrors the plain function path).
