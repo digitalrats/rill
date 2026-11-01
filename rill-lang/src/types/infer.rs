@@ -3736,119 +3736,98 @@ struct DefBodyTy {
 /// (`first p = p.x`) has no signal meaning, so its body only typechecks when
 /// the parameter is a value. The failed attempt's substitution and fresh-var
 /// counter are rolled back so the retry starts from a clean context. A def
+/// The signature's declared context, as GIVEN witnesses with the ids the
+/// signature conversion gave their variables.
+///
+/// A constraint whose variable the substitution already pinned CONCRETE
+/// (`Ix Int => …`) needs no dictionary — it is discharged by that instance — and
+/// one the signature does not mention at all is ambiguous; both are skipped,
+/// mirroring [`scheme_constraints`].
+fn def_given_constraints(
+    ctx: &Ctx,
+    sig: &crate::ast::TypeExpr,
+    vars: &HashMap<String, ValueTy>,
+) -> Result<Vec<GivenVar>, CompileError> {
+    let mut given: Vec<GivenVar> = Vec::new();
+    for (class, var) in sig_constraints(sig) {
+        if is_declared_type_name(&ctx.env, var) {
+            continue;
+        }
+        // A class variable is a TYPE VARIABLE whatever the class's arity: `m` in
+        // `Monad m => m a` has kind `* -> *`, `a` in `Eq a` has kind `*`, and
+        // Haskell 2010 §4.1.2 draws no distinction between them (`Maybe`, `W m`,
+        // `Kleisli m` are all things `m` can BE). `conv` records the
+        // higher-kinded one as `TyConApp(m, args)` / `TyConVar(m)`, so its id is
+        // available for both arities. Using `None` here made `abstract_ty()`
+        // return `Con("m", [])` — the NAME used as a concrete constructor — and
+        // `m Double` could never unify with `Maybe Double`.
+        let id = match vars.get(var).map(|t| ctx.subst.resolve_value(t)) {
+            Some(ValueTy::Var(v)) | Some(ValueTy::TyConVar(v)) => Some(v),
+            Some(ValueTy::TyConApp(v, _)) => Some(v),
+            // Solved to a concrete type: already discharged by that instance, so
+            // no dictionary parameter is needed.
+            Some(_) => continue,
+            // The signature never mentions the variable.
+            None => continue,
+        };
+        given.push(GivenVar {
+            class: class.clone(),
+            name: var.clone(),
+            id,
+        });
+    }
+    Ok(given)
+}
+
 /// with no λ-parameters that fails is genuinely broken and errors.
 fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
-    // A class-constrained definition (`mk p v :: Ix i => Pair i i -> …`) types
-    // its body ONCE, under its GIVEN constraints (design §3.0). The class
-    // variable stays ABSTRACT — it is not solved, it is assumed — so a method
-    // call inside the body resolves against the incoming dictionary rather than
-    // against a call-site type. That is the `Ix i =>` judgement: the body is
-    // well-typed for EVERY `i`, and whether an instance exists is decided at
-    // each call site (still a compile-time diagnostic).
-    if let Some(sig) = constrained_def_sig(def) {
-        return infer_constrained_def_body(ctx, def, sig);
-    }
+    // ONE path. A class-constrained definition (`mk p v :: Ix i => Pair i i -> …`)
+    // and an unconstrained one differ in exactly two things, and both follow
+    // from the context being NON-EMPTY (design §3.0):
+    //
+    //   * its class variables are GIVEN — assumed, not solved — so a method call
+    //     in the body resolves against the incoming dictionary;
+    //   * because they are assumed, the body's own demands on them must not be
+    //     defaulted (stage 3 would specialize `indices a :: Ix i => …` to
+    //     `[Integer]` inside its own body) and must not escape it.
+    //
+    // With an EMPTY context every line below is a no-op, which is why there is
+    // one function rather than two: `infer_constrained_def_body` was this body
+    // with a non-empty `given`, and keeping them apart meant a fix in one was
+    // silently missing from the other (OD-55: `discharge_def_constraints` and
+    // the signature's rigidity existed only on the constrained side).
+    let constrained_sig = constrained_def_sig(def);
     // Effective parameters: the parser writes every definition's parameters into
     // the body's leading λ-nest (`f x = e` IS `f = \x -> e`, Haskell 2010
     // §4.4.3.1), so no definition carries a second parameter list.
     let (params, body) = effective_def_params(def);
     let saved_locals = ctx.locals.clone();
-    if params.is_empty() {
-        // A binding's OWN declared type is the expected type of its right-hand
-        // side. `x :: Double; x = 2` is well typed in Haskell 2010 because the
-        // literal's representation comes from the signature (Report §6.4.1: it
-        // is `fromInteger` at `Double`); inferring the body with NO expected
-        // type made the literal an `Int` and the signature check a type error.
-        // A binding's OWN declared type is the expected type of its right-hand
-        // side. `x :: Double; x = 2` is well typed in Haskell 2010 because the
-        // literal's representation comes from the signature (Report §6.4.1: it
-        // is `fromInteger` at `Double`).
-        //
-        // A NULLARY signature publishes its bare result; a FUNCTION signature
-        // publishes the WHOLE function type. `h :: Int -> Int; h = f 1`
-        // declares that the right-hand side IS `Int -> Int`, and that
-        // obligation is what solves a class variable inside the partial
-        // application: with `f :: C a => a -> b -> a`, `h = f 1` gives
-        // `a := Int, b := Int`, so the literal is `Int` and `C Int` is
-        // discharged. GHC accepts exactly that source (measured) and reports
-        // `Ambiguous type variable 'a0'` only when the annotation is absent.
-        // This arm is reached only by a λ-LESS body: a body that BUILDS a λ
-        // takes its parameter types from the signature by the param path below.
-        let binding_ty: Option<ValueTy> = match def.sig() {
-            Some(sig) if !sig_func_parts(sig).0.is_empty() => {
-                let (params, ret, _) = def_sig_tys(ctx, sig)?;
-                Some(ValueTy::Thunk(params, vec![ret]))
-            }
-            Some(sig) => Some(def_sig_tys(ctx, sig)?.1),
-            _ => None,
-        };
-        // `main :: IO t` (Haskell 2010 §5.1) is a CHECK, not an expectation.
-        //
-        // Supplying it as the body's expected type made `main = 1.0` UNIFY with
-        // `IO t` and compile — while GHC rejects exactly that source with
-        // `No instance for 'Fractional (IO t0)'`, because the literal must
-        // inhabit the entry's type and cannot. The distinction is the one
-        // between "type the body, then require the result to be an action" and
-        // "force the result to be an action while typing the body"; Haskell
-        // does the former, so `lower.rs` and `lib.rs` do the check.
-        //
-        // Nothing is lost: a `do` block's `m` still comes from its own
-        // contents (`main = do { write …; return () }` types through `write`),
-        // which is the environment GHC actually uses for a block in a body with
-        // no signature.
-        // Capture the pre-attempt definition environment: a failed attempt may
-        // have left nested placeholder schemes behind (an inlined instance body
-        // such as `Monad (ST s)`'s `let p = … in let q = …` registers `p` in
-        // `ctx.defs`, and the enclosing `let` only restores it on its success
-        // path). Re-inferring on top of that leak reports a bogus
-        // `duplicate definition` instead of the real error, so the retry starts
-        // from the same defs the first attempt saw. Only the Complete-mode retry
-        // re-infers, so Strict mode skips the map clones entirely.
-        let attempt =
-            (ctx.mode == Mode::Complete).then(|| (ctx.defs.clone(), ctx.def_bodies.clone()));
-        // A NULLARY definition's body is checked against its declared context
-        // exactly like a parameterised one (§4.1.3): `x :: Double; x = quot 7 2`
-        // is `Double = quot 7 2`, and the call still needs `Integral Double`.
-        // Without this flag the body read as UNSIGNED, so the witness question —
-        // and with it the instance registry — was never asked (OD-55).
-        let saved_signed_nullary = ctx.in_signed_body;
-        ctx.in_signed_body = def.sig().is_some();
-        let r = infer_expr_expected(ctx, &body, binding_ty.clone());
-        if r.is_err() && ctx.mode == Mode::Complete {
-            // Complete mode, self-recursive local (`fibs = cons … fibs …`):
-            // the placeholder scheme defaults to a signal scalar, so the
-            // self-reference fails value-demanding sites (`cons 1.0 fibs`).
-            // Re-register the def as a value-rate channel (the lazy value
-            // track is where recursion lives) and re-infer.
-            let saved_subst = ctx.subst.clone();
-            let saved_next = ctx.next;
-            if let Some((defs, bodies)) = attempt {
-                ctx.defs = defs;
-                ctx.def_bodies = bodies;
-            }
-            rerate_value(ctx, def.name(), 0, leading_lambda_count(&body));
-            let retry = infer_expr_expected(ctx, &body, binding_ty);
-            if retry.is_err() {
-                ctx.subst = saved_subst;
-                ctx.next = saved_next;
-            }
-            ctx.locals = saved_locals;
-            ctx.in_signed_body = saved_signed_nullary;
-            return retry.map(|ty| DefBodyTy {
-                ty,
-                sig_params: Vec::new(),
-                lambda_param_tys: Vec::new(),
-            });
-        }
-        ctx.locals = saved_locals;
-        ctx.in_signed_body = saved_signed_nullary;
-        return r.map(|ty| DefBodyTy {
-            ty,
-            sig_params: Vec::new(),
-            lambda_param_tys: Vec::new(),
-        });
-    }
     let saved_next = ctx.next;
+    // The signature's declared context, as GIVEN witnesses. Empty for an
+    // unconstrained definition, which is what makes every use below a no-op for
+    // it.
+    // The signature converted ONCE, for the givens, the λ-parameters and the
+    // result alike: the class variable and the element variables must be the
+    // SAME ids in the context, in the parameter types the body is typed against
+    // and in the result type it is checked against.
+    let def_sig = def.sig();
+    let sig_conversion = match def_sig {
+        Some(sig) => Some(def_sig_tys(ctx, sig)?),
+        None => None,
+    };
+    let empty_vars: HashMap<String, ValueTy> = HashMap::new();
+    let given = match (constrained_sig, def_sig, sig_conversion.as_ref()) {
+        (Some(sig), Some(_), Some((_, _, vars))) => def_given_constraints(ctx, sig, vars)?,
+        _ => {
+            let _ = empty_vars;
+            Vec::new()
+        }
+    };
+    // A non-empty context means the body is typed ONCE under assumptions, so the
+    // residual store is saved and restored around it and only the demands that
+    // are NOT on a given variable travel out.
+    let saved_residual = (!given.is_empty()).then(|| std::mem::take(&mut ctx.residual));
+    let saved_given = ctx.given.clone();
     // Restore the defs/def_bodies too: a failed first attempt may leave stale
     // nested placeholder schemes in `ctx.defs`, so the retry's re-inference
     // would trip the `duplicate definition` guard. Note the empty-param path
@@ -3885,9 +3864,8 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     // `rigid_name`, so `f :: a -> b -> c; f x y = x` was rejected on the first
     // attempt and then silently accepted by the retry.
     let saved_rigid = ctx.subst.rigid_name.clone();
-    let sig_tys: Option<(Vec<ValueTy>, ValueTy)> = match def.sig() {
-        Some(sig) => {
-            let (param_tys, ret_ty, vars) = def_sig_tys(ctx, sig)?;
+    let sig_tys: Option<(Vec<ValueTy>, ValueTy)> = match sig_conversion {
+        Some((param_tys, ret_ty, ref vars)) => {
             for (letter, t) in vars.iter() {
                 if let ValueTy::Var(v) | ValueTy::TyConVar(v) = t {
                     ctx.subst
@@ -3919,16 +3897,24 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     // type error at its own arrow rather than at the definition's.
     let sig_ret: Option<ValueTy> = sig_tys.as_ref().map(|(param_tys, ret_ty)| {
         let spent = params.len().min(param_tys.len());
-        ValueTy::Thunk(
-            param_tys.iter().skip(spent).cloned().collect(),
-            vec![ret_ty.clone()],
-        )
+        // The residue is built as a NEST of one-argument thunks, because that is
+        // the value model's ONE representation of a multi-parameter function
+        // (Haskell 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`, so a
+        // two-argument function is two thunks). Building it flat
+        // (`Thunk([a, a], [a])`) compares two spellings of one type and rejects
+        // the definition: `g :: Integral a => a -> a -> a; g = quot` measured
+        //
+        //     cannot unify Thunk([a], [Thunk([a], [a])]) with Thunk([a, a], [a])
+        //
+        // — the same type written the way the unapplied method reference writes
+        // it versus the way a flattened scheme writes it.
+        let mut ty = ret_ty.clone();
+        for arg in param_tys.iter().skip(spent).rev() {
+            ty = ValueTy::Thunk(vec![arg.clone()], vec![ty]);
+        }
+        ty
     });
-    let sig_ret = sig_ret.map(|t| match &t {
-        // A fully applied body owes the plain result, not a nullary thunk.
-        ValueTy::Thunk(args, rets) if args.is_empty() && rets.len() == 1 => rets[0].clone(),
-        _ => t,
-    });
+    ctx.given = given;
     for (i, p) in params.iter().enumerate() {
         // λ-parameters take the signature's declared type when annotated. An
         // unannotated parameter starts as a FRESH TYPE VARIABLE, not a `Double`
@@ -4069,9 +4055,23 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
             (retry, lambda_param_tys)
         }
     };
+    // The body's OWN context, captured while it is still installed: its class
+    // variables are ASSUMED here, so their residual demands must not leave the
+    // body — nothing outside it can supply the dictionary. Every OTHER demand is
+    // a real obligation of this definition and travels to the enclosing group.
+    let given_ids: Vec<TypeVarId> = ctx.given.iter().filter_map(|g| g.id).collect();
     ctx.locals = saved_locals;
+    ctx.given = saved_given;
     ctx.subst.rigid_name = saved_rigid;
     ctx.in_signed_body = saved_signed;
+    if let Some(saved) = saved_residual {
+        let body_residual = std::mem::replace(&mut ctx.residual, saved);
+        ctx.residual.extend(
+            body_residual
+                .into_iter()
+                .filter(|r| !given_ids.contains(&r.var)),
+        );
+    }
     result.map(|ty| DefBodyTy {
         ty,
         sig_params: sig_param_tys.cloned().unwrap_or_default(),
@@ -4095,189 +4095,6 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
 ///
 /// GIVEN constraints are visible to nested λ-bodies and `where` definitions too
 /// (`ctx.given` is saved and restored around the body, and λ bodies clear the
-/// method-inlining guard but not the given context).
-fn infer_constrained_def_body(
-    ctx: &mut Ctx,
-    def: &Def,
-    sig: &crate::ast::TypeExpr,
-) -> Result<DefBodyTy, CompileError> {
-    // The body is typed ONLY here, under the given constraints (design §3.0),
-    // so its class variables are ASSUMED, never ambiguous: stage 3 must not
-    // default them, or `indices a :: Ix i => …` would be specialized to
-    // `[Integer]` inside its own body and rejected against its signature. Save
-    // and restore the store around the body instead.
-    let saved_residual = std::mem::take(&mut ctx.residual);
-    let (params, body) = effective_def_params(def);
-    // One signature conversion for BOTH the parameters and the result: the
-    // class variable `i` and the element variables `e`/`s` must be the SAME ids
-    // in the parameter types the body is typed against and in the result type
-    // it is checked against.
-    let (sig_params, sig_ret, vars) = def_sig_tys(ctx, sig)?;
-    // A `defined with FEWER λs than its signature has arguments` is a PARTIAL
-    // definition, and Haskell 2010 §4.4.3.1 types it as such: the λs it binds
-    // take the signature's leading argument types and the right-hand side owes
-    // the REMAINING function. So `n :: Num a => a -> a; n = negate` is the same
-    // judgement as `n = \x -> negate x`, and GHC 9.10.3 accepts it.
-    //
-    // Before this, the counts had to agree exactly, which rejected every
-    // point-free constrained definition at a function-typed signature — a shape
-    // the unconstrained path has always accepted (`h :: Int -> Int; h = f 1`).
-    // The body's RESULT obligation below is what still rejects a body that is
-    // not a function at all (`n :: Num a => a -> a; n = 1`), exactly as GHC
-    // reports `Could not deduce Num (a -> a)`.
-    let spent = params.len().min(sig_params.len());
-    // The residue is built as a NEST of one-argument thunks, because that is the
-    // value model's one representation of a multi-parameter function (Haskell
-    // 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`, so a two-argument
-    // function is two thunks). Building it flat (`Thunk([a, a], [a])`) compares
-    // two spellings of one type and rejects the definition: `g :: Integral a =>
-    // a -> a -> a; g = quot` measured
-    //
-    //     cannot unify Thunk([a], [Thunk([a], [a])]) with Thunk([a, a], [a])
-    //
-    // — the same type, written the way the unapplied method reference writes it
-    // versus the way a flattened scheme writes it.
-    let sig_body_ret = {
-        let mut ty = sig_ret.clone();
-        for arg in sig_params.iter().skip(spent).rev() {
-            ty = ValueTy::Thunk(vec![arg.clone()], vec![ty]);
-        }
-        ty
-    };
-    // The GIVEN context: every recorded class constraint, with the id the
-    // signature conversion gave its variable. A constraint whose variable the
-    // substitution already pinned CONCRETE (`Ix Int => …`) needs no dictionary
-    // — it is discharged by that instance — and one the signature does not
-    // mention at all is ambiguous; both are skipped, mirroring
-    // [`scheme_constraints`].
-    let mut given: Vec<GivenVar> = Vec::new();
-    for (class, var) in sig_constraints(sig) {
-        if is_declared_type_name(&ctx.env, var) {
-            continue;
-        }
-        let arity = ctx
-            .env
-            .typeclasses
-            .get(class.as_str())
-            .map(|c| c.arity)
-            .unwrap_or(0);
-        // An arity-0 class variable is a plain type variable, so its id is the
-        // one the body's types carry. A constructor-class variable (`f` in
-        // `Functor f`) is an application HEAD, which the signature conversion
-        // spells by NAME; the witness then matches on that head. An AMBIGUOUS
-        // context (`C i => Double`, `i` in no argument or result) has no
-        // variable to pair a dictionary with — the missing ambiguity check is an
-        // open defect, and such a constraint is not a witness here either.
-        // A class variable is a TYPE VARIABLE whatever the class's arity:
-        // `m` in `Monad m => m a` has kind `* -> *`, `a` in `Eq a` has kind `*`,
-        // and Haskell 2010 §4.1.2 draws no distinction between them (`Maybe`,
-        // `W m`, `Kleisli m` are all things `m` can BE). `conv` records the
-        // higher-kinded one as `TyConApp(m, args)` / `TyConVar(m)`, so its id is
-        // available for both arities. Using `None` here made `abstract_ty()`
-        // return `Con("m", [])` — the NAME used as a concrete constructor — and
-        // `m Double` could never unify with `Maybe Double`.
-        let _ = arity;
-        let id = match vars.get(var).map(|t| ctx.subst.resolve_value(t)) {
-            Some(ValueTy::Var(v)) | Some(ValueTy::TyConVar(v)) => Some(v),
-            Some(ValueTy::TyConApp(v, _)) => Some(v),
-            // Solved to a concrete type: already discharged by that instance, so
-            // no dictionary parameter is needed.
-            Some(_) => continue,
-            // The signature never mentions the variable.
-            None => continue,
-        };
-        given.push(GivenVar {
-            class: class.clone(),
-            name: var.clone(),
-            id,
-        });
-    }
-    // The signature's variables are RIGID inside this body, exactly as they are
-    // for an unconstrained definition: `f :: Num a => a -> b -> c; f x y = x` is
-    // ill-typed because `a` and `c` are DIFFERENT declared types (GHC: "‘a’ is a
-    // rigid type variable bound by the type signature"). Without the provenance
-    // the constrained path unified `c := a` and accepted the definition.
-    let saved_rigid = ctx.subst.rigid_name.clone();
-    for (letter, t) in vars.iter() {
-        if let ValueTy::Var(v) | ValueTy::TyConVar(v) = t {
-            ctx.subst
-                .rigid_name
-                .insert(*v, (def.name().to_string(), letter.clone()));
-        }
-    }
-    let saved_locals = ctx.locals.clone();
-    let saved_given = ctx.given.clone();
-    let saved_subst = ctx.subst.clone();
-    let saved_next = ctx.next;
-    if ctx.nested_group_depth == 0 {
-        ctx.locals.clear();
-    }
-    ctx.given = given;
-    for (p, ty) in params.iter().zip(sig_params.iter()) {
-        ctx.locals
-            .insert(p.name.clone(), ArrowTy::uniform(0, 1, ty.clone()));
-    }
-    // A class-CONSTRAINED definition body: `given` above carries its declared
-    // context, and the §4.1.3 check uses it — `f :: Num a => a -> Bool;
-    // f x = x < x` must be REJECTED because `Num` does not witness `Ord`.
-    // A constrained definition is SIGNED by construction (`is_constrained_sig`
-    // requires a `=>`), so the check applies.
-    let saved_signed = ctx.in_signed_body;
-    ctx.in_signed_body = true;
-    let inferred = infer_expr_expected(ctx, &body, Some(sig_body_ret.clone()));
-    ctx.in_signed_body = saved_signed;
-    let result = match inferred {
-        Ok(t) => {
-            // The body must produce the signature's declared result. A concrete
-            // mismatch is rejected here; an abstract result (`e`, `ST s e`)
-            // unifies its signature variables, which is the check that the
-            // shape is the declared one.
-            unify_value(&t.vty, &sig_body_ret, &mut ctx.subst, body.span()).map(|()| t)
-        }
-        Err(e) => Err(e),
-    };
-    let lambda_param_tys = if result.is_ok() {
-        resolved_param_tys(ctx, &params)
-    } else {
-        Vec::new()
-    };
-    // The body's OWN context, captured while it is still installed: its class
-    // variables are ASSUMED here, so their residual demands must not leave the
-    // body — nothing outside it can supply the dictionary.
-    let given_ids: Vec<TypeVarId> = ctx.given.iter().filter_map(|g| g.id).collect();
-    ctx.locals = saved_locals;
-    ctx.given = saved_given;
-    ctx.subst.rigid_name = saved_rigid;
-    if result.is_err() {
-        // Roll the substitution back so a rejected body leaves no bindings
-        // behind (the same hygiene the unconstrained retry applies).
-        ctx.subst = saved_subst;
-        ctx.next = saved_next;
-    }
-    // The body's OWN class variables are ASSUMED here (that is the `Ix i =>`
-    // judgement), so their residual demands must not leave the body: nothing
-    // outside it can supply the dictionary. Every OTHER demand is a real
-    // obligation of this definition and travels to the enclosing group, where
-    // the same stages that serve every other call serve it.
-    //
-    // Carrying them is what still rejects a body whose demands the location
-    // cannot meet: `n :: Num a => a -> a; n = 1` types the literal at the
-    // REMAINING result `a -> a`, so the demand is `Num (a -> a)` — no instance
-    // exists, and GHC reports exactly that (`Could not deduce ‘Num (a -> a)’`).
-    // Discarding it outright accepted the definition (measured).
-    let body_residual = std::mem::replace(&mut ctx.residual, saved_residual);
-    ctx.residual.extend(
-        body_residual
-            .into_iter()
-            .filter(|r| !given_ids.contains(&r.var)),
-    );
-    result.map(|ty| DefBodyTy {
-        ty,
-        sig_params,
-        lambda_param_tys,
-    })
-}
-
 /// Re-register a def's placeholder scheme with VALUE-rate channels (complete
 /// mode): recursion in the lazy model IS the value track, and a signal-default
 /// placeholder would leak into a recursive call and fail any value-demanding
