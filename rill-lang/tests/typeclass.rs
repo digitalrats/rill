@@ -930,3 +930,121 @@ fn a_method_binding_works_after_the_first_do_statement() {
         "02"
     );
 }
+
+#[test]
+fn a_point_free_definition_is_its_remaining_function() {
+    // Haskell 2010 §4.4.3.1: `n = negate` at `n :: Num a => a -> a` is the same
+    // judgement as `n = \p -> negate p`. A definition whose λ-nest is SHORTER
+    // than its signature's argument list is therefore legal, and its body's
+    // value is the remaining function — the body is not required to consume the
+    // signature's arrows itself.
+    //
+    // Every expectation below is GHC 9.10.3's, measured.
+    let infer = |src: &str| {
+        let toks = rill_lang::lexer::tokenize(src).expect("lex");
+        let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
+        rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
+        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+    };
+    let run_out = |src: &str| {
+        let mut prog = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new())
+            .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+        prog.run()
+            .unwrap_or_else(|e| panic!("`{src}` must run: {e:?}"));
+        prog.stdout().concat()
+    };
+    // ACCEPTED, and they answer GHC's values.
+    for (why, src, want) in [
+        (
+            "`n = negate` runs the method",
+            "n :: Num a => a -> a;\nn = negate;\nmain = do { write (Just (show_double (n 1.5))) stdout; return () };",
+            "-1.5",
+        ),
+        (
+            "`n = abs` runs the method",
+            "n :: Num a => a -> a;\nn = abs;\nmain = do { write (Just (show_double (n (-3.5)))) stdout; return () };",
+            "3.5",
+        ),
+        (
+            "`g = quot` at two arguments",
+            "g :: Integral a => a -> a -> a;\ng = quot;\nmain = do { write (Just (show_int (g (-7 :: Int) 2))) stdout; return () };",
+            "-3",
+        ),
+        (
+            "`g = rem` at two arguments",
+            "g :: Integral a => a -> a -> a;\ng = rem;\nmain = do { write (Just (show_int (g (-7 :: Int) 2))) stdout; return () };",
+            "-1",
+        ),
+    ] {
+        assert_eq!(run_out(src), want, "{why}");
+    }
+    for (why, src) in [
+        (
+            "one arrow",
+            "n :: Num a => a -> a;\nn = negate;\nmain = 0.0;",
+        ),
+        (
+            "two arrows",
+            "g :: Integral a => a -> a -> a;\ng = quot;\nmain = 0.0;",
+        ),
+        (
+            "a partial method application",
+            "h :: Integral a => a -> a;\nh = quot 1;\nmain = 0.0;",
+        ),
+    ] {
+        assert!(infer(src).is_ok(), "`{src}` must compile ({why})");
+    }
+    // REJECTED: the body is not a function at all, so the remaining arrows have
+    // nothing to consume. GHC reports `Could not deduce Num (a -> a)` /
+    // `No instance for Num (Int -> Int)`.
+    for (why, src, needle) in [
+        (
+            "a literal at a one-arrow constrained signature",
+            "n :: Num a => a -> a;\nn = 1;\nmain = 0.0;",
+            "no instance of `Num` for type `a -> a`",
+        ),
+        (
+            "a literal at a one-arrow plain signature",
+            "h :: Int -> Int;\nh = 1;\nmain = 0.0;",
+            "no instance of `Num` for type `Int -> Int`",
+        ),
+    ] {
+        let err = match infer(src) {
+            Ok(_) => panic!("`{src}` must be rejected ({why})"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains(needle),
+            "expected `{needle}` ({why}), got: {err}"
+        );
+    }
+    // The same obligation at an UNDER-APPLIED body: the definition binds one of
+    // the two arrows it declares, so the right-hand side owes `Int -> Int` and
+    // `x : Int` does not inhabit it. GHC: `Couldn't match expected type
+    // ‘Int -> Int’ with actual type ‘Int’`.
+    for (why, src) in [
+        (
+            "one λ for two arrows",
+            "f :: Int -> Int -> Int;\nf x = x;\nmain = 0.0;",
+        ),
+        (
+            "two λs for one arrow",
+            "f :: Int -> Int;\nf x y = x;\nmain = 0.0;",
+        ),
+    ] {
+        assert!(infer(src).is_err(), "`{src}` must be rejected ({why})");
+    }
+    // The shapes that ARE well typed at those signatures.
+    for (why, src) in [
+        (
+            "a λ for both arrows",
+            "f :: Int -> Int -> Int;\nf x y = x;\nmain = 0.0;",
+        ),
+        (
+            "one λ, then a λ literal",
+            "f :: Int -> Int -> Int;\nf x = \\y -> x;\nmain = 0.0;",
+        ),
+    ] {
+        assert!(infer(src).is_ok(), "`{src}` must compile ({why})");
+    }
+}

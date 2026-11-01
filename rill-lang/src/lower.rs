@@ -5304,13 +5304,30 @@ impl<'a> Lowerer<'a> {
         expected: Option<&ValueTy>,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        let (arg_tes, _) = crate::types::infer::sig_func_parts(
+        let (arg_tes, _ret_te) = crate::types::infer::sig_func_parts(
             def.sig()
                 .expect("a constrained definition carries a signature"),
         );
         // The parameters and the list they are peeled from come from the AST:
         // `Def::Eval` already carries them as its body's leading λ-nest.
-        let (def_params, _) = crate::types::infer::effective_def_params(def);
+        let (def_params, unpeeled_body) = crate::types::infer::effective_def_params(def);
+        // A definition that binds FEWER λs than its signature has arguments is a
+        // POINT-FREE definition (Haskell 2010 §4.4.3.1: `n = negate` at
+        // `n :: Num a => a -> a`), so its body IS the remaining function and the
+        // call is that body APPLIED to the arguments. η-reducing the call —
+        // `n 1.5` becomes `negate 1.5` — hands it to the ordinary application
+        // path, which already lowers a bare method reference at a signature's
+        // parameter type. Expanding the body in place (what the arity rejection
+        // used to force) is what made every such definition a compile error.
+        if def_params.is_empty() && !arg_tes.is_empty() {
+            let applied = Expr::ApplyExpr {
+                callee: Box::new(unpeeled_body.clone()),
+                args: call_args.to_vec(),
+                span,
+            };
+            let res = self.lower_constrained_body(name, def.where_defs(), &applied, expected, span);
+            return res;
+        }
         if arg_tes.len() != def_params.len() {
             return Err(CompileError::Type {
                 msg: format!(

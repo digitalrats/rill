@@ -3895,12 +3895,40 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
                         .insert(*v, (def.name().to_string(), letter.clone()));
                 }
             }
-            (param_tys.len() == params.len()).then_some((param_tys, ret_ty))
+            // The signature is the body's contract at EVERY arity, not only when
+            // the counts happen to agree. Agreeing counts bind the parameters
+            // one-to-one (below); a body with FEWER λs than the signature has
+            // arguments is a PARTIAL definition that must still return the
+            // remaining function — `f :: Int -> Int -> Int; f x = \y -> x` is
+            // GHC-legal, and so is `f x = x` at that signature, which then fails
+            // on the RESULT (`Int` where `Int -> Int` is declared). Discarding
+            // the signature on a count mismatch made the latter COMPILE with a
+            // signature it contradicts (measured against GHC 9.10.3).
+            Some((param_tys, ret_ty))
         }
         None => None,
     };
     let sig_param_tys: Option<&Vec<ValueTy>> = sig_tys.as_ref().map(|(p, _)| p);
-    let sig_ret: Option<ValueTy> = sig_tys.as_ref().map(|(_, r)| r.clone());
+    // The λ-parameters this body BINDS take the signature's leading argument
+    // types. The body's own result obligation is the signature with exactly
+    // those arrows spent: a nullary body (`x :: Double; x = 2`) is checked
+    // against the whole declared result, and a body that builds two of a
+    // three-argument definition's λs is checked against the remaining
+    // `Int -> Int`. That residue — not the final result — is what GHC 9.10.3
+    // unifies the right-hand side with, and it is why an under-applied body is a
+    // type error at its own arrow rather than at the definition's.
+    let sig_ret: Option<ValueTy> = sig_tys.as_ref().map(|(param_tys, ret_ty)| {
+        let spent = params.len().min(param_tys.len());
+        ValueTy::Thunk(
+            param_tys.iter().skip(spent).cloned().collect(),
+            vec![ret_ty.clone()],
+        )
+    });
+    let sig_ret = sig_ret.map(|t| match &t {
+        // A fully applied body owes the plain result, not a nullary thunk.
+        ValueTy::Thunk(args, rets) if args.is_empty() && rets.len() == 1 => rets[0].clone(),
+        _ => t,
+    });
     for (i, p) in params.iter().enumerate() {
         // λ-parameters take the signature's declared type when annotated. An
         // unannotated parameter starts as a FRESH TYPE VARIABLE, not a `Double`
@@ -4073,9 +4101,9 @@ fn infer_constrained_def_body(
     def: &Def,
     sig: &crate::ast::TypeExpr,
 ) -> Result<DefBodyTy, CompileError> {
-    // A constrained body is typed ONCE under its GIVEN constraints (design
-    // §3.0), so its class variables are ASSUMED, never ambiguous: stage 3 must
-    // not default them, or `indices a :: Ix i => …` would be specialized to
+    // The body is typed ONLY here, under the given constraints (design §3.0),
+    // so its class variables are ASSUMED, never ambiguous: stage 3 must not
+    // default them, or `indices a :: Ix i => …` would be specialized to
     // `[Integer]` inside its own body and rejected against its signature. Save
     // and restore the store around the body instead.
     let saved_residual = std::mem::take(&mut ctx.residual);
@@ -4085,17 +4113,37 @@ fn infer_constrained_def_body(
     // in the parameter types the body is typed against and in the result type
     // it is checked against.
     let (sig_params, sig_ret, vars) = def_sig_tys(ctx, sig)?;
-    if sig_params.len() != params.len() {
-        return Err(CompileError::Type {
-            msg: format!(
-                "signature of `{}` declares {} argument(s), but the definition binds {}",
-                def.name(),
-                sig_params.len(),
-                params.len()
-            ),
-            span: def.body().span(),
-        });
-    }
+    // A `defined with FEWER λs than its signature has arguments` is a PARTIAL
+    // definition, and Haskell 2010 §4.4.3.1 types it as such: the λs it binds
+    // take the signature's leading argument types and the right-hand side owes
+    // the REMAINING function. So `n :: Num a => a -> a; n = negate` is the same
+    // judgement as `n = \x -> negate x`, and GHC 9.10.3 accepts it.
+    //
+    // Before this, the counts had to agree exactly, which rejected every
+    // point-free constrained definition at a function-typed signature — a shape
+    // the unconstrained path has always accepted (`h :: Int -> Int; h = f 1`).
+    // The body's RESULT obligation below is what still rejects a body that is
+    // not a function at all (`n :: Num a => a -> a; n = 1`), exactly as GHC
+    // reports `Could not deduce Num (a -> a)`.
+    let spent = params.len().min(sig_params.len());
+    // The residue is built as a NEST of one-argument thunks, because that is the
+    // value model's one representation of a multi-parameter function (Haskell
+    // 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`, so a two-argument
+    // function is two thunks). Building it flat (`Thunk([a, a], [a])`) compares
+    // two spellings of one type and rejects the definition: `g :: Integral a =>
+    // a -> a -> a; g = quot` measured
+    //
+    //     cannot unify Thunk([a], [Thunk([a], [a])]) with Thunk([a, a], [a])
+    //
+    // — the same type, written the way the unapplied method reference writes it
+    // versus the way a flattened scheme writes it.
+    let sig_body_ret = {
+        let mut ty = sig_ret.clone();
+        for arg in sig_params.iter().skip(spent).rev() {
+            ty = ValueTy::Thunk(vec![arg.clone()], vec![ty]);
+        }
+        ty
+    };
     // The GIVEN context: every recorded class constraint, with the id the
     // signature conversion gave its variable. A constraint whose variable the
     // substitution already pinned CONCRETE (`Ix Int => …`) needs no dictionary
@@ -4163,7 +4211,7 @@ fn infer_constrained_def_body(
     // requires a `=>`), so the check applies.
     let saved_signed = ctx.in_signed_body;
     ctx.in_signed_body = true;
-    let inferred = infer_expr_expected(ctx, &body, Some(sig_ret.clone()));
+    let inferred = infer_expr_expected(ctx, &body, Some(sig_body_ret.clone()));
     ctx.in_signed_body = saved_signed;
     let result = match inferred {
         Ok(t) => {
@@ -4171,7 +4219,7 @@ fn infer_constrained_def_body(
             // mismatch is rejected here; an abstract result (`e`, `ST s e`)
             // unifies its signature variables, which is the check that the
             // shape is the declared one.
-            unify_value(&t.vty, &sig_ret, &mut ctx.subst, body.span()).map(|()| t)
+            unify_value(&t.vty, &sig_body_ret, &mut ctx.subst, body.span()).map(|()| t)
         }
         Err(e) => Err(e),
     };
@@ -4180,6 +4228,10 @@ fn infer_constrained_def_body(
     } else {
         Vec::new()
     };
+    // The body's OWN context, captured while it is still installed: its class
+    // variables are ASSUMED here, so their residual demands must not leave the
+    // body — nothing outside it can supply the dictionary.
+    let given_ids: Vec<TypeVarId> = ctx.given.iter().filter_map(|g| g.id).collect();
     ctx.locals = saved_locals;
     ctx.given = saved_given;
     if result.is_err() {
@@ -4188,7 +4240,23 @@ fn infer_constrained_def_body(
         ctx.subst = saved_subst;
         ctx.next = saved_next;
     }
-    ctx.residual = saved_residual;
+    // The body's OWN class variables are ASSUMED here (that is the `Ix i =>`
+    // judgement), so their residual demands must not leave the body: nothing
+    // outside it can supply the dictionary. Every OTHER demand is a real
+    // obligation of this definition and travels to the enclosing group, where
+    // the same stages that serve every other call serve it.
+    //
+    // Carrying them is what still rejects a body whose demands the location
+    // cannot meet: `n :: Num a => a -> a; n = 1` types the literal at the
+    // REMAINING result `a -> a`, so the demand is `Num (a -> a)` — no instance
+    // exists, and GHC reports exactly that (`Could not deduce ‘Num (a -> a)’`).
+    // Discarding it outright accepted the definition (measured).
+    let body_residual = std::mem::replace(&mut ctx.residual, saved_residual);
+    ctx.residual.extend(
+        body_residual
+            .into_iter()
+            .filter(|r| !given_ids.contains(&r.var)),
+    );
     result.map(|ty| DefBodyTy {
         ty,
         sig_params,
@@ -4615,6 +4683,25 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
             // declared for: nothing to look up.
             ValueTy::Dict(_) => {}
             concrete => {
+                // A FUNCTION type is never an instance head, and no later stage
+                // can make it one: a class variable unifying with `a -> a`
+                // stays a function whatever its components become. So the
+                // instance question is already final, and asking it now is what
+                // rejects `n :: Num a => a -> a; n = 1` — the literal is typed
+                // at the REMAINING result `a -> a`, giving `Num (a -> a)`, and
+                // GHC reports exactly `Could not deduce ‘Num (a -> a)’`
+                // (measured). Deferring it instead let the definition compile
+                // with a signature it contradicts.
+                if matches!(concrete, ValueTy::Thunk(..)) {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "no instance of `{}` for type `{}`",
+                            r.class,
+                            ctx.env.type_spelling(&concrete)
+                        ),
+                        span: r.span,
+                    });
+                }
                 // A structure whose COMPONENTS are still variables (`Pair a b`
                 // before its fields default) is not a concrete type yet: stage 3
                 // may still fix it, so a missing instance here is not the final
