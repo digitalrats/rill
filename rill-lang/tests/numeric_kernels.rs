@@ -360,18 +360,35 @@ fn negate_at_int_wraps_like_ghc() {
 
 #[test]
 fn recip_is_rejected_at_int_and_integer() {
-    // `Fractional` has no `Int`/`Integer` instance (Haskell 2010 §6.4.4), so
-    // both are loud type errors; a silent `1 / x` on the integer track would
-    // be a wrong answer.
+    // `Fractional` has no `Int`/`Integer` instance (Haskell 2010 §6.4.4), so a
+    // call PINNED to one of them is a loud type error; a silent `1 / x` on the
+    // integer track would be a wrong answer.
+    //
+    // A BARE literal operand is a different judgement, and the distinction is
+    // measured: GHC 9.10.3 ACCEPTS `print (recip 3)` and answers
+    // `0.3333333333333333`, because the literal is `fromInteger`-polymorphic and
+    // §4.3.4's default list resolves the ambiguity to `Double`. It REJECTS
+    // `print (recip (3 :: Integer))` with `No instance for ‘Fractional Integer’`.
+    // Both halves are asserted below so the test cannot pass by rejecting
+    // everything.
     for src in [
-        "main = do { write (Just (show_double (recip 3))) stdout; return () };",
+        "x :: Int;\nx = recip 3;\nmain = 0.0;",
+        "x :: Integer;\nx = recip 3;\nmain = 0.0;",
+        "f :: Int -> Int;\nf x = recip x;\nmain = 0.0;",
+        "f :: Integer -> Integer;\nf x = recip x;\nmain = 0.0;",
         "main = do { write (Just (show_double (recip (3 :: Integer)))) stdout; return () };",
     ] {
         assert!(
             compile::<f32, 256>(src, ForeignRegistry::new()).is_err(),
-            "`recip` must be rejected: {src}"
+            "`recip` must be rejected at an integer type: {src}"
         );
     }
+    // The unambiguous defaulting: a bare literal defaults to `Double` and the
+    // answer is `1/3`, exactly as GHC prints it.
+    assert_eq!(
+        run("main = do { write (Just (show_double (recip 3))) stdout; return () };"),
+        "0.3333333333333333"
+    );
 }
 
 #[test]

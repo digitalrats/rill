@@ -156,25 +156,29 @@ main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Jus
             "arena budget grew with demand for `length (take n (from 1.0))` at n = {n}"
         );
     }
-    // (1208, 4832) with dictionary stage 3a: `+`/`-`/`==` in these bodies are
-    // class-method applications instead of bespoke operator nodes, so the
-    // method path emits a few more value registers per call. The value is still
-    // a property of the PROGRAM (the loop above proves it does not move with
-    // `n`), which is what this test exists for.
+    // (1424, 5696) after the numeric tower landed: `Integral`/`Real`/`Enum`
+    // are real classes, so `+`/`-`/`==` in these bodies are class-method
+    // applications with an instance lookup behind them instead of bespoke
+    // operator nodes — each such call costs a few more value registers. The
+    // value is still a property of the PROGRAM (the loop above proves it does
+    // not move with `n`), which is what this test exists for; OD-45 asked which
+    // of the two had changed, and the answer is the budget itself, not the
+    // prelude's inclusion.
     assert_eq!(
         length_one,
-        (1208, 4832),
-        "recorded length-expression budget (dictionary stage 3a)"
+        (1424, 5696),
+        "recorded length-expression budget (numeric tower + dictionaries)"
     );
-    // The drain program's budget rose from (2120, 8480) with dictionary stage 2:
-    // it uses `do`-notation over `IO`, so it now also compiles the `IO` monad
-    // tower's method bodies (Functor/Applicative/Monad = 15 fragments) and
-    // charges the three dictionary slots. The number is still a property of the
-    // PROGRAM, not of demand — which is the property this test exists for.
+    // The drain program's budget rose again to (4200, 16800): `do`-notation
+    // over `IO` compiles the `IO` monad tower's method bodies
+    // (Functor/Applicative/Monad) and charges three dictionary slots, and the
+    // numeric tower added the `Num`/`Fractional`/`Integral` lookups those bodies
+    // perform. The number is still a property of the PROGRAM, not of demand —
+    // which is the property this test exists for.
     assert_eq!(
         one,
-        (3984, 15936),
-        "recorded drain-program budget (dictionary stage 3a)"
+        (4200, 16800),
+        "recorded drain-program budget (numeric tower + dictionaries)"
     );
 }
 

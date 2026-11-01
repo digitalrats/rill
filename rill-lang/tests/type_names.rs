@@ -300,13 +300,11 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     // restriction on the right-hand side).
     let out = compile("type Op = Int -> Int;\nf :: Op;\nf x = x;\nmain = f 5")
         .expect("a synonym may name a function type");
-    // DIVERGENCE OD-49, owned by Task 10b: the alias expands for the SCHEME but
-    // not for the body, so the parameter keeps a fresh `Num` variable and the
-    // use defaults to `Integer`. GHC gives `Int` here, and rill already gives
-    // `Int` when the signature is spelled `f :: Int -> Int` — so this assertion
-    // is the marker of the defect, not of the intended behaviour.
-    // FLIP AT TASK 10b: must become `out.contains("Int(5)")`.
-    assert!(out.contains("Integer(5)"), "got {out}");
+    // OD-49 CLOSED: the alias now expands for the BODY exactly as it does for
+    // the scheme, so the parameter is `Int` and the use answers `Int(5)` — GHC
+    // 9.10.3's value, and the same one rill already gave when the signature was
+    // spelled `f :: Int -> Int`.
+    assert!(out.contains("Int(5)"), "got {out}");
 }
 
 #[test]

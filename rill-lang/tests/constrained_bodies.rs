@@ -400,14 +400,20 @@ fn a_superclass_method_resolves_in_a_body() {
     // names nor entails is still rejected, so the given context is a genuine
     // restriction and not a blanket "anything goes". BOTH spellings are checked:
     // numeric defaulting must not rescue `Num` under an `Ord`-only context.
+    //
+    // The diagnostic is the shared one every signed body gets (§4.1.3's context
+    // check), not a dispatch-internal message: `entails` decides that `Ord` does
+    // not supply `Num`, and the same error is reported here as at top level
+    // (`f :: Ord a => a -> a; f x = x + x`).
     for src in [
         "f x :: Ord a => a -> a = (+) x x;\nmain = 0.0;",
         "f x :: Ord a => a -> a = x + x;\nmain = 0.0;",
     ] {
         let msg = type_err(src);
         assert!(
-            msg.contains("cannot resolve method `+`"),
-            "`+` (Num) under only `Ord a` must be rejected, got: {msg} ({src})"
+            msg.contains("no witness for `Num`"),
+            "`+` (Num) under only `Ord a` must be rejected as an unwitnessed \
+             constraint, got: {msg} ({src})"
         );
     }
 }
