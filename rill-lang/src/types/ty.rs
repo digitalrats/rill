@@ -1200,7 +1200,13 @@ instance (Integral a) => Num (Ratio a) where {
 --  `fromRational r = r` is the identity because a fractional literal's payload
 --  is ALREADY the exact `Rational` the source digits denote (Task 6), so a
 --  `Ratio` target needs no conversion — it takes the value as it stands.
-instance Fractional (Ratio a) where {
+--
+--  The head carries the Report's own context, `Integral a` (Table 6.1), exactly
+--  as `Num (Ratio a)` does. Without it a `Ratio Double` answered `(/)`, `recip`
+--  and the `fromRational` the identity — programs GHC rejects with `No instance
+--  for Fractional (Ratio Double)`, because `Double` is not `Integral`. The
+--  context is what makes the instance conditional on its field type.
+instance (Integral a) => Fractional (Ratio a) where {
     (/) x y = __ratio_percent (x.num * y.den) (x.den * y.num);
     recip x = __ratio_percent x.den x.num;
     fromRational r = r;

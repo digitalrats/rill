@@ -355,21 +355,19 @@ fn division_normalises_the_sign() {
     );
     // `Ratio Double` has no `Integral` field, so the normalisation is not
     // available — GHC rejects this with `No instance for Integral Double`
-    // (measured). rill accepts it: `(/)`/`recip` come from `Fractional`, whose
-    // `Num` superclass is already satisfied, and the RESULT's `Integral`
-    // constraint is never re-checked (OD-55). Asserted as the current
-    // behaviour; this flips when OD-55 closes.
-    // OD-55: rill ACCEPTS this where GHC rejects it. Asserting the acceptance
-    // means the suite fails the moment the gap is closed, which is the point.
-    let accepted = rill_lang::compile_eval::<f32, 256>(
+    // (measured), because `Fractional (Ratio a)` carries `Integral a`, and so
+    // does rill now.
+    let err = match rill_lang::compile_eval::<f32, 256>(
         "a :: Ratio Double;\na = Ratio { num: 1.0, den: 2.0 };\nq = recip a;\nmain = 0.0;",
         "main",
         rill_lang::mode::Mode::Strict,
-    )
-    .is_ok();
+    ) {
+        Ok(_) => panic!("`recip` at `Ratio Double` must be rejected (GHC rejects it)"),
+        Err(e) => e.to_string(),
+    };
     assert!(
-        accepted,
-        "OD-55: `recip` at `Ratio Double` is currently accepted (GHC rejects it)"
+        err.contains("no instance of `Integral`"),
+        "expected a missing-instance error, got: {err}"
     );
     // `negate` does NOT go through the kernel (H2010's `negate` does not
     // re-normalise), so it stays payload-generic and answers at `Ratio Int`.
@@ -699,16 +697,20 @@ fn percent_and_gcd_reject_a_non_integer_payload() {
     // never a silent `f64` computation. Both names are ordinary Prelude
     // DEFINITIONS, so the diagnostic is the shared call-checking one, naming
     // the offending argument and both types.
-    // The payload is `Integral a` now (Report §6.4.2), so a `Double` operand is
+    // The payload is `Integral a` (Report §6.4.2), so a `Double` operand is
     // rejected because `Double` is not `Integral` — GHC's own reason, measured:
-    // `No instance for Integral Double`.
+    // `No instance for Integral Double`. The two names reject at different
+    // stages, each naming `Double` as the offending payload: `gcd` is a PRELUDE
+    // definition over the `__gcd` kernel, so lowering's kernel check reports it;
+    // `%` is a class-constrained definition, so inference's constraint
+    // discharge does.
     rejects_with(
         "main = do { write (Just (show_integer (gcd 1.0 2.0))) stdout; return () };",
-        "field type must be `Int` or `Integer`",
+        "`__gcd` is an `Integral` method: its field type must be `Int` or `Integer`",
     );
     rejects_with(
         "main = do { write (Just (show_integer (numerator (1.0 % 2.0)))) stdout; return () };",
-        "field type must be `Int` or `Integer`",
+        "no instance of `Integral` for type `Double`",
     );
     // GHC accepts `Ratio Int` arithmetic (`Integral Int` holds there) and
     // rejects `Ratio Double` (`No instance for 'Integral Double'`). rill

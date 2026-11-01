@@ -888,11 +888,47 @@ fn require_context_witness(
     evidence: &ValueTy,
     span: Span,
 ) -> Result<(), CompileError> {
-    // A concrete evidence type needs no witness: an instance exists for it.
+    // A CONCRETE evidence type needs no CONTEXT witness — but it does need an
+    // INSTANCE, and only a SIGNED, non-instance body is asked here (an unsigned
+    // body's types are still being inferred). Skipping the instance question
+    // outright is what let `g :: Double -> Double -> Double; g x y = quot x y`
+    // compile: the operand is concrete, so no context was consulted and nobody
+    // asked whether `Integral Double` exists. GHC rejects that source with
+    // `No instance for Integral Double`. The context answers "is the class
+    // GRANTED here"; the registry answers "is the class TRUE of this type".
     if !matches!(
         evidence,
         ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
     ) {
+        if !ctx.in_signed_body || ctx.in_instance_body {
+            return Ok(());
+        }
+        // An instance is keyed EITHER by the constructor HEAD (`Eq Array`, a
+        // structurally derived marker) OR by the FULL applied type
+        // (`Num (FixedBuffer Double)`, `Ix (Pair Int Int)`). Both spellings are
+        // legitimate, so the registry is asked for both — rejecting on one
+        // failed lookup would report a missing instance for a type that has one.
+        let head = ctx.env.type_name_of_vty(evidence);
+        let full = crate::types::ty::value_type_key(&ctx.env, evidence);
+        let registered = [head.clone(), full.clone()]
+            .into_iter()
+            .flatten()
+            .any(|key| {
+                ctx.env
+                    .instances
+                    .get(class_name)
+                    .map(|m| m.contains_key(key.as_str()))
+                    .unwrap_or(false)
+            });
+        if !registered {
+            let shown = head.or(full);
+            if let Some(key) = shown {
+                return Err(CompileError::Type {
+                    msg: format!("no instance of `{class_name}` for type `{key}`"),
+                    span,
+                });
+            }
+        }
         return Ok(());
     }
     // An OPEN variable is not evidence of anything: it is an operand whose type
@@ -2306,8 +2342,9 @@ pub(crate) fn prepend_instance_head_args(
         .iter()
         .map(|hv| head_bindings.get(hv).cloned().unwrap_or_else(&mut fresh))
         .collect();
+    let ctor_arity = env.type_ctor_arity(ctor);
     for t in param_tys.iter_mut() {
-        prepend_head_args_into_class_var(t, ctor, &head_values);
+        prepend_head_args_into_class_var(t, ctor, ctor_arity, &head_values);
     }
 }
 
@@ -2533,26 +2570,46 @@ fn instance_constraints(env: &TypeEnv, class: &str, ctor: &str) -> Vec<(String, 
 /// `Thunk`). Restoring only the top level left the callback's return type one
 /// argument short, so a body whose own computation was the full `ST s e`
 /// failed to unify with it.
-fn prepend_head_args_into_class_var(t: &mut ValueTy, ctor: &str, head_values: &[ValueTy]) {
+fn prepend_head_args_into_class_var(
+    t: &mut ValueTy,
+    ctor: &str,
+    ctor_arity: Option<usize>,
+    head_values: &[ValueTy],
+) {
     match t {
         ValueTy::Con(c, args) if c == ctor => {
-            let mut full = head_values.to_vec();
-            full.extend(args.clone());
-            // The head values themselves may mention the container kind; they
-            // are opaque to this repair (they come from the call site).
-            *t = ValueTy::Con(c.clone(), full);
+            // Only a PARTIAL application of the constructor is the class
+            // variable's own form (`m a` in `ST s` is `Con("ST", [a])`, one
+            // argument short of `data ST s a`). An occurrence that already has
+            // the constructor's full arity is a CONCRETE mention of the type,
+            // not the class variable, and prepending to it built an over-applied
+            // type: `fromRational : Ratio Integer -> a` at `instance
+            // Fractional (Ratio a)` became `Ratio Integer Integer` — the
+            // `cannot unify Ratio [Integer] with Ratio [Var, Integer]` shape
+            // mismatch that made `fromRational 2.0 :: Ratio Integer` fail
+            // (OD-57).
+            let partial = ctor_arity.is_some_and(|n| args.len() < n);
+            if partial {
+                let mut full = head_values.to_vec();
+                full.extend(args.clone());
+                // The head values themselves may mention the container kind;
+                // they are opaque to this repair (they come from the call site).
+                *t = ValueTy::Con(c.clone(), full);
+            }
         }
         ValueTy::Thunk(args, rets) => {
             for a in args.iter_mut() {
-                prepend_head_args_into_class_var(a, ctor, head_values);
+                prepend_head_args_into_class_var(a, ctor, ctor_arity, head_values);
             }
             for r in rets.iter_mut() {
-                prepend_head_args_into_class_var(r, ctor, head_values);
+                prepend_head_args_into_class_var(r, ctor, ctor_arity, head_values);
             }
         }
         // A buffer's element is walked like an argument: the container can sit
         // under it in a higher-kinded signature.
-        ValueTy::Buffer(elem) => prepend_head_args_into_class_var(elem, ctor, head_values),
+        ValueTy::Buffer(elem) => {
+            prepend_head_args_into_class_var(elem, ctor, ctor_arity, head_values)
+        }
         _ => {}
     }
 }
@@ -2743,13 +2800,27 @@ pub(crate) fn discharge_def_constraints(
         let Some(key) = key else {
             continue;
         };
-        // A class constraint is satisfiable by an instance of the class OR of
-        // any class that ENTAILS it (System FC: the subclass dictionary
-        // contains the superclass one). `Ord a` therefore satisfies an `Eq a`
-        // constraint, `Fractional a` satisfies `Num a`, etc.
-        let registered = env.entailed_classes(class.as_str()).iter().any(|c| {
+        // A `C a` constraint is satisfiable by an instance of `C` OR of a
+        // SUBCLASS of `C`: System FC's subclass dictionary CONTAINS the
+        // superclass one, so `Ord a` supplies an `Eq a` constraint and
+        // `Integral a` supplies `Real`/`Enum`/`Ord`/`Num`. The direction is the
+        // whole judgement, and getting it backwards was a bug: asking for the
+        // constraint class's SUPERclasses instead let `instance Num Double`
+        // answer `Integral Double` (every class entails `Num`... except that
+        // `Num` entails nothing, so `Num`'s own instance answered `Integral`'s
+        // demand) — which is why `g :: Double -> Double -> Double;
+        // g x y = gcd x y` compiled where GHC reports `No instance for
+        // Integral Double`. Candidate suppliers are therefore the classes that
+        // ENTAIL `class`, i.e. `class` itself and its subclasses.
+        let suppliers: Vec<&str> = env
+            .typeclasses
+            .keys()
+            .map(|c| c.as_str())
+            .filter(|c| env.entails(c, class.as_str()))
+            .collect();
+        let registered = suppliers.iter().any(|c| {
             env.instances
-                .get(c.as_str())
+                .get(*c)
                 .map(|m| m.contains_key(key.as_str()))
                 .unwrap_or(false)
         });
@@ -3735,6 +3806,13 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
         // re-infers, so Strict mode skips the map clones entirely.
         let attempt =
             (ctx.mode == Mode::Complete).then(|| (ctx.defs.clone(), ctx.def_bodies.clone()));
+        // A NULLARY definition's body is checked against its declared context
+        // exactly like a parameterised one (§4.1.3): `x :: Double; x = quot 7 2`
+        // is `Double = quot 7 2`, and the call still needs `Integral Double`.
+        // Without this flag the body read as UNSIGNED, so the witness question —
+        // and with it the instance registry — was never asked (OD-55).
+        let saved_signed_nullary = ctx.in_signed_body;
+        ctx.in_signed_body = def.sig().is_some();
         let r = infer_expr_expected(ctx, &body, binding_ty.clone());
         if r.is_err() && ctx.mode == Mode::Complete {
             // Complete mode, self-recursive local (`fibs = cons … fibs …`):
@@ -3755,6 +3833,7 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
                 ctx.next = saved_next;
             }
             ctx.locals = saved_locals;
+            ctx.in_signed_body = saved_signed_nullary;
             return retry.map(|ty| DefBodyTy {
                 ty,
                 sig_params: Vec::new(),
@@ -3762,6 +3841,7 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
             });
         }
         ctx.locals = saved_locals;
+        ctx.in_signed_body = saved_signed_nullary;
         return r.map(|ty| DefBodyTy {
             ty,
             sig_params: Vec::new(),
@@ -3883,11 +3963,24 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
             ctx.defs = saved_defs.clone();
             ctx.def_bodies = saved_bodies.clone();
             ctx.locals.clear();
-            for p in &params {
-                let v = ctx.next;
-                ctx.next += 1;
+            for (i, p) in params.iter().enumerate() {
+                // The retry changes the parameter's RATE (signal → value), not
+                // its TYPE: a declared signature still says what the parameter
+                // is. Binding a fresh untyped variable instead erased the
+                // signature for the second attempt, which is how
+                // `g :: Double -> Double -> Double; g x y = quot x y` slipped
+                // past the `Integral Double` check — the first attempt reported
+                // it and the retry, having forgotten `Double`, did not.
+                let ty = match sig_param_tys.as_ref().and_then(|tys| tys.get(i).cloned()) {
+                    Some(t) => t,
+                    None => {
+                        let v = ctx.next;
+                        ctx.next += 1;
+                        ValueTy::Var(v)
+                    }
+                };
                 ctx.locals
-                    .insert(p.name.clone(), ArrowTy::value_channel(ValueTy::Var(v)));
+                    .insert(p.name.clone(), ArrowTy::value_channel(ty));
             }
             // Complete-mode recursion: the value-track retry re-registers the
             // CURRENT def's placeholder scheme with VALUE-rate channels, so a
@@ -8688,14 +8781,31 @@ fn infer_apply_impl(
                     if let Some(exp) = expected.as_ref() {
                         unify_value(&at.vty, exp, &mut ctx.subst, span)?;
                     }
-                    if let ValueTy::Var(id) = ctx.subst.resolve_value(&abstract_var) {
-                        ctx.residual.push(Residual {
+                    // The class variable may ALREADY be CONCRETE by now: an
+                    // expectation on the whole call fixes it before stage 2
+                    // ever sees a residual (`x :: Double; x = quot 7 2` unifies
+                    // the call's `a` with `Double` right here). Pushing only a
+                    // variable left that demand unchecked — no residual, no
+                    // stage 2, no question asked — which is how a call needing
+                    // `Integral Double` compiled at all (OD-55). The two states
+                    // want the two halves of the one judgement: a variable is
+                    // stage 3's business, a concrete type is the registry's.
+                    let resolved_cv = ctx.subst.resolve_value(&abstract_var);
+                    match resolved_cv {
+                        ValueTy::Var(id) => ctx.residual.push(Residual {
                             class: class_name.clone(),
                             var: id,
                             // A METHOD call's constraint, not a literal's.
                             literal: false,
                             span,
-                        });
+                        }),
+                        concrete
+                            if !matches!(concrete, ValueTy::Dict(_))
+                                && !contains_unresolved(&concrete, &ctx.subst) =>
+                        {
+                            require_context_witness(ctx, &class_name, &concrete, span)?;
+                        }
+                        _ => {}
                     }
                     return Ok(at);
                 };

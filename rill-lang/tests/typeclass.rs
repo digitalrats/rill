@@ -548,14 +548,16 @@ fn from_integral_is_from_integer_of_to_integer() {
         rill_lang::arena::Value::Integer(3.into())
     );
     // The source must be `Integral`: `Double` is not. GHC rejects this with
-    // `No instance for Integral Double`; rill ACCEPTS it because the
-    // constraint on `toInteger` is solved from the RESULT (`Integer`) and the
-    // source's `Integral` is never re-checked — the OD-55 family. Asserted as
-    // the current behaviour so closing OD-55 flips this.
-    let accepted = infer("x :: Integer;\nx = fromIntegral (2.7 :: Double);\nmain = 0.0;").is_ok();
+    // `No instance for Integral Double`, and so does rill — the source type is
+    // fixed by the signature before defaulting, so the registry is asked and
+    // answers no.
+    let err = match infer("x :: Integer;\nx = fromIntegral (2.7 :: Double);\nmain = 0.0;") {
+        Ok(_) => panic!("`fromIntegral` from a `Double` must be rejected (GHC rejects it)"),
+        Err(e) => e.to_string(),
+    };
     assert!(
-        accepted,
-        "OD-55: `fromIntegral` from a `Double` is currently accepted (GHC rejects it)"
+        err.contains("no instance of `Integral`"),
+        "expected a missing-instance error, got: {err}"
     );
 }
 
@@ -614,15 +616,39 @@ fn integral_division_satisfies_the_report_sign_laws() {
         infer("f :: Integral a => a -> a -> a;\nf x y = quot x y;\nmain = 0.0;").is_ok(),
         "`Integral a =>` must supply `quot`"
     );
-    // KNOWN GAP (OD-55): `quot` at `Double` is ACCEPTED where GHC rejects it
-    // (`No instance for Integral Double`). The dispatch resolves the four
-    // operators from the LITERAL operands and never re-checks the RESULT's type,
-    // so a `Double` position is not rejected. Asserted as the current behaviour
-    // so the suite is honest; this assertion FLIPS when OD-55 closes.
-    assert!(
-        infer("x :: Double\nx = quot 7 2\nmain = 0.0;").is_ok(),
-        "OD-55: `quot` at `Double` is currently accepted; closing the gap flips this"
-    );
+    // A `Double` position is REJECTED, as GHC does (`No instance for Integral
+    // Double arising from a use of quot`). The declared type fixes the call's
+    // class variable before any stage sees a residual, so the instance registry
+    // — not defaulting — is what answers, and it has no `Integral Double`.
+    for (why, src) in [
+        (
+            "a nullary signature fixes the result",
+            "x :: Double\nx = quot 7 2\nmain = 0.0;",
+        ),
+        (
+            "a parameterised signature fixes an operand",
+            "g :: Double -> Double -> Double\ng x y = quot x y\nmain = 0.0;",
+        ),
+    ] {
+        let err = match infer(src) {
+            Ok(_) => panic!("`{src}` must be rejected ({why})"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("no instance of `Integral`"),
+            "expected a missing-instance error ({why}), got: {err}"
+        );
+    }
+    // The same methods at a type that IS `Integral` still type.
+    for (why, src) in [
+        ("`Int` is Integral", "x :: Int\nx = quot 7 2\nmain = 0.0;"),
+        (
+            "`Integer` is Integral",
+            "x :: Integer\nx = quot 7 2\nmain = 0.0;",
+        ),
+    ] {
+        assert!(infer(src).is_ok(), "`{src}` must compile ({why})");
+    }
     // `toInteger` widens exactly.
     let to_int = |src: &str| {
         let (defs, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
