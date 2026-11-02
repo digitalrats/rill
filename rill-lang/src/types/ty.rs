@@ -1311,6 +1311,21 @@ otherwise = True;
 -- them.
 data World;
 data STState;
+
+--  --- Literal-constructor primitives (design 2026-11-02) -------------------
+--  `Int#`, `ByteArray#` and `Double#` are the UNBOXED payload types a numeric
+--  literal's constructor will carry (step 2). They are opaque in the same sense
+--  as `World`: no program text constructs one and no source can spell a value,
+--  so a literal's constructor will be unforgeable. The runtime builds the
+--  payload from the exact value the lexer read.
+--
+--  `ByteArray#` is a real byte container, and its MATHEMATICS is `BigInt`'s:
+--  the bytes are the magnitude, big-endian, zero-padded to a multiple of 8
+--  bytes, and any arithmetic decodes to `BigInt` first. One arithmetic
+--  implementation, two representations of one magnitude (design §2.6).
+data Int#;
+data ByteArray#;
+data Double#;
 -- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
 -- keeps it from escaping its `runST` region.
 data STRef s a;

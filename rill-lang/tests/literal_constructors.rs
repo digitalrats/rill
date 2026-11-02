@@ -1,0 +1,55 @@
+//! Step 1 of the literal-constructor design: the primitive half.
+//!
+//! Nothing here changes existing behaviour; every test either exercises the new
+//! primitives/transforms or pins a guarantee step 1 must not touch.
+
+use rill_lang::{compile, ffi::ForeignRegistry};
+
+/// Compile and run `src`, returning the concatenated stdout.
+fn run(src: &str) -> String {
+    let mut prog = compile::<f32, 256>(src, ForeignRegistry::new())
+        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    prog.run()
+        .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
+    prog.stdout().concat()
+}
+
+/// Compile `src` expecting a FAILURE, returning its detail.
+fn check(src: &str) -> Result<(), String> {
+    compile::<f32, 256>(src, ForeignRegistry::new())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn the_three_primitive_types_are_declared_and_nameable() {
+    check("f :: Int# -> Int;\nf x = 1;\nmain = do { write (Just \"ok\") stdout; return () };")
+        .expect("Int# is a registered type name");
+    check(
+        "f :: ByteArray# -> Int;\nf x = 1;\nmain = do { write (Just \"ok\") stdout; return () };",
+    )
+    .expect("ByteArray# is a registered type name");
+    check("f :: Double# -> Int;\nf x = 1;\nmain = do { write (Just \"ok\") stdout; return () };")
+        .expect("Double# is a registered type name");
+}
+
+#[test]
+fn a_primitive_is_opaque_so_program_text_cannot_construct_one() {
+    // `Int#` has no constructor and no literal, so a value of the type cannot be
+    // written. The observable consequence: an `Int` is not an `Int#`, and there
+    // is nothing else to put in its place. This is what will make a literal's
+    // constructor unforgeable in step 2 (spec §1.4).
+    let err = check("f :: Int# -> Int;\nf x = x;\nmain = do { write (Just (show_int (f 1))) stdout; return () };")
+        .unwrap_err();
+    // The reason must be the TYPE MISMATCH, not an unknown name: a test that
+    // passed on `unknown type name` would pass whether or not the primitive is
+    // declared, and would prove nothing about opacity.
+    assert!(
+        !err.contains("unknown type name"),
+        "the primitive must be a known type, so the rejection is a mismatch: {err}"
+    );
+    assert!(
+        err.contains("unify"),
+        "an `Int` must not satisfy an `Int#` parameter: {err}"
+    );
+}
