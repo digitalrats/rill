@@ -125,3 +125,32 @@ fn a_primitive_is_one_word_so_only_the_named_transforms_reach_it() {
     // reproduces on the baseline with `f :: String -> String; f 1`. Steps 1-3
     // remove that class of defect in step 2; step 1 does not hide it.
 }
+
+#[test]
+fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
+    // The transformer is an ordinary method and works when the position settles
+    // its type. GHC 9.10.3 agrees with the first two.
+    assert_eq!(
+        run("main = do { write (Just (show_integer (fromInteger (5 :: Integer)))) stdout; return () };"),
+        "5"
+    );
+    // The sum needs ONE annotation reaching both operands: without it the second
+    // `fromInteger` has no concrete expectation, which is the same defect in its
+    // other spelling (measured: `expected type unknown`). GHC answers 11 either
+    // way.
+    assert_eq!(
+        run("main = do { write (Just (show_integer ((fromInteger 5 :: Integer) + (fromInteger 6 :: Integer)))) stdout; return () };"),
+        "11"
+    );
+    // ... and it ABORTS at an unknown expectation, where GHC answers 1. Step 2
+    // replaces the method-site abort with a residual (spec §1.6); this assertion
+    // then flips to a successful run.
+    let err = check(
+        "main = do { write (Just (show_integer (numerator ((1 :: Integer) % fromInteger (2 :: Integer))))) stdout; return () };",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("expected type is not concrete"),
+        "the pinned defect must be the method-site abort, got: {err}"
+    );
+}
