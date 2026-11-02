@@ -379,9 +379,19 @@ main = add 1.0 2.0;
     let mut classes: Vec<String> = ir.dicts.iter().map(|d| d.class.clone()).collect();
     classes.sort();
     classes.dedup();
+    // The program mentions the three classes through the DEFINITIONS and, in
+    // addition, `Fractional` through its `1.0`/`2.0` literals. A fractional
+    // literal IS a `fromRational` application (Haskell 2010 §6.4.1), so its
+    // class belongs in the table exactly like any method's — it is no longer
+    // exempt (the exemption is what this list used to encode).
     assert_eq!(
         classes,
-        vec!["Eq".to_string(), "Num".to_string(), "Ord".to_string()],
+        vec![
+            "Eq".to_string(),
+            "Fractional".to_string(),
+            "Num".to_string(),
+            "Ord".to_string()
+        ],
         "the table must hold exactly the mentioned classes plus their \
          superclasses (`Ord` holds `Eq`; `Num` holds nothing); table = {:?}",
         table(&ir)
@@ -417,7 +427,15 @@ main = add 1.0 2.0;
         "add 1.0 2.0",
     )
     .expect("the program must run");
-    assert_eq!(world.dicts_len(), 1, "`Num` only — it has no superclasses");
+    // `Num Double` plus `Fractional Double`, because the literals `1.0`/`2.0`
+    // are `fromRational` applications (Haskell 2010 §6.4.1) and so mention
+    // `Fractional` like any other method call. `Num` itself still has no
+    // superclasses, which is what the `num_only` assertions above check.
+    assert_eq!(
+        world.dicts_len(),
+        2,
+        "`Num` (from `+`) and `Fractional` (from the literals); `Num` has no superclasses"
+    );
     assert_eq!(world.dict_consistency(), Vec::<String>::new());
 }
 
@@ -1100,7 +1118,14 @@ main = f 2.0;
     );
     let mut classes: Vec<&str> = ir.dicts.iter().map(|d| d.class.as_str()).collect();
     classes.sort_unstable();
-    assert_eq!(classes, vec!["A", "B", "C"], "table = {:?}", table(&ir));
+    // `Num`/`Fractional` come from the literal operands: a numeric literal is
+    // `fromInteger`/`fromRational`, so it mentions its class like any method.
+    assert_eq!(
+        classes,
+        vec!["A", "B", "C", "Fractional", "Num"],
+        "table = {:?}",
+        table(&ir)
+    );
     let pos = |class: &str| ir.dicts.iter().position(|d| d.class == class).unwrap();
     assert!(pos("A") < pos("B"), "`B` holds `A`");
     assert!(pos("B") < pos("C"), "`C` holds `B`");

@@ -164,9 +164,14 @@ main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Jus
     // not move with `n`), which is what this test exists for; OD-45 asked which
     // of the two had changed, and the answer is the budget itself, not the
     // prelude's inclusion.
+    // (1440, 5760) once a literal's class is recorded like any method's: the
+    // `Fractional Double` dictionary the `0.0`/`1.0` literals mention adds one
+    // descriptor and its fragment. The value is still DEMAND-INDEPENDENT (the
+    // loop above proves it does not move with `n`), which is what this test
+    // exists for.
     assert_eq!(
         length_one,
-        (1424, 5696),
+        (1440, 5760),
         "recorded length-expression budget (numeric tower + dictionaries)"
     );
     // The drain program's budget rose again to (4200, 16800): `do`-notation

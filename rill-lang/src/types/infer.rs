@@ -4562,10 +4562,11 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                 // table that no code path reads — and `main = 1.0` would
                 // advertise `Eq`/`Ord`/`Num`/`Fractional Double` for a program
                 // whose only class variable is the conversion target.
-                if !r.literal {
-                    ctx.dict_selections
-                        .insert((r.span, r.class.clone()), concrete);
-                }
+                // STEP A EXPERIMENT: a literal's constraint is recorded like any
+                // other, so the exception is gone and lowering can read the same
+                // table for both.
+                ctx.dict_selections
+                    .insert((r.span, r.class.clone()), concrete);
             }
         }
     }
