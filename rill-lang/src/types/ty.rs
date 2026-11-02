@@ -1336,6 +1336,14 @@ integerTag n :: Integer -> Int = __integer_tag n;
 --  The `ByteArray#` length a value's magnitude would occupy: whole 8-byte limbs,
 --  never a minimal byte string (design §1.2, §2.6).
 integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
+
+--  The four primitive conversions (design 2026-11-02 §2.3). These are the ONLY
+--  way in or out of an opaque primitive: no program text can build or read one,
+--  so a conversion is always spelled by one of these names.
+unboxInt n :: Int -> Int# = __unbox_int n;
+boxInt w :: Int# -> Int = __box_int w;
+unboxDouble n :: Double -> Double# = __unbox_double n;
+boxDouble w :: Double# -> Double = __box_double w;
 -- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
 -- keeps it from escaping its `runST` region.
 data STRef s a;

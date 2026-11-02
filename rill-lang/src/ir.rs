@@ -422,6 +422,20 @@ pub const INTEGER_TAG_PRIMITIVE: &str = "__integer_tag";
 /// padding rule lives (design 2026-11-02 §2.6).
 pub const INTEGER_MAGNITUDE_BYTES_PRIMITIVE: &str = "__integer_magnitude_bytes";
 
+/// The four primitive conversions (design 2026-11-02 §2.3). Each is an EXPLICIT
+/// conversion: no program text can build or read an opaque primitive, so the
+/// only way in or out is one of these named functions.
+/// `Int` -> `Int#`: the only way into the opaque primitive. The runtime
+/// representation is shared with `Int` (GHC's `Int = I# Int#`), so the
+/// conversion moves one machine word and invents no second representation.
+pub const UNBOX_INT_PRIMITIVE: &str = "__unbox_int";
+/// `Int#` -> `Int`: the only way out of the opaque primitive.
+pub const BOX_INT_PRIMITIVE: &str = "__box_int";
+/// `Double` -> `Double#`: the only way into the opaque primitive.
+pub const UNBOX_DOUBLE_PRIMITIVE: &str = "__unbox_double";
+/// `Double#` -> `Double`: the only way out of the opaque primitive.
+pub const BOX_DOUBLE_PRIMITIVE: &str = "__box_double";
+
 /// A value instruction. Runs in the value-track phase of the program's single
 /// execution (the entry fragment body), operating on value registers and the
 /// fixed arena.
@@ -490,6 +504,18 @@ pub enum ValueInstr {
         /// Destination value register.
         dst: usize,
         /// The `Integer` register whose magnitude is measured.
+        src: usize,
+    },
+    /// A primitive box/unbox conversion: the value is unchanged, only its
+    /// STATIC type moves between the boxed leaf and the opaque primitive.
+    ///
+    /// The runtime representation is shared deliberately — `Int#` and `Int` hold
+    /// the same machine word, exactly as GHC's `Int` is `I# Int#` — so no second
+    /// representation exists for the two forms to drift apart.
+    ValuePrimitiveConvert {
+        /// Destination value register.
+        dst: usize,
+        /// The operand register.
         src: usize,
     },
     /// Create a `Double` value.

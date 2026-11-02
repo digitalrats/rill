@@ -7651,6 +7651,59 @@ fn infer_kernel(
             )?;
             Ok(ArrowTy::value_channel(ValueTy::Int))
         }
+        // The four primitive conversions. Each is exactly one arrow, so there is
+        // no type variable to solve: the boxed leaf and the opaque primitive are
+        // different types and the conversion is the only bridge (design §2.3).
+        crate::ast::Kernel::UnboxInt | crate::ast::Kernel::BoxInt => {
+            let (from, to, what) = if kernel == crate::ast::Kernel::UnboxInt {
+                (ValueTy::Int, ValueTy::Con("Int#".into(), vec![]), "`Int`")
+            } else {
+                (ValueTy::Con("Int#".into(), vec![]), ValueTy::Int, "`Int#`")
+            };
+            if args.len() != 1 {
+                return Err(CompileError::Type {
+                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
+                    span,
+                });
+            }
+            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
+            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
+                CompileError::Type {
+                    msg: format!("`{name}` expects a {what} argument: {e}"),
+                    span: args[0].span(),
+                }
+            })?;
+            Ok(ArrowTy::value_channel(to))
+        }
+        crate::ast::Kernel::UnboxDouble | crate::ast::Kernel::BoxDouble => {
+            let (from, to, what) = if kernel == crate::ast::Kernel::UnboxDouble {
+                (
+                    ValueTy::Double,
+                    ValueTy::Con("Double#".into(), vec![]),
+                    "`Double`",
+                )
+            } else {
+                (
+                    ValueTy::Con("Double#".into(), vec![]),
+                    ValueTy::Double,
+                    "`Double#`",
+                )
+            };
+            if args.len() != 1 {
+                return Err(CompileError::Type {
+                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
+                    span,
+                });
+            }
+            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
+            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
+                CompileError::Type {
+                    msg: format!("`{name}` expects a {what} argument: {e}"),
+                    span: args[0].span(),
+                }
+            })?;
+            Ok(ArrowTy::value_channel(to))
+        }
     }
 }
 

@@ -1546,6 +1546,40 @@ impl<'a> Lowerer<'a> {
         Ok((dst, ValueTy::Int))
     }
 
+    /// Lower a primitive box/unbox conversion (`__unbox_int`, `__box_int`,
+    /// `__unbox_double`, `__box_double`).
+    ///
+    /// The runtime representation is shared (`Int#` and `Int` are one machine
+    /// word, as in GHC), so the instruction is a move and the result type is the
+    /// conversion's target. There is no class variable: the signature is exactly
+    /// one arrow (design §2.3).
+    fn lower_primitive_convert(
+        &mut self,
+        kernel: crate::ast::Kernel,
+        call_args: &[Expr],
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let name = kernel.spelling();
+        if call_args.len() != 1 {
+            return Err(CompileError::Type {
+                msg: format!("`{name}` expects 1 argument, got {}", call_args.len()),
+                span,
+            });
+        }
+        let int_hash = || ValueTy::Con("Int#".into(), vec![]);
+        let double_hash = || ValueTy::Con("Double#".into(), vec![]);
+        let (operand_ty, result_ty) = match kernel {
+            crate::ast::Kernel::UnboxInt => (ValueTy::Int, int_hash()),
+            crate::ast::Kernel::BoxInt => (int_hash(), ValueTy::Int),
+            crate::ast::Kernel::UnboxDouble => (ValueTy::Double, double_hash()),
+            _ => (double_hash(), ValueTy::Double),
+        };
+        let (src, _) = self.lower_value_expected(&call_args[0], Some(&operand_ty))?;
+        let dst = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValuePrimitiveConvert { dst, src });
+        Ok((dst, result_ty))
+    }
+
     /// Lower `e` as a LAZY argument: in complete mode, wrap it in a
     /// [`ValueInstr::ValueLazy`] thunk (a fragment computing `e` capturing its
     /// free variables), so the value is NOT forced at the call site — it is
@@ -2269,6 +2303,12 @@ impl<'a> Lowerer<'a> {
                 crate::ast::Kernel::IntegerTag | crate::ast::Kernel::IntegerMagnitudeBytes => {
                     self.lower_integer_tag_kernel(*kernel, call_args, *span)
                 }
+                crate::ast::Kernel::UnboxInt
+                | crate::ast::Kernel::BoxInt
+                | crate::ast::Kernel::UnboxDouble
+                | crate::ast::Kernel::BoxDouble => {
+                    self.lower_primitive_convert(*kernel, call_args, *span)
+                }
             },
             Expr::Apply {
                 name,
@@ -2291,6 +2331,12 @@ impl<'a> Lowerer<'a> {
                         crate::ast::Kernel::IntegerTag
                         | crate::ast::Kernel::IntegerMagnitudeBytes => {
                             self.lower_integer_tag_kernel(kernel, call_args, *span)
+                        }
+                        crate::ast::Kernel::UnboxInt
+                        | crate::ast::Kernel::BoxInt
+                        | crate::ast::Kernel::UnboxDouble
+                        | crate::ast::Kernel::BoxDouble => {
+                            self.lower_primitive_convert(kernel, call_args, *span)
                         }
                     };
                 }

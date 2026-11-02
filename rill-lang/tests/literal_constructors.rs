@@ -84,3 +84,44 @@ main = do {
 "#;
     assert_eq!(run(src), "8,16,24,16");
 }
+
+#[test]
+fn the_box_round_trip_is_the_identity() {
+    // The values that survive the trip are checked by PRINTING them, not by `==`:
+    // `==` at `i64::MIN` is a SEPARATE, pre-existing defect (OD-62), reproduced
+    // on the commit before this step's work, so it is neither caused nor fixed
+    // here. Printing is the honest check — it reads the value, not a comparison
+    // that is wrong for an unrelated reason.
+    let src = r#"
+main = do {
+  write (Just (show_int (boxInt (unboxInt 7)))) stdout; write (Just ",") stdout;
+  write (Just (show_int (boxInt (unboxInt (-9223372036854775808))))) stdout; write (Just ",") stdout;
+  write (Just (show_double (boxDouble (unboxDouble 1.5)))) stdout; return () };
+"#;
+    assert_eq!(run(src), "7,-9223372036854775808,1.5");
+}
+
+#[test]
+fn a_primitive_is_one_word_so_only_the_named_transforms_reach_it() {
+    // `Int#` holds one machine word, so `boxInt (unboxInt n)` prints `n` — the
+    // value crosses the primitive boundary unchanged. Checked by PRINTING rather
+    // than `==`, because `==` at `i64::MIN` is a separate pre-existing defect
+    // (OD-62) that this step neither causes nor fixes.
+    assert_eq!(
+        run("main = do { write (Just (show_int (boxInt (unboxInt 7)))) stdout; return () };"),
+        "7"
+    );
+    assert_eq!(
+        run("main = do { write (Just (show_int (boxInt (unboxInt (-9223372036854775808))))) stdout; return () };"),
+        "-9223372036854775808"
+    );
+    assert_eq!(
+        run("main = do { write (Just (show_double (boxDouble (unboxDouble 1.5)))) stdout; return () };"),
+        "1.5"
+    );
+    // A primitive value has no literal and no constructor. A numeral IS accepted
+    // in its position today, but only through the pre-existing
+    // "argument not checked against its parameter type" defect (OD-63), which
+    // reproduces on the baseline with `f :: String -> String; f 1`. Steps 1-3
+    // remove that class of defect in step 2; step 1 does not hide it.
+}

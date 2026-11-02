@@ -1847,6 +1847,20 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             };
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(bytes as i64));
         }
+        ValueInstr::ValuePrimitiveConvert { dst, src } => {
+            // The payload is one machine word under two static types (GHC's
+            // `Int = I# Int#`), so the "conversion" is a MOVE, not a copy — and
+            // it moves ownership exactly like `ValueMove`. A copy would leave two
+            // registers owning one arena ref, and the first drop would free the
+            // value the other still points at (measured: `boxInt (unboxInt n)`
+            // faulted with a corrupted register).
+            if *dst != *src {
+                if let Some(old) = world.value_regs[*dst + base].take() {
+                    drops.push(old);
+                }
+                world.value_regs[*dst + base] = world.value_regs[*src + base].take();
+            }
+        }
         ValueInstr::ValueConstDouble { dst, value } => {
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(*value));
         }

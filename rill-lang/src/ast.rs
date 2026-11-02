@@ -374,6 +374,15 @@ pub enum Kernel {
     /// (`__integer_magnitude_bytes n`): whole 8-byte limbs, never a minimal
     /// byte string.
     IntegerMagnitudeBytes,
+    /// `Int` -> `Int#` and back (`__unbox_int` / `__box_int`). An explicit
+    /// conversion, never an implicit widening: the two are different types.
+    UnboxInt,
+    /// `Int#` -> `Int`.
+    BoxInt,
+    /// `Double` -> `Double#`.
+    UnboxDouble,
+    /// `Double#` -> `Double`.
+    BoxDouble,
 }
 
 impl Kernel {
@@ -389,6 +398,10 @@ impl Kernel {
             Kernel::Gcd => crate::ir::GCD_PRIMITIVE,
             Kernel::IntegerTag => crate::ir::INTEGER_TAG_PRIMITIVE,
             Kernel::IntegerMagnitudeBytes => crate::ir::INTEGER_MAGNITUDE_BYTES_PRIMITIVE,
+            Kernel::UnboxInt => crate::ir::UNBOX_INT_PRIMITIVE,
+            Kernel::BoxInt => crate::ir::BOX_INT_PRIMITIVE,
+            Kernel::UnboxDouble => crate::ir::UNBOX_DOUBLE_PRIMITIVE,
+            Kernel::BoxDouble => crate::ir::BOX_DOUBLE_PRIMITIVE,
         }
     }
 
@@ -404,6 +417,10 @@ impl Kernel {
             crate::ir::GCD_PRIMITIVE => Some(Kernel::Gcd),
             crate::ir::INTEGER_TAG_PRIMITIVE => Some(Kernel::IntegerTag),
             crate::ir::INTEGER_MAGNITUDE_BYTES_PRIMITIVE => Some(Kernel::IntegerMagnitudeBytes),
+            crate::ir::UNBOX_INT_PRIMITIVE => Some(Kernel::UnboxInt),
+            crate::ir::BOX_INT_PRIMITIVE => Some(Kernel::BoxInt),
+            crate::ir::UNBOX_DOUBLE_PRIMITIVE => Some(Kernel::UnboxDouble),
+            crate::ir::BOX_DOUBLE_PRIMITIVE => Some(Kernel::BoxDouble),
             _ => None,
         }
     }
