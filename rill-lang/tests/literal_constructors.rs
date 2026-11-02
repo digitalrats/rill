@@ -154,3 +154,23 @@ fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
         "the pinned defect must be the method-site abort, got: {err}"
     );
 }
+
+#[test]
+fn step_one_added_primitives_and_changed_no_existing_behaviour() {
+    // The exactness guarantees the spec forbids step 1 from touching (§8).
+    assert_eq!(
+        run("r :: Ratio Integer;\nr = 0.1;\nmain = do { write (Just (show_integer (numerator r))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator r))) stdout; return () };"),
+        "1/10"
+    );
+    // A 30-digit Integer literal is still exact through the OLD path.
+    assert_eq!(
+        run("main = do { write (Just (show_integer 123456789012345678901234567890)) stdout; return () };"),
+        "123456789012345678901234567890"
+    );
+    // And the new primitives agree with it about the same value's shape: it does
+    // not fit Int#, and its magnitude needs 2 limbs.
+    assert_eq!(
+        run("main = do { write (Just (show_int (integerTag 123456789012345678901234567890))) stdout; write (Just \",\") stdout; write (Just (show_int (integerMagnitudeBytes 123456789012345678901234567890))) stdout; return () };"),
+        "1,16"
+    );
+}
