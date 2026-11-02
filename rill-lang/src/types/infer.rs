@@ -3547,7 +3547,11 @@ pub fn infer_program_with_entry(
     // list, and lowering builds its `name -> Def` map from that same list, so
     // inference and execution see one definition per name.
     ctx.entry_name = entry.to_string();
-    infer_def_group(&mut ctx, &user_defs)?;
+    // §4.5.1: inference runs group by group, in DEPENDENCY order.
+    for group in declaration_groups(&user_defs) {
+        let defs: Vec<Def> = group.iter().map(|&i| user_defs[i].clone()).collect();
+        infer_def_group(&mut ctx, &defs)?;
+    }
     // The top-level group closed, so stage 2 and stage 3 ran over it. Anything
     // still residual belongs to the top level's own body inference (a nested
     // group ran its own pair), so spend it here too: a residual that outlives
@@ -3738,6 +3742,16 @@ struct DefBodyTy {
     ty: ArrowTy,
     /// Signature argument types used for the λ-parameters, if any.
     sig_params: Vec<ValueTy>,
+    /// The signature's declared RESULT in the SAME conversion `sig_params` came
+    /// from. A constrained definition's scheme is built from the signature, and
+    /// re-converting it there allocated FRESH variables for its type variables —
+    /// so `h :: Num b => b` had one `b` in the body (where its literal's `Num`
+    /// demand lived) and a different `b` in the scheme. Two spellings of one
+    /// variable: the body's demand was defaulted to `Integer` while the scheme
+    /// stayed quantified.
+    sig_ret: Option<ValueTy>,
+    /// Signature type-variable NAME → the variable id that conversion produced.
+    sig_vars: HashMap<String, ValueTy>,
     /// Recovered λ-parameter types from the value-track retry, if any: empty
     /// when the first attempt typed the body (with signature types or the
     /// scalar default). [`def_scheme`] prefers these over the `Double`
@@ -3880,8 +3894,8 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     // `rigid_name`, so `f :: a -> b -> c; f x y = x` was rejected on the first
     // attempt and then silently accepted by the retry.
     let saved_rigid = ctx.subst.rigid_name.clone();
-    let sig_tys: Option<(Vec<ValueTy>, ValueTy)> = match sig_conversion {
-        Some((param_tys, ret_ty, ref vars)) => {
+    let sig_tys: Option<(Vec<ValueTy>, ValueTy)> = match &sig_conversion {
+        Some((param_tys, ret_ty, vars)) => {
             for (letter, t) in vars.iter() {
                 if let ValueTy::Var(v) | ValueTy::TyConVar(v) = t {
                     ctx.subst
@@ -3898,7 +3912,7 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
             // on the RESULT (`Int` where `Int -> Int` is declared). Discarding
             // the signature on a count mismatch made the latter COMPILE with a
             // signature it contradicts (measured against GHC 9.10.3).
-            Some((param_tys, ret_ty))
+            Some((param_tys.clone(), ret_ty.clone()))
         }
         None => None,
     };
@@ -4091,6 +4105,11 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     result.map(|ty| DefBodyTy {
         ty,
         sig_params: sig_param_tys.cloned().unwrap_or_default(),
+        sig_ret: sig_conversion.as_ref().map(|(_, ret, _)| ret.clone()),
+        sig_vars: sig_conversion
+            .as_ref()
+            .map(|(_, _, vars)| vars.clone())
+            .unwrap_or_default(),
         lambda_param_tys,
     })
 }
@@ -4151,6 +4170,115 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
 }
 
 /// Collect every user-definition name referenced by `e` (a `Ref` or an applied
+/// Split a definition list into §4.5.1 DECLARATION GROUPS, in dependency order.
+///
+/// Report §4.5.1: "A binding `b1` depends on a binding `b2` in the same list of
+/// declarations if either `b1` contains a free identifier that has no type
+/// signature and is bound by `b2`, or `b1` depends on a binding that depends on
+/// `b2`. A declaration group is a minimal set of MUTUALLY DEPENDENT bindings.
+/// Hindley-Milner type inference is applied to each declaration group in
+/// dependency order."
+///
+/// Measured on GHC 9.10.3, one module, `foo = 1; bar = 2`:
+///
+/// * `main = foo + 1.5` → `foo :: Double`, `bar :: Integer` — independent
+///   bindings are SEPARATE groups, so only the reached one is constrained.
+/// * `bar = 2; foo = bar + 1; main = foo + 1.5` → both `Double` — one group,
+///   because `foo` depends on `bar`.
+///
+/// So the unit is a minimal dependency cluster, NOT the module and not a single
+/// function: the module is too coarse (it would tie `bar` to `foo`) and one
+/// binding is too fine (a mutual pair would lose its shared variable).
+///
+/// Module boundaries DO stop a dependency: a `foo = 1` compiled in module A is
+/// `Integer` no matter how module C applies it.
+fn declaration_groups(defs: &[Def]) -> Vec<Vec<usize>> {
+    let n = defs.len();
+    let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (i, d) in defs.iter().enumerate() {
+        if !d.is_decl() {
+            index_of.insert(d.name(), i);
+        }
+    }
+    let mut edges: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    for (i, def) in defs.iter().enumerate() {
+        if def.is_decl() {
+            continue;
+        }
+        let mut refs = HashSet::new();
+        collect_ref_names(def.body(), &mut refs);
+        for r in refs {
+            if let Some(&j) = index_of.get(r.as_str()) {
+                if j != i {
+                    edges[i].insert(j);
+                }
+            }
+        }
+    }
+    // Strongly connected components (iterative Tarjan: one frame per definition
+    // would be a stack hazard on a large module). Tarjan finishes a component
+    // only after every component it REACHES, and an edge goes definition ->
+    // DEPENDENCY, so components come out with dependencies first — the order
+    // inference must use.
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut comp = vec![usize::MAX; n];
+    let mut next_index = 0usize;
+    let mut next_comp = 0usize;
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        index[root] = next_index;
+        low[root] = next_index;
+        next_index += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        let mut work: Vec<(usize, Vec<usize>)> =
+            vec![(root, edges[root].iter().copied().collect())];
+        while let Some((v, succ)) = work.last_mut() {
+            let v = *v;
+            if let Some(w) = succ.pop() {
+                if index[w] == usize::MAX {
+                    index[w] = next_index;
+                    low[w] = next_index;
+                    next_index += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    work.push((w, edges[w].iter().copied().collect()));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                work.pop();
+                if let Some((parent, _)) = work.last() {
+                    let p = *parent;
+                    low[p] = low[p].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    loop {
+                        let w = stack.pop().expect("a component is non-empty");
+                        on_stack[w] = false;
+                        comp[w] = next_comp;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    next_comp += 1;
+                }
+            }
+        }
+    }
+    let mut comps: Vec<Vec<usize>> = vec![Vec::new(); next_comp];
+    for i in 0..n {
+        comps[comp[i]].push(i);
+    }
+    comps.retain(|g| !g.is_empty());
+    comps
+}
+
 /// callee) into `out`.
 fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
     match e {
@@ -4187,6 +4315,37 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
             collect_ref_names(cond, out);
             collect_ref_names(then, out);
             collect_ref_names(els, out);
+        }
+        // A DEFINITION's body is a λ-nest (Haskell 2010 §4.4.3.1: `f x = e` IS
+        // `f = \x -> e`), so a walk that stopped at a λ found NO references for
+        // any definition with parameters — which put mutually recursive bindings
+        // in separate §4.5.1 groups (`even x = odd x` looked reference-free).
+        Expr::Lambda { body, .. } => collect_ref_names(body, out),
+        Expr::Let { defs, body, .. } => {
+            for d in defs {
+                if !d.is_decl() {
+                    collect_ref_names(d.body(), out);
+                }
+            }
+            collect_ref_names(body, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_ref_names(scrutinee, out);
+            for arm in arms {
+                for (guard, body) in &arm.guards {
+                    if let Some(g) = guard {
+                        collect_ref_names(g, out);
+                    }
+                    collect_ref_names(body, out);
+                }
+            }
+        }
+        Expr::Record(fields, _) => {
+            for (_, v) in fields {
+                collect_ref_names(v, out);
+            }
         }
         _ => {}
     }
@@ -4390,8 +4549,34 @@ fn infer_def_group_inner(
     // only visible inside it, and leaving them open would leak a variable into
     // the enclosing group's schemes.
     if ctx.nested_group_depth == 0 {
-        ctx.deferred_defaults
-            .extend(std::mem::take(&mut ctx.residual));
+        // A residual whose variable this group GENERALISED is not ambiguous:
+        // Report §4.3.4 calls a variable ambiguous when it is FREE in the type,
+        // and a universally quantified one is not free. Such a residual belongs
+        // to a body the group's SIGNATURE governs, so defaulting it would pin a
+        // type the signature never had.
+        //
+        // Measured: `h :: Num b => b; h = 1` left a `Num` residual on `b`,
+        // stage 3 defaulted it to `Integer`, and lowering then rejected the
+        // `Double` use with "body of `h` has type `Integer`, but its signature
+        // declares `Double`" — while GHC keeps `h :: forall b. Num b => b` and
+        // accepts BOTH projections.
+        let quantified: HashSet<TypeVarId> = ctx
+            .defs
+            .iter()
+            .filter(|(n, _)| group_names.contains(n.as_str()))
+            .flat_map(|(_, sc)| sc.vars.iter().copied())
+            .collect();
+        let open: Vec<Residual> = std::mem::take(&mut ctx.residual);
+        let ambiguous: Vec<Residual> = open
+            .into_iter()
+            .filter(|r| {
+                !matches!(
+                    ctx.subst.resolve_value(&ValueTy::Var(r.var)),
+                    ValueTy::Var(v) if quantified.contains(&v)
+                )
+            })
+            .collect();
+        ctx.deferred_defaults.extend(ambiguous);
     } else {
         default_residuals(ctx, &group_names, deferred_position)?;
     }
@@ -4925,7 +5110,15 @@ fn def_scheme(
     lam_count: usize,
 ) -> Result<(ValueTy, Vec<(String, TypeVarId)>), CompileError> {
     if let Some(sig) = constrained_def_sig(def) {
-        let (sig_params, sig_ret, vars) = def_sig_tys(ctx, sig)?;
+        // The SAME conversion the body was typed under. Converting the signature
+        // again allocated fresh ids for its type variables, so the body's class
+        // demands hung off variables the scheme never mentioned.
+        let (sig_params, sig_ret, vars) = match body_ty.sig_ret.clone() {
+            Some(ret) => (body_ty.sig_params.clone(), ret, body_ty.sig_vars.clone()),
+            // The body carries no signature conversion (`def_sig_tys` is lazy
+            // about a definition it could not convert), so convert it once.
+            None => def_sig_tys(ctx, sig)?,
+        };
         let vty = if sig_params.is_empty() {
             sig_ret
         } else {
