@@ -93,19 +93,31 @@ fn a_signed_polymorphic_binding_serves_every_projection() {
 fn a_class_demand_survives_a_let_group() {
     // GHC: `No instance for ‘Fractional Int’ arising from the literal ‘1.5’`.
     //
+    // The SIGNATURE inside the `let` is essential: without it `g` generalises to
+    // `a -> a`, the literal becomes `Double`, and GHC ACCEPTS
+    // `let g y = y in g 1.5` (measured, answer `1.5`). With `g :: Int -> Int`
+    // the parameter is monomorphic, so the literal must inhabit `Int` and its
+    // `Fractional` demand has no instance.
+    //
     // A `let` introduces a declaration GROUP whose scope is the `in` expression
     // (Report §4.5.2). Typing that group must not discard the demands of the
-    // surrounding expression, so the literal's class is still asked for.
+    // surrounding expression.
     //
     // The two CONTROLS prove the defect is the `let` group and not nesting in
     // general: the same call through a lambda, and applied directly, are both
     // rejected correctly.
     for (why, src) in [
-        ("lambda body", "main = (\\g -> g 1.5) (\\x -> (x :: Int));"),
-        ("direct application", "main = (\\x -> (x :: Int)) 1.5;"),
         (
-            "let group",
-            "main = do { write (Just (show_int (let g x = x in g 1.5))) stdout; return () };",
+            "lambda body",
+            "main = (\\g -> g 1.5) (\\y -> (y :: Int));",
+        ),
+        (
+            "direct application",
+            "main = (\\y -> (y :: Int)) 1.5;",
+        ),
+        (
+            "let group with a monomorphic signature",
+            "main = do { write (Just (show_int (let g :: Int -> Int; g y = y in g 1.5))) stdout; return () };",
         ),
     ] {
         let e = err(src);
@@ -115,12 +127,25 @@ fn a_class_demand_survives_a_let_group() {
         );
     }
 
-    // The legal counterpart in the same position: an `Int` argument.
-    assert!(
-        err("main = do { write (Just (show_int (let g x = x in g 1))) stdout; return () };")
-            .is_empty(),
-        "an `Int` argument must still be accepted in a `let` group"
-    );
+    // The legal counterparts, all GHC-accepted:
+    // an `Int` argument in the same `let`, and a GENERALISED helper applied to a
+    // fractional literal (GHC answers `1.5`).
+    for (why, src) in [
+        (
+            "an `Int` argument in the same let",
+            "main = do { write (Just (show_int (let g :: Int -> Int; g y = y in g 1))) stdout; return () };",
+        ),
+        (
+            "a generalised let-bound helper stays polymorphic",
+            "main = do { write (Just (show_double (let g y = y in g 1.5))) stdout; return () };",
+        ),
+    ] {
+        assert!(
+            err(src).is_empty(),
+            "`{src}` must compile ({why}), got: {}",
+            err(src)
+        );
+    }
 }
 
 #[test]
