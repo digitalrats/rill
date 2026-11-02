@@ -69,3 +69,18 @@ main = do {
 "#;
     assert_eq!(run(src), "0,1,0,2,0");
 }
+
+#[test]
+fn the_payload_length_is_whole_words_never_minimal_bytes() {
+    // GHC 9.10.3 (design §1.2): 2^63 -> 8 bytes, 2^64 -> 16, 2^128 -> 24.
+    // Minimal big-endian would answer 9 and 17 for the last two, so those rows
+    // are what forbid the unpadded conversion (§2.6).
+    let src = r#"
+main = do {
+  write (Just (show_int (integerMagnitudeBytes 9223372036854775808))) stdout; write (Just ",") stdout;
+  write (Just (show_int (integerMagnitudeBytes 18446744073709551616))) stdout; write (Just ",") stdout;
+  write (Just (show_int (integerMagnitudeBytes 340282366920938463463374607431768211456))) stdout; write (Just ",") stdout;
+  write (Just (show_int (integerMagnitudeBytes 123456789012345678901234567890))) stdout; return () };
+"#;
+    assert_eq!(run(src), "8,16,24,16");
+}

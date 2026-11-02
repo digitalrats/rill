@@ -414,6 +414,14 @@ pub const GCD_PRIMITIVE: &str = "__gcd";
 /// `IS` — so the predicate is "fits `i64`", not "magnitude below 64 bits".
 pub const INTEGER_TAG_PRIMITIVE: &str = "__integer_tag";
 
+/// The `ByteArray#` length a value's magnitude occupies
+/// (`__integer_magnitude_bytes n`): `ceil(bits / 64) * 8`, the whole-limb count
+/// GHC's `IP`/`IN` carry (measured: `2^63` -> 8, `2^64` -> 16, `2^128` -> 24).
+///
+/// Minimal big-endian bytes would answer 9 and 17, so this is the ONE place the
+/// padding rule lives (design 2026-11-02 §2.6).
+pub const INTEGER_MAGNITUDE_BYTES_PRIMITIVE: &str = "__integer_magnitude_bytes";
+
 /// A value instruction. Runs in the value-track phase of the program's single
 /// execution (the entry fragment body), operating on value registers and the
 /// fixed arena.
@@ -474,6 +482,14 @@ pub enum ValueInstr {
         /// Destination value register.
         dst: usize,
         /// The `Integer` register whose magnitude is classified.
+        src: usize,
+    },
+    /// The `ByteArray#` length an `Integer`'s magnitude occupies: whole 8-byte
+    /// limbs (`ceil(bits / 64) * 8`).
+    ValueIntegerMagnitudeBytes {
+        /// Destination value register.
+        dst: usize,
+        /// The `Integer` register whose magnitude is measured.
         src: usize,
     },
     /// Create a `Double` value.

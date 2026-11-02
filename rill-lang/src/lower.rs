@@ -1525,10 +1525,11 @@ impl<'a> Lowerer<'a> {
     /// instance to select and no position to guess.
     fn lower_integer_tag_kernel(
         &mut self,
+        kernel: crate::ast::Kernel,
         call_args: &[Expr],
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        let name = crate::ast::Kernel::IntegerTag.spelling();
+        let name = kernel.spelling();
         if call_args.len() != 1 {
             return Err(CompileError::Type {
                 msg: format!("`{name}` expects 1 argument, got {}", call_args.len()),
@@ -1537,7 +1538,11 @@ impl<'a> Lowerer<'a> {
         }
         let (src, _) = self.lower_value_expected(&call_args[0], Some(&ValueTy::Integer))?;
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueIntegerTag { dst, src });
+        if kernel == crate::ast::Kernel::IntegerMagnitudeBytes {
+            self.emit_value(ValueInstr::ValueIntegerMagnitudeBytes { dst, src });
+        } else {
+            self.emit_value(ValueInstr::ValueIntegerTag { dst, src });
+        }
         Ok((dst, ValueTy::Int))
     }
 
@@ -2261,7 +2266,9 @@ impl<'a> Lowerer<'a> {
                 crate::ast::Kernel::RatioPercent | crate::ast::Kernel::Gcd => {
                     self.lower_integer_kernel(*kernel, call_args, *span)
                 }
-                crate::ast::Kernel::IntegerTag => self.lower_integer_tag_kernel(call_args, *span),
+                crate::ast::Kernel::IntegerTag | crate::ast::Kernel::IntegerMagnitudeBytes => {
+                    self.lower_integer_tag_kernel(*kernel, call_args, *span)
+                }
             },
             Expr::Apply {
                 name,
@@ -2281,8 +2288,9 @@ impl<'a> Lowerer<'a> {
                         crate::ast::Kernel::RatioPercent | crate::ast::Kernel::Gcd => {
                             self.lower_integer_kernel(kernel, call_args, *span)
                         }
-                        crate::ast::Kernel::IntegerTag => {
-                            self.lower_integer_tag_kernel(call_args, *span)
+                        crate::ast::Kernel::IntegerTag
+                        | crate::ast::Kernel::IntegerMagnitudeBytes => {
+                            self.lower_integer_tag_kernel(kernel, call_args, *span)
                         }
                     };
                 }

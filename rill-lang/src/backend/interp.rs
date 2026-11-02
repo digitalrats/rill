@@ -1831,6 +1831,22 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             };
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(tag));
         }
+        ValueInstr::ValueIntegerMagnitudeBytes { dst, src } => {
+            // Whole 8-byte limbs, never a minimal byte string: `BigInt::bits()`
+            // is the magnitude's bit length, and GHC's `IP` rounds it up to the
+            // word boundary (measured: 2^64 -> 16, not 9).
+            let bytes = match world
+                .value_regs
+                .get(*src + base)
+                .copied()
+                .flatten()
+                .and_then(|r| forced_bigint(ir, world, r, drops))
+            {
+                Some(big) => big.bits().div_ceil(64) * 8,
+                None => 0,
+            };
+            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(bytes as i64));
+        }
         ValueInstr::ValueConstDouble { dst, value } => {
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(*value));
         }

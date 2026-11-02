@@ -370,6 +370,10 @@ pub enum Kernel {
     /// 2026-11-02 §1.2). It is a function of the VALUE, never of a type
     /// variable, which is why it is a kernel rather than a class method.
     IntegerTag,
+    /// The `ByteArray#` length a value's magnitude would occupy
+    /// (`__integer_magnitude_bytes n`): whole 8-byte limbs, never a minimal
+    /// byte string.
+    IntegerMagnitudeBytes,
 }
 
 impl Kernel {
@@ -384,6 +388,7 @@ impl Kernel {
             Kernel::RatioPercent => crate::ir::RATIO_PERCENT_PRIMITIVE,
             Kernel::Gcd => crate::ir::GCD_PRIMITIVE,
             Kernel::IntegerTag => crate::ir::INTEGER_TAG_PRIMITIVE,
+            Kernel::IntegerMagnitudeBytes => crate::ir::INTEGER_MAGNITUDE_BYTES_PRIMITIVE,
         }
     }
 
@@ -398,6 +403,7 @@ impl Kernel {
             crate::ir::RATIO_PERCENT_PRIMITIVE => Some(Kernel::RatioPercent),
             crate::ir::GCD_PRIMITIVE => Some(Kernel::Gcd),
             crate::ir::INTEGER_TAG_PRIMITIVE => Some(Kernel::IntegerTag),
+            crate::ir::INTEGER_MAGNITUDE_BYTES_PRIMITIVE => Some(Kernel::IntegerMagnitudeBytes),
             _ => None,
         }
     }

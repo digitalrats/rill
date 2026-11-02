@@ -1332,6 +1332,10 @@ data Double#;
 --  FUNCTION over the existing `Integer`, not a class method: the choice depends
 --  on the value, never on a type variable.
 integerTag n :: Integer -> Int = __integer_tag n;
+
+--  The `ByteArray#` length a value's magnitude would occupy: whole 8-byte limbs,
+--  never a minimal byte string (design §1.2, §2.6).
+integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
 -- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
 -- keeps it from escaping its `runST` region.
 data STRef s a;

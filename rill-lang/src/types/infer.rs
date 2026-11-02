@@ -7635,7 +7635,7 @@ fn infer_kernel(
         // `__integer_tag n` — which literal constructor a value maps to. A plain
         // `Integer -> Int` function: the answer depends on the VALUE, so there is
         // no class variable and no residual (design 2026-11-02 §2.3).
-        crate::ast::Kernel::IntegerTag => {
+        crate::ast::Kernel::IntegerTag | crate::ast::Kernel::IntegerMagnitudeBytes => {
             if args.len() != 1 {
                 return Err(CompileError::Type {
                     msg: format!("`{name}` expects 1 argument, got {}", args.len()),
