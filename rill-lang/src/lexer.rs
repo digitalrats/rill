@@ -3,6 +3,7 @@
 use crate::error::{CompileError, Span};
 use num_bigint::BigInt;
 use num_rational::BigRational;
+use num_traits::ToPrimitive;
 
 /// A lexical token kind.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +16,18 @@ pub enum Tok {
     /// `123456789012345678901234567890` is a valid literal (GHC accepts it as
     /// an `Integer`).
     Int(BigInt),
+    /// `<digits>#` — an `Int#` payload (Haskell's unboxed machine integer).
+    ///
+    /// Distinct from [`Tok::Int`]: this is a PRIMITIVE payload whose range is
+    /// `i64`, so a value outside that range has no representation at all and is
+    /// a lex error rather than a truncated machine word.
+    IntHash(BigInt),
+    /// `<digits>.<digits>##` — a `Double#` payload: the EXACT value its digits
+    /// spell, plus the source text (the same shape as [`Tok::FractionalLit`]).
+    ///
+    /// The payload stays exact here; converting it to an `f64` is the primitive
+    /// constructor's job, not the lexer's.
+    DoubleHash(BigRational, String),
     /// Identifier / keyword (`sin`, `min`, `process`, user names).
     Ident(String),
     /// String literal, e.g. `"cutoff"`.
@@ -621,6 +634,54 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             }
             let text = &src[start..i];
             let span = Span::new(start, i);
+            // `<digits>#` and `<digits>.<digits>##` are PRIMITIVE payloads, not
+            // values of a boxed numeric type. `##` is a double's spelling and
+            // `#` an integer's; neither is whitespace-tolerant in GHC, so a
+            // lexer must not invent that tolerance either.
+            let hash_count = bytes[i..].iter().take_while(|b| **b == b'#').count();
+            if hash_count >= 1 {
+                let suffix = if hash_count >= 2 { 2 } else { 1 };
+                if suffix == 1 {
+                    let v: BigInt = text.parse().map_err(|_| CompileError::Lex {
+                        msg: format!("invalid int literal `{text}`"),
+                        span,
+                    })?;
+                    if num_traits::ToPrimitive::to_i64(&v).is_none() {
+                        return Err(CompileError::Lex {
+                            msg: format!(
+                                "`Int#` literal `{text}#` is outside the 64-bit range of `Int#`"
+                            ),
+                            span: Span::new(start, i + 1),
+                        });
+                    }
+                    i += 1;
+                    out.push(Token {
+                        tok: Tok::IntHash(v),
+                        span: Span::new(start, i),
+                    });
+                } else {
+                    // `##` spells a `Double#`. On an integer it is not a value of
+                    // any type: the double form needs a fractional payload.
+                    if !is_float {
+                        return Err(CompileError::Lex {
+                            msg: format!(
+                                "`Double#` literal `{text}##` needs a fractional payload (`2.5##`)"
+                            ),
+                            span: Span::new(start, i + 2),
+                        });
+                    }
+                    let v = decimal_rational(text).ok_or_else(|| CompileError::Lex {
+                        msg: format!("invalid float literal `{text}`"),
+                        span,
+                    })?;
+                    i += 2;
+                    out.push(Token {
+                        tok: Tok::DoubleHash(v, text.to_string()),
+                        span: Span::new(start, i),
+                    });
+                }
+                continue;
+            }
             if i < bytes.len() && bytes[i] == b'i' {
                 i += 1;
                 let span = Span::new(start, i);
@@ -655,6 +716,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
         }
         if is_ident_start(c) {
             while i < bytes.len() && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            // A primitive type name (`Int#`, `ByteArray#`, `Double#`) ends in ONE
+            // `#`. Interior `#` stays illegal — only the trailing form is a name,
+            // and a second `#` would belong to a literal, not an identifier.
+            if i < bytes.len() && bytes[i] == b'#' && !bytes[i + 1..].starts_with(b"#") {
                 i += 1;
             }
             let text = &src[start..i];
