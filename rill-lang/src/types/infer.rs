@@ -255,6 +255,9 @@ struct Ctx {
     /// the schemes of the definitions it calls. Literal typing is therefore
     /// recorded ONLY in that pass; see [`Ctx::literal_vars`].
     final_pass: bool,
+    /// Residuals whose class variable is still open when a TOP-LEVEL group
+    /// closes. Stage 3 runs on them once, after every group is typed.
+    deferred_defaults: Vec<Residual>,
 }
 
 /// One undischarged class constraint (see [`Ctx::residual`]).
@@ -3355,6 +3358,7 @@ pub fn infer_program_with_entry(
             value_tys: HashMap::new(),
             entry_name: String::new(),
             final_pass: false,
+            deferred_defaults: Vec::new(),
         };
         // The PRELUDE is compiler-owned: its signatures were validated at
         // load (`register_prelude`), so the user-facing §4.1.3 context check
@@ -3515,6 +3519,7 @@ pub fn infer_program_with_entry(
         value_tys: HashMap::new(),
         entry_name: String::new(),
         final_pass: false,
+        deferred_defaults: Vec::new(),
     };
 
     // Prelude value definitions were already typed above (against the builtin
@@ -3552,8 +3557,19 @@ pub fn infer_program_with_entry(
         .filter(|d| !d.is_decl())
         .map(|d| d.name().to_string())
         .collect();
+    // Every top-level group is typed, so the module is complete: this is where
+    // §4.5.5 Rule 2's defaulting belongs. The deferred demands rejoin the store
+    // first, so a variable pinned by a LATER group is discharged (not defaulted)
+    // exactly as if there had been one group.
+    let deferred = std::mem::take(&mut ctx.deferred_defaults);
+    ctx.residual.extend(deferred);
     discharge_residuals(&mut ctx)?;
     default_residuals(&mut ctx, &top_names, None)?;
+    discharge_residuals(&mut ctx)?;
+    // Defaulting happened AFTER every group built its schemes, so the stored
+    // types still carry the variables it has now solved. Re-resolve them all —
+    // the per-group refresh cannot, because this pass runs later.
+    refresh_group_schemes(&mut ctx, &user_defs);
 
     // Validate instance method bodies even when the instance is never called:
     // each body must infer to a single value channel with its parameter bound
@@ -4364,7 +4380,21 @@ fn infer_def_group_inner(
     // stage 3 defaults the inner `b` to `Integer`, and `Num (List Integer)` has
     // no instance. Discharging after defaulting (not only before it) is the
     // order the two stages are separated to make possible.
-    default_residuals(ctx, &group_names, deferred_position)?;
+    // Report §4.5.5 Rule 2: defaulting happens "when type inference for an
+    // entire module is complete", NOT when a group closes. With one
+    // module-wide group the two were the same thing; with §4.5.1's dependency
+    // groups they are not, and defaulting early commits a variable a LATER
+    // group could still settle (`bare = 1` then `bare + 1.5` must be `Double`).
+    //
+    // A NESTED group (`let`/`where`) still settles in place: its variables are
+    // only visible inside it, and leaving them open would leak a variable into
+    // the enclosing group's schemes.
+    if ctx.nested_group_depth == 0 {
+        ctx.deferred_defaults
+            .extend(std::mem::take(&mut ctx.residual));
+    } else {
+        default_residuals(ctx, &group_names, deferred_position)?;
+    }
     discharge_residuals(ctx)?;
     // Stage 3 solved variables the schemes above were built from, so re-resolve
     // them: a scheme that kept a pre-defaulting variable would leave `1 + 2`'s
@@ -10465,6 +10495,7 @@ mod tests {
             value_tys: HashMap::new(),
             entry_name: String::new(),
             final_pass: false,
+            deferred_defaults: Vec::new(),
         };
         let (ty, constraints) = ctx.instantiate_with_constraints(&scheme);
         assert_eq!(constraints.len(), 1, "the context travels with the type");
@@ -10726,6 +10757,7 @@ mod tests {
                 value_tys: HashMap::new(),
                 entry_name: String::new(),
                 final_pass: false,
+                deferred_defaults: Vec::new(),
             };
             let def = &prog.defs[0];
             let body = infer_def_body(&mut ctx, def).unwrap();
