@@ -3,7 +3,6 @@
 use crate::error::{CompileError, Span};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::ToPrimitive;
 
 /// A lexical token kind.
 #[derive(Debug, Clone, PartialEq)]

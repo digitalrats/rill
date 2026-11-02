@@ -53,3 +53,19 @@ fn a_primitive_is_opaque_so_program_text_cannot_construct_one() {
         "an `Int` must not satisfy an `Int#` parameter: {err}"
     );
 }
+
+#[test]
+fn the_constructor_choice_rule_is_pinned_on_both_sides_of_the_boundary() {
+    // GHC 9.10.3 (design §1.2): 2^63-1 -> IS, 2^63 -> IP, -2^63 -> IS,
+    // -2^63-1 -> IN. `-2^63` is the row that catches a bit-count rule: its
+    // magnitude needs 64 bits, yet it fits `Int#` as two's complement.
+    let src = r#"
+main = do {
+  write (Just (show_int (integerTag 9223372036854775807))) stdout; write (Just ",") stdout;
+  write (Just (show_int (integerTag 9223372036854775808))) stdout; write (Just ",") stdout;
+  write (Just (show_int (integerTag (-9223372036854775808)))) stdout; write (Just ",") stdout;
+  write (Just (show_int (integerTag (-9223372036854775809)))) stdout; write (Just ",") stdout;
+  write (Just (show_int (integerTag 0))) stdout; return () };
+"#;
+    assert_eq!(run(src), "0,1,0,2,0");
+}

@@ -405,6 +405,15 @@ pub const RATIO_PERCENT_PRIMITIVE: &str = "__ratio_percent";
 /// It is internal to the PRELUDE and is not part of the language's surface.
 pub const GCD_PRIMITIVE: &str = "__gcd";
 
+/// The literal-constructor choice (`__integer_tag n`): 0 when `n` fits `Int#`
+/// (so a literal would be `IS`), 1 when it is positive and too large (`IP`),
+/// 2 when it is negative and too small (`IN`).
+///
+/// Measured against GHC 9.10.3 (design 2026-11-02 §1.2): the boundary is
+/// exactly `i64`'s range — `-2^63` (whose magnitude needs 64 bits) is still
+/// `IS` — so the predicate is "fits `i64`", not "magnitude below 64 bits".
+pub const INTEGER_TAG_PRIMITIVE: &str = "__integer_tag";
+
 /// A value instruction. Runs in the value-track phase of the program's single
 /// execution (the entry fragment body), operating on value registers and the
 /// fixed arena.
@@ -453,6 +462,19 @@ pub enum ValueInstr {
         dst: usize,
         /// The value. Boxed: an `Integer` payload is wider than a register.
         value: Box<BigInt>,
+    },
+    /// Which literal constructor an `Integer`'s magnitude maps to: 0 = fits
+    /// `Int#` (would be `IS`), 1 = positive beyond it (`IP`), 2 = negative
+    /// beyond it (`IN`).
+    ///
+    /// A kernel result, not a constructor: the choice is a function of the
+    /// VALUE, so it has no type variable and consults no instance. It is how
+    /// step 1 pins the boundary before any constructor exists.
+    ValueIntegerTag {
+        /// Destination value register.
+        dst: usize,
+        /// The `Integer` register whose magnitude is classified.
+        src: usize,
     },
     /// Create a `Double` value.
     ValueConstDouble {

@@ -1517,6 +1517,30 @@ impl<'a> Lowerer<'a> {
         Ok((dst, ret))
     }
 
+    /// Lower `__integer_tag n` — the literal-constructor choice.
+    ///
+    /// `n` is an `Integer`, and the result is the `Int` tag 0/1/2 (design
+    /// 2026-11-02 §1.2). The operand is lowered at `Integer` because the kernel
+    /// has no class variable: it is a function of the VALUE, so there is no
+    /// instance to select and no position to guess.
+    fn lower_integer_tag_kernel(
+        &mut self,
+        call_args: &[Expr],
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let name = crate::ast::Kernel::IntegerTag.spelling();
+        if call_args.len() != 1 {
+            return Err(CompileError::Type {
+                msg: format!("`{name}` expects 1 argument, got {}", call_args.len()),
+                span,
+            });
+        }
+        let (src, _) = self.lower_value_expected(&call_args[0], Some(&ValueTy::Integer))?;
+        let dst = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueIntegerTag { dst, src });
+        Ok((dst, ValueTy::Int))
+    }
+
     /// Lower `e` as a LAZY argument: in complete mode, wrap it in a
     /// [`ValueInstr::ValueLazy`] thunk (a fragment computing `e` capturing its
     /// free variables), so the value is NOT forced at the call site — it is
@@ -2237,6 +2261,7 @@ impl<'a> Lowerer<'a> {
                 crate::ast::Kernel::RatioPercent | crate::ast::Kernel::Gcd => {
                     self.lower_integer_kernel(*kernel, call_args, *span)
                 }
+                crate::ast::Kernel::IntegerTag => self.lower_integer_tag_kernel(call_args, *span),
             },
             Expr::Apply {
                 name,
@@ -2255,6 +2280,9 @@ impl<'a> Lowerer<'a> {
                         }
                         crate::ast::Kernel::RatioPercent | crate::ast::Kernel::Gcd => {
                             self.lower_integer_kernel(kernel, call_args, *span)
+                        }
+                        crate::ast::Kernel::IntegerTag => {
+                            self.lower_integer_tag_kernel(call_args, *span)
                         }
                     };
                 }

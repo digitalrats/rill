@@ -1326,6 +1326,12 @@ data STState;
 data Int#;
 data ByteArray#;
 data Double#;
+
+--  Which constructor a literal's value maps to: 0 = fits `Int#` (will be `IS`),
+--  1 = positive beyond `Int#` (`IP`), 2 = negative beyond `Int#` (`IN`). It is a
+--  FUNCTION over the existing `Integer`, not a class method: the choice depends
+--  on the value, never on a type variable.
+integerTag n :: Integer -> Int = __integer_tag n;
 -- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
 -- keeps it from escaping its `runST` region.
 data STRef s a;

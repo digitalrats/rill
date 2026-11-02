@@ -7632,6 +7632,25 @@ fn infer_kernel(
             };
             Ok(ArrowTy::value_channel(ret))
         }
+        // `__integer_tag n` — which literal constructor a value maps to. A plain
+        // `Integer -> Int` function: the answer depends on the VALUE, so there is
+        // no class variable and no residual (design 2026-11-02 §2.3).
+        crate::ast::Kernel::IntegerTag => {
+            if args.len() != 1 {
+                return Err(CompileError::Type {
+                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
+                    span,
+                });
+            }
+            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
+            unify_value(&operand, &ValueTy::Integer, &mut ctx.subst, args[0].span()).map_err(
+                |e| CompileError::Type {
+                    msg: format!("`{name}` expects an `Integer` argument: {e}"),
+                    span: args[0].span(),
+                },
+            )?;
+            Ok(ArrowTy::value_channel(ValueTy::Int))
+        }
     }
 }
 

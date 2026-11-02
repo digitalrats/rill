@@ -362,6 +362,14 @@ pub enum Kernel {
     RatioPercent,
     /// Arbitrary-precision integer gcd (`__gcd a b`).
     Gcd,
+    /// Which literal constructor a value's magnitude maps to
+    /// (`__integer_tag n`): 0 = fits `Int#`, 1 = positive beyond `Int#`,
+    /// 2 = negative beyond `Int#`.
+    ///
+    /// This is the ONE definition of the `IS`/`IP`/`IN` boundary (design
+    /// 2026-11-02 §1.2). It is a function of the VALUE, never of a type
+    /// variable, which is why it is a kernel rather than a class method.
+    IntegerTag,
 }
 
 impl Kernel {
@@ -375,6 +383,7 @@ impl Kernel {
             Kernel::Fault => crate::ir::VALUE_FAULT_PRIMITIVE,
             Kernel::RatioPercent => crate::ir::RATIO_PERCENT_PRIMITIVE,
             Kernel::Gcd => crate::ir::GCD_PRIMITIVE,
+            Kernel::IntegerTag => crate::ir::INTEGER_TAG_PRIMITIVE,
         }
     }
 
@@ -388,6 +397,7 @@ impl Kernel {
             crate::ir::VALUE_FAULT_PRIMITIVE => Some(Kernel::Fault),
             crate::ir::RATIO_PERCENT_PRIMITIVE => Some(Kernel::RatioPercent),
             crate::ir::GCD_PRIMITIVE => Some(Kernel::Gcd),
+            crate::ir::INTEGER_TAG_PRIMITIVE => Some(Kernel::IntegerTag),
             _ => None,
         }
     }

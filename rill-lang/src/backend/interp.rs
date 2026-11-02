@@ -1804,6 +1804,33 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             world.value_regs[*dst + base] =
                 alloc_owned(ir, world, Value::Integer((**value).clone()));
         }
+        ValueInstr::ValueIntegerTag { dst, src } => {
+            // The boundary is "fits `Int#`", NOT "magnitude below 64 bits":
+            // measured, `-2^63` is `IS` although its magnitude needs 64 bits,
+            // and `BigInt::to_i64()` is exactly that predicate.
+            let tag = match world
+                .value_regs
+                .get(*src + base)
+                .copied()
+                .flatten()
+                .and_then(|r| forced_bigint(ir, world, r, drops))
+            {
+                Some(big) => {
+                    if big.to_i64().is_some() {
+                        0
+                    } else if big.sign() == num_bigint::Sign::Minus {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                // A non-integer operand cannot be classified; the type checker
+                // rejects it before lowering, so this is the hand-written-IR
+                // guard rather than a program path.
+                None => 0,
+            };
+            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(tag));
+        }
         ValueInstr::ValueConstDouble { dst, value } => {
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(*value));
         }
