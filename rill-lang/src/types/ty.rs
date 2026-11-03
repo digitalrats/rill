@@ -3062,9 +3062,19 @@ impl TypeEnv {
             }
         };
         match &instance.head {
-            crate::ast::TypeExpr::TName(n) => self
-                .vty_of_name(n)
-                .unwrap_or(ValueTy::Con(n.clone(), vec![])),
+            // A BARE constructor head (`instance Monoid List`) means "for every
+            // `List a`": its KIND says so (`List :: * -> *`), which is the one
+            // distinction needed — `Double :: *` is not quantified, `List` is.
+            // Give each parameter a fresh variable.
+            crate::ast::TypeExpr::TName(n) => match self.type_ctor_arity(n) {
+                Some(k) if k > 0 => {
+                    let args: Vec<ValueTy> = (0..k).map(|_| fresh()).collect();
+                    self.ctor_application(n, args)
+                }
+                _ => self
+                    .vty_of_name(n)
+                    .unwrap_or(ValueTy::Con(n.clone(), vec![])),
+            },
             crate::ast::TypeExpr::TApp(head, args) => {
                 let resolved: Vec<ValueTy> =
                     args.iter().filter_map(|a| arg_vty(a, &bound)).collect();
