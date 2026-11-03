@@ -383,6 +383,11 @@ pub enum Kernel {
     UnboxDouble,
     /// `Double#` -> `Double`.
     BoxDouble,
+    /// The byte container itself (`__integer_to_bytes`): the magnitude as
+    /// big-endian bytes, zero-padded to whole 8-byte limbs.
+    IntegerToBytes,
+    /// The inverse (`__integer_from_bytes`): those bytes back to the exact value.
+    IntegerFromBytes,
 }
 
 impl Kernel {
@@ -402,6 +407,8 @@ impl Kernel {
             Kernel::BoxInt => crate::ir::BOX_INT_PRIMITIVE,
             Kernel::UnboxDouble => crate::ir::UNBOX_DOUBLE_PRIMITIVE,
             Kernel::BoxDouble => crate::ir::BOX_DOUBLE_PRIMITIVE,
+            Kernel::IntegerToBytes => crate::ir::INTEGER_TO_BYTES_PRIMITIVE,
+            Kernel::IntegerFromBytes => crate::ir::INTEGER_FROM_BYTES_PRIMITIVE,
         }
     }
 
@@ -421,6 +428,8 @@ impl Kernel {
             crate::ir::BOX_INT_PRIMITIVE => Some(Kernel::BoxInt),
             crate::ir::UNBOX_DOUBLE_PRIMITIVE => Some(Kernel::UnboxDouble),
             crate::ir::BOX_DOUBLE_PRIMITIVE => Some(Kernel::BoxDouble),
+            crate::ir::INTEGER_TO_BYTES_PRIMITIVE => Some(Kernel::IntegerToBytes),
+            crate::ir::INTEGER_FROM_BYTES_PRIMITIVE => Some(Kernel::IntegerFromBytes),
             _ => None,
         }
     }

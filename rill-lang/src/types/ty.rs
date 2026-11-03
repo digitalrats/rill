@@ -1344,6 +1344,12 @@ unboxInt n :: Int -> Int# = __unbox_int n;
 boxInt w :: Int# -> Int = __box_int w;
 unboxDouble n :: Double -> Double# = __unbox_double n;
 boxDouble w :: Double# -> Double = __box_double w;
+
+--  The byte container's two directions: the magnitude as big-endian bytes over
+--  whole 8-byte limbs, and back. `BigInt` owns both sides, so the round trip is
+--  exact by construction (design §2.6).
+integerToBytes n :: Integer -> ByteArray# = __integer_to_bytes n;
+integerFromBytes b :: ByteArray# -> Integer = __integer_from_bytes b;
 -- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
 -- keeps it from escaping its `runST` region.
 data STRef s a;

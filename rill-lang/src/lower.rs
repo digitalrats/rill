@@ -209,6 +209,12 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
         i,
         ValueInstr::ValueConstInt { .. }
             | ValueInstr::ValueConstInteger { .. }
+            // The two classification kernels each allocate their `Int` result, so
+            // the arena is provisioned for them: omitting them left the capacity
+            // 8 raw slots short per call (32 after the safety multiplier), which
+            // the arena-exhaustion path turns into a hard error.
+            | ValueInstr::ValueIntegerTag { .. }
+            | ValueInstr::ValueIntegerMagnitudeBytes { .. }
             | ValueInstr::ValueConstDouble { .. }
             | ValueInstr::ValueAdd { .. }
             | ValueInstr::ValueSub { .. }
@@ -1580,6 +1586,38 @@ impl<'a> Lowerer<'a> {
         Ok((dst, result_ty))
     }
 
+    /// Lower the byte container's two directions (`__integer_to_bytes`,
+    /// `__integer_from_bytes`).
+    ///
+    /// The container holds the magnitude and no arithmetic, so the encode/decode
+    /// pair is the only bridge and `BigInt` owns both sides (design §2.6).
+    fn lower_byte_container(
+        &mut self,
+        kernel: crate::ast::Kernel,
+        call_args: &[Expr],
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let name = kernel.spelling();
+        if call_args.len() != 1 {
+            return Err(CompileError::Type {
+                msg: format!("`{name}` expects 1 argument, got {}", call_args.len()),
+                span,
+            });
+        }
+        let byte_array = || ValueTy::Con("ByteArray#".into(), vec![]);
+        if kernel == crate::ast::Kernel::IntegerToBytes {
+            let (src, _) = self.lower_value_expected(&call_args[0], Some(&ValueTy::Integer))?;
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueIntegerToBytes { dst, src });
+            Ok((dst, byte_array()))
+        } else {
+            let (src, _) = self.lower_value_expected(&call_args[0], Some(&byte_array()))?;
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueIntegerFromBytes { dst, src });
+            Ok((dst, ValueTy::Integer))
+        }
+    }
+
     /// Lower `e` as a LAZY argument: in complete mode, wrap it in a
     /// [`ValueInstr::ValueLazy`] thunk (a fragment computing `e` capturing its
     /// free variables), so the value is NOT forced at the call site — it is
@@ -2309,6 +2347,9 @@ impl<'a> Lowerer<'a> {
                 | crate::ast::Kernel::BoxDouble => {
                     self.lower_primitive_convert(*kernel, call_args, *span)
                 }
+                crate::ast::Kernel::IntegerToBytes | crate::ast::Kernel::IntegerFromBytes => {
+                    self.lower_byte_container(*kernel, call_args, *span)
+                }
             },
             Expr::Apply {
                 name,
@@ -2337,6 +2378,10 @@ impl<'a> Lowerer<'a> {
                         | crate::ast::Kernel::UnboxDouble
                         | crate::ast::Kernel::BoxDouble => {
                             self.lower_primitive_convert(kernel, call_args, *span)
+                        }
+                        crate::ast::Kernel::IntegerToBytes
+                        | crate::ast::Kernel::IntegerFromBytes => {
+                            self.lower_byte_container(kernel, call_args, *span)
                         }
                     };
                 }

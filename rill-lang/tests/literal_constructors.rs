@@ -14,6 +14,20 @@ fn run(src: &str) -> String {
     prog.stdout().concat()
 }
 
+/// Compile and RUN `src` expecting a FAILURE, returning its detail.
+fn run_err(src: &str) -> String {
+    match compile::<f32, 256>(src, ForeignRegistry::new()) {
+        Ok(mut prog) => match prog.run() {
+            Ok(()) => panic!(
+                "must fault, not run to completion:\n{src}\n{}",
+                prog.stdout().concat()
+            ),
+            Err(e) => e.to_string(),
+        },
+        Err(e) => e.to_string(),
+    }
+}
+
 /// Compile `src` expecting a FAILURE, returning its detail.
 fn check(src: &str) -> Result<(), String> {
     compile::<f32, 256>(src, ForeignRegistry::new())
@@ -134,13 +148,21 @@ fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
         run("main = do { write (Just (show_integer (fromInteger (5 :: Integer)))) stdout; return () };"),
         "5"
     );
-    // The sum needs ONE annotation reaching both operands: without it the second
-    // `fromInteger` has no concrete expectation, which is the same defect in its
-    // other spelling (measured: `expected type unknown`). GHC answers 11 either
-    // way.
+    // An annotation OUTSIDE the sum works, because it reaches both operands.
     assert_eq!(
         run("main = do { write (Just (show_integer ((fromInteger 5 :: Integer) + (fromInteger 6 :: Integer)))) stdout; return () };"),
         "11"
+    );
+    // The SAME sum without that annotation is REJECTED, which is the same defect
+    // in its other spelling (OD-61). Pinned as a rejection, not silently avoided:
+    // step 2 must turn this into `11`.
+    let err = check(
+        "main = do { write (Just (show_integer (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("fromInteger") && err.contains("Num"),
+        "the unannotated sum must fail at the transformer, got: {err}"
     );
     // ... and it ABORTS at an unknown expectation, where GHC answers 1. Step 2
     // replaces the method-site abort with a residual (spec §1.6); this assertion
@@ -172,5 +194,79 @@ fn step_one_added_primitives_and_changed_no_existing_behaviour() {
     assert_eq!(
         run("main = do { write (Just (show_int (integerTag 123456789012345678901234567890))) stdout; write (Just \",\") stdout; write (Just (show_int (integerMagnitudeBytes 123456789012345678901234567890))) stdout; return () };"),
         "1,16"
+    );
+}
+
+#[test]
+fn a_repeated_operand_survives_the_primitive_conversion() {
+    // `src` in a box/unbox is the register of an ARBITRARY expression — for a
+    // `Ref` that is the VARIABLE's own register, which a second use still needs.
+    // A conversion that MOVED it left the variable empty: measured, this program
+    // faulted with `value-track resource exhausted`.
+    //
+    // The reserved spellings are used deliberately: the `boxInt`/`unboxInt`
+    // prelude wrappers add a definition of their own, and its inlining re-copies
+    // the value, so only the direct kernels expose the register-level rule.
+    assert_eq!(
+        run("g :: Int -> String;\ng x = concat_string (show_int (__box_int (__unbox_int x))) (show_int (__box_int (__unbox_int x)));\nmain = do { write (Just (g 7)) stdout; return () };"),
+        "77"
+    );
+    // A value read once through the primitive and once directly.
+    assert_eq!(
+        run("g :: Int -> String;\ng x = concat_string (show_int (__box_int (__unbox_int x))) (show_int x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        "77"
+    );
+    // A primitive-typed parameter used twice.
+    assert_eq!(
+        run("g :: Int# -> String;\ng w = concat_string (show_int (__box_int w)) (show_int (__box_int w));\nmain = do { write (Just (g (__unbox_int 7))) stdout; return () };"),
+        "77"
+    );
+}
+
+#[test]
+fn a_non_integer_operand_is_a_fault_not_a_tag() {
+    // A classifier that answered 0 would make `True`, `"hi"`, `1.5` and bottom
+    // indistinguishable from a real `42` (tag 0 = "fits Int#"). The argument
+    // check is defeated today for non-literal operands (OD-63), so the runtime
+    // must not quietly produce a value.
+    for (decl, var, src_ty) in [
+        ("b :: Bool;\nb = True;", "b", "Bool"),
+        ("d :: Double;\nd = 1.5;", "d", "Double"),
+    ] {
+        let err = run_err(&format!(
+            "{decl}\nmain = do {{ write (Just (show_int (integerTag {var}))) stdout; return () }};"
+        ));
+        assert!(
+            err.contains("integerTag") && err.contains("Integer operand"),
+            "a `{src_ty}` operand must fault by name: {err}"
+        );
+    }
+    // A divergent `Integer` is bottom, not tag 0.
+    let err = run_err("a :: Integer;\na = a;\nmain = do { write (Just (show_int (integerTag a))) stdout; return () };");
+    assert!(
+        err.contains("integerTag"),
+        "bottom must not be classified as a tag: {err}"
+    );
+}
+
+#[test]
+fn the_byte_container_round_trip_is_exact_at_every_width() {
+    // Spec §8: `BigInt -> ByteArray# -> BigInt` is the identity. The rows are the
+    // boundary values plus a 30-digit one, so a truncating or minimal-bytes
+    // encode shows up as a wrong VALUE, not merely a wrong length.
+    let src = r#"
+check :: Integer -> Integer
+check n = integerFromBytes (integerToBytes n)
+main = do {
+  write (Just (show_integer (check 0))) stdout; write (Just ",") stdout;
+  write (Just (show_integer (check 1))) stdout; write (Just ",") stdout;
+  write (Just (show_integer (check 9223372036854775807))) stdout; write (Just ",") stdout;
+  write (Just (show_integer (check 9223372036854775808))) stdout; write (Just ",") stdout;
+  write (Just (show_integer (check 18446744073709551616))) stdout; write (Just ",") stdout;
+  write (Just (show_integer (check 123456789012345678901234567890))) stdout; return () };
+"#;
+    assert_eq!(
+        run(src),
+        "0,1,9223372036854775807,9223372036854775808,18446744073709551616,123456789012345678901234567890"
     );
 }

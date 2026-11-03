@@ -884,6 +884,7 @@ fn kind_rank(v: &Value) -> i8 {
         Int(_) => 1,
         Double(_) => 2,
         String(_) => 3,
+        Bytes(_) => 3,
         Record(_) => 4,
         Sum(..) => 5,
         Newtype(_) => 6,
@@ -1808,7 +1809,11 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // The boundary is "fits `Int#`", NOT "magnitude below 64 bits":
             // measured, `-2^63` is `IS` although its magnitude needs 64 bits,
             // and `BigInt::to_i64()` is exactly that predicate.
-            let tag = match world
+            // A non-integer operand is a FAULT, never a tag: swallowing it as `0`
+            // would make `True`, `"hi"`, `1.5` and bottom all classify as "fits
+            // Int#", i.e. exactly the value a real `42` has (the argument check
+            // is defeated today for anything that is not a bare literal — OD-63).
+            match world
                 .value_regs
                 .get(*src + base)
                 .copied()
@@ -1816,49 +1821,107 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 .and_then(|r| forced_bigint(ir, world, r, drops))
             {
                 Some(big) => {
-                    if big.to_i64().is_some() {
+                    let tag = if big.to_i64().is_some() {
                         0
                     } else if big.sign() == num_bigint::Sign::Minus {
                         2
                     } else {
                         1
-                    }
+                    };
+                    world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(tag));
                 }
-                // A non-integer operand cannot be classified; the type checker
-                // rejects it before lowering, so this is the hand-written-IR
-                // guard rather than a program path.
-                None => 0,
-            };
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(tag));
+                None => latch_fault(ir, world, "`integerTag` needs an Integer operand"),
+            }
         }
         ValueInstr::ValueIntegerMagnitudeBytes { dst, src } => {
             // Whole 8-byte limbs, never a minimal byte string: `BigInt::bits()`
             // is the magnitude's bit length, and GHC's `IP` rounds it up to the
             // word boundary (measured: 2^64 -> 16, not 9).
-            let bytes = match world
+            match world
                 .value_regs
                 .get(*src + base)
                 .copied()
                 .flatten()
                 .and_then(|r| forced_bigint(ir, world, r, drops))
             {
-                Some(big) => big.bits().div_ceil(64) * 8,
-                None => 0,
-            };
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(bytes as i64));
+                Some(big) => {
+                    let bytes = big.bits().div_ceil(64) * 8;
+                    world.value_regs[*dst + base] =
+                        alloc_owned(ir, world, Value::Int(bytes as i64));
+                }
+                None => latch_fault(
+                    ir,
+                    world,
+                    "`integerMagnitudeBytes` needs an Integer operand",
+                ),
+            }
         }
         ValueInstr::ValuePrimitiveConvert { dst, src } => {
             // The payload is one machine word under two static types (GHC's
-            // `Int = I# Int#`), so the "conversion" is a MOVE, not a copy — and
-            // it moves ownership exactly like `ValueMove`. A copy would leave two
-            // registers owning one arena ref, and the first drop would free the
-            // value the other still points at (measured: `boxInt (unboxInt n)`
-            // faulted with a corrupted register).
+            // `Int = I# Int#`), so the register is COPIED, not moved: `src` is the
+            // register of an arbitrary expression, and for a `Ref` that is the
+            // VARIABLE's own register, which a second use still needs. Measured:
+            // a move made `g x = f (__box_int (__unbox_int x)) (__box_int
+            // (__unbox_int x))` fault with `value-track resource exhausted`, while
+            // a copy answers correctly (the fragment's scratch slice drops the
+            // original, and `arena.copy` bumps the RC).
             if *dst != *src {
                 if let Some(old) = world.value_regs[*dst + base].take() {
                     drops.push(old);
                 }
-                world.value_regs[*dst + base] = world.value_regs[*src + base].take();
+                world.value_regs[*dst + base] = world
+                    .value_regs
+                    .get(*src + base)
+                    .copied()
+                    .flatten()
+                    .and_then(|r| copy_owned(ir, world, r));
+            }
+        }
+        ValueInstr::ValueIntegerToBytes { dst, src } => {
+            // The bytes ARE the magnitude, big-endian over whole 8-byte limbs.
+            // Nothing but an `Integer` has a magnitude, so a non-integer faults
+            // rather than encoding an empty container.
+            match world
+                .value_regs
+                .get(*src + base)
+                .copied()
+                .flatten()
+                .and_then(|r| forced_bigint(ir, world, r, drops))
+            {
+                Some(big) => {
+                    let mut bytes = big.magnitude().to_bytes_be();
+                    while bytes.len() % 8 != 0 {
+                        bytes.insert(0, 0);
+                    }
+                    world.value_regs[*dst + base] =
+                        alloc_owned(ir, world, Value::Bytes(Box::new(bytes)));
+                }
+                None => latch_fault(ir, world, "`integerToBytes` needs an Integer operand"),
+            }
+        }
+        ValueInstr::ValueIntegerFromBytes { dst, src } => {
+            // Decoding is `BigInt`'s: the container holds no arithmetic of its
+            // own, so the round trip is exact by construction.
+            // Force first: the operand may be a thunk producing the container,
+            // exactly like every other kernel's operand.
+            let decoded = world
+                .value_regs
+                .get(*src + base)
+                .copied()
+                .flatten()
+                .and_then(|r| {
+                    let forced = force(ir, world, r, drops);
+                    match world.arena.get(forced) {
+                        Some(Value::Bytes(b)) => Some(b.to_vec()),
+                        _ => None,
+                    }
+                })
+                .map(|bytes| BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes));
+            match decoded {
+                Some(v) => {
+                    world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Integer(v));
+                }
+                None => latch_fault(ir, world, "`integerFromBytes` needs a `ByteArray#` operand"),
             }
         }
         ValueInstr::ValueConstDouble { dst, value } => {

@@ -7654,6 +7654,38 @@ fn infer_kernel(
         // The four primitive conversions. Each is exactly one arrow, so there is
         // no type variable to solve: the boxed leaf and the opaque primitive are
         // different types and the conversion is the only bridge (design §2.3).
+        // The byte container's two directions. `Integer -> ByteArray#` and
+        // `ByteArray# -> Integer`: a fixed one-arrow type each, so there is no
+        // class variable and no position to guess (design §2.6).
+        crate::ast::Kernel::IntegerToBytes | crate::ast::Kernel::IntegerFromBytes => {
+            let (from, to, what) = if kernel == crate::ast::Kernel::IntegerToBytes {
+                (
+                    ValueTy::Integer,
+                    ValueTy::Con("ByteArray#".into(), vec![]),
+                    "an `Integer`",
+                )
+            } else {
+                (
+                    ValueTy::Con("ByteArray#".into(), vec![]),
+                    ValueTy::Integer,
+                    "a `ByteArray#`",
+                )
+            };
+            if args.len() != 1 {
+                return Err(CompileError::Type {
+                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
+                    span,
+                });
+            }
+            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
+            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
+                CompileError::Type {
+                    msg: format!("`{name}` expects {what} argument: {e}"),
+                    span: args[0].span(),
+                }
+            })?;
+            Ok(ArrowTy::value_channel(to))
+        }
         crate::ast::Kernel::UnboxInt | crate::ast::Kernel::BoxInt => {
             let (from, to, what) = if kernel == crate::ast::Kernel::UnboxInt {
                 (ValueTy::Int, ValueTy::Con("Int#".into(), vec![]), "`Int`")

@@ -67,6 +67,8 @@ pub enum ValueKind {
     Set,
     /// First-class immutable array: bounds + flat elements.
     Array,
+    /// A real byte container (the `ByteArray#` payload).
+    Bytes,
     /// The unit value.
     Void,
     /// A first-class signal buffer (see [`Value::Buffer`]).
@@ -266,6 +268,15 @@ pub enum Value {
         /// Flat elements, row-major for multi-dim, in `lo..=hi` order.
         elems: Vec<ArenaRef>,
     },
+    /// A real byte container — the `ByteArray#` payload a literal constructor
+    /// will carry (design 2026-11-02 §2.6).
+    ///
+    /// The bytes ARE the magnitude, big-endian over whole 8-byte limbs, and they
+    /// carry no arithmetic of their own: every operation decodes to `BigInt`
+    /// first, so `ByteArray#` and `Integer` cannot disagree about a magnitude.
+    /// Boxed like [`Value::Rational`]: a `Vec<u8>` is 24 bytes and would push the
+    /// enum past its 48-byte ceiling.
+    Bytes(Box<Vec<u8>>),
     /// The unit value.
     Void,
     /// A first-class signal buffer: an index into the program-level buffer
@@ -330,6 +341,7 @@ impl Value {
             Value::Double(_) => ValueKind::Double,
             Value::Integer(_) => ValueKind::Integer,
             Value::Rational(_) => ValueKind::Rational,
+            Value::Bytes(_) => ValueKind::Bytes,
             Value::String(_) => ValueKind::String,
             Value::Record(_) => ValueKind::Record,
             Value::Sum(_, _) => ValueKind::Sum,

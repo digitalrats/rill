@@ -436,6 +436,15 @@ pub const UNBOX_DOUBLE_PRIMITIVE: &str = "__unbox_double";
 /// `Double#` -> `Double`: the only way out of the opaque primitive.
 pub const BOX_DOUBLE_PRIMITIVE: &str = "__box_double";
 
+/// The magnitude as a real byte container (`__integer_to_bytes`): big-endian,
+/// zero-padded to whole 8-byte limbs, which is the `ByteArray#` payload's shape.
+///
+/// Its MATHEMATICS is `BigInt`'s — the bytes are only ever decoded back into one
+/// — so the two representations of a magnitude cannot drift apart.
+pub const INTEGER_TO_BYTES_PRIMITIVE: &str = "__integer_to_bytes";
+/// The inverse (`__integer_from_bytes`): bytes back to the EXACT value.
+pub const INTEGER_FROM_BYTES_PRIMITIVE: &str = "__integer_from_bytes";
+
 /// A value instruction. Runs in the value-track phase of the program's single
 /// execution (the entry fragment body), operating on value registers and the
 /// fixed arena.
@@ -516,6 +525,20 @@ pub enum ValueInstr {
         /// Destination value register.
         dst: usize,
         /// The operand register.
+        src: usize,
+    },
+    /// `Integer` -> its magnitude as a real byte container.
+    ValueIntegerToBytes {
+        /// Destination value register.
+        dst: usize,
+        /// The `Integer` register whose magnitude is encoded.
+        src: usize,
+    },
+    /// A byte container -> the `Integer` it encodes.
+    ValueIntegerFromBytes {
+        /// Destination value register.
+        dst: usize,
+        /// The `ByteArray#` register decoded.
         src: usize,
     },
     /// Create a `Double` value.
