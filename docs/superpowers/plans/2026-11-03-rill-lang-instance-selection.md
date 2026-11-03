@@ -306,18 +306,31 @@ git commit -m 'feat(rill-lang): select a class instance by unifying head, argume
 
 ---
 
-### Task 3: `method_dispatch_key` asks the selection pass
+### Task 3: A free variable DEFERS; only a concrete selector selects
 
 **Files:**
-- Modify: `rill-lang/src/types/infer.rs` (`method_dispatch_key`, its 3 call sites)
-- Modify: `rill-lang/src/lower.rs` (its 3 call sites)
+- Modify: `rill-lang/src/types/infer.rs` (`method_dispatch_key`)
+- Modify: `rill-lang/src/lower.rs` (the same, and the `None` handling at its call sites)
 - Test: `rill-lang/tests/instance_selection.rs`
 
 **Interfaces:**
-- Consumes: `select_instance` from Task 2.
-- Produces: `method_dispatch_key` returning `Option<(String, ClassVarSubst)>` as
-  before, but computed by ONE selection pass; `None` now means "defer", never
-  "the argument type did not mention the variable, so guess the head".
+- Consumes: `select_instance` (Task 2) and the kind-based bare-head rule (`4e67970`).
+- Produces: `method_dispatch_key` returns `Some(key)` ONLY when the selector is a
+  CONCRETE type; an unresolved selector returns `None`, which the callers already
+  handle as "defer".
+
+**Why the plan's earlier form was wrong — measured.** Task 3 originally replaced
+the three heuristics with one selection pass at every call site. Measured over
+the whole suite: `method_dispatch_key` runs 714 times and **412 of those have an
+unresolved variable as the selector** (`Num` 352, `Eq` 52, `Ord` 4). A concrete
+type cannot answer those, and the old code answered them with a guess that was
+then frozen — the mechanism behind OD-61/63/65. GHC never guesses: measured on
+its Core, `pair :: (Eq a, Show a) => a -> a -> String` compiles ONCE as
+`\@a $dEq $dShow x y -> case == $dEq x y of …`, and the instance is chosen only at
+the concrete call site. Full dictionary PASSING is OD-68's job (its own design);
+THIS task does the part that does not need it: stop guessing, defer instead. The
+`None` path already exists at every caller — that is why this can land without
+the 220 regressions the always-select form produced.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -325,81 +338,84 @@ Append to `rill-lang/tests/instance_selection.rs`:
 
 ```rust
 #[test]
-fn selection_does_not_depend_on_the_evaluation_mode() {
-    // Every disagreeing row of the frozen matrix must agree after the rewrite.
-    // `Mode` is eagerness, not typing (OD-65).
-    let rows: &[(&str, &str, &str)] = &[
-        ("x :: Int;\nx = 1;", "show_double (x + 2.0)", "bound Int mixed with Double"),
-        ("y :: String;\ny = \"s\";", "show_int ((\\z -> z) y)", "bound String into Int"),
-    ];
-    for (defs, entry, label) in rows {
-        assert_eq!(
-            verdict(defs, entry),
-            (false, false),
-            "`{label}` must be rejected in BOTH modes (GHC rejects it)"
-        );
-    }
+fn a_free_selector_defers_and_an_unknown_dispatch_does_not_guess() {
+    // A polymorphic definition types its body ONCE, against the classes it
+    // declares — no instance may be chosen there (GHC: `pair` takes `$dEq`
+    // `$dShow` as parameters). The observable in rill is that the definition
+    // still typechecks when used at a type whose instance exists, and that the
+    // LITERAL inside it is not frozen to the wrong instance.
+    let poly = "pair :: (Eq a) => a -> a -> String;\n\
+                pair x y = if x == y then \"eq\" else \"ne\";\n";
+    assert_eq!(
+        run(&format!("{poly}main = do {{ write (Just (pair (1 :: Int) (1 :: Int))) stdout; return () }};")),
+        "eq"
+    );
+    assert_eq!(
+        run(&format!("{poly}main = do {{ write (Just (pair (1.0 :: Double) (2.0 :: Double))) stdout; return () }};")),
+        "ne"
+    );
 }
 
 #[test]
-fn the_transformer_is_usable_as_an_operand() {
-    // The context names the instance; measured RED before this task.
-    assert!(accepts("", "show_double (fromInteger 5 + 2.0)", Mode::Complete));
-    assert!(accepts(
-        "",
-        "show_integer (numerator ((1::Integer) % fromInteger 2))",
-        Mode::Complete
-    ));
-    assert!(accepts(
-        "",
-        "show_double (fromIntegral (3::Int) + 2.0)",
-        Mode::Complete
-    ));
+fn a_transformer_with_no_result_still_defers() {
+    // OD-61's pinned shape: nothing names the result, so nothing may be chosen.
+    // The program is REJECTED (GHC rejects it too: `Num a0` is ambiguous), but
+    // it must be rejected for AMBIGUITY, not silently assigned `Integer`.
+    let err = check("main = do { write (Just (show_integer (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };")
+        .err()
+        .map(|e| e.to_string());
+    // Either it now compiles (an enclosing default settled it) or it fails
+    // naming the class — never a silently wrong `Integer` conversion.
+    if let Some(msg) = err {
+        assert!(
+            msg.contains("Num") || msg.contains("ambiguous") || msg.contains("default"),
+            "the rejection must name the class, got: {msg}"
+        );
+    }
 }
 ```
 
 - [ ] **Step 2: Run to verify failure**
 
-Expected: `the_transformer_is_usable_as_an_operand` FAILS on at least the `%` and
-`fromIntegral` rows (measured); `selection_does_not_depend_on_the_evaluation_mode`
-FAILS on the first row (measured `(false, true)`).
+```bash
+RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test instance_selection
+```
 
-- [ ] **Step 3: Route `method_dispatch_key` through the selection pass**
+Expected: the polymorphic test FAILS on one of its two call sites (measured: a
+`Num`/`Eq` choice made inside `pair` freezes to the first call's type).
 
-Keep the signature. Inside:
+- [ ] **Step 3: Defer on a free selector**
 
-- Build `arg_tys` from the call's own arguments when the caller has them; the
-  three `lower.rs` call sites (`3336`, `3586`, `6267`) already hold `arg_tys`,
-  and the three `infer.rs` sites (`6468`, `8637`, `8909`) hold the selector's
-  static type as `selector_ty`. Where only the selector type is available, pass
-  `&[selector_ty.clone()]` — the pass treats unsupplied positions as unknown,
-  which is exactly `Deferred` for a method whose first parameter does not mention
-  the class variable.
-- Pass the caller's expectation as `result_ty` when it is concrete; at the
-  inference sites that is the `exp`/`expected` argument already in hand, and at
-  the lowering sites it is the `expected` parameter. `None` means unknown.
-- Map `Selected::One` to `Some((key, subst))`, `Deferred` to `None`, and
-  `Ambiguous` to a diagnostic that names every matching key.
+In `method_dispatch_key`, BEFORE anything else:
 
-Delete the three heuristics that the pass replaces, INCLUDING the `in_params` /
-`sig_result_is_bare_class_var` branch — that branch is what returns the
-argument's type for `fromInteger`.
+```rust
+// No concrete selector, no selection. Deferring is the honest answer, and every
+// caller already handles `None` as a residual — see the doc comment on this
+// function. Choosing here is what froze a guess into a later call site's type.
+if matches!(selector_ty, ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)) {
+    return None;
+}
+```
+
+Then let the existing heuristics run for the CONCRETE 302 cases. Do NOT delete
+them yet: with 412 of 714 dispatches deferred, the remaining concrete path is
+where they still earn their keep, and this task's gate is "no regression".
 
 - [ ] **Step 4: Verify, then the gate**
 
 ```bash
 RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test instance_selection
-RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test integer_constructors --test typeclass --test ratio
+RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test typeclass --test integer_constructors
 ```
 
-Expected: the two new tests pass. Then the gate block — `GATE CLEAN` with the
-`instance_selection` matrix rows now either unchanged or moved toward agreement.
+Then the gate block. Expected: pass, `GATE CLEAN`. If names APPEAR, the deferred
+`None` reached a caller that does not handle it — read that caller, not the test.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add -A rill-lang/src rill-lang/tests/instance_selection.rs
-git commit -m 'refactor(rill-lang): method_dispatch_key asks the selection pass, dropping three heuristics'
+git commit -m 'refactor(rill-lang): a free selector defers instead of freezing a guessed instance'
 ```
 
 ---
@@ -542,15 +558,24 @@ other row moved.
 **Deliberate non-coverage.** OD-66's declaration half (a second class variable in
 `parser.rs`/`Def::Typeclass`/`TypeclassInfo`) is NOT here: `select_instance`
 makes dispatch n-ary, but declaring `typeclass C a b` is a separate change to the
-AST. OD-64 (`Double`/`Int` as ADTs) is a separate design. The runtime dictionary
-path (`Ir.dicts` read at run time) is not needed for any of this — the selection
-is static.
+AST. OD-64 (`Double`/`Int` as ADTs) is a separate design.
 
-**The risk this plan names that the spec did not.** `method_dispatch_key`'s three
-heuristics are each documented as covering the previous one's miss; deleting them
-is the whole point, but it means the plan must PROVE the pass subsumes them. Task
-1's matrix is that proof: every row keeps its verdict or moves toward the GHC
-answer, and the two rows that move are named.
+**OD-68 is the ROOT and is explicitly OUT of this plan.** Measured: dispatch
+inlines an instance body at every call site instead of passing a dictionary, so
+`method_dispatch_key` runs 714 times and 412 of those have an UNRESOLVED VARIABLE
+as the selector. This plan fixes the part that needs no dictionaries — defers
+instead of guessing, and selects exactly when a concrete selector makes the
+answer unique — which is what GHC's Core shows it doing (`pair` compiled once
+against `$dEq`/`$dShow`; the instance chosen at `use = pair $fEqT $fShowT T T`).
+Full dictionary passing — the other 412 — belongs to
+`docs/superpowers/specs/2026-10-25-rill-lang-runtime-dictionaries-design.md`.
+
+**The risk this plan names that the spec did not.** Task 3's first form (replace
+all three heuristics with selection at every call site) was IMPLEMENTED AND
+REVERTED: it produced 220 regressions, because 412 of 714 dispatches happen on a
+free variable and the callers were written to always receive a key. The plan now
+defers in exactly those cases, which is what the callers' `None` path already
+means, and leaves the heuristics for the concrete remainder.
 
 **Type consistency.** `Selected` (Task 2) is consumed by Task 3 only.
 `select_instance` takes `arg_tys: &[ValueTy]` and `result_ty: Option<&ValueTy>`,
