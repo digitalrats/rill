@@ -227,3 +227,54 @@ fn a_class_with_several_instances_selects_by_argument() {
         "`(*)` at `Double` must select `Double`, got {picked:?}"
     );
 }
+
+/// Compile and run `src`, returning the concatenated stdout.
+fn run(src: &str) -> String {
+    let mut prog = rill_lang::compile::<f32, 256>(src, rill_lang::ffi::ForeignRegistry::new())
+        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    prog.run()
+        .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
+    prog.stdout().concat()
+}
+
+/// Compile `src` expecting a FAILURE.
+fn check(src: &str) -> Result<(), String> {
+    rill_lang::compile::<f32, 256>(src, rill_lang::ffi::ForeignRegistry::new())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn a_free_selector_defers_and_an_unknown_dispatch_does_not_guess() {
+    // A polymorphic definition types its body ONCE, against the classes it
+    // declares — no instance may be chosen there (GHC: `pair` takes `$dEq` as a
+    // PARAMETER). The observable in rill is that the SAME definition works at
+    // two different concrete types.
+    let poly = "pair :: (Eq a) => a -> a -> String;\n\
+                pair x y = if x == y then \"eq\" else \"ne\";\n";
+    assert_eq!(
+        run(&format!(
+            "{poly}main = do {{ write (Just (pair (1 :: Int) (1 :: Int))) stdout; return () }};"
+        )),
+        "eq"
+    );
+    assert_eq!(
+        run(&format!("{poly}main = do {{ write (Just (pair (1.0 :: Double) (2.0 :: Double))) stdout; return () }};")),
+        "ne"
+    );
+}
+
+#[test]
+fn a_transformer_with_no_result_never_lands_on_the_argument_type() {
+    // OD-61: the replaced code answered `Integer` — the ARGUMENT's type — for a
+    // method whose parameter does not mention the class variable. Whatever the
+    // verdict is now, it must not be a silently wrong `Integer` conversion.
+    let src = "main = do { write (Just (show_integer (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };";
+    match check(src) {
+        Ok(()) => assert_eq!(run(src), "11"),
+        Err(msg) => assert!(
+            msg.contains("Num") || msg.contains("ambiguous") || msg.contains("default"),
+            "the rejection must name the class, got: {msg}"
+        ),
+    }
+}

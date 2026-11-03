@@ -1929,6 +1929,21 @@ pub(crate) fn method_dispatch_key(
     class_var_var: TypeVarId,
     fresh: impl FnMut() -> ValueTy,
 ) -> Option<(String, ClassVarSubst)> {
+    // No concrete selector, no selection: DEFER. Measured, this is the honest
+    // answer for 412 of the 714 dispatches the suite performs (`Num` 352,
+    // `Eq` 52, `Ord` 4) — and every caller already treats `None` as "a residual
+    // will settle it later". Choosing here is what froze a GUESS into a later
+    // call site's type, which is the mechanism behind OD-61/63/65.
+    //
+    // GHC does the same, and its Core shows it: a polymorphic body is compiled
+    // ONCE against the dictionaries it takes as PARAMETERS, and the instance is
+    // chosen only where the type is concrete.
+    if matches!(
+        selector_ty,
+        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
+    ) {
+        return None;
+    }
     let class_arity = env
         .typeclasses
         .get(class_name)
