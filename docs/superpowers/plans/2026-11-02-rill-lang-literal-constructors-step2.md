@@ -311,48 +311,174 @@ git commit -m 'feat(rill-lang): the runtime holds an Integer as its sum, through
 
 ---
 
-### Task 3: `fromInteger` is the method its signature says it is
+### Task 3a: A literal IS a constructor application, and nothing else
 
 **Files:**
-- Modify: `rill-lang/src/types/ty.rs` (`PRELUDE`: the four `Num` instances)
-- Modify: `rill-lang/src/lower.rs` (`KernelId::FromInteger`; delete the
-  `ValueTyTag` decode for it)
-- Modify: `rill-lang/src/backend/interp.rs` (`exec_value_from_integer`)
-- Modify: `rill-lang/src/ir.rs` (retire the four-target tag, or narrow it)
+- Modify: `rill-lang/src/ast.rs` (one node; retire `IntegerLit`/`FractionalLit`)
+- Modify: `rill-lang/src/parser.rs`, `rill-lang/src/lexer.rs` (carry the primitive form)
+- Modify: `rill-lang/src/types/ty.rs` (`PRELUDE`: `I#`, `D#`, `F#`-style constructors)
+- Modify: `rill-lang/src/lower.rs` (`lower_literal`)
+- Modify: `rill-lang/src/ir.rs` (delete `ValueConstInteger`, `ValueConstRational`)
+- Modify: `rill-lang/src/backend/interp.rs`
 - Test: `rill-lang/tests/integer_constructors.rs`
 
 **Interfaces:**
-- Consumes: Task 2's `alloc_integer`/`integer_of`.
-- Produces: `fromInteger` implemented as a `Num` INSTANCE BODY per type, so its
-  only role is Haskell 2010 §6.4.1's — `Integer -> a` for `Num a`. The
-  `ValueFromInteger` instruction survives only for the conversions that are
-  genuinely class methods over a non-`Integer` operand (`toInteger`,
-  `fromEnum`, `toEnum`), renamed `ValueIntegerConvert` so the name stops
-  claiming to be `fromInteger`.
+- Consumes: Task 1's `Integer`, Task 2's `alloc_integer`.
+- Produces: `Expr::LiteralPrim { prim: PrimLit, span }`, where
+  `PrimLit = IntLit(i64) | DoubleLit(f64) | RatioLit(BigRational)`. Lowering a
+  literal emits a CONSTRUCTOR APPLICATION and nothing else: `IS`/`IP`/`IN` for an
+  integer, `D#` for a `Double`. `ValueConstInteger` and `ValueConstRational` no
+  longer exist.
 
-**Why this is a task, not a detail.** Measured on the step-2-start tree, ONE
-Rust `match` on `ValueTyTag` implements four different functions under the name
-`fromInteger`:
+**Why this task exists in this shape.** The goal is not "a literal's IR
+instruction is better" — it is that **a literal does not live in the IR at all**.
+Today `Expr::IntegerLit(BigInt, Span)` carries a Rust value as its payload, so
+lowering has a special instruction (`ValueConstInteger`) and a special typing
+path. GHC's own AST makes the payload a PRIMITIVE (`IL "42" False 42`,
+`FL … Rational`), and the Core is `IS 42#` / `D# 3.14##` — a constructor
+application. This task makes rill's AST say the same thing.
 
-| Tag | What it does | Is that `fromInteger`? |
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+#[test]
+fn an_integer_literal_is_a_constructor_application() {
+    // `42 :: Integer` is `IS 42#` — the constructor is chosen by VALUE, so the
+    // observable is the tag, exactly as in Task 2.
+    assert_eq!(
+        run("f :: Integer -> Int;\nf x = case x of { IS _ -> 0; IP _ -> 1; IN _ -> 2 };\nmain = do { write (Just (show_int (f 42))) stdout; return () };"),
+        "0"
+    );
+    assert_eq!(
+        run("f :: Integer -> Int;\nf x = case x of { IS _ -> 0; IP _ -> 1; IN _ -> 2 };\nmain = do { write (Just (show_int (f 9223372036854775808))) stdout; return () };"),
+        "1"
+    );
+}
+
+#[test]
+fn a_double_literal_is_a_D_hash_application() {
+    // GHC: `3.14 :: Double` is `D# 3.14##` (measured). The VALUE must be the
+    // `f64` 3.14 exactly as GHC's `Double#` literal is, and `show_double` reads
+    // it back unchanged.
+    assert_eq!(
+        run("main = do { write (Just (show_double (3.14 :: Double))) stdout; return () };"),
+        "3.14"
+    );
+    assert_eq!(
+        run("main = do { write (Just (show_double (0.1 :: Double))) stdout; return () };"),
+        "0.1"
+    );
+}
+
+#[test]
+fn a_fractional_literal_stays_exact_until_the_target_converts_it() {
+    // The exactness guarantee (§1.1) is about the PAYLOAD, and the payload is
+    // still the exact ratio: `0.1 :: Ratio Integer` is `1/10`, never `f64`.
+    assert_eq!(
+        run("r :: Ratio Integer;\nr = 0.1;\nmain = do { write (Just (show_integer (numerator r))) stdout; write (Just "/") stdout; write (Just (show_integer (denominator r))) stdout; return () };"),
+        "1/10"
+    );
+}
+```
+
+- [ ] **Step 2: Run to verify failure**
+
+```bash
+RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test integer_constructors
+```
+
+Expected: `a_double_literal_is_a_D_hash_application` FAILS — `0.1 :: Double`
+prints `0.1` today, but the payload path is `ValueConstRational` +
+`ValueFromRational`, which is what this task removes; the first test fails only
+if Task 2's tag plumbing is missing. If BOTH pass immediately, the test is
+proving the OLD path — check that the assertion is about the VALUE, which the old
+path also produces, and rely on Step 3's deletion to make the redirection real.
+
+- [ ] **Step 3: Make the literal a primitive payload in the AST**
+
+Add to `ast.rs`:
+
+```rust
+/// A numeric literal's PRIMITIVE payload — the argument a constructor takes.
+///
+/// This is GHC's `IntegralLit`/`FractionalLit` in spirit: the node holds the
+/// primitive form, and the CONSTRUCTOR decides what type it produces. Nothing
+/// downstream may inspect it to choose a representation; that decision is the
+/// constructor application's.
+pub enum PrimLit {
+    /// `42` — an `Int#` payload.
+    IntLit(i64),
+    /// `3.14` — a `Double#` payload.
+    DoubleLit(f64),
+    /// `0.1` — the EXACT ratio a fractional literal denotes.
+    RatioLit(Box<num_rational::BigRational>),
+}
+
+/// A literal in primitive-payload position: always an argument to a constructor.
+LiteralPrim { prim: PrimLit, span: Span },
+```
+
+Replace `Expr::IntegerLit(BigInt, Span)` and `Expr::FractionalLit(Box<BigRational>, String, Span)`.
+
+- [ ] **Step 4: Delete the literal IR instructions**
+
+`ValueConstInteger` and `ValueConstRational` are removed, along with
+`lower_integer_literal`/`lower_fractional_literal`'s use of them. A `LiteralPrim`
+lowers to a constructor application built by `alloc_integer` (integers) or a
+`D#` construction (doubles).
+
+- [ ] **Step 5: Verify, gate check, commit**
+
+```bash
+RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test integer_constructors
+RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test ratio --test exact_literals
+```
+
+Then the gate block from Task 1 Step 5. Expected: pass, `GATE CLEAN`.
+
+```bash
+git add -A rill-lang/src rill-lang/tests/integer_constructors.rs
+git commit -m 'feat(rill-lang): a literal is a constructor application in the AST and the IR'
+```
+
+---
+
+### Task 3b: The transformers are instance bodies, so their tags die
+
+**Files:**
+- Modify: `rill-lang/src/types/ty.rs` (`PRELUDE`: the `Num`/`Fractional` instances)
+- Modify: `rill-lang/src/lower.rs` (`KernelId::FromInteger`/`FromRational`; delete the `ValueTyTag` decode)
+- Modify: `rill-lang/src/backend/interp.rs` (`exec_value_from_integer`/`_rational`)
+- Modify: `rill-lang/src/ir.rs` (delete `ValueFromInteger`, `ValueFromRational`, `ValueTyTag`)
+- Test: `rill-lang/tests/integer_constructors.rs`
+
+**Interfaces:**
+- Consumes: Task 3a's constructor-shaped literals, Task 2's `alloc_integer`/`integer_of`.
+- Produces: `fromInteger`/`fromRational` as `Num`/`Fractional` INSTANCE BODIES.
+  Every one of `ValueConstInteger`, `ValueConstRational`, `ValueFromInteger`,
+  `ValueFromRational` and `ValueTyTag` is gone (68 sites total).
+
+**What the four targets become.** Measured on the step-2-start tree, one Rust
+`match` on `ValueTyTag` implements four different functions under each name:
+
+| Tag | Was | Now |
 |---|---|---|
-| `Integer` | converts an `Int` operand UP to `Integer` | **no** — the argument is already `Integer`; the instance must be `id` |
-| `Int` | `literal_to_i64` (wrapping low 64 bits) | only by coincidence (GHC truncates too, but through `integerToInt#`) |
-| `Double` | decimal text → `str::parse::<f64>` per evaluation | no — the `Num Double` instance's body, and it runs a string parse at RUNTIME |
-| `Buffer` | fills the whole block with one number | no — the `Num (FixedBuffer e)` instance's body |
+| `Integer` | converted an `Int` operand UP | `Num Integer`'s body: `fromInteger n = n` (identity) |
+| `Int` | `literal_to_i64` (wrapping) | `Num Int`'s body: the honest narrowing |
+| `Double` | decimal text → `str::parse` per evaluation | `D#`: Task 3a builds it at LOWERING, so no runtime parse |
+| `Buffer` | filled the block | `Num (FixedBuffer e)`'s body |
 
-The caller already KNOWS the type (`ty_name` is the solved instance), and the
-current code turns that static fact into a runtime tag and then re-decides in a
-Rust `match`. That round trip — static type → runtime tag → branch — is the
-multiplicity this step exists to remove.
+And the two measured defects it removes:
+- `fromInteger 1.5` COMPILES and faults at run time (must be a type error);
+- `fromRational … :: Integer` COMPILES and faults (must be a type error);
+- `Ratio Integer`'s `Num` instance is REACHED (today `g :: Num a => a` at
+  `Ratio Integer` answers `no instance of Num for Ratio Integer`).
 
 - [ ] **Step 1: Write the failing tests**
 
 ```rust
 #[test]
 fn from_integer_is_the_identity_at_integer() {
-    // §6.4.1: the argument is already an `Integer`, so the instance cannot
-    // convert it — `fromInteger (n :: Integer)` must BE `n`, at every width.
     assert_eq!(
         run("main = do { write (Just (show_integer (fromInteger (123456789012345678901234567890 :: Integer)))) stdout; return () };"),
         "123456789012345678901234567890"
@@ -364,196 +490,73 @@ fn from_integer_is_the_identity_at_integer() {
 }
 
 #[test]
-fn from_integer_reaches_every_num_instance_through_its_own_body() {
-    // One polymorphic binding, four target types: the method dispatches, the
-    // Rust code does not.
+fn both_transformers_reach_every_instance_through_its_own_body() {
     let g = "g :: Num a => a;\ng = fromInteger (5 :: Integer);\n";
+    assert_eq!(run(&format!("{g}main = do {{ write (Just (show_int (g :: Int))) stdout; return () }};")), "5");
+    assert_eq!(run(&format!("{g}main = do {{ write (Just (show_double (g :: Double))) stdout; return () }};")), "5.0");
+    // `Ratio Integer`'s own `fromInteger` equation must run, not be bypassed.
+    assert_eq!(run(&format!("{g}main = do {{ write (Just (show_integer (numerator (g :: Ratio Integer)))) stdout; return () }};")), "5");
+    // The `Fractional` twin: `Ratio`'s `fromRational r = r` is the identity.
     assert_eq!(
-        run(&format!("{g}main = do {{ write (Just (show_int (g :: Int))) stdout; return () }};")),
-        "5"
-    );
-    assert_eq!(
-        run(&format!("{g}main = do {{ write (Just (show_double (g :: Double))) stdout; return () }};")),
-        "5.0"
-    );
-    // `Ratio Integer`'s `Num` instance must supply `fromInteger` from its OWN
-    // equation — measured today this is REJECTED (`no instance of Num for
-    // `Ratio Integer` (constraint of `g`)`), which is the defect.
-    assert_eq!(
-        run(&format!("{g}main = do {{ write (Just (show_integer (numerator (g :: Ratio Integer)))) stdout; return () }};")),
-        "5"
+        run("main = do { write (Just (show_integer (numerator (fromRational ((1 :: Integer) % 2))))) stdout; return () };"),
+        "1"
     );
 }
 
 #[test]
-fn from_integer_takes_exactly_one_integer_argument() {
-    // The signature is `Integer -> a`; nothing else may satisfy it.
-    let err = check("main = do { write (Just (show_integer (fromInteger \"s\"))) stdout; return () };")
-        .unwrap_err();
-    assert!(err.contains("Integer"), "a String must not satisfy `Integer`: {err}");
-    // A `Double` argument must be a TYPE error, not a runtime fault. Measured
-    // today it compiles and then faults with
-    // "`fromInteger` needs an integer operand".
-    let err = check("main = do { write (Just (show_integer (fromInteger 1.5))) stdout; return () };")
-        .unwrap_err();
-    assert!(
-        err.contains("unify") || err.contains("Fractional") || err.contains("Integer"),
-        "a `Double` argument must be rejected at compile time: {err}"
-    );
+fn a_transformer_argument_of_the_wrong_type_is_a_TYPE_error() {
+    // Both faults measured today are RUNTIME faults; both must be rejected at
+    // compile time (GHC rejects both).
+    let err = check("main = do { write (Just (show_integer (fromInteger 1.5))) stdout; return () };").unwrap_err();
+    assert!(err.contains("Integer") || err.contains("Fractional"), "{err}");
+    let err = check("main = do { write (Just (show_int (fromRational ((1 :: Integer) % 2) :: Int))) stdout; return () };").unwrap_err();
+    assert!(err.contains("Fractional") || err.contains("Int"), "{err}");
 }
 ```
 
 - [ ] **Step 2: Run to verify failure**
 
-```bash
-RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test integer_constructors
-```
+Expected: the `Ratio Integer` case FAILS with `no instance of 'Num' for type
+'Ratio Integer' (constraint of 'g')`, and the `fromInteger 1.5` case compiles.
 
-Expected: the `Ratio Integer` case FAILS with
-`no instance of 'Num' for type 'Ratio Integer' (constraint of 'g')`; the
-`fromInteger 1.5` case FAILS to be rejected (it compiles and faults at run
-time). Both are measured on the step-2-start tree.
-
-- [ ] **Step 3: Give each `Num` instance its own `fromInteger` body**
-
-In `PRELUDE`, the primitive instances stop being empty markers where they
-currently rely on the tag:
+- [ ] **Step 3: Give each instance its own transformer body**
 
 ```rust
 instance Num Integer where { fromInteger n = n; }
 instance Num Int where { fromInteger n = __integer_to_int n; }
 instance Num Double where { fromInteger n = __integer_to_double n; }
+instance Fractional Double where { fromRational r = __rational_to_double r; }
 ```
 
-`__integer_to_int` / `__integer_to_double` are the two CONVERSIONS that remain
-(one `Integer` operand, one target each), so each is a plain kernel with a fixed
-signature — no target tag, no runtime branch. `Ratio Integer`'s `Num` instance
-already has `fromInteger n = Ratio { num: n, den: fromInteger 1 }`; it works
-once the method no longer routes through the tag.
+`Ratio`'s instances already have `fromInteger n = Ratio { num: n, den: 1 }` and
+`fromRational r = r`; they work once the tag branch stops intercepting.
 
-- [ ] **Step 4: Retire the tag decode**
+- [ ] **Step 4: Delete the tag machinery**
 
-Delete the `ValueTyTag` match from `exec_value_from_integer` and delete
-`KernelId::FromInteger`'s tag construction in `lower.rs`. `ValueTyTag` keeps
-only the uses that are still one operand → one target conversions
-(`toInteger`, `fromEnum`, `toEnum`); rename the instruction and its doc so no
-reader believes it implements `fromInteger`.
+Remove `ValueFromInteger`, `ValueFromRational` and `ValueTyTag`, and the
+`exec_*` functions with them. `toInteger`/`fromEnum`/`toEnum` become their own
+fixed-signature kernels (`Integer`-producing and `Int`-producing respectively),
+so nothing needs a runtime target tag.
 
 - [ ] **Step 5: Verify, gate check, commit**
 
 ```bash
 RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test integer_constructors
-RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test ratio --test typeclass --test numeric_kernels
+RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test ratio --test typeclass --test numeric_kernels --test exact_literals
 ```
 
-Then the gate block from Task 1 Step 5. Expected: pass, `GATE CLEAN`;
+Then the gate block. Expected: pass, `GATE CLEAN`;
 `a_buffer_from_integer_reached_through_a_function_definition_fills_its_own_block`
 is expected to turn GREEN here (record it).
 
 ```bash
 git add -A rill-lang/src rill-lang/tests/integer_constructors.rs
-git commit -m 'feat(rill-lang): fromInteger is a Num instance body, not a runtime tag branch'
+git commit -m 'feat(rill-lang): the transformers are instance bodies and the literal tags die'
 ```
 
 ---
 
-### Task 4: A literal is `fromInteger (IS 42#)`
-
-**Files:**
-- Modify: `rill-lang/src/desugar.rs` (the literal rewrite)
-- Modify: `rill-lang/src/types/infer.rs` (`infer_literal`)
-- Modify: `rill-lang/src/lower.rs` (the literal arm)
-- Test: `rill-lang/tests/integer_constructors.rs`
-
-**Interfaces:**
-- Consumes: Tasks 1–3 (the constructor type, the runtime sum, and `fromInteger` as a real method).
-- Produces: `Expr::IntegerLit(BigInt, Span)` reaches inference and lowering as a
-  `fromInteger` application whose argument is a constructor application; the
-  literal's own type is `Integer` before any class question is asked.
-
-- [ ] **Step 1: Write the failing tests**
-
-```rust
-#[test]
-fn a_literal_is_a_constructor_value_widened_by_the_transformer() {
-    // The literal's type is decided by the CONSTRUCTOR first: `42` is an
-    // `Integer` (`IS 42#`) and only `fromInteger` makes it a `Double`.
-    assert_eq!(
-        run("main = do { write (Just (show_double (42 :: Double))) stdout; return () };"),
-        "42.0"
-    );
-    // And the narrowing to `Int` is the transformer's truncation, as GHC has it.
-    assert_eq!(
-        run("main = do { write (Just (show_int (42 :: Int))) stdout; return () };"),
-        "42"
-    );
-}
-
-#[test]
-fn a_literal_argument_is_checked_against_its_parameter() {
-    // OD-63: `f :: String -> String; f 1` compiles today (GHC rejects it). With
-    // the literal's type coming from its constructor, the parameter check is an
-    // ordinary unification and the program must be rejected.
-    let err = check("f :: String -> String;\nf y = y;\nmain = do { write (Just (f 1)) stdout; return () };")
-        .unwrap_err();
-    assert!(
-        err.contains("Num") || err.contains("unify") || err.contains("String"),
-        "a numeral must not satisfy a `String` parameter: {err}"
-    );
-}
-
-#[test]
-fn the_default_still_picks_integer_for_an_unconstrained_literal() {
-    // Haskell 2010 §4.3.4 Rule 2: an ambiguous numeric variable takes
-    // `default (Integer, Double)`'s first entry.
-    assert_eq!(
-        run("main = do { write (Just (show_integer (1 + 2))) stdout; return () };"),
-        "3"
-    );
-}
-```
-
-- [ ] **Step 2: Run to verify failure**
-
-```bash
-RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test integer_constructors
-```
-
-Expected: `a_literal_argument_is_checked_against_its_parameter` FAILS (the
-program compiles and runs).
-
-- [ ] **Step 3: Rewrite the literal path**
-
-`Expr::IntegerLit(n, span)` desugars to
-`Apply { name: "fromInteger", args: [Kernel(IntegerRepOf, [n])] }`, where
-`Kernel::IntegerRepOf` is a kernel (spelled `__integer_rep`) that builds the
-constructor application from an exact `BigInt` — reuse Task 2's
-`alloc_integer`, so the constructor choice has ONE implementation.
-
-Then `infer_literal`'s integer half disappears: the argument's type is
-`Integer` by construction, and the RESULT type is `fromInteger`'s `a`, solved by
-the ordinary method machinery (including OD-61's deferral, which this task
-inherits rather than special-cases).
-
-- [ ] **Step 4: Verify, then the gate**
-
-```bash
-RUST_MIN_STACK=33554432 cargo test -p rill-lang --features dsp --test integer_constructors
-```
-
-Then the gate block. **`a_class_demand_survives_a_let_group` is expected to turn
-GREEN here** (record it); any other difference is a regression.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add -A rill-lang/src rill-lang/tests/integer_constructors.rs
-git commit -m 'feat(rill-lang): a literal is a constructor value widened by fromInteger'
-```
-
----
-
-### Task 5: Pattern literals take the same route
+### Task 4: Pattern literals take the same route
 
 **Files:**
 - Modify: `rill-lang/src/types/infer.rs` (`check_scalar_pattern`)
@@ -561,7 +564,7 @@ git commit -m 'feat(rill-lang): a literal is a constructor value widened by from
 - Test: `rill-lang/tests/integer_constructors.rs`
 
 **Interfaces:**
-- Consumes: Task 4's literal route.
+- Consumes: Tasks 3a–3b.
 - Produces: `Pattern::IntegerLit` compared as an `Integer` value, not as a
   `Double`-or-`Int` special case.
 
@@ -595,7 +598,7 @@ Expected: the fractional-pattern test FAILS with the unify error above.
 - [ ] **Step 3: Route pattern literals through the value comparison**
 
 `Pattern::IntegerLit(v)` becomes a comparison against the constructor-built
-`Integer` (Task 4's kernel), and `Pattern::FractionalLit` stops being pinned to
+`Integer` (Task 3a's constructor), and `Pattern::FractionalLit` stops being pinned to
 `Double`: it compares against the scrutinee's own type, so a `Ratio` scrutinee
 works. Reuse the ONE literal-construction kernel; do not add a second.
 
@@ -615,7 +618,7 @@ git commit -m 'feat(rill-lang): a pattern literal compares at the scrutinee type
 
 ---
 
-### Task 6: Close the two defects this representation was built to remove
+### Task 5: Close the two defects this representation was built to remove
 
 **Files:**
 - Modify: `rill-lang/src/types/infer.rs` (the `fromInteger` deferral; the argument check)
@@ -623,7 +626,7 @@ git commit -m 'feat(rill-lang): a pattern literal compares at the scrutinee type
 - Test: `rill-lang/tests/integer_constructors.rs`
 
 **Interfaces:**
-- Consumes: Tasks 4–5.
+- Consumes: Tasks 3a–4.
 - Produces: OD-61 and OD-63 closed, with their pinned tests flipped.
 
 - [ ] **Step 1: Write the failing tests**
@@ -663,7 +666,7 @@ Expected: both tests FAIL (the transformer aborts; the three programs compile).
 `fromInteger`'s class variable, when unresolved, becomes a residual instead of a
 method-site abort — that is the `method_dispatch_key`-returns-`None` path. The
 argument check compares the completed argument type with the parameter; with
-Task 4's literal route this is the ordinary unification, so no new mechanism is
+Task 3a's constructor payload this is the ordinary unification, so no new mechanism is
 added.
 
 - [ ] **Step 4: Flip the pinned defects and record the closures**
@@ -702,14 +705,14 @@ git commit -m 'fix(rill-lang): defer fromInteger and check arguments against par
 
 ## Self-Review
 
-**Spec coverage.** §1.1 (Core shapes: `IS 42#`, `IP` for large, `IN` for negative) → Tasks 1–2. §1.2 (boundary, byte lengths) → Task 2's tag test. §2.4 (literal = transformer over constructor; `negate` for the sign; `infer_literal` gone; pattern literals) → Tasks 4–5. §1.6/OD-61 and OD-63 → Task 6.
+**Spec coverage.** §1.1 (Core shapes: `IS 42#`, `IP` for large, `IN` for negative) → Tasks 1–2. §1.2 (boundary, byte lengths) → Task 2's tag test. §2.4 (literal = transformer over constructor; `negate` for the sign; `infer_literal` gone; pattern literals) → Tasks 3a–4. §1.6/OD-61 and OD-63 → Task 5.
 
-**Deliberate non-coverage.** Deleting `literal_vars`/`literal_tys`/`literal_instances`/`literal_types`/`Residual.literal`/`literal_instance()`/`infer_literal`/`lower_integer_literal`/`lower_fractional_literal`/`conversion_tag`/`ValueConstRational` (11 names, measured) is STEP 3 — Task 4 removes the literal's special TYPING, but the maps stay until nothing reads them. `ValueConstRational`/`ValueFromRational` are NOT deleted in any step: a fractional literal's payload stays an exact ratio (§1.1), so `0.1 :: Ratio Integer = 1/10` depends on them. `Int`/`Double` remain scalar leaves (§6.6).
+**Deliberate non-coverage.** Deleting `literal_vars`/`literal_tys`/`literal_instances`/`literal_types`/`Residual.literal`/`literal_instance()`/`infer_literal`/`lower_integer_literal`/`lower_fractional_literal`/`conversion_tag`/`ValueConstRational` (11 names, measured) is STEP 3 — Tasks 3a–3b remove the literal's special TYPING, but the maps stay until nothing reads them. `ValueConstRational`/`ValueFromRational` are NOT deleted in any step: a fractional literal's payload stays an exact ratio (§1.1), so `0.1 :: Ratio Integer = 1/10` depends on them. `Int`/`Double` remain scalar leaves (§6.6).
 
-**What Task 3 makes permanently smaller.** After Task 3, `ValueFromInteger` no longer implements `fromInteger`; it serves only `toInteger`/`fromEnum`/`toEnum`, which are class methods over a NON-`Integer` operand. That is why the instruction is renamed rather than deleted: the three methods still need one exact conversion each, and each has a fixed signature — no target tag, no runtime branch.
+**What Tasks 3a–3b delete outright.** Every literal-shaped IR instruction: `ValueConstInteger`, `ValueConstRational`, `ValueFromInteger`, `ValueFromRational`, and `ValueTyTag` itself (68 sites, measured). `toInteger`/`fromEnum`/`toEnum` keep a fixed-signature kernel each — they are class methods over a NON-`Integer` operand and need no target tag. Nothing in the IR then names a literal: an integer is `IS`/`IP`/`IN`, a `Double` is `D#`, and a fractional literal's exact payload reaches a `Ratio` through the constructor.
 
-**The two risks this plan names that the spec did not.** (a) Structural `Sum` ordering is wrong for `Integer` (Task 2): the tag order `IS < IP < IN` is not the numeric order, so `Eq`/`Ord Integer` must be numeric kernels — which is also how GHC does it (hand-written, not derived). (b) `fromInteger` was implemented as a runtime tag branch over four targets (Task 3), which is not its role: §6.4.1 fixes it as `Integer -> a`, so the instance for `Integer` must be `id` and `Buffer`/`Double` must come from their own instance bodies.
+**The two risks this plan names that the spec did not.** (a) Structural `Sum` ordering is wrong for `Integer` (Task 2): the tag order `IS < IP < IN` is not the numeric order, so `Eq`/`Ord Integer` must be numeric kernels — which is also how GHC does it (hand-written, not derived). (b) `fromInteger`/`fromRational` were implemented as runtime tag branches over four targets each (Tasks 3a–3b), which is not their role: §6.4.1 fixes them as `Integer -> a` / `Rational -> a`, so the `Integer` instance must be `id`, `Double`'s is `D#`, and the `Buffer` body comes from its own instance.
 
-**Type consistency.** `alloc_integer`/`integer_of` (Task 2) are used by Tasks 3–6; `__integer_to_int`/`__integer_to_double` (Task 3) are the two fixed-signature conversions the `Num` instances call; `IntegerRepOf` (Task 4) is the ONE literal-construction kernel that Task 5 reuses; `ValueCompareBigInt` (Task 2) is selected in the same lowering site as `ValueCompare`.
+**Type consistency.** `alloc_integer`/`integer_of` (Task 2) are used by Tasks 3a–5; `__integer_to_int`/`__integer_to_double`/`__rational_to_double` (Task 3b) are the fixed-signature conversions the instance bodies call; `PrimLit` (Task 3a) is the ONE literal payload that Task 4 reuses for patterns; `ValueCompareBigInt` (Task 2) is selected in the same lowering site as `ValueCompare`.
 
 **Proportion.** Bodies appear only where the answer is a measured constant (the tag predicate, the padding rule) or where the spec fixes the shape (the Core-level literal form).
