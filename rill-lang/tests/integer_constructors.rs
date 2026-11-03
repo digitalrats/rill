@@ -113,3 +113,47 @@ fn a_thirty_digit_value_survives_the_round_trip_through_its_representation() {
         "900000000090000000009"
     );
 }
+
+/// The IR of `defs` + `entry`, as text (the shape is what these tests assert).
+fn ir_text(defs: &str, entry: &str) -> String {
+    let ir = rill_lang::compile_eval::<f32, 256>(defs, entry, rill_lang::mode::Mode::Strict)
+        .expect("the program must compile");
+    format!("{ir:?}")
+}
+
+#[test]
+fn an_integer_literal_reaches_the_ir_as_a_constructor_application() {
+    // `42` is `fromInteger (IS 42#)`: the ARGUMENT is a constructor application,
+    // so the IR must contain the sum and must NOT contain the old
+    // exact-`BigInt` literal instruction.
+    let small = ir_text("", "show_integer 42");
+    assert!(
+        small.contains("ValueConstructSum"),
+        "`42` must be a constructor application"
+    );
+    assert!(
+        !small.contains("ValueConstInteger"),
+        "the literal instruction must be gone"
+    );
+    // A value that does not fit `IS` uses `IP`'s byte payload instead.
+    let big = ir_text("", "show_integer 9223372036854775808");
+    assert!(big.contains("ValueConstructSum"), "`2^63` must be `IP`");
+    assert!(
+        big.contains("ValueConstBytes"),
+        "`IP` carries byte magnitude"
+    );
+    assert!(!big.contains("ValueConstInteger"));
+    // And the negative side uses `IN`.
+    let neg = ir_text("", "show_integer (-9223372036854775809)");
+    assert!(neg.contains("ValueConstructSum") && neg.contains("ValueConstBytes"));
+    assert!(!neg.contains("ValueConstInteger"));
+}
+
+#[test]
+fn the_ratio_fields_are_constructor_applications_too() {
+    // `0.1 :: Ratio Integer` builds `num`/`den` as `Integer` values, so its
+    // fields are constructors and no literal instruction survives.
+    let text = ir_text("r :: Ratio Integer;\nr = 0.1;", "numerator r");
+    assert!(text.contains("ValueConstructSum"));
+    assert!(!text.contains("ValueConstInteger"));
+}

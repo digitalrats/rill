@@ -237,6 +237,7 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueIntegerTag { .. }
             | ValueInstr::ValueIntegerMagnitudeBytes { .. }
             | ValueInstr::ValueConstDouble { .. }
+            | ValueInstr::ValueConstBytes { .. }
             | ValueInstr::ValueAdd { .. }
             | ValueInstr::ValueSub { .. }
             | ValueInstr::ValueMul { .. }
@@ -985,13 +986,13 @@ impl<'a> Lowerer<'a> {
         v: &BigInt,
         expected: Option<ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
-        // An exact `Integer` payload register: the literal's own value.
-        let exact = self.emitter_integer(v);
-        // `fromInteger`'s target is the literal's type. With no expectation at
-        // all — which only a bare, unconstrained literal reaches — the Haskell
-        // 2010 default for an ambiguous numeric variable applies, and stage 3
-        // has already made that decision; `Integer` is the list's first entry.
+        // `fromInteger (IS 42#)`: the argument is an `Integer` — a constructor
+        // application — and the RESULT is whatever the target type is.
+        let exact = self.emit_integer_constructor(v);
         let target = expected.unwrap_or(ValueTy::Con("Integer".into(), vec![]));
+        if crate::types::ty::is_integer_ty(&target) {
+            return Ok((exact, target));
+        }
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueFromInteger {
             dst,
@@ -1001,14 +1002,47 @@ impl<'a> Lowerer<'a> {
         Ok((dst, target))
     }
 
-    /// Emit the exact `Integer` register for a literal payload. A separate
-    /// helper so both literal kinds and the negated-constant path share one
-    /// emission site.
-    fn emitter_integer(&mut self, v: &BigInt) -> usize {
+    /// Emit the `Integer` sum for `v`: `IS` when it fits `Int#`, else `IP`/`IN`
+    /// over the exact magnitude (GHC's declaration, design §1.1).
+    ///
+    /// This is `fromInteger`'s ARGUMENT — a constructor application — so the
+    /// literal has no instruction of its own.
+    fn emit_integer_constructor(&mut self, v: &num_bigint::BigInt) -> usize {
+        let (tag, small) = match num_traits::ToPrimitive::to_i64(v) {
+            Some(i) => (0u32, Some(i)),
+            None => (
+                if v.sign() == num_bigint::Sign::Minus {
+                    2
+                } else {
+                    1
+                },
+                None,
+            ),
+        };
+        let payload = match small {
+            Some(i) => {
+                let r = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstInt { dst: r, value: i });
+                r
+            }
+            None => {
+                let mut bytes = v.magnitude().to_bytes_be();
+                while !bytes.len().is_multiple_of(8) {
+                    bytes.insert(0, 0);
+                }
+                let r = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstBytes {
+                    dst: r,
+                    value: bytes,
+                });
+                r
+            }
+        };
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstInteger {
+        self.emit_value(ValueInstr::ValueConstructSum {
             dst,
-            value: Box::new(v.clone()),
+            ctor: tag,
+            payload: vec![payload],
         });
         dst
     }
@@ -1092,7 +1126,8 @@ impl<'a> Lowerer<'a> {
                     });
                     r
                 } else {
-                    self.emitter_integer(&part)
+                    // The `Ratio` field is an `Integer`, so it is a constructor.
+                    self.emit_integer_constructor(&part)
                 };
                 fields.push(part_reg);
             }
@@ -4342,7 +4377,12 @@ impl<'a> Lowerer<'a> {
                         .cloned()
                         .or_else(|| self.literal_instance(inner.span()))
                         .unwrap_or(ValueTy::Con("Integer".into(), vec![]));
-                    let exact = self.emitter_integer(&-v);
+                    // A negated literal is `fromInteger (IS <negated>)` too: the
+                    // argument is a constructor application, never a raw literal.
+                    let exact = self.emit_integer_constructor(&-v);
+                    if crate::types::ty::is_integer_ty(&target) {
+                        return Ok((exact, target));
+                    }
                     let dst = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueFromInteger {
                         dst,

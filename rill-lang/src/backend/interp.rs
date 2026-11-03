@@ -1990,6 +1990,10 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 None => latch_fault(ir, world, "`integerFromBytes` needs a `ByteArray#` operand"),
             }
         }
+        ValueInstr::ValueConstBytes { dst, value } => {
+            world.value_regs[*dst + base] =
+                alloc_owned(ir, world, Value::Bytes(Box::new(value.clone())));
+        }
         ValueInstr::ValueConstDouble { dst, value } => {
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(*value));
         }

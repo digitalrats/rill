@@ -558,6 +558,13 @@ pub enum ValueInstr {
         /// Right operand: an `Integer` sum.
         b: usize,
     },
+    /// A `ByteArray#` constant — the magnitude bytes of `IP`/`IN`.
+    ValueConstBytes {
+        /// Destination value register.
+        dst: usize,
+        /// The magnitude, big-endian over whole 8-byte words.
+        value: Vec<u8>,
+    },
     /// Create a `Double` value.
     ValueConstDouble {
         /// Destination value register.
