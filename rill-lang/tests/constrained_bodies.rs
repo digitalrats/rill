@@ -19,6 +19,11 @@ use rill_lang::types::ty::{kind_rank, value_type_key, TypeEnv, TypeVarId, ValueT
 use rill_lang::types::unify::unify_value;
 use rill_lang::types::Subst;
 
+/// `Integer` is `Con("Integer", [])` (a declared sum), not a scalar leaf.
+fn integer_con() -> ValueTy {
+    ValueTy::Con("Integer".into(), vec![])
+}
+
 /// Whether `t` mentions the type-variable id `id` anywhere (a free `Var`, a
 /// `TyConVar`, a `TyConApp` head, or inside a compound type's arguments).
 fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
@@ -31,12 +36,9 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
             args.iter().any(|a| mentions_var(a, id))
         }
-        ValueTy::Int
-        | ValueTy::Double
-        | ValueTy::Integer
-        | ValueTy::String
-        | ValueTy::Void
-        | ValueTy::Dict(_) => false,
+        ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void | ValueTy::Dict(_) => {
+            false
+        }
         // The element is part of the buffer type, so a variable inside it is
         // mentioned by the type.
         ValueTy::Buffer(elem) => mentions_var(elem, id),
@@ -224,7 +226,7 @@ fn dict_has_no_data_interpretation() {
     for data in [
         ValueTy::Int,
         ValueTy::Double,
-        ValueTy::Integer,
+        integer_con(),
         ValueTy::bool_ty(),
         ValueTy::String,
         ValueTy::Buffer(Box::new(ValueTy::Double)),

@@ -126,7 +126,7 @@ fn numeric_leaf_of(ty: &crate::ast::TypeExpr, env: &crate::types::ty::TypeEnv) -
         return None;
     };
     match env.vty_of_name(n) {
-        Some(leaf @ (ValueTy::Int | ValueTy::Integer | ValueTy::Double)) => Some(leaf),
+        Some(leaf @ (ValueTy::Int | ValueTy::Double)) => Some(leaf),
         _ => None,
     }
 }
@@ -990,7 +990,7 @@ impl<'a> Lowerer<'a> {
         // all — which only a bare, unconstrained literal reaches — the Haskell
         // 2010 default for an ambiguous numeric variable applies, and stage 3
         // has already made that decision; `Integer` is the list's first entry.
-        let target = expected.unwrap_or(ValueTy::Integer);
+        let target = expected.unwrap_or(ValueTy::Con("Integer".into(), vec![]));
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueFromInteger {
             dst,
@@ -1038,7 +1038,7 @@ impl<'a> Lowerer<'a> {
     fn conversion_tag(&self, target: &ValueTy) -> crate::ir::ValueTyTag {
         match target {
             ValueTy::Int => crate::ir::ValueTyTag::Int,
-            ValueTy::Integer => crate::ir::ValueTyTag::Integer,
+            v if crate::types::ty::is_integer_ty(v) => crate::ir::ValueTyTag::Integer,
             ValueTy::Buffer(_) => crate::ir::ValueTyTag::Buffer,
             ValueTy::Double => crate::ir::ValueTyTag::Double,
             // An unresolved target is a position inference never pinned (a
@@ -1076,7 +1076,10 @@ impl<'a> Lowerer<'a> {
         // faulted at run time. The fields are converted from the exact payload,
         // so `0.1 :: Ratio Integer` is `1 % 10`, not a rounded `f64`.
         if let ValueTy::Con(_, args) = &target {
-            let field = args.first().cloned().unwrap_or(ValueTy::Integer);
+            let field = args
+                .first()
+                .cloned()
+                .unwrap_or(ValueTy::Con("Integer".into(), vec![]));
             let (numerator, denominator) = (v.numer().clone(), v.denom().clone());
             let mut fields = Vec::with_capacity(2);
             for part in [numerator, denominator] {
@@ -1497,10 +1500,13 @@ impl<'a> Lowerer<'a> {
         let field_exp = self
             .literal_instance(span)
             .or_else(|| {
-                self.recorded_selection(span, "Integral")
-                    .map(|(k, _)| self.env.vty_of_name(&k).unwrap_or(ValueTy::Integer))
+                self.recorded_selection(span, "Integral").map(|(k, _)| {
+                    self.env
+                        .vty_of_name(&k)
+                        .unwrap_or(ValueTy::Con("Integer".into(), vec![]))
+                })
             })
-            .unwrap_or(ValueTy::Integer);
+            .unwrap_or(ValueTy::Con("Integer".into(), vec![]));
         let (a, a_ty) = self.lower_value_expected(&call_args[0], Some(&field_exp))?;
         let (b, b_ty) = self.lower_value_expected(&call_args[1], Some(&field_exp))?;
         for (i, (t, e)) in [(a_ty.clone(), &call_args[0]), (b_ty.clone(), &call_args[1])]
@@ -1510,7 +1516,8 @@ impl<'a> Lowerer<'a> {
             // An `Integral` operand is a numeric LEAF: `Int` or `Integer`. A
             // floating one means the field type escaped the class, which is the
             // loud rejection below rather than a silent `f64` computation.
-            if !matches!(t, ValueTy::Int | ValueTy::Integer | ValueTy::Var(_)) {
+            if !matches!(t, ValueTy::Int | ValueTy::Var(_)) && !crate::types::ty::is_integer_ty(&t)
+            {
                 return Err(CompileError::Type {
                     msg: format!(
                         "`{name}` is an `Integral` method: its field type must be `Int` or \
@@ -1524,7 +1531,7 @@ impl<'a> Lowerer<'a> {
         let field = if matches!(a_ty, ValueTy::Int) || matches!(b_ty, ValueTy::Int) {
             ValueTy::Int
         } else {
-            ValueTy::Integer
+            ValueTy::Con("Integer".into(), vec![])
         };
         let dst = self.fresh_value_reg();
         let (op, ret) = if is_ratio {
@@ -1562,7 +1569,8 @@ impl<'a> Lowerer<'a> {
                 span,
             });
         }
-        let (src, _) = self.lower_value_expected(&call_args[0], Some(&ValueTy::Integer))?;
+        let (src, _) = self
+            .lower_value_expected(&call_args[0], Some(&ValueTy::Con("Integer".into(), vec![])))?;
         let dst = self.fresh_value_reg();
         if kernel == crate::ast::Kernel::IntegerMagnitudeBytes {
             self.emit_value(ValueInstr::ValueIntegerMagnitudeBytes { dst, src });
@@ -1626,7 +1634,10 @@ impl<'a> Lowerer<'a> {
         }
         let byte_array = || ValueTy::Con("ByteArray#".into(), vec![]);
         if kernel == crate::ast::Kernel::IntegerToBytes {
-            let (src, _) = self.lower_value_expected(&call_args[0], Some(&ValueTy::Integer))?;
+            let (src, _) = self.lower_value_expected(
+                &call_args[0],
+                Some(&ValueTy::Con("Integer".into(), vec![])),
+            )?;
             let dst = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueIntegerToBytes { dst, src });
             Ok((dst, byte_array()))
@@ -1634,7 +1645,7 @@ impl<'a> Lowerer<'a> {
             let (src, _) = self.lower_value_expected(&call_args[0], Some(&byte_array()))?;
             let dst = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueIntegerFromBytes { dst, src });
-            Ok((dst, ValueTy::Integer))
+            Ok((dst, ValueTy::Con("Integer".into(), vec![])))
         }
     }
 
@@ -4329,7 +4340,7 @@ impl<'a> Lowerer<'a> {
                     let target = expected
                         .cloned()
                         .or_else(|| self.literal_instance(inner.span()))
-                        .unwrap_or(ValueTy::Integer);
+                        .unwrap_or(ValueTy::Con("Integer".into(), vec![]));
                     let exact = self.emitter_integer(&-v);
                     let dst = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueFromInteger {
@@ -4357,19 +4368,23 @@ impl<'a> Lowerer<'a> {
                     None => {
                         let (ir, inner_ty) = self.lower_value(inner)?;
                         let zero = self.fresh_value_reg();
-                        match inner_ty {
-                            ValueTy::Int => self.emit_value(ValueInstr::ValueConstInt {
+                        // The zero must be the OPERAND's own track, so `-x` for an
+                        // `Integer` x is `0 - x` at `Integer`.
+                        if matches!(inner_ty, ValueTy::Int) {
+                            self.emit_value(ValueInstr::ValueConstInt {
                                 dst: zero,
                                 value: 0,
-                            }),
-                            ValueTy::Integer => self.emit_value(ValueInstr::ValueConstInteger {
+                            });
+                        } else if crate::types::ty::is_integer_ty(&inner_ty) {
+                            self.emit_value(ValueInstr::ValueConstInteger {
                                 dst: zero,
                                 value: Box::new(0.into()),
-                            }),
-                            _ => self.emit_value(ValueInstr::ValueConstDouble {
+                            });
+                        } else {
+                            self.emit_value(ValueInstr::ValueConstDouble {
                                 dst: zero,
                                 value: 0.0,
-                            }),
+                            });
                         }
                         let dst = self.fresh_value_reg();
                         self.emit_value(ValueInstr::ValueSub {
@@ -7063,7 +7078,12 @@ impl<'a> Lowerer<'a> {
                 // a widening of a mixed pair.
                 let ret = match (arg_tys.first(), arg_tys.get(1)) {
                     (Some(ValueTy::Int), Some(ValueTy::Int)) => ValueTy::Int,
-                    (Some(ValueTy::Integer), Some(ValueTy::Integer)) => ValueTy::Integer,
+                    (Some(a), Some(b))
+                        if crate::types::ty::is_integer_ty(a)
+                            && crate::types::ty::is_integer_ty(b) =>
+                    {
+                        a.clone()
+                    }
                     _ => ValueTy::Double,
                 };
                 let dst = self.fresh_value_reg();
@@ -7111,7 +7131,7 @@ impl<'a> Lowerer<'a> {
                     // is the buffer.
                     match src_ty {
                         ValueTy::Int => ValueTy::Int,
-                        ValueTy::Integer => ValueTy::Integer,
+                        v if crate::types::ty::is_integer_ty(v) => v.clone(),
                         ValueTy::Buffer(_) => self.env.buffer_vty(),
                         _ => ValueTy::Double,
                     }
@@ -7151,7 +7171,12 @@ impl<'a> Lowerer<'a> {
                 }
                 let ret = match (arg_tys.first(), arg_tys.get(1)) {
                     (Some(ValueTy::Int), Some(ValueTy::Int)) => ValueTy::Int,
-                    (Some(ValueTy::Integer), Some(ValueTy::Integer)) => ValueTy::Integer,
+                    (Some(a), Some(b))
+                        if crate::types::ty::is_integer_ty(a)
+                            && crate::types::ty::is_integer_ty(b) =>
+                    {
+                        a.clone()
+                    }
                     _ => {
                         return Err(CompileError::Type {
                             msg: format!(
@@ -7190,7 +7215,7 @@ impl<'a> Lowerer<'a> {
                     src: arg_regs[0],
                     target: crate::ir::ValueTyTag::Integer,
                 });
-                Ok((dst, ValueTy::Integer))
+                Ok((dst, ValueTy::Con("Integer".into(), vec![])))
             }
             // `fromEnum :: a -> Int` (Report §6.3.4). The narrowing the numeric
             // instances perform is the SAME `ValueFromInteger` conversion with
@@ -7273,7 +7298,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let ret = match target {
                     crate::ir::ValueTyTag::Int => ValueTy::Int,
-                    crate::ir::ValueTyTag::Integer => ValueTy::Integer,
+                    crate::ir::ValueTyTag::Integer => ValueTy::Con("Integer".into(), vec![]),
                     crate::ir::ValueTyTag::Buffer => self.env.buffer_vty(),
                     crate::ir::ValueTyTag::Double => ValueTy::Double,
                 };
@@ -9194,10 +9219,12 @@ impl<'a> Lowerer<'a> {
                 // that silently never matched).
                 let lit_reg = self.fresh_value_reg();
                 match vty {
-                    ValueTy::Integer => self.emit_value(ValueInstr::ValueConstInteger {
-                        dst: lit_reg,
-                        value: Box::new(v.clone()),
-                    }),
+                    ty if crate::types::ty::is_integer_ty(ty) => {
+                        self.emit_value(ValueInstr::ValueConstInteger {
+                            dst: lit_reg,
+                            value: Box::new(v.clone()),
+                        })
+                    }
                     ValueTy::Double => self.emit_value(ValueInstr::ValueConstDouble {
                         dst: lit_reg,
                         value: literal_to_f64(v),
@@ -9490,9 +9517,6 @@ impl<'a> Lowerer<'a> {
         match vty {
             ValueTy::Int
             | ValueTy::Double
-            // `Integer` is a leaf payload of the same representation cost as
-            // `Int`: one arena slot, no nested subtree.
-            | ValueTy::Integer
             | ValueTy::String
             | ValueTy::Buffer(_)
             | ValueTy::Void
@@ -9509,6 +9533,9 @@ impl<'a> Lowerer<'a> {
                     .sum::<usize>()
             }
             ValueTy::Con(name, args) => match name.as_str() {
+                // `Integer` is one arena slot: the sum carries a machine word or
+                // a byte container, never a nested VALUE subtree.
+                "Integer" => 1,
                 "Maybe" => {
                     1 + args
                         .first()

@@ -171,8 +171,9 @@ pub fn unify_value(
         }
         (ValueTy::Int, ValueTy::Int)
         | (ValueTy::Double, ValueTy::Double)
-        | (ValueTy::Integer, ValueTy::Integer) => Ok(()),
-        (ValueTy::String, ValueTy::String) => Ok(()),
+        // `Integer` is `Con("Integer", [])` now, so the `Con`-vs-`Con` arm
+        // below unifies it; no leaf arm is needed.
+        | (ValueTy::String, ValueTy::String) => Ok(()),
         // `FixedBuffer a` unifies with `FixedBuffer b` exactly when `a` unifies
         // with `b`: the element is part of the type, so `FixedBuffer Int` and
         // `FixedBuffer Double` are different types. A buffer NEVER unifies with a

@@ -5507,7 +5507,9 @@ fn check_scalar_pattern(
             // lowered constant (`lower_pattern_test`) a cross-kind comparison
             // against an `Integer`/`Double` scrutinee.
             let resolved = ctx.subst.resolve_value(scrutinee_vty);
-            if matches!(resolved, ValueTy::Int | ValueTy::Integer | ValueTy::Double) {
+            if matches!(resolved, ValueTy::Int | ValueTy::Double)
+                || crate::types::ty::is_integer_ty(&resolved)
+            {
                 Ok(())
             } else {
                 unify_value(scrutinee_vty, &ValueTy::Int, &mut ctx.subst, arm_span)
@@ -7643,12 +7645,16 @@ fn infer_kernel(
                 });
             }
             let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&operand, &ValueTy::Integer, &mut ctx.subst, args[0].span()).map_err(
-                |e| CompileError::Type {
-                    msg: format!("`{name}` expects an `Integer` argument: {e}"),
-                    span: args[0].span(),
-                },
-            )?;
+            unify_value(
+                &operand,
+                &ValueTy::Con("Integer".into(), vec![]),
+                &mut ctx.subst,
+                args[0].span(),
+            )
+            .map_err(|e| CompileError::Type {
+                msg: format!("`{name}` expects an `Integer` argument: {e}"),
+                span: args[0].span(),
+            })?;
             Ok(ArrowTy::value_channel(ValueTy::Int))
         }
         // The four primitive conversions. Each is exactly one arrow, so there is
@@ -7660,14 +7666,14 @@ fn infer_kernel(
         crate::ast::Kernel::IntegerToBytes | crate::ast::Kernel::IntegerFromBytes => {
             let (from, to, what) = if kernel == crate::ast::Kernel::IntegerToBytes {
                 (
-                    ValueTy::Integer,
+                    ValueTy::Con("Integer".into(), vec![]),
                     ValueTy::Con("ByteArray#".into(), vec![]),
                     "an `Integer`",
                 )
             } else {
                 (
                     ValueTy::Con("ByteArray#".into(), vec![]),
-                    ValueTy::Integer,
+                    ValueTy::Con("Integer".into(), vec![]),
                     "a `ByteArray#`",
                 )
             };
@@ -11306,7 +11312,10 @@ mod tests {
         // GHC 9.10.3: the arms are unresolved `Num a`, so `default (Integer,
         // Double)` takes its FIRST entry — `Integer`, not `Int`.
         let t2 = ty_of("foo = if 1.0 < 2.0 then 1 else 2").unwrap();
-        assert_eq!(t2.def_schemes["foo"].ty.vty, ValueTy::Integer);
+        assert_eq!(
+            t2.def_schemes["foo"].ty.vty,
+            ValueTy::Con("Integer".into(), vec![])
+        );
     }
 
     #[test]
@@ -11328,7 +11337,10 @@ mod tests {
         // the arms' unresolved `Num a` takes `default (Integer, Double)`'s
         // FIRST entry, not `Int` (Task 7's stage 3).
         let t2 = ty_of(r"foo = case 0.0 of { 0.0 -> 1; _ -> 2; }").unwrap();
-        assert_eq!(t2.def_schemes["foo"].ty.vty, ValueTy::Integer);
+        assert_eq!(
+            t2.def_schemes["foo"].ty.vty,
+            ValueTy::Con("Integer".into(), vec![])
+        );
     }
 
     #[test]

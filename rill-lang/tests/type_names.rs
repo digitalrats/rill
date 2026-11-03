@@ -84,7 +84,11 @@ fn an_undeclared_type_name_is_rejected() {
     // registry and a signature over it compiles — `f :: Integer -> Integer` is
     // no longer the phantom-type defect this test was written for.
     let env = TypeEnv::with_builtins();
-    assert_eq!(env.vty_of_name("Integer"), Some(ValueTy::Integer));
+    // `Integer` is a DECLARED SUM now, not a scalar leaf.
+    assert_eq!(
+        env.vty_of_name("Integer"),
+        Some(ValueTy::Con("Integer".into(), vec![]))
+    );
     compile("f :: Integer -> Integer; f x = x; main = 1.0;")
         .expect("a registered type name must be accepted");
 }

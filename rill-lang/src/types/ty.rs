@@ -35,12 +35,10 @@ pub enum ValueTy {
     Int,
     /// Floating point value.
     Double,
-    /// Arbitrary-precision integer value (`Integer`), Haskell 2010 §6.4.
-    ///
-    /// A numeric LEAF like [`ValueTy::Int`] — not a `Con`. It is registered in
-    /// the one type registry, so its `Eq`/`Ord` instances are derived by the
-    /// registry pass rather than declared anywhere.
-    Integer,
+    // `Integer` is NOT a leaf: it is `Con("Integer", [])`, declared as
+    // `data Integer = IS Int# | IP ByteArray# | IN ByteArray#` in the PRELUDE.
+    // The variant that used to stand here gave one concept two representations,
+    // which is the defect this whole change removes.
     /// String value type.
     String,
     /// A signal buffer over an element type (a block of `elem` samples):
@@ -92,6 +90,15 @@ pub enum ValueTy {
     /// `Dict` type exists to make explicit. Two `Dict`s unify exactly when
     /// their class names are equal; a `Dict` never unifies with a data type.
     Dict(String),
+}
+
+/// Whether `v` is the `Integer` type (`Con("Integer", [])`).
+///
+/// `Integer` is a DECLARED sum type now, so every site that used to ask "is this
+/// the Integer leaf" asks this instead. ONE helper, so a later change to the
+/// declaration cannot miss a site.
+pub fn is_integer_ty(v: &ValueTy) -> bool {
+    matches!(v, ValueTy::Con(n, args) if n == "Integer" && args.is_empty())
 }
 
 /// Whether a VALUE type admits a structural `Eq`/`Ord`.
@@ -1327,6 +1334,15 @@ data Int#;
 data ByteArray#;
 data Double#;
 
+--  Haskell 2010 §6.4.1 / GHC's own declaration: an `Integer` is a machine word
+--  when it fits one, and a byte-array magnitude otherwise. `IS` carries the
+--  value directly; `IP`/`IN` carry the MAGNITUDE (always non-negative) with the
+--  sign in the constructor, so `-2^63-1` is `IN` of `2^63+1`.
+--
+--  Measured boundary (GHC 9.10.3): `2^63-1` is `IS`, `2^63` is `IP`, `-2^63` is
+--  `IS` (it fits as two's complement), `-2^63-1` is `IN`.
+data Integer = IS Int# | IP ByteArray# | IN ByteArray#;
+
 --  Which constructor a literal's value maps to: 0 = fits `Int#` (will be `IS`),
 --  1 = positive beyond `Int#` (`IP`), 2 = negative beyond `Int#` (`IN`). It is a
 --  FUNCTION over the existing `Integer`, not a class method: the choice depends
@@ -2050,10 +2066,11 @@ impl TypeEnv {
         for (name, vty, ffi_scalar, buffer_element) in [
             ("Int", ValueTy::Int, true, false),
             ("Double", ValueTy::Double, true, true),
-            // Haskell 2010 §6.4: `Integer` is the arbitrary-precision integer
-            // type. It is NOT an FFI scalar (no host C type denotes a bignum)
-            // and NOT a buffer element (samples are doubles).
-            ("Integer", ValueTy::Integer, false, false),
+            // `Integer` is NOT registered here: it is a DECLARED data type
+            // (`data Integer = IS Int# | IP ByteArray# | IN ByteArray#` in the
+            // PRELUDE), registered by the prelude's own `Def::Sum` path like
+            // every other sum. The registration above would give one name two
+            // types — the dual representation this design removes.
             ("String", ValueTy::String, true, false),
             ("()", ValueTy::Void, false, false),
         ] {
@@ -4322,7 +4339,7 @@ impl TypeEnv {
             ValueTy::Buffer(elem) => {
                 format!("FixedBuffer {}", self.type_spelling_named(elem, names))
             }
-            ValueTy::Int | ValueTy::Double | ValueTy::Integer | ValueTy::String | ValueTy::Void => {
+            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void => {
                 self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}"))
             }
             // A dictionary is not a data type, so it has no nominal name — spell
@@ -4456,7 +4473,7 @@ impl TypeEnv {
             // monomorphic head whose key is the full applied type — see
             // [`value_type_key`]).
             ValueTy::Buffer(_) => Some("FixedBuffer".to_string()),
-            ValueTy::Int | ValueTy::Double | ValueTy::Integer | ValueTy::String | ValueTy::Void => {
+            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void => {
                 self.scalar_name_of(v)
             }
             ValueTy::Con(n, _) => Some(n.clone()),
@@ -4857,7 +4874,7 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // (FixedBuffer Double)` head renders as. The key therefore
             // distinguishes elements: there is no `Buffer`-spelled key.
             ValueTy::Buffer(elem) => format!("FixedBuffer {}", key(env, elem)?),
-            ValueTy::Int | ValueTy::Double | ValueTy::Integer | ValueTy::String | ValueTy::Void => {
+            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void => {
                 env.scalar_name_of(v)?
             }
             // A dictionary is never a registry key: it is compiler-side
@@ -4922,7 +4939,8 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // fills it rather than appending after `Dict`: a dictionary must rank
         // ABOVE every data form and never interleave with one, so a data leaf
         // can never be given a rank past `Dict`'s 13.
-        ValueTy::Integer => 2,
+        // Rank 2 is vacant: `Integer` is now `Con("Integer", [])` and ranks as
+        // a constructor application, exactly like `Bool`.
         ValueTy::String => 3,
         // A buffer ranks by its FORM (the element it carries does not give it a
         // different rank: rank orders forms, not types).
@@ -5157,10 +5175,14 @@ mod hkt_value_ty_tests {
         assert_eq!(env.vty_of_name("String"), Some(ValueTy::String));
         assert_eq!(env.vty_of_name("Double"), Some(ValueTy::Double));
         assert_eq!(env.vty_of_name("Int"), Some(ValueTy::Int));
-        // `Integer` is a registered numeric LEAF (Haskell 2010 §6.4): its name
-        // denotes the arbitrary-precision integer type, not a phantom `Data`
-        // application and not an unknown name.
-        assert_eq!(env.vty_of_name("Integer"), Some(ValueTy::Integer));
+        // `Integer` is a DECLARED SUM type (Haskell 2010 §6.4 / GHC's own
+        // declaration): its name denotes `Con("Integer", [])`, registered by the
+        // prelude's `Def::Sum` path, and NOT a scalar leaf.
+        let integer_ty = env.vty_of_name("Integer").expect("Integer is a type");
+        assert!(
+            crate::types::ty::is_integer_ty(&integer_ty),
+            "Integer must be Con(\"Integer\", []), got {integer_ty:?}"
+        );
         // A name nothing declares is not a type (Haskell 2010 §3.1): a
         // phantom `Data("Word8", [])` would make `f :: Word8 -> Word8`
         // typecheck over a type no value can inhabit.

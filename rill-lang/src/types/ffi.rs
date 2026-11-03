@@ -165,7 +165,8 @@ pub fn ffi_record_schema(env: &TypeEnv, type_name: &str) -> Option<FfiRecordSche
             ValueTy::Int => out.push((name.clone(), FfiScalar::Int, default)),
             // `Integer` has no host scalar representation: a bignum record
             // field cannot cross the FFI boundary as an f32/i64 parameter.
-            ValueTy::Integer => {}
+            // `Integer` is a declared sum now: no host scalar denotes a bignum.
+            v if crate::types::ty::is_integer_ty(v) => {}
             // `bands: List EqBand` — a sequence of band records, each flattened
             // in the band schema's field order at lowering.
             ValueTy::Con(head, args)

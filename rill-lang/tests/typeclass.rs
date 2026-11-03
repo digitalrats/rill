@@ -11,6 +11,11 @@ use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 use rill_lang::types::ty::ValueTy;
 
+/// `Integer` is `Con("Integer", [])` (a declared sum), not a scalar leaf.
+fn integer_ty() -> ValueTy {
+    ValueTy::Con("Integer".into(), vec![])
+}
+
 /// Compile and run `src`, returning the concatenated stdout.
 fn run_out(src: &str) -> String {
     let mut prog =
@@ -317,7 +322,7 @@ fn an_applied_primitive_method_has_its_result_type() {
     // instance and not from a defaulted variable.
     assert_eq!(
         infer_x("x :: Integer = fromInteger 1;\nmain = 0.0;"),
-        ValueTy::Integer,
+        integer_ty(),
         "`(fromInteger 1) :: Integer` is the applied RESULT, not the method arrow"
     );
     assert_eq!(
@@ -355,7 +360,7 @@ fn a_result_directed_primitive_method_checks_its_arity() {
     // Controls: correct arity still works.
     assert_eq!(
         infer_x("x :: Integer = fromInteger 1;\nmain = 0.0;"),
-        ValueTy::Integer
+        integer_ty()
     );
     assert_eq!(
         infer_x("x :: Double = fromInteger 1;\nmain = 0.0;"),
