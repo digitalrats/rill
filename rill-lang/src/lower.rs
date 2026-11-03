@@ -135,6 +135,26 @@ fn numeric_leaf_of(ty: &crate::ast::TypeExpr, env: &crate::types::ty::TypeEnv) -
 /// type-constructor variable, no function type, no dictionary. Exactly the
 /// types [`crate::types::ty::value_type_key`] can spell as an
 /// instance-registry key.
+/// Whether a method's RESULT is the class variable itself.
+///
+/// Decided from the signature, so the rule has ONE source: `(==) :: a -> a ->
+/// Bool` answers `false` (its result is `Bool`, which cannot name `a`), while
+/// `(+) :: a -> a -> a` and `fromInteger :: Integer -> a` answer `true`.
+fn result_is_class_var(
+    _env: &crate::types::ty::TypeEnv,
+    class_var: &str,
+    sig: &crate::ast::TypeExpr,
+) -> bool {
+    match sig {
+        crate::ast::TypeExpr::TFunc(_, ret) => {
+            matches!(ret.as_ref(), crate::ast::TypeExpr::TName(n) if n == class_var)
+        }
+        crate::ast::TypeExpr::TForall(_, inner) => result_is_class_var(_env, class_var, inner),
+        crate::ast::TypeExpr::TConstrained(_, inner) => result_is_class_var(_env, class_var, inner),
+        _ => false,
+    }
+}
+
 fn is_concrete_ty(v: &ValueTy) -> bool {
     match v {
         ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) | ValueTy::Thunk(..) => {
@@ -3297,11 +3317,13 @@ impl<'a> Lowerer<'a> {
                                 // the judgement (§6.4.1): `g 0 + 2.5` makes
                                 // `(+)`'s `a` `Double`, so the operand's own
                                 // `Num b` is `Double` too.
+                                let result_is_cv = result_is_class_var(self.env, &class_var, sig);
                                 let (ty_name, cv_subst) = self.instance_from_expectation(
                                     &class_name,
                                     expected,
                                     ty_name.as_str(),
                                     cv_subst,
+                                    result_is_cv,
                                 );
                                 let param_tys = crate::types::infer::signature_param_tys_conv(
                                     self.env,
@@ -3531,11 +3553,13 @@ impl<'a> Lowerer<'a> {
                             if self.is_primitive_instance(&class_name, ty_name.as_str())
                                 && self.method_kernel(&class_name, name).is_some()
                             {
+                                let result_is_cv = result_is_class_var(self.env, &class_var, sig);
                                 let (ty_name, cv_subst) = self.instance_from_expectation(
                                     &class_name,
                                     expected,
                                     ty_name.as_str(),
                                     cv_subst,
+                                    result_is_cv,
                                 );
                                 let param_tys = crate::types::infer::signature_param_tys_conv(
                                     self.env,
@@ -4294,6 +4318,14 @@ impl<'a> Lowerer<'a> {
                     // in arbitrary precision FIRST is what makes
                     // `f (-9223372036854775809)` the negated double of the
                     // literal's value rather than the negation of its low 64 bits.
+                    //
+                    // `expected` may be read first here because an OPERATOR no
+                    // longer hands its result type down to an operand (see
+                    // `instance_from_expectation`). That leak WAS OD-62: in
+                    // `a == -100` the operand saw the comparison's `Bool`, so the
+                    // literal was converted to `Bool` and never compared as an
+                    // `Int`. The fix lives at the operator, not in this path —
+                    // which step 2 deletes.
                     let target = expected
                         .cloned()
                         .or_else(|| self.literal_instance(inner.span()))
@@ -6825,13 +6857,26 @@ impl<'a> Lowerer<'a> {
     /// CONCRETE expectation that satisfies the class wins over a defaulted
     /// selector type. A non-satisfying expectation is not silently accepted —
     /// it simply does not override, and the selector's own judgement stands.
+    ///
+    /// The vote applies ONLY when the class variable is the method's RESULT: in
+    /// `g 0 + 2.5`, `(+)`'s result IS `a`, so the enclosing `Double` really does
+    /// name this call's `a`. When the result is a FIXED type — `(==) :: a -> a
+    /// -> Bool` — the enclosing expectation is that result's type and says
+    /// nothing about `a`: reading it overrode `Eq Int` with `Eq Bool` and
+    /// converted the operands to `Bool` (OD-62, `a == -100` answered `False`).
+    /// `result_is_class_var` is that distinction, computed from the signature.
     fn instance_from_expectation(
         &self,
         class_name: &str,
         expected: Option<&ValueTy>,
         ty_name: &str,
         cv_subst: crate::types::infer::ClassVarSubst,
+        result_is_class_var: bool,
     ) -> (String, crate::types::infer::ClassVarSubst) {
+        // Only a class variable that IS the result can be named by the position.
+        if !result_is_class_var {
+            return (ty_name.to_string(), cv_subst);
+        }
         let Some(exp) = expected else {
             return (ty_name.to_string(), cv_subst);
         };
