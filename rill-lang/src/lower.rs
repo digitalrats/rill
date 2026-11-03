@@ -1135,7 +1135,22 @@ impl<'a> Lowerer<'a> {
             self.emit_value(ValueInstr::ValueConstructRecord { dst, fields });
             return Ok((dst, target));
         }
-        // The exact payload the source digits denote (Task 6 keeps it exact).
+        // A `Double` target is the primitive constant itself: `3.14 :: Double` is
+        // GHC's `D# 3.14##`, and rill's `Double` is a leaf whose value IS the
+        // `f64` (OD-64 owns giving it a `D#` wrapper). No `ValueConstRational`
+        // and no tag-driven conversion is involved, so the literal has no
+        // instruction of its own.
+        if matches!(target, ValueTy::Double) {
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstDouble {
+                dst,
+                value: rational_to_f64(v),
+            });
+            return Ok((dst, ValueTy::Double));
+        }
+        // Any other target (`Buffer`, a user `Fractional` instance) is a genuine
+        // CONVERSION and belongs to the transformer. The exact payload is kept so
+        // the conversion cannot round through `f64` on the way.
         let exact = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueConstRational {
             dst: exact,
@@ -7345,6 +7360,25 @@ impl<'a> Lowerer<'a> {
                         msg: format!("`{name}` expects 1 argument, got 0"),
                         span,
                     });
+                }
+                // `fromInteger :: Integer -> a` (Haskell 2010 §6.4.1), so the
+                // ARGUMENT's type is not negotiable. Without this check the
+                // conversion accepted anything and faulted at run time —
+                // `fromInteger 1.5` compiled and died with "`fromInteger` needs
+                // an integer operand". GHC rejects it at compile time, and so
+                // does rill now.
+                if name == "fromInteger" {
+                    let operand = arg_tys.first().cloned().unwrap_or(ValueTy::Var(0));
+                    if !crate::types::ty::is_integer_ty(&operand)
+                        && !matches!(operand, ValueTy::Int | ValueTy::Var(_))
+                    {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "`fromInteger` expects an `Integer` argument, got {operand:?}"
+                            ),
+                            span,
+                        });
+                    }
                 }
                 let src = arg_regs[0];
                 let dst = self.fresh_value_reg();

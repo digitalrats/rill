@@ -157,3 +157,81 @@ fn the_ratio_fields_are_constructor_applications_too() {
     assert!(text.contains("ValueConstructSum"));
     assert!(!text.contains("ValueConstInteger"));
 }
+
+#[test]
+fn from_integer_is_the_identity_at_integer() {
+    // §6.4.1: the argument is already an `Integer`, so the instance cannot
+    // convert it — `fromInteger (n :: Integer)` must BE `n`, at every width.
+    assert_eq!(
+        run("main = do { write (Just (show_integer (fromInteger (123456789012345678901234567890 :: Integer)))) stdout; return () };"),
+        "123456789012345678901234567890"
+    );
+    assert_eq!(
+        run("main = do { write (Just (show_integer (fromInteger (-9223372036854775809 :: Integer)))) stdout; return () };"),
+        "-9223372036854775809"
+    );
+}
+
+#[test]
+fn the_transformer_reaches_every_num_instance_through_its_own_body() {
+    let g = "g :: Num a => a;\ng = fromInteger (5 :: Integer);\n";
+    assert_eq!(
+        run(&format!(
+            "{g}main = do {{ write (Just (show_int (g :: Int))) stdout; return () }};"
+        )),
+        "5"
+    );
+    assert_eq!(
+        run(&format!(
+            "{g}main = do {{ write (Just (show_double (g :: Double))) stdout; return () }};"
+        )),
+        "5.0"
+    );
+    // `Ratio Integer`'s `Num` instance must supply `fromInteger` from its OWN
+    // equation. Measured on the step-2 tree this is REJECTED with
+    // `no instance of Num for Ratio Integer (constraint of g)`.
+    assert_eq!(
+        run(&format!("{g}main = do {{ write (Just (show_integer (numerator (g :: Ratio Integer)))) stdout; return () }};")),
+        "5"
+    );
+}
+
+#[test]
+fn a_transformer_argument_of_the_wrong_type_is_a_type_error() {
+    // Measured: this COMPILES today and faults at run time with
+    // "`fromInteger` needs an integer operand". GHC rejects it.
+    let err =
+        check("main = do { write (Just (show_integer (fromInteger 1.5))) stdout; return () };")
+            .unwrap_err();
+    assert!(
+        err.contains("Integer") || err.contains("Fractional") || err.contains("unify"),
+        "a `Double` argument must be rejected at compile time: {err}"
+    );
+}
+
+#[test]
+fn no_literal_instruction_survives_in_the_ir() {
+    // The architectural goal: a literal is a constructor application or a
+    // primitive constant, never its own instruction. These four programs cover
+    // both numeric kinds at both target shapes.
+    let cases = [
+        ("a small integer", "", "show_integer 42"),
+        ("a large integer", "", "show_integer 9223372036854775808"),
+        (
+            "a negative integer",
+            "",
+            "show_integer (-9223372036854775809)",
+        ),
+        ("a double", "", "show_double 3.14"),
+        ("a ratio", "r :: Ratio Integer;\nr = 0.1;", "numerator r"),
+    ];
+    for (what, defs, entry) in cases {
+        let text = ir_text(defs, entry);
+        for gone in ["ValueConstInteger", "ValueConstRational"] {
+            assert!(
+                !text.contains(gone),
+                "`{what}` must not produce `{gone}` — a literal has no instruction of its own"
+            );
+        }
+    }
+}

@@ -2800,6 +2800,9 @@ pub(crate) fn discharge_def_constraints(
         } else {
             env.type_name_of_vty(bound)
         };
+        if std::env::var("RILL_DBG_ENT").is_ok() {
+            eprintln!("ENT class={class} def={def_name} bound={bound:?} arity={arity} key={key:?}");
+        }
         let Some(key) = key else {
             continue;
         };
@@ -2821,11 +2824,21 @@ pub(crate) fn discharge_def_constraints(
             .map(|c| c.as_str())
             .filter(|c| env.entails(c, class.as_str()))
             .collect();
+        // An instance is registered under ONE of two spellings, and both are
+        // legitimate: a POLYMORPHIC head (`instance Num (Ratio a)`) registers
+        // under the bare constructor (`Ratio`, covering every field type), while
+        // a CONCRETE head (`instance Eq (Ratio Integer)`) registers under the
+        // full application (`Ratio Integer`, covering only that instantiation).
+        // Asking for only the first is what made `g :: Num a => a` at
+        // `Ratio Integer` answer "no instance of Num": the `Num` instance IS the
+        // polymorphic one, so its key is the head. Both spellings are therefore
+        // tried, and a match on either is a match.
+        let head_key = env.type_name_of_vty(bound);
         let registered = suppliers.iter().any(|c| {
-            env.instances
-                .get(*c)
-                .map(|m| m.contains_key(key.as_str()))
-                .unwrap_or(false)
+            env.instances.get(*c).is_some_and(|m| {
+                m.contains_key(key.as_str())
+                    || head_key.as_deref().is_some_and(|h| m.contains_key(h))
+            })
         });
         if !registered {
             return Err(CompileError::Type {
