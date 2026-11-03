@@ -93,19 +93,21 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, bool, bool)> {
             false,
             false,
         ),
+        // OD-65 closed: a declared signature is honoured in BOTH modes, so
+        // these no longer disagree — they are the GHC answers.
         (
             "bound Int mixed with Double",
             "x :: Int;\nx = 1;",
             "show_double (x + 2.0)",
             false,
-            true,
+            false,
         ),
         (
             "bound String into Int",
             "y :: String;\ny = \"s\";",
             "show_int ((\\z -> z) y)",
             false,
-            true,
+            false,
         ),
         (
             "Array head-keyed Eq",
@@ -133,15 +135,16 @@ fn the_matrix_has_the_rows_the_plan_names() {
     // A guard on the table itself: a row silently dropped from `rows()` would
     // make the fence weaker without any test failing.
     assert_eq!(rows().len(), 11);
+    // OD-65 closed: NO row may disagree any more — the evaluation mode must not
+    // decide typing.
     let disagreeing = rows()
         .into_iter()
         .filter(|(_, _, _, s, c)| s != c)
         .map(|(label, ..)| label)
         .collect::<Vec<_>>();
-    assert_eq!(
-        disagreeing,
-        vec!["bound Int mixed with Double", "bound String into Int"],
-        "the two mode-dependent rows are the OD-65 defect"
+    assert!(
+        disagreeing.is_empty(),
+        "the evaluation mode must not decide typing, but these disagree: {disagreeing:?}"
     );
 }
 
@@ -277,4 +280,36 @@ fn a_transformer_with_no_result_never_lands_on_the_argument_type() {
             "the rejection must name the class, got: {msg}"
         ),
     }
+}
+
+#[test]
+fn a_declared_signature_survives_the_complete_mode_rerate() {
+    // OD-65: `x :: Int` states the type; the `Complete`-mode re-registration
+    // (`rerate_value`) must keep it. Measured before the fix: `(false, true)`.
+    assert_eq!(
+        verdict("x :: Int;\nx = 1;", "show_int x"),
+        (true, true),
+        "the declared `Int` must be honoured in both modes"
+    );
+    assert_eq!(
+        verdict("x :: Int;\nx = 1;", "show_double (x + 2.0)"),
+        (false, false),
+        "a declared `Int` must not satisfy a `Double` operand in either mode"
+    );
+    assert_eq!(
+        verdict("y :: String;\ny = \"s\";", "show_int ((\\z -> z) y)"),
+        (false, false),
+        "a declared `String` must not satisfy an `Int` parameter in either mode"
+    );
+}
+
+#[test]
+fn a_signed_recursive_definition_still_compiles() {
+    // The guard must not break recursion: a signed recursive definition already
+    // has concrete parameter types, which is what the re-registration provided.
+    assert!(accepts(
+        "countdown :: Double -> Double;\ncountdown n = if n == 0.0 then 0.0 else countdown (n - 1.0);",
+        "show_double (countdown 3.0)",
+        Mode::Complete
+    ));
 }

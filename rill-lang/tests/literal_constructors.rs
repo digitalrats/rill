@@ -233,12 +233,15 @@ fn a_non_integer_operand_is_a_fault_not_a_tag() {
         ("b :: Bool;\nb = True;", "b", "Bool"),
         ("d :: Double;\nd = 1.5;", "d", "Double"),
     ] {
+        // CLOSED by the instance-selection work: a wrong operand is now a TYPE
+        // error (GHC's answer), not a run-time fault. Either way it must name
+        // the kernel and the operand type — never classify silently.
         let err = run_err(&format!(
             "{decl}\nmain = do {{ write (Just (show_int (integerTag {var}))) stdout; return () }};"
         ));
         assert!(
-            err.contains("integerTag") && err.contains("Integer operand"),
-            "a `{src_ty}` operand must fault by name: {err}"
+            err.contains("integerTag") && err.contains(src_ty),
+            "a `{src_ty}` operand must be rejected by name: {err}"
         );
     }
     // A divergent `Integer` is bottom, not tag 0.
