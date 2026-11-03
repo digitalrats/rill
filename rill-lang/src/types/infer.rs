@@ -1800,7 +1800,7 @@ fn bind_constraint_instance(
 /// How a method signature's class variable is substituted while the signature
 /// is converted to concrete value types.
 #[derive(Debug, Clone)]
-pub(crate) enum ClassVarSubst {
+pub enum ClassVarSubst {
     /// A type-constructor NAME the caller resolved by the selector's head
     /// constructor (`List`, `Kleisli`, `Int`), together with the LEADING
     /// arguments a partial instance head binds.

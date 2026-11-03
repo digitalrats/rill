@@ -1948,6 +1948,30 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
     }
 }
 
+/// What a method call's class variable resolves to, or why it does not.
+///
+/// The three outcomes are the WHOLE judgement of instance selection: exactly one
+/// instance satisfies the known types, nothing is known yet, or the request is
+/// ambiguous. A caller maps `Deferred` to a residual (never to an error) — the
+/// position may still be settled by the enclosing expression.
+#[derive(Debug, Clone)]
+pub enum Selected {
+    /// Exactly one instance matches; `key` is its registry key.
+    One {
+        /// The instance's registry key (`Double`, `Ratio`, `Pair Int Int`).
+        key: String,
+        /// The class variable's solved value, for the method's instantiation.
+        subst: crate::types::infer::ClassVarSubst,
+    },
+    /// Nothing is known yet — the caller must emit a residual.
+    Deferred,
+    /// Two or more instances match; `keys` names them for the diagnostic.
+    Ambiguous {
+        /// Every matching registry key, in registry order.
+        keys: Vec<String>,
+    },
+}
+
 impl TypeEnv {
     /// A `TypeEnv` with the predefined scalar registry, the builtin
     /// constructor table, the builtin `Maybe`/`Pair`/`Either` type shapes, and
@@ -2911,6 +2935,145 @@ impl TypeEnv {
     /// SOLVED class variable's full type can (render it with
     /// [`value_type_key`]). `class_var_var` must be a fresh id the caller's
     /// `fresh` supply will not reissue.
+    /// Which registered instance of `class` satisfies this call.
+    ///
+    /// This is the ONE question instance selection asks: "given the parameter
+    /// types the caller knows and the result type the context may name, which
+    /// instance's head unifies with them?" It replaces the earlier sequence of
+    /// key GUESSES (solve the variable from the selector, else take the bare
+    /// head, else fail) — a sequence that answered `Integer` for
+    /// `fromInteger :: Integer -> a`, whose parameter does not mention the class
+    /// variable at all.
+    ///
+    /// `arg_tys` are the argument types the caller knows, positionally; a
+    /// shorter slice leaves the remaining parameters unconstrained.
+    /// `result_ty` is the enclosing position's expectation, when it is concrete.
+    ///
+    /// A fresh variable is taken for each instance-head argument and for the
+    /// class variable, so candidates cannot contaminate each other.
+    pub fn select_instance(
+        &self,
+        class: &str,
+        sig: &crate::ast::TypeExpr,
+        class_var: &str,
+        arg_tys: &[ValueTy],
+        result_ty: Option<&ValueTy>,
+        mut fresh: impl FnMut() -> ValueTy,
+    ) -> Selected {
+        let Some(by_ty) = self.instances.get(class) else {
+            return Selected::Deferred;
+        };
+        let mut matches: Vec<(String, crate::types::infer::ClassVarSubst)> = Vec::new();
+        for (key, instance) in by_ty {
+            // The class variable's own fresh id: the signature is instantiated
+            // at the CANDIDATE's head, so `a` names this instance's type
+            // argument and nothing else.
+            let cv = match fresh() {
+                ValueTy::Var(id) => id,
+                other => unreachable!("`fresh` must yield a variable, got {other:?}"),
+            };
+            let head_ty = self.instance_head_vty(instance, &mut fresh);
+            let subst = crate::types::infer::ClassVarSubst::Ty(head_ty.clone());
+            let (params, ret) = crate::types::infer::signature_param_and_result_tys_conv(
+                self, class_var, &subst, sig, &mut fresh,
+            );
+            let mut unify = crate::types::Subst::default();
+            let mut ok = true;
+            // Only the positions the caller supplied are constrained: a missing
+            // argument says NOTHING, which is what keeps a partial call from
+            // narrowing the choice.
+            for (want, got) in arg_tys.iter().zip(params.iter()) {
+                if unify_value(
+                    &normalize_ctor_app(got),
+                    &normalize_ctor_app(want),
+                    &mut unify,
+                    Span::new(0, 0),
+                )
+                .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Some(want) = result_ty {
+                    let got = ret.clone().unwrap_or(ValueTy::Var(cv));
+                    if unify_value(
+                        &normalize_ctor_app(&got),
+                        &normalize_ctor_app(want),
+                        &mut unify,
+                        Span::new(0, 0),
+                    )
+                    .is_err()
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                matches.push((key.clone(), subst));
+            }
+        }
+        // "Every instance fits" is not ambiguous — it is UNINFORMED. Nothing the
+        // caller supplied discriminated, which is exactly the `Deferred` case
+        // (`fromInteger :: Integer -> a` with no expected result fits all six
+        // `Num` instances). Ambiguity is real only when the known types narrowed
+        // the field but left more than one.
+        let total = by_ty.len();
+        match matches.len() {
+            0 => Selected::Deferred,
+            1 => {
+                let (key, subst) = matches.pop().expect("one match");
+                Selected::One { key, subst }
+            }
+            n if n == total => Selected::Deferred,
+            _ => Selected::Ambiguous {
+                keys: matches.into_iter().map(|(k, _)| k).collect(),
+            },
+        }
+    }
+
+    /// The candidate instance's head as a value type, with a FRESH variable for
+    /// every type-constructor argument the head binds (`Kleisli m` → `m` fresh,
+    /// `Pair Int Int` → both concrete).
+    ///
+    /// A head is a `TName` (`Double`) or one `TApp` deep (`Kleisli m`,
+    /// `Pair Int Int`); a nested argument that is itself a type variable is
+    /// resolved through `bound`, and any other argument goes through
+    /// [`Self::vty_of_name`].
+    fn instance_head_vty(
+        &self,
+        instance: &InstanceInfo,
+        fresh: &mut impl FnMut() -> ValueTy,
+    ) -> ValueTy {
+        let mut bound: std::collections::HashMap<&str, ValueTy> = Default::default();
+        for name in &instance.head_args {
+            bound.insert(name.as_str(), fresh());
+        }
+        let arg_vty = |te: &crate::ast::TypeExpr,
+                       bound: &std::collections::HashMap<&str, ValueTy>|
+         -> Option<ValueTy> {
+            match te {
+                crate::ast::TypeExpr::TName(n) => bound
+                    .get(n.as_str())
+                    .cloned()
+                    .or_else(|| self.vty_of_name(n)),
+                _ => None,
+            }
+        };
+        match &instance.head {
+            crate::ast::TypeExpr::TName(n) => self
+                .vty_of_name(n)
+                .unwrap_or(ValueTy::Con(n.clone(), vec![])),
+            crate::ast::TypeExpr::TApp(head, args) => {
+                let resolved: Vec<ValueTy> =
+                    args.iter().filter_map(|a| arg_vty(a, &bound)).collect();
+                self.ctor_application(head, resolved)
+            }
+            _ => ValueTy::Con(instance.ty.clone(), vec![]),
+        }
+    }
+
     pub(crate) fn class_var_solved_ty(
         &self,
         sig: &crate::ast::TypeExpr,

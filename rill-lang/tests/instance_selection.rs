@@ -144,3 +144,86 @@ fn the_matrix_has_the_rows_the_plan_names() {
         "the two mode-dependent rows are the OD-65 defect"
     );
 }
+
+use rill_lang::types::ty::{Selected, TypeEnv, ValueTy};
+
+/// Select for `fromInteger :: Integer -> a` given what is known about `a`.
+fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
+    let info = env.typeclasses.get("Num").expect("Num exists");
+    let sig = info
+        .methods
+        .iter()
+        .find(|(m, _)| m == "fromInteger")
+        .map(|(_, s)| s.clone())
+        .expect("fromInteger exists");
+    let mut next = 0usize;
+    env.select_instance(
+        "Num",
+        &sig,
+        &info.var,
+        &[ValueTy::Con("Integer".into(), vec![])],
+        result,
+        || {
+            next += 1;
+            ValueTy::Var(10_000 + next as u32)
+        },
+    )
+}
+
+#[test]
+fn an_unknown_result_defers_instead_of_guessing() {
+    // THE defect: today the key comes out as `Integer` — the ARGUMENT's type —
+    // because `fromInteger`'s parameter does not mention the class variable.
+    let env = TypeEnv::with_builtins();
+    assert!(
+        matches!(select_from_integer(&env, None), Selected::Deferred),
+        "nothing is known about `a` yet, so selection must defer"
+    );
+}
+
+#[test]
+fn a_known_result_selects_that_instance() {
+    let env = TypeEnv::with_builtins();
+    for (want, key) in [
+        (ValueTy::Double, "Double"),
+        (ValueTy::Int, "Int"),
+        (ValueTy::Con("Integer".into(), vec![]), "Integer"),
+    ] {
+        match select_from_integer(&env, Some(&want)) {
+            Selected::One { key: got, .. } => assert_eq!(got, key),
+            other => panic!("expected exactly `{key}`, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_class_with_several_instances_selects_by_argument() {
+    // The ordinary shape: `(*) :: a -> a -> a`, so the ARGUMENT names the
+    // instance. `Num` is chosen because its registry already holds several
+    // tested instances; `Eq` holds only its polymorphic `Ratio` head until a
+    // derived instance is materialised.
+    let env = TypeEnv::with_builtins();
+    let info = env.typeclasses.get("Num").expect("Num exists");
+    let sig = info
+        .methods
+        .iter()
+        .find(|(m, _)| m == "*")
+        .map(|(_, s)| s.clone())
+        .expect("(*) exists");
+    let mut next = 0u32;
+    let picked = env.select_instance(
+        "Num",
+        &sig,
+        &info.var,
+        &[ValueTy::Double, ValueTy::Double],
+        None,
+        || {
+            next += 1;
+            ValueTy::Var(20_000 + next)
+        },
+    );
+    assert!(
+        matches!(picked, Selected::One { ref key, .. } if key == "Double"),
+        "`(*)` at `Double` must select `Double`, got {picked:?}"
+    );
+}
