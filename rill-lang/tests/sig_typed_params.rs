@@ -34,10 +34,19 @@ fn run_value(src: &str) -> Value {
 /// helper therefore accepts all three numeric tracks and compares their value,
 /// which is the property the tests are about.
 fn run_num(src: &str) -> f64 {
-    match run_value(src) {
-        Value::Double(x) => x,
-        Value::Int(i) => i as f64,
-        Value::Integer(i) => i
+    // The `Integer` sum needs the arena to decode its payload, so the value and
+    // the world it came from travel together here.
+    let (defs, expr) = src
+        .rsplit_once("main = ")
+        .expect("the source must bind `main` to the evaluated expression");
+    let expr = expr.trim().trim_end_matches(';');
+    let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
+    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let v = prog.result().expect("the run must produce a single result");
+    match prog.arena().get(v).unwrap() {
+        Value::Double(x) => *x,
+        Value::Int(i) => *i as f64,
+        Value::Sum(..) => common::integer_value(&prog, prog.arena().get(v).unwrap())
             .to_string()
             .parse::<f64>()
             .expect("an Integer fits an f64 here"),

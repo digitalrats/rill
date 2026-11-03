@@ -625,8 +625,9 @@ mod standalone_signatures {
         // `default (Integer, Double)`'s first entry. So this is `Integer`, not
         // `Int`: the earlier assertion pinned one track where the language
         // leaves it open.
+        let world = eval("f x = x + 1;", "f 1").expect("the source must compile and run");
         assert_eq!(
-            integral(&value_of("f x = x + 1;", "f 1")),
+            integral(&world, &out_value(&world)),
             2,
             "an unconstrained `f x = x + 1` is `Num`-polymorphic, defaulted to Integer at use"
         );

@@ -363,6 +363,65 @@ fn latch_fault<T: Transcendental, const BUF: usize>(
     }
 }
 
+/// The `Integer` sum's constructor tags, in GHC's declaration order.
+const INTEGER_IS: u32 = 0;
+const INTEGER_IP: u32 = 1;
+const INTEGER_IN: u32 = 2;
+
+/// The `ByteArray#` magnitude bytes for a value, zero-padded to whole 8-byte
+/// words. The ONE place the padding rule lives, so `integerToBytes` and the
+/// constructor encoder cannot disagree.
+fn integer_magnitude_bytes(v: &BigInt) -> Vec<u8> {
+    let mut bytes = v.magnitude().to_bytes_be();
+    while !bytes.len().is_multiple_of(8) {
+        bytes.insert(0, 0);
+    }
+    bytes
+}
+
+/// Build the `Integer` SUM for `v`, choosing the constructor by value.
+///
+/// Measured against GHC 9.10.3: the boundary is exactly `i64`'s range, so
+/// `-2^63` is `IS` although its magnitude needs 64 bits. `IP`/`IN` carry the
+/// MAGNITUDE (non-negative) with the sign in the constructor.
+fn alloc_integer<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    v: BigInt,
+) -> Option<ArenaRef> {
+    let (tag, payload) = match v.to_i64() {
+        Some(i) => (INTEGER_IS, Value::Int(i)),
+        None if v.sign() == num_bigint::Sign::Minus => (
+            INTEGER_IN,
+            Value::Bytes(Box::new(integer_magnitude_bytes(&v))),
+        ),
+        None => (
+            INTEGER_IP,
+            Value::Bytes(Box::new(integer_magnitude_bytes(&v))),
+        ),
+    };
+    let payload_ref = alloc_owned(ir, world, payload)?;
+    alloc_owned(ir, world, Value::Sum(tag, vec![payload_ref]))
+}
+
+/// Decode an `Integer` sum back to its exact value. `None` when `r` is not one.
+///
+/// The ONE bridge from the representation to arithmetic: every consumer reads a
+/// `BigInt`, so no caller can invent a second interpretation of the three
+/// constructors.
+fn integer_of(arena: &Arena<Value>, r: ArenaRef) -> Option<BigInt> {
+    let Value::Sum(tag, payload) = arena.get(r)? else {
+        return None;
+    };
+    let head = arena.get(*payload.first()?)?;
+    match (*tag, head) {
+        (INTEGER_IS, Value::Int(i)) => Some(BigInt::from(*i)),
+        (INTEGER_IP, Value::Bytes(b)) => Some(BigInt::from_bytes_be(num_bigint::Sign::Plus, b)),
+        (INTEGER_IN, Value::Bytes(b)) => Some(BigInt::from_bytes_be(num_bigint::Sign::Minus, b)),
+        _ => None,
+    }
+}
+
 /// The constructor tag of a value register's sum value, if any.
 fn value_reg_ctor<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
@@ -785,8 +844,11 @@ fn value_cmp_ref(arena: &Arena<Value>, a: &Value, b: &Value) -> i8 {
     use Value::*;
     match (a, b) {
         (Int(x), Int(y)) => x.cmp(y) as i8,
-        // Numeric order, exactly like `Int` — not sign-magnitude byte order.
-        (Integer(x), Integer(y)) => x.cmp(y) as i8,
+        // An `Integer` is a SUM now, so the numeric order it needs is the
+        // `ValueCompareBigInt` instruction's job (it decodes through
+        // `integer_of`). Reaching here means a structural comparison was asked
+        // for two sums, and the sum arm below orders by constructor tag — which
+        // is why the `Integer` instance never takes this path.
         // `total_cmp` is a genuine total order: NaN sorts greatest and NaN ≡
         // NaN, so NaN keys in maps and sets stay well-defined and the ordering
         // is transitive. A `partial_cmp`-with-`Equal`-fallback would be an
@@ -907,9 +969,6 @@ fn kind_rank(v: &Value) -> i8 {
         // A dictionary is a fresh variant, so it appends after every existing
         // rank; all previously-built values keep their cross-kind order.
         Dictionary { .. } => 19,
-        // `Integer` is a fresh variant; appended so every existing rank keeps
-        // its cross-kind meaning.
-        Integer(_) => 20,
         // `Rational` likewise appends, so every rank above keeps its meaning.
         Rational(_) => 21,
     }
@@ -1005,7 +1064,10 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
     match world.arena.get(head) {
         Some(Value::Bottom) => ArithmeticOperand::Bottom,
         Some(Value::Int(i)) => ArithmeticOperand::Int(*i),
-        Some(Value::Integer(i)) => ArithmeticOperand::Integer(i.clone()),
+        Some(Value::Sum(..)) => match integer_of(&world.arena, head) {
+            Some(i) => ArithmeticOperand::Integer(i),
+            None => ArithmeticOperand::Absent,
+        },
         Some(Value::Rational(r)) => ArithmeticOperand::Rational((**r).clone()),
         Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
         _ => ArithmeticOperand::Absent,
@@ -1145,7 +1207,7 @@ fn exec_value_arith<T: Transcendental, const BUF: usize>(
             ValueArith::Div => None,
         };
         if let Some(v) = exact {
-            world.value_regs[dst] = alloc_owned(ir, world, Value::Integer(v));
+            world.value_regs[dst] = alloc_integer(ir, world, v);
             return;
         }
     }
@@ -1315,7 +1377,12 @@ fn exec_value_unary<T: Transcendental, const BUF: usize>(
                 },
                 ValueUnOp::Recip => unreachable!("checked above"),
             };
-            Value::Integer(out)
+            // A `Sum` is not a plain `Value`, so the integer arm allocates here
+            // and stores directly — the remaining arms build a plain `Value`.
+            if let Some(r) = alloc_integer(ir, world, out) {
+                world.value_regs[dst] = Some(r);
+            }
+            return;
         }
         ArithmeticOperand::Double(f) => Value::Double(match op {
             ValueUnOp::Negate => -f,
@@ -1550,7 +1617,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            world.value_regs[dst + base] = alloc_owned(ir, world, Value::Integer(out));
+            world.value_regs[dst + base] = alloc_integer(ir, world, out);
         }
         crate::ir::ValueTyTag::Double => {
             let out = match v {
@@ -1802,8 +1869,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             if let Some(old) = world.value_regs[*dst + base].take() {
                 drops.push(old);
             }
-            world.value_regs[*dst + base] =
-                alloc_owned(ir, world, Value::Integer((**value).clone()));
+            world.value_regs[*dst + base] = alloc_integer(ir, world, (**value).clone());
         }
         ValueInstr::ValueIntegerTag { dst, src } => {
             // The boundary is "fits `Int#`", NOT "magnitude below 64 bits":
@@ -1890,7 +1956,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             {
                 Some(big) => {
                     let mut bytes = big.magnitude().to_bytes_be();
-                    while bytes.len() % 8 != 0 {
+                    while !bytes.len().is_multiple_of(8) {
                         bytes.insert(0, 0);
                     }
                     world.value_regs[*dst + base] =
@@ -1919,7 +1985,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 .map(|bytes| BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes));
             match decoded {
                 Some(v) => {
-                    world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Integer(v));
+                    world.value_regs[*dst + base] = alloc_integer(ir, world, v);
                 }
                 None => latch_fault(ir, world, "`integerFromBytes` needs a `ByteArray#` operand"),
             }
@@ -2524,6 +2590,34 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 alloc_owned(ir, world, Value::Map { pairs })
             } else {
                 None
+            };
+        }
+        ValueInstr::ValueCompareBigInt { dst, op, a, b } => {
+            // Numeric order over the decoded values. A non-`Integer` operand is a
+            // lowering bug and faults by name, never a silent ordering.
+            let decoded = (
+                forced_operand(ir, world, *a + base, drops)
+                    .and_then(|r| integer_of(&world.arena, r)),
+                forced_operand(ir, world, *b + base, drops)
+                    .and_then(|r| integer_of(&world.arena, r)),
+            );
+            world.value_regs[*dst + base] = match decoded {
+                (Some(x), Some(y)) => {
+                    let c = x.cmp(&y) as i8;
+                    let b = match op {
+                        CmpOp::Eq => c == 0,
+                        CmpOp::Ne => c != 0,
+                        CmpOp::Lt => c < 0,
+                        CmpOp::Gt => c > 0,
+                        CmpOp::Le => c <= 0,
+                        CmpOp::Ge => c >= 0,
+                    };
+                    alloc_owned(ir, world, Value::bool(b))
+                }
+                _ => {
+                    latch_fault(ir, world, "`integer comparison` needs two Integer operands");
+                    None
+                }
             };
         }
         ValueInstr::ValueCompare { dst, op, a, b } => {
@@ -3141,7 +3235,7 @@ fn array_shape<T: Transcendental, const BUF: usize>(
     // what GHC 9.10.3 answers), so the standard `Ix Integer` /
     // `Ix (Pair Integer Integer)` instances reach here. Both tracks denote the
     // same number for any bounds an arena can hold.
-    let integral = |v: &Value| matches!(v, Value::Int(_) | Value::Integer(_));
+    let integral = |v: &Value| matches!(v, Value::Int(_) | Value::Sum(..));
     match (world.arena.get(f0), world.arena.get(f1)) {
         (Some(a), Some(b)) if integral(a) && integral(b) => {
             let (Some(lo), Some(hi)) = (
@@ -3330,7 +3424,7 @@ fn forced_bigint<T: Transcendental, const BUF: usize>(
     let r = force(ir, world, r, drops);
     match world.arena.get(r) {
         Some(Value::Int(i)) => Some(BigInt::from(*i)),
-        Some(Value::Integer(i)) => Some(i.clone()),
+        Some(Value::Sum(..)) => integer_of(&world.arena, r),
         _ => None,
     }
 }
@@ -4079,16 +4173,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `show_integer` is typed `Integer -> String` — a non-`Integer`
             // operand is a lowering bug and yields "no value", never a rounded
             // rendering of a bignum.
-            let v = world
-                .value_regs
-                .get(base + args[0])
-                .copied()
-                .flatten()
-                .and_then(|r| world.arena.get(r))
-                .and_then(|v| match v {
-                    Value::Integer(i) => Some(i.to_string()),
-                    _ => None,
-                });
+            let v = match world.value_regs.get(base + args[0]).copied().flatten() {
+                Some(r) => {
+                    let head = force(ir, world, r, drops);
+                    integer_of(&world.arena, head).map(|i| i.to_string())
+                }
+                None => None,
+            };
             world.value_regs[dst] = v.and_then(|s| alloc_owned(ir, world, Value::String(s)));
         }
         ShowBool => {
@@ -4574,7 +4665,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // was addressed with the narrowed value. Classifying by the
             // OPERAND's own kind keeps the two in step.
             let integral_kind = |v: &Value| match v {
-                Value::Integer(_) => Some(true),
+                Value::Sum(..) => Some(true),
                 Value::Int(_) => Some(false),
                 _ => None,
             };
@@ -4602,12 +4693,12 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let integer = world
                 .arena
                 .get(fields[0])
-                .map(|v| matches!(v, Value::Integer(_)))
+                .map(|v| matches!(v, Value::Sum(..)))
                 .unwrap_or(false)
                 || world
                     .arena
                     .get(fields[1])
-                    .map(|v| matches!(v, Value::Integer(_)))
+                    .map(|v| matches!(v, Value::Sum(..)))
                     .unwrap_or(false);
             let (lo, hi) = match (
                 forced_bigint(ir, world, fields[0], drops),
@@ -4659,28 +4750,29 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 world.value_regs[dst] = None;
                 return;
             };
-            let mut ok = true;
             for k in 0..n {
                 let elem = if integer {
-                    Value::Integer(BigInt::from(lo + k as i64))
-                } else {
-                    Value::Int(lo + k as i64)
-                };
-                match alloc_owned(ir, world, elem) {
-                    Some(r) => elems.push(r),
-                    None => {
-                        ok = false;
-                        break;
+                    // A `Sum` owns its payload ref, so the element is built by
+                    // `alloc_integer` rather than inline.
+                    match alloc_integer(ir, world, BigInt::from(lo + k as i64)) {
+                        Some(r) => r,
+                        None => {
+                            world.value_regs[dst] = None;
+                            return;
+                        }
                     }
-                }
-            }
-            if !ok {
-                for e in &elems {
-                    world.arena.drop_ref(*e);
-                }
-                world.arena.put_buf(elems);
-                world.value_regs[dst] = None;
-                return;
+                } else {
+                    match alloc_owned(ir, world, Value::Int(lo + k as i64)) {
+                        Some(r) => r,
+                        None => {
+                            world.value_regs[dst] = None;
+                            return;
+                        }
+                    }
+                };
+                // `elem` is already an arena ref (both branches allocate), so it
+                // is pushed directly — wrapping it again would double-own it.
+                elems.push(elem);
             }
             world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems });
         }
@@ -5000,11 +5092,12 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             world.value_regs[dst] = match (a, b) {
                 (Ok((a, track)), Ok((b, _))) => {
                     let g = integer_gcd(&a, &b);
-                    let v = match track {
-                        IntegralTrack::Int => Value::Int(g.to_i64().unwrap_or(0)),
-                        IntegralTrack::Integer => Value::Integer(g),
-                    };
-                    alloc_owned(ir, world, v)
+                    match track {
+                        IntegralTrack::Int => {
+                            alloc_owned(ir, world, Value::Int(g.to_i64().unwrap_or(0)))
+                        }
+                        IntegralTrack::Integer => alloc_integer(ir, world, g),
+                    }
                 }
                 (Err(why), _) | (_, Err(why)) => {
                     latch_fault(ir, world, why);
@@ -5057,15 +5150,15 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            let mk = |v: BigInt| match field_track {
-                IntegralTrack::Int => Value::Int(v.to_i64().unwrap_or(0)),
-                IntegralTrack::Integer => Value::Integer(v),
+            let mk = |ir: &Ir, world: &mut WorldState<T, BUF>, v: BigInt| match field_track {
+                IntegralTrack::Int => alloc_owned(ir, world, Value::Int(v.to_i64().unwrap_or(0))),
+                IntegralTrack::Integer => alloc_integer(ir, world, v),
             };
-            let Some(num_ref) = alloc_owned(ir, world, mk(n)) else {
+            let Some(num_ref) = mk(ir, world, n) else {
                 world.value_regs[dst] = None;
                 return;
             };
-            let Some(den_ref) = alloc_owned(ir, world, mk(d)) else {
+            let Some(den_ref) = mk(ir, world, d) else {
                 world.arena.drop_ref(num_ref);
                 world.value_regs[dst] = None;
                 return;
@@ -5543,7 +5636,7 @@ fn forced_i64<T: Transcendental, const BUF: usize>(
         // An `Integer` index is what `default (Integer, Double)` produces for an
         // unconstrained bounds/index literal; an offset that fits an `i64` is the
         // same offset on either integral track.
-        Some(Value::Integer(i)) => i64::try_from(i).ok(),
+        Some(Value::Sum(..)) => integer_of(&world.arena, r).and_then(|i| i64::try_from(i).ok()),
         Some(Value::Double(f)) if f.is_finite() && f.fract() == 0.0 => Some(*f as i64),
         _ => None,
     }

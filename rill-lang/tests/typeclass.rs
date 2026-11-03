@@ -503,10 +503,13 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     ] {
         assert!(infer(src).is_ok(), "`{src}` must typecheck ({why})");
     }
-    // With NO position the binding is still defaulted, so the value is exact.
+    // With NO position the binding is still defaulted to `Integer`, so the value
+    // is exact — decoded from the sum, which is the representation now.
+    let world = eval_ffi("", "let a = 1 in a + 2", ForeignRegistry::<f32>::new())
+        .expect("the defaulted binding must compile");
     assert_eq!(
-        run("main = let a = 1 in a + 2;"),
-        rill_lang::arena::Value::Integer(3.into()),
+        common::integer_value(&world, world.arena().get(world.result().unwrap()).unwrap()),
+        3.into(),
         "an unconstrained `let` literal defaults to `Integer` (Report §4.3.4)"
     );
     // A genuinely polymorphic binding is untouched by the channel.
@@ -548,9 +551,15 @@ fn from_integral_is_from_integer_of_to_integer() {
         run("x :: Double;\nx = fromIntegral (3 :: Int);\nmain = x;"),
         rill_lang::arena::Value::Double(3.0)
     );
+    let world = eval_ffi(
+        "x :: Integer;\nx = fromIntegral (3 :: Int);",
+        "x",
+        ForeignRegistry::<f32>::new(),
+    )
+    .expect("the `Integer` target must compile");
     assert_eq!(
-        run("x :: Integer;\nx = fromIntegral (3 :: Int);\nmain = x;"),
-        rill_lang::arena::Value::Integer(3.into())
+        common::integer_value(&world, world.arena().get(world.result().unwrap()).unwrap()),
+        3.into()
     );
     // The source must be `Integral`: `Double` is not. GHC rejects this with
     // `No instance for Integral Double`, and so does rill — the source type is
@@ -664,7 +673,7 @@ fn integral_division_satisfies_the_report_sign_laws() {
         )
         .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
         match world.arena().get(world.result().unwrap()).unwrap() {
-            rill_lang::arena::Value::Integer(v) => v.clone(),
+            v @ rill_lang::arena::Value::Sum(..) => common::integer_value(&world, v),
             other => panic!("expected an Integer, got {other:?}"),
         }
     };
@@ -758,7 +767,9 @@ fn an_open_expectation_defers_instead_of_failing() {
         .unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"));
         match world.arena().get(world.result().unwrap()).unwrap() {
             rill_lang::arena::Value::Double(v) => format!("Double({v})"),
-            rill_lang::arena::Value::Integer(v) => format!("Integer({v})"),
+            v @ rill_lang::arena::Value::Sum(..) => {
+                format!("Integer({})", common::integer_value(&world, v))
+            }
             rill_lang::arena::Value::Int(v) => format!("Int({v})"),
             other => panic!("expected a number, got {other:?}"),
         }

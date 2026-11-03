@@ -14,6 +14,7 @@
 pub mod common;
 
 use common::*;
+use rill_lang::arena::Value;
 use rill_lang::ast::TypeExpr;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::types::ffi::ffi_sig_from_typeexpr;
@@ -29,7 +30,30 @@ fn compile(src: &str) -> Result<String, String> {
     match eval_ffi(defs, expr, ForeignRegistry::<f32>::new()) {
         Ok(world) => {
             let v = world.result().expect("the run must produce a result");
-            Ok(format!("{:?}", world.arena().get(v).unwrap()))
+            // An `Integer` is a SUM now, so its readable form is its VALUE —
+            // which is what these assertions are about (`Integer(1)`, not
+            // `Sum(0, ..)`).
+            match world.arena().get(v).unwrap() {
+                // ONLY an `Integer` sum is rendered as its value: every other
+                // sum (`Cons`/`Nil`, `Just`, a user constructor) keeps its own
+                // `Debug` form. `integer_value` panics on a non-`Integer` sum,
+                // which is why the payload shape decides and not the variant.
+                Value::Sum(tag, payload)
+                    if *tag <= 2
+                        && payload.first().is_some_and(|r| {
+                            matches!(
+                                world.arena().get(*r),
+                                Some(Value::Int(_)) | Some(Value::Bytes(_))
+                            )
+                        }) =>
+                {
+                    Ok(format!(
+                        "Integer({})",
+                        common::integer_value(&world, world.arena().get(v).unwrap())
+                    ))
+                }
+                other => Ok(format!("{other:?}")),
+            }
         }
         Err(e) => Err(format!("{e}")),
     }

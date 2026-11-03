@@ -541,6 +541,23 @@ pub enum ValueInstr {
         /// The `ByteArray#` register decoded.
         src: usize,
     },
+    /// Compare two `Integer` sums NUMERICALLY.
+    ///
+    /// The structural `ValueCompare` cannot do this: its `Sum` arm orders by
+    /// constructor TAG first (`IS`=0, `IP`=1, `IN`=2), which says
+    /// `-2^63-1 > 2^63`. GHC hand-writes `instance Ord Integer` for the same
+    /// reason. Both operands are decoded through `integer_of`, the ONE bridge
+    /// from the representation to a `BigInt`.
+    ValueCompareBigInt {
+        /// Destination value register (a `Bool` sum).
+        dst: usize,
+        /// The comparison.
+        op: CmpOp,
+        /// Left operand: an `Integer` sum.
+        a: usize,
+        /// Right operand: an `Integer` sum.
+        b: usize,
+    },
     /// Create a `Double` value.
     ValueConstDouble {
         /// Destination value register.

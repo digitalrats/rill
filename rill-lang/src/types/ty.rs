@@ -3745,6 +3745,19 @@ impl TypeEnv {
     ///
     /// Data-driven off [`Self::buffer_ctors`], so the lowering kernel selector
     /// does not carry its own list of buffer spellings.
+    /// Whether an instance key names the `Integer` type.
+    ///
+    /// `Integer` is a DECLARED sum now, so its key comes from
+    /// [`value_type_key`] rather than a scalar entry; the head spelling is the
+    /// same string, which is why the comparison is by NAME.
+    pub fn instance_key_is_integer(&self, key: &str) -> bool {
+        key == "Integer"
+    }
+
+    /// Whether an instance key names a BUFFER type (`FixedBuffer <elem>`).
+    ///
+    /// A buffer's instance head is the CONSTRUCTOR applied to its element, so
+    /// the key is `FixedBuffer Double` and the head spelling is `FixedBuffer`.
     pub fn instance_key_is_buffer(&self, key: &str) -> bool {
         self.buffer_role(key.split(' ').next().unwrap_or(key))
             .is_some()

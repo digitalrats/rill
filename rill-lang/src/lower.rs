@@ -229,6 +229,7 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
         i,
         ValueInstr::ValueConstInt { .. }
             | ValueInstr::ValueConstInteger { .. }
+            | ValueInstr::ValueCompareBigInt { .. }
             // The two classification kernels each allocate their `Int` result, so
             // the arena is provisioned for them: omitting them left the capacity
             // 8 raw slots short per call (32 after the safety multiplier), which
@@ -7031,12 +7032,33 @@ impl<'a> Lowerer<'a> {
                     _ => unreachable!("the comparison kernels are the only ones in this arm"),
                 };
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueCompare {
-                    dst,
-                    op,
-                    a: arg_regs[0],
-                    b: arg_regs[1],
-                });
+                // `Integer` compares NUMERICALLY: the structural sum arm orders
+                // by constructor tag, which is not the numeric order (GHC
+                // hand-writes `instance Ord Integer` for the same reason).
+                // The kernel choice follows the OPERAND type, not the instance
+                // key alone: `n == 0.0` can arrive with a stale `Integer` key and
+                // `Double` operands (a pre-existing dispatch defect that the
+                // structural comparison used to swallow silently). Comparing
+                // `Double`s with the integer kernel must never happen, so the
+                // operand type decides, and a key/operand disagreement takes the
+                // structural path the operands actually need.
+                let both_integer = arg_tys.len() >= 2
+                    && arg_tys.iter().take(2).all(crate::types::ty::is_integer_ty);
+                if both_integer && self.env.instance_key_is_integer(ty_name) {
+                    self.emit_value(ValueInstr::ValueCompareBigInt {
+                        dst,
+                        op,
+                        a: arg_regs[0],
+                        b: arg_regs[1],
+                    });
+                } else {
+                    self.emit_value(ValueInstr::ValueCompare {
+                        dst,
+                        op,
+                        a: arg_regs[0],
+                        b: arg_regs[1],
+                    });
+                }
                 Ok((dst, ValueTy::bool_ty()))
             }
             // Ring arithmetic: scalar (`ValueAdd` family) or whole-buffer

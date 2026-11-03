@@ -21,9 +21,12 @@ fn run_float(src: &str) -> f64 {
         // An unconstrained numeric literal defaults along
         // `default (Integer, Double)`, so `7` is `Integer` — GHC measures the
         // same type for it. The scalar view is the same number.
-        rill_lang::arena::Value::Integer(i) => {
-            f64::from(i.to_string().parse::<f64>().unwrap_or(0.0))
-        }
+        rill_lang::arena::Value::Sum(..) => f64::from(
+            common::integer_value(&prog, prog.arena().get(v).unwrap())
+                .to_string()
+                .parse::<f64>()
+                .unwrap_or(0.0),
+        ),
         other => panic!("unexpected output {other:?}"),
     }
 }

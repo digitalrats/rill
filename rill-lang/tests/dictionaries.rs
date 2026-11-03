@@ -276,10 +276,10 @@ fn a_mixed_int_and_double_operand_is_a_type_error_not_a_wrong_answer() {
         "`1 + 2` is `Num Integer`; table = {:?}",
         table(&int)
     );
-    assert_eq!(
-        out_value(&eval("", "1 + 2").unwrap()),
-        Value::Integer(3.into())
-    );
+    // `Integer` is a SUM now, so the value is decoded rather than pattern-matched
+    // against a retired leaf.
+    let w = eval("", "1 + 2").unwrap();
+    assert_eq!(common::integer_value(&w, &out_value(&w)), 3.into());
     let dbl = ir_of("main = 1.0 + 2.0;");
     assert!(
         has(&dbl, "Num", "Double"),
@@ -1447,7 +1447,7 @@ fn the_table_does_not_change_what_a_program_computes() {
             "(1.0 + 2.0) * 3.0 - 4.0 / 2.0",
             Value::Double(7.0),
         ),
-        ("Int math", "", "1 + 2 * 3", Value::Integer(7.into())),
+        ("Int math", "", "1 + 2 * 3", Value::Int(7)),
         (
             "comparison",
             "",
@@ -1465,11 +1465,27 @@ fn the_table_does_not_change_what_a_program_computes() {
     ];
     for (what, defs, expr, expected) in cases {
         let world = eval(defs, expr).unwrap_or_else(|e| panic!("`{what}` must run: {e}"));
-        assert_eq!(
-            out_value(&world),
-            expected,
-            "`{what}` must compute the pre-dictionary result"
-        );
+        let got = out_value(&world);
+        // An `Integer` result is a SUM now, so it is compared by VALUE rather
+        // than by representation — the assertion is about the number, not the
+        // constructor that carries it.
+        if matches!(got, Value::Sum(..)) {
+            // The expectation for an `Integer` case is written as the plain
+            // number it must equal.
+            let Value::Int(want) = expected else {
+                panic!("an `Integer` case must state its expectation as `Value::Int`");
+            };
+            assert_eq!(
+                common::integer_value(&world, &got),
+                want.into(),
+                "`{what}` must compute the pre-dictionary result"
+            );
+        } else {
+            assert_eq!(
+                got, expected,
+                "`{what}` must compute the pre-dictionary result"
+            );
+        }
         assert_eq!(
             world.dict_consistency(),
             Vec::<String>::new(),

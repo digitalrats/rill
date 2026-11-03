@@ -54,7 +54,7 @@ fn pair_heterogeneous_fields() {
     // `p.second : Integer` — heterogeneous Pair fields must typecheck, and an
     // unconstrained literal defaults along `default (Integer, Double)` to
     // `Integer` (GHC 9.10.3 measures `p :: (Double, Integer)`).
-    assert_eq!(integral(prog.arena().get(v).unwrap()), 2);
+    assert_eq!(integral(&prog, prog.arena().get(v).unwrap()), 2);
 }
 
 #[test]

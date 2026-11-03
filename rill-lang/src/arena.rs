@@ -9,7 +9,6 @@
 
 pub use rill_core::memory::{Arena, ArenaError, ArenaRef, ArenaValue, BufferPool};
 
-use num_bigint::BigInt;
 use num_rational::BigRational;
 
 /// Call-by-need state of a thunk cell.
@@ -43,8 +42,6 @@ pub enum ValueKind {
     Int,
     /// Floating-point value.
     Double,
-    /// Arbitrary-precision integer value (`Integer`).
-    Integer,
     /// Arbitrary-precision rational value (`Rational`): an exact fractional
     /// literal's payload.
     Rational,
@@ -200,12 +197,10 @@ pub enum Value {
     Int(i64),
     /// Floating-point payload.
     Double(f64),
-    /// Arbitrary-precision integer payload — Haskell 2010 `Integer`.
-    ///
-    /// A leaf: the payload is boxed-in-enum (`BigInt` is 32 bytes) and owns no
-    /// arena children, exactly like [`Value::Int`]. `Int` and `Integer` are
-    /// DISTINCT types; nothing widens one into the other implicitly.
-    Integer(BigInt),
+    // `Integer` has NO leaf: it is `Value::Sum(IS | IP | IN, [payload])`
+    // (GHC's `data Integer = IS Int# | IP ByteArray# | IN ByteArray#`). The
+    // leaf variant that used to stand here gave one concept two runtime
+    // representations, which is the defect this change removes.
     /// Arbitrary-precision RATIONAL payload — Haskell 2010 `Rational`, the
     /// exact value a fractional literal denotes.
     ///
@@ -339,7 +334,6 @@ impl Value {
         match self {
             Value::Int(_) => ValueKind::Int,
             Value::Double(_) => ValueKind::Double,
-            Value::Integer(_) => ValueKind::Integer,
             Value::Rational(_) => ValueKind::Rational,
             Value::Bytes(_) => ValueKind::Bytes,
             Value::String(_) => ValueKind::String,
@@ -512,15 +506,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integer_is_a_leaf_value_of_the_same_size_class() {
-        use num_bigint::BigInt;
-        // `Integer` is a numeric LEAF: it owns no arena children.
-        let v = Value::Integer(BigInt::from(1_000_000_000_000_000_000_i64));
-        assert_eq!(v.kind(), ValueKind::Integer);
-        let mut seen: Vec<ArenaRef> = Vec::new();
-        v.visit_refs(|r| seen.push(r));
-        assert!(seen.is_empty(), "an Integer must own no arena refs");
-        // The payload is 32 bytes; the enum must not grow past its current 48.
+    fn the_value_enum_stays_within_its_size_ceiling() {
+        // `Integer` is a SUM now, so its payload is an arena ref and the enum's
+        // widest variant is unchanged. The ceiling still matters: `Rational` and
+        // `Bytes` are boxed for exactly this reason.
         assert!(
             std::mem::size_of::<Value>() <= 48,
             "Value must not grow: {} bytes",

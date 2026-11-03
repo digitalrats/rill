@@ -122,7 +122,7 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 
 fn int_pair(prog: &WorldState<f32, 256>, v: &Value) -> (i64, i64) {
     let (lo, hi) = pair_values(prog, v);
-    (integral(&lo), integral(&hi))
+    (integral(&prog, &lo), integral(&prog, &hi))
 }
 
 /// `(flat elements, ((lo1, hi1), (lo2, hi2)))` of a matrix value.

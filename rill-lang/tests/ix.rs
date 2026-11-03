@@ -127,7 +127,7 @@ fn list_ints(prog: &WorldState<f32, 256>, v: &Value) -> Vec<i64> {
     // `[(Integer, Integer)]`. Both tracks denote the same index.
     elems
         .iter()
-        .map(|r| integral(prog.arena().get(*r).expect("element resolves")))
+        .map(|r| integral(prog, prog.arena().get(*r).expect("element resolves")))
         .collect()
 }
 
@@ -159,7 +159,7 @@ fn array_1d(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
     let (bounds, elems) = array_parts(v);
     let bounds = prog.arena().get(bounds).expect("bounds resolve").clone();
     let (lo, hi) = pair_values(prog, &bounds);
-    let (lo, hi) = (integral(&lo), integral(&hi));
+    let (lo, hi) = (integral(&prog, &lo), integral(&prog, &hi));
     let values = elems
         .iter()
         .map(|r| match prog.arena().get(*r) {
@@ -299,7 +299,7 @@ fn ix_pair_range_is_row_major_and_empty_for_an_empty_dimension() {
             .map(|r| {
                 let cell = prog.arena().get(*r).expect("cell resolves").clone();
                 let (a, b) = pair_values(&prog, &cell);
-                (integral(&a), integral(&b))
+                (integral(&prog, &a), integral(&prog, &b))
             })
             .collect(),
         other => panic!("expected a List, got {other:?}"),
@@ -461,8 +461,8 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
     let (prog, v) = run(&src);
     let (b, cells) = pair_values(&prog, &v);
     let (lo, hi) = pair_values(&prog, &b);
-    assert_eq!(integral(&lo), 0);
-    assert_eq!(integral(&hi), 3);
+    assert_eq!(integral(&prog, &lo), 0);
+    assert_eq!(integral(&prog, &hi), 3);
     let (c0, c2) = pair_values(&prog, &cells);
     assert_eq!(c0, Value::Double(1.5));
     assert_eq!(c2, Value::Double(3.5));
@@ -500,8 +500,8 @@ fn bounds_and_elems_are_direct_reads_of_a_list_array() {
     let (prog, v) = run(&src);
     let (b, es) = pair_values(&prog, &v);
     let (lo, hi) = pair_values(&prog, &b);
-    assert_eq!(integral(&lo), -1);
-    assert_eq!(integral(&hi), 0);
+    assert_eq!(integral(&prog, &lo), -1);
+    assert_eq!(integral(&prog, &hi), 0);
     assert_eq!(list_floats(&prog, &es), vec![7.0, 8.0]);
 }
 
@@ -532,7 +532,7 @@ fn assocs_pairs_each_index_with_its_element() {
             let pair = prog.arena().get(*r).expect("pair resolves").clone();
             let (i, e) = pair_values(&prog, &pair);
             match e {
-                Value::Double(f) => (integral(&i), f),
+                Value::Double(f) => (integral(&prog, &i), f),
                 other => panic!("expected an (index, Double) assoc, got ({i:?}, {other:?})"),
             }
         })
@@ -551,7 +551,7 @@ fn list_cells(prog: &WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
         .map(|r| {
             let cell = prog.arena().get(*r).expect("cell resolves").clone();
             let (i, j) = pair_values(prog, &cell);
-            (integral(&i), integral(&j))
+            (integral(&prog, &i), integral(&prog, &j))
         })
         .collect()
 }
@@ -570,7 +570,7 @@ fn list_cell_assocs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), 
             let (ix, e) = pair_values(prog, &pair);
             let (i, j) = pair_values(prog, &ix);
             match e {
-                Value::Double(e) => ((integral(&i), integral(&j)), e),
+                Value::Double(e) => ((integral(&prog, &i), integral(&prog, &j)), e),
                 other => panic!(
                     "expected a ((index, index), Double) assoc, got ({i:?}, {j:?}, {other:?})"
                 ),
@@ -710,10 +710,16 @@ fn ixmap_transposes_a_two_by_three_matrix() {
                 other => panic!("expected a Double element, got {other:?}"),
             })
             .collect();
-        (l1, l2, u1, u2, values)
+        (
+            integral(prog, &l1),
+            integral(prog, &l2),
+            integral(prog, &u1),
+            integral(prog, &u2),
+            values,
+        )
     });
     assert_eq!(
-        (integral(&l1), integral(&l2), integral(&u1), integral(&u2)),
+        (l1, l2, u1, u2),
         (0, 0, 2, 1),
         "the result has the new 3x2 bounds"
     );

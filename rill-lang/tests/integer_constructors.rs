@@ -67,3 +67,49 @@ fn the_type_keeps_its_registry_key_so_instances_still_apply() {
         "1"
     );
 }
+
+#[test]
+fn the_constructor_is_chosen_by_value_at_runtime() {
+    // Same boundary as step 1's `integerTag`, now observable through the VALUE:
+    // 2^63-1 fits a machine word (IS), 2^63 does not (IP), -2^63 does (IS).
+    let tag = "f :: Integer -> Int;\nf x = case x of { IS _ -> 0; IP _ -> 1; IN _ -> 2 };\nmain = do { write (Just (show_int (f 9223372036854775807))) stdout; write (Just \",\") stdout; write (Just (show_int (f 9223372036854775808))) stdout; write (Just \",\") stdout; write (Just (show_int (f (-9223372036854775808)))) stdout; write (Just \",\") stdout; write (Just (show_int (f (-9223372036854775809)))) stdout; return () };";
+    assert_eq!(run(tag), "0,1,0,2");
+}
+
+#[test]
+fn integers_order_by_value_not_by_constructor_tag() {
+    // The structural sum arm orders by constructor TAG: IS=0, IP=1, IN=2. That
+    // says `IN` > `IP`, i.e. `-2^63-1 > 2^63`, which is backwards. GHC answers
+    // these by its hand-written `instance Ord Integer`.
+    assert_eq!(
+        run("main = do { write (Just (show_bool ((-9223372036854775809) < (9223372036854775808 :: Integer)))) stdout; return () };"),
+        "True"
+    );
+    assert_eq!(
+        run("main = do { write (Just (show_bool ((9223372036854775808 :: Integer) > (1 :: Integer)))) stdout; return () };"),
+        "True"
+    );
+    assert_eq!(
+        run("main = do { write (Just (show_bool ((-9223372036854775809) == (-9223372036854775809)))) stdout; return () };"),
+        "True"
+    );
+    // The OD-62 lesson, at this type: a negated literal compared to a bound one.
+    assert_eq!(
+        run("a :: Integer;\na = 0 - 100;\nmain = do { write (Just (show_bool (a == (-100)))) stdout; return () };"),
+        "True"
+    );
+}
+
+#[test]
+fn a_thirty_digit_value_survives_the_round_trip_through_its_representation() {
+    // A decode that truncated to `i64` (or an encode that kept only the low
+    // word) shows up as a wrong VALUE here, not as a wrong tag.
+    assert_eq!(
+        run("main = do { write (Just (show_integer (123456789012345678901234567890 + (0 :: Integer)))) stdout; return () };"),
+        "123456789012345678901234567890"
+    );
+    assert_eq!(
+        run("main = do { write (Just (show_integer (gcd (123456789012345678901234567890 :: Integer) (98765432109876543210987654321 :: Integer)))) stdout; return () };"),
+        "900000000090000000009"
+    );
+}

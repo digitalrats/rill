@@ -124,7 +124,7 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 
 fn int_pair(prog: &WorldState<f32, 256>, v: &Value) -> (i64, i64) {
     let (lo, hi) = pair_values(prog, v);
-    (integral(&lo), integral(&hi))
+    (integral(&prog, &lo), integral(&prog, &hi))
 }
 
 /// The element refs of an `Array` value.

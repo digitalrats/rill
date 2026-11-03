@@ -111,10 +111,56 @@ pub fn buffers(world: &WorldState<f32, 256>, dst: &mut [f32]) -> bool {
 /// `listArray (0,2) [...]` as `Array Integer e` (measured). `Int` and
 /// `Integer` are the SAME number on every bounds either can express, so a test
 /// reading a bound must accept both tracks instead of pinning one.
-pub fn integral(v: &Value) -> i64 {
+/// The exact value of an `Integer` SUM, whichever constructor carries it.
+///
+/// `Integer = IS Int# | IP ByteArray# | IN ByteArray#` (GHC's declaration), so a
+/// test that wants the NUMBER must decode the representation. This is the ONE
+/// decoder in the test suite, so a change to the constructors lands in one place.
+pub fn integer_value(prog: &WorldState<f32, 256>, v: &Value) -> num_bigint::BigInt {
+    match v {
+        Value::Sum(tag, payload) => {
+            let head = payload.first().and_then(|r| prog.arena().get(*r));
+            match (tag, head) {
+                (0, Some(Value::Int(i))) => num_bigint::BigInt::from(*i),
+                (1 | 2, Some(Value::Bytes(b))) => {
+                    let sign = if *tag == 2 {
+                        num_bigint::Sign::Minus
+                    } else {
+                        num_bigint::Sign::Plus
+                    };
+                    num_bigint::BigInt::from_bytes_be(sign, b)
+                }
+                _ => panic!("expected an Integer, got Sum({tag}, {head:?})"),
+            }
+        }
+        other => panic!("expected an Integer, got {other:?}"),
+    }
+}
+
+pub fn integral(prog: &WorldState<f32, 256>, v: &Value) -> i64 {
     match v {
         Value::Int(i) => *i,
-        Value::Integer(i) => i64::try_from(i).expect("a bound must fit an i64"),
+        // `Integer` is a SUM now (`IS Int# | IP ByteArray# | IN ByteArray#`).
+        // `IS(0, [Int#])` carries the value directly; `IP`/`IN` carry a byte
+        // magnitude, which a bound that fits an `i64` never needs — but the
+        // helper decodes it anyway so a wrong answer here is a clean panic
+        // rather than a silent zero.
+        Value::Sum(tag, payload) => {
+            let head = payload.first().and_then(|r| prog.arena().get(*r));
+            match (tag, head) {
+                (0, Some(Value::Int(i))) => *i,
+                (1 | 2, Some(Value::Bytes(b))) => {
+                    let sign = if *tag == 2 {
+                        num_bigint::Sign::Minus
+                    } else {
+                        num_bigint::Sign::Plus
+                    };
+                    i64::try_from(num_bigint::BigInt::from_bytes_be(sign, b))
+                        .expect("a bound must fit an i64")
+                }
+                _ => panic!("expected an integral bound, got Sum({tag}, {head:?})"),
+            }
+        }
         other => panic!("expected an integral bound, got {other:?}"),
     }
 }
