@@ -803,14 +803,13 @@ struct Lowerer<'a> {
     /// shapes) carried from inference — the single source of truth for name
     /// resolution in both infer and lower.
     env: &'a TypeEnv,
-    /// The SURFACE mode this lowering was asked for. Kept for the places that
-    /// report it (`render`, diagnostics) and for the capacity arithmetic, which
-    /// is expressed per mode; every BEHAVIOURAL decision reads [`Self::policy`].
-    mode: Mode,
-    /// The two decisions the evaluator actually takes, derived from `mode`.
+    /// The two decisions the evaluator actually takes, derived from the program's
+    /// `Mode` at the entry point.
     ///
-    /// New code asks THIS, not `mode`: a `Mode` comparison in a place that
-    /// should be a policy question is exactly how OD-1 and OD-76 hid.
+    /// This is the ONLY thing lowering asks. There is no `mode` field: a `Mode`
+    /// comparison in a place that should be a policy question is exactly how
+    /// OD-1 (a Strict `let` that never bound) and OD-76 (local recursion that
+    /// overflowed the compiler) hid for as long as they did.
     policy: crate::mode::EvalPolicy,
     /// Recursion guard while inlining value definitions.
     value_inline: HashSet<String>,
@@ -5899,7 +5898,7 @@ impl<'a> Lowerer<'a> {
             // mode has no cell: a body that ALSO needs per-call-site class
             // dispatch would have to specialize to resolve it, so report the
             // definition instead of looping.
-            if self.mode != Mode::Complete && self.is_deferred_sigless_def(name) {
+            if !self.policy.allow_cycles && self.is_deferred_sigless_def(name) {
                 return Some(Err(CompileError::Type {
                     msg: format!("recursive signature-less curried definition `{name}`"),
                     span,
@@ -6198,7 +6197,7 @@ impl<'a> Lowerer<'a> {
         // EXCEPT in complete mode, where a recursive def lives in a shared cell
         // (the STG model): the cell's closure is compiled once from the body, so
         // the reference resolves there and needs no specialization.
-        let anchored_cycle = self.mode == Mode::Complete && self.recursive_locals.contains(name);
+        let anchored_cycle = self.policy.allow_cycles && self.recursive_locals.contains(name);
         if self.is_deferred_sigless_def(name)
             && !anchored_cycle
             && !self.value_locals.iter().any(|s| s.contains_key(name))
@@ -7666,7 +7665,7 @@ impl<'a> Lowerer<'a> {
                 // closures. Detected by the def participating in a reference
                 // cycle (self- OR mutual-recursion: `a = a`, `a = b; b = a`);
                 // the recursion resolves through the cell, not inline.
-                if self.mode == Mode::Complete && self.recursive_locals.contains(name) {
+                if self.policy.allow_cycles && self.recursive_locals.contains(name) {
                     let reg = self.compile_anchor_closure(name, span)?;
                     let ty = self
                         .anchor_types
@@ -7694,7 +7693,7 @@ impl<'a> Lowerer<'a> {
                 // shared state), so inlining the body at each use site is
                 // semantically identical to lifting it once.
                 if self.value_inline.contains(name) {
-                    if self.mode == Mode::Strict {
+                    if !self.policy.allow_cycles {
                         return Err(CompileError::Type {
                             msg: format!("recursive value definition `{name}`"),
                             span,
@@ -7769,7 +7768,7 @@ impl<'a> Lowerer<'a> {
                 // stored in a SHARED cell; references capture the cell, not a
                 // recompiled closure, so the recursion never re-enters this
                 // arm at compile time.
-                if self.mode == Mode::Complete {
+                if self.policy.allow_cycles {
                     let reg = self.compile_anchor_closure(name, span)?;
                     let ty = self
                         .anchor_types
@@ -7818,7 +7817,7 @@ impl<'a> Lowerer<'a> {
                 // writes into the shared cell instead). Keep the write for
                 // safety if a self-cell is ever threaded through.
                 if let Some(sc) = self_cell {
-                    if self.mode == Mode::Complete {
+                    if self.policy.allow_cycles {
                         self.emit_value(ValueInstr::ValueWriteCell { cell: sc, src: dst });
                     }
                 }
@@ -8050,7 +8049,7 @@ impl<'a> Lowerer<'a> {
             return;
         }
         if self.defs.contains_key(name) {
-            if self.mode == Mode::Complete {
+            if self.policy.allow_cycles {
                 out.push(name.to_string());
             }
         } else if !self.resolves_at_lowering(name) {
@@ -8090,7 +8089,7 @@ impl<'a> Lowerer<'a> {
                 // method or builtin signature) is not a runtime value either.
                 if !bound.contains(name)
                     && !self.resolves_at_lowering(name)
-                    && (self.mode == Mode::Complete || !self.defs.contains_key(name))
+                    && (self.policy.allow_cycles || !self.defs.contains_key(name))
                     && seen.insert(name.clone())
                 {
                     out.push(name.clone());
@@ -8367,7 +8366,7 @@ impl<'a> Lowerer<'a> {
             let in_fragment = !self.fragment_captures.is_empty()
                 || self.fragment_captures.iter().any(|(f, _)| f == name);
             let is_shared_here =
-                self.mode == Mode::Complete && self.is_shared_cell_def(name) && !in_fragment;
+                self.policy.allow_cycles && self.is_shared_cell_def(name) && !in_fragment;
             if self_name == Some(name.as_str()) {
                 if is_shared_here {
                     // Self-recursive top-level def: reference its SHARED cell
@@ -10628,7 +10627,7 @@ impl<'a> Lowerer<'a> {
                         return Ok(regs.clone());
                     }
                     if self.caf_lifting.contains(name) {
-                        if self.mode == Mode::Strict {
+                        if !self.policy.allow_cycles {
                             return Err(CompileError::Type {
                                 msg: format!("recursive CAF definition `{name}`"),
                                 span: _span,
@@ -11420,7 +11419,6 @@ pub fn lower_program_with_channels(
         value_local_ctors: Vec::new(),
         env: &tp.type_env,
         policy: mode.policy(),
-        mode,
         value_inline: HashSet::new(),
         method_lifting: HashSet::new(),
         constrained_lifting: HashSet::new(),
@@ -11803,7 +11801,6 @@ mod tests {
             value_locals: Vec::new(),
             value_local_ctors: Vec::new(),
             env,
-            mode: Mode::Strict,
             policy: Mode::Strict.policy(),
             value_inline: HashSet::new(),
             method_lifting: HashSet::new(),
