@@ -341,6 +341,35 @@ fn is_constrained_def(def: &Def) -> bool {
 ///
 /// Every parameter lives in the body's leading λ-nest — Haskell 2010 §4.4.3.1:
 /// `f !x = e` is `f = \ !x -> e` — so the flags are read from there.
+/// Whether `def`'s own body mentions `def` (directly or under lambdas).
+///
+/// Such a definition cannot be β-reduced: substitution would re-create the same
+/// call inside the body and any guard that is released between steps lets the
+/// expansion restart. Measured (OD-72): `rep g x = cons x (rep g x)` reached
+/// through the curried `ApplyExpr` arm expanded forever, and pushing the name
+/// onto `reducing` around the recursive `reduce_expr` call did not stop it —
+/// the nested call is re-applied by a LATER step after the guard is released.
+pub(crate) fn is_self_recursive(def: &Def) -> bool {
+    let name = def.name();
+    fn mentions(e: &Expr, name: &str) -> bool {
+        match e {
+            Expr::Ref(n, _) => n == name,
+            Expr::Apply { name: n, args, .. } => {
+                n == name || args.iter().any(|a| mentions(a, name))
+            }
+            Expr::ApplyExpr { callee, args, .. } => {
+                mentions(callee, name) || args.iter().any(|a| mentions(a, name))
+            }
+            Expr::Lambda { body, .. } => mentions(body, name),
+            Expr::Let { defs, body, .. } => {
+                mentions(body.as_ref(), name) || defs.iter().any(|d| mentions(d.body(), name))
+            }
+            _ => false,
+        }
+    }
+    mentions(def.body(), name)
+}
+
 pub(crate) fn has_bang_param(def: &Def) -> bool {
     let mut body = def.body();
     while let Expr::Lambda {
@@ -545,6 +574,17 @@ fn reduce_expr(
                         args: reduced_args,
                         span: *span,
                     }
+                } else if is_self_recursive(def) {
+                    // A SELF-referential definition can never be inlined: the
+                    // substituted body re-creates the very call being reduced,
+                    // and the `reducing` guard is released between steps, so the
+                    // expansion restarts instead of terminating (OD-72). Leave
+                    // the call for lowering, which suspends it as a lazy thunk.
+                    Expr::Apply {
+                        name: name.clone(),
+                        args: reduced_args,
+                        span: *span,
+                    }
                 } else {
                     // β-reduce: substitute args for the definition's leading
                     // λ-parameters
@@ -649,7 +689,16 @@ fn reduce_expr(
                     // is recursion: leave it for lowering to suspend as a lazy
                     // thunk — inlining would recurse forever.
                     let recursive = def_name.is_some_and(|n| reducing.contains(n));
-                    if param != "_" && !recursive {
+                    // A SELF-referential definition is recursion even when
+                    // `reducing` is empty at this instant: the substituted body
+                    // re-creates the call, and since the guard is released
+                    // between steps the expansion restarts instead of ending
+                    // (OD-72 — measured: `rep g x = cons x (rep g x)` reached
+                    // through the parser's curried `ApplyExpr` chain expanded
+                    // forever while `reducing` stayed `{__rill_eval}`).
+                    let self_recursive =
+                        def_name.is_some_and(|n| ctx.get(n).is_some_and(is_self_recursive));
+                    if param != "_" && !recursive && !self_recursive {
                         let mut subst = HashMap::new();
                         subst.insert(param.to_string(), ra[0].clone());
                         let inlined =
