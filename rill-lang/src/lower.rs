@@ -1189,7 +1189,7 @@ impl<'a> Lowerer<'a> {
     /// makes recursion and infinite structures productive — the call suspends
     /// instead of running.
     fn emit_call(&mut self, dst: usize, callee_reg: usize, args: Vec<usize>) {
-        if self.mode == Mode::Complete {
+        if self.policy.lazy_calls {
             self.emit_value(ValueInstr::ValueCallLazy {
                 dst,
                 closure_slot: callee_reg,
@@ -1741,7 +1741,7 @@ impl<'a> Lowerer<'a> {
         e: &Expr,
         expected: Option<&ValueTy>,
     ) -> Result<usize, CompileError> {
-        if self.mode == Mode::Strict {
+        if !self.policy.lazy_calls {
             let (r, _) = self.lower_value_expected(e, expected)?;
             return Ok(r);
         }
@@ -4562,8 +4562,8 @@ impl<'a> Lowerer<'a> {
                 Ok((dst, ValueTy::String))
             }
             Expr::ListLit(elems, _) => {
-                // In complete mode the empty literal `[]` is the lazy Nil.
-                if elems.is_empty() && self.mode == Mode::Complete {
+                // `[]` is `Nil` — the only empty-list representation.
+                if elems.is_empty() {
                     let dst = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueCallBuiltin {
                         dst,
@@ -4830,11 +4830,9 @@ impl<'a> Lowerer<'a> {
         Some(match (name, nargs) {
             // In complete mode `cons` is the LAZY constructor (the tail is not
             // forced), which is what makes infinite sequences productive.
-            ("cons", _) if self.mode == Mode::Complete => LazyCons,
-            ("cons", _) => Cons,
+            ("cons", _) => LazyCons,
             // In complete mode `list`/`[]` is the empty lazy list (Nil).
-            ("list", _) if self.mode == Mode::Complete => Nil,
-            ("list", _) => ListEmpty,
+            ("list", _) => Nil,
             ("head", _) => Head,
             ("tail", _) => Tail,
             ("length", _) => Length,
@@ -4929,11 +4927,10 @@ impl<'a> Lowerer<'a> {
             }
         };
         match name {
-            "cons" if self.mode == Mode::Complete => {
-                // LazyCons: the tail may be any value (a thunk), so the strict
-                // List shape-check does not apply; the result is a List.
-                Ok(ValueTy::Con("List".into(), vec![ValueTy::Double]))
-            }
+            // `cons` has ONE type rule now: a list in, a list out. The former
+            // Complete-only arm bypassed the shape check because a lazy tail
+            // could be any value; with a single representation the ordinary
+            // rule covers both.
             "cons" | "filter" => match args.get(1).and_then(list_type_args) {
                 Some(inner) => Ok(ValueTy::Con("List".into(), inner.clone())),
                 _ => Err(CompileError::Type {
@@ -11339,6 +11336,11 @@ pub fn lower_program_with_channels(
     entry: &str,
 ) -> Result<Ir, CompileError> {
     let program: &Program = &tp.program;
+    // The two policy decisions this whole lowering is parameterised by. Read
+    // once, here, so no later site has to compare against `Mode`.
+    let policy = mode.policy();
+    let lazy_calls = policy.lazy_calls;
+    let allow_cycles = policy.allow_cycles;
     let main = program
         .defs
         .iter()
@@ -11594,13 +11596,16 @@ pub fn lower_program_with_channels(
     // `Ir::value_state` (`capacity`, `buffer_budget`) and with `compile` +
     // `run` bisecting `n` for the walls.
     //
-    // Complete mode (Stage A): the lazy value track keeps each thunk's memo
-    // cell AND its forced result live for the thunk's lifetime (a strict
-    // program would release the result at tick end), and a forced thunk may
-    // suspend further thunks that outlive the forcing frame. Apply a
-    // conservative multiplier so a complete-mode program cannot exhaust the
-    // pre-allocated arena; exhaustion remains a latched `ProcessError`.
-    let (slot_capacity, buffer_budget) = if mode == Mode::Complete {
+    // A LAZY-CALL program keeps each thunk's memo cell AND its forced result
+    // live for the thunk's lifetime (an eager program releases the result at
+    // tick end), and a forced thunk may suspend further thunks that outlive the
+    // forcing frame. Apply a conservative multiplier so such a program cannot
+    // exhaust the pre-allocated arena; exhaustion remains a latched
+    // `ProcessError`.
+    //
+    // The question is `policy.lazy_calls`, not the mode: a program with no
+    // suspended calls needs no thunk headroom whatever mode asked for it.
+    let (slot_capacity, buffer_budget) = if lazy_calls {
         (slot_capacity * 2, buffer_budget * 2)
     } else {
         (slot_capacity, buffer_budget)
@@ -11635,9 +11640,10 @@ pub fn lower_program_with_channels(
         .map(|f| f.num_value_regs)
         .max()
         .unwrap_or(0);
-    // Recursion (complete mode) can nest the same fragment multiple times, so
-    // the acyclic per-fragment bound is doubled as a conservative allowance.
-    let call_depth_allowance = if mode == Mode::Complete {
+    // A CYCLIC call graph can nest the same fragment multiple times, so the
+    // acyclic per-fragment bound is doubled as a conservative allowance. That is
+    // the cycle policy's cost, not the mode's.
+    let call_depth_allowance = if allow_cycles {
         max_call_depth * 2
     } else {
         max_call_depth
