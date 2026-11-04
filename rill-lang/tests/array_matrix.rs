@@ -146,10 +146,9 @@ fn matrix(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i6
 
 /// The `((row, col), value)` pairs of an `assocs` list.
 fn assoc_pairs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)> {
-    let elems: Vec<ArenaRef> = match v {
-        Value::List { elems } => elems.clone(),
-        other => panic!("expected a List, got {other:?}"),
-    };
+    let _ = v;
+    let start = prog.result().expect("the program produced no result");
+    let elems: Vec<ArenaRef> = list_elems(prog, start);
     elems
         .iter()
         .map(|r| {

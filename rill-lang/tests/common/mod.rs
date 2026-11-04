@@ -164,3 +164,41 @@ pub fn integral(prog: &WorldState<f32, 256>, v: &Value) -> i64 {
         other => panic!("expected an integral bound, got {other:?}"),
     }
 }
+
+/// The ELEMENT REFS of a list value, whichever representation holds them.
+///
+/// A list has two shapes at run time — a flat `Value::List` and a `Value::Cons`
+/// chain ending in `Value::Nil` — and a `nil`-terminated chain is what every list
+/// OPERATION now produces (the flat form survives only as an input the runtime
+/// also accepts). Tests that walk a list must therefore understand both, or they
+/// pin a representation instead of a value.
+///
+/// Panics on a non-list, and on a chain longer than `arena.capacity()` (an
+/// infinite list).
+pub fn list_elems(
+    world: &WorldState<f32, 256>,
+    start: rill_lang::arena::ArenaRef,
+) -> Vec<rill_lang::arena::ArenaRef> {
+    use rill_lang::arena::Value;
+    let cap = world.arena().capacity().max(1);
+    let mut out = Vec::new();
+    let mut cur = start;
+    for _ in 0..cap {
+        match world.arena().get(cur) {
+            Some(Value::List { elems }) => {
+                out.extend(elems.iter().copied());
+                return out;
+            }
+            Some(Value::Nil) => return out,
+            Some(Value::Cons(h, t)) => {
+                out.push(*h);
+                if *t == cur {
+                    return out;
+                }
+                cur = *t;
+            }
+            other => panic!("expected a list, got {other:?}"),
+        }
+    }
+    panic!("list is longer than the arena capacity (an infinite list)");
+}

@@ -86,16 +86,14 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 /// The `Double` payloads of the single `List` value output of `src`.
 fn run_elems(src: &str) -> Vec<f64> {
     let prog = run(src);
-    match output(&prog) {
-        Value::List { elems } => elems
-            .iter()
-            .map(|r| match prog.arena().get(*r) {
-                Some(Value::Double(f)) => *f,
-                other => panic!("expected a Double element, got {other:?}"),
-            })
-            .collect(),
-        other => panic!("expected a List, got {other:?}"),
-    }
+    let start = prog.result().expect("the program produced no result");
+    list_elems(&prog, start)
+        .iter()
+        .map(|r| match prog.arena().get(*r) {
+            Some(Value::Double(f)) => *f,
+            other => panic!("expected a Double element, got {other:?}"),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

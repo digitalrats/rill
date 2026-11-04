@@ -834,9 +834,60 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
 /// `Closure` values are unordered — reaching one is a lowering bug (the type
 /// checker rejects `Ord` over functions).
 fn value_cmp(arena: &Arena<Value>, a: ArenaRef, b: ArenaRef) -> i8 {
+    // A LIST is one concept with two representations (a flat `Value::List` and a
+    // `Cons` chain), and every list operation now produces the chain. Comparing
+    // the representations by `kind_rank` made two equal lists compare UNEQUAL
+    // (`[1.0] == [1.0]` was False the moment operations began returning a
+    // chain), so a list pair is flattened first and compared element-wise.
+    if let (Some(xs), Some(ys)) = (flatten_list_ref(arena, a), flatten_list_ref(arena, b)) {
+        return cmp_ref_slices(arena, &xs, &ys);
+    }
     match (arena.get(a), arena.get(b)) {
         (Some(va), Some(vb)) => value_cmp_ref(arena, va, vb),
         _ => 0,
+    }
+}
+
+/// The element refs of the LIST stored at `r`, in either representation, or
+/// `None` when `r` is not a list at all.
+///
+/// Borrowed-only (`&Arena`): `value_cmp` runs without a mutable world, so a
+/// `Cons` tail that is still a thunk cannot be forced here — a tail that is not
+/// itself a list stops the walk, and a chain longer than the arena capacity
+/// (an infinite list) gives up, which is the only honest answer for an order
+/// that no finite comparison can decide.
+fn flatten_list_ref(arena: &Arena<Value>, r: ArenaRef) -> Option<Vec<ArenaRef>> {
+    match arena.get(r)? {
+        Value::List { elems } => Some(elems.clone()),
+        _ => {
+            if !matches!(arena.get(r), Some(Value::Cons(..)) | Some(Value::Nil)) {
+                return None;
+            }
+            let cap = arena.capacity().max(1);
+            let mut out = Vec::new();
+            let mut cur = r;
+            for _ in 0..cap {
+                match arena.get(cur) {
+                    Some(Value::Nil) => return Some(out),
+                    Some(Value::Cons(h, t)) => {
+                        out.push(*h);
+                        if *t == cur {
+                            return Some(out);
+                        }
+                        cur = *t;
+                    }
+                    // A flat list in tail position: splice and stop.
+                    Some(Value::List { elems }) => {
+                        out.extend(elems.iter().copied());
+                        return Some(out);
+                    }
+                    // A tail that is not a list (an unforced thunk, or a
+                    // malformed chain): the walk ends here.
+                    _ => return Some(out),
+                }
+            }
+            Some(out)
+        }
     }
 }
 
@@ -2603,7 +2654,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueListLit { dst, elems } => {
             world.value_regs[*dst + base] =
                 if let Some(refs) = read_field_refs(ir, world, elems, base) {
-                    alloc_owned(ir, world, Value::List { elems: refs })
+                    alloc_cons_chain(ir, world, refs)
                 } else {
                     None
                 };
@@ -3050,6 +3101,39 @@ fn pooled_elems_of<T: Transcendental, const BUF: usize>(
     }
 }
 
+/// Build a `Value::Cons` chain from a materialized element buffer, returning a
+/// fresh owner.
+///
+/// This is the ONE way a list operation produces its result: an operation may
+/// READ either representation (see [`pooled_elems_of`]) but always WRITES the cons
+/// chain, which is the only form that can represent an infinite list. Building a
+/// `Value::List` here instead is what made two result shapes coexist.
+///
+/// The buffer's refs are MOVED into the chain (each becomes a head owner); the
+/// empty pooled buffer is returned. A trailing empty list is `Value::Nil`.
+fn alloc_cons_chain<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    mut elems: Vec<ArenaRef>,
+) -> Option<ArenaRef> {
+    // Build tail-first so each cell owns its tail.
+    let mut tail = alloc_owned(ir, world, Value::Nil)?;
+    while let Some(head) = elems.pop() {
+        match alloc_owned(ir, world, Value::Cons(head, tail)) {
+            Some(c) => tail = c,
+            None => {
+                world.arena.drop_ref(head);
+                world.arena.drop_ref(tail);
+                for r in elems {
+                    world.arena.drop_ref(r);
+                }
+                return None;
+            }
+        }
+    }
+    Some(tail)
+}
+
 /// Walk a lazy `Value::Cons` chain and copy its element refs into a pooled
 /// buffer, forcing each tail. Latch-bounded: a chain longer than the arena's
 /// slot capacity is a fault (an infinite list), never an endless loop.
@@ -3120,33 +3204,41 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
     Some(out)
 }
 
-/// Copy a SLOT's List element refs into a freshly pooled buffer.
+/// Copy a SLOT's list elements into a freshly pooled buffer.
 ///
 /// Like [`pooled_elems_of`] but takes an arena ref (a closure call result)
-/// instead of a value-register index.
+/// instead of a value-register index. BOTH representations are accepted, which
+/// is what makes a list operation's result usable as another operation's input:
+/// this function used to read `Value::List` only, so `concat_map`'s inner call —
+/// which returns a cons chain — answered `None` and every splice was silently
+/// dropped (`concat_map (\x -> [x, x]) [1.0, 2.0]` produced the empty list).
 fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
     r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
-    let len = match world.arena.get(r) {
-        Some(Value::List { elems }) => elems.len(),
-        _ => return None,
-    };
-    let mut out = match world.arena.take_buf(len) {
-        Ok(b) => b,
-        Err(_) => {
-            latch_exhaustion(ir, world, "value buffer pool");
-            return None;
-        }
-    };
-    if let Some(elems) = match world.arena.get(r) {
-        Some(Value::List { elems }) => Some(elems),
+    // Clone the flat elements out FIRST: the pool borrow below needs the arena
+    // mutably, so an immutable borrow cannot span it.
+    let flat: Option<Vec<ArenaRef>> = match world.arena.get(r) {
+        Some(Value::List { elems }) => Some(elems.clone()),
+        Some(Value::Nil) => Some(Vec::new()),
         _ => None,
-    } {
-        out.extend_from_slice(elems);
+    };
+    if let Some(elems) = flat {
+        let mut out = match world.arena.take_buf(elems.len()) {
+            Ok(b) => b,
+            Err(_) => {
+                latch_exhaustion(ir, world, "value buffer pool");
+                return None;
+            }
+        };
+        out.extend_from_slice(&elems);
+        return Some(out);
     }
-    Some(out)
+    match world.arena.get(r) {
+        Some(Value::Cons(..)) => collect_cons_chain(ir, world, r, "list operand"),
+        _ => None,
+    }
 }
 
 /// Copy an immutable ARRAY's element refs into a freshly pooled buffer.
@@ -3642,7 +3734,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             out.append(&mut src);
             // `src`'s refs moved into `out`; return the emptied pooled buffer.
             world.arena.put_buf(src);
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems: out });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, out);
         }
         // Handled before the demand loop (they must not force their tail / have
         // no arguments); unreachable here.
@@ -3767,7 +3859,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             }
             world.arena.put_buf(src);
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems: out });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, out);
         }
         Fold => {
             // fold f z xs: seed the accumulator with a copy of z, then for each
@@ -3815,7 +3907,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         ListEmpty => {
             // list: an empty List. Open collections have no capacity — the
             // list grows via cons/append up to the pre-allocated arena pool.
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems: Vec::new() });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, Vec::new());
         }
         Tail => {
             // tail xs: the source without its head. For a lazy Cons the tail is
@@ -3839,8 +3931,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         return;
                     };
                     if kept.is_empty() {
-                        world.value_regs[dst] =
-                            alloc_owned(ir, world, Value::List { elems: Vec::new() });
+                        world.value_regs[dst] = alloc_cons_chain(ir, world, Vec::new());
                         return;
                     }
                     for e in &kept {
@@ -3848,7 +3939,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     }
                     let head = kept[0];
                     kept.remove(0);
-                    world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems: kept });
+                    world.value_regs[dst] = alloc_cons_chain(ir, world, kept);
                     world.arena.drop_ref(head);
                 }
             }
@@ -3890,7 +3981,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             }
             world.arena.put_buf(src);
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems: kept });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, kept);
         }
         InsertMap => {
             // insert k v m: COW-insert (k, v) into the sorted map, or
@@ -4112,7 +4203,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             }
             world.arena.put_buf(src);
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems: out });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, out);
         }
         AppendList => {
             // append_list xs ys: the concatenation of two lists (Monoid
@@ -4143,7 +4234,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             out.append(&mut right);
             world.arena.put_buf(left);
             world.arena.put_buf(right);
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems: out });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, out);
         }
         ConcatString => {
             let a = world
@@ -4520,7 +4611,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 world.value_regs[dst] = None;
                 return;
             };
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, elems);
         }
         ArrayFromListChecked => {
             // arrayFromListChecked bounds rangeSize xs: the lenient constructor
@@ -4805,7 +4896,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // is pushed directly — wrapping it again would double-own it.
                 elems.push(elem);
             }
-            world.value_regs[dst] = alloc_owned(ir, world, Value::List { elems });
+            world.value_regs[dst] = alloc_cons_chain(ir, world, elems);
         }
         ArrayIndexFlat => {
             // arrayIndexFlat arr i: read a FLAT offset (the language computed
@@ -6088,7 +6179,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             for e in &elems {
                 _ = world.arena.copy(*e);
             }
-            alloc_owned(ir, world, Value::List { elems })
+            alloc_cons_chain(ir, world, elems)
         }
         // `RunST`/`RunSTArray` are emitted directly as instructions, never as
         // effect closures: they consume the whole `ST` value.
@@ -6309,7 +6400,7 @@ fn exec_stream_to_list<T: Transcendental, const BUF: usize>(
         }
     };
     buf.extend(items);
-    alloc_owned(ir, world, Value::List { elems: buf })
+    alloc_cons_chain(ir, world, buf)
 }
 
 /// Perform `write mb out`: push `Just x` into an output stream, or close it on

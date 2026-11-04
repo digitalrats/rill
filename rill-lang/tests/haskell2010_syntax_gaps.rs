@@ -41,16 +41,14 @@ fn error_of(defs: &str, expr: &str) -> CompileError {
 /// correct and the incorrect reading.
 fn list_of(defs: &str, expr: &str) -> Vec<f64> {
     let world = eval(defs, expr).expect("the source must compile and run");
-    match out_value(&world) {
-        Value::List { elems } => elems
-            .iter()
-            .map(|r| match world.arena().get(*r) {
-                Some(Value::Double(f)) => *f,
-                other => panic!("expected a Double element, got {other:?}"),
-            })
-            .collect(),
-        other => panic!("expected a List result, got {other:?}"),
-    }
+    let start = world.result().expect("the program produced no result");
+    list_elems(&world, start)
+        .iter()
+        .map(|r| match world.arena().get(*r) {
+            Some(Value::Double(f)) => *f,
+            other => panic!("expected a Double element, got {other:?}"),
+        })
+        .collect()
 }
 
 /// The `Double` payload of the value expression.

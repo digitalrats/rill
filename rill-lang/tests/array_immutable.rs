@@ -292,11 +292,9 @@ fn an_empty_matrix_dimension_reads_as_empty_and_access_faults() {
     // `(0,0)..(1,-1)` has an empty column span: zero elements, and any cell is
     // out of range rather than a wrapped read.
     let empty = format!("(listArray {} [])", b2(0, 0, 1, -1));
-    let (_prog, elems) = run(&format!("main = elems {empty};"));
-    match elems {
-        Value::List { elems } => assert!(elems.is_empty(), "an empty span has no elements"),
-        other => panic!("expected the element list, got {other:?}"),
-    }
+    let (prog, _elems) = run(&format!("main = elems {empty};"));
+    let refs = list_elems(&prog, prog.result().expect("no result"));
+    assert!(refs.is_empty(), "an empty span has no elements");
     let (prog, bounds) = run(&format!("main = bounds {empty};"));
     let (low, high) = pair_values(&prog, &bounds);
     assert_eq!(int_pair(&prog, &low), (0, 0));

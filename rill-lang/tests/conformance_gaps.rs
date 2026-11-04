@@ -65,16 +65,14 @@ fn string_of(defs: &str, expr: &str) -> String {
 /// The `Double` payloads of a `List` result — ORDER-sensitive.
 fn list_of(defs: &str, expr: &str) -> Vec<f64> {
     let world = eval(defs, expr).expect("the source must compile and run");
-    match out_value(&world) {
-        Value::List { elems } => elems
-            .iter()
-            .map(|r| match world.arena().get(*r) {
-                Some(Value::Double(f)) => *f,
-                other => panic!("expected a Double element, got {other:?}"),
-            })
-            .collect(),
-        other => panic!("expected a List result, got {other:?}"),
-    }
+    let start = world.result().expect("the program produced no result");
+    list_elems(&world, start)
+        .iter()
+        .map(|r| match world.arena().get(*r) {
+            Some(Value::Double(f)) => *f,
+            other => panic!("expected a Double element, got {other:?}"),
+        })
+        .collect()
 }
 
 /// Assert that `defs` + `expr` is a LOUD diagnosis in `mode`, never a value.

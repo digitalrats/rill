@@ -22,14 +22,13 @@ fn run_values(src: &str) -> Vec<f64> {
     let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::List { elems } => elems
+        _ => list_elems(&prog, v)
             .iter()
             .map(|r| match prog.arena().get(*r).unwrap() {
                 rill_lang::arena::Value::Double(f) => *f,
                 other => panic!("expected a List of floats, got element {other:?}"),
             })
             .collect(),
-        other => panic!("expected a List output, got {other:?}"),
     }
 }
 

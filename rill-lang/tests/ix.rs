@@ -115,12 +115,32 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     )
 }
 
+/// The two field REFS of a `Pair` record value.
+///
+/// A cloned `Value` cannot name its arena slot, so a test that needs to walk a
+/// field as a LIST must take the ref rather than the clone.
+fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
+    match v {
+        Value::Record(fields) if fields.len() == 2 => (fields[0], fields[1]),
+        other => panic!("expected a Pair record, got {other:?}"),
+    }
+}
+
+/// The `Double` payloads of a list given by its arena ref.
+fn list_floats_at(prog: &WorldState<f32, 256>, start: ArenaRef) -> Vec<f64> {
+    list_elems(prog, start)
+        .iter()
+        .map(|r| match prog.arena().get(*r) {
+            Some(Value::Double(f)) => *f,
+            other => panic!("expected a Double element, got {other:?}"),
+        })
+        .collect()
+}
+
 /// The Int payloads of a `List` value.
 fn list_ints(prog: &WorldState<f32, 256>, v: &Value) -> Vec<i64> {
-    let elems = match v {
-        Value::List { elems } => elems.clone(),
-        other => panic!("expected a List, got {other:?}"),
-    };
+    let _ = v;
+    let elems = list_elems(prog, prog.result().expect("no result"));
     // `range`'s element type follows the bounds operand, and an unconstrained
     // bounds literal defaults to `Integer` (`default (Integer, Double)`); GHC
     // 9.10.3 measures `ix = indices (listArray ((0,0),(2,2)) …)` as
@@ -133,10 +153,8 @@ fn list_ints(prog: &WorldState<f32, 256>, v: &Value) -> Vec<i64> {
 
 /// The Double payloads of a `List` value.
 fn list_floats(prog: &WorldState<f32, 256>, v: &Value) -> Vec<f64> {
-    let elems = match v {
-        Value::List { elems } => elems.clone(),
-        other => panic!("expected a List, got {other:?}"),
-    };
+    let _ = v;
+    let elems = list_elems(prog, prog.result().expect("no result"));
     elems
         .iter()
         .map(|r| match prog.arena().get(*r) {
@@ -293,17 +311,15 @@ fn ix_pair_range_size_is_the_product_of_the_spans() {
 fn ix_pair_range_is_row_major_and_empty_for_an_empty_dimension() {
     let src = "main = range ((Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 1 } }));";
     let (prog, v) = run(src);
-    let cells: Vec<(i64, i64)> = match &v {
-        Value::List { elems } => elems
-            .iter()
-            .map(|r| {
-                let cell = prog.arena().get(*r).expect("cell resolves").clone();
-                let (a, b) = pair_values(&prog, &cell);
-                (integral(&prog, &a), integral(&prog, &b))
-            })
-            .collect(),
-        other => panic!("expected a List, got {other:?}"),
-    };
+    let _ = &v;
+    let cells: Vec<(i64, i64)> = list_elems(&prog, prog.result().expect("no result"))
+        .iter()
+        .map(|r| {
+            let cell = prog.arena().get(*r).expect("cell resolves").clone();
+            let (a, b) = pair_values(&prog, &cell);
+            (integral(&prog, &a), integral(&prog, &b))
+        })
+        .collect();
     assert_eq!(cells, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
 
     let empty = "main = range ((Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 0, second: -1 } }));";
@@ -498,11 +514,14 @@ fn bounds_and_elems_are_direct_reads_of_a_list_array() {
         bounds(-1, 0)
     );
     let (prog, v) = run(&src);
-    let (b, es) = pair_values(&prog, &v);
+    // Take the record's own REFS: `pair_values` clones the field values, and a
+    // cloned value cannot name its arena slot.
+    let (b_ref, es_ref) = pair_refs(&v);
+    let b = prog.arena().get(b_ref).expect("bounds resolve").clone();
     let (lo, hi) = pair_values(&prog, &b);
     assert_eq!(integral(&prog, &lo), -1);
     assert_eq!(integral(&prog, &hi), 0);
-    assert_eq!(list_floats(&prog, &es), vec![7.0, 8.0]);
+    assert_eq!(list_floats_at(&prog, es_ref), vec![7.0, 8.0]);
 }
 
 #[test]
@@ -522,10 +541,8 @@ fn assocs_pairs_each_index_with_its_element() {
         bounds(0, 2)
     );
     let (prog, v) = run(&src);
-    let elems = match &v {
-        Value::List { elems } => elems.clone(),
-        other => panic!("expected a List, got {other:?}"),
-    };
+    let _ = &v;
+    let elems = list_elems(&prog, prog.result().expect("no result"));
     let observed: Vec<(i64, f64)> = elems
         .iter()
         .map(|r| {
@@ -542,10 +559,8 @@ fn assocs_pairs_each_index_with_its_element() {
 
 /// The cell indices of a `List (Pair Int Int)` value.
 fn list_cells(prog: &WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
-    let elems = match v {
-        Value::List { elems } => elems.clone(),
-        other => panic!("expected a List, got {other:?}"),
-    };
+    let _ = v;
+    let elems = list_elems(prog, prog.result().expect("no result"));
     elems
         .iter()
         .map(|r| {
@@ -559,10 +574,8 @@ fn list_cells(prog: &WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
 /// The cell indices of a `List (Pair (Pair Int Int) e)` value, with their `e`
 /// payloads resolved through the arena.
 fn list_cell_assocs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)> {
-    let elems = match v {
-        Value::List { elems } => elems.clone(),
-        other => panic!("expected a List, got {other:?}"),
-    };
+    let _ = v;
+    let elems = list_elems(prog, prog.result().expect("no result"));
     elems
         .iter()
         .map(|r| {

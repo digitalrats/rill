@@ -71,13 +71,15 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     )
 }
 
-/// The `Double` payloads of a `List` value, read through the arena.
-fn list_floats(prog: &WorldState<f32, 256>, v: &Value) -> Vec<f64> {
-    let elems = match v {
-        Value::List { elems } => elems,
-        other => panic!("expected a List, got {other:?}"),
-    };
-    elems
+/// The `Double` payloads of a list VALUE, read through the arena.
+///
+/// A list has two representations at run time (a flat `Value::List` and a
+/// `Cons` chain); every list operation now produces the chain, so the helper
+/// accepts both via `list_elems`. A caller that holds a borrowed `&Value` passes
+/// the ref it already has (`world.result()`); a borrowed value alone cannot name
+/// its slot.
+fn list_floats_at(prog: &WorldState<f32, 256>, start: rill_lang::arena::ArenaRef) -> Vec<f64> {
+    list_elems(prog, start)
         .iter()
         .map(|r| match prog.arena().get(*r) {
             Some(Value::Double(f)) => *f,
@@ -131,11 +133,16 @@ fn array_from_list_bounds_and_elems_read_back() {
     let prog = run(&src);
 
     let out = output(&prog);
-    let (bounds, elems) = pair_values(&prog, &out);
+    let (bounds_ref, elems_ref) = pair_refs(&out);
+    let bounds = prog
+        .arena()
+        .get(bounds_ref)
+        .expect("bounds resolve")
+        .clone();
     let (lo, hi) = pair_values(&prog, &bounds);
     assert_eq!(integral(&prog, &lo), 0, "lower bound reads back");
     assert_eq!(integral(&prog, &hi), 2, "upper bound reads back");
-    assert_eq!(list_floats(&prog, &elems), vec![10.0, 20.0, 30.0]);
+    assert_eq!(list_floats_at(&prog, elems_ref), vec![10.0, 20.0, 30.0]);
 }
 
 #[test]
@@ -171,7 +178,10 @@ fn array_seed_fills_every_position_with_the_same_value() {
     // back shows N copies of the seed.
     let src = "main = arrayElems (arraySeed (Pair { first: 0, second: 2 }) 7.0);";
     let prog = run(src);
-    assert_eq!(list_floats(&prog, &output(&prog)), vec![7.0, 7.0, 7.0]);
+    assert_eq!(
+        list_floats_at(&prog, prog.result().expect("no result")),
+        vec![7.0, 7.0, 7.0]
+    );
 }
 
 #[test]
@@ -179,7 +189,10 @@ fn array_seed_on_a_matrix_shape_seeds_every_cell() {
     // 2-D bounds `((0,0),(1,1))` — a 2x2 grid, row-major: four cells.
     let src = "main = arrayElems (arraySeed (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 1 } }) 2.5);";
     let prog = run(src);
-    assert_eq!(list_floats(&prog, &output(&prog)), vec![2.5, 2.5, 2.5, 2.5]);
+    assert_eq!(
+        list_floats_at(&prog, prog.result().expect("no result")),
+        vec![2.5, 2.5, 2.5, 2.5]
+    );
 }
 
 #[test]
@@ -187,7 +200,10 @@ fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
     // `lo > hi` is a VALID EMPTY array (Q3): zero elements, no fault.
     let src = "main = arrayElems (arraySeed (Pair { first: 0, second: -1 }) 1.0);";
     let prog = run(src);
-    assert_eq!(list_floats(&prog, &output(&prog)), vec![]);
+    assert_eq!(
+        list_floats_at(&prog, prog.result().expect("no result")),
+        vec![]
+    );
     let src = "main = arrayBounds (arraySeed (Pair { first: 0, second: -1 }) 1.0);";
     let prog = run(src);
     let (lo, hi) = pair_values(&prog, &output(&prog));
@@ -281,7 +297,10 @@ fn array_from_assocs_on_inverted_bounds_is_a_valid_empty_array() {
     // and cannot unify with `List (Pair Int e)`).
     let src = "main = arrayElems (arrayFromAssocs (Pair { first: 0, second: -1 }) (map (\\i -> Pair { first: i, second: 0.0 }) (range (Pair { first: 1, second: 0 }))));";
     let prog = run(src);
-    assert_eq!(list_floats(&prog, &output(&prog)), vec![]);
+    assert_eq!(
+        list_floats_at(&prog, prog.result().expect("no result")),
+        vec![]
+    );
 }
 
 #[test]
@@ -303,14 +322,14 @@ fn array_update_returns_a_new_array_and_leaves_the_original_unchanged() {
     let prog = run(&src);
 
     let out = output(&prog);
-    let (updated, original) = pair_values(&prog, &out);
+    let (updated_ref, original_ref) = pair_refs(&out);
     assert_eq!(
-        list_floats(&prog, &updated),
+        list_floats_at(&prog, updated_ref),
         vec![10.0, 99.0, 30.0],
         "arrayUpdate must return the updated array"
     );
     assert_eq!(
-        list_floats(&prog, &original),
+        list_floats_at(&prog, original_ref),
         vec![10.0, 20.0, 30.0],
         "arrayUpdate must not mutate the original array"
     );
@@ -324,14 +343,14 @@ fn array_accum_returns_a_new_array_and_leaves_the_original_unchanged() {
     let prog = run(&src);
 
     let out = output(&prog);
-    let (accumulated, original) = pair_values(&prog, &out);
+    let (accumulated_ref, original_ref) = pair_refs(&out);
     assert_eq!(
-        list_floats(&prog, &accumulated),
+        list_floats_at(&prog, accumulated_ref),
         vec![10.0, 25.0, 30.0],
         "arrayAccum applies the accumulator to the old value and the update"
     );
     assert_eq!(
-        list_floats(&prog, &original),
+        list_floats_at(&prog, original_ref),
         vec![10.0, 20.0, 30.0],
         "arrayAccum must not mutate the original array"
     );
@@ -369,7 +388,7 @@ fn array_update_keeps_the_last_association_for_a_duplicate_offset() {
     );
     let prog = run(&src);
     assert_eq!(
-        list_floats(&prog, &output(&prog)),
+        list_floats_at(&prog, prog.result().expect("no result")),
         vec![10.0, 77.0, 30.0],
         "the last association for a duplicate flat offset wins"
     );
@@ -384,7 +403,7 @@ fn array_update_resolves_associations_against_non_unit_lower_bounds() {
         "main = arrayElems (arrayUpdate (arrayFromList (Pair { first: 2, second: 4 }) [10.0, 20.0, 30.0]) [Pair { first: 3, second: 99.0 }]);";
     let prog = run(src);
     assert_eq!(
-        list_floats(&prog, &output(&prog)),
+        list_floats_at(&prog, prog.result().expect("no result")),
         vec![10.0, 99.0, 30.0],
         "index 3 of (2,4) must resolve to offset 1"
     );
