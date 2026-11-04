@@ -68,6 +68,7 @@ never the gate; the NAME SET is.
 | **0** | *(already done)* | — |
 | **1** | *(already done)* | — |
 | **2** | *(already done)* | — |
+| **H** | *(done: `dad5558`)* `FuncSig` hygiene — drop the dead `signal_ins` (0 readers ever) and the derived `value_outs` (`output_value_regs.len()`), and rewrite the `value/block track` wording the AGENTS ban. This is a precondition for choosing the dictionary layout, because `FuncSig` is the struct §4.1 used to name as the precedent. | gate unchanged (26/26 names) |
 | **3a** | `Scheme.constraints` becomes a LOWERING input: a constrained definition's IR takes one leading `Dict` parameter per constraint, and the seat passes the dictionary `build_dicts` already built. No call site changes yet; the extra parameter is unused. | no new failures |
 | **3b** | `ConstrainedDef` call sites pass the dictionary: `lower_constrained_apply_site` stops specialising and becomes an ordinary application with one extra argument. The body is still inlined — so the gate must be unchanged; this step only moves the ARGUMENT. | no new failures |
 | **4** | Method calls project a slot instead of inlining. This is where the 412 become answerable. `instantiate_method` and `lower_primitive_method` are deleted. | OD-61 and the literal half of OD-63/OD-70 are EXPECTED here |
@@ -107,22 +108,67 @@ the dictionary it does not have.
 
 ## 4. Open questions the design does not answer (decide before step 3a)
 
-1. **Where does the `Dict` argument go in the IR signature?** The design says "a
-   plain extra parameter" (§3.3) but `ValueTy::Thunk(Vec<ValueTy>, Vec<ValueTy>)`
-   has no place for a PRECEDING dict that the arity rules must not count as a
-   source-level argument. Measured on `a783546`:
-   - `Def::arity()` (`ast.rs:810`) is `leading_lambda_count(body)` — it does NOT
-     read `Thunk`, so a `Dict` in the scheme would not change it;
-   - `signature_param_and_result_tys_conv` (`infer.rs:2153`) builds params from
-     the SIGNATURE only, so it is also unaffected;
-   - the risk is therefore narrower than first stated: it is `flatten_thunk`
-     (`check_def_call_args`) and `apply_args_curried`, which DO zip `Thunk`
-     params against source arguments and would see the `Dict` as argument 0.
-   **Step 3a must settle where the `Dict` sits so those two do not shift by one.**
-   The candidate shapes are (a) a leading `Thunk` param the zippers skip by type,
-   (b) a separate `Ir` field for the dictionary params, (c) a distinct
-   `ValueTy::Dict` that the zippers filter out. (c) is smallest and already has
-   the variant (`ty.rs:92`).
+1. **How is a dictionary passed — as a parameter, or on its own channel?** This is
+   the decision step 3a must make, and the tree already contains the precedent.
+
+   What GHC does, measured on `-ddump-ds`/`-ddump-simpl`:
+   ```
+   f = \ @a $dNum x -> …      -- ONE list, but the leading entries are
+   g = f $fNumInteger (IS 2#)   -- INVISIBLE arguments of known length, and
+   h = f $fNumInt               -- applying one leaves `x` as the remainder
+   ```
+   So GHC does not use a separate channel; it uses a TYPED PREFIX — `apply` knows
+   how many leading arguments are type/dictionary applications and does not count
+   them against the source arity. C++ differs (`this` is genuinely outside the
+   parameter list), and both work because the compiler, not the ABI, tracks it.
+
+   **Correction (measured 2026-11-04, after `dad5558`).** `FuncSig` does **not**
+   have that shape, and it never did:
+   ```
+   value_ins, value_outs, signal_ins
+   ```
+   `signal_ins` was a leftover of the block track, which `b8fff9d` deleted
+   ("signals on the value track, block track deleted"). It had **0 readers** for
+   its whole life — `git grep sig.signal_ins b8fff9d^` is empty, i.e. it was dead
+   even in the block era — and every one of its 10 constructors passed `0`.
+   `value_outs` was duplicate state (`output_value_regs.len()`, 1 reader). Both
+   are now removed; a buffer is an ordinary value, so its arguments are
+   `value_ins` like any other. **`signal_ins` is a warning, not a precedent:** a
+   "channel" field added for symmetry outlived the mechanism it described by a
+   month and nobody noticed. A `dict_ins` added the same way would repeat it.
+
+   The real precedents are narrower and both measured:
+   - **`ValueReadParam { dst, idx }`** — the only instruction that reaches a
+     global table by INDEX instead of naming a register. Shape to borrow; but see
+     OD-71: its write path is unobservable from a program, so it is not proof that
+     an ambient dictionary store works.
+   - **`num_capture_cells` + `ValueReadCell`** — a genuine second channel, live
+     (60 sites), but it carries FREE VARIABLES. A dictionary is not a free
+     variable, so borrowing it would make a constraint look like a closure.
+
+   The measured constraint that decides the layout is `run_call`
+   (`interp.rs:7038`): value arguments bind DENSELY from `base + 0`:
+   ```rust
+   for (i, a) in regs.iter().take(value_ins).enumerate() {
+       world.value_regs[base + i] = …
+   }
+   ```
+   Through BOTH `ArgsSource` arms (`Registers` and `EnvTail`), so the shift cost
+   of a prefix is paid twice, and `apply_callable` (`interp.rs:5253`) clamps
+   partial application by `value_ins` as well. Three options:
+
+   | Option | `FuncSig` | `run_call` | Cost |
+   |---|---|---|---|
+   | (a) tail | `+ dict_ins` | dicts at `base + value_ins ..` | one range; both `ArgsSource` arms keep their meaning |
+   | (b) prefix (GHC's shape) | `+ dict_ins` | shift every arg by N | both arms + `apply_callable`'s clamp + the `EnvTail` split |
+   | (c) ambient table by index (like `ValueReadParam`) | — | `ValueReadDict { idx }`, no register position | cannot express two different dictionaries at two sites in one body |
+
+   **No recommendation yet.** (a) still costs a field on `FuncSig` — the struct
+   this section just showed is the wrong home for speculative channels. (c) has
+   the right shape but OD-71's unproven lifecycle. Decide (a) vs (c) at the start
+   of step 3a, with a test that pins the choice, rather than recording one now.
+   (b) is rejected on measurement: it is the only option that rewrites both
+   argument arms and the partial-application clamp.
 
 2. **What does a `Dict` parameter do to `method_dispatch_key`?** Once the
    dictionary is a parameter, the class variable is known from the DICTIONARY's
