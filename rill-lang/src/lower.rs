@@ -4890,6 +4890,7 @@ impl<'a> Lowerer<'a> {
             ("arrayAccum", 3) => ArrayAccum,
             ("arrayFromBuffer", 1) => ArrayFromBuffer,
             ("bufferFromArray", 1) => BufferFromArray,
+            ("bufferFromDouble", 1) => BufferFromDouble,
             ("arrayFromAssocs", 2) => {
                 // The M8 polymorphic constructor resolves against the bounds
                 // shape in the interpreter; mark lowering so the assembly step
@@ -5130,6 +5131,10 @@ impl<'a> Lowerer<'a> {
                 vec![ValueTy::Int, ValueTy::Double],
             )),
             "bufferFromArray" => Ok(self.env.buffer_vty()),
+            // The explicit `Double → FixedBuffer Double` constructor. Its
+            // argument is a scalar, so the result is the buffer type the rest of
+            // the program already expects.
+            "bufferFromDouble" => Ok(self.env.buffer_vty()),
             // `listRange (l, u)`: the inclusive range as a flat list, whose
             // ELEMENT type is the bounds pair's own index type. It is not always
             // `Int`: `Ix Integer`'s `range` is `listRange b` over an `Integer`

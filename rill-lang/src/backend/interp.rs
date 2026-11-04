@@ -5111,6 +5111,40 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             });
             world.value_regs[dst] = alloc_owned(ir, world, Value::Buffer(di));
         }
+        BufferFromDouble => {
+            // bufferFromDouble x: fill the WHOLE live block with the scalar.
+            //
+            // This is the explicit `Double → FixedBuffer Double` constructor.
+            // The block constant `ValueBufferConst` already performs this (the
+            // `Num (FixedBuffer e)` instance's `fromInteger` fills a block), so
+            // the value side needs no new runtime behaviour — what was missing
+            // was a NAME and a TYPE for it (OD-69). Like `BufferFromArray`, the
+            // destination buffer index is `dst` itself: buffers are 1:1 with
+            // value registers and `dst` arrives already offset by `base`.
+            let di = dst;
+            let v = match arithmetic_operand(ir, world, base + args[0], drops) {
+                ArithmeticOperand::Double(f) => Some(T::from_f64(f)),
+                ArithmeticOperand::Int(i) => Some(T::from_f64(i as f64)),
+                ArithmeticOperand::Integer(ref i) => {
+                    num_traits::ToPrimitive::to_f64(i).map(T::from_f64)
+                }
+                ArithmeticOperand::Bottom => {
+                    world.value_regs[dst] = alloc_owned(ir, world, Value::Bottom);
+                    return;
+                }
+                // A non-numeric operand is a typing bug: the signature demands a
+                // scalar, so never substitute a number.
+                _ => None,
+            };
+            let Some(value) = v else {
+                latch_fault(ir, world, "bufferFromDouble: operand is not a scalar");
+                world.value_regs[dst] = None;
+                return;
+            };
+            let n = world.block_len.min(world.buffers[di].len());
+            world.buffers[di].with_data_mut(|b| b[..n].fill(value));
+            world.value_regs[dst] = alloc_owned(ir, world, Value::Buffer(di));
+        }
         Gcd => {
             // `gcd :: Integral a => a -> a -> a`. The kernel body is `BigInt`
             // arithmetic; the BOUNDARY accepts an `Int` field too and gives the

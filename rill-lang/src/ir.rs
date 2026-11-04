@@ -150,6 +150,15 @@ pub enum ValueBuiltinOp {
     /// Copy an immutable `Int`-indexed `Double` array into a signal buffer:
     /// `bufferFromArray arr`.
     BufferFromArray,
+    /// Fill a whole signal block with one scalar: `bufferFromDouble x`.
+    ///
+    /// This is the EXPLICIT constructor for `Double → FixedBuffer Double`. A
+    /// buffer is an ordinary value (no special path, no operator coercion), so a
+    /// `Double` argument must not flow into a buffer parameter by itself —
+    /// exactly like `Ratio`'s `:%` or `bufferFromArray`. Sibling of
+    /// `bufferFromArray`; the runtime behaviour is the whole-buffer constant
+    /// `ValueBufferConst` already performs.
+    BufferFromDouble,
     /// The inclusive `Int` range of a bounds pair: `listRange (l, u)` →
     /// `[l, l+1, …, u]` (the empty list when `u < l`). The single
     /// list-GENERATING primitive — the language has no recursion in strict mode
@@ -1515,6 +1524,7 @@ mod value_builtin_tests {
             ValueBuiltinOp::ArrayAccum,
             ValueBuiltinOp::ArrayFromBuffer,
             ValueBuiltinOp::BufferFromArray,
+            ValueBuiltinOp::BufferFromDouble,
             ValueBuiltinOp::ListRange,
             ValueBuiltinOp::ArrayFromListChecked,
             ValueBuiltinOp::ArrayFromAssocs,
@@ -1522,6 +1532,6 @@ mod value_builtin_tests {
             ValueBuiltinOp::Gcd,
             ValueBuiltinOp::RatioPercent,
         ];
-        assert_eq!(ops.len(), 37);
+        assert_eq!(ops.len(), 38);
     }
 }

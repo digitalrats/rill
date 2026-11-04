@@ -2607,6 +2607,14 @@ impl TypeEnv {
                 Box::new(tv("Buffer")),
             ),
         );
+        // The explicit `Double → Buffer` constructor. There is no implicit
+        // widening in either direction (OD-69): a scalar reaches a buffer
+        // parameter only through this name, exactly as an array does through
+        // `bufferFromArray`.
+        env.builtin_sigs.insert(
+            "bufferFromDouble".to_string(),
+            crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(tv("Buffer"))),
+        );
         // The two primitives the language-level array surface needs but the
         // flat storage layer cannot express:
         //
