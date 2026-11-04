@@ -386,6 +386,47 @@ pub(crate) fn has_bang_param(def: &Def) -> bool {
     false
 }
 
+/// Whether `def`'s body names any definition in `group` — used to detect a
+/// self- or mutually-recursive `let` group, which β-reduction must NOT inline.
+fn group_mentions(def: &Def, group: &HashSet<&str>) -> bool {
+    fn walk(e: &Expr, group: &HashSet<&str>) -> bool {
+        match e {
+            Expr::Ref(n, _) => group.contains(n.as_str()),
+            Expr::Apply { name, args, .. } => {
+                group.contains(name.as_str()) || args.iter().any(|a| walk(a, group))
+            }
+            Expr::ApplyExpr { callee, args, .. } => {
+                walk(callee, group) || args.iter().any(|a| walk(a, group))
+            }
+            Expr::Lambda { body, .. } => walk(body, group),
+            Expr::Let { defs, body, .. } => {
+                walk(body, group) || defs.iter().any(|d| walk(d.body(), group))
+            }
+            Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => walk(inner, group),
+            Expr::If {
+                cond, then, els, ..
+            } => walk(cond, group) || walk(then, group) || walk(els, group),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                walk(scrutinee, group)
+                    || arms.iter().any(|arm| {
+                        arm.guards.iter().any(|(g, b)| {
+                            g.as_ref().is_some_and(|g| walk(g, group)) || walk(b, group)
+                        })
+                    })
+            }
+            Expr::Record(fields, _) => fields.iter().any(|(_, f)| walk(f, group)),
+            Expr::FieldProject { record, .. } => walk(record, group),
+            Expr::FieldUpdate { record, value, .. } => walk(record, group) || walk(value, group),
+            Expr::ListLit(elems, _) => elems.iter().any(|el| walk(el, group)),
+            Expr::MapLit(entries, _) => entries.iter().any(|(_, v)| walk(v, group)),
+            _ => false,
+        }
+    }
+    !def.is_decl() && walk(def.body(), group)
+}
+
 /// Resolve a unary β-reduct: the (definition name, parameter name, body) of a
 /// function-valued callee that can be reduced by substituting one argument.
 ///
@@ -491,7 +532,19 @@ fn reduce_expr(
                     // force lives in the body's leading λ, and inlining would
                     // drop the fixity-dispatched call that carries its parameter
                     // types.
-                    reduce_expr(def.body(), ctx, cafs, reducing, mode)
+                    // A self-referential binding must NOT be inlined: its body
+                    // names itself, so substitution expands it into itself
+                    // forever and overflows the compiler's stack. This is the
+                    // `Ref` half of the same rule `is_self_recursive` applies to
+                    // a top-level definition (OD-72) and the `Expr::Let` arm
+                    // applies to a group. `reducing` carries the names currently
+                    // being inlined, so a re-entry is the cycle.
+                    if !reducing.insert(name.clone()) {
+                        return e.clone();
+                    }
+                    let out = reduce_expr(def.body(), ctx, cafs, reducing, mode);
+                    reducing.remove(name);
+                    out
                 } else {
                     // A function (a body that builds a λ-nest), or a bang
                     // binding — leave as ref
@@ -744,9 +797,18 @@ fn reduce_expr(
             // keeps it — its force happens at the binding point.
             let mut applied = HashSet::new();
             crate::lower::collect_def_ref_names(&reduced_body, &mut applied);
-            let keep = defs
-                .iter()
-                .any(|d| d.is_bang() || (d.arity() > 0 && applied.contains(d.name())));
+            // A `let` group that mentions ITSELF must keep the node: inlining a
+            // parameterless self-referential binding (`let xs = cons 1.0 xs in xs`)
+            // expands the body into itself forever and overflows the compiler's
+            // stack. This is the same rule `is_self_recursive` applies to a
+            // top-level definition (OD-72), applied to the GROUP so mutual
+            // recursion (`let a = b; b = a`) is covered too.
+            let group: HashSet<&str> = defs.iter().map(|d| d.name()).collect();
+            let cyclic = defs.iter().any(|d| group_mentions(d, &group));
+            let keep = cyclic
+                || defs
+                    .iter()
+                    .any(|d| d.is_bang() || (d.arity() > 0 && applied.contains(d.name())));
             if keep {
                 Expr::Let {
                     defs: reduced_defs,

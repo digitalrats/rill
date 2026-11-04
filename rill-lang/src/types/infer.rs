@@ -1375,12 +1375,83 @@ fn fragment_target(
 
 /// Collect the names of fragment-valued definitions reachable from `defs`
 /// (top-level defs and their nested `where` defs).
+/// Collect every `let`-bound definition inside `e`, recursively (a `let` may be
+/// nested inside another `let`'s body).
+fn collect_let_defs<'a>(e: &'a Expr, out: &mut Vec<&'a Def>) {
+    match e {
+        Expr::Let { defs, body, .. } => {
+            for d in defs {
+                if !d.is_decl() {
+                    out.push(d);
+                    collect_let_defs(d.body(), out);
+                }
+            }
+            collect_let_defs(body, out);
+        }
+        Expr::Apply { args, .. } | Expr::ApplyExpr { args, .. } => {
+            for a in args {
+                collect_let_defs(a, out);
+            }
+        }
+        Expr::Lambda { body, .. } => collect_let_defs(body, out),
+        Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => collect_let_defs(inner, out),
+        Expr::If {
+            cond, then, els, ..
+        } => {
+            collect_let_defs(cond, out);
+            collect_let_defs(then, out);
+            collect_let_defs(els, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_let_defs(scrutinee, out);
+            for arm in arms {
+                for (_, b) in &arm.guards {
+                    collect_let_defs(b, out);
+                }
+            }
+        }
+        Expr::FieldProject { record, .. } => collect_let_defs(record, out),
+        Expr::FieldUpdate { record, value, .. } => {
+            collect_let_defs(record, out);
+            collect_let_defs(value, out);
+        }
+        Expr::Record(fields, _) => {
+            for (_, f) in fields {
+                collect_let_defs(f, out);
+            }
+        }
+        Expr::ListLit(elems, _) => {
+            for el in elems {
+                collect_let_defs(el, out);
+            }
+        }
+        Expr::MapLit(entries, _) => {
+            for (_, v) in entries {
+                collect_let_defs(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn fragment_valued_names(defs: &[Def]) -> HashSet<String> {
     let mut all: Vec<&Def> = Vec::new();
     for d in defs {
         all.push(d);
         for wd in d.where_defs() {
             all.push(wd);
+        }
+        // A `let`-bound definition is a graph NODE too. Omitting it was the first
+        // half of the local-recursion defect: `let f x = … f …` was never a node,
+        // so no cycle could close and lowering then inlined the body into itself
+        // until the compiler overflowed the stack.
+        //
+        // A DECLARATION (and an `Equations` group) has no single `Expr` body, so
+        // it contributes no `let`s; asking for one is `unreachable!` in `Def::body`.
+        if !d.is_decl() {
+            collect_let_defs(d.body(), &mut all);
         }
     }
     let mut map: HashMap<String, Def> = HashMap::new();
@@ -1444,7 +1515,15 @@ fn collect_static_calls(
                 inner.insert(d.name().to_string());
             }
             for d in defs {
-                collect_static_calls(d.body(), src, bound, nodes, out);
+                // A `let`-bound def's OWN calls are attributed to it, not to the
+                // enclosing definition. With `src` left as the outer name, a
+                // local `g`'s self-call was recorded as `f → g` — an edge that
+                // closes no cycle — so `let`/`where` recursion escaped the check
+                // and runaway lowering overflowed the compiler's stack.
+                //
+                // Its body also shadows the whole GROUP (a `let` is recursive in
+                // Haskell 2010), so every sibling name counts as bound here.
+                collect_static_calls(d.body(), d.name(), &inner, nodes, out);
             }
             collect_static_calls(body, src, &inner, nodes, out);
         }
@@ -1523,7 +1602,22 @@ fn collect_static_calls(
 fn check_recursion(defs: &[Def]) -> Result<(), CompileError> {
     let (nodes, edges) = def_call_graph(defs);
     // Self-recursion is a self-loop; report it directly for a clear message.
+    //
+    // Every node is examined, not just the top-level ones: a `where`/`let`
+    // helper is absent from `defs`, and skipping it was the third half of the
+    // local-recursion defect — the EDGE `f → f` existed but the loop below never
+    // looked at `f`, so the cycle was never reported and lowering ran away.
+    let mut all: Vec<&Def> = Vec::new();
     for d in defs {
+        all.push(d);
+        for wd in d.where_defs() {
+            all.push(wd);
+        }
+        if !d.is_decl() {
+            collect_let_defs(d.body(), &mut all);
+        }
+    }
+    for d in all {
         let name = d.name();
         if !nodes.contains(name) {
             continue;
@@ -1566,10 +1660,10 @@ fn check_recursion(defs: &[Def]) -> Result<(), CompileError> {
         visited.insert(n.to_string());
         Ok(())
     }
-    for n in defs
-        .iter()
-        .filter_map(|d| nodes.contains(d.name()).then_some(d.name().to_string()))
-    {
+    // Every NODE is a start point, not just the top-level names: a `where`/`let`
+    // helper lives in `all`, and a cycle between two of them (`a x = b x; b x =
+    // a x`) would never be visited if only `defs` seeded the search.
+    for n in nodes.iter() {
         dfs(n.as_str(), &edges, &mut visiting, &mut visited)?;
     }
     Ok(())
@@ -3254,7 +3348,22 @@ fn cyclic_def_names(defs: &[Def]) -> HashSet<String> {
 fn def_call_graph(defs: &[Def]) -> (HashSet<String>, Vec<(String, String)>) {
     let nodes = fragment_valued_names(defs);
     let mut edges: Vec<(String, String)> = Vec::new();
+    // Every node contributes its OWN outgoing edges — including a `let`-bound
+    // one collected from inside a body. Walking only the top-level `defs` left a
+    // local function with no edges at all, so a `let`/`where` self-call could not
+    // close a cycle and lowering then inlined the body into itself until the
+    // compiler overflowed (the second half of the local-recursion defect).
+    let mut all: Vec<&Def> = Vec::new();
     for d in defs {
+        all.push(d);
+        for wd in d.where_defs() {
+            all.push(wd);
+        }
+        if !d.is_decl() {
+            collect_let_defs(d.body(), &mut all);
+        }
+    }
+    for d in all {
         // A declaration variant (`g :: Num b => Int -> b;` on its own) carries
         // no expression body, so it has no calls and cannot be a node either.
         if d.is_decl() || !nodes.contains(d.name()) {
