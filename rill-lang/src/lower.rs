@@ -4622,31 +4622,46 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 if self.mode == Mode::Strict {
-                    // Expression-level `let x = e in body` in value position:
-                    // the defs are plain inlined bindings (v1 value defs are
-                    // per-tick re-evaluated expressions), so lower each into
-                    // the def table and lower the body.
+                    // Strict `let`: BIND once into a register, exactly like the
+                    // lazy path binds into a thunk. The mode decides WHEN the
+                    // right-hand side is evaluated, never HOW MANY TIMES.
+                    //
+                    // This used to install every def in the def table, so the
+                    // body INLINED the definition at each use site. That is
+                    // observationally wrong the moment the RHS is not pure:
+                    // `let a = write … in (a, a)` ran the write twice, and the
+                    // IO prelude's `bind` — which reads `io_state` twice — printed
+                    // every `write` twice in strict mode (OD-1). Measured: GHC's
+                    // `{-# LANGUAGE Strict #-}` evaluates the RHS ONCE at the
+                    // binding (`let a = f 5 in a + a + a` runs `f` once), so
+                    // binding-once is the Strict contract and this branch was the
+                    // defect, not a policy.
                     let saved = self.defs.clone();
-                    // A local FUNCTION binding is installed in the def table so
-                    // the body's `g 1.0` dispatches to it through the ordinary
-                    // definition path; a parameterless binding keeps its classic
-                    // inlined form.
+                    let mut bound = HashSet::new();
                     for d in defs {
+                        bound.insert(d.name().to_string());
                         self.defs.insert(d.name().to_string(), d.clone());
                     }
-                    // A bang binding (`let !x = e`) is evaluated here, at the
-                    // binding point, and its name reads the forced result.
-                    let mut forced_scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
-                    for d in defs.iter().filter(|d| d.is_bang()) {
+                    let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+                    for d in defs.iter().filter(|d| !is_local_function(d)) {
                         let (reg, ty) = self.lower_value(d.body())?;
-                        let forced = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueForce {
-                            dst: forced,
-                            src: reg,
-                        });
-                        forced_scope.insert(d.name().to_string(), (forced, ty));
+                        // A bang binding (`let !x = e`) forces WHNF at the
+                        // binding point; the name then reads the forced value.
+                        // Binding once (above) already makes the RHS run once;
+                        // the force is about WHEN, not how often.
+                        let reg = if d.is_bang() {
+                            let forced = self.fresh_value_reg();
+                            self.emit_value(ValueInstr::ValueForce {
+                                dst: forced,
+                                src: reg,
+                            });
+                            forced
+                        } else {
+                            reg
+                        };
+                        scope.insert(d.name().to_string(), (reg, ty));
                     }
-                    self.value_locals.push(forced_scope);
+                    self.value_locals.push(scope);
                     let res = self.lower_value_expected(body, expected);
                     self.value_locals.pop();
                     self.defs = saved;

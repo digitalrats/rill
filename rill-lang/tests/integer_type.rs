@@ -12,9 +12,12 @@ fn run(src: &str) -> String {
     prog.stdout().concat()
 }
 
-/// Compile and run `src` in STRICT mode. Strict is the DEFAULT mode and prints
-/// each `write` twice (pre-existing quirk, unrelated to literals), so callers
-/// assert the doubled text.
+/// Compile and run `src` in STRICT mode. Strict is the DEFAULT mode.
+///
+/// Strict USED to print each `write` twice — a `let` inlined its right-hand side
+/// into every use site, so the IO prelude's `bind` (which reads `io_state` twice)
+/// ran each action twice (OD-1). Measured fixed: `do { write "a"; write "b" }`
+/// prints `["a","b"]` in BOTH modes, so an expectation is never doubled.
 fn run_strict(src: &str) -> String {
     let src = format!("{{-# MODE strict #-}}\n{src}");
     let mut prog = compile::<f32, 256>(&src, ForeignRegistry::new())
@@ -267,8 +270,8 @@ fn an_out_of_range_literal_in_a_double_position_is_the_right_double() {
 // route, where `fn_param_tys` supplies the parameter type), so every case below
 // was still wrong in Strict. Each new test therefore asserts BOTH modes.
 //
-// Strict prints every `write` twice (pre-existing, unrelated quirk — `2.0`
-// prints as `2.02.0`), so the strict expectation is the doubled text.
+// Both modes print the same text: the former doubling was OD-1 (a `let`
+// inlined its RHS into each use), so no expectation is doubled.
 
 /// Assert `src` produces `complete` in Complete mode and `strict` in Strict mode.
 fn assert_both_modes(src: &str, complete: &str, strict: &str) {
@@ -285,30 +288,30 @@ fn an_integer_literal_argument_reaches_its_formal_type_in_both_modes() {
     assert_both_modes(
         "f :: Double -> Double;\nf x = x;\nmain = do { write (Just (show_double (f 9223372036854775808))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     // The parameter type survives a body that forwards the value to a builtin
     // whose OWN declared parameter is `Double`.
     assert_both_modes(
         "g :: Double -> String;\ng x = show_double x;\nmain = do { write (Just (g 9223372036854775808)) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "g :: Double -> String;\ng x = show_double x;\nmain = do { write (Just (g 123456789012345678901234567890)) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     // Controls: in range, unchanged in both modes.
     assert_both_modes(
         "f :: Double -> Double;\nf x = x;\nmain = do { write (Just (show_double (f 9223372036854775807))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "f :: Double -> Double;\nf x = x;\nmain = do { write (Just (show_double (f 2))) stdout; return () };",
         "2.0",
-        "2.02.0",
+        "2.0",
     );
 }
 
@@ -321,18 +324,18 @@ fn a_builtin_argument_gets_its_declared_parameter_type_in_both_modes() {
     assert_both_modes(
         "main = do { write (Just (show_double 123456789012345678901234567890)) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     assert_both_modes(
         "main = do { write (Just (show_double 2)) stdout; return () };",
         "2.0",
-        "2.02.0",
+        "2.0",
     );
     // Control: `show_int :: Int -> String` stays on the truncating Int track.
     assert_both_modes(
         "main = do { write (Just (show_int 123456789012345678901234567890)) stdout; return () };",
         "-4362896299872285998",
-        "-4362896299872285998-4362896299872285998",
+        "-4362896299872285998",
     );
 }
 
@@ -347,12 +350,12 @@ fn an_annotated_literal_at_double_is_the_double_in_both_modes() {
     assert_both_modes(
         "main = do { write (Just (show_double (123456789012345678901234567890 :: Double))) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     assert_both_modes(
         "main = do { write (Just (show_double (2 :: Double))) stdout; return () };",
         "2.0",
-        "2.02.0",
+        "2.0",
     );
 }
 
@@ -364,12 +367,12 @@ fn an_integer_literal_argument_reaches_an_integer_formal_in_both_modes() {
     assert_both_modes(
         "f :: Integer -> Integer;\nf x = x;\nmain = do { write (Just (show_integer (f 2))) stdout; return () };",
         "2",
-        "22",
+        "2",
     );
     assert_both_modes(
         "f :: Integer -> Integer;\nf x = x;\nmain = do { write (Just (show_integer (f 123456789012345678901234567890))) stdout; return () };",
         "123456789012345678901234567890",
-        "123456789012345678901234567890123456789012345678901234567890",
+        "123456789012345678901234567890",
     );
 }
 
@@ -396,17 +399,17 @@ fn an_annotated_literal_binding_takes_the_annotated_type_in_both_modes() {
     assert_both_modes(
         "x = (9223372036854775808 :: Double);\nmain = do { write (Just (show_double x)) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "x = (123456789012345678901234567890 :: Double);\nmain = do { write (Just (show_double x)) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     assert_both_modes(
         "x = (123456789012345678901234567890 :: Integer);\nmain = do { write (Just (show_integer x)) stdout; return () };",
         "123456789012345678901234567890",
-        "123456789012345678901234567890123456789012345678901234567890",
+        "123456789012345678901234567890",
     );
 }
 
@@ -417,7 +420,7 @@ fn an_annotation_survives_the_negation_fold_in_both_modes() {
     assert_both_modes(
         "x = ((-123456789012345678901234567890) :: Double);\nmain = do { write (Just (show_double x)) stdout; return () };",
         "-1.2345678901234568e29",
-        "-1.2345678901234568e29-1.2345678901234568e29",
+        "-1.2345678901234568e29",
     );
 }
 
@@ -430,12 +433,12 @@ fn a_negated_literal_argument_widens_like_a_positive_one_in_both_modes() {
     assert_both_modes(
         "f :: Double -> Double;\nf p = p;\nmain = do { write (Just (show_double (f (-2)))) stdout; return () };",
         "-2.0",
-        "-2.0-2.0",
+        "-2.0",
     );
     assert_both_modes(
         "f :: Integer -> Integer;\nf p = p;\nmain = do { write (Just (show_integer (f (-2)))) stdout; return () };",
         "-2",
-        "-2-2",
+        "-2",
     );
 }
 
@@ -448,12 +451,12 @@ fn a_signature_less_identity_does_not_default_its_parameter_to_int() {
     assert_both_modes(
         "f x = x;\nmain = do { write (Just (show_double (f 9223372036854775808))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "f :: a -> a;\nf y = y;\nmain = do { write (Just (show_double (f 9223372036854775808))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     // The polymorphic definition still works at non-numeric types — the
     // placeholder only replaces the SLOT's advertised scalar, never the
@@ -461,7 +464,7 @@ fn a_signature_less_identity_does_not_default_its_parameter_to_int() {
     assert_both_modes(
         "f x = x;\nmain = do { write (Just (f \"hi\")) stdout; return () };",
         "hi",
-        "hihi",
+        "hi",
     );
 }
 
@@ -477,29 +480,29 @@ fn a_declared_binding_and_a_declared_result_reach_the_literal_in_both_modes() {
     assert_both_modes(
         "f :: Double -> Double;\nf p = p;\nx = f 9223372036854775808;\nmain = do { write (Just (show_double x)) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "x :: Double;\nx = 9223372036854775808;\nmain = do { write (Just (show_double x)) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "x :: Integer;\nx = 123456789012345678901234567890;\nmain = do { write (Just (show_integer x)) stdout; return () };",
         "123456789012345678901234567890",
-        "123456789012345678901234567890123456789012345678901234567890",
+        "123456789012345678901234567890",
     );
     // A declared RESULT type reaches a literal body: a closure body is its own
     // fragment, so no call-site expected type can get there.
     assert_both_modes(
         "f :: Double -> Double;\nf p = 123456789012345678901234567890;\nmain = do { write (Just (show_double (f 1.0))) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     assert_both_modes(
         "f :: Integer -> Integer;\nf p = 123456789012345678901234567890;\nmain = do { write (Just (show_integer (f 1))) stdout; return () };",
         "123456789012345678901234567890",
-        "123456789012345678901234567890123456789012345678901234567890",
+        "123456789012345678901234567890",
     );
 }
 
@@ -513,19 +516,19 @@ fn an_integer_pattern_literal_takes_the_scrutinee_type_in_both_modes() {
     assert_both_modes(
         "f :: Integer -> Integer;\nf 2 = 5;\nf p = p;\nmain = do { write (Just (show_integer (f 2))) stdout; return () };",
         "5",
-        "55",
+        "5",
     );
     assert_both_modes(
         "f :: Double -> Double;\nf 2 = 5.0;\nf p = p;\nmain = do { write (Just (show_double (f 2))) stdout; return () };",
         "5.0",
-        "5.05.0",
+        "5.0",
     );
     // The pattern still misses a different value (the constant is not the
     // always-true degenerate).
     assert_both_modes(
         "f :: Integer -> Integer;\nf 2 = 5;\nf p = p;\nmain = do { write (Just (show_integer (f 7))) stdout; return () };",
         "7",
-        "77",
+        "7",
     );
 }
 
@@ -542,8 +545,8 @@ fn an_integer_pattern_literal_takes_the_scrutinee_type_in_both_modes() {
 // it.
 //
 // Every expected value below was measured on this machine with `runghc`
-// (GHC 9.10.3) before it was pinned. Strict prints each `write` twice (the
-// pre-existing doubling quirk), so its expectation is the doubled text.
+// (GHC 9.10.3) before it was pinned. The two modes now print the SAME text (the
+// doubling quirk was OD-1, fixed by binding a `let` once instead of inlining it).
 
 #[test]
 fn a_record_field_literal_takes_the_declared_field_type_in_both_modes() {
@@ -556,18 +559,18 @@ fn a_record_field_literal_takes_the_declared_field_type_in_both_modes() {
     assert_both_modes(
         "p :: Pair Double Double;\np = Pair { first: 9223372036854775808, second: 1.0 };\nmain = do { write (Just (show_double p.first)) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "p :: Pair Double Double;\np = Pair { first: 123456789012345678901234567890, second: 1.0 };\nmain = do { write (Just (show_double p.first)) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     // Control: an in-range field is unchanged in both modes.
     assert_both_modes(
         "p :: Pair Double Double;\np = Pair { first: 2, second: 1.0 };\nmain = do { write (Just (show_double p.first)) stdout; return () };",
         "2.0",
-        "2.02.0",
+        "2.0",
     );
 }
 
@@ -578,13 +581,13 @@ fn a_user_record_field_literal_takes_the_declared_field_type_in_both_modes() {
     assert_both_modes(
         "data Point = { x: Double, y: Double };\np :: Point;\np = Point { x: 9223372036854775808, y: 1.0 };\nmain = do { write (Just (show_double p.x)) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     // A type SYNONYM of the record is the same declaration.
     assert_both_modes(
         "data Point = { x: Double, y: Double };\ntype P = Point;\np :: P;\np = Point { x: 9223372036854775808, y: 1.0 };\nmain = do { write (Just (show_double p.x)) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     // A NEWTYPE's declared target is the constructor argument's expected type,
     // so its literal converts as a declaration does.
@@ -602,27 +605,27 @@ fn a_user_record_field_literal_takes_the_declared_field_type_in_both_modes() {
     assert_both_modes(
         "newtype Hz = Double;\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show_bool (member (Hz 9.223372036854776e18) m))) stdout; return () };",
         "True",
-        "TrueTrue",
+        "True",
     );
     // The sign-flipped twin: the truncation WOULD match this key, so `False`
     // here is the falsifiable direction (the defect printed `True`).
     assert_both_modes(
         "newtype Hz = Double;\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show_bool (member (Hz (-9.223372036854776e18)) m))) stdout; return () };",
         "False",
-        "FalseFalse",
+        "False",
     );
     // The 30-digit literal through the same target: the correct
     // `1.2345678901234568e29` matches.
     assert_both_modes(
         "newtype Hz = Double;\nm = insert (Hz 123456789012345678901234567890) 1.0 (empty_map);\nmain = do { write (Just (show_bool (member (Hz 1.2345678901234568e29) m))) stdout; return () };",
         "True",
-        "TrueTrue",
+        "True",
     );
     // Control: an in-range literal is unchanged.
     assert_both_modes(
         "newtype Hz = Double;\nm = insert (Hz 2) 1.0 (empty_map);\nmain = do { write (Just (show_bool (member (Hz 2.0) m))) stdout; return () };",
         "True",
-        "TrueTrue",
+        "True",
     );
 }
 
@@ -639,19 +642,19 @@ fn an_expected_type_flows_through_a_chain_of_polymorphic_calls() {
     assert_both_modes(
         "f x = x;\ng y = f y;\nmain = do { write (Just (show_double (g 9223372036854775808))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "f x = x;\ng y = f y;\nmain = do { write (Just (show_double (g 123456789012345678901234567890))) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     // A λ indirection: `g = \y -> f y` has the SAME `a -> a` scheme, so it is
     // the same unification, not a second mechanism.
     assert_both_modes(
         "f x = x;\ng = \\y -> f y;\nmain = do { write (Just (show_double (g 9223372036854775808))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     // A chain of any length: each hop is the same `a -> a` unification, so no
     // hop count is special.
@@ -666,14 +669,14 @@ fn an_expected_type_flows_through_a_chain_of_polymorphic_calls() {
     assert_both_modes(
         "f x = x;\ng y = f y;\nh z = g z;\nmain = do { write (Just (show_double (h 123456789012345678901234567890))) stdout; return () };",
         "1.2345678901234568e29",
-        "1.2345678901234568e291.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     // The doubled value, reachable only by doubling the call: GHC 9.10.3 prints
     // `2.4691357802469136e29` for `h n + h n` with the same 30-digit literal.
     assert_both_modes(
         "f x = x;\ng y = f y;\nh z = g z;\nmain = do { write (Just (show_double (h 123456789012345678901234567890 + h 123456789012345678901234567890))) stdout; return () };",
         "2.4691357802469136e29",
-        "2.4691357802469136e292.4691357802469136e29",
+        "2.4691357802469136e29",
     );
     // The same scheme at two DISTINCT types: each call site gets a FRESH
     // `Subst`, so the `Double` use and the `Int` use do not leak into each
@@ -683,20 +686,20 @@ fn an_expected_type_flows_through_a_chain_of_polymorphic_calls() {
     assert_both_modes(
         "f x = x;\ng y = f y;\nh z = g z;\nmain = do { write (Just (show_double (h 9223372036854775808))) stdout; write (Just (show_int (h 9007199254740993))) stdout; return () };",
         "9.223372036854776e189007199254740993",
-        "9.223372036854776e189.223372036854776e1890071992547409939007199254740993",
+        "9.223372036854776e189007199254740993",
     );
     // The literal's type also reaches the OTHER operand of `==`, so `1` is a
     // `Double` here and the comparison is `True` (GHC 9.10.3).
     assert_both_modes(
         "f x = x;\ng y = f y;\nmain = do { write (Just (show_bool (g 1 == 1.0))) stdout; return () };",
         "True",
-        "TrueTrue",
+        "True",
     );
     // Control: zero hops, unchanged.
     assert_both_modes(
         "f x = x;\nmain = do { write (Just (show_double (f 9223372036854775808))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
 }
 
@@ -716,25 +719,25 @@ fn a_polymorphic_identity_converts_its_argument_by_the_call_sites_type_in_both_m
     assert_both_modes(
         "f x = x;\nmain = do { write (Just (show_int (f 9007199254740993))) stdout; return () };",
         "9007199254740993",
-        "90071992547409939007199254740993",
+        "9007199254740993",
     );
     // Control: the literal with no call at all.
     assert_both_modes(
         "main = do { write (Just (show_int (9007199254740993))) stdout; return () };",
         "9007199254740993",
-        "90071992547409939007199254740993",
+        "9007199254740993",
     );
     // The 2^63 case the placeholder was added for must still work: `Double` is
     // right there, but only because the signature says so.
     assert_both_modes(
         "f :: Double -> Double;\nf x = x;\nmain = do { write (Just (show_double (f 9223372036854775808))) stdout; return () };",
         "9.223372036854776e18",
-        "9.223372036854776e189.223372036854776e18",
+        "9.223372036854776e18",
     );
     assert_both_modes(
         "f :: Integer -> Integer;\nf x = x;\nmain = do { write (Just (show_integer (f 2))) stdout; return () };",
         "2",
-        "22",
+        "2",
     );
 }
 
@@ -745,7 +748,7 @@ fn a_guessed_type_does_not_convert_a_negated_literal_either() {
     assert_both_modes(
         "f x = x;\nmain = do { write (Just (show_int (f (-9007199254740993)))) stdout; return () };",
         "-9007199254740993",
-        "-9007199254740993-9007199254740993",
+        "-9007199254740993",
     );
 }
 
@@ -759,7 +762,7 @@ fn an_out_of_range_literal_through_a_polymorphic_slot_keeps_ghcs_int_truncation(
     assert_both_modes(
         "f x = x;\nmain = do { write (Just (show_int (f 123456789012345678901234567890))) stdout; return () };",
         "-4362896299872285998",
-        "-4362896299872285998-4362896299872285998",
+        "-4362896299872285998",
     );
 }
 
