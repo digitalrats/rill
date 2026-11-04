@@ -64,8 +64,16 @@ impl<T> ChunkedVec<T> {
         let chunks = capacity.div_ceil(chunk_cap);
         for c in 0..chunks {
             let base = c * chunk_cap;
-            let n = (capacity - base).min(chunk_cap);
-            let chunk: Vec<T> = (base..base + n).map(&mut make).collect();
+            // EVERY chunk is a FULL chunk_cap elements, including the last one.
+            // A short last chunk breaks `push_chunk`: the logical index
+            // `capacity` maps to `(0, capacity)` by `split`, which is past the
+            // short chunk's end — measured as "index out of bounds: the len is
+            // 620 but the index is 620" (FU-1).
+            //
+            // `len` stays the LOGICAL capacity, so the extra slots in the last
+            // chunk are addressable by `at`/`slab_slice` only after `len` grows
+            // past them; they are pre-allocated storage, not logical elements.
+            let chunk: Vec<T> = (base..base + chunk_cap).map(&mut make).collect();
             s.chunks.push(chunk.into_boxed_slice());
         }
         s.len = capacity;
