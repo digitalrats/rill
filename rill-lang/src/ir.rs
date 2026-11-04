@@ -1169,18 +1169,26 @@ pub struct ValueLayout {
     pub value_state_slots: usize,
 }
 
-/// Value/signal arity of a function fragment.
+/// Value arity of a function fragment.
+///
+/// A fragment's only cardinality the runtime cannot recover from a register
+/// index is how many ARGUMENTS it takes: they are the leading value registers,
+/// and [`run_call`](crate::backend::interp) needs the count without walking the
+/// body. Results need no field — [`FragmentIr::output_value_regs`] already lists
+/// them, so a separate count could only ever disagree with it.
+///
+/// There is deliberately **no** signal channel. A buffer is an ordinary
+/// first-class value that flows through the same value track as a scalar, so
+/// its arguments are `value_ins` like any other. The former `signal_ins` field
+/// was a leftover of the deleted block track (removed in `b8fff9d`) and had no
+/// reader from the day it was introduced; it is gone rather than repurposed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FuncSig {
     /// Number of value arguments.
     pub value_ins: usize,
-    /// Number of value results.
-    pub value_outs: usize,
-    /// Number of signal-wire arguments.
-    pub signal_ins: usize,
 }
 
-/// A compiled function body: a fragment of the value/block track.
+/// A compiled function body: a fragment of the value track.
 ///
 /// The fragment's value instructions reference fragment-local registers
 /// `0..num_value_regs`; the interpreter executes them against a temporary
@@ -1394,7 +1402,7 @@ pub struct Ir {
     pub value_funcs: Vec<ValueFunc>,
     /// Compiled function bodies, indexed by [`ValueInstr::ValueMakeClosure`]'s
     /// `fragment` field and dispatched by [`ValueInstr::ValueCallFunc`].
-    /// Function bodies: fragments of the value/block track, dispatched by
+    /// Function bodies: fragments of the value track, dispatched by
     /// [`ValueInstr::ValueCallFunc`]. Shared via `Arc` so a dispatch shares the
     /// fragment without cloning it (no heap allocation on the RT path).
     pub fragments: Vec<std::sync::Arc<FragmentIr>>,

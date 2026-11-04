@@ -8314,8 +8314,6 @@ impl<'a> Lowerer<'a> {
             num_capture_cells: free.len(),
             sig: FuncSig {
                 value_ins: params.len(),
-                value_outs: 1,
-                signal_ins: 0,
             },
         };
         let id = self.fragments.len();
@@ -8683,8 +8681,6 @@ impl<'a> Lowerer<'a> {
             num_capture_cells: 0,
             sig: FuncSig {
                 value_ins: n_buf_args,
-                value_outs: n_out,
-                signal_ins: 0,
             },
         };
         let fid = self.fragments.len();
@@ -8753,8 +8749,6 @@ impl<'a> Lowerer<'a> {
             num_capture_cells: 1 + applied,
             sig: FuncSig {
                 value_ins: remaining_arity,
-                value_outs: 1,
-                signal_ins: 0,
             },
         };
         let id = self.fragments.len();
@@ -11512,7 +11506,7 @@ pub fn lower_program_with_channels(
     // one slot per alloc-producing instruction, each fragment call binds
     // `num_capture_cells` temp-frame cells (one independent copy per env field),
     // copies its `value_ins` argument values into the scratch slice, and copies
-    // its `value_outs` results out. The per-fragment totals are summed
+    // its `output_value_regs` results out. The per-fragment totals are summed
     // conservatively — an upper bound on any single call path (fragments may
     // nest, but the sum over all fragments bounds the deepest nesting as well).
     let fragment_capacity = lw
@@ -11526,7 +11520,7 @@ pub fn lower_program_with_channels(
                 .count()
                 + f.num_capture_cells
                 + f.sig.value_ins
-                + f.sig.value_outs
+                + f.output_value_regs.len()
         })
         .sum::<usize>();
     // Container-typed subexpressions pin their element slots while live. Open
@@ -11621,11 +11615,7 @@ pub fn lower_program_with_channels(
             num_value_regs: 1,
             output_value_regs: vec![],
             num_capture_cells: 0,
-            sig: FuncSig {
-                value_ins: 0,
-                value_outs: 0,
-                signal_ins: 0,
-            },
+            sig: FuncSig { value_ins: 0 },
         }));
         lw.array_hole_frag = Some(hole_id);
     }

@@ -81,5 +81,5 @@ fn partial_application_keeps_scalars_folded() {
         .iter()
         .find(|f| f.sig.value_ins == 1)
         .expect("arrow fragment");
-    assert_eq!(one.sig.value_outs, 1);
+    assert_eq!(one.output_value_regs.len(), 1);
 }

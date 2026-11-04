@@ -7476,11 +7476,7 @@ mod closure_dispatch_tests {
                 num_value_regs: 1,
                 output_value_regs: vec![0],
                 num_capture_cells: 0,
-                sig: FuncSig {
-                    value_ins: 0,
-                    value_outs: 1,
-                    signal_ins: 0,
-                },
+                sig: FuncSig { value_ins: 0 },
             })],
             array_hole_frag: None,
         };
@@ -7559,11 +7555,7 @@ mod closure_dispatch_tests {
                     num_value_regs: 2,
                     output_value_regs: vec![1],
                     num_capture_cells: 0,
-                    sig: FuncSig {
-                        value_ins: 0,
-                        value_outs: 1,
-                        signal_ins: 0,
-                    },
+                    sig: FuncSig { value_ins: 0 },
                 }),
                 // Applied body: echo the single argument.
                 std::sync::Arc::new(FragmentIr {
@@ -7575,11 +7567,7 @@ mod closure_dispatch_tests {
                     num_value_regs: 1,
                     output_value_regs: vec![0],
                     num_capture_cells: 0,
-                    sig: FuncSig {
-                        value_ins: 1,
-                        value_outs: 1,
-                        signal_ins: 0,
-                    },
+                    sig: FuncSig { value_ins: 1 },
                 }),
             ],
             array_hole_frag: None,
@@ -8430,11 +8418,7 @@ mod lazy_track_tests {
             num_value_regs: 1,
             output_value_regs: vec![0],
             num_capture_cells: 0,
-            sig: FuncSig {
-                value_ins: 0,
-                value_outs: 1,
-                signal_ins: 0,
-            },
+            sig: FuncSig { value_ins: 0 },
         })
     }
 
@@ -8672,11 +8656,7 @@ mod lazy_track_tests {
             num_value_regs: 3,
             output_value_regs: vec![2],
             num_capture_cells: 0,
-            sig: FuncSig {
-                value_ins: 0,
-                value_outs: 1,
-                signal_ins: 0,
-            },
+            sig: FuncSig { value_ins: 0 },
         });
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![frag0, const7_fragment()]);
         let (t, cell) = alloc_thunk(&ir, &mut world, ThunkState::Unforced);
@@ -8736,11 +8716,7 @@ mod lazy_track_tests {
             num_value_regs: 1,
             output_value_regs: vec![0],
             num_capture_cells: 1,
-            sig: FuncSig {
-                value_ins: 0,
-                value_outs: 1,
-                signal_ins: 0,
-            },
+            sig: FuncSig { value_ins: 0 },
         })
     }
 

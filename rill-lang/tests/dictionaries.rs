@@ -864,7 +864,8 @@ fn every_fragment_slot_takes_its_methods_arguments() {
                 desc.class, frag.sig.value_ins
             );
             assert_eq!(
-                frag.sig.value_outs, 1,
+                frag.output_value_regs.len(),
+                1,
                 "`{}.{method}`'s slot fragment yields exactly one value",
                 desc.class
             );
