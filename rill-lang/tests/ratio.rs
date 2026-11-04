@@ -603,6 +603,26 @@ fn percent_is_a_fixity_table_operator() {
     );
 }
 
+/// A bottom payload reaches a PROJECTION through a lazy application: the
+/// argument register holds no value, so the thunk's env record must still keep
+/// its slot. Measured regression pin — WITHOUT the `ValueCallLazy` fix the env
+/// lost the argument (0 fields for a fragment taking 1) and the
+/// `run_call` env-split assert fires: "lazy call env has 0 field(s) but the
+/// fragment takes 1 argument(s)". In release the split is arithmetic, so the
+/// same truncation silently shifts `[captures…, arguments…]` instead of
+/// faulting — which is why this must be caught in debug.
+#[test]
+fn a_bottom_payload_keeps_its_env_slot() {
+    let msg = run_faults(
+        "q = (1 :: Integer) % 0;\n\
+         main = do { write (Just (show_integer (numerator q))) stdout; return () };",
+    );
+    assert!(
+        msg.contains("Ratio has zero denominator"),
+        "the fault must survive the projection; got: {msg}"
+    );
+}
+
 #[test]
 fn a_zero_denominator_percent_faults() {
     // GHC: `1 % 0` is "Ratio has zero denominator". rill's own partial

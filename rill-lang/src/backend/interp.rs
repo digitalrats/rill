@@ -2371,17 +2371,32 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 _ => Vec::new(),
             };
             for &a in args {
-                if let Some(r) = world.value_regs.get(a + base).copied().flatten() {
-                    match world.arena.copy(r) {
-                        Ok(c) => fields.push(c),
-                        Err(_) => {
-                            for f in &fields {
-                                world.arena.drop_ref(*f);
-                            }
-                            world.arena.drop_ref(cell);
-                            world.value_regs[*dst + base] = None;
-                            return;
+                let Some(r) = world.value_regs.get(a + base).copied().flatten() else {
+                    // An argument register with no value means the application
+                    // itself has no value. It must NOT be skipped: the env
+                    // record's split into captures and arguments is `len -
+                    // value_ins` (see `run_call`), so a shorter record moves the
+                    // boundary and the callee reads a capture as an argument (or
+                    // faults). The measured case was a `Value::Bottom` payload
+                    // reaching a projection (`Ratio`'s zero denominator):
+                    // dropping its field built an env of 0 fields for a fragment
+                    // taking 1, and the split silently lost the argument.
+                    for f in &fields {
+                        world.arena.drop_ref(*f);
+                    }
+                    world.arena.drop_ref(cell);
+                    world.value_regs[*dst + base] = None;
+                    return;
+                };
+                match world.arena.copy(r) {
+                    Ok(c) => fields.push(c),
+                    Err(_) => {
+                        for f in &fields {
+                            world.arena.drop_ref(*f);
                         }
+                        world.arena.drop_ref(cell);
+                        world.value_regs[*dst + base] = None;
+                        return;
                     }
                 }
             }
@@ -7010,7 +7025,23 @@ fn run_call<T: Transcendental, const BUF: usize>(
         let fields = fields.clone();
         let n_capture = match args {
             ArgsSource::Registers { .. } => fields.len(),
-            ArgsSource::EnvTail => fields.len().saturating_sub(value_ins),
+            ArgsSource::EnvTail => {
+                // The lazy env record is `[free variables…, arguments…]` with no
+                // stored boundary: the split is `len - value_ins`. That
+                // arithmetic cannot tell a wrong `value_ins` from a correct one,
+                // so a mismatch would silently turn an argument into a capture
+                // (or the reverse) instead of faulting. Assert the invariant the
+                // arithmetic assumes; it costs nothing in release and protects
+                // any future env-borne payload (a dictionary, say) from shifting
+                // the split unnoticed.
+                debug_assert!(
+                    fields.len() >= value_ins,
+                    "lazy call env has {} field(s) but the fragment takes {value_ins} \
+                     argument(s): the env must be `[captures…, arguments…]`",
+                    fields.len()
+                );
+                fields.len().saturating_sub(value_ins)
+            }
         };
         for (i, f) in fields.iter().enumerate() {
             if i < n_capture {
