@@ -1071,13 +1071,6 @@ pub enum ValueInstr {
         /// State slot to read.
         slot: usize,
     },
-    /// Read from a delay line into the destination buffer (delay 0).
-    ValueBufferDelayRead {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Delay line index.
-        line: usize,
-    },
     /// Unary op in place on the destination buffer.
     ValueBufferUn {
         /// Destination value register (holds `Value::Buffer(dst)`).
@@ -1117,13 +1110,6 @@ pub enum ValueInstr {
     ValueBufferStateWrite {
         /// State slot to write.
         slot: usize,
-        /// Source value register (holds `Value::Buffer(src)`).
-        src: usize,
-    },
-    /// Push `src` buffer into a delay line.
-    ValueBufferDelayWrite {
-        /// Delay line index.
-        line: usize,
         /// Source value register (holds `Value::Buffer(src)`).
         src: usize,
     },
@@ -1224,8 +1210,6 @@ pub struct ValueFunc {
 pub struct StateLayout {
     /// Number of block-level feedback state slots.
     pub block_state_slots: usize,
-    /// Length (in samples) of each delay line.
-    pub delay_lens: Vec<usize>,
     /// Number of program outputs. At most one: architecturally there are no
     /// signal programs (no output channels), so this is at most 1 — the
     /// program's single result is `Ir::result_reg`. Kept behind the channel

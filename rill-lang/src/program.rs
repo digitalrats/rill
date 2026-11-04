@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 
 use crate::builtin::{BlockBuiltin, BuiltinFactoryKind, MultichannelBlockBuiltin};
-use rill_core::buffer::TapeRing;
 use rill_core::buffer::{FixedBuffer, SharedCell};
 use rill_core::math::Transcendental;
 use rill_core::memory::{BufferAllocator, RegionHandle};
@@ -223,7 +222,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// Current-tick feedback writes, swapped with `block_state` at tick end.
     pub(crate) block_state_next: Vec<FixedBuffer<T, BUF>>,
     /// Delay lines: region-backed ring buffers, one per `@` site.
-    pub(crate) delays: Vec<RegionDelay<T>>,
     /// Program-level signal buffer table (SP-4 big-object memory): one
     /// `RegionHandle<T>` per `Value::Buffer` index, each carved at length
     /// `BUF` from a [`BufferAllocator`] at build. `Value::Buffer(i)` resolves
@@ -348,7 +346,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             stderr: Vec::new(),
             block_state: Vec::new(),
             block_state_next: Vec::new(),
-            delays: Vec::new(),
             buffers: Vec::new(),
             block_len: 0,
             builtins: Vec::new(),
@@ -442,9 +439,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                 Ok(SharedCell::new(Box::new(tape)))
             })
             .collect::<Result<_, CompileError>>()?;
-        // Carve the delay sites first so the allocator is available to
-        // built-in factories below.
-        let (delays, mut allocator) = Self::alloc_delays(ir);
+        // ONE region allocator per world: the sample-buffer table. The `@`
+        // delay path that used to carve a SECOND one was dead — its IR
+        // instructions (`ValueBufferDelayRead`/`Write`) had no emitter and
+        // `delay_lens` was written by nobody — so it is removed rather than
+        // carried as a second allocation front.
+        let (buffers, mut allocator) = Self::alloc_buffers(ir);
         // Build every built-in before committing anything, so a failed seat
         // leaves the previous seat's state intact. The world's `ffi` registry is
         // the only factory surface; a name-based resource binding is rejected on
@@ -459,7 +459,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                 Some(&mut allocator),
             )?);
         }
-        self.delays = delays;
+        self.buffers = buffers;
         self.builtins = builtins;
         self.fill_layout(ir)?;
         Ok(())
@@ -486,7 +486,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.block_state = vec![FixedBuffer::new(); ir.state.block_state_slots];
         self.block_state_next = vec![FixedBuffer::new(); ir.state.block_state_slots];
         self.block_len = 0;
-        self.buffers = Self::alloc_buffers(ir);
         // Parameter declarations come from the IR; the VALUES live in the
         // world's name-addressed bag and are seeded **absent-only**, so a
         // caller's pre-seed (world creation or `set_param` before seat) is the
@@ -694,48 +693,20 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// two, so every handle fits within a single chunk (non-spanning). Memory
     /// is static with program lifetime (SP-4 Tier-1); a tick never touches the
     /// allocator.
-    fn alloc_buffers(ir: &Ir) -> Vec<RegionHandle<T>> {
+    fn alloc_buffers(ir: &Ir) -> (Vec<RegionHandle<T>>, BufferAllocator<T>) {
         let n = ir.num_buffers;
-        if n == 0 {
-            return Vec::new();
-        }
         let chunk_cap = BUF.max(1).next_power_of_two();
-        let mut allocator = BufferAllocator::new(n * BUF, chunk_cap, T::ZERO);
-        (0..n)
+        // Even a zero-buffer program needs a LIVE allocator: a seat-time FFI
+        // factory (a resource/tape binding) carves from it.
+        let mut allocator = BufferAllocator::new(n.saturating_mul(BUF).max(1), chunk_cap, T::ZERO);
+        let handles = (0..n)
             .map(|_| {
                 allocator
                     .allocate(BUF)
                     .expect("buffer table carve exceeds build-time budget")
             })
-            .collect()
-    }
-
-    /// Carve the `@` delay sites out of a fresh region allocator.
-    ///
-    /// The allocator is sized from the sum of delay lengths; its chunk capacity
-    /// is the largest delay length rounded up to a power of two, so every
-    /// handle fits within a single chunk (non-spanning). The allocator grows
-    /// on demand at build time.
-    fn alloc_delays(ir: &Ir) -> (Vec<RegionDelay<T>>, BufferAllocator<T>) {
-        let total: usize = ir.state.delay_lens.iter().sum();
-        let max_delay = ir.state.delay_lens.iter().copied().max().unwrap_or(1);
-        let chunk_cap = max_delay.max(1).next_power_of_two();
-        let mut allocator = BufferAllocator::new(total.max(1), chunk_cap, T::ZERO);
-        let delays = ir
-            .state
-            .delay_lens
-            .iter()
-            .map(|&l| {
-                let buf = allocator.allocate(l).unwrap_or_else(|| {
-                    allocator.grow(T::ZERO);
-                    allocator
-                        .allocate(l)
-                        .expect("allocator must satisfy a delay request after growth")
-                });
-                RegionDelay::new(buf)
-            })
             .collect();
-        (delays, allocator)
+        (handles, allocator)
     }
 }
 
@@ -839,32 +810,6 @@ pub(crate) enum StCell {
         /// Flat elements, one claim each.
         elems: Vec<crate::arena::ArenaRef>,
     },
-}
-
-/// A region-backed `@` delay site: a [`TapeRing`] over a [`RegionHandle`].
-/// The ring's usable length equals the site's compile-time delay length; the
-/// backing memory is carved from the program's [`BufferAllocator`] at build.
-pub(crate) struct RegionDelay<T: Transcendental>(TapeRing<T, RegionHandle<T>>);
-
-impl<T: Transcendental> RegionDelay<T> {
-    pub(crate) fn new(buf: RegionHandle<T>) -> Self {
-        Self(TapeRing::new(buf))
-    }
-
-    /// Read a whole block of delayed samples into `out` (delay 0).
-    pub(crate) fn read_block(&self, out: &mut [T]) {
-        self.0.read_block(0, out);
-    }
-
-    /// Write a whole block into the ring buffer and advance the head.
-    pub(crate) fn write_block(&mut self, input: &[T]) {
-        self.0.write_block(input);
-    }
-
-    /// Zero the ring and reset the head.
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
 }
 
 /// Build a single runtime built-in instance for `bi`, resolving the factory
@@ -1221,9 +1166,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         }
         for b in &mut self.block_state_next {
             b.fill(T::ZERO);
-        }
-        for d in &mut self.delays {
-            d.clear();
         }
         for b in &mut self.builtins {
             match b {

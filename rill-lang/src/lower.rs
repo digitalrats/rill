@@ -284,7 +284,6 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueBufferConst { .. }
             | ValueInstr::ValueBufferLoadInput { .. }
             | ValueInstr::ValueBufferStateRead { .. }
-            | ValueInstr::ValueBufferDelayRead { .. }
             | ValueInstr::ValueBufferUn { .. }
             | ValueInstr::ValueBufferBin { .. }
             | ValueInstr::ValueBufferMove { .. }
@@ -725,7 +724,6 @@ struct Lowerer<'a> {
     caf_cache: HashMap<(String, Vec<usize>), Vec<usize>>,
     caf_lifting: HashSet<String>,
     block_state_slots: usize,
-    delay_lens: Vec<usize>,
     locals: Vec<HashMap<String, Vec<usize>>>,
     builtins: Vec<BuiltinInstance>,
     params: Vec<ParamDef>,
@@ -11397,7 +11395,6 @@ pub fn lower_program_with_channels(
         caf_cache: HashMap::new(),
         caf_lifting: HashSet::new(),
         block_state_slots: 0,
-        delay_lens: Vec::new(),
         locals: Vec::new(),
         builtins: Vec::new(),
         params: Vec::new(),
@@ -11679,7 +11676,6 @@ pub fn lower_program_with_channels(
         num_outputs,
         state: StateLayout {
             block_state_slots: lw.block_state_slots,
-            delay_lens: lw.delay_lens,
             num_outputs,
         },
         builtins: lw.builtins,
@@ -11781,7 +11777,6 @@ mod tests {
             caf_cache: HashMap::new(),
             caf_lifting: HashSet::new(),
             block_state_slots: 0,
-            delay_lens: Vec::new(),
             locals: Vec::new(),
             builtins: Vec::new(),
             params: Vec::new(),

@@ -2881,12 +2881,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 .with_data_mut(|b| b[..n].copy_from_slice(&world.block_state[*slot][..n]));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
-        ValueInstr::ValueBufferDelayRead { dst, line } => {
-            let n = world.block_len;
-            let di = buffer_index(ir, world, *dst, base);
-            world.buffers[di].with_data_mut(|b| world.delays[*line].read_block(&mut b[..n]));
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
-        }
         ValueInstr::ValueBufferUn { dst, op, src } => {
             let n = world.block_len;
             let si = buffer_index(ir, world, *src, base);
@@ -2953,11 +2947,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let si = buffer_index(ir, world, *src, base);
             world.buffers[si]
                 .with_data(|s| world.block_state_next[*slot][..n].copy_from_slice(&s[..n]));
-        }
-        ValueInstr::ValueBufferDelayWrite { line, src } => {
-            let n = world.block_len;
-            let si = buffer_index(ir, world, *src, base);
-            world.buffers[si].with_data(|s| world.delays[*line].write_block(&s[..n]));
         }
         ValueInstr::ValueCallForeign {
             dst,
