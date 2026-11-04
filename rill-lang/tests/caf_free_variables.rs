@@ -126,8 +126,11 @@ fn shared_oscillator_runs_one_instance_per_tick() {
 #[test]
 fn user_function_captures_shared_free_variable() {
     let (ffi, calls) = sine_registry();
+    // `gain` is a SCALAR, so it reaches the buffer through the explicit
+    // constructor: a buffer is an ordinary value and nothing coerces into it
+    // (OD-69).
     let prog = eval_ffi(
-        "osc = sine 440.0 0.5 0.0; voice gain = osc * gain;",
+        "osc = sine 440.0 0.5 0.0; voice gain = osc * bufferFromDouble gain;",
         "voice 0.5",
         ffi,
     )

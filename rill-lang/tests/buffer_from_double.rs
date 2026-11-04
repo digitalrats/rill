@@ -79,3 +79,90 @@ fn the_constructor_rejects_a_buffer_argument() {
         "`bufferFromDouble` takes a Double, so a buffer argument must be rejected"
     );
 }
+
+// ---- The implicit conversions are GONE (OD-69 step 2) ----
+
+/// A bound `Double` no longer reaches a buffer parameter on its own.
+#[test]
+fn a_bound_double_does_not_satisfy_a_buffer_parameter() {
+    let r = eval_ffi(
+        "g :: FixedBuffer Double -> Double;\ng b = 0.0;\ny :: Double;\ny = 0.5;",
+        "g y",
+        ffi(),
+    );
+    assert!(
+        r.is_err(),
+        "a buffer is an ordinary value: `Double` must not flow into `FixedBuffer Double`"
+    );
+}
+
+/// A buffer no longer reaches a SCALAR parameter — the other direction of the
+/// same removed arm.
+#[test]
+fn a_buffer_does_not_satisfy_a_scalar_parameter() {
+    let r = eval_ffi(
+        "f :: Double -> Double;\nf x = x;\nb = bufferFromDouble 1.0;",
+        "f b",
+        ffi(),
+    );
+    assert!(
+        r.is_err(),
+        "a buffer is an ordinary value: it must not flow into a `Double` parameter"
+    );
+}
+
+/// Buffer arithmetic with a BOUND scalar is now a type error (it used to be
+/// accepted); the explicit constructor is the spelling that works.
+#[test]
+fn buffer_times_a_bound_scalar_is_rejected_but_works_through_the_constructor() {
+    let defs = "osc = bufferFromDouble 3.0;\ngain :: Double;\ngain = 0.5;";
+    let implicit = eval_ffi(defs, "osc * gain", ffi());
+    assert!(
+        implicit.is_err(),
+        "`osc * gain` with a bound `Double` must be a type error, not a coercion"
+    );
+    let explicit = eval_ffi(defs, "osc * bufferFromDouble gain", ffi())
+        .expect("the explicit constructor is the legal spelling");
+    let r = explicit.result().expect("a buffer result");
+    let mut out = [0.0f32; 4];
+    assert!(explicit.copy_buffer(r, &mut out));
+    assert!(
+        out.iter().all(|v| (*v - 1.5).abs() < 1e-6),
+        "3.0 * 0.5 must be 1.5 element-wise, got {out:?}"
+    );
+}
+
+/// Two buffers still multiply through their ordinary `Num` instance — the
+/// removal must not take this with it.
+#[test]
+fn two_buffers_still_multiply() {
+    let world = eval_ffi(
+        "a = bufferFromDouble 2.0;\nb = bufferFromDouble 3.0;",
+        "a * b",
+        ffi(),
+    )
+    .expect("buffer arithmetic is the ordinary Num instance");
+    let r = world.result().expect("a buffer result");
+    let mut out = [0.0f32; 4];
+    assert!(world.copy_buffer(r, &mut out));
+    assert!(
+        out.iter().all(|v| (*v - 6.0).abs() < 1e-6),
+        "2.0 * 3.0 must be 6.0 element-wise, got {out:?}"
+    );
+}
+
+/// A scalar LITERAL in buffer arithmetic keeps working through ordinary
+/// `Num`-polymorphism — this is NOT the removed coercion (GHC accepts `x * 1`
+/// at any `Num` type), so it must survive.
+#[test]
+fn a_scalar_literal_in_buffer_arithmetic_still_works() {
+    let world = eval_ffi("osc = bufferFromDouble 4.0;", "osc * 0.5", ffi())
+        .expect("a literal is fromInteger/fromRational-polymorphic");
+    let r = world.result().expect("a buffer result");
+    let mut out = [0.0f32; 4];
+    assert!(world.copy_buffer(r, &mut out));
+    assert!(
+        out.iter().all(|v| (*v - 2.0).abs() < 1e-6),
+        "4.0 * 0.5 must be 2.0 element-wise, got {out:?}"
+    );
+}

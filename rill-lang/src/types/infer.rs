@@ -1345,25 +1345,6 @@ fn infer_const_value_expected(
     Ok(ch.clone())
 }
 
-/// Whether `e` is a reference (possibly chained) to a definition whose body is
-/// a constant literal — a numeric scalar the value track can capture by value.
-fn is_const_value_ref(ctx: &Ctx, e: &Expr) -> bool {
-    let mut cur = e;
-    let mut seen = HashSet::new();
-    while let Expr::Ref(name, _) = cur {
-        if !seen.insert(name.clone()) {
-            return false;
-        }
-        match ctx.def_bodies.get(name.as_str()) {
-            Some(Expr::IntegerLit(_, _)) => return true,
-            Some(Expr::FractionalLit(_, _, _)) => return true,
-            Some(next @ Expr::Ref(_, _)) => cur = next,
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Resolve a definition name to the fragment-valued definition it dispatches
 /// to, following func-value alias chains (`fref = f` where `f` is a lambda
 /// literal). Returns `None` when the name is not a fragment-valued definition.
@@ -6706,14 +6687,15 @@ fn infer_ref_expected(
             }
         }
     }
-    // A reference to a compile-time NUMERIC constant (`c = 440.0`) in a
-    // Buffer-expected position is a SIGNAL constant: a foreign signal slot
-    // `c : Buffer`. Otherwise the constant stays a Double value.
-    if matches!(expected, Some(ValueTy::Buffer(_)))
-        && is_const_value_ref(ctx, &Expr::Ref(name.into(), span))
-    {
-        return Ok(ArrowTy::uniform(0, 1, ctx.env.buffer_vty()));
-    }
+    // NOTE — the "numeric constant in a Buffer-expected position is a signal
+    // constant" carve-out was REMOVED (OD-69). It let a bound scalar (`c = 440.0`)
+    // satisfy a `Buffer` parameter with no conversion at all, which is the same
+    // implicit `Double → Buffer` coercion `def_arg_widens_to` used to permit and
+    // is exactly what a buffer being an ORDINARY value forbids. Measured:
+    // `g :: FixedBuffer Double -> Int; y :: Double; y = 0.5; g y` was ACCEPT
+    // while `g (0.5)` (a literal, typed BEFORE the parameter is seen) was
+    // REJECT, so the carve-out was the only difference. The explicit spelling is
+    // `g (bufferFromDouble y)`.
     let t = infer_ref_inner(ctx, name, span)?;
     // Thread the expected type into a bare reference whose value type is
     // still an unresolved variable: a local (`k` in `k.unKleisli`) or a
@@ -10144,9 +10126,6 @@ fn check_def_call_args(
         if is_unknown_thunk(&actual) {
             continue;
         }
-        if def_arg_widens_to(&formal, &actual) {
-            continue;
-        }
         if let Err(e) = unify_value(&actual, &formal, &mut ctx.subst, a.span()) {
             // PARK M10 — now a contract of Task 10a, not a stopgap.
             //
@@ -10193,20 +10172,6 @@ fn check_def_call_args(
 /// applied, so it has no signature to check against a formal parameter.
 fn is_unknown_thunk(t: &ValueTy) -> bool {
     matches!(t, ValueTy::Thunk(caps, res) if caps.is_empty() && res.is_empty())
-}
-
-/// Whether an actual argument is accepted by a formal parameter WITHOUT
-/// unification — the ONE value-track widening documented on
-/// [`check_def_call_args`]: a buffer is an ordinary value.
-fn def_arg_widens_to(formal: &ValueTy, actual: &ValueTy) -> bool {
-    match (formal, actual) {
-        // A buffer is an ordinary value: it flows into a numeric parameter (the
-        // signal-constant / buffer-arithmetic path) and any value flows into a
-        // `Buffer` parameter.
-        (ValueTy::Buffer(_), _) => true,
-        (ValueTy::Double | ValueTy::Int, ValueTy::Buffer(_)) => true,
-        _ => false,
-    }
 }
 
 /// Infer an argument's value type for the user-definition argument check.
@@ -11192,8 +11157,14 @@ mod tests {
     #[test]
     fn function_with_params_is_not_caf() {
         // voice amp = osc * amp  (has a λ-param) -> not CAF
-        let typed =
-            ty_with("osc = sine 440 0.5 0; voice amp = osc * amp; foo = voice 0.5").unwrap();
+        //
+        // `amp` is a SCALAR, so it reaches the buffer through the explicit
+        // constructor (OD-69: a buffer is an ordinary value and nothing coerces
+        // into it — `osc * amp` alone is now a type error, GHC-shaped).
+        let typed = ty_with(
+            "osc = sine 440 0.5 0; voice amp = osc * bufferFromDouble amp; foo = voice 0.5",
+        )
+        .unwrap();
         assert!(typed.cafs.contains("osc"));
         assert!(!typed.cafs.contains("voice"));
     }
