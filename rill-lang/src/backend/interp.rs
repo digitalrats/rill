@@ -2018,15 +2018,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueConstDouble { dst, value } => {
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(*value));
         }
-        ValueInstr::ValueConstRational { dst, value } => {
-            // Release the previous occupant first: the payload is a heap
-            // `BigRational`, exactly like `ValueConstInteger`'s `BigInt`.
-            if let Some(old) = world.value_regs[*dst + base].take() {
-                drops.push(old);
-            }
-            world.value_regs[*dst + base] =
-                alloc_owned(ir, world, Value::Rational(Box::new((**value).clone())));
-        }
         ValueInstr::ValueAdd { dst, a, b } => exec_value_arith(
             ir,
             world,

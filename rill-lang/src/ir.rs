@@ -10,7 +10,6 @@
 
 use crate::builtin::BuiltinKind;
 use num_bigint::BigInt;
-use num_rational::BigRational;
 
 /// A register index into the per-sample scratch file.
 pub type Reg = usize;
@@ -580,17 +579,6 @@ pub enum ValueInstr {
         dst: usize,
         /// The value.
         value: f64,
-    },
-    /// Create an exact `Rational` value — the payload Haskell 2010 §6.4.1's
-    /// fractional literal denotes (Task 6 keeps it exact from the source
-    /// digits, never via `f64`). `fromRational` converts it at the instance.
-    ///
-    /// Boxed: a `BigRational` payload is wider than a register.
-    ValueConstRational {
-        /// Destination value register.
-        dst: usize,
-        /// The value.
-        value: Box<BigRational>,
     },
     /// Element-wise arithmetic on two value channels: reads the numeric
     /// payloads of the value registers `a` and `b` and allocates the result into

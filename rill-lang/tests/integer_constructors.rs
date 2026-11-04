@@ -227,10 +227,17 @@ fn no_literal_instruction_survives_in_the_ir() {
     ];
     for (what, defs, entry) in cases {
         let text = ir_text(defs, entry);
-        for gone in ["ValueConstInteger", "ValueConstRational"] {
+        // `ValueConstRational` no longer EXISTS (removed as dead: nothing emitted
+        // it once a fractional literal became `Ratio construction +
+        // fromRational`), so asserting its absence here would pass vacuously.
+        // `ValueConstInteger` is also gone. What still needs guarding is the
+        // fused DOUBLE constant: a fractional literal must reach `fromRational`,
+        // not become one `ValueConstDouble` (OD-75).
+        for gone in ["ValueConstInteger", "ValueConstDouble"] {
             assert!(
                 !text.contains(gone),
-                "`{what}` must not produce `{gone}` — a literal has no instruction of its own"
+                "`{what}` must not produce `{gone}` — a literal is a constructor \
+                 application, not a fused constant"
             );
         }
     }
