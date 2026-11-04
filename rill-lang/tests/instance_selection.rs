@@ -304,6 +304,33 @@ fn a_declared_signature_survives_the_complete_mode_rerate() {
 }
 
 #[test]
+fn a_prelude_signed_accessor_is_checked_in_both_modes() {
+    // The reviewer's finding: the first form of the `rerate_value` guard closed
+    // the USER case and left the PRELUDE one live. `numerator :: Ratio a -> a`
+    // is a declared signature, so passing it a `String` or a `Double` must be a
+    // type error in BOTH modes.
+    for bad in [
+        "numerator \"s\"",
+        "numerator (1.0 :: Double)",
+        "numerator True",
+    ] {
+        assert_eq!(
+            verdict("", &format!("show_integer ({bad})")),
+            (false, false),
+            "`{bad}` must be rejected in both modes"
+        );
+    }
+    assert_eq!(
+        verdict(
+            "r :: Ratio Integer;\nr = 0.1;",
+            "show_integer (numerator r)"
+        ),
+        (true, true),
+        "the valid use must keep working in both modes"
+    );
+}
+
+#[test]
 fn a_signed_recursive_definition_still_compiles() {
     // The guard must not break recursion: a signed recursive definition already
     // has concrete parameter types, which is what the re-registration provided.

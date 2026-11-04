@@ -4163,40 +4163,25 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
 /// placeholder would leak into a recursive call and fail any value-demanding
 /// site. `lam_count` is the number of λ-parameters.
 fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
-    // A definition with a DECLARED signature already has value-rate channels —
-    // its scheme came from that signature, not from a recursion placeholder — so
+    // A definition with a DECLARED signature already has value-rate channels:
+    // its scheme came from that signature, not from a recursion placeholder, so
     // re-registering it with a fresh unconstrained one DISCARDS the declared
-    // types. Measured: `x :: Int; x = 1; x + 2.0` then typechecked in
-    // `Complete` and was rejected in `Strict`, i.e. the evaluation mode decided
-    // typing (OD-65).
+    // types. Measured: `x :: Int; x = 1; x + 2.0` then typechecked in `Complete`
+    // and was rejected in `Strict` — the evaluation mode decided typing (OD-65).
     //
-    // `sig_defs` is NOT the query: it is scoped to the definition GROUP and
-    // rolled back after it, so the final pass (which runs after the draft pass
-    // that populated it) sees an empty set. The scheme itself is the evidence —
-    // a placeholder is FRESH, so every variable in it has an id at or above
-    // `ctx.next`, while a scheme built from a declared signature holds ids
-    // allocated BEFORE this definition's placeholder was made.
-    if let Some(existing) = ctx.defs.get(name) {
-        let placeholder_ids: Vec<TypeVarId> = match &existing.ty.vty {
-            ValueTy::Thunk(ins, rets) => ins
-                .iter()
-                .chain(rets.iter())
-                .filter_map(|t| match t {
-                    ValueTy::Var(id) => Some(*id),
-                    _ => None,
-                })
-                .collect(),
-            other => match other {
-                ValueTy::Var(id) => vec![*id],
-                _ => Vec::new(),
-            },
-        };
-        // A scheme whose variables are ALL fresh is the recursion placeholder.
-        if !placeholder_ids.is_empty() && placeholder_ids.iter().all(|id| *id >= ctx.next) {
-            // fall through: this IS the placeholder, re-register it
-        } else if !matches!(existing.ty.vty, ValueTy::Var(_)) || !placeholder_ids.is_empty() {
-            return;
+    // The placeholder is recognisable by SHAPE: every parameter and the result
+    // are BARE variables. A declared signature always puts something else
+    // somewhere — `numerator :: Ratio a -> a` is `Thunk([Con(Ratio,[Var])],[Var])`.
+    let is_placeholder = ctx.defs.get(name).is_some_and(|s| {
+        let bare = |t: &ValueTy| matches!(t, ValueTy::Var(_));
+        match &s.ty.vty {
+            ValueTy::Var(_) => true,
+            ValueTy::Thunk(ins, rets) => ins.iter().all(bare) && rets.len() == 1 && bare(&rets[0]),
+            _ => false,
         }
+    });
+    if !is_placeholder {
+        return;
     }
     let mut ins = Vec::with_capacity(lam_count);
     for _ in 0..lam_count {
