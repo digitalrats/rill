@@ -100,7 +100,7 @@ the two levels; this one does not.
 
 ## 3. The types
 
-### 3.1 `PageSource`
+### 3.1 `PageSource`: bump now, size classes when freeing arrives
 
 ```rust
 /// A monotonic byte arena with `ALIGN`-aligned pages.
@@ -113,6 +113,52 @@ pub struct PageSource {
     align: usize,              // 8: the strictest element in the family
 }
 ```
+
+**Why no free list yet.** Nothing frees a page today: `MemoryRegion::next` only
+grows, and the arena's pages are held for the world's lifetime. A monotonic
+allocator is therefore sufficient and has no fragmentation to manage.
+
+**Why it will not fragment when freeing arrives.** Every size the code asks for
+is already rounded to a power of two, measured:
+
+| Consumer | Requested | Rounded to |
+|---|---|---|
+| sample buffers | `BUF` | `BUF.next_power_of_two()` = 256 |
+| `@` delays (dead) | `max_delay` | `max_delay.next_power_of_two()` |
+| arena page | `capacity` | `capacity.next_power_of_two().min(256)` |
+| payload buffers | 1..256 refs | class `[8,16,32,64,128,256]` |
+| `tape_loop` | `capacity` | the test corpus uses 8 and 1024 — **already powers of two** |
+
+So the sizes form a MENU, not a continuum, and a free list keyed by size class
+(buddy-style) has **no external fragmentation inside a class** — only internal
+waste, bounded by 2x (`tape_loop 100` would round to 128, 22% idle).
+
+When freeing lands, `PageSource` grows a class table and the API does not change:
+
+```rust
+// now
+fn page(&mut self, bytes: usize) -> &mut [u8];        // bump
+// later (same call, class-backed)
+fn page(&mut self, bytes: usize) -> &mut [u8];        // pop from class 2^k
+```
+
+**A page whose size is NOT a power of two is not offered**, and this design
+should refuse to grow such a consumer rather than accept a fragmenting size.
+
+### 3.1a `Tape` needs its own page size, and that is compatible
+
+`TapeRing` reads and writes through `RingStorage::with_data`/`with_data_mut`,
+which hand out a **contiguous** `&[T]`. A multi-page tape is therefore not
+expressible: `tape_loop 1024` needs one page of 1024 elements, not four of 256.
+
+Measured: `MemoryRegion::bump` already guarantees a handle never spans a page,
+and `alloc_delays` already chose `chunk_cap` from the consumer's size. So the
+rule is not "every page is 256"; it is:
+
+> **A page is the consumer's rounded size.** 256 for sample buffers and arena
+> slots; `capacity.next_power_of_two()` for a tape.
+
+Both are powers of two, so both fit the same class table when freeing arrives.
 
 `ALIGN = 8` because `Slot<Value>` needs 8 and the others need 4 — one alignment
 serves all, which is what makes `from_raw_parts` sound for every `T` in the
