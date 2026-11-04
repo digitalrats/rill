@@ -767,6 +767,9 @@ fn apply_args_curried(
         if let Expr::IntegerLit(..) | Expr::FractionalLit(..) = a {
             record_literal_instance(ctx, a.span());
         }
+        if std::env::var("RILL_ARG2").is_ok() {
+            eprintln!("ARG2 at={at:?} pt={pt:?}");
+        }
         match rule {
             // An ordinary application: the argument must inhabit the parameter,
             // exactly. In particular a numeric literal does NOT widen into a
@@ -10059,12 +10062,19 @@ fn infer_apply_impl(
 /// definition to the first call site's type. Such a formal DEFERS — argument
 /// inference is skipped entirely, leaving the previous behaviour intact.
 ///
-/// Two rill value-track widenings stay accepted, because a buffer is an ordinary
-/// value and integer literals are `fromInteger`-polymorphic in Haskell 2010:
-/// a numeric formal takes a `Buffer` argument (and a `Buffer` formal takes any
-/// value), and a `Double` formal takes a bare `Int` literal. Everything else goes
-/// through [`unify_value`], whose failure is reported as an error naming the
-/// definition and the argument position.
+/// ONE widening survives: a buffer is an ordinary value, so a numeric formal
+/// takes a `Buffer` argument and a `Buffer` formal takes any value.
+///
+/// Everything else goes through [`unify_value`], whose failure is reported as an
+/// error naming the definition and the argument position. In particular a
+/// `Double` formal does NOT accept an `Int` argument: Haskell 2010's `Num` gives
+/// `Int` and `Double` separate instances, so `f :: Double -> Double` applied to
+/// a bound `Int` is a type error in GHC, and it is one here. The `Int`-into-
+/// `Double` allowance that used to sit here existed only because a
+/// signature-less body's numeric operations defaulted to a concrete `Double`
+/// instead of generalising to `Num a => …`; measured on the current tree,
+/// removing it changes NO test, and `sum2 p = p.first + p.second` still works at
+/// `Int`, `Double` and `Integer`.
 fn check_def_call_args(
     ctx: &mut Ctx,
     name: &str,
@@ -10075,12 +10085,6 @@ fn check_def_call_args(
         ValueTy::Thunk(..) => flatten_thunk(fn_ty).0,
         _ => return Ok(()),
     };
-    // An explicit signature's parameter types are the types the user wrote, so
-    // they are checked exactly. A signature-less definition's parameter types
-    // are inferred from its body, where numeric defaulting pins an otherwise
-    // unconstrained operand to `Double`; that `Double` stands for a
-    // `Num`-polymorphic parameter and tolerates an `Int` argument.
-    let defaulted = !ctx.sig_defs.contains(name);
     for (i, (a, formal)) in args.iter().zip(formals.iter()).enumerate() {
         let formal = ctx.subst.resolve_value(formal);
         if matches!(formal, ValueTy::TyConVar(_)) {
@@ -10140,7 +10144,7 @@ fn check_def_call_args(
         if is_unknown_thunk(&actual) {
             continue;
         }
-        if def_arg_widens_to(&formal, &actual, defaulted) {
+        if def_arg_widens_to(&formal, &actual) {
             continue;
         }
         if let Err(e) = unify_value(&actual, &formal, &mut ctx.subst, a.span()) {
@@ -10192,56 +10196,15 @@ fn is_unknown_thunk(t: &ValueTy) -> bool {
 }
 
 /// Whether an actual argument is accepted by a formal parameter WITHOUT
-/// unification — the value-track widenings documented on
-/// [`check_def_call_args`].
-fn def_arg_widens_to(formal: &ValueTy, actual: &ValueTy, defaulted: bool) -> bool {
+/// unification — the ONE value-track widening documented on
+/// [`check_def_call_args`]: a buffer is an ordinary value.
+fn def_arg_widens_to(formal: &ValueTy, actual: &ValueTy) -> bool {
     match (formal, actual) {
         // A buffer is an ordinary value: it flows into a numeric parameter (the
         // signal-constant / buffer-arithmetic path) and any value flows into a
         // `Buffer` parameter.
         (ValueTy::Buffer(_), _) => true,
         (ValueTy::Double | ValueTy::Int, ValueTy::Buffer(_)) => true,
-        _ if defaulted => numeric_default_widens(formal, actual),
-        _ => false,
-    }
-}
-
-/// `Double` positions accept `Int` positions, structurally.
-///
-/// A body whose numeric operations default an unconstrained type variable
-/// through the primitive `Num Double` instance (`sum2 p = p.first + p.second`
-/// schemes as `Pair Double Double -> Double`) has no `Num`-polymorphic scheme yet
-/// — that is the dictionary work this task's stage leads to. `Pair Int Int` is
-/// nonetheless valid Haskell 2010 at that call site (`sum2 :: Num a => Pair a a
-/// -> a`), so rejecting it would be the check being wrong, not the program.
-///
-/// The relation is DIRECTIONAL: a `Double` parameter tolerates an `Int`
-/// argument, never the reverse. `f x :: Int -> Int = x` applied to `1.5`
-/// therefore still fails, which is the mismatch the brief requires.
-fn numeric_default_widens(formal: &ValueTy, actual: &ValueTy) -> bool {
-    match (formal, actual) {
-        (ValueTy::Double, ValueTy::Double | ValueTy::Int) => true,
-        (ValueTy::Int, ValueTy::Int) => true,
-        (ValueTy::String, ValueTy::String) => true,
-        (ValueTy::Void, ValueTy::Void) => true,
-        (ValueTy::Con(f, fa), ValueTy::Con(a, aa))
-        | (ValueTy::Newtype(f, fa), ValueTy::Newtype(a, aa)) => {
-            f == a
-                && fa.len() == aa.len()
-                && fa
-                    .iter()
-                    .zip(aa.iter())
-                    .all(|(f, a)| numeric_default_widens(f, a))
-        }
-        (ValueTy::Thunk(fa, fr), ValueTy::Thunk(aa, ar)) => {
-            fa.len() == aa.len()
-                && fr.len() == ar.len()
-                && fa
-                    .iter()
-                    .zip(aa.iter())
-                    .chain(fr.iter().zip(ar.iter()))
-                    .all(|(f, a)| numeric_default_widens(f, a))
-        }
         _ => false,
     }
 }

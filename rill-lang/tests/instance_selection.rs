@@ -340,3 +340,50 @@ fn a_signed_recursive_definition_still_compiles() {
         Mode::Complete
     ));
 }
+
+#[test]
+fn an_int_argument_does_not_satisfy_a_double_parameter() {
+    // Haskell 2010: `Int` and `Double` have SEPARATE `Num` instances, so the
+    // fact that both are `Num` is irrelevant to applicability (GHC: "Couldn't
+    // match expected type 'Double' with actual type 'Int'"). This used to be
+    // allowed by a `numeric_default_widens` rule that existed only because a
+    // signature-less body defaulted to a concrete `Double` instead of
+    // generalising — measured, that rule is dead now.
+    assert_eq!(
+        verdict("x :: Int;\nx = 1;\nf :: Double -> Double;\nf y = y;", "f x"),
+        (false, false),
+        "a bound `Int` must not satisfy a `Double` parameter"
+    );
+    // The other DIRECTION is refused too (there is no narrowing either).
+    assert_eq!(
+        verdict("x :: Double;\nx = 1.5;\nf :: Int -> Int;\nf y = y;", "f x"),
+        (false, false),
+        "a bound `Double` must not satisfy an `Int` parameter"
+    );
+    // A numeric LITERAL still does: its type is `fromInteger`'s, decided by the
+    // parameter (GHC accepts `f 1` at `Double`).
+    assert_eq!(
+        verdict("f :: Double -> Double;\nf y = y;", "show_double (f 1)"),
+        (true, true),
+        "a literal is polymorphic, so `f 1` at `Double` is legal"
+    );
+}
+
+#[test]
+fn a_signature_less_definition_still_serves_several_numeric_types() {
+    // The reason the removed rule existed: the body's `+` must GENERALISE to
+    // `Num a => …` rather than defaulting to a concrete type.
+    let sum2 = "sum2 p = p.first + p.second;\n";
+    assert_eq!(
+        run(&format!("{sum2}main = do {{ write (Just (show_int (sum2 (Pair {{ first: 1, second: 2 }})))) stdout; return () }};")),
+        "3"
+    );
+    assert_eq!(
+        run(&format!("{sum2}main = do {{ write (Just (show_double (sum2 (Pair {{ first: 1.5, second: 2.5 }})))) stdout; return () }};")),
+        "4.0"
+    );
+    assert_eq!(
+        run(&format!("{sum2}main = do {{ write (Just (show_integer (sum2 (Pair {{ first: (1::Integer), second: (2::Integer) }})))) stdout; return () }};")),
+        "3"
+    );
+}
