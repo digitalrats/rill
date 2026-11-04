@@ -165,13 +165,11 @@ pub fn integral(prog: &WorldState<f32, 256>, v: &Value) -> i64 {
     }
 }
 
-/// The ELEMENT REFS of a list value, whichever representation holds them.
+/// The ELEMENT REFS of a list value.
 ///
-/// A list has two shapes at run time — a flat `Value::List` and a `Value::Cons`
-/// chain ending in `Value::Nil` — and a `nil`-terminated chain is what every list
-/// OPERATION now produces (the flat form survives only as an input the runtime
-/// also accepts). Tests that walk a list must therefore understand both, or they
-/// pin a representation instead of a value.
+/// A list is a `Cons` chain ending in `Nil` — the ONLY representation since the
+/// flat list form was removed. Tests that walk a list go through here so a
+/// future representation change touches one place.
 ///
 /// Panics on a non-list, and on a chain longer than `arena.capacity()` (an
 /// infinite list).
@@ -185,10 +183,6 @@ pub fn list_elems(
     let mut cur = start;
     for _ in 0..cap {
         match world.arena().get(cur) {
-            Some(Value::List { elems }) => {
-                out.extend(elems.iter().copied());
-                return out;
-            }
             Some(Value::Nil) => return out,
             Some(Value::Cons(h, t)) => {
                 out.push(*h);

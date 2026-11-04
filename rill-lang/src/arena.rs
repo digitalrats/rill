@@ -236,11 +236,6 @@ pub enum Value {
         /// Memo/black-hole cell (ref to `Value::ThunkCell`), if lazy.
         cell: Option<ArenaRef>,
     },
-    /// A first-class list: element refs; the current length is `elems.len()`.
-    List {
-        /// Element arena refs; the current length is `elems.len()`.
-        elems: Vec<ArenaRef>,
-    },
     /// A first-class map: sorted (key, value) ref pairs.
     Map {
         /// Sorted (key, value) arena ref pairs.
@@ -256,7 +251,7 @@ pub enum Value {
     /// is itself `Pair Int Int`, so its bounds nest as
     /// `Pair (Pair Int Int) (Pair Int Int)`) plus flat elements in `lo..=hi`
     /// order, row-major for multi-dim arrays. Boxed and strict: the elements
-    /// are arena refs (like [`Value::List`]).
+    /// are arena refs (like [`Value::Set`]).
     Array {
         /// Stored bounds as an ordinary value (`Pair i i`).
         bounds: ArenaRef,
@@ -341,7 +336,6 @@ impl Value {
             Value::Sum(_, _) => ValueKind::Sum,
             Value::Newtype(_) => ValueKind::Newtype,
             Value::Callable { .. } => ValueKind::Callable,
-            Value::List { .. } => ValueKind::List,
             Value::Map { .. } => ValueKind::Map,
             Value::Set { .. } => ValueKind::Set,
             Value::Array { .. } => ValueKind::Array,
@@ -397,11 +391,6 @@ impl ArenaValue for Value {
                 }
             }
             Value::BuiltinCallable { env, .. } => f(*env),
-            Value::List { elems } => {
-                for &e in elems {
-                    f(e);
-                }
-            }
             Value::Map { pairs } => {
                 for &(k, v) in pairs {
                     f(k);
@@ -445,7 +434,6 @@ impl ArenaValue for Value {
         let shape: Option<(u8, usize)> = match self {
             Value::Record(fields) => Some((0, fields.len())),
             Value::Sum(_, fields) => Some((1, fields.len())),
-            Value::List { elems } => Some((2, elems.len())),
             Value::Set { elems } => Some((3, elems.len())),
             // The pooled buffer serves the element refs, exactly like the List/Set
             // arm; the bounds ref is copied by value (a plain `ArenaRef`).
@@ -468,10 +456,6 @@ impl ArenaValue for Value {
                 buf.extend_from_slice(fields);
                 Ok(Value::Sum(*c, buf))
             }
-            (2, Value::List { elems }) => {
-                buf.extend_from_slice(elems);
-                Ok(Value::List { elems: buf })
-            }
             (3, Value::Set { elems }) => {
                 buf.extend_from_slice(elems);
                 Ok(Value::Set { elems: buf })
@@ -490,7 +474,6 @@ impl ArenaValue for Value {
     fn detach_payload(&mut self) -> Option<Vec<ArenaRef>> {
         match self {
             Value::Record(fields) | Value::Sum(_, fields) => Some(std::mem::take(fields)),
-            Value::List { elems } => Some(std::mem::take(elems)),
             Value::Set { elems } => Some(std::mem::take(elems)),
             // The pooled payload is EXACTLY the element refs: `bounds` is
             // copied by value, never pooled — symmetric with the shape arm in

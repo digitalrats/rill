@@ -539,11 +539,6 @@ fn recount_children<T: Transcendental, const BUF: usize>(
         Value::BuiltinCallable { env, .. } => {
             _ = world.arena.copy(*env);
         }
-        Value::List { elems } => {
-            for e in elems {
-                _ = world.arena.copy(*e);
-            }
-        }
         Value::Map { pairs, .. } => {
             for (k, v) in pairs {
                 _ = world.arena.copy(*k);
@@ -668,14 +663,6 @@ fn pool_clone_value<T: Transcendental, const BUF: usize>(
                 _ => unreachable!(),
             }
         }
-        Value::List { elems } => {
-            let mut out = match world.arena.take_buf(elems.len()) {
-                Ok(b) => b,
-                Err(_) => return v.clone(),
-            };
-            out.extend_from_slice(elems);
-            Value::List { elems: out }
-        }
         Value::Set { elems } => {
             let mut out = match world.arena.take_buf(elems.len()) {
                 Ok(b) => b,
@@ -774,11 +761,6 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
             }
         }
         Value::BuiltinCallable { env, .. } => world.arena.drop_ref(*env),
-        Value::List { elems, .. } => {
-            for e in elems {
-                world.arena.drop_ref(*e);
-            }
-        }
         Value::Map { pairs, .. } => {
             for (k, v) in pairs {
                 world.arena.drop_ref(*k);
@@ -834,11 +816,9 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
 /// `Closure` values are unordered — reaching one is a lowering bug (the type
 /// checker rejects `Ord` over functions).
 fn value_cmp(arena: &Arena<Value>, a: ArenaRef, b: ArenaRef) -> i8 {
-    // A LIST is one concept with two representations (a flat `Value::List` and a
-    // `Cons` chain), and every list operation now produces the chain. Comparing
-    // the representations by `kind_rank` made two equal lists compare UNEQUAL
-    // (`[1.0] == [1.0]` was False the moment operations began returning a
-    // chain), so a list pair is flattened first and compared element-wise.
+    // A list is a `Cons` chain, and it is compared ELEMENT-WISE: the generic
+    // path would order two chains by `kind_rank`, which says nothing about their
+    // contents.
     if let (Some(xs), Some(ys)) = (flatten_list_ref(arena, a), flatten_list_ref(arena, b)) {
         return cmp_ref_slices(arena, &xs, &ys);
     }
@@ -857,38 +837,28 @@ fn value_cmp(arena: &Arena<Value>, a: ArenaRef, b: ArenaRef) -> i8 {
 /// (an infinite list) gives up, which is the only honest answer for an order
 /// that no finite comparison can decide.
 fn flatten_list_ref(arena: &Arena<Value>, r: ArenaRef) -> Option<Vec<ArenaRef>> {
-    match arena.get(r)? {
-        Value::List { elems } => Some(elems.clone()),
-        _ => {
-            if !matches!(arena.get(r), Some(Value::Cons(..)) | Some(Value::Nil)) {
-                return None;
-            }
-            let cap = arena.capacity().max(1);
-            let mut out = Vec::new();
-            let mut cur = r;
-            for _ in 0..cap {
-                match arena.get(cur) {
-                    Some(Value::Nil) => return Some(out),
-                    Some(Value::Cons(h, t)) => {
-                        out.push(*h);
-                        if *t == cur {
-                            return Some(out);
-                        }
-                        cur = *t;
-                    }
-                    // A flat list in tail position: splice and stop.
-                    Some(Value::List { elems }) => {
-                        out.extend(elems.iter().copied());
-                        return Some(out);
-                    }
-                    // A tail that is not a list (an unforced thunk, or a
-                    // malformed chain): the walk ends here.
-                    _ => return Some(out),
+    if !matches!(arena.get(r), Some(Value::Cons(..)) | Some(Value::Nil)) {
+        return None;
+    }
+    let cap = arena.capacity().max(1);
+    let mut out = Vec::new();
+    let mut cur = r;
+    for _ in 0..cap {
+        match arena.get(cur) {
+            Some(Value::Nil) => return Some(out),
+            Some(Value::Cons(h, t)) => {
+                out.push(*h);
+                if *t == cur {
+                    return Some(out);
                 }
+                cur = *t;
             }
-            Some(out)
+            // A tail that is not a list (an unforced thunk, or a malformed
+            // chain): the walk ends here.
+            _ => return Some(out),
         }
     }
+    Some(out)
 }
 
 fn value_cmp_ref(arena: &Arena<Value>, a: &Value, b: &Value) -> i8 {
@@ -916,7 +886,6 @@ fn value_cmp_ref(arena: &Arena<Value>, a: &Value, b: &Value) -> i8 {
             cmp_ref_slices(arena, px, py)
         }
         (Record(fx), Record(fy)) => cmp_ref_slices(arena, fx, fy),
-        (List { elems: ex, .. }, List { elems: ey, .. }) => cmp_ref_slices(arena, ex, ey),
         (Set { elems: ex, .. }, Set { elems: ey, .. }) => cmp_ref_slices(arena, ex, ey),
         (
             Array {
@@ -1001,7 +970,6 @@ fn kind_rank(v: &Value) -> i8 {
         Record(_) => 4,
         Sum(..) => 5,
         Newtype(_) => 6,
-        List { .. } => 7,
         Map { .. } => 8,
         Set { .. } => 9,
         Callable { .. } => 10,
@@ -3044,12 +3012,8 @@ fn sorted_insert_pos<T: Transcendental, const BUF: usize>(
 /// `concat_map`, `append_list`, `cons`, `tail`) use to obtain their source
 /// elements. It accepts the two runtime list shapes:
 ///
-/// * `Value::List { elems }` — the flat, array-backed form (Strict mode, and
-///   list literals);
-/// * `Value::Cons` / `Value::Nil` — the LAZY form Complete mode builds (`cons`
-///   there allocates a cons cell whose tail is not forced). A finite chain is
-///   walked here, forcing each tail, which is what makes `fold`/`map` work over
-///   a cons-built list instead of silently answering nothing.
+/// * `Value::Cons` / `Value::Nil` — the ONE list representation. A finite chain
+///   is walked here, forcing each tail, which is what makes `fold`/`map` work.
 ///
 /// An EMPTY list (`Nil`, or an empty `List`) is a legitimate empty result, not
 /// an error — the caller receives an empty buffer.
@@ -3074,24 +3038,25 @@ fn pooled_elems_of<T: Transcendental, const BUF: usize>(
         latch_fault(ir, world, &format!("{what}: absent list operand"));
         return None;
     };
-    match world.arena.get(r) {
-        Some(Value::List { elems }) | Some(Value::Set { elems }) => {
-            let len = elems.len();
-            let mut out = match world.arena.take_buf(len) {
-                Ok(b) => b,
-                Err(_) => {
-                    latch_exhaustion(ir, world, "value buffer pool");
-                    return None;
-                }
-            };
-            if let Some(elems) = match world.arena.get(r) {
-                Some(Value::List { elems }) | Some(Value::Set { elems }) => Some(elems),
-                _ => None,
-            } {
-                out.extend_from_slice(elems);
+    // Snapshot the flat elements FIRST: the pool borrow below needs the arena
+    // mutably, so an immutable borrow cannot span it. A `Set` shares the
+    // flat-buffer shape; a `List` no longer exists (every list is a `Cons` chain).
+    let flat: Option<Vec<ArenaRef>> = match world.arena.get(r) {
+        Some(Value::Set { elems }) => Some(elems.clone()),
+        _ => None,
+    };
+    if let Some(elems) = flat {
+        let mut out = match world.arena.take_buf(elems.len()) {
+            Ok(b) => b,
+            Err(_) => {
+                latch_exhaustion(ir, world, "value buffer pool");
+                return None;
             }
-            Some(out)
-        }
+        };
+        out.extend_from_slice(&elems);
+        return Some(out);
+    }
+    match world.arena.get(r) {
         Some(Value::Nil) => world.arena.take_buf(0).ok(),
         Some(Value::Cons(..)) => collect_cons_chain(ir, world, r, what),
         _ => {
@@ -3107,7 +3072,7 @@ fn pooled_elems_of<T: Transcendental, const BUF: usize>(
 /// This is the ONE way a list operation produces its result: an operation may
 /// READ either representation (see [`pooled_elems_of`]) but always WRITES the cons
 /// chain, which is the only form that can represent an infinite list. Building a
-/// `Value::List` here instead is what made two result shapes coexist.
+/// a flat list here instead is what made two result shapes coexist.
 ///
 /// The buffer's refs are MOVED into the chain (each becomes a head owner); the
 /// empty pooled buffer is returned. A trailing empty list is `Value::Nil`.
@@ -3177,22 +3142,6 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
                 }
                 cur = tail;
             }
-            // A flat `List` in the tail position joins as the remaining
-            // elements.
-            Some(Value::List { elems }) => {
-                let rest = elems.clone();
-                for e in rest {
-                    match world.arena.copy(e) {
-                        Ok(c) => out.push(c),
-                        Err(_) => {
-                            world.arena.put_buf(out);
-                            latch_exhaustion(ir, world, "arena ref copy");
-                            return None;
-                        }
-                    }
-                }
-                break;
-            }
             Some(Value::Nil) => break,
             _ => {
                 world.arena.put_buf(out);
@@ -3209,7 +3158,7 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
 /// Like [`pooled_elems_of`] but takes an arena ref (a closure call result)
 /// instead of a value-register index. BOTH representations are accepted, which
 /// is what makes a list operation's result usable as another operation's input:
-/// this function used to read `Value::List` only, so `concat_map`'s inner call —
+/// this function used to read the flat form only, so `concat_map`'s inner call —
 /// which returns a cons chain — answered `None` and every splice was silently
 /// dropped (`concat_map (\x -> [x, x]) [1.0, 2.0]` produced the empty list).
 fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
@@ -3217,23 +3166,10 @@ fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
-    // Clone the flat elements out FIRST: the pool borrow below needs the arena
-    // mutably, so an immutable borrow cannot span it.
-    let flat: Option<Vec<ArenaRef>> = match world.arena.get(r) {
-        Some(Value::List { elems }) => Some(elems.clone()),
-        Some(Value::Nil) => Some(Vec::new()),
-        _ => None,
-    };
-    if let Some(elems) = flat {
-        let mut out = match world.arena.take_buf(elems.len()) {
-            Ok(b) => b,
-            Err(_) => {
-                latch_exhaustion(ir, world, "value buffer pool");
-                return None;
-            }
-        };
-        out.extend_from_slice(&elems);
-        return Some(out);
+    // An empty list needs no walk: answer with an empty pooled buffer. The pool
+    // borrow needs the arena mutably, so an immutable borrow cannot span it.
+    if matches!(world.arena.get(r), Some(Value::Nil)) {
+        return world.arena.take_buf(0).ok();
     }
     match world.arena.get(r) {
         Some(Value::Cons(..)) => collect_cons_chain(ir, world, r, "list operand"),
@@ -3760,7 +3696,6 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // arm faults loudly as a belt-and-suspenders so a path that ever
             // slipped through could not answer 0 either.
             let n: i64 = match world.value_regs[base + args[0]].and_then(|r| world.arena.get(r)) {
-                Some(Value::List { elems }) => elems.len() as i64,
                 Some(Value::Map { pairs, .. }) => pairs.len() as i64,
                 Some(Value::Set { elems }) => elems.len() as i64,
                 Some(Value::Array { elems, .. }) => elems.len() as i64,
@@ -3788,12 +3723,6 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                                 cur = tail;
                             }
                             Some(Value::Nil) => break,
-                            // A cons chain ending in a flat list: count the
-                            // remaining elements and stop.
-                            Some(Value::List { elems }) => {
-                                count += elems.len() as i64;
-                                break;
-                            }
                             _ => break,
                         }
                     }
@@ -3814,7 +3743,6 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     return;
                 };
                 match world.arena.get(r) {
-                    Some(Value::List { elems }) => elems.first().copied(),
                     Some(Value::Cons(h, _)) => Some(*h),
                     _ => None,
                 }
@@ -6236,27 +6164,19 @@ fn exec_stream_from_list<T: Transcendental, const BUF: usize>(
         // Snapshot the spine node before copying its elements: the copy borrows
         // the arena mutably, so the node's refs must outlive that borrow.
         let node = match world.arena.get(cur) {
-            Some(Value::List { elems: items }) => Some(Ok(items.clone())),
-            Some(Value::Cons(head, tail)) => Some(Err((*head, *tail))),
-            _ => None,
+            Some(Value::Cons(head, tail)) => Some((*head, *tail)),
+            Some(Value::Nil) => None,
+            _ => {
+                for r in elems.drain(..) {
+                    world.arena.drop_ref(r);
+                }
+                latch_fault(ir, world, "io stream expects a list");
+                return None;
+            }
         };
         match node {
-            Some(Ok(items)) => {
-                for e in items {
-                    match copy_owned(ir, world, e) {
-                        Some(c) => elems.push(c),
-                        None => {
-                            for r in elems.drain(..) {
-                                world.arena.drop_ref(r);
-                            }
-                            latch_exhaustion(ir, world, "value arena (io stream)");
-                            return None;
-                        }
-                    }
-                }
-                break;
-            }
-            Some(Err((head, tail))) => {
+            None => break,
+            Some((head, tail)) => {
                 match copy_owned(ir, world, head) {
                     Some(c) => elems.push(c),
                     None => {
@@ -6276,8 +6196,6 @@ fn exec_stream_from_list<T: Transcendental, const BUF: usize>(
                 }
                 cur = next;
             }
-            // An empty/unbound stream source reads as an empty stream.
-            _ => break,
         }
     }
     let idx = alloc_stream(
@@ -8460,8 +8378,13 @@ mod value_cmp_tests {
     }
 
     fn int_list(a: &mut Arena<Value>, len: usize) -> ArenaRef {
-        let elems: Vec<ArenaRef> = (0..len).map(|_| a.alloc(Value::Int(0)).unwrap()).collect();
-        a.alloc(Value::List { elems }).unwrap()
+        // A list is a `Cons` chain ending in `Nil` — the only representation.
+        let mut tail = a.alloc(Value::Nil).unwrap();
+        for _ in 0..len {
+            let head = a.alloc(Value::Int(0)).unwrap();
+            tail = a.alloc(Value::Cons(head, tail)).unwrap();
+        }
+        tail
     }
 
     #[test]
@@ -8492,12 +8415,10 @@ mod value_cmp_tests {
         assert!(value_cmp(&a, n1, n2) < 0, "newtype compares by inner value");
 
         // List: lexicographic, shorter is less when prefixes match.
-        let l1 = a.alloc(Value::List { elems: vec![f1] }).unwrap();
-        let l12 = a
-            .alloc(Value::List {
-                elems: vec![f1, f2],
-            })
-            .unwrap();
+        let nil = a.alloc(Value::Nil).unwrap();
+        let l1 = a.alloc(Value::Cons(f1, nil)).unwrap();
+        let l2_tail = a.alloc(Value::Cons(f2, nil)).unwrap();
+        let l12 = a.alloc(Value::Cons(f1, l2_tail)).unwrap();
         assert!(
             value_cmp(&a, l1, l12) < 0,
             "list lexicographic, shorter first"
@@ -8531,7 +8452,9 @@ mod value_cmp_tests {
         // 200 identical elements compare equal across two lists; a 201-element
         // list with the same prefix orders after. The length tiebreak must not
         // wrap at i8 (127+ elements would otherwise invert the order).
-        let mut a = Arena::with_capacity(900);
+        // A list is a `Cons` chain now, so each element costs one arena slot
+        // (plus one `Nil` per list) instead of one slot for the whole list.
+        let mut a = Arena::with_capacity(2048);
         let l200a = int_list(&mut a, 200);
         let l200b = int_list(&mut a, 200);
         let l201 = int_list(&mut a, 201);

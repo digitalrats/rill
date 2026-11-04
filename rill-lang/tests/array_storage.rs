@@ -73,11 +73,9 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 
 /// The `Double` payloads of a list VALUE, read through the arena.
 ///
-/// A list has two representations at run time (a flat `Value::List` and a
-/// `Cons` chain); every list operation now produces the chain, so the helper
-/// accepts both via `list_elems`. A caller that holds a borrowed `&Value` passes
-/// the ref it already has (`world.result()`); a borrowed value alone cannot name
-/// its slot.
+/// A list is a `Cons` chain at run time; the helper walks it via `list_elems`.
+/// A caller that holds a borrowed `&Value` passes the ref it already has
+/// (`world.result()`); a borrowed value alone cannot name its slot.
 fn list_floats_at(prog: &WorldState<f32, 256>, start: rill_lang::arena::ArenaRef) -> Vec<f64> {
     list_elems(prog, start)
         .iter()
