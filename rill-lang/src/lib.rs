@@ -134,7 +134,7 @@ pub fn compile<T: Transcendental, const BUF: usize>(
         ffi: Some(ffi),
         ..Default::default()
     });
-    Ok(ProgramRunner::new(ir, world))
+    ProgramRunner::new(ir, world)
 }
 
 /// Compile a value expression against a set of definitions into an [`Ir`].

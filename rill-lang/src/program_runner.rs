@@ -64,9 +64,14 @@ pub struct ProgramRunner<T: Transcendental, const BUF: usize> {
 }
 
 impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
-    /// Wrap a compiled IR and its world in a runner.
-    pub fn new(ir: Ir, world: WorldState<T, BUF>) -> Self {
-        Self { ir, world }
+    /// Wrap a compiled IR and its world in a runner, SEATING the world once.
+    ///
+    /// Seating is the allocation step (arena slots, payload pool, buffer
+    /// allocator), so it happens here and never in [`Self::run`]: a caller that
+    /// runs the program many times pays for the memory once.
+    pub fn new(ir: Ir, mut world: WorldState<T, BUF>) -> Result<Self, CompileError> {
+        world.seat(&ir)?;
+        Ok(Self { ir, world })
     }
 
     /// Inject the console input lines that `read stdin` yields.
@@ -103,7 +108,11 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
     /// build, so run multi-statement programs via [`run_on_stack`] (or a
     /// `std::thread::Builder::stack_size` thread of your own).
     pub fn run(&mut self) -> Result<(), CompileError> {
-        self.world.seat(&self.ir)?;
+        // NO `seat` here. Seating allocates the arena, the payload pool and the
+        // buffer allocator from the SYSTEM allocator, so doing it per run makes
+        // every run a malloc/free burst — the one thing the RT profile exists to
+        // prevent. It belongs in the constructor
+        // ([`ProgramRunner::new`]), where it happens once.
         crate::backend::interp::run_main_io(&self.ir, &mut self.world)
             .map_err(|e| CompileError::Unsupported(format!("run failed: {e}")))
     }
