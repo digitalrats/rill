@@ -265,6 +265,14 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueSignum { .. }
             | ValueInstr::ValueRecip { .. }
             | ValueInstr::ValueFromInteger { .. }
+            // `fromRational` allocates its result slot exactly like
+            // `fromInteger`. Its absence was invisible while a fractional
+            // literal emitted ONE fused constant (`ValueConstDouble`, which IS
+            // counted); once the literal became `Ratio construction +
+            // fromRational` (OD-75), the uncounted instruction left the arena
+            // 24 slots short per literal and programs began dying with
+            // "value buffer pool exhausted".
+            | ValueInstr::ValueFromRational { .. }
             | ValueInstr::ValueNot { .. }
             | ValueInstr::ValueCallBuiltin { .. }
             | ValueInstr::ValueLazy { .. }
@@ -1084,7 +1092,43 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Emit the `Ratio` payload for a fractional literal: `num :% den`, each
+    /// field an `Integer` constructor (or a bare `Int` when the ratio's field is
+    /// `Int`). This is GHC's `:% (IS 1#) (IS 10#)` — the ARGUMENT a literal
+    /// denotes, not a fused constant.
+    fn emit_ratio_constructor(&mut self, v: &BigRational, field: &ValueTy) -> usize {
+        let mut fields = Vec::with_capacity(2);
+        for part in [v.numer().clone(), v.denom().clone()] {
+            let part_reg = if matches!(field, ValueTy::Int) {
+                let r = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstInt {
+                    dst: r,
+                    value: literal_to_i64(&part),
+                });
+                r
+            } else {
+                // The `Ratio` field is an `Integer`, so it is a constructor.
+                self.emit_integer_constructor(&part)
+            };
+            fields.push(part_reg);
+        }
+        let dst = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueConstructRecord { dst, fields });
+        dst
+    }
+
     /// Lower `fromRational (r :: Rational)`.
+    ///
+    /// A fractional literal denotes `fromRational (num :% den)` (Haskell 2010
+    /// §6.4.1), so it lowers as the SAME two pieces an integer literal has: a
+    /// constructor applied to the exact payload, then the ordinary class method.
+    /// The caller-visible shape is therefore `Ratio` construction followed by a
+    /// `ValueFromRational` conversion — never a single fused constant (OD-75).
+    ///
+    /// `fromRational` FOLDS only where it is the identity: `Fractional (Ratio a)`
+    /// declares `fromRational r = r` (prelude), so a `Ratio`/`Rational` target IS
+    /// its own payload — exactly as `Num Integer`'s `fromInteger` folds for an
+    /// unannotated integer literal.
     #[inline(never)]
     fn lower_fractional_literal(
         &mut self,
@@ -1103,63 +1147,32 @@ impl<'a> Lowerer<'a> {
             },
             None => ValueTy::Double,
         };
-        // A `Ratio` target is the literal's EXACT rational as `num :% den`
-        // (Report §6.4.1's literal IS a `Rational`; `Fractional (Ratio a)`'s
-        // `fromRational r = r` is the identity). Emitting the `Double` track and
-        // hoping a later projection recovers the fields produced a `Double`
-        // where a record was needed, so `numerator (2.0 :: Ratio Integer)`
-        // faulted at run time. The fields are converted from the exact payload,
-        // so `0.1 :: Ratio Integer` is `1 % 10`, not a rounded `f64`.
-        if let ValueTy::Con(_, args) = &target {
-            let field = args
+        // The payload's field type follows the target's own: `Ratio Int` keeps
+        // `Int` leaves, `Ratio Integer`/`Rational` use `Integer` constructors,
+        // and a scalar target (Double, Buffer) uses `Integer` — those instance
+        // fields are `Integer` in Haskell 2010 §9.5.
+        let field = match &target {
+            ValueTy::Con(_, args) => args
                 .first()
                 .cloned()
-                .unwrap_or(ValueTy::Con("Integer".into(), vec![]));
-            let (numerator, denominator) = (v.numer().clone(), v.denom().clone());
-            let mut fields = Vec::with_capacity(2);
-            for part in [numerator, denominator] {
-                let part_reg = if matches!(field, ValueTy::Int) {
-                    let r = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueConstInt {
-                        dst: r,
-                        value: literal_to_i64(&part),
-                    });
-                    r
-                } else {
-                    // The `Ratio` field is an `Integer`, so it is a constructor.
-                    self.emit_integer_constructor(&part)
-                };
-                fields.push(part_reg);
-            }
-            let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructRecord { dst, fields });
-            return Ok((dst, target));
+                .unwrap_or(ValueTy::Con("Integer".into(), vec![])),
+            _ => ValueTy::Con("Integer".into(), vec![]),
+        };
+        let payload = self.emit_ratio_constructor(v, &field);
+        // `fromRational` is the IDENTITY for a `Ratio` target, so it folds and
+        // the payload is the result. Returning the record directly is what makes
+        // `numerator (0.1 :: Ratio Integer)` see `1 % 10` rather than a rounded
+        // `f64` (a `Double` here faulted at run time).
+        if matches!(&target, ValueTy::Con(n, _) if n == "Ratio") {
+            return Ok((payload, target));
         }
-        // A `Double` target is the primitive constant itself: `3.14 :: Double` is
-        // GHC's `D# 3.14##`, and rill's `Double` is a leaf whose value IS the
-        // `f64` (OD-64 owns giving it a `D#` wrapper). No `ValueConstRational`
-        // and no tag-driven conversion is involved, so the literal has no
-        // instruction of its own.
-        if matches!(target, ValueTy::Double) {
-            let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstDouble {
-                dst,
-                value: rational_to_f64(v),
-            });
-            return Ok((dst, ValueTy::Double));
-        }
-        // Any other target (`Buffer`, a user `Fractional` instance) is a genuine
-        // CONVERSION and belongs to the transformer. The exact payload is kept so
-        // the conversion cannot round through `f64` on the way.
-        let exact = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstRational {
-            dst: exact,
-            value: Box::new(v.clone()),
-        });
+        // Every other target is a genuine CONVERSION: `fromRational` is an
+        // ordinary method whose body the instance supplies (for `Double` it is
+        // the correctly-rounded widening of the exact ratio).
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueFromRational {
             dst,
-            src: exact,
+            src: payload,
             target: self.conversion_tag(&target),
         });
         Ok((dst, target))
@@ -1831,7 +1844,21 @@ impl<'a> Lowerer<'a> {
     /// data-dependent (a `concat_map` result length is unknown statically), so
     /// this is a conservative per-op estimate; the runtime safety net is pool
     /// exhaustion (default mode) or pool growth (`growable-arena`).
-    const ELEM_EST: usize = 16;
+    ///
+    /// **48 is a floor set by the pool's own arithmetic, not a domain guess.**
+    /// `Ir::value_state.buffer_budget` is `value_capacity × ELEM_EST`, and
+    /// `BufferPool::new` splits that budget into size classes with
+    /// `want = budget / (class_cap × 6)`. For class 0 (`class_cap = 8`) that is
+    /// `budget / 48`, i.e. `value_capacity × ELEM_EST / 48` small buffers — but
+    /// the binding constraint is buffer COUNT: every live payload borrows
+    /// exactly one, so the pool needs one buffer per live slot, i.e.
+    /// `value_capacity`. Anything below 48 leaves the pool with FEWER buffers
+    /// than the capacity bound promises, and the shortfall is silent until a
+    /// program allocates `value_capacity - budget/48` payloads and dies with
+    /// "value buffer pool exhausted" (measured at 16: budget 528 for capacity
+    /// 132 yielded **4** small buffers, and a 22-instruction comparison holding
+    /// ~20 live records exhausted it).
+    const ELEM_EST: usize = 48;
     /// Element estimate for an immutable `Array`: larger than [`Self::ELEM_EST`]
     /// because `arrayFromBuffer` copies a whole signal block (the default `BUF`
     /// of the public compile entry points) into per-element arena slots.

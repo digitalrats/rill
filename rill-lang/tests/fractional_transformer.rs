@@ -94,3 +94,71 @@ fn a_zero_denominator_faults() {
         Err(_) => { /* a compile-time rejection is also acceptable */ }
     }
 }
+
+/// A fractional literal denotes `fromRational (num :% den)` (Haskell 2010
+/// §6.4.1), so its IR has the SAME two pieces an integer literal has: a
+/// constructor applied to an exact payload, then the transformer. It must NOT
+/// be one fused constant (OD-75).
+///
+/// Ibis pins the shape, not an implementation detail: it fails if the literal
+/// ever goes back to a single `ValueConstDouble`, which is what hid OD-74.
+#[test]
+fn a_fractional_literal_has_the_constructor_then_the_transformer() {
+    let ir =
+        rill_lang::compile_eval::<f32, 256>("", "(1.5 :: Double)", rill_lang::mode::Mode::Strict)
+            .expect("must compile");
+    let names: Vec<String> = ir
+        .value_blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .map(|i| {
+            format!("{i:?}")
+                .split(" {")
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+
+    // The payload is the exact ratio `3 :% 2`, built from `Integer` sums.
+    assert!(
+        names.iter().any(|n| n == "ValueConstructRecord"),
+        "the literal's payload must be a constructed Ratio record, got {names:?}"
+    );
+    // The transformer is the LAST step, and it is the ordinary instruction.
+    assert_eq!(
+        names.last().map(String::as_str),
+        Some("ValueFromRational"),
+        "the literal must end in the `fromRational` instruction, got {names:?}"
+    );
+    // The fused spelling is gone.
+    assert!(
+        !names.iter().any(|n| n == "ValueConstDouble"),
+        "a fractional literal must not be one fused constant, got {names:?}"
+    );
+}
+
+/// The integer path is the reference: same two pieces, same order. Pinning it
+/// makes a future change that fuses the INTEGER literal deliberately visible.
+#[test]
+fn an_integer_literal_has_the_same_two_piece_shape() {
+    let ir = rill_lang::compile_eval::<f32, 256>("", "(42 :: Int)", rill_lang::mode::Mode::Strict)
+        .expect("must compile");
+    let names: Vec<String> = ir
+        .value_blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .map(|i| {
+            format!("{i:?}")
+                .split(" {")
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        names.last().map(String::as_str),
+        Some("ValueFromInteger"),
+        "an integer literal must end in the `fromInteger` instruction, got {names:?}"
+    );
+}
