@@ -86,8 +86,18 @@ impl<V: ArenaValue> Arena<V> {
     /// Create an arena with `capacity` pre-allocated slots linked into the
     /// embedded free list.
     pub fn with_capacity(capacity: usize) -> Self {
-        // One page at RT; page_cap is a power of two >= capacity (>= 1).
-        let page_cap = capacity.max(1).next_power_of_two();
+        // The page size is CAPPED at 256 slots even when the arena is larger:
+        // a single page of `capacity.next_power_of_two()` slots rounds 620 up to
+        // 1024 (56 KiB), and an oversized page is what makes a growable arena
+        // pay for slots it never uses. Measured for `Slot<Value>` (56 B):
+        //
+        //   capacity   one huge page        capped at 256
+        //   620        1024 x 56 = 56 KiB   3 x 256 x 56 = 42 KiB
+        //   6400       8192 x 56 = 448 KiB  25 x 256 x 56 = 350 KiB
+        //
+        // A small arena keeps its own small page (`min`), so a 4-slot test arena
+        // stays one 4-slot page rather than 14 KiB.
+        let page_cap = capacity.max(1).next_power_of_two().min(256);
         let slots = ChunkedVec::with_capacity(capacity, page_cap, |i| Slot::Free {
             next: (i + 1 < capacity).then_some((i + 1) as ArenaRef),
         });
@@ -442,6 +452,28 @@ mod tests {
         let r = a.alloc(leaf()).unwrap();
         assert_eq!(r, 0);
         assert_eq!(a.capacity(), 5, "logical capacity unchanged");
+    }
+
+    /// A LARGE arena pages at 256 slots, not at `capacity.next_power_of_two()`.
+    ///
+    /// One oversized page rounds 620 up to 1024 slots (56 KiB for `Slot<Value>`);
+    /// paging at 256 gives 3 pages (42 KiB) and, more importantly, makes a
+    /// growable arena append a page of the SAME size it started with.
+    #[test]
+    fn a_large_arena_pages_at_two_hundred_fifty_six_slots() {
+        let a = arena(620);
+        assert_eq!(a.slots.chunk_cap(), 256, "the page size is capped");
+        assert_eq!(a.slots.num_chunks(), 3, "620 slots -> 3 pages of 256");
+        assert_eq!(a.capacity(), 620, "logical capacity unchanged");
+    }
+
+    /// A SMALL arena keeps its own small page: the cap must not round a 4-slot
+    /// arena up to 256 slots (14 KiB of slots for a 4-value test).
+    #[test]
+    fn a_small_arena_keeps_a_small_page() {
+        let a = arena(4);
+        assert_eq!(a.slots.chunk_cap(), 4);
+        assert_eq!(a.slots.num_chunks(), 1);
     }
 
     #[test]
