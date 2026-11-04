@@ -1055,15 +1055,6 @@ pub enum ValueInstr {
         /// Constant value to fill the whole buffer with.
         value: f64,
     },
-    /// Materialize the k-th program input into the destination buffer. The
-    /// input slice is copied into the buffer by `process()` before the value
-    /// track runs; this instruction allocates the `Value::Buffer` marker.
-    ValueBufferLoadInput {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Program input index.
-        index: usize,
-    },
     /// Read the previous tick's block-state slot into the destination buffer.
     ValueBufferStateRead {
         /// Destination value register (holds `Value::Buffer(dst)`).
@@ -1343,10 +1334,6 @@ pub struct Ir {
     /// `main :: IO t`). The payload is DISCARDED at run time, so `t` is free.
     /// A source whose entry is not an `IO` action at all is still rejected.
     pub main_is_io: bool,
-    /// Number of program inputs. At most one: architecturally there are no
-    /// signal programs (no input channels) and lambdas take 0 or 1 arguments,
-    /// so this is `0` or `1`.
-    pub num_inputs: usize,
     /// Number of program outputs. At most one: architecturally there are no
     /// signal programs (no output channels) — the program's single result is
     /// [`Ir::result_reg`]. Kept behind the channel legacy; collapsing these
@@ -1410,10 +1397,6 @@ pub struct Ir {
     /// `Value::Buffer` index points into this table; the memory is carved from
     /// a [`BufferAllocator`](rill_core::memory::BufferAllocator) at build.
     pub num_buffers: usize,
-    /// Program input → buffer-table index: input `k` is materialized by
-    /// `process()` into `buffers[input_buffers[k]]` before the value track runs
-    /// (parallel to [`Ir::num_inputs`]).
-    pub input_buffers: Vec<usize>,
     /// Shared tape cells: one capacity per tape, indexed by
     /// [`BuiltinInstance::tape_index`]. Populated by lowering as it resolves
     /// inline `tape_loop <capacity>` constructor calls (a FRESH cell per call)

@@ -282,7 +282,6 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueEffectOp { .. }
             // Whole-buffer value ops allocate the `Value::Buffer` marker slot.
             | ValueInstr::ValueBufferConst { .. }
-            | ValueInstr::ValueBufferLoadInput { .. }
             | ValueInstr::ValueBufferStateRead { .. }
             | ValueInstr::ValueBufferUn { .. }
             | ValueInstr::ValueBufferBin { .. }
@@ -892,10 +891,6 @@ struct Lowerer<'a> {
     /// so this is the only source of the payload type (the lowered `ST` record
     /// type carries no argument).
     runst_payload_tys: HashMap<(usize, usize), ValueTy>,
-    /// Program input → value-register mapping: input `k` materializes into
-    /// `buffers[input_buffers[k]]` (the value register holding the input's
-    /// `Value::Buffer`). Filled by the `LoadInput` emission at program entry.
-    input_buffers: Vec<usize>,
     /// Tape cell capacities, one entry per tape; the index IS the tape index
     /// referenced by [`BuiltinInstance::tape_index`]. A NAMED declaration
     /// (`name = tape_loop <capacity>`) gets one cell per name — repeated
@@ -11317,19 +11312,21 @@ pub(crate) fn lower_with_cafs_mode_entry(
     mode: Mode,
     entry: &str,
 ) -> Result<Ir, CompileError> {
-    lower_program_with_channels(tp, cafs, mode, 0, None, entry)
+    lower_program(tp, cafs, mode, entry)
 }
 
-/// Like [`lower_with_cafs_mode`], with an explicit program input- and
-/// output-channel count known before lowering. `input_channels` sizes the
-/// program's input table in the IR; nothing drives those channels on the
-/// retained value path.
-pub fn lower_program_with_channels(
+/// The program lowering body: one entry definition, one value result.
+///
+/// There is no channel parameter. `main :: IO ()` takes no arguments — a
+/// program's input arrives through the IO monad (`read stdin`,
+/// `makeInputStream`), not as pre-materialized buffers — and the program's
+/// single value result is `result_reg`. The former `input_channels` and
+/// `output_channels` parameters sized an input table and an output count that
+/// no call site ever set: measured, every lowering passed `0` and `None`.
+fn lower_program(
     tp: &TypedProgram,
     cafs: &HashSet<String>,
     mode: Mode,
-    input_channels: usize,
-    output_channels: Option<usize>,
     entry: &str,
 ) -> Result<Ir, CompileError> {
     let program: &Program = &tp.program;
@@ -11385,10 +11382,6 @@ pub fn lower_program_with_channels(
     // `main` is an ordinary value definition; `?name` / `SetParameter` remains
     // for dynamic builtin params only.
     //
-    // An explicit `input_channels` still sizes the program's input table in
-    // the IR; the value-track body no longer reaches those channels (the
-    // signal-transform surface is gone).
-    let num_inputs = input_channels;
     let mut lw = Lowerer {
         defs,
         cafs,
@@ -11439,18 +11432,17 @@ pub fn lower_program_with_channels(
         runst_payload_tys: tp.runst_payload_tys.clone(),
         tapes: Vec::new(),
         named_tapes: HashMap::new(),
-        input_buffers: Vec::new(),
         uses_array_hole: false,
         array_hole_frag: None,
     };
 
-    let mut main_args = Vec::with_capacity(num_inputs);
-    for index in 0..num_inputs {
-        let dst = lw.fresh_value_reg();
-        lw.emit_value(ValueInstr::ValueBufferLoadInput { dst, index });
-        lw.input_buffers.push(dst);
-        main_args.push(dst);
-    }
+    // `main :: IO ()` takes NO channel arguments: a program's input arrives
+    // through the IO monad (`read stdin`, `makeInputStream`), never as a
+    // pre-materialized buffer argument. The former channel loop here emitted
+    // one `ValueBufferLoadInput` per input and pushed its register into
+    // `main_args`; both died with the signal-transform surface, and
+    // `input_channels` has been 0 at every call site, so the loop never ran.
+    let main_args: Vec<usize> = Vec::new();
     // Value-output programs lower through the value track; signal-output
     // programs through the block track. The two tracks never mix — inference
     // guarantees a value-typed body has arity_in() == 0, so `main_args` is
@@ -11483,7 +11475,7 @@ pub fn lower_program_with_channels(
             "body lowered to 0 outputs, expected at least 1".into(),
         ));
     }
-    let num_outputs = output_channels.unwrap_or(outs.len());
+    let num_outputs = outs.len();
     // The program's dictionary table (design §3.7 step 2). Built AFTER the main
     // body so every call site has recorded its selection; it emits no code into
     // the value track (a slot body is compiled into its own fragment), so it
@@ -11672,7 +11664,6 @@ pub fn lower_program_with_channels(
     Ok(Ir {
         main_is_io,
         main_io_unit,
-        num_inputs,
         num_outputs,
         state: StateLayout {
             block_state_slots: lw.block_state_slots,
@@ -11694,7 +11685,6 @@ pub fn lower_program_with_channels(
             value_state_slots: 0,
         },
         num_buffers: lw.next_value_reg,
-        input_buffers: lw.input_buffers,
         tapes: lw.tapes,
         dicts,
         dict_gaps,
@@ -11816,7 +11806,6 @@ mod tests {
             runst_payload_tys: HashMap::new(),
             tapes: Vec::new(),
             named_tapes: HashMap::new(),
-            input_buffers: Vec::new(),
             uses_array_hole: false,
             array_hole_frag: None,
         }
@@ -11937,7 +11926,6 @@ mod tests {
     #[test]
     fn gain_lowers_to_const_and_mul() {
         let ir = ir_of(r"main = sine 440.0 1.0 0.0 * 0.5;");
-        assert_eq!(ir.num_inputs, 0);
         assert!(has_instr(&ir, |i| matches!(
             i,
             ValueInstr::ValueBufferBin {

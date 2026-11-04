@@ -2865,15 +2865,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 .with_data_mut(|b| crate::buffer_math::fill_into(&mut b[..n], T::from_f64(*value)));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(*dst));
         }
-        ValueInstr::ValueBufferLoadInput { dst, index } => {
-            // Allocate the `Value::Buffer` marker for the k-th program input
-            // channel. Program inputs are not driven on the retained value
-            // path (only the removed signal-transform surface materialized
-            // them), so the marker is never read; the buffer index is the
-            // destination register (the 1:1 signal lowering).
-            let _ = index;
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(*dst));
-        }
         ValueInstr::ValueBufferStateRead { dst, slot } => {
             let n = world.block_len;
             let di = buffer_index(ir, world, *dst, base);
@@ -7504,7 +7495,6 @@ mod closure_dispatch_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_inputs: 0,
             num_outputs: 0,
             state: Default::default(),
             builtins: Vec::new(),
@@ -7536,8 +7526,6 @@ mod closure_dispatch_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-
-            input_buffers: Vec::new(),
 
             tapes: Vec::new(),
             dicts: Vec::new(),
@@ -7572,7 +7560,6 @@ mod closure_dispatch_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_inputs: 0,
             num_outputs: 0,
             state: Default::default(),
             builtins: Vec::new(),
@@ -7608,7 +7595,6 @@ mod closure_dispatch_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-            input_buffers: Vec::new(),
             tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
@@ -7670,7 +7656,6 @@ mod value_track_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_inputs: 0,
             num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -7689,8 +7674,6 @@ mod value_track_tests {
                 value_state_slots,
             },
             num_buffers: 0,
-
-            input_buffers: Vec::new(),
 
             tapes: Vec::new(),
             dicts: Vec::new(),
@@ -8511,7 +8494,6 @@ mod lazy_track_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_inputs: 0,
             num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -8530,8 +8512,6 @@ mod lazy_track_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-
-            input_buffers: Vec::new(),
 
             tapes: Vec::new(),
             dicts: Vec::new(),
@@ -8914,7 +8894,6 @@ mod dictionary_walker_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_inputs: 0,
             num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -8933,7 +8912,6 @@ mod dictionary_walker_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-            input_buffers: Vec::new(),
             tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
