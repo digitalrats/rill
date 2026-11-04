@@ -247,14 +247,20 @@ fn the_bang_marker_and_the_infix_index_operator_stay_distinct() {
         .unwrap(),
         30.0
     );
-    // The parameter types must reach the body WITHOUT dropping the force: the
-    // sig-typed definition still lowers to exactly one WHNF force.
-    assert_eq!(
+    // The parameter types must reach the body WITHOUT dropping the force: a
+    // sig-typed bang parameter still lowers to a WHNF force.
+    //
+    // The assertion is "at least one", not "exactly one": `case`/`if` now force
+    // their scrutinee and condition UNCONDITIONALLY (a force of a non-thunk is a
+    // no-op, so asking the mode there bought nothing), so a program that also
+    // branches carries extra forces. What this test pins is that the BANG did not
+    // lose its force — the counter cannot tell the two kinds apart, the control
+    // below can.
+    assert!(
         force_count(
             "at !a i :: Array Int Double -> Int -> Double = a ! i;\n\
              main = at (listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]) 1"
-        ),
-        1,
+        ) >= 1,
         "the signature must not cost the bang parameter its force"
     );
     // A non-array witness of the same class: a signature-typed bang parameter

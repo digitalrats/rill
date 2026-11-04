@@ -803,9 +803,15 @@ struct Lowerer<'a> {
     /// shapes) carried from inference — the single source of truth for name
     /// resolution in both infer and lower.
     env: &'a TypeEnv,
-    /// Evaluation mode: strict rejects recursion (the v1 acyclic-call
-    /// contract); complete allows it (lazy value track, later tasks).
+    /// The SURFACE mode this lowering was asked for. Kept for the places that
+    /// report it (`render`, diagnostics) and for the capacity arithmetic, which
+    /// is expressed per mode; every BEHAVIOURAL decision reads [`Self::policy`].
     mode: Mode,
+    /// The two decisions the evaluator actually takes, derived from `mode`.
+    ///
+    /// New code asks THIS, not `mode`: a `Mode` comparison in a place that
+    /// should be a policy question is exactly how OD-1 and OD-76 hid.
+    policy: crate::mode::EvalPolicy,
     /// Recursion guard while inlining value definitions.
     value_inline: HashSet<String>,
     /// Recursion guard for typeclass method inlining: resolved (class, type,
@@ -2276,15 +2282,17 @@ impl<'a> Lowerer<'a> {
                 // no constructor and fell through to the non-exhaustive latch.
                 // The static fast path above matched a syntactically known
                 // constructor and needs no force.
-                let scrutinee_reg = if self.mode == Mode::Complete {
+                // Force unconditionally: a force of a value that is not a thunk
+                // is a no-op, so asking the mode here bought nothing and hid the
+                // fact that a Strict `let` can also produce a value the block
+                // term must see in WHNF (OD-1 made `let` bind through a register).
+                let scrutinee_reg = {
                     let forced = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueForce {
                         dst: forced,
                         src: scrutinee_reg,
                     });
                     forced
-                } else {
-                    scrutinee_reg
                 };
                 let scrutinee_block = self.cur_value_block;
                 let out = self.fresh_value_reg();
@@ -2359,15 +2367,15 @@ impl<'a> Lowerer<'a> {
                 // The condition must be forced before the branch reads it: in
                 // complete mode a `do`-bound Bool (`b <- atEnd s`) is a lazy
                 // thunk, and the block term inspects the register directly.
-                let cond_reg = if self.mode == Mode::Complete {
+                // Same rule as the scrutinee: force unconditionally, because a
+                // non-thunk force is free and the mode question was doing no work.
+                let cond_reg = {
                     let forced = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueForce {
                         dst: forced,
                         src: cond_reg,
                     });
                     forced
-                } else {
-                    cond_reg
                 };
                 let then_b = self.new_value_block();
                 let els_b = self.new_value_block();
@@ -4235,15 +4243,15 @@ impl<'a> Lowerer<'a> {
                                 // needs the inner closure itself, so force the
                                 // intermediate to WHNF first (forcing a closure
                                 // is a no-op — only a thunk actually runs).
-                                let callee = if self.mode == Mode::Complete {
+                                // Force unconditionally (a non-thunk force is a
+                                // no-op); the mode question was doing no work.
+                                let callee = {
                                     let forced = self.fresh_value_reg();
                                     self.emit_value(ValueInstr::ValueForce {
                                         dst: forced,
                                         src: cur,
                                     });
                                     forced
-                                } else {
-                                    cur
                                 };
                                 let dst = self.fresh_value_reg();
                                 self.emit_call(dst, callee, vec![*ar]);
@@ -4361,15 +4369,13 @@ impl<'a> Lowerer<'a> {
                 if is_curried_thunk(&cty) {
                     let mut cur = cr;
                     for ar in &arg_regs {
-                        let callee = if self.mode == Mode::Complete {
+                        let callee = {
                             let forced = self.fresh_value_reg();
                             self.emit_value(ValueInstr::ValueForce {
                                 dst: forced,
                                 src: cur,
                             });
                             forced
-                        } else {
-                            cur
                         };
                         let dst = self.fresh_value_reg();
                         self.emit_call(dst, callee, vec![*ar]);
@@ -4621,88 +4627,38 @@ impl<'a> Lowerer<'a> {
                         span: *span,
                     });
                 }
-                if self.mode == Mode::Strict {
-                    // Strict `let`: BIND once into a register, exactly like the
-                    // lazy path binds into a thunk. The mode decides WHEN the
-                    // right-hand side is evaluated, never HOW MANY TIMES.
-                    //
-                    // This used to install every def in the def table, so the
-                    // body INLINED the definition at each use site. That is
-                    // observationally wrong the moment the RHS is not pure:
-                    // `let a = write … in (a, a)` ran the write twice, and the
-                    // IO prelude's `bind` — which reads `io_state` twice — printed
-                    // every `write` twice in strict mode (OD-1). Measured: GHC's
-                    // `{-# LANGUAGE Strict #-}` evaluates the RHS ONCE at the
-                    // binding (`let a = f 5 in a + a + a` runs `f` once), so
-                    // binding-once is the Strict contract and this branch was the
-                    // defect, not a policy.
-                    let saved = self.defs.clone();
-                    let mut bound = HashSet::new();
-                    for d in defs {
-                        bound.insert(d.name().to_string());
-                        self.defs.insert(d.name().to_string(), d.clone());
-                    }
-                    let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
-                    for d in defs.iter().filter(|d| !is_local_function(d)) {
-                        let (reg, ty) = self.lower_value(d.body())?;
-                        // A bang binding (`let !x = e`) forces WHNF at the
-                        // binding point; the name then reads the forced value.
-                        // Binding once (above) already makes the RHS run once;
-                        // the force is about WHEN, not how often.
-                        let reg = if d.is_bang() {
-                            let forced = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueForce {
-                                dst: forced,
-                                src: reg,
-                            });
-                            forced
-                        } else {
-                            reg
-                        };
-                        scope.insert(d.name().to_string(), (reg, ty));
-                    }
-                    self.value_locals.push(scope);
-                    let res = self.lower_value_expected(body, expected);
-                    self.value_locals.pop();
-                    self.defs = saved;
-                    res
-                } else {
-                    // Complete mode: a `let` binding is call-by-need — the
-                    // def is suspended as a thunk (a fragment computing `e`
-                    // capturing its outer free variables) and the body reads
-                    // the thunk, forcing it on demand and memoizing the
-                    // result. The binding is shared: two uses of `x` force
-                    // `e` once. A def that references the OTHER let names is
-                    // not supported in v1 (an unknown-name error surfaces).
-                    //
-                    // The thunk's fragment starts with an EMPTY frame, so every
+                // `let` binds ONCE in both policies — that is not a policy
+                // question (OD-1: a `let` that inlined its right-hand side ran
+                // the RHS at every use, so an IO `let` printed twice). The POLICY
+                // decides only what the binding HOLDS: a thunk (lazy calls) or
+                // the value itself (eager), which is the same "when, not how
+                // often" rule that makes GHC's `{-# LANGUAGE Strict #-}` run a
+                // bound expression once.
+                //
+                // A local FUNCTION binding (`g y = e`, which the currying pass
+                // spells `g = \y -> e`) is not bound here at all: it is applied by
+                // name and has no standalone scheme, so lowering installs it from
+                // the def table. Sibling bindings are mutually visible, so a
+                // function's body may reference a sibling VALUE binding and vice
+                // versa; installing the whole group keeps that resolution working
+                // inside the nested fragment compiles.
+                let saved = self.defs.clone();
+                let mut bound = HashSet::new();
+                for d in defs {
+                    bound.insert(d.name().to_string());
+                    self.defs.insert(d.name().to_string(), d.clone());
+                }
+                let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+                for d in defs.iter().filter(|d| !is_local_function(d)) {
+                    // A thunk's fragment starts with an EMPTY frame, so every
                     // enclosing binding its body mentions must be CAPTURED —
-                    // including this fragment's own parameters (`\s -> let p =
-                    // … in …` captures `s`). Only the let names themselves are
-                    // bound here; naming a sibling def is the v1 limitation
-                    // above (it is not captured and surfaces as unknown).
-                    let mut bound = HashSet::new();
-                    for d in defs {
-                        bound.insert(d.name().to_string());
-                    }
-                    // A local FUNCTION binding (`g y = e`, which the currying
-                    // pass spells `g = \y -> e`) is not a thunk: it is applied by
-                    // name and has no standalone scheme, so lowering can only
-                    // install it from here. Sibling bindings are mutually
-                    // visible, so a function's body may reference a sibling
-                    // VALUE binding (`h = x + 1.0`) and vice versa; installing
-                    // the whole group keeps that resolution working inside the
-                    // nested fragment compiles. Only the parameterless bindings
-                    // take the call-by-need thunk path below.
-                    let saved_defs = self.defs.clone();
-                    for d in defs {
-                        self.defs.insert(d.name().to_string(), d.clone());
-                    }
-                    let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
-                    for d in defs.iter().filter(|d| !is_local_function(d)) {
+                    // including this fragment's own parameters (`\s -> let p = …
+                    // in …` captures `s`). An EAGER binding needs no capture: it
+                    // lowers in the enclosing scope.
+                    let reg_ty = if self.policy.lazy_calls {
                         let e = d.body();
                         let free = self.free_vars(e, &bound);
-                        let (fragment_id, _ret_ty) = self.lower_fragment(
+                        let (fragment_id, ret_ty) = self.lower_fragment(
                             &[],
                             e,
                             &free,
@@ -4718,27 +4674,32 @@ impl<'a> Lowerer<'a> {
                             env: env_reg,
                             fragment: fragment_id,
                         });
-                        // A bang binding (`let !x = e`) forces the thunk here,
-                        // at the binding point, and the name reads the forced
-                        // value (WHNF only).
-                        let x_reg = if d.is_bang() {
-                            let forced = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueForce {
-                                dst: forced,
-                                src: x_reg,
-                            });
-                            forced
-                        } else {
-                            x_reg
-                        };
-                        scope.insert(d.name().to_string(), (x_reg, _ret_ty));
-                    }
-                    self.value_locals.push(scope);
-                    let res = self.lower_value_expected(body, expected);
-                    self.value_locals.pop();
-                    self.defs = saved_defs;
-                    res
+                        (x_reg, ret_ty)
+                    } else {
+                        // Eager: the value is computed once, here.
+                        self.lower_value(d.body())?
+                    };
+                    let (reg, ty) = reg_ty;
+                    // A bang binding (`let !x = e`) forces WHNF at the binding
+                    // point; the name then reads the forced value. Binding once
+                    // already makes the RHS run once — the force is about WHEN.
+                    let reg = if d.is_bang() {
+                        let forced = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueForce {
+                            dst: forced,
+                            src: reg,
+                        });
+                        forced
+                    } else {
+                        reg
+                    };
+                    scope.insert(d.name().to_string(), (reg, ty));
                 }
+                self.value_locals.push(scope);
+                let res = self.lower_value_expected(body, expected);
+                self.value_locals.pop();
+                self.defs = saved;
+                res
             }
             Expr::ActorParam {
                 name,
@@ -11456,6 +11417,7 @@ pub fn lower_program_with_channels(
         value_locals: Vec::new(),
         value_local_ctors: Vec::new(),
         env: &tp.type_env,
+        policy: mode.policy(),
         mode,
         value_inline: HashSet::new(),
         method_lifting: HashSet::new(),
@@ -11836,6 +11798,7 @@ mod tests {
             value_local_ctors: Vec::new(),
             env,
             mode: Mode::Strict,
+            policy: Mode::Strict.policy(),
             value_inline: HashSet::new(),
             method_lifting: HashSet::new(),
             constrained_lifting: HashSet::new(),
