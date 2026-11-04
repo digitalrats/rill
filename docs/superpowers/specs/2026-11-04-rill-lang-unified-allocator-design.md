@@ -1,117 +1,126 @@
-# rill: one allocator for values and buffers (design)
+# rill: one page source, three allocation policies (design)
 
 > **Status:** Design proposed; NOT implemented.
 > **Date:** 2026-11-04
 > **Measured on:** `ec2b5c1`.
-> **Trigger:** the question "why do the arena and the buffer allocator not use
-> the same allocator?" — they stand on the same primitive but allocate
-> independently.
+> **Supersedes:** the earlier draft of this document, which proposed a single
+> `reset`-per-tick allocator. That draft was built on two false premises:
+> (a) that the program runs per tick, and (b) that the three allocators should
+> share one lifetime policy. Both are corrected below.
 
 ---
 
-## 0. What is measured today
+## 0. Two levels, and what each one actually needs
 
-One primitive, two allocators that never meet:
+The mistake to avoid is treating "semantics" and "memory source" as the same
+question. They are independent:
 
-```
-ChunkedVec<T>                                  ← the SHARED primitive
- ├── Arena::slots:    ChunkedVec<Slot<V>>       ← value slots
- ├── Arena::pool:     BufferPool (Vec<ArenaRef>)
- └── MemoryRegion::slab: ChunkedVec<T>          ← sample buffers
-```
-
-| | `Arena` (values) | `MemoryRegion` (buffers) |
+| Level | Question | Answer |
 |---|---|---|
-| Backing | `ChunkedVec<Slot<V>>` | `ChunkedVec<T>` |
-| Reuse | free list (RC) | **none** — `next` only grows |
-| Pooled payloads | `BufferPool` (`take_buf`/`put_buf`) | — |
-| `reset` per tick | not needed (RC) | **absent** |
-| Created at | `program.rs:529 Arena::with_capacity` | `program.rs:703,723 BufferAllocator::new` |
+| **Lifetime** | how long does the data live? | **three different answers, correctly** |
+| **Page source** | where does the memory come from? | **one answer, today it is fragmented** |
 
-Both are created in `WorldState::seat`, **independently**, from the system
-allocator: one `malloc` per chunk (slots) plus one per pooled buffer class.
-
-### The measured RT hazard (fixed)
-
-`ProgramRunner::run` used to call `world.seat(ir)` itself, so **every run**
-re-seated the world — a malloc/free burst per call. That is fixed in `ec2b5c1`:
-seating moved to `ProgramRunner::new`, so a caller that runs many times pays for
-the memory once. Measured: two consecutive `run()` calls both work and produce
-cumulative stdout (`["a"]`, then `["a","a"]`), with a single seat.
-
-What remains is the question this document is about.
+So the goal is NOT one allocator. It is **one page source under three policies**.
 
 ---
 
-## 1. The model being proposed
+## 1. What is measured today
 
-One allocator per world, carved twice:
+Two independent `malloc` fronts:
 
 ```
-seat(ir)
- └── MemoryRegion<T>  (one chunked slab, program lifetime)
-      ├── Arena slots        ← carved from the same slab
-      └── Buffer samples     ← carved from the same slab
+1. ChunkedVec::into_boxed_slice        (chunked.rs:69, 80)
+     ├── Arena::slots: ChunkedVec<Slot<V>>
+     └── MemoryRegion::slab: ChunkedVec<T>
+
+2. BufferPool::Vec::with_capacity      (pool.rs:57, 66, 72)
+     └── ~one Vec PER BUFFER, tens of them
 ```
 
-with ONE `reset()` per tick returning both to a clean high-water mark.
+`BufferPool` **does not use `ChunkedVec` at all**. It allocates its own `Vec`s,
+sized per class, and recycles them with `take`/`put`. That is the fragmentation:
+the value side and the buffer side reach the system allocator by different paths
+with different growth policies.
 
-The precedent for the reset half already exists and works: `BufferPool` is a
-`take`/`put` free list, and `Arena` is a free list over slots. Neither ever
-calls the system allocator after `seat`. `MemoryRegion` is the odd one out — it
-has `allocate` but no way to give memory back.
+The three lifetimes are, correctly, different:
+
+| Data | Lifetime | Policy | Storage today |
+|---|---|---|---|
+| Sample buffers (`world.buffers`) | program | carve once at seat | `BufferAllocator` over `ChunkedVec` |
+| Value slots | run | RC + free list | `Arena` over `ChunkedVec` |
+| Value payloads (records/sums/lists) | run | size-class free list | `BufferPool` over raw `Vec` |
+| `ST` region data | block | create/destroy at `runST` | region-local |
+
+The first, second and fourth are already coherent. **The third is the outlier.**
 
 ---
 
-## 2. Why this is not a small change
+## 2. The proposal
 
-`Arena` indexes slots by `ArenaRef = u32`, stable across reuse, and `drop_ref`
-walks children by that index. `MemoryRegion::allocate` returns a
-`RegionHandle` (offset + length). Bridging them forces one of two shapes:
+`BufferPool` takes its pages from `ChunkedVec` instead of allocating `Vec`s:
 
-| Shape | What it means | Cost |
+```
+ChunkedVec<payload>          ← ONE page source
+ ├── Arena::slots            (policy: RC + free list)
+ ├── BufferPool              (policy: size classes)
+ └── MemoryRegion::slab      (policy: carve cursor)
+```
+
+Consequences, each a measured claim to verify:
+
+| | Now | After |
 |---|---|---|
-| **A. Slots carved from the region** | `Arena` asks the region for `Slot<V>`-sized blocks | `Arena`'s index must become an offset; every `slot_ref_in`/`slot_mut_in` (`arena.rs:295,307`) changes |
-| **B. Shared page source, separate index spaces** | both keep their own `ChunkedVec`, but the pages come from one owner | the region owns pages; `ChunkedVec` gains a "borrowed page" mode |
+| `malloc` fronts | 2 | **1** |
+| Allocations per world | tens (one per pooled buffer) | one per chunk |
+| Growth policy | two (chunks vs classes) | one (chunks) |
+| Accounting | `Arena.capacity` + `BufferPool` implicit | one `ChunkedVec` total |
 
-**B is smaller**: the index math stays, only page acquisition moves. It also
-keeps `Arena`'s Miri-checked invariants untouched.
+**What does NOT change:** the three lifetimes, the free-list, the size classes,
+the RC semantics, `ArenaRef`'s meaning, or `Buffer`'s representation. Only the
+source of pages moves.
 
 ---
 
-## 3. The `reset` half, which is independent
+## 3. Why not "one allocator with one lifetime"
 
-`MemoryRegion` needs a way to rewind `next` without freeing:
+Rejected on measurement, not on taste:
 
-```rust
-/// Rewind the carve cursor. Handles minted before the reset become invalid;
-/// the caller (a tick boundary) guarantees none are live.
-pub fn reset(&mut self) { self.next = 0; }
-```
+- **Sample buffers are static.** `alloc_buffers` documents it (`static with
+  program lifetime (SP-4 Tier-1); a tick never touches the allocator`) and the
+  count comes from `ir.num_buffers`. Giving them a run lifetime would force a
+  re-carve that the design deliberately avoids.
+- **Value slots are per-run with RC.** `drop_ref` returns a slot to the free
+  list the moment its count reaches zero. A single "reset at the end" policy
+  would either hold memory longer or require a tracer — a GC, which nothing here
+  needs.
+- **`ST` regions are per-block.** `exec_runst` already creates and discards one;
+  folding it into a global pool is what the earlier draft wrongly proposed.
 
-This is what makes the region reusable per tick, and it is what
-`BufferAllocator` lacks today. It does NOT depend on §2 and should land first.
+So: **three policies, one page source.**
 
 ---
 
 ## 4. Goals and non-goals
 
 **Goals**
-- One system-allocator surface per world (one `seat`, one page source).
-- A tick boundary that rewinds buffers without `malloc`.
-- `Arena` and the buffer region share the high-water mark.
+- One path to the system allocator.
+- One growth policy (chunked pages).
+- One accounting surface for "how much memory did this world take".
 
 **Non-goals**
-- No garbage collector. Slots are RC + free list; buffers are a reset cursor.
-  Nothing in rill needs tracing collection.
-- No parallelism. `Rc`/`UnsafeCell` stay; a multi-threaded backend is a separate
-  design.
-- No change to `Buffer`'s representation (`usize` index into the world's table).
+- No garbage collector. `Arena` is RC + free list; `BufferPool` is a class free
+  list; a region is a cursor. None needs tracing.
+- No per-tick reset. The program is one-shot (`ProgramRunner` runs `main` to
+  completion); the earlier draft's `reset` machinery is not needed.
+- No change to lifetimes, ownership, or the `Buffer` representation.
+- No parallelism. `Rc`/`UnsafeCell` stay.
 
 **Anti-goals** (what would make this a failure even if it works)
-- Any `malloc` reachable from a tick.
-- Two independent reset cursors that can disagree about when memory is free.
-- A slot whose `ArenaRef` changes meaning after a `reset` while still live.
+- A policy that can no longer return memory because the shared page source
+  expects a different granularity.
+- `ArenaRef` changing meaning because slots moved source.
+- Any loss of the `BufferPool` size-class guarantee (a small payload must still
+  get a small buffer).
 
 ---
 
@@ -120,36 +129,47 @@ This is what makes the region reusable per tick, and it is what
 | Step | Work | Gate |
 |---|---|---|
 | **0** | Seat once in the constructor | **done** (`ec2b5c1`) |
-| **1** | `MemoryRegion::reset` + `BufferAllocator::reset` | no new failures |
-| **2** | A tick entry that rewinds both (`run` becomes `run` + `tick`) | no new failures |
-| **3** | Shape B: one page source for `Arena` and the buffer region | no new failures; IR unchanged |
-| **4** | Pin: a tick performs no system allocation (count allocator calls) | new test |
+| **1** | `BufferPool` borrows pages from a `ChunkedVec` instead of `Vec::with_capacity` | no new failures |
+| **2** | One accounting surface (`used`/`capacity`) shared by all three | no new failures |
+| **3** | A test that counts `malloc` calls during `compile`+`seat` and asserts the count dropped | new test |
 
-Step 1 and 2 are cheap and independent; step 3 is the invasive one.
+Step 1 is the whole point; steps 2–3 make it verifiable.
 
 ---
 
 ## 6. Acceptance, measured not asserted
 
-1. `grep` shows `seat` is called from the constructor only, never from `run`.
-2. A second `run`/`tick` on the same runner allocates nothing: the arena's
-   `live` count returns to its pre-tick value and `MemoryRegion::used() == 0`.
-3. `MemoryRegion::reset` makes `allocate` succeed again for the same total size.
+1. `grep -c 'Vec::with_capacity' rill-core/src/memory/pool.rs` drops to 0 (pages
+   come from `ChunkedVec`).
+2. A counting allocator records FEWER allocations for the same program before
+   and after (the test pins the direction, not a magic number).
+3. Every existing memory test still passes (`arena`, `pool`, `region`, `chunked`
+   unit tests).
 4. The gate's failing-NAME set is unchanged (26), run with
    `RUST_MIN_STACK=33554432`.
 5. clippy 0.
 
 ---
 
-## 7. What this buys, stated plainly
+## 7. What this buys
 
 | | Now | After |
 |---|---|---|
-| System allocs per world | two independent fronts (arena + buffers) | one |
-| System allocs per tick | zero for values, **undefined** for buffers | zero |
-| Buffer reuse | none (`next` grows) | reset cursor |
-| Value reuse | free list | free list (unchanged) |
+| Places that call the system allocator | 2 | 1 |
+| Growth policies to reason about | 2 | 1 |
+| Accounting surfaces | 2 | 1 |
+| Lifetimes | 3 (correct) | 3 (unchanged) |
 
-The measured reason to do it: **the buffer side has no reuse at all**, so a
-program that carves buffers per tick would exhaust the region and never reclaim
-it. The value side already proves the pattern works.
+The measured reason. `BufferPool::new` allocates ONE `Vec` per pooled buffer,
+and the number of pooled buffers is `budget / (class_cap × 6)` summed over the
+six size classes. Computed for the budgets the tests actually produce:
+
+| budget | `Vec` allocations (one per pooled buffer) |
+|---|---|
+| 528 (a small program) | **9** |
+| 6400 (a larger one) | **279** |
+
+Meanwhile every other allocator already allocates one `Box<[T]>` per CHUNK.
+Collapsing the 279 individual `Vec`s into chunked pages is a real reduction, and
+it costs no semantic change — which is exactly why the earlier "unify the
+lifetimes" reading was wrong.
