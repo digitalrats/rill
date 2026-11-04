@@ -1070,6 +1070,27 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
         },
         Some(Value::Rational(r)) => ArithmeticOperand::Rational((**r).clone()),
         Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
+        // A `Ratio a` is an ordinary RECORD (`data Ratio a = { num: a, den: a }`),
+        // not the `Value::Rational` payload a fractional LITERAL carries. Without
+        // this arm `fromRational` called as a FUNCTION — `fromRational (1%3) ::
+        // Double`, which GHC answers `0.333…` — read the record as `Absent` and
+        // faulted with "`fromRational` needs a Rational operand". The literal
+        // path hid it: a literal used to emit one fused constant, so this
+        // instruction was never reached with a record (OD-74).
+        Some(Value::Record(fields)) if fields.len() == 2 => {
+            match (
+                integer_of(&world.arena, fields[0]),
+                integer_of(&world.arena, fields[1]),
+            ) {
+                (Some(num), Some(den)) if den != num_bigint::BigInt::ZERO => {
+                    ArithmeticOperand::Rational(BigRational::new(num, den))
+                }
+                // A zero denominator is `Ratio`'s own bottom; anything else
+                // whose fields are not `Integer` constructors is not a ratio.
+                (Some(_), Some(_)) => ArithmeticOperand::Bottom,
+                _ => ArithmeticOperand::Absent,
+            }
+        }
         _ => ArithmeticOperand::Absent,
     }
 }
