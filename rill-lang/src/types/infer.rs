@@ -47,12 +47,6 @@ pub struct TypedProgram {
     /// inside the body (`tail fibs`) resolves its static type (List) instead of
     /// the Double fallback.
     pub shared_cell_result_tys: HashMap<String, ValueTy>,
-    /// Named tape declarations (`name = tape_loop <capacity>`) extracted from
-    /// the AST before inference (see [`crate::lib::extract_resources`]). Lowering
-    /// resolves a resource param's `Ref(name)` against these to assign the
-    /// tape INDEX; a `Ref` absent from the map stays a name-based resource
-    /// binding, which seating rejects as an undeclared resource.
-    pub tape_decls: Vec<(String, usize)>,
     /// Span (`start`, `end`) of every `runST` / `runSTArray` application whose
     /// body is a real `ST s a` computation → the region's result type (`a` for
     /// `runST`, the frozen `Array i e` for `runSTArray`). Lowering emits the
@@ -3790,7 +3784,6 @@ pub fn infer_program_with_entry(
         type_env: ctx.env.clone(),
         fn_param_tys,
         shared_cell_result_tys,
-        tape_decls: Vec::new(),
         runst_payload_tys: ctx.runst_payload_tys.clone(),
         mode,
         dict_selections: ctx.dict_selections.clone(),
@@ -9826,28 +9819,17 @@ fn infer_apply_impl(
                         }
                         pos += 1;
                     }
-                    crate::types::ffi::FfiParam::Resource(_) => {
-                        if pos >= args.len() {
-                            break;
-                        }
-                        // A resource param is a symbolic `Ref` to a declared
-                        // tape name, or an inline `tape_loop <capacity>`
-                        // constructor call. Lowering records the tape (name or
-                        // constructor) and the build path resolves it to a
-                        // shared cell by index.
-                        match &args[pos] {
-                            Expr::Ref(..) => {}
-                            Expr::Apply { name, .. } if name == "tape_loop" => {}
-                            other => {
-                                return Err(CompileError::Type {
-                                    msg: format!(
-                                        "resource argument {pos} of `{name}` must be a symbolic reference or a `tape_loop` constructor"
-                                    ),
-                                    span: other.span(),
-                                });
-                            }
-                        }
-                        pos += 1;
+                    crate::types::ffi::FfiParam::Handle(_) => {
+                        // `Tape elem` is a buffer handle whose samples live
+                        // outside the value. No constructor produces one (the
+                        // tape constructor was removed), so this is a typing
+                        // dead end rather than a usable channel.
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "`{name}` takes a buffer handle, and no constructor produces one"
+                            ),
+                            span: args.get(pos).map(|a| a.span()).unwrap_or(span),
+                        });
                     }
                 }
             }

@@ -23,9 +23,12 @@ pub enum FfiParam {
     VariadicSignal(ValueTy),
     /// A `Data`-typed record parameter (e.g. a mixer config).
     Record(String),
-    /// A named shared buffer (`Tape elem`) — a symbolic resource reference, NOT
-    /// a signal. Carries the element for the same reason [`Self::Signal`] does.
-    Resource(ValueTy),
+    /// A shared-buffer HANDLE (`Tape elem`): an ordinary buffer value whose
+    /// samples live outside the value, so the parameter names where they are
+    /// rather than carrying them. It is NOT a signal channel and contributes no
+    /// signal arity. Carries the element for the same reason [`Self::Signal`]
+    /// does.
+    Handle(ValueTy),
 }
 
 /// A parsed foreign function signature.
@@ -192,7 +195,7 @@ pub fn ffi_record_schema(env: &TypeEnv, type_name: &str) -> Option<FfiRecordSche
 /// - a name the registry marks as an FFI scalar (`Double`/`Int`/`Bool`/`String`)
 ///   → [`FfiParam::Scalar`] — the REGISTRY decides, not a list here
 /// - `List (FixedBuffer elem)` → [`FfiParam::VariadicSignal(elem)`]
-/// - `Tape elem` → [`FfiParam::Resource(elem)`]
+/// - `Tape elem` → [`FfiParam::Handle(elem)`] — a buffer handle, not a channel
 /// - any other `TName` (a `Data` record type) → [`FfiParam::Record(name)`]
 ///
 /// A buffer parameter's ELEMENT is resolved through the registry and CHECKED:
@@ -293,11 +296,11 @@ fn param_from_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<FfiParam> {
             }
             None
         }
-        // `Tape elem` — a named shared buffer (resource), not a signal.
+        // `Tape elem` — a shared-buffer handle, not a signal channel.
         TypeExpr::TApp(head, args)
-            if env.buffer_role(head) == Some(BufferRole::Resource) && args.len() == 1 =>
+            if env.buffer_role(head) == Some(BufferRole::Handle) && args.len() == 1 =>
         {
-            Some(FfiParam::Resource(buffer_element(env, &args[0])?))
+            Some(FfiParam::Handle(buffer_element(env, &args[0])?))
         }
         TypeExpr::TName(n) => Some(FfiParam::Record(n.clone())),
         _ => None,

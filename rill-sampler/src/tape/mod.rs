@@ -7,7 +7,5 @@
 //! [`SharedReader`](rill_core::buffer::SharedReader) capability wrappers.
 
 pub mod backend;
-#[cfg(feature = "lang")]
-pub mod lang;
 pub mod read_head;
 pub mod write_head;

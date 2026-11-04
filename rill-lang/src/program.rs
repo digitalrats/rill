@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use crate::builtin::{BlockBuiltin, BuiltinFactoryKind, MultichannelBlockBuiltin};
-use rill_core::buffer::{FixedBuffer, SharedCell};
+use rill_core::buffer::FixedBuffer;
 use rill_core::math::Transcendental;
 use rill_core::memory::{BufferAllocator, RegionHandle};
 use rill_core::traits::{Algorithm, ParamValue, ProcessError};
@@ -424,21 +424,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // The world's parameter store owns the rate: a caller pre-seeds
         // `params.sample_rate` before seating (there is no rate argument).
         let sample_rate = self.params.sample_rate;
-        // One shared cell per `tape_loop <capacity>` call (indexed by
-        // `BuiltinInstance::tape_index`). Tape heads referencing the same index
-        // get writer/reader handles over the same cell. The cells are local to
-        // assembly: the handles the heads hold are `Rc` clones into these
-        // cells and keep the buffers alive, so the program itself stays `Send`.
-        let tapes: Vec<SharedCell<T>> = ir
-            .tapes
-            .iter()
-            .map(|&cap| {
-                let tape = rill_core::buffer::TapeLoop::<T>::new(cap).ok_or_else(|| {
-                    CompileError::Unsupported(format!("tape_loop capacity must be > 0 (got {cap})"))
-                })?;
-                Ok(SharedCell::new(Box::new(tape)))
-            })
-            .collect::<Result<_, CompileError>>()?;
         // ONE region allocator per world: the sample-buffer table. The `@`
         // delay path that used to carve a SECOND one was dead — its IR
         // instructions (`ValueBufferDelayRead`/`Write`) had no emitter and
@@ -454,7 +439,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             builtins.push(build_builtin(
                 bi,
                 self.config.ffi.as_ref(),
-                &tapes,
                 sample_rate,
                 Some(&mut allocator),
             )?);
@@ -824,91 +808,26 @@ pub(crate) enum StCell {
 fn build_builtin<T: Transcendental>(
     bi: &BuiltinInstance,
     foreign: Option<&crate::ffi::ForeignRegistry<T>>,
-    tapes: &[SharedCell<T>],
     sample_rate: f32,
     allocator: Option<&mut BufferAllocator<T>>,
 ) -> Result<BuiltinInst<T>, CompileError> {
     let kind = foreign.and_then(|f| f.kind(&bi.name));
-    // A resource factory resolves its shared cell by tape index (the
-    // `tape_loop` path); a built-in carrying a resource binding is routed to
-    // the resource branch as well.
-    let ffi_is_resource = bi.tape_index.is_some()
-        || kind.is_some_and(|k| {
-            matches!(
-                k,
-                BuiltinFactoryKind::ResourceBlock | BuiltinFactoryKind::ResourceMultichannelBlock
-            )
-        });
-    let resolve_tape = |bi: &BuiltinInstance| -> Result<
-        (
-            rill_core::buffer::SharedWriter<T>,
-            rill_core::buffer::SharedReader<T>,
-        ),
-        CompileError,
-    > {
-        // A name-based resource binding (`bi.resource = Some(name)`) has no
-        // external registry: the DSL resolves tapes by index
-        // (`tape = tape_loop <capacity>`), so the name references a tape that
-        // was never declared. Report the real cause instead of the index-based
-        // fallthrough error.
-        if let Some(name) = &bi.resource {
-            return Err(CompileError::Unsupported(format!(
-                "built-in '{}' references undeclared resource '{}' (declare it with `tape = tape_loop <capacity>`)",
-                bi.name, name
-            )));
-        }
-        let idx = bi.tape_index.ok_or_else(|| {
-            CompileError::Unsupported(format!(
-                "built-in '{}' is registered as resource-backed but carries no tape index",
-                bi.name
-            ))
-        })?;
-        let cell = tapes.get(idx).ok_or_else(|| {
-            CompileError::Unsupported(format!(
-                "built-in '{}' references tape index {idx}, but only {} tape(s) are declared",
-                bi.name,
-                tapes.len()
-            ))
-        })?;
-        Ok((cell.writer(), cell.reader()))
-    };
     match kind {
-        Some(
-            BuiltinFactoryKind::MultichannelBlock | BuiltinFactoryKind::ResourceMultichannelBlock,
-        ) => {
+        Some(BuiltinFactoryKind::MultichannelBlock) => {
             let mut b: Box<dyn MultichannelBlockBuiltin<T>> = if let Some(ffi) = foreign {
-                if ffi_is_resource {
-                    let (w, r) = resolve_tape(bi)?;
-                    ffi.build_resource_multichannel_block(
-                        &bi.name,
-                        bi.signal_ins,
-                        &bi.params,
-                        sample_rate,
-                        w,
-                        r,
-                        allocator,
-                    )
-                    .ok_or_else(|| {
-                        CompileError::Unsupported(format!(
-                            "foreign resource built-in '{}' is not registered",
-                            bi.name
-                        ))
-                    })?
-                } else {
-                    ffi.build_multichannel_block(
-                        &bi.name,
-                        bi.signal_ins,
-                        &bi.params,
-                        sample_rate,
-                        allocator,
-                    )
-                    .ok_or_else(|| {
-                        CompileError::Unsupported(format!(
-                            "foreign built-in '{}' is not registered",
-                            bi.name
-                        ))
-                    })?
-                }
+                ffi.build_multichannel_block(
+                    &bi.name,
+                    bi.signal_ins,
+                    &bi.params,
+                    sample_rate,
+                    allocator,
+                )
+                .ok_or_else(|| {
+                    CompileError::Unsupported(format!(
+                        "foreign built-in '{}' is not registered",
+                        bi.name
+                    ))
+                })?
             } else {
                 return Err(CompileError::Unsupported(format!(
                     "unknown built-in '{}'",
@@ -918,26 +837,15 @@ fn build_builtin<T: Transcendental>(
             b.reset();
             Ok(BuiltinInst::MultichannelBlock(b))
         }
-        Some(BuiltinFactoryKind::Block | BuiltinFactoryKind::ResourceBlock) | None => {
+        Some(BuiltinFactoryKind::Block) | None => {
             let mut b: Box<dyn BlockBuiltin<T>> = if let Some(ffi) = foreign {
-                if ffi_is_resource {
-                    let (w, r) = resolve_tape(bi)?;
-                    ffi.build_resource_block(&bi.name, &bi.params, sample_rate, w, r, allocator)
-                        .ok_or_else(|| {
-                            CompileError::Unsupported(format!(
-                                "foreign resource built-in '{}' is not registered",
-                                bi.name
-                            ))
-                        })?
-                } else {
-                    ffi.build_block(&bi.name, &bi.params, sample_rate, allocator)
-                        .ok_or_else(|| {
-                            CompileError::Unsupported(format!(
-                                "foreign built-in '{}' is not registered",
-                                bi.name
-                            ))
-                        })?
-                }
+                ffi.build_block(&bi.name, &bi.params, sample_rate, allocator)
+                    .ok_or_else(|| {
+                        CompileError::Unsupported(format!(
+                            "foreign built-in '{}' is not registered",
+                            bi.name
+                        ))
+                    })?
             } else {
                 return Err(CompileError::Unsupported(format!(
                     "unknown built-in '{}'",
@@ -1242,7 +1150,6 @@ mod program_value_tests {
                 value_state_slots: 2,
             },
             num_buffers: 0,
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
@@ -1286,7 +1193,6 @@ mod program_value_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
@@ -1346,7 +1252,6 @@ mod program_value_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
@@ -1402,7 +1307,6 @@ mod program_value_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
@@ -1452,7 +1356,6 @@ mod program_value_tests {
                 value_state_slots: 1,
             },
             num_buffers: 0,
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };

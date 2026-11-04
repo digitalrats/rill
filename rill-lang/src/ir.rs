@@ -1217,12 +1217,6 @@ pub struct BuiltinInstance {
     pub name: String,
     /// Folded constant params.
     pub params: Vec<f64>,
-    /// Optional named resource (e.g. a tape loop) this built-in binds to.
-    pub resource: Option<String>,
-    /// Index into [`Ir::tapes`] of the shared tape cell this built-in binds to.
-    /// The new `tape_loop` path resolves heads by index; the legacy named
-    /// resource path uses [`Self::resource`] against an external registry.
-    pub tape_index: Option<usize>,
     /// Sample vs block.
     pub kind: BuiltinKind,
     /// Number of signal input channels.
@@ -1397,12 +1391,6 @@ pub struct Ir {
     /// `Value::Buffer` index points into this table; the memory is carved from
     /// a [`BufferAllocator`](rill_core::memory::BufferAllocator) at build.
     pub num_buffers: usize,
-    /// Shared tape cells: one capacity per tape, indexed by
-    /// [`BuiltinInstance::tape_index`]. Populated by lowering as it resolves
-    /// inline `tape_loop <capacity>` constructor calls (a FRESH cell per call)
-    /// and named `name = tape_loop <capacity>` declarations (one cell per
-    /// name); the build allocates a `rill_core::buffer::SharedCell` per entry.
-    pub tapes: Vec<usize>,
     /// The program's runtime dictionaries, in **topological** order: every
     /// descriptor's supers point at already-earlier entries, so
     /// [`WorldState::seat`](crate::program::WorldState::seat) builds them in

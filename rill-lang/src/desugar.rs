@@ -31,8 +31,7 @@ use crate::error::{CompileError, Span};
 
 /// Rewrite every equation-surface construct in `program` into the core AST.
 ///
-/// Runs after parsing and resource extraction (which only inspects top-level
-/// `tape_loop` bindings) and before inference.
+/// Runs after parsing and before inference.
 pub fn desugar_program(program: &mut Program) -> Result<(), CompileError> {
     program.defs = desugar_defs(std::mem::take(&mut program.defs))?;
     Ok(())

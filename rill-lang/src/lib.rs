@@ -115,21 +115,6 @@ pub fn compile<T: Transcendental, const BUF: usize>(
             "`main` must have type `IO t`".to_string(),
         ));
     }
-    // A name-based resource binding (`bi.resource = Some(name)`) is a `Ref` to a
-    // tape the source never declared (`tape = tape_loop <capacity>`): report it
-    // on the source path instead of letting it surface as a seat-time
-    // "carries no tape index" fallthrough.
-    for bi in &ir.builtins {
-        if let Some(res) = &bi.resource {
-            if bi.tape_index.is_none() {
-                return Err(CompileError::Unsupported(format!(
-                    "built-in '{}' references undeclared resource '{}' \
-                     (declare it with `tape = tape_loop <capacity>`)",
-                    bi.name, res
-                )));
-            }
-        }
-    }
     let world = WorldState::<T, BUF>::new(WorldConfig {
         ffi: Some(ffi),
         ..Default::default()
@@ -233,7 +218,7 @@ fn compile_to_ir(src: &str, mode: Mode) -> Result<Ir, CompileError> {
 fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, CompileError> {
     let tokens = lexer::tokenize(src)?;
     let program = parser::parse(&tokens, src.as_bytes())?;
-    let (mut program, tape_decls) = extract_resources(&program)?;
+    let mut program = program;
     apply_api_mode(&mut program, mode);
     // The ONE place the parser's equation surface becomes core AST nodes:
     // guard alternatives and equation sets become `Expr::Match`, argument
@@ -244,88 +229,8 @@ fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, Compile
     // checker needs no knowledge of them.
     desugar::desugar_program(&mut program)?;
     let mut typed = types::infer::infer_program_with_entry(&program, program.mode, entry)?;
-    typed.tape_decls = tape_decls
-        .iter()
-        .map(|d| (d.name.clone(), d.capacity))
-        .collect();
     typed.program = reduce::reduce_with_cafs_mode(&typed.program, &typed.cafs, typed.mode);
     lower::lower_with_cafs_mode_entry(&typed, &typed.cafs, typed.mode, entry)
-}
-
-/// A named resource declaration (e.g. a tape loop) from the DSL.
-pub struct ResourceDecl {
-    /// Resource name.
-    pub name: String,
-    /// Capacity in samples (for tape loops).
-    pub capacity: usize,
-}
-
-/// Extract top-level `name = tape_loop <capacity>` (and the legacy
-/// `name = TapeLoop <capacity>`) resource declarations, returning the remaining
-/// signal program plus the declarations.
-///
-/// The `TapeLoop` spelling is accepted as a legacy alias for `tape_loop`; the
-/// DSL path uses `tape_loop`.
-fn extract_resources(
-    program: &crate::ast::Program,
-) -> Result<(crate::ast::Program, Vec<ResourceDecl>), CompileError> {
-    use crate::ast::{Def, Expr};
-    let mut decls = Vec::new();
-    let mut defs = Vec::with_capacity(program.defs.len());
-    for def in &program.defs {
-        let mut is_resource = false;
-        // Never treat `main` as a resource declaration — `main = tape_loop
-        // <capacity>` is a plausible typo that must surface as a type error on
-        // `main`, not as a missing-`main` error.
-        if def.name() == "main" {
-            defs.push(def.clone());
-            continue;
-        }
-        if let Def::Eval {
-            name,
-            body: Expr::Apply {
-                name: ctor, args, ..
-            },
-            ..
-        } = def
-        {
-            if ctor == "tape_loop" || ctor == "TapeLoop" {
-                match args.as_slice() {
-                    [Expr::IntegerLit(v, _)] => {
-                        let cap = crate::lower::literal_to_i64(v) as usize;
-                        if cap == 0 {
-                            return Err(CompileError::Unsupported(format!(
-                                "tape '{}' has zero capacity",
-                                name
-                            )));
-                        }
-                        decls.push(ResourceDecl {
-                            name: name.clone(),
-                            capacity: cap,
-                        });
-                        is_resource = true;
-                    }
-                    _ => {
-                        return Err(CompileError::Unsupported(format!(
-                            "tape '{}' declaration needs a single positive integer capacity",
-                            name
-                        )));
-                    }
-                }
-            }
-        }
-        if !is_resource {
-            defs.push(def.clone());
-        }
-    }
-    Ok((
-        crate::ast::Program {
-            defs,
-            mode: program.mode,
-            mode_explicit: program.mode_explicit,
-        },
-        decls,
-    ))
 }
 
 #[cfg(test)]

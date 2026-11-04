@@ -7527,7 +7527,6 @@ mod closure_dispatch_tests {
             },
             num_buffers: 0,
 
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
             fragments: vec![std::sync::Arc::new(FragmentIr {
@@ -7595,7 +7594,6 @@ mod closure_dispatch_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
             fragments: vec![
@@ -7675,7 +7673,6 @@ mod value_track_tests {
             },
             num_buffers: 0,
 
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
@@ -8513,7 +8510,6 @@ mod lazy_track_tests {
             },
             num_buffers: 0,
 
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
@@ -8912,7 +8908,6 @@ mod dictionary_walker_tests {
                 value_state_slots: 0,
             },
             num_buffers: 0,
-            tapes: Vec::new(),
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };

@@ -275,7 +275,7 @@ pub struct ScalarType {
     /// Whether a `foreign` signature may name this type as a SCALAR parameter.
     pub ffi_scalar: bool,
     /// Whether this scalar may be the SAMPLE ELEMENT of a buffer
-    /// (`FixedBuffer elem` / `Tape elem`).
+    /// (`FixedBuffer elem`).
     ///
     /// One property of the registry entry, not a list in the checker: a buffer
     /// element is exactly a registered scalar marked here, and marking a
@@ -409,9 +409,9 @@ impl std::fmt::Display for Kind {
 pub enum BufferRole {
     /// A signal channel: `FixedBuffer elem`. Contributes one input arity.
     Channel,
-    /// A shared-buffer resource handle: `Tape elem`. A symbolic reference, not
-    /// a channel.
-    Resource,
+    /// A shared-buffer handle: `Tape elem`. A buffer VALUE, but not a channel —
+    /// it contributes no signal arity. Its samples live outside the value.
+    Handle,
 }
 
 /// One field of a constructor: its optional record NAME, declared type and
@@ -733,7 +733,7 @@ pub struct TypeEnv {
     /// `Map k v` arity 2. Open collections carry no capacity.
     pub ctor_kinds: HashMap<String, usize>,
     /// The buffer type CONSTRUCTORS and the role each plays (`FixedBuffer` a
-    /// signal channel, `Tape` a shared-buffer resource). A buffer VALUE type is
+    /// signal channel). A buffer VALUE type is
     /// [`ValueTy::Buffer`] carrying its element; this table says which NAMES may
     /// appear as a buffer constructor in a signature, and how the FFI classifies
     /// them. Seeded by [`TypeEnv::with_builtins`].
@@ -1263,12 +1263,18 @@ fromIntegral a :: (Integral a, Num b) => a -> b = fromInteger (toInteger a);
 --  with no re-declaration and no possibility of a name collision. An instance's
 --  body emits the whole-buffer kernel. There is no buffer-specific operator.
 typeclass (Num b) => Buffer b where { }
+--
+--  `Tape` is a SECOND buffer type, not a channel: a shared-buffer handle
+--  reached by a resource argument, whose samples live outside the value. It
+--  uses the same `Buffer`/`Num` tower as `FixedBuffer` because it is an
+--  ordinary buffer value in the language; what differs is where the samples
+--  come from, not what operations are available.
 data Tape a = { };
 --  `Buffer` is a marker subclass of `Num`; the arithmetic comes from the
 --  `Num` instance. Today the prelude declares the marker instances only — the
 --  whole-buffer `Num` bodies are emitted by the compiler for these types (the
 --  instance body is the kernel call), which is why no equations appear here.
---  The heads are MONOMORPHIC in the element (`FixedBuffer Double`, `Tape
+--  The instances are MONOMORPHIC in the element (`FixedBuffer Double`,
 --  Double`) because `Double` is the one legal buffer element today: `a` here
 --  would advertise an instance for every element while the element is checked,
 --  which is a lie. When a second element exists, the variable-headed
@@ -1639,12 +1645,6 @@ __prelude_end = ();
 /// (`mixer`/`eq_parametric`/`dry_wet`) declare their record configs here too
 /// (`mixer`'s leading `List (FixedBuffer Double)` is a VariadicSignal followed
 /// only by a record — [`crate::types::ffi::ffi_sig_from_typeexpr`] accepts the
-/// shape). `tape_loop` (`Int -> Tape Double`) is a resource CONSTRUCTOR: its
-/// `Tape Double` result is not a `FixedBuffer`/`Pair`, so
-/// [`crate::types::ffi::ffi_sig_from_typeexpr`] rejects it by design — lowering
-/// recognizes `tape_loop <capacity>` directly (like the legacy `TapeLoop`
-/// declaration) and produces the tape index, which flows to `write_head` /
-/// `read_head` via their `Tape Double` resource params (Task 11).
 pub(crate) const BUILTIN_FOREIGN_DECLS: &str = r#"
 foreign sine : Double -> Double -> Double -> FixedBuffer Double;
 foreign saw : Double -> Double -> Double -> FixedBuffer Double;
@@ -1672,8 +1672,6 @@ foreign analog_moog : Double -> Double -> FixedBuffer Double -> FixedBuffer Doub
 foreign lofi : Double -> Double -> Double -> Double -> Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign eq_parametric : EqConfig -> FixedBuffer Double -> FixedBuffer Double;
 
-foreign tape_loop : Int -> Tape Double;
-foreign read_head : Tape Double -> Double -> FixedBuffer Double;
 
 data EqBand = { freq: Double, q: Double, gain_db: Double, band_type: Int };
 data EqConfig = { bands: List EqBand };
@@ -1992,15 +1990,16 @@ impl TypeEnv {
             ("Array".to_string(), 2usize),   // i e
             ("STArray".to_string(), 3usize), // s i e
             ("FixedBuffer".to_string(), 1usize),
+            ("Tape".to_string(), 1usize),
         ]
         .into_iter()
         .collect();
         // The buffer type constructors and their FFI role. `FixedBuffer elem`
-        // is a signal channel, `Tape elem` a shared-buffer resource; both are
+        // is a signal channel and `Tape` a shared-buffer handle; both are
         // registered here so the FFI classifier asks the registry.
         let buffer_ctors = HashMap::from([
             ("FixedBuffer".to_string(), BufferRole::Channel),
-            ("Tape".to_string(), BufferRole::Resource),
+            ("Tape".to_string(), BufferRole::Handle),
         ]);
         // NOTE: the `Var(1)`/`Var(2)` ids below are NOT unification variables —
         // they are placeholder parameter positions inside the builtin type
@@ -3160,7 +3159,7 @@ impl TypeEnv {
     ///
     /// A sum is comparable when every payload is; a record when every field is.
     /// A field of function type is not: functions have no defined equality, and
-    /// a declaration that carries one is a handle (`Tape`, `ST`, `IO`,
+    /// a declaration that carries one is a handle (`ST`, `IO`,
     /// `Kleisli`), not an ordinary value. Deriving `Eq`/`Ord` for such a type
     /// would promise a comparison the runtime cannot honour.
     fn is_comparable_declaration(&self, info: &DataInfo) -> bool {
@@ -3187,7 +3186,7 @@ impl TypeEnv {
         let mut names: Vec<String> = self.scalars.iter().map(|(n, _)| n.clone()).collect();
         // A declared type derives structural `Eq`/`Ord` only when it is
         // COMPARABLE: a sum, or a record whose fields are all comparable. A
-        // record that carries a FUNCTION field is a handle, not data — `Tape`,
+        // record that carries a FUNCTION field is a handle, not data — `ST`,
         // `ST`, `IO` and `Kleisli` all wrap a function or a region token, so
         // ordering them is meaningless (and `IO`/`ST` would order two unrelated
         // computations). `DataInfo::Opaque` is excluded for the same reason.
@@ -3803,7 +3802,7 @@ impl TypeEnv {
     }
 
     /// Whether a buffer may carry the type named `name` as its SAMPLE ELEMENT
-    /// (`FixedBuffer name` / `Tape name`).
+    /// (`FixedBuffer name`).
     ///
     /// Data-driven: the answer is a property of the registry entry
     /// ([`ScalarType::buffer_element`]), so supporting a second element is a
@@ -3876,7 +3875,7 @@ impl TypeEnv {
     }
 
     /// The [`BufferRole`] of a buffer type constructor name (`FixedBuffer`,
-    /// `Tape`), or `None` when the name is not a buffer constructor.
+    /// or `None` when the name is not a buffer constructor.
     pub fn buffer_role(&self, name: &str) -> Option<BufferRole> {
         self.buffer_ctors.get(name).copied()
     }
@@ -3922,7 +3921,7 @@ impl TypeEnv {
 
     /// Whether an instance-registry KEY names a buffer type — either the bare
     /// constructor (`FixedBuffer`) or the full applied key the monomorphic
-    /// prelude head registers (`FixedBuffer Double`, `Tape Double`).
+    /// prelude head registers (`FixedBuffer Double`).
     ///
     /// Data-driven off [`Self::buffer_ctors`], so the lowering kernel selector
     /// does not carry its own list of buffer spellings.
@@ -4242,7 +4241,7 @@ impl TypeEnv {
 
     /// Reject a buffer ELEMENT type the language does not have.
     ///
-    /// `FixedBuffer elem` / `Tape elem` require `elem` to be a registered buffer
+    /// `FixedBuffer elem` requires `elem` to be a registered buffer
     /// element ([`Self::is_buffer_element`]). A concrete wrong element
     /// (`Int`, `Bool`, `String`) is an error naming the requirement; a TYPE
     /// VARIABLE element (`FixedBuffer a` inside a polymorphic signature) is a
@@ -5388,7 +5387,7 @@ mod hkt_value_ty_tests {
     #[test]
     fn the_prelude_and_builtin_catalog_pass_their_own_name_check() {
         // The prelude declares `World`, `STState`, `STRef`, `STArray`, `ST`,
-        // `IO`, `InputStream`, `OutputStream`, `Kleisli`, `Tape`, and the
+        // `IO`, `InputStream`, `OutputStream`, `Kleisli`, and the
         // catalog adds its record types. Every one of them MUST resolve through
         // the same registry a program's names do — otherwise the prelude would
         // be a second, privileged name space and `World` would be a type only
@@ -5415,9 +5414,9 @@ mod hkt_value_ty_tests {
                 "prelude/catalog type `{name}` must be a registry entry"
             );
         }
-        // The prelude's Buffer instances name `FixedBuffer a` / `Tape Double`
-        // where `f32` is a type VARIABLE, so the prelude's own name use is
-        // exactly what the program-level rule permits.
+        // The prelude's Buffer instances name `FixedBuffer a` where `f32` is a
+        // type VARIABLE, so the prelude's own name use is exactly what the
+        // program-level rule permits.
         assert_eq!(env.type_entry("f32"), Some(TypeEntry::Variable));
         // And the prelude's declarations pass the program-level check verbatim:
         // every name it mentions is registered, including forward references

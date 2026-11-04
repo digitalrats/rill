@@ -141,6 +141,12 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
 
 #[test]
 fn wrong_buffer_element_is_rejected_and_names_the_requirement() {
+    // A `Tape Int` declaration is the same rule on the handle channel.
+    let err = compile_err("foreign probe : Tape Int -> FixedBuffer Double;\nmain = 1.0;");
+    assert!(
+        err.contains("buffer element") && err.contains("Double"),
+        "a `Tape Int` declaration must be rejected naming the requirement, got: {err}"
+    );
     for wrong in ["Int", "Bool", "String"] {
         let src = format!("f :: FixedBuffer {wrong} -> FixedBuffer {wrong}; f x = x; main = 1.0;");
         let err = compile_err(&src);
@@ -154,13 +160,6 @@ fn wrong_buffer_element_is_rejected_and_names_the_requirement() {
             "the diagnostic must name the offending element `{wrong}`, got: {err}"
         );
     }
-    // A resource handle carries the element too, and is checked the same way.
-    let err =
-        compile_err("foreign read_head : Tape Int -> Double -> FixedBuffer Double;\nmain = 1.0;");
-    assert!(
-        err.contains("buffer element") && err.contains("Double"),
-        "a `Tape Int` declaration must be rejected naming the requirement, got: {err}"
-    );
 }
 
 #[test]
@@ -283,6 +282,7 @@ fn ffi_distinguishes_buffer_elements() {
         .is_none(),
         "a wrong-element RESULT must be rejected"
     );
+    // A `Tape` handle carries the element too, and is checked the same way.
     let tape = TypeExpr::TApp("Tape".into(), vec![TypeExpr::TName("Int".into())]);
     assert!(
         ffi_sig_from_typeexpr(
@@ -294,21 +294,21 @@ fn ffi_distinguishes_buffer_elements() {
         "a wrong-element `Tape` must be rejected"
     );
     let good_tape = TypeExpr::TApp("Tape".into(), vec![TypeExpr::TName("Double".into())]);
-    let resource = ffi_sig_from_typeexpr(
+    let handle = ffi_sig_from_typeexpr(
         &env,
         "probe",
         &TypeExpr::TFunc(vec![good_tape], Box::new(buf("Double"))),
     )
     .expect("a `Tape Double` signature is valid");
     assert_eq!(
-        resource.params,
-        vec![FfiParam::Resource(ValueTy::Double)],
-        "a resource distinguishes its element"
+        handle.params,
+        vec![FfiParam::Handle(ValueTy::Double)],
+        "a handle distinguishes its element"
     );
 
     // The roles themselves are registry data, not a list in the FFI layer.
     assert_eq!(env.buffer_role("FixedBuffer"), Some(BufferRole::Channel));
-    assert_eq!(env.buffer_role("Tape"), Some(BufferRole::Resource));
+    assert_eq!(env.buffer_role("Tape"), Some(BufferRole::Handle));
     assert_eq!(env.buffer_role("List"), None);
 }
 

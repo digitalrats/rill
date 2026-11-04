@@ -881,26 +881,11 @@ struct Lowerer<'a> {
     /// they get a SHARED cell so the recursion resolves through the cell and
     /// forcing a divergent cycle yields `Bottom` (not an unbound register).
     recursive_locals: HashSet<String>,
-    /// Named tape declarations (`name = tape_loop <capacity>`) extracted from
-    /// the AST. A resource param's `Ref(name)` resolves to the capacity here to
-    /// assign a tape index; a `Ref` NOT present stays a name-based resource
-    /// binding, which seating rejects as an undeclared resource.
-    tape_decls: HashMap<String, usize>,
     /// Span (`start`, `end`) of every real-`ST` `runST` application → the
     /// region's payload type `a`, from inference. Lowering has no substitution,
     /// so this is the only source of the payload type (the lowered `ST` record
     /// type carries no argument).
     runst_payload_tys: HashMap<(usize, usize), ValueTy>,
-    /// Tape cell capacities, one entry per tape; the index IS the tape index
-    /// referenced by [`BuiltinInstance::tape_index`]. A NAMED declaration
-    /// (`name = tape_loop <capacity>`) gets one cell per name — repeated
-    /// `Ref(name)` uses share it (write head + read heads on one tape). An
-    /// INLINE `tape_loop <capacity>` call allocates a FRESH cell per occurrence
-    /// (each constructor call is a distinct tape).
-    tapes: Vec<usize>,
-    /// Tape index per named declaration (`name -> index into [`Self::tapes`]`),
-    /// so all `Ref(name)` uses of the same declared tape resolve to one cell.
-    named_tapes: HashMap<String, usize>,
     /// Whether lowering lowered an `arrayFromAssocs` call (the M8 polymorphic
     /// array construction). Set during `value_builtin` name resolution; the
     /// assembly step appends one synthetic hole fragment when set and points
@@ -1792,29 +1777,6 @@ impl<'a> Lowerer<'a> {
             fragment: fragment_id,
         });
         Ok(dst)
-    }
-
-    /// Resolve an INLINE `tape_loop <capacity>` call to a tape index, always
-    /// appending a fresh cell — each constructor call is a distinct tape. To
-    /// share a tape between heads, bind it to a name (`tape = tape_loop
-    /// <capacity>`) and reference the name; named tapes dedupe by name (see
-    /// [`Self::resolve_named_tape`]).
-    fn resolve_tape(&mut self, capacity: usize) -> usize {
-        self.tapes.push(capacity);
-        self.tapes.len() - 1
-    }
-
-    /// Resolve a NAMED tape declaration to a tape index, creating one cell per
-    /// name on first use. All `Ref(name)` uses share that cell, so a write head
-    /// and its read heads reference the same buffer.
-    fn resolve_named_tape(&mut self, name: &str, capacity: usize) -> usize {
-        if let Some(&i) = self.named_tapes.get(name) {
-            return i;
-        }
-        let i = self.tapes.len();
-        self.tapes.push(capacity);
-        self.named_tapes.insert(name.to_string(), i);
-        i
     }
 
     fn new_value_block(&mut self) -> usize {
@@ -4123,8 +4085,6 @@ impl<'a> Lowerer<'a> {
                         self.builtins.push(BuiltinInstance {
                             name: name.clone(),
                             params: param_values,
-                            resource: None,
-                            tape_index: None,
                             kind: crate::builtin::BuiltinKind::Block,
                             signal_ins: signal_srcs.len() + missing_signals,
                             signal_outs: sig.signal_outs,
@@ -7568,8 +7528,6 @@ impl<'a> Lowerer<'a> {
                     self.builtins.push(BuiltinInstance {
                         name: name.to_string(),
                         params: Vec::new(),
-                        resource: None,
-                        tape_index: None,
                         kind: crate::builtin::BuiltinKind::Block,
                         signal_ins: sig.params.len(),
                         signal_outs: sig.signal_outs,
@@ -9841,8 +9799,6 @@ impl<'a> Lowerer<'a> {
                         let mut param_values = Vec::new();
                         let mut param_bindings = Vec::new();
                         let mut signal_srcs = Vec::new();
-                        let mut resource: Option<String> = None;
-                        let mut tape_index: Option<usize> = None;
                         let mut pos = 0usize;
                         let mut signal_index = 0usize;
                         for p in &sig.params {
@@ -10080,67 +10036,20 @@ impl<'a> Lowerer<'a> {
                                     }
                                     pos += 1;
                                 }
-                                crate::types::ffi::FfiParam::Resource(_) => {
-                                    if pos >= call_args.len() {
-                                        break;
-                                    }
-                                    // A resource arg is either a symbolic `Ref`
-                                    // to a declared tape name or an inline
-                                    // `tape_loop <capacity>` constructor. The
-                                    // new DSL path resolves both to a tape INDEX
-                                    // (the program's `Vec<SharedCell>`); a `Ref`
-                                    // absent from the declared-tape map stays a
-                                    // name-based resource binding, which seating
-                                    // rejects as an undeclared resource.
-                                    match &call_args[pos] {
-                                        Expr::Ref(res_name, _) => {
-                                            match self.tape_decls.get(res_name.as_str()) {
-                                                Some(&cap) => {
-                                                    tape_index = Some(
-                                                        self.resolve_named_tape(res_name, cap),
-                                                    );
-                                                }
-                                                None => {
-                                                    resource = Some(res_name.clone());
-                                                }
-                                            }
-                                        }
-                                        Expr::Apply { name: ctor, args: ctor_args, .. }
-                                            if ctor == "tape_loop" =>
-                                        {
-                                            // `tape_loop : Int -> Tape Double` —
-                                            // exactly one integer-constant arg.
-                                            let cap = match ctor_args.as_slice() {
-                                                [Expr::IntegerLit(v, _)] => {
-                                                    literal_to_i64(v) as usize
-                                                }
-                                                _ => {
-                                                    return Err(CompileError::Type {
-                                                        msg: "tape_loop takes exactly one positive integer capacity"
-                                                            .to_string(),
-                                                        span: call_args[pos].span(),
-                                                    })
-                                                }
-                                            };
-                                            if cap == 0 {
-                                                return Err(CompileError::Type {
-                                                    msg: "tape_loop capacity must be > 0"
-                                                        .to_string(),
-                                                    span: call_args[pos].span(),
-                                                });
-                                            }
-                                            tape_index = Some(self.resolve_tape(cap));
-                                        }
-                                        other => {
-                                            return Err(CompileError::Type {
-                                                msg: format!(
-                                                    "resource argument of `{name}` must be a symbolic reference or a `tape_loop` constructor"
-                                                ),
-                                                span: other.span(),
-                                            });
-                                        }
-                                    }
-                                    pos += 1;
+                                // `Tape elem` is a buffer HANDLE: the samples
+                                // live outside the value, so the argument has
+                                // to name where they are. No constructor
+                                // produces such a value yet (the tape
+                                // constructor was removed), so a program cannot
+                                // reach this arm; it says so instead of binding
+                                // nothing.
+                                crate::types::ffi::FfiParam::Handle(_) => {
+                                    return Err(CompileError::Type {
+                                        msg: format!(
+                                            "`{name}` takes a buffer handle, and no constructor produces one"
+                                        ),
+                                        span: call_args.get(pos).map(|a| a.span()).unwrap_or(*span),
+                                    });
                                 }
                             }
                         }
@@ -10148,8 +10057,6 @@ impl<'a> Lowerer<'a> {
                         self.builtins.push(BuiltinInstance {
                             name: name.clone(),
                             params: param_values,
-                            resource,
-                            tape_index,
                             kind: crate::builtin::BuiltinKind::Block,
                             signal_ins: signal_srcs.len(),
                             signal_outs: sig.signal_outs,
@@ -10456,8 +10363,6 @@ impl<'a> Lowerer<'a> {
                     self.builtins.push(BuiltinInstance {
                         name: name.to_string(),
                         params: Vec::new(),
-                        resource: None,
-                        tape_index: None,
                         kind: crate::builtin::BuiltinKind::Block,
                         signal_ins,
                         signal_outs: sig.signal_outs,
@@ -11428,10 +11333,7 @@ fn lower_program(
         anchor_types: HashMap::new(),
         anchor_compiling: HashSet::new(),
         recursive_locals,
-        tape_decls: tp.tape_decls.iter().cloned().collect(),
         runst_payload_tys: tp.runst_payload_tys.clone(),
-        tapes: Vec::new(),
-        named_tapes: HashMap::new(),
         uses_array_hole: false,
         array_hole_frag: None,
     };
@@ -11685,7 +11587,6 @@ fn lower_program(
             value_state_slots: 0,
         },
         num_buffers: lw.next_value_reg,
-        tapes: lw.tapes,
         dicts,
         dict_gaps,
     })
@@ -11721,7 +11622,6 @@ mod tests {
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            tape_decls: Vec::new(),
             runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
@@ -11802,10 +11702,7 @@ mod tests {
             anchor_types: HashMap::new(),
             anchor_compiling: HashSet::new(),
             recursive_locals: HashSet::new(),
-            tape_decls: HashMap::new(),
             runst_payload_tys: HashMap::new(),
-            tapes: Vec::new(),
-            named_tapes: HashMap::new(),
             uses_array_hole: false,
             array_hole_frag: None,
         }
@@ -12039,7 +11936,6 @@ mod tests {
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            tape_decls: Vec::new(),
             runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
@@ -12070,7 +11966,6 @@ mod tests {
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            tape_decls: Vec::new(),
             runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
@@ -12102,7 +11997,6 @@ mod tests {
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            tape_decls: Vec::new(),
             runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
@@ -12139,7 +12033,6 @@ mod tests {
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            tape_decls: Vec::new(),
             runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),

@@ -46,8 +46,4 @@ pub enum BuiltinFactoryKind {
     Block,
     /// A whole-buffer multi-channel factory.
     MultichannelBlock,
-    /// A resource-backed whole-buffer single-channel factory.
-    ResourceBlock,
-    /// A resource-backed whole-buffer multi-channel factory.
-    ResourceMultichannelBlock,
 }
