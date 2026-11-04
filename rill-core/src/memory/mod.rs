@@ -6,6 +6,8 @@
 //! - [`Arena`] / [`ArenaValue`] — the genericized value arena (fixed-capacity,
 //!   reference-counted, copy-on-write, embedded free list).
 //! - [`BufferPool`] — size-classed payload buffer pool.
+//! - [`PageSource`] — the byte allocator every paged consumer carves from.
+//! - [`PagePool`] — buffers as pages of that source, with a reference count.
 //! - [`MemoryRegion`] / [`RegionHandle`] / [`BufferAllocator`] — chunked,
 //!   reference-counted slabs for large static buffer memory.
 //!
@@ -20,10 +22,14 @@
 
 pub mod arena;
 pub mod chunked;
+pub mod pages;
 pub mod pool;
 pub mod region;
+pub mod source;
 
 pub use arena::{Arena, ArenaError, ArenaRef, ArenaValue};
 pub use chunked::ChunkedVec;
+pub use pages::{PageElement, PagePool};
 pub use pool::BufferPool;
 pub use region::{BufferAllocator, MemoryRegion, RegionHandle};
+pub use source::{PageId, PageSource};

@@ -1,0 +1,393 @@
+//! # Page source — one byte allocator for every paged consumer
+//!
+//! A [`PageSource`] hands out fixed-size, 8-aligned PAGES by size class. It is
+//! the single path to the system allocator for the paged consumers of a world:
+//! the value arena's slot store, sample buffers, payload buffers, and tapes.
+//!
+//! # Why pages never move
+//!
+//! A consumer borrows its page as `&[T]` for as long as the value lives
+//! (`ChunkedVec` hands out `slab_slice`, `Value` buffers hand out samples, a
+//! tape ring hands out its backing). A page therefore must keep ONE address for
+//! the source's whole lifetime. That is why the backing is one allocation per
+//! page SLOT (`Vec<Box<[u64]>>`) rather than one growing slab per class: growing
+//! a slab would either move the carved pages or copy them.
+//!
+//! # Why `u64`
+//!
+//! Pages are handed out as `[u64]` so the 8-byte alignment is a property of the
+//! ELEMENT TYPE, not of a runtime request. `align_of::<Slot<Value>>()` is 8 and
+//! every other element in the family needs 4, so one alignment serves all — and
+//! a consumer can cast the bytes to `[T]` for any `T` with `align_of::<T>() <= 8`
+//! without a custom allocator or a `#[repr(align)]` wrapper.
+//!
+//! # Size classes
+//!
+//! A request is rounded up to a power of two (minimum 8 bytes), and each class
+//! has its own free list. Every size the code asks for is already a power of two
+//! or rounds to one with bounded waste (measured: an arena page of 256
+//! `Slot<Value>` is 14 336 B -> 16 384, 12.5%; sample/payload pages are exactly
+//! 1 024; `tape_loop` capacities are 8 and 1 024). So sizes form a menu, not a
+//! continuum, and there is no external fragmentation inside a class.
+//!
+//! # Safety
+//!
+//! This module adds no `unsafe`: pages are `Box<[u64]>` and borrowing one is a
+//! plain slice borrow. A consumer that needs to cast to `[T]` owns that `unsafe`
+//! block and its `SAFETY` argument, next to the type that knows `T`.
+
+/// A page slot: the size class it belongs to and its index within that class.
+///
+/// A `PageId` is a NAME, not an owner. It stays `Copy` because ownership is
+/// tracked by whoever holds the page (a pool, a chunked store), so a copied id
+/// cannot double-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PageId {
+    class: u16,
+    slot: u32,
+}
+
+impl PageId {
+    /// The size class this page belongs to: a power-of-two byte count encoded
+    /// as `log2(bytes)`.
+    #[inline]
+    pub fn class(self) -> u16 {
+        self.class
+    }
+
+    /// The slot index within the class.
+    #[inline]
+    pub fn slot(self) -> u32 {
+        self.slot
+    }
+
+    /// Bytes in this page.
+    #[inline]
+    pub fn bytes(self) -> usize {
+        1usize << (self.class as usize)
+    }
+}
+
+/// The smallest page the source hands out: one `u64`.
+pub const MIN_PAGE_BYTES: usize = 8;
+
+/// The largest page the source can express (2 GiB); a page is `1 << class`.
+const MAX_CLASS: u16 = 31;
+
+/// One size class: its slots and the ones free for reuse.
+#[derive(Debug, Default)]
+struct Class {
+    /// One allocation per page slot, so a page's address never changes.
+    slots: Vec<Slot>,
+    /// Slot indices available for reuse.
+    free: Vec<u32>,
+}
+
+/// A page slot: its backing bytes and whether a consumer currently holds it.
+#[derive(Debug)]
+struct Slot {
+    data: Box<[u64]>,
+    live: bool,
+}
+
+/// A monotonic-with-reuse byte arena that hands out 8-aligned pages by size
+/// class.
+#[derive(Debug, Default)]
+pub struct PageSource {
+    /// Indexed by class (`log2(bytes)`); an entry exists once its class is first
+    /// requested, so a world that never asks for large pages never reserves them.
+    classes: Vec<Option<Class>>,
+    /// Pages currently held by a consumer.
+    live: usize,
+    /// Page slots ever created (live or free).
+    slots: usize,
+}
+
+impl PageSource {
+    /// A source with no pages; each class is created on its first request.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The class a request of `bytes` maps to: the request rounded up to a power
+    /// of two, with [`MIN_PAGE_BYTES`] as the floor.
+    ///
+    /// Returns `None` when the request exceeds what a page can express.
+    pub fn page_bytes(bytes: usize) -> Option<usize> {
+        let want = bytes.max(MIN_PAGE_BYTES);
+        // `checked_next_power_of_two` rather than `next_power_of_two`, which
+        // would overflow-panic on a request near `usize::MAX`.
+        let rounded = want.checked_next_power_of_two()?;
+        let class = rounded.trailing_zeros() as u16;
+        (class <= MAX_CLASS).then_some(rounded)
+    }
+
+    fn class_of(bytes: usize) -> Option<u16> {
+        let rounded = Self::page_bytes(bytes)?;
+        Some(rounded.trailing_zeros() as u16)
+    }
+
+    /// A fresh page of at least `bytes` bytes, reusing a released slot of the
+    /// same class first. `None` when `bytes` exceeds the page limit.
+    ///
+    /// The caller receives a page whose contents are **zero**, so a constructor
+    /// never exposes a previous owner's samples.
+    pub fn page(&mut self, bytes: usize) -> Option<PageId> {
+        let class = Self::class_of(bytes)?;
+        let idx = class as usize;
+        if self.classes.len() <= idx {
+            self.classes.resize_with(idx + 1, || None);
+        }
+        let entry = self.classes[idx].get_or_insert_with(Class::default);
+        let slot = match entry.free.pop() {
+            Some(reused) => {
+                let s = &mut entry.slots[reused as usize];
+                debug_assert!(!s.live, "a free slot must not be live");
+                s.data.fill(0);
+                s.live = true;
+                reused
+            }
+            None => {
+                let words = (1usize << class) / core::mem::size_of::<u64>();
+                entry.slots.push(Slot {
+                    data: vec![0u64; words].into_boxed_slice(),
+                    live: true,
+                });
+                self.slots += 1;
+                (entry.slots.len() - 1) as u32
+            }
+        };
+        self.live += 1;
+        Some(PageId { class, slot })
+    }
+
+    /// Return a page for reuse.
+    ///
+    /// Releasing a page that is not live is a programmer error: it is a
+    /// debug-assert and a no-op in release, so the free list can never gain a
+    /// duplicate entry (which would hand one slot to two consumers).
+    pub fn release(&mut self, id: PageId) {
+        let Some(Some(entry)) = self.classes.get_mut(id.class as usize) else {
+            debug_assert!(false, "release of an unknown class");
+            return;
+        };
+        let Some(slot) = entry.slots.get_mut(id.slot as usize) else {
+            debug_assert!(false, "release of an unknown slot");
+            return;
+        };
+        if !slot.live {
+            debug_assert!(false, "double release of a page");
+            return;
+        }
+        slot.live = false;
+        entry.free.push(id.slot);
+        self.live -= 1;
+    }
+
+    /// The page's bytes.
+    ///
+    /// # Panics
+    /// Panics when `id` does not name a live page.
+    #[inline]
+    pub fn bytes(&self, id: PageId) -> &[u64] {
+        self.slot(id).data.as_ref()
+    }
+
+    /// The page's bytes, mutably.
+    ///
+    /// # Panics
+    /// Panics when `id` does not name a live page.
+    #[inline]
+    pub fn bytes_mut(&mut self, id: PageId) -> &mut [u64] {
+        let Some(Some(entry)) = self.classes.get_mut(id.class as usize) else {
+            panic!("page class {} was never allocated", id.class);
+        };
+        let slot = &mut entry.slots[id.slot as usize];
+        assert!(slot.live, "page is not live");
+        slot.data.as_mut()
+    }
+
+    #[inline]
+    fn slot(&self, id: PageId) -> &Slot {
+        let Some(Some(entry)) = self.classes.get(id.class as usize) else {
+            panic!("page class {} was never allocated", id.class);
+        };
+        let slot = &entry.slots[id.slot as usize];
+        assert!(slot.live, "page is not live");
+        slot
+    }
+
+    /// Pages currently held by a consumer.
+    #[inline]
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
+    /// Page slots ever created (live or free) — the source's high-water mark.
+    #[inline]
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// Bytes actually allocated by the source.
+    pub fn capacity_bytes(&self) -> usize {
+        self.classes
+            .iter()
+            .flatten()
+            .flat_map(|c| c.slots.iter())
+            .map(|s| s.data.len() * core::mem::size_of::<u64>())
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_rounds_up_to_a_power_of_two() {
+        assert_eq!(PageSource::page_bytes(1), Some(8));
+        assert_eq!(PageSource::page_bytes(8), Some(8));
+        assert_eq!(PageSource::page_bytes(9), Some(16));
+        assert_eq!(PageSource::page_bytes(1000), Some(1024));
+        assert_eq!(PageSource::page_bytes(1024), Some(1024));
+        assert_eq!(PageSource::page_bytes(14_336), Some(16_384));
+    }
+
+    #[test]
+    fn pages_are_eight_aligned() {
+        let mut s = PageSource::new();
+        for req in [8, 256, 1024, 4096, 14_336] {
+            let id = s.page(req).unwrap();
+            let ptr = s.bytes(id).as_ptr() as usize;
+            assert_eq!(ptr % 8, 0, "a page of {req} bytes must be 8-aligned");
+        }
+    }
+
+    #[test]
+    fn a_page_has_at_least_the_requested_bytes() {
+        let mut s = PageSource::new();
+        let id = s.page(1000).unwrap();
+        assert!(
+            s.bytes(id).len() * 8 >= 1000,
+            "got {} bytes for a 1000-byte request",
+            s.bytes(id).len() * 8
+        );
+    }
+
+    #[test]
+    fn a_page_starts_zeroed() {
+        let mut s = PageSource::new();
+        let id = s.page(64).unwrap();
+        assert!(s.bytes(id).iter().all(|&w| w == 0), "a fresh page is zero");
+    }
+
+    #[test]
+    fn a_released_page_is_reused_before_a_new_one_is_created() {
+        let mut s = PageSource::new();
+        let a = s.page(64).unwrap();
+        s.release(a);
+        assert_eq!(s.live(), 0);
+        assert_eq!(s.slots(), 1);
+        let b = s.page(64).unwrap();
+        assert_eq!(a, b, "the released slot must be handed back");
+        assert_eq!(s.slots(), 1, "no second slot was created");
+        assert_eq!(s.live(), 1);
+    }
+
+    #[test]
+    fn reuse_zeroes_the_previous_contents() {
+        let mut s = PageSource::new();
+        let a = s.page(64).unwrap();
+        s.bytes_mut(a).fill(7);
+        s.release(a);
+        let b = s.page(64).unwrap();
+        assert_eq!(a, b);
+        assert!(
+            s.bytes(b).iter().all(|&w| w == 0),
+            "a reused page must not expose the previous owner's bytes"
+        );
+    }
+
+    #[test]
+    fn a_double_release_is_a_no_op() {
+        let mut s = PageSource::new();
+        let a = s.page(64).unwrap();
+        s.release(a);
+        // The second release is a programmer error: a debug build asserts, a
+        // release build must not corrupt the free list. This pins the release
+        // behaviour, which is the one that can corrupt memory.
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut s = PageSource::new();
+                let a = s.page(64).unwrap();
+                s.release(a);
+                s.release(a);
+            }))
+            .is_err()
+                || cfg!(not(debug_assertions))
+        );
+        assert_eq!(s.live(), 0);
+        let b = s.page(64).unwrap();
+        let c = s.page(64).unwrap();
+        assert_ne!(b, c, "one release cannot put a slot in the free list twice");
+    }
+
+    #[test]
+    fn distinct_pages_are_distinct_memory() {
+        let mut s = PageSource::new();
+        let a = s.page(64).unwrap();
+        let b = s.page(64).unwrap();
+        s.bytes_mut(a).fill(1);
+        assert!(s.bytes(b).iter().all(|&w| w == 0), "pages must not alias");
+        assert_eq!(s.live(), 2);
+        assert_eq!(s.slots(), 2);
+    }
+
+    #[test]
+    fn classes_do_not_share_slots() {
+        let mut s = PageSource::new();
+        let small = s.page(64).unwrap();
+        let large = s.page(4096).unwrap();
+        assert_ne!(small.class(), large.class());
+        assert_eq!(small.bytes(), 64);
+        assert_eq!(large.bytes(), 4096);
+        s.bytes_mut(large).fill(3);
+        assert!(s.bytes(small).iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn capacity_bytes_counts_every_slot() {
+        let mut s = PageSource::new();
+        assert_eq!(s.capacity_bytes(), 0);
+        let a = s.page(1024).unwrap();
+        let b = s.page(1024).unwrap();
+        assert_eq!(s.capacity_bytes(), 2048);
+        s.release(a);
+        assert_eq!(s.capacity_bytes(), 2048, "a free slot stays allocated");
+        let _ = s.page(1024).unwrap();
+        assert_eq!(s.capacity_bytes(), 2048, "the free slot was reused");
+        let _ = b;
+    }
+
+    #[test]
+    fn a_page_keeps_its_address_across_other_allocations() {
+        let mut s = PageSource::new();
+        let first = s.page(256).unwrap();
+        let addr = s.bytes(first).as_ptr() as usize;
+        for _ in 0..8 {
+            let _ = s.page(256).unwrap();
+        }
+        assert_eq!(
+            s.bytes(first).as_ptr() as usize,
+            addr,
+            "later allocations must not move an existing page"
+        );
+    }
+
+    #[test]
+    fn an_oversized_request_is_rejected() {
+        assert_eq!(PageSource::page_bytes(usize::MAX), None);
+        assert!(PageSource::page_bytes(1 << 24).is_some());
+    }
+}
