@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use crate::builtin::{BlockBuiltin, BuiltinFactoryKind, MultichannelBlockBuiltin};
 use rill_core::buffer::FixedBuffer;
 use rill_core::math::Transcendental;
-use rill_core::memory::{BufferAllocator, RegionHandle};
+use rill_core::memory::BufferAllocator;
 use rill_core::traits::{Algorithm, ParamValue, ProcessError};
 
 use crate::arena::{Arena, BufferPool, Value};
