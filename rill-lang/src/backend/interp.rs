@@ -1727,7 +1727,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            world.buffers.with_data_mut(di as u32, |b| b[..n].fill(out));
+            world.buffers.with_data_mut(di, |b| b[..n].fill(out));
             world.value_regs[dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
     }
@@ -1769,7 +1769,7 @@ fn exec_value_from_rational<T: Transcendental, const BUF: usize>(
                     let Some(di) = take_buffer_page(ir, world) else {
                         return;
                     };
-                    world.buffers.with_data_mut(di as u32, |b| b[..n].fill(out));
+                    world.buffers.with_data_mut(di, |b| b[..n].fill(out));
                     world.value_regs[dst + base] = alloc_owned(ir, world, Value::Buffer(di));
                 }
                 // `Integer` has no `Fractional` instance (Haskell 2010 §6.4.4),
@@ -2905,7 +2905,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            world.buffers.with_data_mut(di as u32, |b| {
+            world.buffers.with_data_mut(di, |b| {
                 b[..n].copy_from_slice(&world.block_state[*slot][..n])
             });
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
@@ -2919,8 +2919,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let mut scratch = [T::ZERO; BUF];
             world
                 .buffers
-                .with_data(si as u32, |s| scratch[..n].copy_from_slice(&s[..n]));
-            world.buffers.with_data_mut(di as u32, |b| {
+                .with_data(si, |s| scratch[..n].copy_from_slice(&s[..n]));
+            world.buffers.with_data_mut(di, |b| {
                 apply_un_slice(*op, &scratch[..n], &mut b[..n]);
             });
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
@@ -2936,11 +2936,11 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let mut sb = [T::ZERO; BUF];
             world
                 .buffers
-                .with_data(ai as u32, |s| sa[..n].copy_from_slice(&s[..n]));
+                .with_data(ai, |s| sa[..n].copy_from_slice(&s[..n]));
             world
                 .buffers
-                .with_data(bi as u32, |s| sb[..n].copy_from_slice(&s[..n]));
-            world.buffers.with_data_mut(di as u32, |out| {
+                .with_data(bi, |s| sb[..n].copy_from_slice(&s[..n]));
+            world.buffers.with_data_mut(di, |out| {
                 apply_bin_slice(*op, &sa[..n], &sb[..n], &mut out[..n]);
             });
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
@@ -2954,10 +2954,10 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let mut scratch = [T::ZERO; BUF];
             world
                 .buffers
-                .with_data(si as u32, |s| scratch[..n].copy_from_slice(&s[..n]));
+                .with_data(si, |s| scratch[..n].copy_from_slice(&s[..n]));
             world
                 .buffers
-                .with_data_mut(di as u32, |b| b[..n].copy_from_slice(&scratch[..n]));
+                .with_data_mut(di, |b| b[..n].copy_from_slice(&scratch[..n]));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
         ValueInstr::ValueBufferFill { dst, src } => {
@@ -2988,13 +2988,13 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             };
             world
                 .buffers
-                .with_data_mut(di as u32, |b| b[..n].fill(T::from_f64(v)));
+                .with_data_mut(di, |b| b[..n].fill(T::from_f64(v)));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
         ValueInstr::ValueBufferStateWrite { slot, src } => {
             let n = world.block_len;
             let si = buffer_index(ir, world, *src, base);
-            world.buffers.with_data(si as u32, |s| {
+            world.buffers.with_data(si, |s| {
                 world.block_state_next[*slot][..n].copy_from_slice(&s[..n])
             });
         }
@@ -3011,7 +3011,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            world.buffers.with_data_mut(di as u32, |b| b[..n].fill(v));
+            world.buffers.with_data_mut(di, |b| b[..n].fill(v));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
     }
@@ -5081,7 +5081,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut scratch = [T::ZERO; BUF];
             world
                 .buffers
-                .with_data(si as u32, |s| scratch[..n].copy_from_slice(&s[..n]));
+                .with_data(si, |s| scratch[..n].copy_from_slice(&s[..n]));
             let mut elems = match world.arena.take_buf(n) {
                 Ok(b) => b,
                 Err(_) => {
@@ -7501,8 +7501,8 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
                     Some(&inp.as_flattened()[..n_in * n]),
                     &mut out_buf.as_flattened_mut()[..n_out * n],
                 );
-                for ch in 0..n_out {
-                    world.buffers.with_data_mut(dst_bufs[ch], |out| {
+                for (ch, page) in dst_bufs.iter().enumerate().take(n_out) {
+                    world.buffers.with_data_mut(*page, |out| {
                         let start = ch * n;
                         out[..n].copy_from_slice(&out_buf.as_flattened()[start..start + n]);
                     });

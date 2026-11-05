@@ -1064,7 +1064,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         let Some(Value::Buffer(idx)) = self.arena.get(r) else {
             return false;
         };
-        let id = *idx as u32;
+        let id = *idx;
         if id as usize >= self.buffers.capacity() {
             return false;
         }
