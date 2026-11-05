@@ -2114,9 +2114,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `do { stmt; stmt; expr }` — monadic sequencing, desugared here to nested
-    /// `bind e (fn x -> rest)` (Haskell `<-`), `let` statements to `Expr::Let`,
-    /// and bare statement expressions to `bind e (fn _ -> rest)`.
+    /// `do { stmt; stmt; expr }` — monadic sequencing.
+    ///
+    /// The block is kept as [`Expr::Do`](crate::ast::Expr::Do), NOT desugared to
+    /// a `bind` chain: a block's LENGTH must not become tree depth (OD-73), and
+    /// no pass may recognise the sugar by the name `bind`. Desugaring happens
+    /// once, in the desugaring pass.
     fn parse_do_block(&mut self) -> Result<Expr, CompileError> {
         let start = self.bump().span.start; // consume `do`
         let braced = self.peek().tok == Tok::LBrace;
@@ -2193,62 +2196,25 @@ impl<'a> Parser<'a> {
         if braced {
             self.eat(&Tok::RBrace)?;
         }
-        let mut rest = result.ok_or_else(|| self.error("do block must end with an expression"))?;
-        for s in stmts.iter().rev() {
-            match s {
-                DoStmt::Bind(x, e) => {
-                    let span = self.span_from(start);
-                    let lam = Expr::Lambda {
-                        params: vec![Param {
-                            name: x.clone(),
-                            span,
-                            bang: false,
-                        }],
-                        body: Box::new(rest),
-                        span,
-                    };
-                    rest = Expr::Apply {
-                        name: "bind".to_string(),
-                        args: vec![e.clone(), lam],
-                        span,
-                    };
-                }
-                DoStmt::Let(x, e) => {
-                    let span = self.span_from(start);
-                    rest = Expr::Let {
-                        defs: vec![Def::Eval {
-                            name: x.clone(),
-                            body: e.clone(),
-                            where_defs: vec![],
-                            sig: None,
-                            bang: false,
-                            wrote_params: false,
-                            span,
-                        }],
-                        body: Box::new(rest),
-                        span,
-                    };
-                }
-                DoStmt::Stmt(e) => {
-                    let span = self.span_from(start);
-                    let lam = Expr::Lambda {
-                        params: vec![Param {
-                            name: "_".to_string(),
-                            span,
-                            bang: false,
-                        }],
-                        body: Box::new(rest),
-                        span,
-                    };
-                    rest = Expr::Apply {
-                        name: "bind".to_string(),
-                        args: vec![e.clone(), lam],
-                        span,
-                    };
-                }
-            }
-        }
-        Ok(rest)
+        let result = result.ok_or_else(|| self.error("do block must end with an expression"))?;
+        // `do` stays a FIRST-CLASS node: the block's length must not become tree
+        // depth, and no pass may recognise a desugared `bind` by name. The
+        // statements are converted where the sugar lives (desugaring), which is
+        // also where a trampoline belongs.
+        let stmts = stmts
+            .into_iter()
+            .map(|s| match s {
+                DoStmt::Bind(n, e) => crate::ast::DoStmt::Bind(n, Box::new(e)),
+                DoStmt::Let(n, e) => crate::ast::DoStmt::Let(n, Box::new(e)),
+                DoStmt::Stmt(e) => crate::ast::DoStmt::Stmt(Box::new(e)),
+            })
+            .collect();
+        let _ = start;
+        Ok(crate::ast::Expr::Do {
+            stmts,
+            result: Box::new(result),
+            span: self.span_from(start),
+        })
     }
 
     /// Parse a `.field` or `.field := value` postfix after a leading record
@@ -3288,22 +3254,23 @@ mod tests {
         // Offside rule: a `do` block without braces — statements delimited by
         // the layout context's indentation column.
         let b = body("main = do\n    write (Just 1.0) stdout\n    return ()\n");
-        assert_eq!(
-            curry_head(&b).map(|(name, _)| name),
-            Some("bind"),
-            "expected the trailing statement to desugar to a `bind`, got {b:?}"
-        );
+        match &b {
+            Expr::Do { stmts, .. } => assert_eq!(stmts.len(), 1, "one statement: {b:?}"),
+            other => panic!("expected `do` to stay a first-class block, got {other:?}"),
+        }
     }
 
     #[test]
     fn parses_do_block_layout_bind_statement() {
         // `x <- e` in layout form (no `;`): the block's first statement binds.
         let b = body("main = do\n    x <- fromList list\n    toList x\n");
-        assert_eq!(
-            curry_head(&b).map(|(name, _)| name),
-            Some("bind"),
-            "expected `bind`, got {b:?}"
-        );
+        match &b {
+            Expr::Do { stmts, .. } => match stmts.as_slice() {
+                [crate::ast::DoStmt::Bind(name, _)] => assert_eq!(name, "x"),
+                other => panic!("expected one `x <- e` binding, got {other:?}"),
+            },
+            other => panic!("expected a `do` block, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3360,10 +3327,9 @@ mod tests {
             Def::Eval { body, .. } => body,
             other => panic!("expected an eval def, got {other:?}"),
         };
-        assert_eq!(
-            curry_head(body).map(|(name, _)| name),
-            Some("bind"),
-            "expected the do body to desugar to a `bind`, got {body:?}"
+        assert!(
+            matches!(body, Expr::Do { .. }),
+            "expected the do body to stay a first-class block, got {body:?}"
         );
     }
 
@@ -3376,18 +3342,17 @@ mod tests {
             panic!("expected Match, got {b:?}");
         };
         assert_eq!(arms.len(), 2);
-        // A multi-statement `do` desugars to a `bind` chain; a single-statement
-        // block is just its result expression.
-        assert_eq!(
-            curry_head(&arms[0].guards[0].1).map(|(name, _)| name),
-            Some("bind"),
-            "expected the first arm body to desugar to a `bind`, got {:?}",
+        // Both arm bodies are `do` blocks, kept first-class.
+        assert!(
+            matches!(&arms[0].guards[0].1, Expr::Do { .. }),
+            "expected a `do` block, got {:?}",
             arms[0].guards[0].1
         );
-        assert!(matches!(
-            &arms[1].guards[0].1,
-            Expr::Apply { name, .. } if name == "return"
-        ));
+        assert!(
+            matches!(&arms[1].guards[0].1, Expr::Do { .. }),
+            "expected a `do` block, got {:?}",
+            arms[1].guards[0].1
+        );
     }
 
     #[test]

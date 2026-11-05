@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{Def, Equation, Expr, MatchArm, Param, Pattern, Program, TypeExpr};
+use crate::ast::{Def, DoStmt, Equation, Expr, MatchArm, Param, Pattern, Program, TypeExpr};
 use crate::error::{CompileError, Span};
 
 /// Rewrite every equation-surface construct in `program` into the core AST.
@@ -585,6 +585,69 @@ fn is_unconditional(equation: &Equation) -> bool {
 /// equation surfaces.
 fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
     Ok(match e {
+        // `do` is eliminated HERE and only here: the block becomes the `bind`
+        // chain the rest of the pipeline understands. This is the pass that owns
+        // the sugar, so it is also the pass where the chain may be built
+        // ITERATIVELY — a block's length must not become tree depth (OD-73).
+        //
+        // The statements are desugared one at a time (each recursing only into
+        // its OWN expression, never into the continuation) and the chain is
+        // assembled in a loop.
+        Expr::Do {
+            stmts,
+            result,
+            span,
+        } => {
+            let mut tail = desugar_expr(*result)?;
+            // Rebuild right-to-left: the LAST statement's continuation is the
+            // block's result, so iterating in reverse assembles the chain without
+            // recursion.
+            for stmt in stmts.into_iter().rev() {
+                let lam_param;
+                let action = match stmt {
+                    DoStmt::Bind(name, e) => {
+                        lam_param = name;
+                        desugar_expr(*e)?
+                    }
+                    DoStmt::Stmt(e) => {
+                        lam_param = "_".to_string();
+                        desugar_expr(*e)?
+                    }
+                    DoStmt::Let(name, e) => {
+                        // `let x = e` scopes over the REST of the block: wrap it.
+                        tail = Expr::Let {
+                            defs: vec![Def::Eval {
+                                name,
+                                body: desugar_expr(*e)?,
+                                where_defs: vec![],
+                                sig: None,
+                                bang: false,
+                                wrote_params: false,
+                                span,
+                            }],
+                            body: Box::new(tail),
+                            span,
+                        };
+                        continue;
+                    }
+                };
+                let lam = Expr::Lambda {
+                    params: vec![Param {
+                        name: lam_param,
+                        span,
+                        bang: false,
+                    }],
+                    body: Box::new(tail),
+                    span,
+                };
+                tail = Expr::ApplyExpr {
+                    callee: Box::new(Expr::Ref("bind".to_string(), span)),
+                    args: vec![action, lam],
+                    span,
+                };
+            }
+            tail
+        }
         Expr::Let { defs, body, span } => Expr::Let {
             defs: desugar_defs(defs)?,
             body: Box::new(desugar_expr(*body)?),

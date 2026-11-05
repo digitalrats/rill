@@ -144,6 +144,23 @@ pub struct MatchArm {
     pub span: Span,
 }
 
+/// One statement of a `do` block.
+///
+/// `do` is a FIRST-CLASS source form (Haskell 2010 §3.14), not a parser-private
+/// shorthand: the block's shape is what the passes must iterate. Keeping it as a
+/// node means no pass has to recognise a desugared `bind` BY NAME — the sugar is
+/// eliminated where the sugar lives.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum DoStmt {
+    /// `x <- e` — a monadic bind: `x` is bound for the rest of the block.
+    Bind(String, Box<Expr>),
+    /// `let x = e` — an inline binding for the rest of the block.
+    Let(String, Box<Expr>),
+    /// `e` — a bare statement whose value the bind discards.
+    Stmt(Box<Expr>),
+}
+
 /// A rill-lang expression node.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -333,6 +350,21 @@ pub enum Expr {
     /// `parser::curry_expr`), which is also how the PRELUDE text itself gets
     /// its nodes. That is the only place the reserved spellings appear as
     /// strings.
+    /// A `do { … }` block (Haskell 2010 §3.14): a FLAT sequence of statements
+    /// plus the block's final expression.
+    ///
+    /// This is a first-class form rather than a desugaring to `bind` chains: a
+    /// block's length must not become tree depth, and no pass may depend on the
+    /// name `bind`. The passes iterate `stmts` and recurse only into each
+    /// statement's own expression, so `do` costs O(1) stack in its LENGTH.
+    Do {
+        /// The block's statements, in source order.
+        stmts: Vec<DoStmt>,
+        /// The block's result expression.
+        result: Box<Expr>,
+        /// Full span of the block.
+        span: Span,
+    },
     Kernel {
         /// Which kernel is applied.
         kernel: Kernel,
@@ -483,6 +515,7 @@ impl Expr {
             | Expr::Str(_, s)
             | Expr::Ref(_, s)
             | Expr::Neg(_, s) => *s,
+            Expr::Do { span, .. } => *span,
             Expr::Apply { span, .. }
             | Expr::ApplyExpr { span, .. }
             | Expr::Kernel { span, .. }

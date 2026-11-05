@@ -5491,10 +5491,17 @@ impl<'a> Lowerer<'a> {
         expected: Option<&ValueTy>,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        let (arg_tes, _ret_te) = crate::types::infer::sig_func_parts(
-            def.sig()
-                .expect("a constrained definition carries a signature"),
-        );
+        // The SIGNATURE comes from the registry, not from the AST node: a user
+        // definition may SHADOW the Prelude's constrained one (`gcd a b =
+        // (99 :: Integer)` is legal, H2010 Prelude §6.4.2 treats `gcd` as an
+        // ordinary binding), and the registry is keyed by NAME while the AST
+        // node is the user's — which carries no signature of its own. Reading
+        // the signature off the node panicked here for exactly that program.
+        let sig = def
+            .sig()
+            .or_else(|| self.env.constrained_defs.get(name))
+            .expect("a constrained definition carries a signature in the registry");
+        let (arg_tes, _ret_te) = crate::types::infer::sig_func_parts(sig);
         // The parameters and the list they are peeled from come from the AST:
         // `Def::Eval` already carries them as its body's leading λ-nest.
         let (def_params, unpeeled_body) = crate::types::infer::effective_def_params(def);
@@ -5583,10 +5590,15 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
         let env = self.env;
-        let (arg_tes, ret_te) = crate::types::infer::sig_func_parts(
-            def.sig()
-                .expect("a constrained definition carries a signature"),
-        );
+        // The signature comes from the REGISTRY (keyed by name), because a user
+        // definition may SHADOW the Prelude's constrained one and carries no
+        // signature of its own: `gcd a b = (99 :: Integer)` is legal (H2010
+        // Prelude §6.4.2 makes `gcd` an ordinary binding) and used to panic here.
+        let sig = def
+            .sig()
+            .or_else(|| env.constrained_defs.get(name))
+            .expect("a constrained definition carries a signature in the registry");
+        let (arg_tes, ret_te) = crate::types::infer::sig_func_parts(sig);
         // The definition's parameters, peeled from its body's leading λ-nest on
         // demand (there is no stored copy — see `TypeEnv::constrained_defs`).
         let (def_params, unpeeled_body) = crate::types::infer::effective_def_params(def);
@@ -8016,6 +8028,21 @@ impl<'a> Lowerer<'a> {
         seen: &mut HashSet<String>,
     ) {
         match e {
+            // `do` is eliminated by desugaring and cannot reach lowering. The
+            // arm walks the block's parts anyway so a stray one cannot silently
+            // drop the names inside it.
+            Expr::Do { stmts, result, .. } => {
+                for st in stmts {
+                    match st {
+                        crate::ast::DoStmt::Bind(_, x)
+                        | crate::ast::DoStmt::Let(_, x)
+                        | crate::ast::DoStmt::Stmt(x) => {
+                            self.free_vars_impl(x, bound, out, seen);
+                        }
+                    }
+                }
+                self.free_vars_impl(result, bound, out, seen);
+            }
             Expr::Ref(name, _) => {
                 // A name bound by an ENCLOSING value scope (a λ-parameter of the
                 // definition being compiled, or a capture of the fragment we are
@@ -9694,6 +9721,12 @@ impl<'a> Lowerer<'a> {
 
     fn lower(&mut self, e: &Expr, args: &[usize]) -> Result<Vec<usize>, CompileError> {
         match e {
+            // `do` is eliminated by desugaring; it cannot reach lowering.
+            Expr::Do { span, .. } => {
+                return Err(CompileError::Unsupported(format!(
+                    "`do` must be desugared before lowering ({span:?})"
+                )));
+            }
             Expr::IntegerLit(v, _) => {
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueBufferConst {
@@ -10611,6 +10644,30 @@ fn method_param_name(fresh: usize, index: usize) -> String {
 /// `Apply`) must be renamed in callee position too.
 fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
     match e {
+        // `do` is eliminated by desugaring; renaming a stray one keeps its shape
+        // rather than dropping it.
+        Expr::Do {
+            stmts,
+            result,
+            span,
+        } => Expr::Do {
+            stmts: stmts
+                .iter()
+                .map(|st| match st {
+                    crate::ast::DoStmt::Bind(n, x) => {
+                        crate::ast::DoStmt::Bind(n.clone(), Box::new(rename_bound(x, renames)))
+                    }
+                    crate::ast::DoStmt::Let(n, x) => {
+                        crate::ast::DoStmt::Let(n.clone(), Box::new(rename_bound(x, renames)))
+                    }
+                    crate::ast::DoStmt::Stmt(x) => {
+                        crate::ast::DoStmt::Stmt(Box::new(rename_bound(x, renames)))
+                    }
+                })
+                .collect(),
+            result: Box::new(rename_bound(result, renames)),
+            span: *span,
+        },
         Expr::Ref(name, span) => match renames.get(name) {
             Some(fresh) => Expr::Ref(fresh.clone(), *span),
             None => e.clone(),

@@ -1476,6 +1476,18 @@ fn collect_static_calls(
     out: &mut Vec<(String, String)>,
 ) {
     match e {
+        // `do` is desugared away; a stray one is walked so its calls still count.
+        Expr::Do { stmts, result, .. } => {
+            for st in stmts {
+                let x = match st {
+                    crate::ast::DoStmt::Bind(_, x)
+                    | crate::ast::DoStmt::Let(_, x)
+                    | crate::ast::DoStmt::Stmt(x) => x,
+                };
+                collect_static_calls(x, src, bound, nodes, out);
+            }
+            collect_static_calls(result, src, bound, nodes, out);
+        }
         Expr::Apply { name, args, .. } => {
             if !bound.contains(name) && nodes.contains(name) {
                 out.push((src.to_string(), name.clone()));
@@ -3405,11 +3417,65 @@ fn cyclic_in_call_graph(nodes: &HashSet<String>, edges: &[(String, String)]) -> 
 /// lowering, which reads the entry's scheme from `def_schemes`), but it does
 /// not influence inference. All other behaviour is identical to
 /// [`infer_program_with`].
+/// Whether `program` still carries a SURFACE form that inference cannot see.
+///
+/// Only `do` today: it is a first-class AST node that the desugaring pass
+/// eliminates before any core pass runs.
+fn program_has_surface_sugar(program: &Program) -> bool {
+    fn expr_has_do(e: &Expr) -> bool {
+        match e {
+            Expr::Do { .. } => true,
+            Expr::Apply { args, .. } | Expr::ApplyExpr { args, .. } => args.iter().any(expr_has_do),
+            Expr::Neg(inner, _) => expr_has_do(inner),
+            Expr::Annot { expr, .. } => expr_has_do(expr),
+            Expr::Let { defs, body, .. } => defs.iter().any(|d| def_has_do(d)) || expr_has_do(body),
+            Expr::Record(fields, _) | Expr::MapLit(fields, _) => {
+                fields.iter().any(|(_, v)| expr_has_do(v))
+            }
+            Expr::FieldProject { record, .. } => expr_has_do(record),
+            Expr::FieldUpdate { record, value, .. } => expr_has_do(record) || expr_has_do(value),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                expr_has_do(scrutinee)
+                    || arms
+                        .iter()
+                        .any(|a| a.guards.iter().any(|(_, body)| expr_has_do(body)))
+            }
+            Expr::If {
+                cond, then, els, ..
+            } => expr_has_do(cond) || expr_has_do(then) || expr_has_do(els),
+            Expr::Lambda { body, .. } => expr_has_do(body),
+            Expr::ListLit(elems, _) => elems.iter().any(expr_has_do),
+            Expr::ActorParam { default, .. } => default.as_ref().is_some_and(|d| expr_has_do(d)),
+            _ => false,
+        }
+    }
+    fn def_has_do(d: &Def) -> bool {
+        match d {
+            Def::Eval {
+                body, where_defs, ..
+            } => expr_has_do(body) || where_defs.iter().any(def_has_do),
+            _ => false,
+        }
+    }
+    program.defs.iter().any(def_has_do)
+}
+
 pub fn infer_program_with_entry(
     program: &Program,
     mode: Mode,
     entry: &str,
 ) -> Result<TypedProgram, CompileError> {
+    // Inference requires the CORE AST: `do` is a surface form the desugaring
+    // pass eliminates. A caller that hands over a raw parse would otherwise have
+    // to know that ordering rule, so the invariant is enforced HERE instead:
+    // if the program still carries surface sugar, desugar a copy first.
+    if program_has_surface_sugar(program) {
+        let mut lowered = program.clone();
+        crate::desugar::desugar_program(&mut lowered)?;
+        return infer_program_with_entry(&lowered, mode, entry);
+    }
     // Build the type environment in two phases so declaration ORDER does not
     // matter. Phase 1 registers the pure name-mapping declarations (synonyms,
     // newtypes, typeclasses, instances); phase 2 resolves data-type
@@ -3478,6 +3544,10 @@ pub fn infer_program_with_entry(
         // The PRELUDE is compiler-owned: its signatures were validated at
         // load (`register_prelude`), so the user-facing §4.1.3 context check
         // must not run over its bodies.
+        // The Prelude is ordinary code: it passes the same §4.1.3 context check
+        // as user code (measured: removing this flag changed no test). The flag
+        // stays only because the Prelude is typed on its own pass, outside an
+        // instance body.
         pc.in_instance_body = true;
         infer_def_group(&mut pc, &env.prelude_defs)?;
         prelude_ctx = Some(pc);
@@ -5862,6 +5932,14 @@ fn infer_expr_expected(
     // expression inside it lost its `span -> type` entry).
     let span = e.span();
     let ty = match e {
+        // `do` never reaches this pass: the desugaring pass eliminates it. The
+        // arm is unreachable-by-construction and says so rather than silently
+        // treating a block as something else.
+        Expr::Do { span, .. } => {
+            return Err(CompileError::Unsupported(format!(
+                "`do` must be desugared before inference ({span:?})"
+            )));
+        }
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
         Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::Void)),

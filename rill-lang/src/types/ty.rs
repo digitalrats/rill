@@ -757,12 +757,30 @@ pub struct TypeEnv {
     /// methods (these are ordinary functions, not instance-dispatched): a
     /// `forall`-bound argument makes the callee's application rank-N.
     pub builtin_sigs: HashMap<String, crate::ast::TypeExpr>,
-    /// Ordinary function definitions declared by the prelude (the Buffer-arrow
-    /// combinators `seq`/`par`/`split`/`merge` over Buffer arrows). Unlike
-    /// typeclasses/instances/foreign decls, these are plain `Def::Eval`s — they
-    /// must be visible to inference as top-level definitions, so
-    /// [`infer_program_with`](crate::types::infer::infer_program_with) threads
-    /// them into the program's defs before typing.
+    /// Ordinary function definitions declared by the prelude (`gcd`,
+    /// `fromIntegral`, the array surface, …). Unlike
+    /// typeclasses/instances/foreign decls, these are plain `Def::Eval`s, so
+    /// they are visible to inference as top-level definitions.
+    ///
+    /// **They are kept apart from the user's defs only to apply the shadowing
+    /// rule** ([`crate::types::infer::merge_prelude_defs`]): a user definition of
+    /// the same name replaces the Prelude's.
+    ///
+    /// **Measured**: the Prelude is ORDINARY code — it passes the same §4.1.3
+    /// context check as user code, and removing its privilege changed no test.
+    /// So the separation buys nothing a `compiler_owned` flag on `Def` would not
+    /// buy, and it costs:
+    /// - a second `Ctx` (a full field-by-field copy) to type the Prelude on its
+    ///   own pass;
+    /// - a shadowing rule that applies to `program.defs` but NOT to the
+    ///   name-keyed registries (`constrained_defs`, `foreign_sigs`,
+    ///   `instances`), which are filled from BOTH sources;
+    /// - a real defect: a user `gcd a b = 99` shadows the Prelude `gcd` in the
+    ///   def list while `constrained_defs` keeps the Prelude signature, so
+    ///   lowering read a signature off a node that carries none and panicked.
+    ///
+    /// Merging the two lists into one, with `compiler_owned` on the `Def`, would
+    /// delete all three costs and fix that defect at its source.
     pub prelude_defs: Vec<crate::ast::Def>,
     /// Class-constrained definitions (`mk :: Ix i => …`), keyed by name.
     ///
@@ -4290,6 +4308,19 @@ impl TypeEnv {
     /// expression (`e :: T`, `let …`, lambdas, `case` arms).
     fn validate_body_type_names(&self, e: &Expr, tyvars: &[String]) -> Result<(), CompileError> {
         match e {
+            // `do` is desugared away; a stray one is validated so its
+            // annotations are still checked.
+            Expr::Do { stmts, result, .. } => {
+                for st in stmts {
+                    let x = match st {
+                        crate::ast::DoStmt::Bind(_, x)
+                        | crate::ast::DoStmt::Let(_, x)
+                        | crate::ast::DoStmt::Stmt(x) => x,
+                    };
+                    self.validate_body_type_names(x, tyvars)?;
+                }
+                self.validate_body_type_names(result, tyvars)
+            }
             Expr::Annot { expr, ty, span } => {
                 self.validate_type_expr(ty, tyvars, *span)?;
                 self.validate_body_type_names(expr, tyvars)

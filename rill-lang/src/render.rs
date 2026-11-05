@@ -468,6 +468,14 @@ fn render_type_into(t: &TypeExpr, buf: &mut String, spelling: Spelling) {
 
 fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), CompileError> {
     match expr {
+        // `do` never reaches this pass: the desugaring pass eliminates it. The
+        // arm is unreachable-by-construction and says so rather than silently
+        // treating a block as something else.
+        Expr::Do { span, .. } => {
+            return Err(CompileError::Unsupported(
+                "`do` must be desugared before this pass".to_string(),
+            ));
+        }
         Expr::IntegerLit(v, _) => {
             write!(buf, "{v}").ok();
             Ok(())
