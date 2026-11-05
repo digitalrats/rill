@@ -1382,7 +1382,8 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
             }
             collect_let_decls(body, out);
         }
-        Expr::Apply { args, .. } | Expr::ApplyExpr { args, .. } => {
+        Expr::Apply { callee, args, .. } => {
+            collect_let_decls(callee, out);
             for a in args {
                 collect_let_decls(a, out);
             }
@@ -1488,15 +1489,15 @@ fn collect_static_calls(
             }
             collect_static_calls(result, src, bound, nodes, out);
         }
-        Expr::Apply { name, args, .. } => {
-            if !bound.contains(name) && nodes.contains(name) {
-                out.push((src.to_string(), name.clone()));
+        Expr::Apply { callee, args, .. } => {
+            // Only a NAMED callee is a call edge; an expression callee (a
+            // projection, a lambda) calls into the graph through whichever
+            // name its own subtree mentions, which the walk below records.
+            if let Expr::Ref(name, _) = callee.as_ref() {
+                if !bound.contains(name) && nodes.contains(name) {
+                    out.push((src.to_string(), name.clone()));
+                }
             }
-            for a in args {
-                collect_static_calls(a, src, bound, nodes, out);
-            }
-        }
-        Expr::ApplyExpr { callee, args, .. } => {
             collect_static_calls(callee, src, bound, nodes, out);
             for a in args {
                 collect_static_calls(a, src, bound, nodes, out);
@@ -3427,7 +3428,7 @@ fn program_has_surface_sugar(program: &Program) -> bool {
     fn expr_has_do(e: &Expr) -> bool {
         match e {
             Expr::Do { .. } => true,
-            Expr::Apply { args, .. } | Expr::ApplyExpr { args, .. } => args.iter().any(expr_has_do),
+            Expr::Apply { callee, args, .. } => expr_has_do(callee) || args.iter().any(expr_has_do),
             Expr::Neg(inner, _) => expr_has_do(inner),
             Expr::Annot { expr, .. } => expr_has_do(expr),
             Expr::Let { decls, body, .. } => decls.iter().any(decl_has_do) || expr_has_do(body),
@@ -4510,8 +4511,8 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Ref(name, _) => {
             out.insert(name.to_string());
         }
-        Expr::Apply { name, args, .. } => {
-            out.insert(name.to_string());
+        Expr::Apply { callee, args, .. } => {
+            collect_ref_names(callee, out);
             for a in args {
                 collect_ref_names(a, out);
             }
@@ -4527,12 +4528,7 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
                 collect_ref_names(a, out);
             }
         }
-        Expr::ApplyExpr { callee, args, .. } => {
-            collect_ref_names(callee, out);
-            for a in args {
-                collect_ref_names(a, out);
-            }
-        }
+
         Expr::Neg(inner, _) => collect_ref_names(inner, out),
         Expr::If {
             cond, then, els, ..
@@ -5332,6 +5328,21 @@ fn resolved_param_tys(ctx: &Ctx, params: &[Param]) -> Vec<ValueTy> {
 /// dictionary) can rely on the pairing. A constraint whose variable the
 /// substitution solved to a concrete type is dropped: it needs no dictionary
 /// because it is already determined.
+/// Nest a parameter list into a CURRIED `Thunk` chain: `[a, b] -> r` becomes
+/// `Thunk([a], [Thunk([b], [r])])`.
+///
+/// This is the type half of currying. The value half is `lower_fragment`
+/// compiling one parameter per fragment, and `emit_call` applying one argument
+/// per call; all three must agree, or a call site applies an argument the
+/// fragment never binds.
+fn curry_thunk(param_tys: &[ValueTy], ret: ValueTy) -> ValueTy {
+    let mut ty = ret;
+    for p in param_tys.iter().rev() {
+        ty = ValueTy::Thunk(vec![p.clone()], vec![ty]);
+    }
+    ty
+}
+
 fn decl_scheme(
     ctx: &mut Ctx,
     decl: &Decl,
@@ -5360,8 +5371,9 @@ fn decl_scheme(
         body_ty.ty.vty.clone()
     } else if body_ty.sig_params.len() == lam_count {
         // Signature-driven scheme: the body was typed against these exact
-        // argument types, so call sites and lowering agree.
-        ValueTy::Thunk(body_ty.sig_params.clone(), vec![body_ty.ty.vty.clone()])
+        // argument types, so call sites and lowering agree. CURRIED for the same
+        // reason as the recovered branch below.
+        curry_thunk(&body_ty.sig_params, body_ty.ty.vty.clone())
     } else if body_ty.lambda_param_tys.len() == lam_count {
         // Recovered parameter types: the types the body was actually checked
         // against (`x + 1.0` → `x : Double`, `p.x` → `p : Point`, an
@@ -5369,13 +5381,16 @@ fn decl_scheme(
         // than the scalar `Double` fallback — keeps an unannotated definition's
         // polymorphism and gives the call-site argument check the real
         // parameter types.
-        ValueTy::Thunk(
-            body_ty.lambda_param_tys.clone(),
-            vec![body_ty.ty.vty.clone()],
-        )
+        //
+        // CURRIED, one level per parameter: `f x y = e` IS `\x -> \y -> e`
+        // (Haskell 2010 §4.4.3.1), and the fragments are compiled that way too
+        // (one argument per call). A FLAT `Thunk([a, b], r)` claims an n-ary
+        // function the execution system does not have, so a call site would
+        // apply both arguments in one dispatch and the second would be lost.
+        curry_thunk(&body_ty.lambda_param_tys, body_ty.ty.vty.clone())
     } else {
         let param_tys: Vec<ValueTy> = (0..lam_count).map(|_| ValueTy::Double).collect();
-        ValueTy::Thunk(param_tys, vec![body_ty.ty.vty.clone()])
+        curry_thunk(&param_tys, body_ty.ty.vty.clone())
     };
     Ok((vty, Vec::new()))
 }
@@ -5990,10 +6005,15 @@ fn infer_expr_expected(
             unify_value(&inner.vty, &ann, &mut ctx.subst, *span)?;
             Ok(ArrowTy::value(ctx.subst.resolve_value(&ann)))
         }
-        Expr::Apply { name, args, span } => infer_apply_expected(ctx, name, args, *span, expected),
-        Expr::ApplyExpr { callee, args, span } => {
-            infer_apply_expr(ctx, callee, args, *span, expected)
-        }
+        Expr::Apply { callee, args, span } => match callee.as_ref() {
+            // A named callee keeps the name-dispatched rule (builtin signature,
+            // class method, user scheme, kernel fallback).
+            Expr::Ref(name, _) => infer_apply_expected(ctx, name, args, *span, expected),
+            // Any other callee (a projection, a lambda, an application result)
+            // has no name to dispatch on: infer the callee as a function value
+            // and apply its type.
+            _ => infer_apply_expr(ctx, callee, args, *span, expected),
+        },
         // A Prelude-internal kernel, bound at parse time. Its typing rule lives
         // in [`infer_kernel`], shared with the name-based fallback, so this node
         // and a hand-built application of the same kernel cannot disagree.
@@ -7449,13 +7469,63 @@ fn infer_apply_expected(
 
 /// Flatten a curried application chain rooted at a bare `Ref` name into
 /// `(name, [args…])`. `f a b` parses as
-/// `ApplyExpr(ApplyExpr(Ref f, [a]), [b])`; this returns `("f", [a, b])`.
+/// `Apply(Apply(Ref f, [a]), [b])`; this returns `("f", [a, b])`.
 /// Returns `None` when the chain root is not a bare reference, or a node in the
 /// chain applies other than exactly one argument.
+/// Apply a RESULT value of type `head_ty` to `surplus` arguments, one at a time
+/// (Haskell 2010 §4.3.3), returning the final `ArrowTy`.
+///
+/// Used when a method application has more arguments than the method's arity:
+/// the declared application produces `head_ty`, and the remaining arguments are
+/// ordinary applications of THAT value. Each step unifies one argument against
+/// the current function type's parameter and moves to its result.
+fn infer_chain_over(
+    ctx: &mut Ctx,
+    _head: &Expr,
+    head_ty: &ValueTy,
+    surplus: &[Expr],
+    span: Span,
+    expected: Option<ValueTy>,
+) -> Result<ArrowTy, CompileError> {
+    let mut cur = ctx.subst.resolve_value(head_ty);
+    for arg in surplus {
+        let (args, rets) = match &cur {
+            ValueTy::Thunk(..) => crate::types::infer::flatten_thunk(&cur),
+            // The method's result is NOT a function, so applying more arguments
+            // to it is the over-application the arity rule reports — the same
+            // judgement, made after the declared arguments were consumed.
+            other => {
+                return Err(CompileError::Type {
+                    msg: format!("the method's result is not a function: `{other:?}`"),
+                    span,
+                })
+            }
+        };
+        let Some(param) = args.first().cloned() else {
+            return Err(CompileError::Type {
+                msg: "over-applied value has no parameter".into(),
+                span,
+            });
+        };
+        let at = infer_expr_expected(ctx, arg, Some(param.clone()))?;
+        unify_value(&at.vty, &param, &mut ctx.subst, span)?;
+        cur = ctx
+            .subst
+            .resolve_value(&rets.first().cloned().unwrap_or(ValueTy::Double));
+        // More than one argument left: the result must still be callable, which
+        // the loop's own head check enforces on the next iteration.
+    }
+    let final_ty = ctx.subst.resolve_value(&cur);
+    if let Some(exp) = expected {
+        unify_value(&final_ty, &exp, &mut ctx.subst, span)?;
+    }
+    Ok(ArrowTy::value(ctx.subst.resolve_value(&final_ty)))
+}
+
 fn uncurry_name_chain(e: &Expr) -> Option<(String, Vec<&Expr>)> {
     match e {
         Expr::Ref(name, _) => Some((name.clone(), Vec::new())),
-        Expr::ApplyExpr { callee, args, .. } if args.len() == 1 => {
+        Expr::Apply { callee, args, .. } if args.len() == 1 => {
             let (name, mut chain) = uncurry_name_chain(callee)?;
             chain.push(&args[0]);
             Some((name, chain))
@@ -7476,16 +7546,51 @@ fn infer_apply_expr(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    // Un-curry a chain rooted at a bare name (`ApplyExpr(ApplyExpr(Ref f, [a]), [b])`
+    // Un-curry a chain rooted at a bare name (`Apply(Apply(Ref f, [a]), [b])`
     // from the parser's currying pass) back to the name-based form so the
     // name-dispatched arms (FFI builtins, collection ops, typeclass methods,
     // definitions) see the full argument list. A callee that is not a bare
     // reference (a lambda, a field projection, a nested application of another
     // expression) keeps the generic runtime-application path below.
+    //
     if let Some((name, chain_args)) = uncurry_name_chain(callee) {
         let mut all: Vec<&Expr> = chain_args;
         all.extend(args.iter());
         let owned: Vec<Expr> = all.into_iter().cloned().collect();
+        // A METHOD is applied to its DECLARED arguments, and a SURPLUS applies
+        // to the RESULT: `(unwrap k) 3.0` is `(unwrap k)` then `3.0` (Haskell
+        // 2010 §4.3.3, `f a b` = `(f a) b`). Un-currying the chain above merges
+        // the two, which would ask a 1-argument method for 2 — so a method's
+        // call is split here: type the declared application, then apply its
+        // result type to the rest.
+        if let Some(class_name) = ctx.env.class_of_method(&name) {
+            let arity = ctx
+                .env
+                .typeclasses
+                .get(&class_name)
+                .and_then(|info| info.methods.iter().find(|(m, _)| m == &name))
+                .map(|(_, sig)| sig.arg_count());
+            if let Some(arity) = arity {
+                if arity > 0 && owned.len() > arity {
+                    let head_args: Vec<Expr> = owned[..arity].to_vec();
+                    let surplus: Vec<Expr> = owned[arity..].to_vec();
+                    let head_ty = infer_apply_impl(ctx, &name, &head_args, span, None)?;
+                    // The surplus applies to the method's RESULT — but only when
+                    // that result IS a function. When it is not, this is genuine
+                    // over-application and the shared arity rule must report it
+                    // with the method's declared arity (a pinned message), so
+                    // fall through to `infer_apply_impl` below instead of
+                    // inventing a different error.
+                    let head_vty = ctx.subst.resolve_value(&head_ty.vty);
+                    if matches!(head_vty, ValueTy::Thunk(..)) {
+                        let head_expr = Expr::Ref(name.clone(), span);
+                        return infer_chain_over(
+                            ctx, &head_expr, &head_vty, &surplus, span, expected,
+                        );
+                    }
+                }
+            }
+        }
         return infer_apply_impl(ctx, &name, &owned, span, expected);
     }
     // Thread the call's expected result type into the callee as a `Func`
@@ -11243,12 +11348,32 @@ mod tests {
             scheme_args("inc x :: Int -> Int = x + 1;\nmain = 0.0;"),
             vec![ValueTy::Int]
         );
-        // Multiple parameters: the parser curries them away, so the scheme used
-        // to carry no signature types at all.
-        assert_eq!(
-            scheme_args("f a b :: Int -> Int -> Int = a + b;\nmain = 0.0;"),
-            vec![ValueTy::Int, ValueTy::Int]
-        );
+        // Multiple parameters: the scheme is CURRIED (one level per parameter),
+        // matching the fragments — `f a b` IS `f a -> b` (Haskell 2010 §4.4.3.1)
+        // and the execution system applies one argument per call. The flat list
+        // this assertion used to demand described an n-ary function the runtime
+        // does not have.
+        let scheme_ty = |src: &str| {
+            let toks = crate::lexer::tokenize(src).unwrap();
+            let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
+            let tp = infer_program(&prog, prog.mode).unwrap();
+            match &tp.decl_schemes["f"].ty.vty {
+                ValueTy::Thunk(args, rets) => (args.clone(), rets.clone()),
+                other => panic!("expected a function scheme, got {other:?}"),
+            }
+        };
+        let (args, rets) = scheme_ty("f a b :: Int -> Int -> Int = a + b;\nmain = 0.0;");
+        assert_eq!(args, vec![ValueTy::Int], "outer level takes ONE parameter");
+        match rets.as_slice() {
+            [ValueTy::Thunk(inner_args, _)] => {
+                assert_eq!(
+                    inner_args,
+                    &vec![ValueTy::Int],
+                    "inner level takes the second"
+                )
+            }
+            other => panic!("expected a nested Thunk, got {other:?}"),
+        }
     }
 
     #[test]

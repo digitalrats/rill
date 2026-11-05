@@ -544,14 +544,37 @@ fn starray_op_arity(op: ValueEffectOp) -> usize {
 /// argument list. Returns `None` when the callee is not a name chain (a field
 /// projection, a lambda, an application of a function value), which must stay
 /// on the opaque call path.
+/// A structural fingerprint of a fragment, for interning.
+///
+/// `FragmentIr` holds `f64` immediates, so it is `PartialEq` but not `Hash`/
+/// `Eq`. This is `DefaultHasher` over the `Debug` rendering, which visits every
+/// field in declaration order — the SAME shape `PartialEq` compares. It is only a
+/// bucket selector: [`Lowerer::intern_fragment`] still confirms with `==`, so a
+/// collision costs a comparison, never a wrong merge.
+fn fragment_fingerprint(frag: &FragmentIr) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{frag:?}").hash(&mut h);
+    h.finish()
+}
+
+/// Flatten a curried application chain rooted at a bare `Ref` into
+/// `(name, [args…])`. With ONE application node the chain is uniform: a `Ref`
+/// callee names the head, anything else keeps the call opaque (`None`).
 fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
     match e {
         Expr::Ref(name, _) => Some((name.clone(), Vec::new())),
-        Expr::ApplyExpr { callee, args, .. } => {
-            let (name, mut acc) = uncurry_apply_chain(callee)?;
-            acc.extend(args.iter().cloned());
-            Some((name, acc))
-        }
+        Expr::Apply { callee, args, .. } => match callee.as_ref() {
+            Expr::Ref(name, _) => {
+                let mut acc = args.clone();
+                Some((name.clone(), std::mem::take(&mut acc)))
+            }
+            _ => {
+                let (name, mut acc) = uncurry_apply_chain(callee)?;
+                acc.extend(args.iter().cloned());
+                Some((name, acc))
+            }
+        },
         _ => None,
     }
 }
@@ -713,17 +736,26 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
 struct Lowerer<'a> {
     decls: HashMap<String, Decl>,
     cafs: &'a HashSet<String>,
-    /// Lowered registers of each lifted CAF, keyed by `(name, call-site args)`.
-    /// Task 5 threads the caller's signal args into a value-CAF's body (a
-    /// signal-lambda macro), so the lowered body is SITE-DEPENDENT: two sites
-    /// applying the same CAF to different wires must each lower with their own
-    /// wire. Genuine signal CAFs (empty signal-ins) never consume the threaded
-    /// args, so identical-args sites share the entry; distinct-arg sites get
-    /// separate (still correct) copies.
-    caf_cache: HashMap<(String, Vec<usize>), Vec<usize>>,
-    caf_lifting: HashSet<String>,
+    /// Interned fragments: body -> the id it was compiled to.
+    ///
+    /// The same body compiled twice is ONE function, called from both sites.
+    /// Without this, a program with N statements of the same shape compiled N
+    /// identical fragments — measured: 4 `write` statements produced 55
+    /// fragments of which only 34 were distinct, with the three largest groups
+    /// repeated 9, 9 and 6 times. Ten user libraries of the same shape would
+    /// grow the fragment table linearly in the number of *call sites*, which is
+    /// exactly the failure the human described ("ten libraries and the stack is
+    /// gone again").
+    ///
+    /// Keyed on a STRUCTURAL FINGERPRINT: `FragmentIr` contains `f64`
+    /// immediates, so it cannot be `Hash`/`Eq`, but its `Debug` rendering is a
+    /// total structural encoding (`PartialEq` on the type is derived from the
+    /// same fields). A collision would merge two different bodies, so the map
+    /// stores the id and the CALLER's fragment is compared with `==` before it
+    /// is accepted — the fingerprint only narrows the search, `PartialEq`
+    /// decides.
+    fragment_intern: HashMap<u64, Vec<u32>>,
     block_state_slots: usize,
-    locals: Vec<HashMap<String, Vec<usize>>>,
     builtins: Vec<BuiltinInstance>,
     params: Vec<ParamDef>,
     param_names: HashMap<String, usize>,
@@ -1165,7 +1197,51 @@ impl<'a> Lowerer<'a> {
     /// lazy `ValueCallLazy` (a thunk) in complete mode. The lazy form is what
     /// makes recursion and infinite structures productive — the call suspends
     /// instead of running.
+    /// Apply `callee_reg` to `args`, ONE ARGUMENT PER CALL.
+    ///
+    /// The execution system applies one argument at a time (`apply_callable`
+    /// takes `callee` and `arg`), and a fragment is compiled to take exactly one
+    /// (§5 of the currying note in `lower_fragment`). So `f a b` becomes
+    /// `((f a) b)`: the first application yields a closure, and the next
+    /// application consumes it. Emitting one instruction with an argument VECTOR
+    /// would ask the runtime for an n-ary call it cannot make — and, with the
+    /// fragments now curried, it would also bind fewer arguments than registers
+    /// were reserved for.
     fn emit_call(&mut self, dst: usize, callee_reg: usize, args: Vec<usize>) {
+        let mut arg_iter = args.into_iter();
+        let Some(first) = arg_iter.next() else {
+            // A niladic call is a call with no arguments: one instruction, the
+            // fragment takes none.
+            self.emit_call_one(dst, callee_reg, Vec::new());
+            return;
+        };
+        let mut cur_slot = callee_reg;
+        let mut cur_arg = first;
+        let mut staged: Option<usize> = None;
+        let rest: Vec<usize> = arg_iter.collect();
+        if rest.is_empty() {
+            self.emit_call_one(dst, cur_slot, vec![cur_arg]);
+            return;
+        }
+        // Intermediate applications land in fresh registers; the LAST one lands
+        // in `dst`, so no result register is wasted.
+        let n = rest.len();
+        for (i, next) in rest.into_iter().enumerate() {
+            let out = if i + 1 == n {
+                dst
+            } else {
+                let r = self.fresh_value_reg();
+                staged = Some(r);
+                r
+            };
+            self.emit_call_one(out, cur_slot, vec![cur_arg]);
+            cur_slot = out;
+            cur_arg = next;
+        }
+        let _ = staged;
+    }
+
+    fn emit_call_one(&mut self, dst: usize, callee_reg: usize, args: Vec<usize>) {
         if self.policy.lazy_calls {
             self.emit_value(ValueInstr::ValueCallLazy {
                 dst,
@@ -1704,6 +1780,115 @@ impl<'a> Lowerer<'a> {
     /// `zipWith … (tail fibs)` would force `tail fibs` eagerly while `fibs` is
     /// still Forcing, yielding bottom. In strict mode there are no thunks, so
     /// `e` lowers eagerly as usual.
+    /// Apply a callee EXPRESSION (`(k.unKleisli) x`, `(\y -> y) 1.0`) to
+    /// arguments: the general closure-application path.
+    ///
+    /// A name-based callee never reaches here — the caller checks
+    /// [`Expr::callee_ref_name`] first and hands the named case to the
+    /// name-dispatched arms. This is the ONE place an application whose callee
+    /// is not a name is compiled, which is the point of the single-node merge:
+    /// the old code had a whole second arm whose guards drifted from the named
+    /// arm's.
+    fn lower_apply_value(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&ValueTy>,
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        if std::env::var("PAV").is_ok() {
+            eprintln!(
+                "PAV lower_apply_value callee={:?} nargs={} expected={expected:?}",
+                format!("{callee:?}").chars().take(40).collect::<String>(),
+                args.len()
+            );
+        }
+        // Thread the call's expected result type into the callee as a `Func`
+        // signature so a result-directed method chain in callee position
+        // (`(compose …).unKleisli` in a `Just`-matched scrutinee) resolves its
+        // monad from the concrete result type before the callee is lowered.
+        //
+        // The ARGUMENT types are the arguments' OWN static types, not fresh
+        // variables: a lambda callee has no declared parameters, so its
+        // parameter type can only come from the argument applied to it. Fresh
+        // variables here left `\arr -> arrayAccum arr …` with `arr : Var`, which
+        // defaulted to `Double` and made `arrayAccum` reject a `Double` where an
+        // `Array` was required.
+        let callee_expected: Option<ValueTy> = expected.map(|exp| {
+            let arg_tys: Vec<ValueTy> = args
+                .iter()
+                .map(|a| {
+                    // A failed probe is not a reason to invent a type; fall back
+                    // to a fresh variable, which is what the caller had before
+                    // and which the body's own demands can still solve.
+                    {
+                        let probed = self.peek_value_ty(a);
+                        if std::env::var("PQ9").is_ok() {
+                            eprintln!("PQ9 arg probe = {probed:?}");
+                        }
+                        probed
+                    }
+                    .unwrap_or_else(|| {
+                        let v = self.next_tyvar;
+                        self.next_tyvar += 1;
+                        ValueTy::Var(v)
+                    })
+                })
+                .collect();
+            ValueTy::Thunk(arg_tys, vec![exp.clone()])
+        });
+        let (cr, cty) = match &callee_expected {
+            Some(ce) => self.lower_value_expected(callee, Some(ce))?,
+            None => self.lower_value(callee)?,
+        };
+        let (arg_tys, ret_tys) = flatten_value_thunk(&cty);
+        // Inference enforces exact arity (infer_apply_expr); this guard is
+        // defensive/unreachable via compilation.
+        if args.len() > arg_tys.len() {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "expression expects {} argument(s), got {}",
+                    arg_tys.len(),
+                    args.len()
+                ),
+                span,
+            });
+        }
+        let mut arg_regs = Vec::with_capacity(args.len());
+        for a in args {
+            let (ar, _) = self.lower_value(a)?;
+            arg_regs.push(ar);
+        }
+        let ret_ty = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
+        // A closure value is a curried NEST of single-argument thunks
+        // (`\a -> \b -> …`), so the arguments are applied one at a time:
+        // `f a b` becomes `(f a) b`. A partial application leaves the leftover
+        // closure value in place.
+        if is_curried_thunk(&cty) {
+            let mut cur = cr;
+            for ar in &arg_regs {
+                let callee = {
+                    let forced = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueForce {
+                        dst: forced,
+                        src: cur,
+                    });
+                    forced
+                };
+                let dst = self.fresh_value_reg();
+                self.emit_call(dst, callee, vec![*ar]);
+                cur = dst;
+            }
+            if args.len() < arg_tys.len() {
+                return Ok((cur, nest_value_thunk(&arg_tys[args.len()..], vec![ret_ty])));
+            }
+            return Ok((cur, ret_ty));
+        }
+        let dst = self.fresh_value_reg();
+        self.emit_call(dst, cr, arg_regs);
+        Ok((dst, ret_ty))
+    }
+
     fn lower_lazy_arg(&mut self, e: &Expr) -> Result<usize, CompileError> {
         self.lower_lazy_arg_expected(e, None)
     }
@@ -2423,10 +2608,59 @@ impl<'a> Lowerer<'a> {
                 }
             },
             Expr::Apply {
-                name,
+                callee: callee_expr,
                 args: call_args,
                 span,
             } => {
+                // Re-associate a curried chain (`((f a) b)`, what the parser
+                // emits) into ONE application of the head name, so the
+                // name-dispatched arms below (builtins, constructors, FFI, user
+                // decls, IO primitives) see the full argument list.
+                //
+                // Flattening is LOCAL to this arm: it rebinds the name and the
+                // argument list this arm then dispatches on. Re-lowering a
+                // synthetic node instead would leave the position behind, which
+                // turned a partial FFI arrow in a top-level Buffer position into
+                // a value error.
+                //
+                let (name, call_args): (String, Vec<Expr>) = match uncurry_apply_chain(e) {
+                    Some((name, all_args)) => (name, all_args),
+                    None => match callee_expr.as_ref().callee_ref_name() {
+                        Some(name) => (name.to_string(), call_args.to_vec()),
+                        None => {
+                            return self.lower_apply_value(callee_expr, call_args, expected, *span)
+                        }
+                    },
+                };
+                // A METHOD is applied to its DECLARED arguments, and a SURPLUS
+                // applies to the RESULT: `(unwrap k) 3.0` is `(unwrap k)` then
+                // `3.0`. Haskell 2010 §4.3.3's `f a b` = `(f a) b` says exactly
+                // this, and the parser's currying pass emits it as such — but the
+                // chain is flattened above (a method with arity > 1 NEEDS that,
+                // or `bind mx f` would look like a partial application), so the
+                // surplus is split back off HERE, once, for every method arm.
+                let method_arity = self.env.class_of_method(&name).and_then(|c| {
+                    self.env
+                        .typeclasses
+                        .get(&c)
+                        .and_then(|info| info.methods.iter().find(|(m, _)| m == &name))
+                        .map(|(_, sig)| sig.sig_arg_count())
+                });
+                if let Some(arity) = method_arity {
+                    if call_args.len() > arity && arity > 0 {
+                        let head = Expr::apply(name.clone(), call_args[..arity].to_vec(), *span);
+                        let (mut reg, ty) = self.lower_value_expected(&head, expected)?;
+                        for extra in &call_args[arity..] {
+                            let ar = self.lower_lazy_arg(extra)?;
+                            let dst = self.fresh_value_reg();
+                            self.emit_call(dst, reg, vec![ar]);
+                            reg = dst;
+                        }
+                        return Ok((reg, ty));
+                    }
+                }
+                let name = name.as_str();
+                let call_args = &call_args[..];
                 // A reserved kernel spelling that reached THIS path — only a
                 // hand-built AST can (the parser binds the node). Typing and
                 // lowering agree by construction because both route through the
@@ -2569,7 +2803,7 @@ impl<'a> Lowerer<'a> {
                 // closure wrapped in the `ST s a` record (the `unST` field).
                 // `runST` supplies the region's state token; `Monad (ST s)`'s
                 // `bind` threads the successor token between effects.
-                if let Some(op) = match name.as_str() {
+                if let Some(op) = match name {
                     "newSTRef" => Some(ValueEffectOp::NewStRef),
                     "readSTRef" => Some(ValueEffectOp::ReadStRef),
                     "writeSTRef" => Some(ValueEffectOp::WriteStRef),
@@ -2656,7 +2890,7 @@ impl<'a> Lowerer<'a> {
                 // so it can never be reached. The reservation is deliberately
                 // consistent across both passes — no silent disagreement about
                 // which `getBounds` a call means.
-                if let Some(op) = match name.as_str() {
+                if let Some(op) = match name {
                     "newArrayFlat" => Some(ValueEffectOp::NewArrayFlat),
                     "newArrayFromListFlat" => Some(ValueEffectOp::NewArrayFromListFlat),
                     "readArrayFlat" => Some(ValueEffectOp::ReadArrayFlat),
@@ -2675,7 +2909,7 @@ impl<'a> Lowerer<'a> {
                 // (the interpreter's `exec_stream_effect`): `fromList` allocates
                 // a memory input stream, `toList` drains one, `write` pushes (or
                 // closes with `Nothing`) into an output stream such as `stdout`.
-                if let Some(op) = match name.as_str() {
+                if let Some(op) = match name {
                     "fromList" => Some(ValueEffectOp::StreamFromList),
                     "toList" => Some(ValueEffectOp::StreamToList),
                     "write" => Some(ValueEffectOp::StreamWrite),
@@ -2746,7 +2980,7 @@ impl<'a> Lowerer<'a> {
                 // token by the interpreter. `makeInputStream`/
                 // `makeOutputStream` additionally capture the program's closure
                 // operand in that effect closure's env; the handler applies it.
-                if let Some(op) = match name.as_str() {
+                if let Some(op) = match name {
                     "read" => Some(ValueEffectOp::StreamRead),
                     "atEnd" => Some(ValueEffectOp::StreamAtEnd),
                     "unread" => Some(ValueEffectOp::StreamUnread),
@@ -2880,7 +3114,7 @@ impl<'a> Lowerer<'a> {
                 // `Floating` class plus `Floating` kernels whose execution
                 // dispatches on the operand, at which point this arm is deleted —
                 // exactly what `abs` did here. Owner: the `Floating`-class stage.
-                if let Some(op) = match name.as_str() {
+                if let Some(op) = match name {
                     "sin" => Some(UnOp::Sin),
                     "cos" => Some(UnOp::Cos),
                     "tan" => Some(UnOp::Tan),
@@ -2910,7 +3144,7 @@ impl<'a> Lowerer<'a> {
                 }
                 // Binary math over buffers (`min i1 0.5`, `atan2 b a`): a
                 // Buffer-typed operand makes the op element-wise over buffers.
-                if let Some(op) = match name.as_str() {
+                if let Some(op) = match name {
                     "min" => Some(BinArith::Min),
                     "max" => Some(BinArith::Max),
                     "atan2" => Some(BinArith::Atan2),
@@ -3172,9 +3406,9 @@ impl<'a> Lowerer<'a> {
                             // head-arg-aware dispatch sees `Pair Int Int` rather
                             // than a bare `Pair`.
                             let ret = match rec_args {
-                                Some(a) if !a.is_empty() => ValueTy::Con(name.clone(), a),
+                                Some(a) if !a.is_empty() => ValueTy::Con(name.to_string(), a),
                                 _ => ValueTy::Con(
-                                    name.clone(),
+                                    name.to_string(),
                                     record_args_from_fields(&fields, &field_tys),
                                 ),
                             };
@@ -3308,6 +3542,12 @@ impl<'a> Lowerer<'a> {
                                         crate::types::infer::ClassVarSubst::Ty(t) => t,
                                         _ => self.env.vty_of_name(&key).unwrap_or(ValueTy::Double),
                                     });
+                            if std::env::var("QY").is_ok() {
+                                eprintln!(
+                                    "QY {class_name}.{name} expected={expected:?} recorded_ok={}",
+                                    recorded.is_some()
+                                );
+                            }
                             let exp = match expected.cloned().or(recorded) {
                                 Some(t) => t,
                                 None => {
@@ -3488,11 +3728,7 @@ impl<'a> Lowerer<'a> {
                                     for l in &lambdas {
                                         args.push(Expr::Ref(l.clone(), *span));
                                     }
-                                    let mut expr = Expr::Apply {
-                                        name: name.to_string(),
-                                        args,
-                                        span: *span,
-                                    };
+                                    let mut expr = Expr::apply(name.to_string(), args, *span);
                                     for l in lambdas.iter().rev() {
                                         expr = Expr::Lambda {
                                             params: vec![Param {
@@ -3835,16 +4071,26 @@ impl<'a> Lowerer<'a> {
                                 });
                             }
                         };
-                        if params.len() != call_args.len() {
+                        // A method is applied to its DECLARED arguments; any
+                        // surplus applies to the RESULT (`(unwrap k) 3.0` is
+                        // `(unwrap k)` then `3.0` — Haskell 2010 §4.3.3's
+                        // `f a b` = `(f a) b`). The parser's currying pass emits
+                        // exactly that chain, but a flattening step upstream can
+                        // hand this arm both arguments at once, so the split is
+                        // made here rather than reported as a wrong arity.
+                        let (method_args, surplus): (&[Expr], &[Expr]) =
+                            call_args.split_at(call_args.len().min(params.len()));
+                        if params.len() != method_args.len() {
                             return Err(CompileError::Type {
                                 msg: format!(
                                     "method `{name}` of `{class_name}` expects {} argument(s), got {}",
                                     params.len(),
-                                    call_args.len()
+                                    method_args.len()
                                 ),
                                 span: *span,
                             });
                         }
+                        let call_args = method_args;
                         // Phase 2: lower the remaining args with their signature
                         // param type as expected, then bind all params.
                         let mut param_tys = crate::types::infer::signature_param_tys_conv(
@@ -3951,7 +4197,21 @@ impl<'a> Lowerer<'a> {
                         self.value_locals.pop();
                         self.value_local_ctors.pop();
                         self.method_lifting.remove(&key);
-                        return res;
+                        let (reg, ty) = res?;
+                        // Surplus arguments apply to the method's RESULT, one
+                        // call per argument — the same rule the ordinary
+                        // application path uses.
+                        if surplus.is_empty() {
+                            return Ok((reg, ty));
+                        }
+                        let mut cur = reg;
+                        for a in surplus {
+                            let ar = self.lower_lazy_arg(a)?;
+                            let dst = self.fresh_value_reg();
+                            self.emit_call(dst, cur, vec![ar]);
+                            cur = dst;
+                        }
+                        return Ok((cur, ty));
                     }
                 }
                 // Foreign (FFI) application: `onepole 200.0 0.7 i1` — an ordinary
@@ -3961,7 +4221,7 @@ impl<'a> Lowerer<'a> {
                 // constant → `BuiltinInstance.params`, a `?name`/param ref →
                 // `param_bindings` (pushed via `set_param` before `process`).
                 // The `Algorithm` stays a pure function over its baked params.
-                if let Some(fsig) = self.env.foreign_sigs.get(name.as_str()).cloned() {
+                if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
                     if let Some(sig) =
                         crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig)
                     {
@@ -4083,7 +4343,7 @@ impl<'a> Lowerer<'a> {
                         }
                         let instance = self.builtins.len();
                         self.builtins.push(BuiltinInstance {
-                            name: name.clone(),
+                            name: name.to_string(),
                             params: param_values,
                             kind: crate::builtin::BuiltinKind::Block,
                             signal_ins: signal_srcs.len() + missing_signals,
@@ -4136,6 +4396,12 @@ impl<'a> Lowerer<'a> {
                 // than the signature is partial application: the result is a
                 // curry closure that captures the function and the applied
                 // args, re-applying them with the remaining args on call.
+                if std::env::var("QZ").is_ok() {
+                    eprintln!(
+                        "QZ call name={name} argc={} expected={expected:?}",
+                        call_args.len()
+                    );
+                }
                 let callee_res = self.lower_value_ref(name, *span);
                 let (callee_reg, callee_ty) = callee_res?;
                 match &callee_ty {
@@ -4240,7 +4506,13 @@ impl<'a> Lowerer<'a> {
                             });
                             let remaining_arg_tys: Vec<ValueTy> =
                                 arg_tys[call_args.len()..].to_vec();
-                            return Ok((dst, ValueTy::Thunk(remaining_arg_tys, vec![ret_ty])));
+                            // CURRIED leftover: the rest of the parameters stay
+                            // one level each, matching how the fragments were
+                            // compiled and how the scheme is now nested. A flat
+                            // `Thunk([b, c], r)` would claim an n-ary function the
+                            // runtime does not have, and the next application
+                            // would consume only the first of them.
+                            return Ok((dst, nest_value_thunk(&remaining_arg_tys, vec![ret_ty])));
                         }
                         let dst = self.fresh_value_reg();
                         self.emit_call(dst, callee_reg, arg_regs);
@@ -4263,84 +4535,6 @@ impl<'a> Lowerer<'a> {
                         Ok((dst, ValueTy::Double))
                     }
                 }
-            }
-            Expr::ApplyExpr { callee, args, span } => {
-                // Re-associate a name-based curried chain into a single Apply so
-                // the name-dispatched arms below (collection ops, constructors,
-                // FFI, user decls, IO primitives) see the full argument list.
-                if let Some((name, mut all_args)) = uncurry_apply_chain(callee) {
-                    all_args.extend(args.iter().cloned());
-                    let apply = Expr::Apply {
-                        name,
-                        args: all_args,
-                        span: *span,
-                    };
-                    return self.lower_value_expected(&apply, expected);
-                }
-                // Thread the call's expected result type into the callee as a
-                // `Func` signature so a result-directed method chain in callee
-                // position (`(compose …).unKleisli` in a `Just`-matched
-                // scrutinee) resolves its monad from the concrete result type
-                // before the callee is lowered.
-                let callee_expected: Option<ValueTy> = expected.map(|exp| {
-                    let fresh_args: Vec<ValueTy> = (0..args.len())
-                        .map(|_| {
-                            let v = self.next_tyvar;
-                            self.next_tyvar += 1;
-                            ValueTy::Var(v)
-                        })
-                        .collect();
-                    ValueTy::Thunk(fresh_args, vec![exp.clone()])
-                });
-                let (cr, cty) = match &callee_expected {
-                    Some(ce) => self.lower_value_expected(callee, Some(ce))?,
-                    None => self.lower_value(callee)?,
-                };
-                let (arg_tys, ret_tys) = flatten_value_thunk(&cty);
-                // Inference enforces exact arity (infer_apply_expr); this guard is defensive/unreachable via compilation.
-                if args.len() > arg_tys.len() {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "expression expects {} argument(s), got {}",
-                            arg_tys.len(),
-                            args.len()
-                        ),
-                        span: *span,
-                    });
-                }
-                let mut arg_regs = Vec::with_capacity(args.len());
-                for a in args {
-                    let (ar, _) = self.lower_value(a)?;
-                    arg_regs.push(ar);
-                }
-                let ret_ty = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
-                // A closure value is a curried NEST of single-argument thunks
-                // (`\a -> \b -> …`), so the arguments are applied one at a time:
-                // `f a b` becomes `(f a) b`. A partial application leaves the
-                // leftover closure value in place.
-                if is_curried_thunk(&cty) {
-                    let mut cur = cr;
-                    for ar in &arg_regs {
-                        let callee = {
-                            let forced = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueForce {
-                                dst: forced,
-                                src: cur,
-                            });
-                            forced
-                        };
-                        let dst = self.fresh_value_reg();
-                        self.emit_call(dst, callee, vec![*ar]);
-                        cur = dst;
-                    }
-                    if args.len() < arg_tys.len() {
-                        return Ok((cur, nest_value_thunk(&arg_tys[args.len()..], vec![ret_ty])));
-                    }
-                    return Ok((cur, ret_ty));
-                }
-                let dst = self.fresh_value_reg();
-                self.emit_call(dst, cr, arg_regs);
-                Ok((dst, ret_ty))
             }
             Expr::Neg(inner, _span) => {
                 // Negative literal / unary minus in value position. A numeric
@@ -4438,6 +4632,60 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::Lambda { params, body, span } => {
+                // CURRyING, at the layer that owns the shape: `\x y -> e` IS
+                // `\x -> \y -> e` (Haskell 2010 §4.4.3.1), and the execution
+                // system only ever applies ONE argument (`apply_callable` takes
+                // `callee` and `arg`). Compiling an n-parameter lambda as one
+                // n-ary fragment therefore materialized an arity the runtime does
+                // not have — measured: `f x y` produced fragments with
+                // `value_ins = 2`.
+                //
+                // Rewriting the NODE (not the fragment constructor) keeps every
+                // existing one-argument path intact: the outer lambda is compiled
+                // by the ordinary code below, and its body is the next lambda,
+                // which lowers as a closure over the first parameter.
+                if params.len() > 1 {
+                    // The FULL parameter type list must survive the rewrite: the
+                    // recursion re-enters this arm for each level, and each level
+                    // consumes ONE type (`pending_param_tys`). Handing the list
+                    // over explicitly keeps the levels aligned with the types —
+                    // without it `tail` received its SECOND parameter's type
+                    // (`tail expects a List, got Some(Double)`).
+                    let saved_pending = self.pending_param_tys.take();
+                    let mut all_tys: Vec<ValueTy> = match &saved_pending {
+                        Some(p) if p.len() >= params.len() => p.clone(),
+                        _ => match &expected {
+                            Some(ValueTy::Thunk(es, _)) if es.len() == params.len() => es.clone(),
+                            _ => vec![ValueTy::Double; params.len()],
+                        },
+                    };
+                    let first_ty = all_tys.remove(0);
+                    self.pending_param_tys = Some(all_tys);
+                    let inner = Expr::Lambda {
+                        params: params[1..].to_vec(),
+                        body: body.clone(),
+                        span: *span,
+                    };
+                    let outer = Expr::Lambda {
+                        params: vec![params[0].clone()],
+                        body: Box::new(inner),
+                        span: *span,
+                    };
+                    // The OUTER level gets `[first_ty]`; the remaining types are
+                    // already in `pending_param_tys` for the nested call.
+                    let outer_expected = ValueTy::Thunk(
+                        vec![first_ty],
+                        vec![expected.cloned().unwrap_or_else(|| {
+                            ValueTy::Thunk(
+                                params[1..].iter().map(|_| ValueTy::Double).collect(),
+                                vec![ValueTy::Double],
+                            )
+                        })],
+                    );
+                    let out = self.lower_value_expected(&outer, Some(&outer_expected));
+                    self.pending_param_tys = saved_pending;
+                    return out;
+                }
                 // A lambda literal lowers to a FragmentIr (compiled once, shared
                 // across every closure it creates) plus a by-value snapshot of
                 // its free variables in an env Record. The closure references
@@ -4498,7 +4746,13 @@ impl<'a> Lowerer<'a> {
                     env: env_reg,
                     fragment: fragment_id,
                 });
-                Ok((dst, ValueTy::Thunk(param_tys, vec![ret_ty])))
+                // CURRIED result type: the fragment takes ONE argument (that is
+                // the only arity the execution system applies), so an n-parameter
+                // lambda's VALUE type is a nest of one-argument thunks. A flat
+                // `Thunk(param_tys, ret)` here made the call site see an n-ary
+                // function and apply every argument in one dispatch, losing all
+                // but the first.
+                Ok((dst, nest_value_thunk(&param_tys, vec![ret_ty])))
             }
             Expr::Void(_) => {
                 let dst = self.fresh_value_reg();
@@ -5212,11 +5466,7 @@ impl<'a> Lowerer<'a> {
         let names: Vec<String> = (call_args.len()..arity).map(|i| format!("$p{i}")).collect();
         let mut args = call_args.to_vec();
         args.extend(names.iter().map(|p| Expr::Ref(p.clone(), span)));
-        let mut lam = Expr::Apply {
-            name: name.to_string(),
-            args,
-            span,
-        };
+        let mut lam = Expr::apply(name.to_string(), args, span);
         for p in names.into_iter().rev() {
             lam = Expr::Lambda {
                 params: vec![Param {
@@ -5281,11 +5531,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut args = under;
         args.extend(call_args.iter().cloned());
-        let inlined = Expr::Apply {
-            name: self.under_applied_method_name(name)?,
-            args,
-            span,
-        };
+        let inlined = Expr::apply(self.under_applied_method_name(name)?, args, span);
         Some(self.lower_value_expected(&inlined, expected))
     }
 
@@ -5306,12 +5552,11 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let body = decl.body();
-        let Expr::Apply {
-            name: callee, args, ..
-        } = body
-        else {
+        let Expr::Apply { callee, args, .. } = body else {
             return None;
         };
+        // Only a NAMED callee can be a class method.
+        let callee = callee.as_ref().callee_ref_name()?;
         let class_name = self.env.class_of_method(callee)?;
         let class_info = self.env.typeclasses.get(&class_name)?;
         if class_info.arity == 0 {
@@ -5333,7 +5578,7 @@ impl<'a> Lowerer<'a> {
             return None;
         };
         match body {
-            Expr::Apply { name: callee, .. } => Some(callee.clone()),
+            Expr::Apply { callee, .. } => Some(callee.as_ref().callee_ref_name()?.to_string()),
             _ => None,
         }
     }
@@ -5514,7 +5759,7 @@ impl<'a> Lowerer<'a> {
         // parameter type. Expanding the body in place (what the arity rejection
         // used to force) is what made every such definition a compile error.
         if decl_params.is_empty() && !arg_tes.is_empty() {
-            let applied = Expr::ApplyExpr {
+            let applied = Expr::Apply {
                 callee: Box::new(unpeeled_body.clone()),
                 args: call_args.to_vec(),
                 span,
@@ -6428,11 +6673,7 @@ impl<'a> Lowerer<'a> {
             let lhs = Expr::Ref(a.clone(), span);
             let rhs = Expr::Ref(b.clone(), span);
             // Rebuild the operator call the kernel understands.
-            let call = Expr::Apply {
-                name: name.to_string(),
-                args: vec![lhs, rhs],
-                span,
-            };
+            let call = Expr::apply(name.to_string(), vec![lhs, rhs], span);
             let lam = Expr::Lambda {
                 params: vec![Param {
                     name: a,
@@ -7415,11 +7656,7 @@ impl<'a> Lowerer<'a> {
         let b = "$op_b".to_string();
         let lhs = Expr::Ref(a.clone(), span);
         let rhs = Expr::Ref(b.clone(), span);
-        let arith = Expr::Apply {
-            name: op.to_string(),
-            args: vec![lhs, rhs],
-            span,
-        };
+        let arith = Expr::apply(op.to_string(), vec![lhs, rhs], span);
         let inner = Expr::Lambda {
             params: vec![Param {
                 name: b,
@@ -7594,11 +7831,11 @@ impl<'a> Lowerer<'a> {
             // arity, partial application and dispatch already live there. The
             // `$`-prefixed parameters cannot collide with a source identifier.
             let names: Vec<String> = (0..payload.len()).map(|i| format!("$ctor_p{i}")).collect();
-            let construct = Expr::Apply {
-                name: name.to_string(),
-                args: names.iter().map(|p| Expr::Ref(p.clone(), span)).collect(),
+            let construct = Expr::apply(
+                name.to_string(),
+                names.iter().map(|p| Expr::Ref(p.clone(), span)).collect(),
                 span,
-            };
+            );
             let mut lam = construct;
             for p in names.into_iter().rev() {
                 lam = Expr::Lambda {
@@ -7793,7 +8030,12 @@ impl<'a> Lowerer<'a> {
                 // makes `f 2` at `Integer -> Integer` an `Integer` constant in
                 // the fragment slot instead of a `Double` one.
                 let arg_tys = self.closure_param_tys(name, decl_params.len());
-                Ok((dst, ValueTy::Thunk(arg_tys, vec![ret_ty])))
+                // CURRIED: a declaration's value type is a nest of one-argument
+                // thunks, matching the fragments it compiles to. A flat
+                // `Thunk(args, ret)` is the illegal state this change removes:
+                // it makes the call site apply several arguments in one dispatch,
+                // which the runtime cannot do.
+                Ok((dst, nest_value_thunk(&arg_tys, vec![ret_ty])))
             }
             _ => Err(CompileError::Type {
                 msg: format!("`{name}` is not a value expression in v1"),
@@ -8091,19 +8333,13 @@ impl<'a> Lowerer<'a> {
             // contribute a capture.
             Expr::Annot { expr, .. } => self.free_vars_impl(expr, bound, out, seen),
             Expr::Neg(inner, _) => self.free_vars_impl(inner, bound, out, seen),
-            Expr::Apply { name, args, .. } => {
-                self.note_callee_name(name, bound, out, seen);
-                for a in args {
-                    self.free_vars_impl(a, bound, out, seen);
-                }
-            }
-            Expr::ApplyExpr { callee, args, .. } => {
-                // After the currying pass a name-based application is a
-                // right-nested chain of single-argument `ApplyExpr` nodes, so
-                // the innermost CALLEE must be resolved exactly like
-                // `Expr::Apply`'s name. Walking it as an ordinary expression
-                // would capture `cons` from `cons n (list)` and fail the env
-                // snapshot with "unknown `cons` in value lowering".
+            Expr::Apply { callee, args, .. } => {
+                // After the currying pass an application is a right-nested
+                // chain of single-argument `Apply` nodes, so the innermost
+                // CALLEE name must be resolved as a builtin/definition rather
+                // than captured. Walking it as an ordinary expression captured
+                // `cons` from `cons n (list)` and failed the env snapshot with
+                // "unknown `cons` in value lowering".
                 match uncurry_apply_chain(callee) {
                     Some((name, mut inner)) => {
                         self.note_callee_name(&name, bound, out, seen);
@@ -8221,6 +8457,29 @@ impl<'a> Lowerer<'a> {
     /// `capture_index` is the name's position in `free` (the env Record field
     /// order, bound by `run_call` as temp-frame cells).
     #[allow(clippy::too_many_arguments)]
+    /// Intern `frag`, returning the id of an identical existing fragment or
+    /// pushing it and returning the new id.
+    ///
+    /// This is the "reuse fragments" half of the inlining policy: bounding what
+    /// the reducer substitutes stops one body from being COPIED into many call
+    /// sites; interning stops the same (uncopied) body from being COMPILED many
+    /// times. Both are needed — ten libraries that each call a shared helper
+    /// exercise them separately.
+    fn intern_fragment(&mut self, frag: FragmentIr) -> u32 {
+        let key = fragment_fingerprint(&frag);
+        if let Some(candidates) = self.fragment_intern.get(&key) {
+            for &id in candidates {
+                if self.fragments[id as usize].as_ref() == &frag {
+                    return id;
+                }
+            }
+        }
+        let id = self.fragments.len() as u32;
+        self.fragments.push(std::sync::Arc::new(frag));
+        self.fragment_intern.entry(key).or_default().push(id);
+        id
+    }
+
     fn lower_fragment(
         &mut self,
         params: &[Param],
@@ -8229,8 +8488,70 @@ impl<'a> Lowerer<'a> {
         capture_tys: &[ValueTy],
         param_tys: &[ValueTy],
         expected_body: Option<&ValueTy>,
-        _span: Span,
+        span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
+        // ONE PARAMETER PER FRAGMENT. The execution system applies exactly one
+        // argument per call (`apply_callable` takes `callee` and `arg`), so a
+        // fragment that bound several registers would ask the runtime for an
+        // n-ary call it cannot make. Two shapes have to be normalized here,
+        // because this is the ONE place a fragment is built:
+        //
+        // 1. `params.len() > 1` — a glued parameter list (`take n xs`, or a
+        //    class method's `min a b`). A multi-parameter lambda IS a nest of
+        //    one-parameter ones (Haskell 2010 §4.4.3.1), so the tail becomes an
+        //    inner λ over the body and this level binds the head alone.
+        // 2. `param_tys.len() > params.len()` — the caller holds the WHOLE
+        //    definition's parameter types while this level binds one (a curried
+        //    `take = \n -> \xs -> …`). The tail belongs to the body's λ-nest,
+        //    not to this frame, so it is handed over through
+        //    `pending_param_tys`.
+        //
+        // Case 2 is not hypothetical: dropping the tail made `take`'s `xs`
+        // fall back to `Double`, and `tail xs` then failed with `tail expects a
+        // List, got Some(Double)`. Normalizing both here makes "one parameter,
+        // several types" and "several parameters, one fragment" unrepresentable
+        // instead of silently misleading one of the two consumers.
+        if params.len() > 1 {
+            let inner = Expr::Lambda {
+                params: params[1..].to_vec(),
+                body: Box::new(body.clone()),
+                span,
+            };
+            let head_ty = param_tys.first().cloned().unwrap_or(ValueTy::Double);
+            let tail_tys: Vec<ValueTy> = param_tys.iter().skip(1).cloned().collect();
+            // This fragment's body is now the INNER λ, not the original body, so
+            // `expected_body` has to be converted with it: `expected_body`
+            // describes `bind x (\y -> …)` (an `IO b`), while the inner λ has
+            // type `a -> IO b`. Passing the unconverted type made the inner
+            // `return` — a result-directed method — see `IO b` where its own
+            // result `IO b` was expected, which is how `fmap`'s synthesized body
+            // lost the resolution of `pure` and the whole IO monad tower became
+            // a gap. Carrying the type on the λ ALSO removes the need to seed
+            // `pending_param_tys`: the expected type names every inner
+            // parameter, so the Lambda arm derives them from there.
+            let inner_expected = expected_body
+                .cloned()
+                .map(|ret| ValueTy::Thunk(tail_tys.clone(), vec![ret]));
+            // An UNSIGNED definition has no result type to convert, so the inner
+            // λ's parameter types arrive through the pending channel instead
+            // (`take = \n -> \xs -> …` carries `[Double, List]`; without the
+            // hand-over `xs` defaulted to `Double` and `tail xs` failed).
+            let saved_pending = self.pending_param_tys.take();
+            if !tail_tys.is_empty() {
+                self.pending_param_tys = Some(tail_tys);
+            }
+            let out = self.lower_fragment(
+                &params[..1],
+                &inner,
+                free,
+                capture_tys,
+                std::slice::from_ref(&head_ty),
+                inner_expected.as_ref(),
+                span,
+            );
+            self.pending_param_tys = saved_pending;
+            return out;
+        }
         let saved_blocks = std::mem::take(&mut self.value_blocks);
         let saved_cur = self.cur_value_block;
         self.cur_value_block = self.new_value_block();
@@ -8248,6 +8569,17 @@ impl<'a> Lowerer<'a> {
             let ty = param_tys.get(i).cloned().unwrap_or(ValueTy::Double);
             scope.insert(p.name.clone(), (i, ty));
         }
+        // CASE 2 above: this frame binds `params.len()` registers, but the
+        // caller may still hold the REST of a curried definition's parameter
+        // types (`take = \n -> \xs -> …` passes `[Double, List]` for one
+        // parameter). Those belong to the body's λ-nest, so they travel through
+        // `pending_param_tys` — the same channel the Lambda arm uses — instead
+        // of being dropped, which defaulted the inner parameter to `Double`.
+        // Restored on every exit path, successful or not.
+        let pending_guard = (param_tys.len() > params.len()).then(|| {
+            let tail: Vec<ValueTy> = param_tys[params.len()..].to_vec();
+            self.pending_param_tys.replace(tail)
+        });
         self.value_locals.push(scope);
         self.value_local_ctors.push(HashMap::new());
         self.fragment_captures = free
@@ -8285,6 +8617,9 @@ impl<'a> Lowerer<'a> {
                 self.value_locals = saved_locals;
                 self.value_local_ctors.pop();
                 self.fragment_captures = saved_captures;
+                if let Some(prev) = pending_guard {
+                    self.pending_param_tys = prev;
+                }
                 return Err(e);
             }
         };
@@ -8299,8 +8634,7 @@ impl<'a> Lowerer<'a> {
                 value_ins: params.len(),
             },
         };
-        let id = self.fragments.len();
-        self.fragments.push(std::sync::Arc::new(frag));
+        let id = self.intern_fragment(frag) as usize;
 
         self.value_blocks = saved_blocks;
         self.cur_value_block = saved_cur;
@@ -8309,6 +8643,9 @@ impl<'a> Lowerer<'a> {
         self.value_local_ctors.pop();
         self.fragment_captures = saved_captures;
         self.method_lifting = saved_lifting;
+        if let Some(prev) = pending_guard {
+            self.pending_param_tys = prev;
+        }
         Ok((id, result_ty))
     }
 
@@ -8523,7 +8860,25 @@ impl<'a> Lowerer<'a> {
             });
         };
         let head_arity = crate::types::infer::leading_lambda_count(body);
-        let (decl_params, body) = crate::types::ty::split_curried_params(head_arity, &[], body);
+        // The λ-nest is handed to `lower_fragment` ONE LEVEL AT A TIME. A
+        // definition's parameter list is the body's leading λ-nest (Haskell 2010
+        // §4.4.3.1), and the execution system applies ONE argument per call
+        // (`apply_callable`), so `split_curried_params` — which GLUES the nest
+        // back into an n-parameter list — was materializing an arity the runtime
+        // does not have. Measured: `f x y` and even a one-argument constructor in
+        // value position (`map Just xs`) produced fragments with `value_ins = 2`.
+        //
+        // A constructor IS legitimately multi-ary as a VALUE (`Pair` takes two),
+        // but that arity is CURRIED at this level too: `Pair a b` is
+        // `(Pair a) b`, and each step applies one argument.
+        let decl_params: Vec<crate::ast::Param> = match body {
+            Expr::Lambda { params, .. } => params[..1].to_vec(),
+            _ => Vec::new(),
+        };
+        let body = match body {
+            Expr::Lambda { body: inner, .. } if head_arity > 0 => (**inner).clone(),
+            other => other.clone(),
+        };
         let (body, dspan, is_anchor) = (body, *span, head_arity > 0);
         let param_names: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
         let free = self.free_vars(&body, &param_names);
@@ -8603,7 +8958,7 @@ impl<'a> Lowerer<'a> {
             // what makes `f 2` an `Integer` constant rather than a `Double`
             // constant in an `Integer` fragment slot.
             let arg_tys = self.closure_param_tys(name, decl_params.len());
-            ValueTy::Thunk(arg_tys, vec![ret_ty])
+            nest_value_thunk(&arg_tys, vec![ret_ty])
         } else {
             ret_ty
         };
@@ -8665,11 +9020,10 @@ impl<'a> Lowerer<'a> {
             output_value_regs: (0..n_out).map(|i| fst + i).collect(),
             num_capture_cells: 0,
             sig: FuncSig {
-                value_ins: n_buf_args,
+                value_ins: { n_buf_args },
             },
         };
-        let fid = self.fragments.len();
-        self.fragments.push(std::sync::Arc::new(frag));
+        let fid = self.intern_fragment(frag) as usize;
 
         self.value_blocks = saved_blocks;
         self.cur_value_block = saved_cur;
@@ -8733,11 +9087,10 @@ impl<'a> Lowerer<'a> {
             output_value_regs: vec![call_dst],
             num_capture_cells: 1 + applied,
             sig: FuncSig {
-                value_ins: remaining_arity,
+                value_ins: { remaining_arity },
             },
         };
-        let id = self.fragments.len();
-        self.fragments.push(std::sync::Arc::new(frag));
+        let id = self.intern_fragment(frag) as usize;
 
         self.value_blocks = saved_blocks;
         self.cur_value_block = saved_cur;
@@ -8762,9 +9115,12 @@ impl<'a> Lowerer<'a> {
         visited: &mut HashSet<String>,
     ) -> Option<String> {
         match e {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let Some(name) = callee.as_ref().callee_ref_name() else {
+                    return None;
+                };
                 if self.sum_ctor(name).is_some() {
-                    return Some(name.clone());
+                    return Some(name.to_string());
                 }
                 // A typeclass method call whose result constructor is statically
                 // known: resolve the instance via the class-var-applied argument
@@ -8804,7 +9160,7 @@ impl<'a> Lowerer<'a> {
                 // Builtin Maybe-returning ops resolve statically on concrete
                 // inputs: `head` of a non-empty list and `lookup` of a present
                 // key are `Just`; an empty list / absent key is `Nothing`.
-                match name.as_str() {
+                match name {
                     "head" => args
                         .first()
                         .and_then(|xs| self.static_list_nonempty(xs, visited))
@@ -8903,7 +9259,7 @@ impl<'a> Lowerer<'a> {
     fn static_list_nonempty(&self, e: &Expr, visited: &mut HashSet<String>) -> Option<bool> {
         match e {
             Expr::ListLit(elems, _) => Some(!elems.is_empty()),
-            Expr::Apply { name, args, .. } => match name.as_str() {
+            Expr::Apply { callee, args, .. } => match callee.as_ref().callee_ref_name()? {
                 // `cons x xs` always yields a non-empty list; `list n` always an
                 // empty one. `map` preserves the source length; `tail` of an
                 // empty list stays empty (a non-empty source may still produce
@@ -8953,7 +9309,9 @@ impl<'a> Lowerer<'a> {
                 let present = entries.iter().any(|(k, _)| k == key);
                 Some(present)
             }
-            Expr::Apply { name, args, .. } if name == "insert" && args.len() == 3 => {
+            Expr::Apply { callee, args, .. }
+                if callee.as_ref().callee_ref_name() == Some("insert") && args.len() == 3 =>
+            {
                 // Resolve the insert key through the same Ref inlining used for
                 // the map argument: a let-bound key (`k = "a"`) is a concrete
                 // string the analysis can compare. A genuinely non-literal key
@@ -8969,7 +9327,11 @@ impl<'a> Lowerer<'a> {
                     None => None,
                 }
             }
-            Expr::Apply { name, .. } if name == "empty_map" => Some(false),
+            Expr::Apply { callee, .. }
+                if callee.as_ref().callee_ref_name() == Some("empty_map") =>
+            {
+                Some(false)
+            }
             Expr::Ref(name, _) => {
                 if visited.contains(name) {
                     return None;
@@ -9038,7 +9400,10 @@ impl<'a> Lowerer<'a> {
                 }
                 vec![]
             }
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let Some(name) = callee.as_ref().callee_ref_name() else {
+                    return vec![];
+                };
                 let Some((sum_name, _, payload)) = self.sum_ctor(name) else {
                     return vec![];
                 };
@@ -9722,504 +10087,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower(&mut self, e: &Expr, args: &[usize]) -> Result<Vec<usize>, CompileError> {
-        match e {
-            // `do` is eliminated by desugaring; it cannot reach lowering.
-            Expr::Do { span, .. } => Err(CompileError::Unsupported(format!(
-                "`do` must be desugared before lowering ({span:?})"
-            ))),
-            Expr::IntegerLit(v, _) => {
-                let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueBufferConst {
-                    dst,
-                    value: literal_to_f64(v),
-                });
-                Ok(vec![dst])
-            }
-            Expr::FractionalLit(v, _, _) => {
-                let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueBufferConst {
-                    dst,
-                    value: rational_to_f64(v),
-                });
-                Ok(vec![dst])
-            }
-            Expr::Void(span) => Err(CompileError::Type {
-                msg: "the unit value `()` is a value expression; it cannot be used in a signal position".into(),
-                span: *span,
-            }),
-            Expr::Ref(name, span) => self.lower_ref(name, args, *span),
-            // A kernel is a VALUE-track operation: `__gcd`, `__ratio_percent`
-            // and `__fault` all produce (or fault on) a value, never a signal
-            // buffer. Reaching a signal position is a type error, reported here
-            // rather than as a confusing "unknown name" later.
-            Expr::Kernel { kernel, span, .. } => Err(CompileError::Type {
-                msg: format!(
-                    "`{}` is a value operation; a signal position requires a Buffer",
-                    kernel.spelling()
-                ),
-                span: *span,
-            }),
-            Expr::Neg(inner, _) => {
-                let outs = self.lower(inner, args)?;
-                Ok(outs
-                    .into_iter()
-                    .map(|src| {
-                        let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueBufferUn {
-                            dst,
-                            op: UnOp::Neg,
-                            src,
-                        });
-                        dst
-                    })
-                    .collect())
-            }
-            Expr::Apply {
-                name,
-                args: call_args,
-                span,
-            } => {
-                // A value-track builtin applied in a signal position
-                // (`main = bufferFromArray (arrayFromBuffer buf)`): the body is
-                // `Expr::Apply` because a ONE-argument application is not
-                // rewritten by the currying pass, and a one-argument
-                // application never consults `value_builtin`. Lower the whole
-                // application as a value and require the single output to be a
-                // Buffer.
-                // `bufferFromArray` is the array bridge's buffer producer; every
-                // other value builtin yields a value and is a type error here.
-                if self.value_builtin(name, call_args.len()).is_some() {
-                    let (reg, ty) = self.lower_value(e)?;
-                    if matches!(ty, ValueTy::Buffer(_)) {
-                        return Ok(vec![reg]);
-                    }
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "`{name}` produces {ty:?}; a signal position requires a Buffer"
-                        ),
-                        span: *span,
-                    });
-                }
-                if name == "smooth" {
-                    let x_regs = self.lower(&call_args[0], args)?;
-                    let x = x_regs[0];
-                    let ms = self.caf_const(&call_args[1]).unwrap_or(0.0);
-                    return Ok(vec![self.emit_smooth(x, ms)]);
-                }
-                // A data constructor in a signal position is a type error: value
-                // expressions lower on the value track (see `lower_value`).
-                if self.env.data_types.contains_key(name.as_str()) || self.sum_ctor(name).is_some()
-                {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "`{name}` is a value constructor; it cannot be used in a signal expression"
-                        ),
-                        span: *span,
-                    });
-                }
-                // Foreign (FFI) declaration: walk the language-side signature,
-                // folding scalar params and lowering signal args interleaved — a
-                // single positional cursor over call_args mirrors inference
-                // (`gain _ 0.5` → the Wire at [0], the constant at [1]).
-                if let Some(fsig) = self.env.foreign_sigs.get(name.as_str()).cloned() {
-                    if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig) {
-                        let variadic_idx = sig
-                            .params
-                            .iter()
-                            .position(|p| {
-                                matches!(p, crate::types::ffi::FfiParam::VariadicSignal(_))
-                            });
-                        let mut param_values = Vec::new();
-                        let mut param_bindings = Vec::new();
-                        let mut signal_srcs = Vec::new();
-                        let mut pos = 0usize;
-                        let mut signal_index = 0usize;
-                        for p in &sig.params {
-                            match p {
-                                crate::types::ffi::FfiParam::Signal(_) => {
-                                    let src = if pos >= call_args.len() {
-                                        // Combinator-fed signal: no explicit
-                                        // call arg — bind the next wiring
-                                        // register (the `(_, _) :> dry_wet`
-                                        // style feeds the channels via the
-                                        // combinator).
-                                        if signal_index >= args.len() {
-                                            return Err(CompileError::Type {
-                                                msg: format!(
-                                                    "missing signal input for `{name}`"
-                                                ),
-                                                span: *span,
-                                            });
-                                        }
-                                        args[signal_index]
-                                    } else {
-                                        let outs = self.lower(&call_args[pos], args)?;
-                                        *outs.first().ok_or_else(|| CompileError::Type {
-                                            msg: format!(
-                                                "signal argument {pos} of `{name}` has no outputs"
-                                            ),
-                                            span: call_args[pos].span(),
-                                        })?
-                                    };
-                                    // A foreign signal slot is a single channel in v1.
-                                    signal_srcs.push(src);
-                                    signal_index += 1;
-                                    pos += 1;
-                                }
-                                crate::types::ffi::FfiParam::VariadicSignal(_) => {
-                                    // The variadic's explicit signal span stops
-                                    // before the trailing non-variadic params
-                                    // (each consumes one trailing call arg —
-                                    // mixer's trailing `Record` config).
-                                    let trailing = variadic_idx.map(|i| sig.params.len() - i - 1)
-                                    .unwrap_or(0);
-                                    let end = call_args.len().saturating_sub(trailing);
-                                    for arg in call_args[pos..end].iter() {
-                                        // Each arg in the variadic span is a
-                                        // signal expression feeding one channel.
-                                        let outs = self.lower(arg, args)?;
-                                        let src = *outs.first().ok_or_else(
-                                            || CompileError::Type {
-                                                msg: format!(
-                                                    "signal argument of `{name}` has no outputs"
-                                                ),
-                                                span: arg.span(),
-                                            },
-                                        )?;
-                                        signal_srcs.push(src);
-                                    }
-                                    signal_index += end.saturating_sub(pos);
-                                    // Any remaining wiring registers are the
-                                    // combinator-fed signal channels (the
-                                    // `(_, _) :> mixer` style feeds the channels
-                                    // via `Merge`, not as explicit call args).
-                                    while signal_index < args.len() {
-                                        signal_srcs.push(args[signal_index]);
-                                        signal_index += 1;
-                                    }
-                                    pos = end;
-                                }
-                                crate::types::ffi::FfiParam::Scalar => {
-                                    if pos >= call_args.len() {
-                                        break;
-                                    }
-                                    if let Expr::Ref(ref_name, _) = &call_args[pos] {
-                                        if let Some(&pidx) = self.param_names.get(ref_name) {
-                                            param_values.push(0.0);
-                                            param_bindings.push((param_values.len() - 1, pidx));
-                                            pos += 1;
-                                            continue;
-                                        }
-                                    }
-                                    if let Expr::ActorParam {
-                                        name,
-                                        default,
-                                        span,
-                                    } = &call_args[pos]
-                                    {
-                                        let default_val = if let Some(d) = default {
-                                            const_f64(d).unwrap_or(0.0)
-                                        } else {
-                                            0.0
-                                        };
-                                        let idx = self.intern_param(
-                                            name.clone(),
-                                            default_val,
-                                            f64::NEG_INFINITY,
-                                            f64::INFINITY,
-                                            *span,
-                                        )?;
-                                        param_values.push(0.0);
-                                        param_bindings.push((param_values.len() - 1, idx));
-                                        pos += 1;
-                                        continue;
-                                    }
-                                    let v = self.caf_const(&call_args[pos]).ok_or_else(|| {
-                                        CompileError::Type {
-                                            msg: format!(
-                                                "param at position {pos} of `{name}` must be a \
-                                                 constant or parameter reference"
-                                            ),
-                                            span: call_args[pos].span(),
-                                        }
-                                    })?;
-                                    param_values.push(v);
-                                    pos += 1;
-                                }
-                                crate::types::ffi::FfiParam::Record(rec_ty) => {
-                                    if pos >= call_args.len() {
-                                        break;
-                                    }
-                                    // Flatten the record literal's schema fields
-                                    // into `param_values` in schema order (the
-                                    // factory reads its config from the flat
-                                    // list), mirroring the legacy record arm. A
-                                    // `BandList` field (`bands: List EqBand`)
-                                    // flattens each list element (a band record)
-                                    // in the band schema's field order.
-                                    if let Expr::Record(fields, field_span) = &call_args[pos] {
-                                        let schema = crate::types::ffi::ffi_record_schema(self.env, rec_ty)
-                                        .ok_or_else(|| CompileError::Type {
-                                            msg: format!(
-                                                "unknown record type `{rec_ty}` for foreign `{name}`"
-                                            ),
-                                            span: call_args[pos].span(),
-                                        })?;
-                                        let mut field_values: HashMap<&str, f64> = HashMap::new();
-                                        for (field_name, field_expr) in fields {
-                                            if let Some(val) = self.caf_const(field_expr) {
-                                                field_values.insert(field_name.as_str(), val);
-                                            }
-                                        }
-                                        for (fname, fscalar, default) in &schema.fields {
-                                            match fscalar {
-                                                crate::types::ffi::FfiScalar::Double
-                                                | crate::types::ffi::FfiScalar::Int => {
-                                                    let val = field_values
-                                                        .get(fname.as_str())
-                                                        .copied()
-                                                        .unwrap_or(default.unwrap_or(0.0));
-                                                    param_values.push(val);
-                                                }
-                                                crate::types::ffi::FfiScalar::BandList(
-                                                    band_ty,
-                                                ) => {
-                                                    // The field's value is a list
-                                                    // literal of band records.
-                                                    let field_expr = fields
-                                                        .iter()
-                                                        .find(|(n, _)| n == fname)
-                                                        .map(|(_, e)| e)
-                                                        .cloned();
-                                                    if let Some(
-                                                        Expr::ListLit(elems, _)
-                                                    ) = field_expr
-                                                    {
-                                                        let band_schema = crate::types::ffi::ffi_record_schema(self.env, band_ty)
-                                                        .ok_or_else(|| CompileError::Type {
-                                                            msg: format!(
-                                                                "unknown band record type `{band_ty}` for foreign `{name}`"
-                                                            ),
-                                                            span: *field_span,
-                                                        })?;
-                                                        for elem in elems {
-                                                            let Expr::Record(
-                                                                band_fields,
-                                                                _,
-                                                            ) = elem
-                                                            else {
-                                                                return Err(CompileError::Type {
-                                                                    msg: format!(
-                                                                        "band element of `{name}` must be a record literal"
-                                                                    ),
-                                                                    span: elem.span(),
-                                                                });
-                                                            };
-                                                            let mut band_values: HashMap<
-                                                                String,
-                                                                f64,
-                                                            > = HashMap::new();
-                                                            for (bf, be) in band_fields {
-                                                                if let Some(val) =
-                                                                    self.caf_const(&be)
-                                                                {
-                                                                    band_values.insert(
-                                                                        bf.clone(),
-                                                                        val,
-                                                                    );
-                                                                }
-                                                            }
-                                                            for (bfname, bfscalar, bdefault) in
-                                                                &band_schema.fields
-                                                            {
-                                                                match bfscalar {
-                                                                    crate::types::ffi::FfiScalar::Double
-                                                                    | crate::types::ffi::FfiScalar::Int => {
-                                                                        param_values.push(
-                                                                            band_values
-                                                                                .get(bfname.as_str())
-                                                                                .copied()
-                                                                                .unwrap_or(
-                                                                                    bdefault
-                                                                                        .unwrap_or(
-                                                                                            0.0,
-                                                                                        ),
-                                                                                ),
-                                                                        );
-                                                                    }
-                                                                    _ => {}
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        for (field_name, field_expr) in fields {
-                                            if let Some(val) = self.caf_const(field_expr) {
-                                                self.intern_param(
-                                                    field_name.clone(),
-                                                    val,
-                                                    f64::NEG_INFINITY,
-                                                    f64::INFINITY,
-                                                    *field_span,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                    pos += 1;
-                                }
-                                // `Tape elem` is a buffer HANDLE: the samples
-                                // live outside the value, so the argument has
-                                // to name where they are. No constructor
-                                // produces such a value yet (the tape
-                                // constructor was removed), so a program cannot
-                                // reach this arm; it says so instead of binding
-                                // nothing.
-                                crate::types::ffi::FfiParam::Handle(_) => {
-                                    return Err(CompileError::Type {
-                                        msg: format!(
-                                            "`{name}` takes a buffer handle, and no constructor produces one"
-                                        ),
-                                        span: call_args.get(pos).map(|a| a.span()).unwrap_or(*span),
-                                    });
-                                }
-                            }
-                        }
-                        let instance = self.builtins.len();
-                        self.builtins.push(BuiltinInstance {
-                            name: name.clone(),
-                            params: param_values,
-                            kind: crate::builtin::BuiltinKind::Block,
-                            signal_ins: signal_srcs.len(),
-                            signal_outs: sig.signal_outs,
-                            param_bindings,
-                        });
-                        let fst = self.fresh_value_reg();
-                        for _ in 1..sig.signal_outs {
-                            self.fresh_value_reg();
-                        }
-                        self.emit_value(ValueInstr::ValueCallForeign {
-                            dst: fst,
-                            srcs: signal_srcs,
-                            instance,
-                        });
-                        return Ok((0..sig.signal_outs).map(|i| fst + i).collect());
-                    }
-                }
-                let mut arg_regs = Vec::new();
-                for a in call_args {
-                    arg_regs.extend(self.lower(a, args)?);
-                }
-                // User-defined function: prepend λ-arguments to caller's args. The Anchor
-                // splits by params().len() — first N entries fill the scope, remainder are
-                // passed to the body. Builtins receive arg_regs directly (no λ-params).
-                if self.decls.contains_key(name) {
-                    let mut combined = arg_regs.clone();
-                    combined.extend_from_slice(args);
-                    self.lower_ref(name, &combined, *span)
-                } else {
-                    self.lower_ref(name, &arg_regs, *span)
-                }
-            }
-            Expr::Str(_, span) => Err(CompileError::Type {
-                msg: "string literal is only valid as a parameter name".into(),
-                span: *span,
-            }),
-            Expr::Let {
-                decls,
-                body,
-                span: _,
-            } => {
-                let saved = self.decls.clone();
-                for d in decls {
-                    self.decls.insert(d.name().to_string(), d.clone());
-                }
-                let result = self.lower(body, args);
-                self.decls = saved;
-                result
-            }
-            Expr::Record(..) => unreachable!("Record should be desugared before lowering"),
-            Expr::ActorParam {
-                name,
-                default,
-                span,
-            } => {
-                let default_val = if let Some(d) = default {
-                    const_f64(d).unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                let full_name = self.actor_param_prefix(name);
-                let idx = self.intern_param(
-                    full_name,
-                    default_val,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                    *span,
-                )?;
-                let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueBufferParamRead {
-                    dst,
-                    idx,
-                });
-                Ok(vec![dst])
-            }
-            Expr::FieldProject { span, .. } => Err(CompileError::Type {
-                msg:
-                    "field projection is a value expression; it cannot be used in a signal position"
-                        .into(),
-                span: *span,
-            }),
-            Expr::ApplyExpr { span, .. } => {
-                // A Buffer-valued application (`sine 440.0 1.0 0.0`,
-                // `lowpass 1000.0 0.7 (sine …)`) lowers through the value
-                // track, where first-class Buffer values and FFI arrows live.
-                // The single resulting wire feeds the block outputs like any
-                // other signal expression.
-                let (reg, ty) = self.lower_value(e)?;
-                if matches!(ty, ValueTy::Buffer(_)) {
-                    Ok(vec![reg])
-                } else {
-                    Err(CompileError::Type {
-                        msg: format!(
-                            "expression application in a signal position must produce a Buffer, got {ty:?}"
-                        ),
-                        span: *span,
-                    })
-                }
-            }
-            // `e :: T` erases at lowering (Haskell 2010 §3.12): the type is a
-            // compile-time construct with no runtime presence, so the inner
-            // expression is lowered in exactly the position the annotation
-            // occupied. Passing the position's `args` through is what keeps a
-            // top-level signal body (`main = sine 440.0 :: Buffer`) lowering
-            // identically to its un-annotated spelling.
-            Expr::Annot { expr, .. } => self.lower(expr, args),
-            Expr::FieldUpdate { span, .. } => Err(CompileError::Type {
-                msg: "field update is a value expression; it cannot be used in a signal position"
-                    .into(),
-                span: *span,
-            }),
-            Expr::Match { span, .. } => Err(CompileError::Type {
-                msg: "match is a value expression; it cannot be used in a signal position".into(),
-                span: *span,
-            }),
-            Expr::If { span, .. } => Err(CompileError::Type {
-                msg: "if is a value expression; it cannot be used in a signal position".into(),
-                span: *span,
-            }),
-            Expr::Lambda { span, .. } => Err(CompileError::Type {
-                msg: "lambda is a value expression; it cannot be used in a signal position".into(),
-                span: *span,
-            }),
-            Expr::ListLit(_, _) | Expr::MapLit(_, _) => Err(CompileError::Unsupported(
-                "value expressions (list/map literals, comparisons) are not yet supported".into(),
-            )),
-        }
-    }
-
     /// Intern a named parameter, returning its slot index. Repeated uses of the
     /// same name share one slot but must declare an identical default and range —
     /// a conflicting redeclaration is a compile error (avoids silent first-wins).
@@ -10258,10 +10125,6 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Build composit param name from current scope context + local name.
-    fn actor_param_prefix(&self, local_name: &str) -> String {
-        local_name.to_string()
-    }
-
     /// Fold a compile-time parameter argument to a constant, resolving a
     /// reference to a closed CAF by const-folding its reduced body. Returns
     /// `None` when the argument is not a constant expression.
@@ -10379,224 +10242,6 @@ impl<'a> Lowerer<'a> {
         const_f64(e)
     }
 
-    fn lower_ref(
-        &mut self,
-        name: &str,
-        args: &[usize],
-        _span: Span,
-    ) -> Result<Vec<usize>, CompileError> {
-        if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
-            if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig) {
-                let signal_ins = sig
-                    .params
-                    .iter()
-                    .filter(|p| matches!(p, crate::types::ffi::FfiParam::Signal(_)))
-                    .count();
-                if sig.params.len() == signal_ins {
-                    let instance = self.builtins.len();
-                    self.builtins.push(BuiltinInstance {
-                        name: name.to_string(),
-                        params: Vec::new(),
-                        kind: crate::builtin::BuiltinKind::Block,
-                        signal_ins,
-                        signal_outs: sig.signal_outs,
-                        param_bindings: Vec::new(),
-                    });
-                    let fst = self.fresh_value_reg();
-                    for _ in 1..sig.signal_outs {
-                        self.fresh_value_reg();
-                    }
-                    let srcs = args.to_vec();
-                    self.emit_value(ValueInstr::ValueCallForeign {
-                        dst: fst,
-                        srcs,
-                        instance,
-                    });
-                    return Ok((0..sig.signal_outs).map(|i| fst + i).collect());
-                }
-            }
-        }
-        let bin = match name {
-            "+" => Some(BinArith::Add),
-            "-" => Some(BinArith::Sub),
-            "*" => Some(BinArith::Mul),
-            "/" => Some(BinArith::Div),
-            "min" => Some(BinArith::Min),
-            "max" => Some(BinArith::Max),
-            "atan2" => Some(BinArith::Atan2),
-            _ => None,
-        };
-        if let Some(op) = bin {
-            let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueBufferBin {
-                dst,
-                op,
-                a: args[0],
-                b: args[1],
-            });
-            return Ok(vec![dst]);
-        }
-        // Unary numeric CLASS methods (`abs`, `negate`, `signum`) in a signal
-        // position: emit the SAME value-track kernel instruction the value track
-        // emits, so the OPERAND dispatch decides the behaviour (a `Buffer` →
-        // the whole-block `abs_slice` / element-wise path, a scalar → the scalar
-        // operation). The lookup is the ONE `(class, method) → kernel` table, not
-        // a spelling list — which is what keeps `abs` from being a
-        // buffer-specific name branch in THIS lowering path too.
-        if let Some(kernel) = crate::kernels::kernel_for_method("Num", name) {
-            if matches!(
-                kernel,
-                crate::arena::KernelId::Abs
-                    | crate::arena::KernelId::Negate
-                    | crate::arena::KernelId::Signum
-            ) {
-                if args.len() != 1 {
-                    return Err(CompileError::Type {
-                        msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                        span: crate::error::Span::new(0, 0),
-                    });
-                }
-                let dst = self.fresh_value_reg();
-                let src = args[0];
-                self.emit_value(match kernel {
-                    crate::arena::KernelId::Abs => ValueInstr::ValueAbs { dst, src },
-                    crate::arena::KernelId::Negate => ValueInstr::ValueNegate { dst, src },
-                    _ => ValueInstr::ValueSignum { dst, src },
-                });
-                return Ok(vec![dst]);
-            }
-        }
-        let un = match name {
-            "sin" => Some(UnOp::Sin),
-            "cos" => Some(UnOp::Cos),
-            "tan" => Some(UnOp::Tan),
-            "sqrt" => Some(UnOp::Sqrt),
-            "exp" => Some(UnOp::Exp),
-            "ln" => Some(UnOp::Ln),
-            "tanh" => Some(UnOp::Tanh),
-            _ => None,
-        };
-        if let Some(op) = un {
-            let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueBufferUn {
-                dst,
-                op,
-                src: args[0],
-            });
-            return Ok(vec![dst]);
-        }
-        if let Some(&idx) = self.param_names.get(name) {
-            let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueBufferParamRead { dst, idx });
-            return Ok(vec![dst]);
-        }
-        for scope in self.locals.iter().rev() {
-            if let Some(regs) = scope.get(name) {
-                return Ok(regs.clone());
-            }
-        }
-        let decl = self
-            .decls
-            .get(name)
-            .cloned()
-            .ok_or_else(|| CompileError::Type {
-                msg: format!("unknown `{name}` in value lowering"),
-                span: crate::error::Span::new(0, 0),
-            })?;
-        match decl {
-            // A definition's parameters ARE its body's leading λ-nest (Haskell
-            // 2010 §4.4.3.1: `f x = e` IS `f = \x -> e`), so there is no
-            // separate parameter list to bind here — the λ arm below binds them.
-            Decl::Eval { ref body, .. } => {
-                if let Expr::Lambda {
-                    params: lp,
-                    body: lbody,
-                    span: lspan,
-                } = body
-                {
-                    // A named lambda applied in signal position binds its
-                    // parameters to the caller's block registers (value args
-                    // materialise as their block regs; a trailing signal wire is
-                    // the caller's input block) and lowers the body INLINE —
-                    // v1 signal-lambda semantics are call-site wire-binding
-                    // (macro-style), consistent with the spec's "signal wires
-                    // bind per call" rule. No fragment is involved: the value
-                    // args are already block regs (Const/ReadMainCell/param),
-                    // so `x * g` lowers as a block-track `Bin`.
-                    let n = lp.len();
-                    if args.len() < n {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "lambda `{name}` applied in signal position expects at least \
-                                 {n} argument(s), got {}",
-                                args.len()
-                            ),
-                            span: *lspan,
-                        });
-                    }
-                    let mut scope = HashMap::new();
-                    for (idx, p) in lp.iter().enumerate() {
-                        scope.insert(p.name.clone(), vec![args[idx]]);
-                    }
-                    self.locals.push(scope);
-                    let out = self.lower(lbody, &args[n..]);
-                    self.locals.pop();
-                    return out;
-                }
-                if self.cafs.contains(name) {
-                    // The cache is keyed by (name, call-site args): Task 5
-                    // threads the caller's signal args into a value-CAF's body
-                    // (a signal-lambda macro), so the lowered body is
-                    // SITE-DEPENDENT. Two sites applying the same CAF to
-                    // different wires must each lower with their own wire
-                    // (`main = (amp2 _) , (amp2 _)`), not reuse the first
-                    // site's registers. Genuine signal CAFs (empty signal-ins)
-                    // never consume the threaded args, so identical args reuse
-                    // the shared entry and only distinct-arg sites duplicate
-                    // the (still correct) body.
-                    let key = (name.to_string(), args.to_vec());
-                    if let Some(regs) = self.caf_cache.get(&key) {
-                        return Ok(regs.clone());
-                    }
-                    if self.caf_lifting.contains(name) {
-                        if !self.policy.allow_cycles {
-                            return Err(CompileError::Type {
-                                msg: format!("recursive CAF definition `{name}`"),
-                                span: _span,
-                            });
-                        }
-                        // Complete mode: recursion is allowed (lazy value
-                        // track). Break the cycle with a fresh placeholder
-                        // register — thunk-emitting lowering arrives in a
-                        // later task; until then the recursive reference
-                        // reads as silence (an unbound buffer register).
-                        let dst = self.fresh_value_reg();
-                        return Ok(vec![dst]);
-                    }
-                    // Lift the closed body once: no signal inputs, so lower it
-                    // with the caller's argument registers threaded through
-                    // (a closed value decl applied in signal position, e.g.
-                    // `amp2 = amp 2.0; main = amp2 _`, is a signal-lambda macro:
-                    // the value args are consumed positionally and the caller's
-                    // signal args flow into the body). A genuine signal CAF has
-                    // an empty signal-input set, so the threaded args are simply
-                    // never consumed. The output registers are cached for sharing.
-                    self.caf_lifting.insert(name.to_string());
-                    let res = self.lower(body, args);
-                    self.caf_lifting.remove(name);
-                    let out = res?;
-                    self.caf_cache.insert(key, out.clone());
-                    return Ok(out);
-                }
-                self.lower(body, args)
-            }
-            _ => Err(CompileError::Type {
-                msg: format!("`{name}` is a type declaration, not a signal definition"),
-                span: _span,
-            }),
-        }
-    }
-
     /// Lower a signal expression as a `Value::Buffer` value-track register, for an
     /// input-channel primitive. A bare reference to a program BUFFER input
     /// resolves to the input's buffer register; any
@@ -10673,16 +10318,23 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             Some(fresh) => Expr::Ref(fresh.clone(), *span),
             None => e.clone(),
         },
-        Expr::Apply { name, args, span } => Expr::Apply {
-            name: renames.get(name).cloned().unwrap_or_else(|| name.clone()),
-            args: args.iter().map(|a| rename_bound(a, renames)).collect(),
-            span: *span,
-        },
-        Expr::ApplyExpr { callee, args, span } => Expr::ApplyExpr {
-            callee: Box::new(rename_bound(callee, renames)),
-            args: args.iter().map(|a| rename_bound(a, renames)).collect(),
-            span: *span,
-        },
+        Expr::Apply { callee, args, span } => {
+            // Substituting a METHOD PARAMETER's name: it can appear as the
+            // callee of an application, or as a bare reference. Both are the
+            // same node family now, so one arm covers them.
+            let new_callee = match callee.as_ref() {
+                Expr::Ref(name, sp) => match renames.get(name) {
+                    Some(fresh) => Expr::Ref(fresh.clone(), *sp),
+                    None => Expr::Ref(name.clone(), *sp),
+                },
+                other => rename_bound(other, renames),
+            };
+            Expr::Apply {
+                callee: Box::new(new_callee),
+                args: args.iter().map(|a| rename_bound(a, renames)).collect(),
+                span: *span,
+            }
+        }
         // A kernel node has no name to rename; only its arguments are walked.
         Expr::Kernel { kernel, args, span } => Expr::Kernel {
             kernel: *kernel,
@@ -10866,8 +10518,13 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Ref(n, _) => {
             out.insert(n.clone());
         }
-        Expr::Apply { name: n, args, .. } => {
-            out.insert(n.clone());
+        Expr::Apply { callee, args, .. } => {
+            // A NAMED callee is a reference to a definition (the graph edge);
+            // any other callee may still mention names in its own subtree.
+            if let Expr::Ref(n, _) = callee.as_ref() {
+                out.insert(n.clone());
+            }
+            collect_decl_ref_names(callee, out);
             for a in args {
                 collect_decl_ref_names(a, out);
             }
@@ -10880,12 +10537,6 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
         // `g` in value lowering"), and `compute_recursive_locals` misses a
         // self-reference reachable only through a kernel argument.
         Expr::Kernel { args, .. } => {
-            for a in args {
-                collect_decl_ref_names(a, out);
-            }
-        }
-        Expr::ApplyExpr { callee, args, .. } => {
-            collect_decl_ref_names(callee, out);
             for a in args {
                 collect_decl_ref_names(a, out);
             }
@@ -10989,9 +10640,8 @@ fn body_carries_class_demand(env: &TypeEnv, e: &Expr, params: &HashSet<String>) 
         | Expr::FractionalLit(..)
         | Expr::Void(..)
         | Expr::Str(..) => {}
-        Expr::Apply { args, .. } => kids.extend(args.iter()),
-        Expr::ApplyExpr { callee, args, .. } => {
-            kids.push(callee);
+        Expr::Apply { callee, args, .. } => {
+            kids.push(callee.as_ref());
             kids.extend(args.iter());
         }
         Expr::Kernel { args, .. } => kids.extend(args.iter()),
@@ -11053,11 +10703,7 @@ fn application_spine(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
     fn walk<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) -> Option<&'a str> {
         match e {
             Expr::Ref(name, _) => Some(name.as_str()),
-            Expr::Apply { name, args, .. } => {
-                out.extend(args.iter());
-                Some(name.as_str())
-            }
-            Expr::ApplyExpr { callee, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
                 let name = walk(callee, out)?;
                 out.extend(args.iter());
                 Some(name)
@@ -11214,13 +10860,14 @@ fn const_f64(e: &Expr) -> Option<f64> {
         Expr::Neg(inner, _) => const_f64(inner).map(|v| -v),
         // Constant arithmetic: an infix operator IS an application of the
         // method (`a + b` ≡ `(+) a b`), so folding matches the same shape.
-        Expr::Apply { name, args, .. } => {
+        Expr::Apply { callee, args, .. } => {
+            let name = callee.as_ref().callee_ref_name()?;
             let [lhs, rhs] = args.as_slice() else {
                 return None;
             };
             let a = const_f64(lhs)?;
             let b = const_f64(rhs)?;
-            Some(match name.as_str() {
+            Some(match name {
                 "+" => a + b,
                 "-" => a - b,
                 "*" => a * b,
@@ -11348,10 +10995,8 @@ fn lower_program(
     let mut lw = Lowerer {
         decls,
         cafs,
-        caf_cache: HashMap::new(),
-        caf_lifting: HashSet::new(),
+        fragment_intern: HashMap::new(),
         block_state_slots: 0,
-        locals: Vec::new(),
         builtins: Vec::new(),
         params: Vec::new(),
         param_names: HashMap::new(),
@@ -11402,7 +11047,6 @@ fn lower_program(
     // one `ValueBufferLoadInput` per input and pushed its register into
     // `main_args`; both died with the signal-transform surface, and
     // `input_channels` has been 0 at every call site, so the loop never ran.
-    let main_args: Vec<usize> = Vec::new();
     // Value-output programs lower through the value track; signal-output
     // programs through the block track. The two tracks never mix — inference
     // guarantees a value-typed body has arity_in() == 0, so `main_args` is
@@ -11415,27 +11059,18 @@ fn lower_program(
         .decl_schemes
         .get(entry)
         .ok_or_else(|| CompileError::Unsupported(format!("no inferred scheme for `{entry}`")))?;
-    let has_value_out = !matches!(entry_scheme.ty.vty, ValueTy::Buffer(_));
-    let outs = if has_value_out {
-        let (vr, vty) = lw.lower_value(main.body())?;
-        lw.value_regs_out.push(vr);
-        lw.value_out_tys.push(vty);
-        Vec::new()
-    } else {
-        let outs = lw.lower(main.body(), &main_args)?;
-        // Signal programs now lower to the VALUE track: the body's output
-        // registers are `Value::Buffer` values (one per output channel), so
-        // they feed the same `value_regs_out` path as value outputs.
-        lw.value_regs_out = outs.clone();
-        lw.value_out_tys = vec![lw.env.buffer_vty(); outs.len()];
-        outs
-    };
-    if outs.is_empty() && lw.value_regs_out.is_empty() {
-        return Err(CompileError::Unsupported(
-            "body lowered to 0 outputs, expected at least 1".into(),
-        ));
-    }
-    let num_outputs = outs.len();
+    // Every entry lowers on the VALUE track. `Buffer` is an ordinary value type
+    // — the same kind of thing as `Maybe` — so a body whose result is a Buffer
+    // is just a value expression, and `compile_eval`'s `__rill_eval` entry is a
+    // value by construction. The runner's `main :: IO t` requirement lives in
+    // `compile` (where a `main` exists and a program is being run), not here:
+    // this entry point is also the value-evaluation surface.
+    let (vr, vty) = lw.lower_value(main.body())?;
+    lw.value_regs_out.push(vr);
+    lw.value_out_tys.push(vty);
+    // The program's result is exactly this one value register. There is no
+    // output-channel count to check: a program produces a VALUE, and the entry's
+    // lowering either produced one or fails above.
     // The program's dictionary table (design §3.7 step 2). Built AFTER the main
     // body so every call site has recorded its selection; it emits no code into
     // the value track (a slot body is compiled into its own fragment), so it
@@ -11624,10 +11259,8 @@ fn lower_program(
     Ok(Ir {
         main_is_io,
         main_io_unit,
-        num_outputs,
         state: StateLayout {
             block_state_slots: lw.block_state_slots,
-            num_outputs,
         },
         builtins: lw.builtins,
         params: lw.params,
@@ -11722,10 +11355,8 @@ mod tests {
             literal_instances: HashMap::new(),
             decls: HashMap::new(),
             cafs,
-            caf_cache: HashMap::new(),
-            caf_lifting: HashSet::new(),
+            fragment_intern: HashMap::new(),
             block_state_slots: 0,
-            locals: Vec::new(),
             builtins: Vec::new(),
             params: Vec::new(),
             param_names: HashMap::new(),

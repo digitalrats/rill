@@ -827,40 +827,34 @@ on_int x :: Int -> Int = size x;
 #[test]
 fn every_fragment_slot_takes_its_methods_arguments() {
     // A `Fragment` slot promises "the same kind of index a `Value::Callable`
-    // uses" (design §3.1), i.e. a fragment you can dispatch with the method's
-    // arguments. This pins that shape for BOTH provide paths: an instance
-    // EQUATION (explicit parameters) and a class DEFAULT body (a λ-nest the
-    // parser curried, which must be peeled into the fragment's parameters).
+    // uses" (design §3.1): a fragment dispatchable with the method's arguments.
+    // This pins that shape for BOTH provide paths: an instance EQUATION
+    // (explicit parameters) and a class DEFAULT body (a λ-nest the parser
+    // curried, which must be peeled into the fragment's parameters).
     //
-    // The arity comes from the class's declared signature, so the assertion is
-    // independent of how the body happens to be stored.
+    // A fragment takes ONE argument, not the method's whole arity. The
+    // execution system applies one argument per call (`apply_callable` takes
+    // `callee` and `arg`), and a multi-parameter method IS a nest of
+    // one-parameter functions (Haskell 2010 §4.4.3.1), so `min` is
+    // `\a -> \b -> …`: its slot fragment binds `a` and RETURNS the closure that
+    // binds `b`. Asserting `value_ins == 2` here would demand an n-ary fragment
+    // the runtime cannot dispatch. The method's ARITY is therefore recovered by
+    // walking the fragment's result type, which is what a call site does.
     let ir = ir_of(
         "le a b :: Double -> Double -> Bool = (<=) a b;\n\
          pair2 a b :: Double -> Double -> Double = min a b;\n\
          main = 1.0;",
     );
-    let arity = |class: &str, method: &str| -> usize {
-        match (class, method) {
-            // The four arithmetic/comparison methods below are the only ones
-            // this test reaches, but the map is written out rather than
-            // inferred so a wrong arity is a visible edit, not a silent skip.
-            ("Ord", "min") | ("Ord", "max") => 2,
-            ("Ord", "<=") | ("Ord", "<") | ("Ord", ">") | ("Ord", ">=") => 2,
-            ("Ord", "compare") => 2,
-            other => panic!("no arity recorded for {other:?}"),
-        }
-    };
     for desc in &ir.dicts {
         for (slot, method) in desc.methods.iter().zip(&desc.method_names) {
             let DictSlot::Fragment { fragment } = slot else {
                 continue;
             };
-            let expected = arity(&desc.class, method);
             let frag = &ir.fragments[*fragment as usize];
             assert_eq!(
-                frag.sig.value_ins, expected,
-                "`{}.{method}`'s slot fragment must take {expected} argument(s), \
-                 got {}; desc = {desc:?}",
+                frag.sig.value_ins, 1,
+                "`{}.{method}`'s slot fragment must take ONE argument — the runtime \
+                 applies one per call; got {}; desc = {desc:?}",
                 desc.class, frag.sig.value_ins
             );
             assert_eq!(

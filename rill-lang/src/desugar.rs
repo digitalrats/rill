@@ -34,6 +34,17 @@ use crate::error::{CompileError, Span};
 /// Runs after parsing and before inference.
 pub fn desugar_program(program: &mut Program) -> Result<(), CompileError> {
     program.decls = desugar_decls(std::mem::take(&mut program.decls))?;
+    // Every desugaring above BUILDS applications of its own: `do` becomes
+    // `bind action (\x -> …)`, guarded equations become matches, operator
+    // sections become lambdas. Those nodes are created after the parser's
+    // currying pass ran, so they must be curated too — otherwise a reserved
+    // kernel spelling inside a `do` statement stays a plain `Ref` to a user
+    // definition of that spelling, and the language's own bottom becomes
+    // shadowable (`__fault "boom"` silently returned the user's `99`).
+    //
+    // `curry_expr` is idempotent: an already-unary `Apply` has nothing to
+    // split, and a `Kernel` node has no name to rebind.
+    crate::parser::curry_program(program);
     Ok(())
 }
 
@@ -641,9 +652,16 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                     body: Box::new(tail),
                     span,
                 };
-                tail = Expr::ApplyExpr {
-                    callee: Box::new(Expr::Ref("bind".to_string(), span)),
-                    args: vec![action, lam],
+                // CURRIED, exactly as the parser emits an application: the
+                // chain is `Apply(Apply(Ref bind, [action]), [lam])`.
+                // Emitting one `Apply` with two arguments instead would give
+                // `do` a shape no other application has, and every walker that
+                // peels one argument at a time would then see one link instead of
+                // two — which is how the binding level was skipped and the
+                // compiler's stack grew per statement.
+                tail = Expr::Apply {
+                    callee: Box::new(Expr::apply("bind", vec![action], span)),
+                    args: vec![lam],
                     span,
                 };
             }
@@ -654,8 +672,8 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             body: Box::new(desugar_expr(*body)?),
             span,
         },
-        Expr::Apply { name, args, span } => Expr::Apply {
-            name,
+        Expr::Apply { callee, args, span } => Expr::Apply {
+            callee: Box::new(desugar_expr(*callee)?),
             args: desugar_exprs(args)?,
             span,
         },
@@ -663,11 +681,6 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
         // arguments can carry surface sugar.
         Expr::Kernel { kernel, args, span } => Expr::Kernel {
             kernel,
-            args: desugar_exprs(args)?,
-            span,
-        },
-        Expr::ApplyExpr { callee, args, span } => Expr::ApplyExpr {
-            callee: Box::new(desugar_expr(*callee)?),
             args: desugar_exprs(args)?,
             span,
         },

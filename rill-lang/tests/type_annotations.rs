@@ -138,8 +138,11 @@ fn annotation_ast_groups_the_application_inside() {
         "the annotation is `Int`"
     );
     match expr.as_ref() {
-        Expr::Apply { name, args, .. } => {
-            assert_eq!(name, "f", "the annotated expression is the application");
+        Expr::Apply { callee, args, .. } => {
+            assert!(
+                matches!(callee.as_ref(), Expr::Ref(n, _) if n == "f"),
+                "the annotated expression is the application `f x`; callee = {callee:?}"
+            );
             assert_eq!(args.len(), 1, "the application keeps its one argument");
             assert!(
                 matches!(&args[0], Expr::Ref(n, _) if n == "x"),

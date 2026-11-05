@@ -498,33 +498,26 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             render_ref_name(name, buf);
             Ok(())
         }
-        Expr::Apply { name, args, .. } => {
-            // An `Apply` whose NAME is an infix operator is what the parser
-            // produces for the infix spelling (`a + b` and `(+) a b` are the
-            // same AST — Haskell 2010 §3.4, System FC has no operator node).
-            // Render it infix so the source round-trips readably; the binding
-            // powers come from the same §4.4.2 table the parser uses.
-            if let (Some(info), 2) = (infix_spelling(name), args.len()) {
-                return render_bin(&args[0], &args[1], buf, outer_bp, info);
-            }
-            render_callee_name(name, buf);
-            for a in args {
-                write!(buf, " ").ok();
-                render_expr(a, buf, 20)?; // application args are tight
-            }
-            Ok(())
-        }
-        Expr::ApplyExpr { callee, args, .. } => {
-            // The currying pass rewrites a two-argument application into a
-            // chain of unary ones, so the operator application the parser
-            // produced for `a + b` arrives here as `((+) a) b`. Recognise that
-            // chain and render it infix, exactly like a direct `Apply`.
+        Expr::Apply { callee, args, .. } => {
+            // A two-operand operator application — in either the direct shape
+            // (`Apply{Ref(op), [a, b]}`) or the curried chain the parser builds
+            // for the written infix spelling and for `(+) a b` inside an
+            // application argument (`(((+) a) b)`) — renders INFIX. The parser
+            // produces one AST for both spellings (Haskell 2010 §3.4, System FC
+            // has no operator node), so the two shapes get one renderer.
             if let Some((lhs, rhs, info)) = infix_application(callee, args) {
                 return render_bin(lhs, rhs, buf, outer_bp, info);
             }
-            write!(buf, "(").ok();
-            render_expr(callee, buf, 0)?;
-            write!(buf, ")").ok();
+            // A NAMED callee renders bare; any other expression is
+            // parenthesized so the round-trip re-parses to the same node.
+            match callee.as_ref() {
+                Expr::Ref(name, _) => render_callee_name(name, buf),
+                other => {
+                    write!(buf, "(").ok();
+                    render_expr(other, buf, 0)?;
+                    write!(buf, ")").ok();
+                }
+            }
             for a in args {
                 write!(buf, " ").ok();
                 render_expr(a, buf, 20)?; // application args are tight
@@ -720,17 +713,15 @@ type InfixOperands<'a> = (&'a Expr, &'a Expr, (u8, u8, u8, &'static str));
 /// `(+) a b`). Returns the two operands and the operator's binding powers so
 /// the caller can render it infix.
 fn infix_application<'a>(callee: &'a Expr, args: &'a [Expr]) -> Option<InfixOperands<'a>> {
-    // `(+) a b` written as a parenthesized operator head: the parser keeps the
-    // whole application as one `ApplyExpr` over `Ref(op)`.
+    // A direct two-operand application of an operator name.
     if let (Expr::Ref(name, _), [lhs, rhs]) = (callee, args) {
         return Some((lhs, rhs, infix_spelling(name)?));
     }
-    // `((+) a) b` — the curried chain the parser builds for the written infix
-    // spelling and for `(+) a b` inside an application argument.
+    // The curried chain: `Apply(Apply(Ref op, [a]), [b])`.
     let [rhs] = args else {
         return None;
     };
-    let Expr::ApplyExpr {
+    let Expr::Apply {
         callee: inner,
         args: first_args,
         ..
@@ -901,7 +892,7 @@ mod tests {
             decls: vec![Decl::Eval {
                 name: "main".into(),
                 body: Expr::Apply {
-                    name: "sine".into(),
+                    callee: Box::new(Expr::Ref("sine".into(), span())),
                     args: vec![fl("440.0"), fl("0.5")],
                     span: span(),
                 },
@@ -924,7 +915,7 @@ mod tests {
             decls: vec![Decl::Eval {
                 name: "main".into(),
                 body: Expr::Apply {
-                    name: "lowpass".into(),
+                    callee: Box::new(Expr::Ref("lowpass".into(), span())),
                     args: vec![fl("1000.0"), fl("0.7")],
                     span: span(),
                 },
@@ -956,7 +947,7 @@ mod tests {
                         bang: false,
                     }],
                     body: Box::new(Expr::Apply {
-                        name: "*".into(),
+                        callee: Box::new(Expr::Ref("*".into(), span())),
                         args: vec![fl("2.0"), Expr::Ref("gain".into(), span())],
                         span: span(),
                     }),
@@ -987,7 +978,7 @@ mod tests {
                         bang: false,
                     }],
                     body: Box::new(Expr::Apply {
-                        name: "*".into(),
+                        callee: Box::new(Expr::Ref("*".into(), span())),
                         args: vec![Expr::Ref("x".into(), span()), fl("2.0")],
                         span: span(),
                     }),

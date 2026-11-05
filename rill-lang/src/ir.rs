@@ -1201,11 +1201,6 @@ pub struct ValueFunc {
 pub struct StateLayout {
     /// Number of block-level feedback state slots.
     pub block_state_slots: usize,
-    /// Number of program outputs. At most one: architecturally there are no
-    /// signal programs (no output channels), so this is at most 1 — the
-    /// program's single result is `Ir::result_reg`. Kept behind the channel
-    /// legacy until Task 3 (single-input/single-output IR shape).
-    pub num_outputs: usize,
 }
 
 /// A resolved built-in call site: its name, folded constant params, and kind.
@@ -1328,12 +1323,6 @@ pub struct Ir {
     /// `main :: IO t`). The payload is DISCARDED at run time, so `t` is free.
     /// A source whose entry is not an `IO` action at all is still rejected.
     pub main_is_io: bool,
-    /// Number of program outputs. At most one: architecturally there are no
-    /// signal programs (no output channels) — the program's single result is
-    /// [`Ir::result_reg`]. Kept behind the channel legacy; collapsing these
-    /// fields to a fixed 0-input/single-value shape is deferred beyond Task 3
-    /// (the value-track body already drives [`Ir::result_reg`] directly).
-    pub num_outputs: usize,
     /// Persistent state layout.
     pub state: StateLayout,
     /// Built-in call-site descriptors, indexed by the `instance` field of

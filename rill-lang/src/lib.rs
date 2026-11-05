@@ -267,9 +267,14 @@ mod ir_tests {
         let mut typed = types::infer::infer_program_with(&program, program.mode).unwrap();
         typed.program = reduce::reduce(&typed.program);
         let ir = lower::lower_with(&typed).unwrap();
+        // The entry lowers to the `IO t` ACTION it denotes; `result_reg` names
+        // that action's register, and the runner DISCARDS the action's payload
+        // (`t` is free — Haskell 2010 §5.1). So a program produces no result
+        // value of its own, only the action, and the registers are where that
+        // action and its operands live.
         assert!(
-            ir.num_outputs > 0,
-            "the signal program must produce an output channel"
+            ir.num_value_regs > 0,
+            "the entry's IO action must have been lowered"
         );
         // Each block call is instantiated in a callable fragment of the value
         // track (the block arguments are curried closures), so the foreign

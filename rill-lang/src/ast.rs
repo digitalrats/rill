@@ -213,24 +213,27 @@ pub enum Expr {
     /// `Apply` with an empty `args` is not a "reference", it is the malformed
     /// state this node exists to prevent.
     Ref(String, Span),
-    /// Application `name arg1 arg2` — `App` in GHC Core. `args` is NEVER empty
-    /// (see [`Expr::Ref`]): a bare name is a reference, not an application.
+    /// Application `e a1 a2 …` — `App` in GHC Core. `args` is NEVER empty (see
+    /// [`Expr::Ref`]): a bare name is a reference, not an application.
+    ///
+    /// The callee is an EXPRESSION, not a name. A named call (`f x`) is
+    /// `Apply { callee: Ref("f", span), args: [x] }`; a projection or a lambda
+    /// in callee position (`(k.unKleisli) x`, `(\y -> y) 1.0`) is the same node
+    /// with a different callee. There is ONE application form: two of them
+    /// (`Apply { name }` and `ApplyExpr { callee }`) meant every pass that
+    /// reasons about application implemented the same decision twice and the
+    /// copies drifted — measured in `reduce`, where the name form honoured
+    /// `needs_caller_type`/`has_bang_param` and the expression form did not,
+    /// so a field-bound `let` was inlined on one path and kept on the other.
+    ///
+    /// Build one with [`Expr::apply`]; read a name-dispatched callee with
+    /// [`Expr::callee_name`].
     Apply {
-        /// Function name.
-        name: String,
+        /// The callee: `Ref(name)` for a named call, any expression otherwise.
+        callee: Box<Expr>,
         /// Argument expressions — always at least one.
         args: Vec<Expr>,
         /// Full span of the application.
-        span: Span,
-    },
-    /// Application of an arbitrary expression (not just a name) to arguments:
-    /// `(k.unKleisli) p.first`, `(fn x -> x) 1.0`.
-    ApplyExpr {
-        /// The callee expression (a closure-valued projection, lambda, …).
-        callee: Box<Expr>,
-        /// Argument expressions.
-        args: Vec<Expr>,
-        /// Full span.
         span: Span,
     },
     /// Unary negation `-expr`.
@@ -470,6 +473,46 @@ impl Kernel {
 }
 
 impl Expr {
+    /// A named application: `name arg1 arg2 …`, as
+    /// `Apply { callee: Ref(name), args }`.
+    ///
+    /// The ONE constructor for a named call, so no caller can build an
+    /// application whose callee is a name in some other shape.
+    pub fn apply(name: impl Into<String>, args: Vec<Expr>, span: Span) -> Expr {
+        Expr::Apply {
+            callee: Box::new(Expr::Ref(name.into(), span)),
+            args,
+            span,
+        }
+    }
+
+    /// The callee's name when this is an application of a NAME, else `None`.
+    ///
+    /// Every name-dispatched arm (builtins, reserved kernels, constructors, FFI
+    /// entries, user definitions) asks this instead of matching a `name` field,
+    /// so a non-name callee automatically stays on the general call path.
+    pub fn callee_name(&self) -> Option<&str> {
+        match self {
+            Expr::Apply { callee, .. } => match callee.as_ref() {
+                Expr::Ref(name, _) => Some(name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The callee itself, when it is a bare `Ref` name.
+    ///
+    /// Unlike [`Self::callee_name`] this works on ANY expression and answers
+    /// "is this node a name?" — the form a match arm needs when it wants both
+    /// the name and the borrowed node.
+    pub fn callee_ref_name(&self) -> Option<&str> {
+        match self {
+            Expr::Ref(name, _) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     /// Whether this node IS an integer literal — the syntactic class whose
     /// runtime representation (`Int`, `Integer` or `Double`) is decided by its
     /// expected type alone.
@@ -519,7 +562,6 @@ impl Expr {
             | Expr::Neg(_, s) => *s,
             Expr::Do { span, .. } => *span,
             Expr::Apply { span, .. }
-            | Expr::ApplyExpr { span, .. }
             | Expr::Kernel { span, .. }
             | Expr::Let { span, .. }
             | Expr::Record(_, span)

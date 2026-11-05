@@ -235,14 +235,14 @@ fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr) -> Expr {
     // `,` is not an operator in Haskell 2010 — it is tuple syntax. rill spells
     // its value tuple `a , b` as `Pair { first: a, second: b }`.
     if op == InfixOp::Par {
-        return Expr::Apply {
-            name: "Pair".to_string(),
-            args: vec![Expr::Record(
+        return Expr::apply(
+            "Pair",
+            vec![Expr::Record(
                 vec![("first".to_string(), lhs), ("second".to_string(), rhs)],
                 span,
             )],
             span,
-        };
+        );
     }
     // Every remaining operand-taking operator is a NAME applied to both
     // operands — `a + b` IS `(+) a b` (System FC: there is no operator node in
@@ -255,11 +255,7 @@ fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr) -> Expr {
     let name = op
         .method_name()
         .expect("every remaining infix operator is a named application");
-    Expr::Apply {
-        name: name.to_string(),
-        args: vec![lhs, rhs],
-        span,
-    }
+    Expr::apply(name.to_string(), vec![lhs, rhs], span)
 }
 
 /// The parameter name a section lambda binds.
@@ -639,7 +635,7 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_atom(true)?);
             }
             let span = self.span_from(start);
-            return Ok(Expr::ApplyExpr {
+            return Ok(Expr::Apply {
                 callee: Box::new(callee),
                 args,
                 span,
@@ -1868,11 +1864,7 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::Backtick)?;
                 let rhs = self.parse_expr(r_bp, no_comma)?;
                 let span = lhs.span().merge(rhs.span());
-                lhs = Expr::Apply {
-                    name,
-                    args: vec![lhs, rhs],
-                    span,
-                };
+                lhs = Expr::apply(name, vec![lhs, rhs], span);
                 continue;
             }
             let rhs = self.parse_expr(r_bp, no_comma)?;
@@ -2103,7 +2095,7 @@ impl<'a> Parser<'a> {
                             args.push(self.parse_atom(true)?);
                         }
                         let span = self.span_from(start);
-                        Ok(Expr::ApplyExpr {
+                        Ok(Expr::Apply {
                             callee: Box::new(proj),
                             args,
                             span,
@@ -2125,7 +2117,7 @@ impl<'a> Parser<'a> {
                     // instead of leaving it to the reader.
                     debug_assert!(!args.is_empty(), "Apply requires at least one argument");
                     let span = t.span.merge(args.last().unwrap().span());
-                    Ok(Expr::Apply { name, args, span })
+                    Ok(Expr::apply(name, args, span))
                 } else {
                     Ok(Expr::Ref(name, t.span))
                 }
@@ -2411,7 +2403,7 @@ impl<'a> Parser<'a> {
                             args.push(self.parse_atom(true)?);
                         }
                         let span = self.span_from(start);
-                        return Ok(Expr::ApplyExpr {
+                        return Ok(Expr::Apply {
                             callee: Box::new(callee),
                             args,
                             span,
@@ -2466,7 +2458,7 @@ impl<'a> Parser<'a> {
                         args.push(self.parse_atom(true)?);
                     }
                     let span = self.span_from(start);
-                    Ok(Expr::ApplyExpr {
+                    Ok(Expr::Apply {
                         callee: Box::new(inner),
                         args,
                         span,
@@ -2543,6 +2535,16 @@ pub fn parse(tokens: &[Token], src: &[u8]) -> Result<Program, CompileError> {
 /// `f x = e` SHORTENING for `f = \x -> e`, and [`Parser::parse_equations`]
 /// already wraps them as the body's leading λ-nest ([`Param::lambda_wrap`]).
 pub(crate) fn desugar_program(p: &mut Program) {
+    curry_program(p);
+}
+
+/// Re-run the currying pass over a whole program.
+///
+/// Called by the parser (where the surface syntax first becomes core nodes) and
+/// again by [`crate::desugar::desugar_program`], which BUILDS applications of its
+/// own (`do` → `bind action (\x -> …)`, sections → lambdas, equations → matches).
+/// Both callers need the same normalization, so it lives in one place.
+pub(crate) fn curry_program(p: &mut Program) {
     curry_decls_in(&mut p.decls);
 }
 
@@ -2591,15 +2593,25 @@ fn curry_decls_in(decls: &mut Vec<Decl>) {
 /// a property of the AST rather than a list every pass must remember to copy.
 fn curry_expr(e: &mut Expr) {
     match e {
-        Expr::Apply { name, args, span } => {
+        Expr::Apply { callee, args, span } => {
+            curry_expr(callee);
             for a in args.iter_mut() {
                 curry_expr(a);
             }
             // Bind the kernel BEFORE the currying rewrite below: after it the
-            // callee is a `Ref` in an `ApplyExpr` chain, which `reduce`'s
-            // β-reduction is free to resolve against a user definition of the
-            // same spelling (that is exactly the Critical this node closes).
-            if let Some(kernel) = Kernel::from_reserved_spelling(name) {
+            // callee is a `Ref` in a single-argument `Apply` chain, which
+            // `reduce`'s β-reduction is free to resolve against a user
+            // definition of the same spelling (that is exactly the Critical this
+            // node closes). A kernel's callee is a name by construction, so a
+            // non-`Ref` callee can never match.
+            let callee_name = match callee.as_ref() {
+                Expr::Ref(name, _) => Some(name.clone()),
+                _ => None,
+            };
+            if let Some(kernel) = callee_name
+                .as_deref()
+                .and_then(Kernel::from_reserved_spelling)
+            {
                 *e = Expr::Kernel {
                     kernel,
                     args: std::mem::take(args),
@@ -2607,28 +2619,34 @@ fn curry_expr(e: &mut Expr) {
                 };
                 return;
             }
-            if args.len() > 1 {
-                let name = name.clone();
+            // `f a b` IS `((f a) b)` (Haskell 2010 §4.4.3.1): one argument per
+            // node, so the execution system's single-argument application is the
+            // AST's own shape.
+            //
+            // ONLY a NAMED callee is curried. A function-EXPRESSION callee
+            // (`(\y -> y) 1.0 2.0`) keeps its arguments on ONE node, because the
+            // application rule must see them together: splitting it types the
+            // inner `(\y -> y) 1.0` first, so an over-application is reported as
+            // whatever the lambda's result happens to be instead of the arity
+            // error the source deserves (`expression expects 1 argument(s), got
+            // 2`). `reduce` and `lower` then apply a function expression's
+            // arguments one at a time, so the runtime shape is unchanged.
+            if args.len() > 1 && matches!(callee.as_ref(), Expr::Ref(..)) {
+                let head = callee.clone();
                 let sp = *span;
-                let mut callee = Expr::ApplyExpr {
-                    callee: Box::new(Expr::Ref(name, sp)),
+                let mut chain = Expr::Apply {
+                    callee: head,
                     args: vec![args[0].clone()],
                     span: sp,
                 };
                 for a in args.iter().skip(1) {
-                    callee = Expr::ApplyExpr {
-                        callee: Box::new(callee),
+                    chain = Expr::Apply {
+                        callee: Box::new(chain),
                         args: vec![a.clone()],
                         span: a.span(),
                     };
                 }
-                *e = callee;
-            }
-        }
-        Expr::ApplyExpr { callee, args, .. } => {
-            curry_expr(callee);
-            for a in args.iter_mut() {
-                curry_expr(a);
+                *e = chain;
             }
         }
         Expr::Neg(inner, _) => curry_expr(inner),
@@ -2688,6 +2706,15 @@ fn curry_expr(e: &mut Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The callee's name, for a test that asserts a NAMED application.
+    fn callee_name_or_panic(callee: &Expr) -> &str {
+        match callee {
+            Expr::Ref(name, _) => name.as_str(),
+            other => panic!("expected a named callee, got {other:?}"),
+        }
+    }
+
     use crate::lexer::tokenize;
     use num_rational::BigRational;
 
@@ -2702,11 +2729,13 @@ mod tests {
 
     /// Descend a curried application chain (`((f a) b) c`) back to its named
     /// callee and the original argument list. Returns `None` for anything that
-    /// does not bottom out in a name-based application.
+    /// does not bottom out in a named callee.
+    ///
+    /// There is ONE application node, so the chain is uniform: a `Ref` callee
+    /// names the head, and anything else is walked further down.
     fn curry_head(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
         match e {
-            Expr::ApplyExpr { callee, args, .. } => match callee.as_ref() {
-                // Base of a curried chain: `ApplyExpr(Ref f, [a])` is `f a`.
+            Expr::Apply { callee, args, .. } => match callee.as_ref() {
                 Expr::Ref(name, _) => Some((name.as_str(), args.iter().collect())),
                 _ => {
                     let (name, mut collected) = curry_head(callee)?;
@@ -2714,7 +2743,6 @@ mod tests {
                     Some((name, collected))
                 }
             },
-            Expr::Apply { name, args, .. } => Some((name.as_str(), args.iter().collect())),
             _ => None,
         }
     }
@@ -2870,7 +2898,8 @@ mod tests {
         // `1.0 * 2.0 , 3.0` — `*` binds tighter than the `,` tuple operator:
         // the outer form is `Pair { first: (1.0 * 2.0), second: 3.0 }`.
         match body("main = 1.0 * 2.0 , 3.0") {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "Pair");
                 assert_eq!(args.len(), 1);
                 if let Expr::Record(fields, _) = &args[0] {
@@ -3140,7 +3169,8 @@ mod tests {
         // `(1.0 , 2.0)` — inside grouping parens the `,` is the tuple operator,
         // producing a `Pair { first, second }` construction.
         match body("main = (1.0 , 2.0)") {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "Pair");
                 assert_eq!(args.len(), 1);
                 if let Expr::Record(fields, _) = &args[0] {
@@ -3206,7 +3236,8 @@ mod tests {
         )
         .unwrap();
         match p.main_decl().unwrap().body() {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "f");
                 assert_eq!(args.len(), 1);
             }
@@ -3386,7 +3417,8 @@ mod tests {
     #[test]
     fn parse_simple_record() {
         match body("main = mixer { channels: 3 }") {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
                 assert_eq!(args.len(), 1);
                 match &args[0] {
@@ -3405,7 +3437,8 @@ mod tests {
     #[test]
     fn parse_nested_record() {
         match body("main = mixer { ch: { vol: 0.8 } }") {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
                 match &args[0] {
                     Expr::Record(fields, _) => {
@@ -3429,7 +3462,8 @@ mod tests {
     #[test]
     fn parse_empty_record() {
         match body("main = mixer { }") {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
                 match &args[0] {
                     Expr::Record(fields, _) => {
@@ -3445,7 +3479,8 @@ mod tests {
     #[test]
     fn parse_multi_field_record() {
         match body("main = mixer { channels: 3, gain: 0.8 }") {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
                 match &args[0] {
                     Expr::Record(fields, _) => {
@@ -3463,7 +3498,8 @@ mod tests {
     #[test]
     fn parse_record_with_trailing_comma() {
         match body("main = mixer { channels: 3, }") {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
                 match &args[0] {
                     Expr::Record(fields, _) => {
@@ -4002,7 +4038,8 @@ mod tests {
     fn parses_field_access_as_argument() {
         let p = prog("main = f p.x");
         match p.main_decl().unwrap().body() {
-            Expr::Apply { name, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
+                let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "f");
                 assert_eq!(args.len(), 1);
                 assert!(matches!(&args[0], Expr::FieldProject { .. }));

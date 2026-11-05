@@ -22,21 +22,16 @@ use rill_lang::{lexer::tokenize, parser::parse};
 
 fn walk(e: &Expr, bad: &mut Vec<String>) {
     match e {
-        Expr::Apply { name, args, .. } => {
+        Expr::Apply { callee, args, .. } => {
             if args.is_empty() {
-                bad.push(name.clone());
+                bad.push(format!("{callee:?}"));
             }
-            for a in args {
-                walk(a, bad);
-            }
-        }
-        Expr::Lambda { body, .. } => walk(body, bad),
-        Expr::ApplyExpr { callee, args, .. } => {
             walk(callee, bad);
             for a in args {
                 walk(a, bad);
             }
         }
+        Expr::Lambda { body, .. } => walk(body, bad),
         Expr::Let { decls, body, .. } => {
             for d in decls {
                 if let Decl::Eval { body, .. } = d {

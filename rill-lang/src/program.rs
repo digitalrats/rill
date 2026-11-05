@@ -1146,7 +1146,6 @@ mod program_value_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -1184,7 +1183,6 @@ mod program_value_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: vec![ParamDef {
@@ -1243,7 +1241,6 @@ mod program_value_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: vec![ParamDef {
@@ -1298,7 +1295,6 @@ mod program_value_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: vec![ParamDef {
@@ -1352,7 +1348,6 @@ mod program_value_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),

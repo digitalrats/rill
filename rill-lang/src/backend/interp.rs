@@ -7574,7 +7574,6 @@ mod closure_dispatch_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: Default::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -7638,7 +7637,6 @@ mod closure_dispatch_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: Default::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -7733,7 +7731,6 @@ mod value_track_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -8570,7 +8567,6 @@ mod lazy_track_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -8969,7 +8965,6 @@ mod dictionary_walker_tests {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
-            num_outputs: 0,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),

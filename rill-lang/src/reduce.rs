@@ -61,33 +61,29 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             ty: ty.clone(),
             span: *span,
         },
-        Expr::Apply { name, args, span } => {
+        Expr::Apply { callee, args, span } => {
             let reduced_args: Vec<Expr> = args.iter().map(|a| substitute(a, subst)).collect();
             // A parameter applied by name (`f g = g 1.0`) substitutes to a
             // function EXPRESSION in callee position. Keeping the original name
             // would leave the binder dangling — the reduced body called a `g`
-            // that no longer exists ("unknown `g` in value lowering"). Applying
-            // an expression instead is ordinary Haskell 2010 §4.1.3 application,
-            // and every later pass handles a callee expression (`infer` and
-            // `lower` both un-curry a `Ref` chain).
-            match subst.get(name) {
-                Some(replacement) => Expr::ApplyExpr {
-                    callee: Box::new(replacement.clone()),
-                    args: reduced_args,
-                    span: *span,
+            // that no longer exists ("unknown `g` in value lowering"). There is
+            // now ONE application node, so the replacement simply becomes its
+            // callee; the old two-node form had to branch on which node a name
+            // happened to be spelled in, and that branch was itself a place for
+            // the two shapes to disagree.
+            let new_callee = match callee.as_ref() {
+                Expr::Ref(name, _) => match subst.get(name) {
+                    Some(replacement) => replacement.clone(),
+                    None => Expr::Ref(name.clone(), *span),
                 },
-                None => Expr::Apply {
-                    name: name.clone(),
-                    args: reduced_args,
-                    span: *span,
-                },
+                other => substitute(other, subst),
+            };
+            Expr::Apply {
+                callee: Box::new(new_callee),
+                args: reduced_args,
+                span: *span,
             }
         }
-        Expr::ApplyExpr { callee, args, span } => Expr::ApplyExpr {
-            callee: Box::new(substitute(callee, subst)),
-            args: args.iter().map(|a| substitute(a, subst)).collect(),
-            span: *span,
-        },
         Expr::FieldProject {
             record,
             field,
@@ -350,15 +346,123 @@ fn is_constrained_decl(decl: &Decl) -> bool {
 /// through the curried `ApplyExpr` arm expanded forever, and pushing the name
 /// onto `reducing` around the recursive `reduce_expr` call did not stop it —
 /// the nested call is re-applied by a LATER step after the guard is released.
+/// The node count of an expression — the metric the inlining threshold uses.
+///
+/// Counting NODES (not bytes, not identifiers) is enough because inlining cost
+/// is dominated by how much tree the substituted body contributes: every node
+/// becomes registers and instructions downstream.
+pub(crate) fn expr_nodes(e: &Expr) -> usize {
+    match e {
+        Expr::Apply { callee, args, .. } => {
+            1 + expr_nodes(callee) + args.iter().map(expr_nodes).sum::<usize>()
+        }
+        Expr::Lambda { body, .. } => 1 + expr_nodes(body),
+        Expr::Let { decls, body, .. } => {
+            1 + expr_nodes(body)
+                + decls
+                    .iter()
+                    .filter(|d| !d.is_type_declaration())
+                    .map(|d| expr_nodes(d.body()))
+                    .sum::<usize>()
+        }
+        Expr::Record(fields, _) => 1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>(),
+        Expr::MapLit(fields, _) => 1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>(),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            1 + expr_nodes(scrutinee)
+                + arms
+                    .iter()
+                    .flat_map(|a| a.guards.iter())
+                    .map(|(_, b)| expr_nodes(b))
+                    .sum::<usize>()
+        }
+        Expr::If {
+            cond, then, els, ..
+        } => 1 + expr_nodes(cond) + expr_nodes(then) + expr_nodes(els),
+        Expr::ListLit(elems, _) => 1 + elems.iter().map(expr_nodes).sum::<usize>(),
+        Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => 1 + expr_nodes(inner),
+        Expr::FieldProject { record, .. } => 1 + expr_nodes(record),
+        Expr::FieldUpdate { record, value, .. } => 1 + expr_nodes(record) + expr_nodes(value),
+        Expr::ActorParam { default, .. } => 1 + default.as_ref().map_or(0, |d| expr_nodes(d)),
+        Expr::Do { stmts, result, .. } => 1 + result_node_count(stmts) + expr_nodes(result),
+        _ => 1,
+    }
+}
+
+fn result_node_count(stmts: &[crate::ast::DoStmt]) -> usize {
+    stmts
+        .iter()
+        .map(|st| match st {
+            crate::ast::DoStmt::Bind(_, e)
+            | crate::ast::DoStmt::Let(_, e)
+            | crate::ast::DoStmt::Stmt(e) => expr_nodes(e),
+        })
+        .sum()
+}
+
+/// The largest body, in [`expr_nodes`], that β-reduction may inline.
+///
+/// GHC bounds inlining by size and depth (`-fmax-inline-*`); without a bound the
+/// reducer expands EVERY non-recursive call at EVERY call site. Measured on this
+/// tree, that produced 5 fresh fragments per `do` statement (one `write` = 40
+/// fragments) because `instance Monad IO`'s `bind` body is a 4-level λ-nest plus
+/// two `let`s, re-expanded once per statement.
+///
+/// **The number**: the Prelude's own bodies measured 1..20 nodes (median well
+/// under 10), so a threshold of 16 keeps every small helper inlinable —
+/// `otherwise`, the `box*`/`unbox*` pair, `gcd`, `fromIntegral`, the array
+/// accessors — while leaving the genuinely structural bodies (`writeArray` 20,
+/// `modifyArray` 20, `ixmap` 19) on the closure path. Completion stays correct
+/// either way: an un-inlined call is dispatched through its fragment, exactly as
+/// `has_bang_param` and the recursion guards already do.
+const MAX_INLINE_NODES: usize = 16;
+
+/// Bodies the threshold must NOT block, because the closure path cannot compile
+/// them standalone yet (OD-78).
+///
+/// `apply k x = let u = k.unKleisli in u x` has no self-contained lowering: the
+/// callable `u` comes from a record FIELD, so its type is only known once the
+/// caller's argument type is substituted in. Measured on this tree: the closure
+/// path reports `unknown \`u\` in value lowering`, and without the call the type
+/// checker reports `Ambiguous type variable`. That is a PRE-EXISTING gap, which
+/// only becomes visible because an over-threshold body would stop being inlined.
+///
+/// The escape is keyed on exactly the shape the gap needs — a `let` in the body
+/// whose right-hand side is a FIELD PROJECTION. Keeping those inlinable costs
+/// little while OD-78 is open, and nothing else is exempt.
+fn needs_caller_type(decl: &Decl) -> bool {
+    fn field_bound_let(e: &Expr) -> bool {
+        match e {
+            Expr::Let { decls, body, .. } => {
+                decls.iter().any(|d| {
+                    !d.is_type_declaration() && matches!(d.body(), Expr::FieldProject { .. })
+                }) || field_bound_let(body)
+            }
+            Expr::Apply { callee, args, .. } => {
+                field_bound_let(callee) || args.iter().any(field_bound_let)
+            }
+            Expr::Lambda { body, .. } => field_bound_let(body),
+            Expr::If {
+                cond, then, els, ..
+            } => field_bound_let(cond) || field_bound_let(then) || field_bound_let(els),
+            _ => false,
+        }
+    }
+    !decl.is_type_declaration() && field_bound_let(decl.body())
+}
+
+/// Whether `decl`'s body is small enough to substitute at a call site.
+fn is_inlinable(decl: &Decl) -> bool {
+    expr_nodes(decl.body()) <= MAX_INLINE_NODES
+}
+
 pub(crate) fn is_self_recursive(decl: &Decl) -> bool {
     let name = decl.name();
     fn mentions(e: &Expr, name: &str) -> bool {
         match e {
             Expr::Ref(n, _) => n == name,
-            Expr::Apply { name: n, args, .. } => {
-                n == name || args.iter().any(|a| mentions(a, name))
-            }
-            Expr::ApplyExpr { callee, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
                 mentions(callee, name) || args.iter().any(|a| mentions(a, name))
             }
             Expr::Lambda { body, .. } => mentions(body, name),
@@ -393,10 +497,7 @@ fn group_mentions(decl: &Decl, group: &HashSet<&str>) -> bool {
     fn walk(e: &Expr, group: &HashSet<&str>) -> bool {
         match e {
             Expr::Ref(n, _) => group.contains(n.as_str()),
-            Expr::Apply { name, args, .. } => {
-                group.contains(name.as_str()) || args.iter().any(|a| walk(a, group))
-            }
-            Expr::ApplyExpr { callee, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
                 walk(callee, group) || args.iter().any(|a| walk(a, group))
             }
             Expr::Lambda { body, .. } => walk(body, group),
@@ -555,17 +656,80 @@ fn reduce_expr(
                 e.clone()
             }
         }
-        Expr::Apply { name, args, span } => {
+        Expr::Apply { callee, args, span } => {
             let reduced_args: Vec<Expr> = args
                 .iter()
                 .map(|a| reduce_expr(a, ctx, cafs, reducing, mode))
                 .collect();
+            // ONE application node, so ONE inlining decision. Only a NAMED
+            // callee can be a definition; anything else (a projection, a
+            // lambda, a call result) is an opaque closure application that
+            // β-reduction leaves alone — the runtime dispatches it.
+            //
+            // This is the merge's whole point: the former `ApplyExpr` arm made
+            // the same decision with a SUBSET of these guards (`has_bang_param`
+            // and `needs_caller_type` were missing), so a field-bound `let` was
+            // inlined on one path and kept on the other.
+            // Unary β-reduction: `(\x -> body) v` → `body[x := v]`. A named
+            // curried definition reduces the same way — after currying its
+            // parameter list is empty and its body is a lambda. A NON-name
+            // callee has no definition to peel, so it never gets here.
+            if reduced_args.len() == 1 {
+                if let Some((decl_name, param, body)) = unary_reduct(callee, ctx, cafs) {
+                    // A call to a definition currently on the β-reduction path
+                    // is recursion: leave it for lowering to suspend as a lazy
+                    // thunk — inlining would recurse forever.
+                    let recursive = decl_name.is_some_and(|n| reducing.contains(n));
+                    // A SELF-referential definition is recursion even when
+                    // `reducing` is empty at this instant: the substituted body
+                    // re-creates the call, and since the guard is released
+                    // between steps the expansion restarts instead of ending
+                    // (OD-72 — measured: `rep g x = cons x (rep g x)` expanded
+                    // forever while `reducing` stayed `{__rill_eval}`).
+                    let self_recursive =
+                        decl_name.is_some_and(|n| ctx.get(n).is_some_and(is_self_recursive));
+                    // The SAME inlining guards the named arm applies. This arm
+                    // used to omit `has_bang_param` and `needs_caller_type`, so a
+                    // bang parameter lost its entry force and a field-bound
+                    // `let` lost the caller's expected type — the two arms
+                    // disagreeing about one decision.
+                    let decl = decl_name.and_then(|n| ctx.get(n));
+                    let too_big =
+                        decl.is_some_and(|d| !d.is_type_declaration() && !is_inlinable(d));
+                    let bang_param = decl.is_some_and(has_bang_param);
+                    let needs_type = decl.is_some_and(needs_caller_type);
+                    if param != "_"
+                        && !recursive
+                        && !self_recursive
+                        && !too_big
+                        && !bang_param
+                        && !needs_type
+                    {
+                        let mut subst = HashMap::new();
+                        subst.insert(param.to_string(), reduced_args[0].clone());
+                        let inlined =
+                            reduce_expr(&substitute(body, &subst), ctx, cafs, reducing, mode);
+                        return inlined;
+                    }
+                }
+            }
+            // Only a NAMED callee can be a definition to inline. Anything else
+            // (a projection, a lambda that the unary reduction above did not
+            // consume, a call result) is an opaque closure application the
+            // runtime dispatches, so it is left in place.
+            let Expr::Ref(name, _) = callee.as_ref() else {
+                return Expr::Apply {
+                    callee: Box::new(reduce_expr(callee, ctx, cafs, reducing, mode)),
+                    args: reduced_args,
+                    span: *span,
+                };
+            };
             // A class-constrained definition keeps its call: the class variable
             // is solved at this call site during lowering, which β-substitutes
             // the body with the parameter bindings in scope.
             if ctx.get(name).is_some_and(is_constrained_decl) {
                 return Expr::Apply {
-                    name: name.clone(),
+                    callee: callee.clone(),
                     args: reduced_args,
                     span: *span,
                 };
@@ -576,7 +740,7 @@ fn reduce_expr(
             // drop the applied arguments.
             if is_closure_def(ctx, name, &mut HashSet::new()) {
                 return Expr::Apply {
-                    name: name.clone(),
+                    callee: callee.clone(),
                     args: reduced_args,
                     span: *span,
                 };
@@ -594,7 +758,7 @@ fn reduce_expr(
                     .is_some_and(|d| !d.is_type_declaration() && d.arity() > 0)
             {
                 return Expr::Apply {
-                    name: name.clone(),
+                    callee: callee.clone(),
                     args: reduced_args,
                     span: *span,
                 };
@@ -604,7 +768,7 @@ fn reduce_expr(
                     // Type declarations aren't signal definitions — keep the
                     // application as-is rather than inlining a sentinel body.
                     Expr::Apply {
-                        name: name.clone(),
+                        callee: callee.clone(),
                         args: reduced_args,
                         span: *span,
                     }
@@ -617,7 +781,7 @@ fn reduce_expr(
                     // (a bang parameter keeps its signature type instead of the
                     // scalar default).
                     Expr::Apply {
-                        name: name.clone(),
+                        callee: callee.clone(),
                         args: reduced_args,
                         span: *span,
                     }
@@ -626,7 +790,33 @@ fn reduce_expr(
                     // the β-reduction path. Leave the Apply for lowering to
                     // suspend as a lazy thunk — inlining would recurse forever.
                     Expr::Apply {
-                        name: name.clone(),
+                        callee: callee.clone(),
+                        args: reduced_args,
+                        span: *span,
+                    }
+                } else if !is_inlinable(decl) {
+                    // Inlining is BOUNDED, like GHC's `-fmax-inline-*`. A body
+                    // past the threshold stays a call: the closure path
+                    // dispatches it, and the reducer does not copy the tree into
+                    // every call site (measured: an unbounded reducer expanded
+                    // `instance Monad IO`'s `bind` once per `do` statement, five
+                    // fragments each).
+                    Expr::Apply {
+                        callee: callee.clone(),
+                        args: reduced_args,
+                        span: *span,
+                    }
+                } else if needs_caller_type(decl) {
+                    // The body contains a field-bound `let` (`apply k x = let u
+                    // = k.unKleisli in u x`). Its projection is typed only by the
+                    // CALL SITE's expected type, so inlining it here would
+                    // substitute a body whose field has no type to project from —
+                    // measured as `cannot resolve method 'return' of 'Monad': the
+                    // expected type is not concrete` on the Kleisli arrow tower.
+                    // Keep the call; lowering dispatches it with the expectation
+                    // in hand.
+                    Expr::Apply {
+                        callee: callee.clone(),
                         args: reduced_args,
                         span: *span,
                     }
@@ -637,7 +827,7 @@ fn reduce_expr(
                     // expansion restarts instead of terminating (OD-72). Leave
                     // the call for lowering, which suspends it as a lazy thunk.
                     Expr::Apply {
-                        name: name.clone(),
+                        callee: callee.clone(),
                         args: reduced_args,
                         span: *span,
                     }
@@ -690,7 +880,7 @@ fn reduce_expr(
                     let wrapped = if reduced_args.len() > np {
                         match inlined {
                             Expr::Ref(inner_name, _) => Expr::Apply {
-                                name: inner_name,
+                                callee: Box::new(Expr::Ref(inner_name, *span)),
                                 args: reduced_args[np..].to_vec(),
                                 span: *span,
                             },
@@ -699,7 +889,7 @@ fn reduce_expr(
                             // chain): re-apply the leftover arguments to the
                             // inlined callee so they are not dropped
                             // (`let u = k.f in u x`).
-                            other => Expr::ApplyExpr {
+                            other => Expr::Apply {
                                 callee: Box::new(other),
                                 args: reduced_args[np..].to_vec(),
                                 span: *span,
@@ -721,52 +911,10 @@ fn reduce_expr(
             } else {
                 // Builtin, math, or unknown — leave as-is
                 Expr::Apply {
-                    name: name.clone(),
+                    callee: callee.clone(),
                     args: reduced_args,
                     span: *span,
                 }
-            }
-        }
-        Expr::ApplyExpr { callee, args, span } => {
-            let rc = reduce_expr(callee, ctx, cafs, reducing, mode);
-            let ra: Vec<Expr> = args
-                .iter()
-                .map(|a| reduce_expr(a, ctx, cafs, reducing, mode))
-                .collect();
-            // Unary β-reduction. The parser's currying pass turns `f a b` into a
-            // right-nested chain of single-argument `ApplyExpr` nodes, so a
-            // function-valued callee is peeled one argument at a time:
-            // `((\x -> body) v)` → `body[x := v]`. A named curried definition
-            // (`twice = \f -> \x -> f (f x)`) reduces the same way: after
-            // currying its parameter list is empty and its body is a lambda.
-            if ra.len() == 1 {
-                if let Some((decl_name, param, body)) = unary_reduct(&rc, ctx, cafs) {
-                    // A call to a definition currently on the β-reduction path
-                    // is recursion: leave it for lowering to suspend as a lazy
-                    // thunk — inlining would recurse forever.
-                    let recursive = decl_name.is_some_and(|n| reducing.contains(n));
-                    // A SELF-referential definition is recursion even when
-                    // `reducing` is empty at this instant: the substituted body
-                    // re-creates the call, and since the guard is released
-                    // between steps the expansion restarts instead of ending
-                    // (OD-72 — measured: `rep g x = cons x (rep g x)` reached
-                    // through the parser's curried `ApplyExpr` chain expanded
-                    // forever while `reducing` stayed `{__rill_eval}`).
-                    let self_recursive =
-                        decl_name.is_some_and(|n| ctx.get(n).is_some_and(is_self_recursive));
-                    if param != "_" && !recursive && !self_recursive {
-                        let mut subst = HashMap::new();
-                        subst.insert(param.to_string(), ra[0].clone());
-                        let inlined =
-                            reduce_expr(&substitute(body, &subst), ctx, cafs, reducing, mode);
-                        return inlined;
-                    }
-                }
-            }
-            Expr::ApplyExpr {
-                callee: Box::new(rc),
-                args: ra,
-                span: *span,
             }
         }
         // A kernel application: never a user definition, so never inlined — its
@@ -795,9 +943,20 @@ fn reduce_expr(
             // β-reduction inlines a parameterless binding at each use site, but it
             // deliberately leaves a FUNCTION call alone in one case: a local
             // function has no top-level scheme, so lowering can only install it
-            // from this node. Keep the node exactly when a surviving `Apply`
-            // still names one of its function bindings. A bang binding always
-            // keeps it — its force happens at the binding point.
+            // from this node. Keep the node exactly when a surviving use still
+            // names one of its bindings. A bang binding always keeps it — its
+            // force happens at the binding point.
+            //
+            // The condition is "the binding is STILL REFERENCED", not "the
+            // binding takes parameters". β-reduction is not guaranteed to fire:
+            // `unary_reduct` only substitutes through a λ, so an arity-0 binding
+            // whose body is NOT a λ — `let u = k.unKleisli in u x` — survives
+            // into the reduced body only as a call `u x`, with nothing left to
+            // bind it. Dropping the node there left `u` free, and lowering
+            // reported `unknown u` (measured on the Kleisli arrow tower:
+            // `apply k x = let u = k.unKleisli in u x`). An arity-0 binding that
+            // WAS inlined no longer occurs in the body, so it does not keep the
+            // node — which is why this is the same test for both arities.
             let mut applied = HashSet::new();
             crate::lower::collect_decl_ref_names(&reduced_body, &mut applied);
             // A `let` group that mentions ITSELF must keep the node: inlining a
@@ -811,7 +970,7 @@ fn reduce_expr(
             let keep = cyclic
                 || decls
                     .iter()
-                    .any(|d| d.is_bang() || (d.arity() > 0 && applied.contains(d.name())));
+                    .any(|d| d.is_bang() || applied.contains(d.name()));
             if keep {
                 Expr::Let {
                     decls: reduced_decls,
@@ -1051,8 +1210,7 @@ mod tests {
     fn contains_name(e: &Expr, name: &str) -> bool {
         match e {
             Expr::Ref(n, _) => n == name,
-            Expr::Apply { args, .. } => args.iter().any(|a| contains_name(a, name)),
-            Expr::ApplyExpr { callee, args, .. } => {
+            Expr::Apply { callee, args, .. } => {
                 contains_name(callee.as_ref(), name) || args.iter().any(|a| contains_name(a, name))
             }
             Expr::Neg(i, _) => contains_name(i.as_ref(), name),
@@ -1074,8 +1232,7 @@ mod tests {
         // Flatten a name-based application chain to `(name, [args])`.
         fn head(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
             match e {
-                Expr::Apply { name, args, .. } => Some((name.as_str(), args.iter().collect())),
-                Expr::ApplyExpr { callee, args, .. } => match callee.as_ref() {
+                Expr::Apply { callee, args, .. } => match callee.as_ref() {
                     Expr::Ref(n, _) => Some((n.as_str(), args.iter().collect())),
                     _ => {
                         let (n, mut all) = head(callee)?;
@@ -1150,7 +1307,7 @@ mod tests {
         // stay the `lowpass` reference, not be inlined or folded.
         let body = reduced_body("main = lowpass 1000.0 0.7");
         let mut e = &body;
-        while let Expr::ApplyExpr { callee, .. } = e {
+        while let Expr::Apply { callee, .. } = e {
             e = callee;
         }
         match e {

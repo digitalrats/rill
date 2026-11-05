@@ -30,15 +30,15 @@ fn parses_main_simple() {
     let main = prg.main_decl().unwrap();
     // The unary core curries a multi-argument application into a right-nested
     // chain of single-argument `ApplyExpr` nodes:
-    // `sine 440.0 0.5` => `ApplyExpr(ApplyExpr(Ref sine, [440.0]), [0.5])`.
+    // `sine 440.0 0.5` => `Apply(Apply(Ref sine, [440.0]), [0.5])`.
     assert!(
         matches!(
             main.body(),
-            Expr::ApplyExpr { callee, args, .. }
+            Expr::Apply { callee, args, .. }
                 if args.len() == 1
                     && matches!(
                         callee.as_ref(),
-                        Expr::ApplyExpr { callee, args, .. }
+                        Expr::Apply { callee, args, .. }
                             if args.len() == 1
                                 && matches!(callee.as_ref(), Expr::Ref(n, _) if n == "sine")
                     )
