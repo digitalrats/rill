@@ -5855,25 +5855,13 @@ fn infer_expr_expected(
     e: &Expr,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
+    // ONE function, recursively: the type-record and the shape dispatch live
+    // together so no caller can run the dispatch and forget to record (a split
+    // into wrapper + `_inner` did exactly that while the `do` trampoline was
+    // being built — the continuation was inferred through `_inner` and every
+    // expression inside it lost its `span -> type` entry).
     let span = e.span();
-    let ty = infer_expr_expected_inner(ctx, e, expected)?;
-    // The RESOLVED type: a variable the substitution has solved reports its
-    // solution, which is what a consumer needs. A genuinely polymorphic
-    // position stays a variable, and the consumer falls back to its own
-    // knowledge (a call site's instantiation).
-    let resolved = ctx.subst.resolve_value(&ty.vty);
-    if ty.arity_in() == 0 && ty.arity_out() == 1 {
-        ctx.value_tys.insert((span.start, span.end), resolved);
-    }
-    Ok(ty)
-}
-
-fn infer_expr_expected_inner(
-    ctx: &mut Ctx,
-    e: &Expr,
-    expected: Option<ValueTy>,
-) -> Result<ArrowTy, CompileError> {
-    match e {
+    let ty = match e {
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
         Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::Void)),
@@ -6441,7 +6429,16 @@ fn infer_expr_expected_inner(
                 vec![ValueTy::String, val_ty],
             )))
         }
+    }?;
+    // The RESOLVED type: a variable the substitution has solved reports its
+    // solution, which is what a consumer needs. A genuinely polymorphic position
+    // stays a variable, and the consumer falls back to its own knowledge (a call
+    // site's instantiation).
+    let resolved = ctx.subst.resolve_value(&ty.vty);
+    if ty.arity_in() == 0 && ty.arity_out() == 1 {
+        ctx.value_tys.insert((span.start, span.end), resolved);
     }
+    Ok(ty)
 }
 
 fn infer_ref(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, CompileError> {
