@@ -4,7 +4,9 @@
 
 **Goal:** Make `ValueTy::Thunk` mean exactly `* -> *` — one argument type and one result type — by deleting the vector form and every workaround that exists because of it.
 
-**Architecture:** `Thunk(Vec<ValueTy>, Vec<ValueTy>)` currently encodes four different things in one variant (arrow, flat n-ary function, constant, unknown). Replace it with `Thunk(Box<ValueTy>, Box<ValueTy>)`. Multi-arity becomes nesting, which the codebase already produces everywhere except one site. `flatten_thunk` (3 copies) and `Scheme::lam_count` are workarounds for the vector form and are deleted; call arity is read from the type.
+**Architecture:** `Thunk(Vec<ValueTy>, Vec<ValueTy>)` is the TYPE-LEVEL encoding of an arrow, and it encodes four different things in one variant (arrow, flat n-ary function, constant, unknown). Replace it with `Thunk(Box<ValueTy>, Box<ValueTy>)` — exactly `* -> *`. Multi-arity becomes nesting, which the codebase already produces everywhere except one site.
+
+**Scope boundary (load-bearing).** This plan changes the TYPE encoding only. `FuncSig { value_ins: usize }` in the IR is NOT touched: at that level arity is a FRAME SIZE, not a type, so a count is the right representation there. `Thunk` is how a function type is spelled in the type checker and in lowering's type records; it is not "a function in the program".
 
 **Tech Stack:** Rust, `rill-lang` crate, no new dependencies.
 
@@ -26,6 +28,7 @@
 - **A signature whose result is an arrow** (`f :: Double -> (Double -> Double)`) must accept two arguments, because its type has two.
 - **A constructor** applied with a surplus argument must be a type mismatch, not an arity verdict.
 - **Dictionary slots** (`ValueTy::Dict`) appear inside function arguments and must survive the change untouched.
+- **`FuncSig::value_ins` must not change.** It is the IR's arity and is a frame size; a refactor of the TYPE encoding that touches it has crossed the scope boundary.
 - **A constant is already a plain value** (`c = 1.5` → `Value::Double`, not a callable). This must stay true; the plan must not turn it into a nullary function while removing the empty-vector form.
 
 ---
@@ -48,7 +51,9 @@ It must record, each with its measurement:
 4. `Thunk([], [t])` means "constant" (`ty.rs:153`) and `Thunk([], [])` means "unknown" (`infer.rs:10688`) — two non-arrow meanings in the arrow variant.
 5. THREE flatten copies exist from reconciling flat and nested forms: `ty.rs:5245` `flatten_thunk`, `infer.rs:1059` `flatten_thunk`, `lower.rs:585` `flatten_value_thunk`. The lowering copy's doc comment says it mirrors `types::infer::flatten_thunk`, and `lower.rs:605` adds `is_curried_thunk` — a predicate that exists only because a flat `Thunk` and a curried nest are two spellings of one thing.
 6. `Scheme::lam_count` duplicates arity a fourth way — 45 mentions (42 in `infer.rs`, 3 in `ty.rs`); measured divergence: `f :: Double -> (Double -> Double); f x = \y -> x + y` has `lam_count == 1`, type arity 2, and `f 1.0 2.0` is ACCEPTED by GHC 9.10.3.
-7. Target: `Thunk(Box<ValueTy>, Box<ValueTy>)` = GHC's `* -> *`; n-arity is nesting; constant is not a function; unknown becomes `Option`-free by using a dedicated sentinel decided in Task 2.
+7. Target: `Thunk(Box<ValueTy>, Box<ValueTy>)` = GHC's `* -> *`; n-arity is nesting.
+8. The IR already represents arity correctly and independently: `FuncSig { value_ins: usize }` is a frame size, not a type, and `run_call` reads it (`interp.rs:7119`). `ValueFunc { arity: usize }` is DEAD — measured: `value_funcs` is `Vec::new()` at every construction site and has no `.push` anywhere, so its `arity` is never read by anything. `FragmentIr::output_value_regs` is a `Vec<usize>` read only as `.first()` / `.is_empty()` (`interp.rs:7202, 7209`).
+9. Therefore a constant and the empty-vector form are TYPE-level questions only; the runtime's `apply_callable` is already unary, so "a callable with no argument" is inexpressible at run time and needs no type-level representation to forbid it.
 
 - [ ] **Step 2: Commit**
 
@@ -364,7 +369,34 @@ git commit -m 'Pin the function-value behaviours the binary arrow must keep'
 
 ---
 
-### Task 7: Close the gap rows
+### Task 7: Delete the dead arity fields the measurement found
+
+**Files:**
+- Modify: `rill-lang/src/ir.rs` (`ValueFunc`), `rill-lang/src/lower.rs`, `rill-lang/src/program.rs`, `rill-lang/src/backend/interp.rs`
+- Test: covered by the gate (no behaviour changes)
+
+**Interfaces:**
+- Consumes: the measurement in the design note (item 8).
+- Produces: `ValueFunc` without `arity`; `FragmentIr::output_value_regs` stays (it is read as a first-element accessor, which is a separate cleanup, recorded as a gap).
+
+- [ ] **Step 1: Prove the field is dead**
+
+Run: `grep -rn 'value_funcs' rill-lang/src/ | grep -v 'Vec::new()'` — expect only the struct field, the lowering field, and the move into `Ir`. Expect ZERO `.push`.
+
+- [ ] **Step 2: Remove `ValueFunc::arity`**
+
+It has no reader; removing it makes "arity lives in `FuncSig::value_ins`" a single statement rather than two.
+
+- [ ] **Step 3: Gate, then commit**
+
+```bash
+git add rill-lang/src
+git commit -m 'Drop ValueFunc::arity, which nothing reads'
+```
+
+---
+
+### Task 8: Close the gap rows
 
 **Files:**
 - Modify: `docs/superpowers/DOCS-GAPS.md`
