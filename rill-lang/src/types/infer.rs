@@ -761,9 +761,6 @@ fn apply_args_curried(
         if let Expr::IntegerLit(..) | Expr::FractionalLit(..) = a {
             record_literal_instance(ctx, a.span());
         }
-        if std::env::var("RILL_ARG2").is_ok() {
-            eprintln!("ARG2 at={at:?} pt={pt:?}");
-        }
         match rule {
             // An ordinary application: the argument must inhabit the parameter,
             // exactly. In particular a numeric literal does NOT widen into a
@@ -2900,11 +2897,6 @@ pub(crate) fn discharge_def_constraints(
         } else {
             env.type_name_of_vty(bound)
         };
-        if std::env::var("RILL_DBG_ENT").is_ok() {
-            eprintln!(
-                "ENT class={class} decl={decl_name} bound={bound:?} arity={arity} key={key:?}"
-            );
-        }
         let Some(key) = key else {
             continue;
         };

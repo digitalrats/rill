@@ -1796,13 +1796,6 @@ impl<'a> Lowerer<'a> {
         expected: Option<&ValueTy>,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        if std::env::var("PAV").is_ok() {
-            eprintln!(
-                "PAV lower_apply_value callee={:?} nargs={} expected={expected:?}",
-                format!("{callee:?}").chars().take(40).collect::<String>(),
-                args.len()
-            );
-        }
         // Thread the call's expected result type into the callee as a `Func`
         // signature so a result-directed method chain in callee position
         // (`(compose …).unKleisli` in a `Just`-matched scrutinee) resolves its
@@ -1823,9 +1816,6 @@ impl<'a> Lowerer<'a> {
                     // and which the body's own demands can still solve.
                     {
                         let probed = self.peek_value_ty(a);
-                        if std::env::var("PQ9").is_ok() {
-                            eprintln!("PQ9 arg probe = {probed:?}");
-                        }
                         probed
                     }
                     .unwrap_or_else(|| {
@@ -3542,12 +3532,6 @@ impl<'a> Lowerer<'a> {
                                         crate::types::infer::ClassVarSubst::Ty(t) => t,
                                         _ => self.env.vty_of_name(&key).unwrap_or(ValueTy::Double),
                                     });
-                            if std::env::var("QY").is_ok() {
-                                eprintln!(
-                                    "QY {class_name}.{name} expected={expected:?} recorded_ok={}",
-                                    recorded.is_some()
-                                );
-                            }
                             let exp = match expected.cloned().or(recorded) {
                                 Some(t) => t,
                                 None => {
@@ -4396,12 +4380,6 @@ impl<'a> Lowerer<'a> {
                 // than the signature is partial application: the result is a
                 // curry closure that captures the function and the applied
                 // args, re-applying them with the remaining args on call.
-                if std::env::var("QZ").is_ok() {
-                    eprintln!(
-                        "QZ call name={name} argc={} expected={expected:?}",
-                        call_args.len()
-                    );
-                }
                 let callee_res = self.lower_value_ref(name, *span);
                 let (callee_reg, callee_ty) = callee_res?;
                 match &callee_ty {
