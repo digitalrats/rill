@@ -1344,7 +1344,7 @@ impl<'a> Lowerer<'a> {
             dst: rec,
             fields: vec![effect],
         });
-        (rec, ValueTy::Con("ST".into(), vec![ValueTy::Void, payload]))
+        (rec, ValueTy::Con("ST".into(), vec![ValueTy::Unit, payload]))
     }
 
     /// Lower `runSTArray (fn s -> body)` — the freezing sibling of `runST`.
@@ -1454,7 +1454,7 @@ impl<'a> Lowerer<'a> {
             starray_handle_types(arg_tys.first())
         };
         let payload = if allocates {
-            ValueTy::Con("STArray".into(), vec![ValueTy::Void, index.clone(), elem])
+            ValueTy::Con("STArray".into(), vec![ValueTy::Unit, index.clone(), elem])
         } else if matches!(op, ValueEffectOp::ReadArrayFlat) {
             elem
         } else if matches!(op, ValueEffectOp::GetArrayBounds) {
@@ -1463,7 +1463,7 @@ impl<'a> Lowerer<'a> {
             ValueTy::Con("List".into(), vec![elem])
         } else {
             // `writeArrayFlat` / `modifyArrayFlat`.
-            ValueTy::Void
+            ValueTy::Unit
         };
         let effect = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueEffectOp {
@@ -2789,7 +2789,7 @@ impl<'a> Lowerer<'a> {
                                 init,
                                 ValueTy::Con(
                                     "STRef".into(),
-                                    vec![ValueTy::Void, concrete_or_double(ty)],
+                                    vec![ValueTy::Unit, concrete_or_double(ty)],
                                 ),
                             ));
                         }
@@ -2809,7 +2809,7 @@ impl<'a> Lowerer<'a> {
                             });
                             return Ok(self.finish_st_effect(read, elem));
                         }
-                        _ => ValueTy::Void,
+                        _ => ValueTy::Unit,
                     };
                     let mut regs = Vec::with_capacity(arity);
                     for a in call_args {
@@ -2905,7 +2905,7 @@ impl<'a> Lowerer<'a> {
                             };
                             ValueTy::Con("List".into(), vec![elem])
                         }
-                        _ => ValueTy::Void,
+                        _ => ValueTy::Unit,
                     };
                     let effect = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueEffectOp {
@@ -2965,7 +2965,7 @@ impl<'a> Lowerer<'a> {
                         self.next_tyvar += 1;
                         let elem = ValueTy::Var(v);
                         let maybe_elem = ValueTy::Con("Maybe".into(), vec![elem.clone()]);
-                        let io_void = ValueTy::Con("IO".into(), vec![ValueTy::Void]);
+                        let io_void = ValueTy::Con("IO".into(), vec![ValueTy::Unit]);
                         let expected = match op {
                             ValueEffectOp::StreamMakeInput => {
                                 ValueTy::Con("IO".into(), vec![maybe_elem])
@@ -3011,7 +3011,7 @@ impl<'a> Lowerer<'a> {
                             ValueTy::Con("Maybe".into(), vec![elem.unwrap_or(ValueTy::Double)])
                         }
                         ValueEffectOp::StreamAtEnd => ValueTy::bool_ty(),
-                        _ => ValueTy::Void,
+                        _ => ValueTy::Unit,
                     };
                     let effect = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueEffectOp {
@@ -4721,7 +4721,7 @@ impl<'a> Lowerer<'a> {
             Expr::Void(_) => {
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueConstVoid { dst });
-                Ok((dst, ValueTy::Void))
+                Ok((dst, ValueTy::Unit))
             }
             Expr::Str(s, _) => {
                 let dst = self.fresh_value_reg();
@@ -9922,7 +9922,7 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Prim(_)
             | ValueTy::String
             | ValueTy::Buffer(_)
-            | ValueTy::Void
+            | ValueTy::Unit
             | ValueTy::Thunk(_, _)
             | ValueTy::Var(_)
             | ValueTy::TyConVar(_)
@@ -11213,7 +11213,7 @@ fn lower_program(
     // treated as unit only when the type says `IO ()`.
     let main_io_unit = main_is_io
         && match &entry_scheme.ty.vty {
-            ValueTy::Con(_, args) => matches!(args.first(), Some(ValueTy::Void)),
+            ValueTy::Con(_, args) => matches!(args.first(), Some(ValueTy::Unit)),
             _ => false,
         };
     // The program's single result register: where the entry body's value

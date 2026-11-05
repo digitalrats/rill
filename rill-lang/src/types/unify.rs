@@ -211,7 +211,7 @@ pub fn unify_value(
         // non-buffer — this arm is the whole rule, and there is no
         // `Con("FixedBuffer", [elem])` second shape.
         (ValueTy::Buffer(a), ValueTy::Buffer(b)) => unify_value(a, b, subst, span),
-        (ValueTy::Void, ValueTy::Void) => Ok(()),
+        (ValueTy::Unit, ValueTy::Unit) => Ok(()),
         // Dictionaries unify by CLASS IDENTITY: a `Num` witness is exactly a
         // `Num` witness and never another class's. A dictionary is not a data
         // type, so every mixed pair (`Dict` vs `Int`/`Con`/…) falls

@@ -51,9 +51,14 @@ pub enum ValueTy {
     /// [`TypeEnv::is_buffer_element`]). This is the only representation of a
     /// buffer type; `App("FixedBuffer", [elem])` is not a second shape.
     Buffer(Box<ValueTy>),
-    /// The unit type `()`. The only inhabitant is `Value::Void` (allocated by
-    /// the value track's `ValueConstVoid`); used for `IO ()` actions.
-    Void,
+    /// The unit type `()`. Its ONLY inhabitant is the unit value (allocated by
+    /// the value track's `ValueConstVoid`); `IO ()` actions carry it.
+    ///
+    /// Measured on GHC 9.10.3: `:kind ()` is `data Unit = ()` — an INHABITED
+    /// type — while `Void` is `data Void`, which is EMPTY, and the two are
+    /// distinct (`f :: () -> Int` and `g :: Void -> Int` both typecheck in one
+    /// module). rill has only the inhabited one, so this variant is `Unit`.
+    Unit,
     /// A TYPE CONSTRUCTOR applied to its type arguments — GHC's `TyConApp
     /// TyCon [Type]`: `List Double`, `Pair Int Int`, `Maybe a`, `Bool`, `IO a`.
     ///
@@ -2260,7 +2265,7 @@ impl TypeEnv {
             // every other sum. The registration above would give one name two
             // types — the dual representation this design removes.
             ("String", ValueTy::String, true, false),
-            ("()", ValueTy::Void, false, false),
+            ("()", ValueTy::Unit, false, false),
         ] {
             env.register_scalar(
                 name,
@@ -2502,7 +2507,7 @@ impl TypeEnv {
         );
         // IO / io-streams primitives. `IO` is the state-threading monad
         // declared in `PRELUDE` (`IO a = { unIO: World -> Pair World a }`);
-        // `()` is `ValueTy::Void` (`TName "()"` resolves to it in
+        // `()` is `ValueTy::Unit` (`TName "()"` resolves to it in
         // `type_expr_to_vty`). The element type of a memory stream is generic,
         // so each polymorphic signature is a `TForall`: the ordinary
         // builtin-sig path instantiates the binder once per call site (Task 1),
@@ -4825,7 +4830,7 @@ impl TypeEnv {
             ValueTy::Buffer(elem) => {
                 format!("FixedBuffer {}", self.type_spelling_named(elem, names))
             }
-            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void => {
+            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}"))
             }
             // An unboxed primitive is spelled by the name it is registered
@@ -4953,7 +4958,7 @@ impl TypeEnv {
             // monomorphic head whose key is the full applied type — see
             // [`value_type_key`]).
             ValueTy::Buffer(_) => Some("FixedBuffer".to_string()),
-            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void => {
+            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(v)
             }
             ValueTy::Con(n, _) => Some(n.clone()),
@@ -5336,7 +5341,7 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // (FixedBuffer Double)` head renders as. The key therefore
             // distinguishes elements: there is no `Buffer`-spelled key.
             ValueTy::Buffer(elem) => format!("FixedBuffer {}", key(env, elem)?),
-            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void => {
+            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 env.scalar_name_of(v)?
             }
             // A dictionary is never a registry key: it is compiler-side
@@ -5411,7 +5416,7 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // A buffer ranks by its FORM (the element it carries does not give it a
         // different rank: rank orders forms, not types).
         ValueTy::Buffer(_) => 4,
-        ValueTy::Void => 5,
+        ValueTy::Unit => 5,
         // One constructor application, one rank. Rank 8 belonged to the retired
         // second application shape (`App`); the slot stays vacant rather than
         // renumbering every later form, exactly as rank 2 did for the retired
@@ -5652,7 +5657,7 @@ mod hkt_value_ty_tests {
         // typecheck over a type no value can inhabit.
         assert_eq!(env.vty_of_name("Word8"), None);
         assert_eq!(env.vty_of_name("Void"), None);
-        assert_eq!(env.vty_of_name("()"), Some(ValueTy::Void));
+        assert_eq!(env.vty_of_name("()"), Some(ValueTy::Unit));
     }
 
     #[test]

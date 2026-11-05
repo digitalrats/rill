@@ -6054,7 +6054,7 @@ fn infer_expr_expected(
         }
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
-        Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::Void)),
+        Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::Unit)),
         Expr::Ref(name, span) => infer_ref_expected(ctx, name, *span, expected),
         // Unary minus keeps the operand's type: `-3` is an `Int`, `-3.0` a
         // `Double`, `-3 :: Integer` an `Integer`. Haskell 2010 spells it
@@ -11318,7 +11318,7 @@ mod tests {
         let t = ty_of("foo = do { write Nothing stdout; return () }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("IO".into(), vec![ValueTy::Void])
+            ValueTy::Con("IO".into(), vec![ValueTy::Unit])
         );
     }
 

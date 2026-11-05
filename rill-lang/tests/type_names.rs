@@ -269,7 +269,7 @@ fn the_unit_type_is_the_parentheses() {
 
     let env = TypeEnv::with_builtins();
     assert!(env.is_type_name("()"));
-    assert_eq!(env.vty_of_name("()"), Some(ValueTy::Void));
+    assert_eq!(env.vty_of_name("()"), Some(ValueTy::Unit));
     // ... and `Void` is NOT a source-level name: it was the old rill spelling
     // and Haskell 2010 has no such type name.
     assert_eq!(env.type_entry("Void"), None);
@@ -653,7 +653,7 @@ fn the_registry_is_the_single_source() {
         "MyDouble -> MyDouble"
     );
     // The unit type's spelling is the registry's `()` (it has no other name).
-    assert_eq!(env.type_spelling(&ValueTy::Void), "()");
+    assert_eq!(env.type_spelling(&ValueTy::Unit), "()");
 }
 
 #[test]
