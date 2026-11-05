@@ -117,7 +117,7 @@ Expected: FAIL — `thunk`, `thunk_parts`, `unknown_thunk`, `is_unknown_thunk` d
 
 - [ ] **Step 3: Add the variant and the four helpers**
 
-`ValueTy::Thunk(Box<ValueTy>, Box<ValueTy>)` replaces the vector pair in the enum. `Thunk(vec![a], vec![r])` → `Thunk(Box::new(a), Box::new(r))`; the one flat site at `lower.rs:6760` becomes nested. Delete `is_unknown_thunk` and both `(vec![], vec![])` fallbacks (`infer.rs:1897, 9835`) — measured dead, and inexpressible in the binary form. `ValueTy::const_ty` (`ty.rs:151`) keeps its meaning but returns the plain value type, not a nullary thunk (Task 5 decides this; for this task leave it returning `t` and let Task 5 delete the wrapper).
+`ValueTy::Thunk(Box<ValueTy>, Box<ValueTy>)` replaces the vector pair in the enum. `Thunk(vec![a], vec![r])` → `Thunk(Box::new(a), Box::new(r))`; the one flat site at `lower.rs:6760` becomes nested. Delete `is_unknown_thunk` and both `(vec![], vec![])` fallbacks (`infer.rs:1897, 9835`) — measured dead, and inexpressible in the binary form. Delete `ValueTy::const_ty` (`ty.rs:151`) outright: measured, its only occurrence is its own definition, so it has zero callers.
 
 - [ ] **Step 4: Run test to verify it passes**
 
@@ -311,7 +311,28 @@ git add rill-lang/src rill-lang/tests
 git commit -m 'Name the unit type Unit, because it has an inhabitant'
 ```
 
-**Note (deliberately NOT in this task).** A constant is already not a function — measured: `c = 1.5` evaluates to `Value::Double(1.5)` with `is_callable == false`. Its type-theoretic justification is `Void -> a` (empty domain, one vacuous inhabitant), which would need rill's empty `Void` to be expressible. That is NOT needed for the binary `Thunk`, because the runtime's `apply_callable` is unary: a callable without an argument cannot be expressed at all. Adding an empty type is a separate task, tracked as a gap if wanted.
+**Note: why a constant is NOT typed `Thunk[Void, a]` (measured, decided).**
+
+A constant IS the degenerate case of an arrow: `Void -> a` and `a` are isomorphic
+(`to x _ = x`; `from f = f undefined`), so "you can get an `a` out of it, but it
+can be applied to nothing" is a correct description. GHC nevertheless types a
+constant as `a`, and the reason is the direction of that isomorphism:
+`from` needs `undefined :: Void`, i.e. a LIE, because `Void` has no inhabitant.
+Measured on GHC 9.10.3, both sides typecheck in one module —
+`c :: Double` and `d :: Void -> Double` — and `:t c` still says `Double`.
+
+Practical consequence: choosing the RIGHT side of the isomorphism costs
+FORCEABILITY. `c :: Double` is a thunk that can be forced; `d :: Void -> Double`
+is a function that is only forced when applied, and it can never be applied. rill
+matches GHC: `c = 1.5` evaluates to `Value::Double(1.5)` with
+`is_callable == false`, and `apply_callable` is unary, so a callable with no
+argument is inexpressible at run time. Encoding a constant as
+`Thunk[Void, a]` would therefore be a lossy spelling of something already
+represented correctly.
+
+`ValueTy::const_ty` (`ty.rs:151`) returns the nullary `Thunk([], [t])` and has
+ZERO callers (measured: its only occurrence is its own definition) — it is dead,
+and Task 2 deletes it. The empty type is a separate, unneeded gap.
 
 ---
 

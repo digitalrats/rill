@@ -253,6 +253,25 @@ So "the type is not known yet" is already `ValueTy::Var` (GHC's `a` in
 **Owner: the type checker. Reproduction: `grep -rn 'Thunk(vec![], vec![])' rill-lang/src/`
 — no construction; delete the predicate with the binary-`Thunk` change.**
 
+### `ValueTy::const_ty` is dead, and a constant must NOT be `Thunk[Void, a]`
+
+`const_ty` (`ty.rs:151`) builds the nullary `Thunk([], [t])` and has ZERO callers
+(measured: its only occurrence is its own definition).
+
+The design question behind it is real but settles the other way. A constant IS
+the degenerate arrow: `Void -> a` and `a` are isomorphic (`to x _ = x`;
+`from f = f undefined`), so "gettable but inapplicable" describes it exactly.
+Measured on GHC 9.10.3, BOTH `c :: Double` and `d :: Void -> Double` typecheck in
+one module, yet `:t c` says `Double`. The reason is the direction of the
+isomorphism: `from` needs `undefined :: Void` — a lie, since `Void` is
+uninhabited. Choosing the right-hand side therefore COSTS FORCEABILITY: a
+`Double` thunk can be forced, a `Void -> Double` function is forced only when
+applied and can never be applied. rill matches GHC:
+`c = 1.5` is `Value::Double(1.5)` with `is_callable == false`, and
+`apply_callable` is unary, so a nullary callable is inexpressible at run time.
+**Owner: the type checker. Action: delete `const_ty` with the binary-`Thunk`
+change; do NOT encode constants as `Thunk[Void, a]`.**
+
 ### `ValueFunc::arity` is dead
 
 `Ir::value_funcs` is `Vec::new()` at every one of the 12 construction sites in
