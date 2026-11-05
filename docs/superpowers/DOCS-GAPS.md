@@ -225,10 +225,29 @@ fragment. `f x y z; f 1.0 2.0 3.0`, `(f 1.0) 2.0 3.0` and
 write `>1` is `lower.rs:9001` (`n_buf_args`, the FFI arrow) — the world
 boundary, where a vector is legitimate.
 
-Not even the FFI boundary produces `>1` today: measured, ALL 24 `foreign`
-declarations take at most ONE `FixedBuffer` argument (`integrator` is the
-maximal shape, `FixedBuffer Double -> FixedBuffer Double`), so `n_buf_args` is
-`0` or `1` as well. Across the whole tree `value_ins ∈ {0, 1}`.
+The FFI BOUNDARY also produces `0` or `1` today: measured, each of the 24
+`foreign` declarations takes at most ONE `FixedBuffer` INPUT (`integrator` is
+the maximal shape, `FixedBuffer Double -> FixedBuffer Double`; every
+`... -> FixedBuffer Double -> FixedBuffer Double` has exactly one buffer on the
+input side). So `n_buf_args ∈ {0, 1}`.
+
+That fact does NOT imply the IR cannot combine two buffers — it can, at a
+DIFFERENT level, and conflating the two is a mistake worth recording:
+
+- `ValueBufferBin { dst, op, a, b }` is an INSTRUCTION with two buffer operands.
+  It is how `sine 440.0 0.5 0.0 + sine 440.0 0.5 0.0` and
+  `lerp :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double;
+  lerp a b = a + b` lower: measured, both produce `ValueBufferBin` with every
+  fragment at `value_ins == 0`.
+- `value_ins` is a FRAGMENT's arity, i.e. how many values a dispatched call
+  copies into the callee's frame. A binary operation on two buffers is one
+  instruction over two registers, not a two-argument call — so its "two
+  buffers" is invisible to `value_ins` by construction.
+
+Consequence for this gap: `value_ins ∈ {0,1}` is a property of the CALL shape,
+not evidence that the language has no two-buffer operations. Sizing a future
+change on "all FFI has one buffer, so nothing needs arity 2" would be reasoning
+across two levels.
 
 That makes the field a REDUNDANT BIT rather than a leftover size. With the
 binary `Thunk(Box, Box)` encoding the correspondence is exact:

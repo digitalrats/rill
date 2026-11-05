@@ -120,6 +120,17 @@ stored twice.
 
 It is NOT dead: `run_call` splits the lazy env record by it
 (`fields.len() - value_ins`) and bounds the argument copy (`take(value_ins)`).
+
+A caution about what this measurement does and does not show. `value_ins` is the
+arity of a DISPATCHED CALL (how many values a fragment frame receives). It is
+not "how many buffers an operation touches": `ValueBufferBin { dst, op, a, b }`
+is an instruction with two buffer operands, and it is how
+`sine 440.0 0.5 0.0 + sine 440.0 0.5 0.0` and
+`lerp :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double;
+lerp a b = a + b` lower — measured, both with every fragment at
+`value_ins == 0`. So "all FFI declarations take one buffer" is a fact about the
+catalog's call shapes, NOT evidence that the language has no two-buffer
+operations.
 Two neighbouring fields ARE dead:
 
 - `ValueFunc { arity: usize }` — `Ir::value_funcs` is `Vec::new()` at every one
