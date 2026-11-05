@@ -202,12 +202,56 @@ fragment. `f x y z; f 1.0 2.0 3.0`, `(f 1.0) 2.0 3.0` and
 write `>1` is `lower.rs:9001` (`n_buf_args`, the FFI arrow) — the world
 boundary, where a vector is legitimate.
 
-It is NOT dead: `run_call` (`interp.rs:7119`) uses it twice — to split a lazy env
-record into `[captures…, arguments…]` (`fields.len() - value_ins`) and to bound
-the argument copy (`take(value_ins)`). Replacing it needs an explicit FFI
-exception, so it is its own task, not part of the type-encoding change.
-**Owner: the IR value track. Reproduction: any program with a 3-parameter
-definition; read `Ir::fragments[0].sig.value_ins`.**
+Not even the FFI boundary produces `>1` today: measured, ALL 24 `foreign`
+declarations take at most ONE `FixedBuffer` argument (`integrator` is the
+maximal shape, `FixedBuffer Double -> FixedBuffer Double`), so `n_buf_args` is
+`0` or `1` as well. Across the whole tree `value_ins ∈ {0, 1}`.
+
+That makes the field a REDUNDANT BIT rather than a leftover size. With the
+binary `Thunk(Box, Box)` encoding the correspondence is exact:
+
+| IR | type | meaning |
+|---|---|---|
+| `value_ins == 1` | `Thunk(a, r)` | a LEFT component exists — the value is a function |
+| `value_ins == 0` | `r` | no left component — the value is not a function |
+
+i.e. `value_ins` answers "is the type a `Thunk`", which is "does a left type
+exist". One bit, stored twice: structurally in the type, numerically in the IR.
+Measured mechanically: `sine 440.0 0.5 0.0` lowers to ONE fragment with
+`value_ins == 0` because every argument is already a capture, so the fragment's
+value is a `Buffer`, not a function.
+
+It is NOT yet DERIVABLE from the IR, because `FragmentIr` carries no type at all
+(measured: no `ty` field; `ValueTyTag` is only a conversion target,
+`Int`/`Integer`/`Double`/`Buffer`). So the count is the IR's only record of the
+bit. Removing it means giving the fragment either its type or a `bool`; replacing
+it needs an explicit FFI decision, so it is its own task, not part of the
+type-encoding change.
+
+It is NOT dead either: `run_call` (`interp.rs:7119`) uses it twice — to split a
+lazy env record into `[captures…, arguments…]` (`fields.len() - value_ins`) and
+to bound the argument copy (`take(value_ins)`); both degenerate to "the last
+field is the argument, if any" at a boolean.
+
+**Owner: the IR value track. Reproduction: `f x y z = x + y + z; f 1.0 2.0 3.0`
+→ `Ir::fragments[0].sig.value_ins == 1`; `sine 440.0 0.5 0.0` → `== 0`.**
+
+### `is_unknown_thunk` and the `Thunk([], [])` it looks for are both dead
+
+`infer.rs:10688` defines `is_unknown_thunk` as "the empty `Thunk([], [])` a bare
+named definition reference carries", and uses it at two sites. Measured: that
+form is NEVER CONSTRUCTED — `grep -rn 'Thunk(vec![], vec![])' rill-lang/src/` is
+empty, and both fallbacks that could produce it (`infer.rs:1897`, `infer.rs:9835`)
+are `(vec![], vec![])` tuple literals for a different purpose. A bare reference
+actually types as a REAL arrow over unresolved variables: `double x = x * 2.0;
+f = double` gives `f : Thunk([Var(14)], [Var(14)])`, and a constant gives plain
+`Double`.
+
+So "the type is not known yet" is already `ValueTy::Var` (GHC's `a` in
+`a -> a`) and needs no sentinel. `Scala`'s `Nothing` is a BOTTOM type (Haskell's
+`Void`), not an unknown marker, so it is not the right model either.
+**Owner: the type checker. Reproduction: `grep -rn 'Thunk(vec![], vec![])' rill-lang/src/`
+— no construction; delete the predicate with the binary-`Thunk` change.**
 
 ### `ValueFunc::arity` is dead
 

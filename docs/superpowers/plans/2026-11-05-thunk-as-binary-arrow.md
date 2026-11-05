@@ -72,7 +72,9 @@ git commit -m 'Document why Thunk is an arrow rather than a vector pair'
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces: `ValueTy::Thunk(Box<ValueTy>, Box<ValueTy>)`; helper `ValueTy::thunk(arg, ret)`; helper `ValueTy::thunk_parts(&self) -> Option<(&ValueTy, &ValueTy)>`; `ValueTy::unknown_thunk()` returning the sentinel; `ValueTy::is_unknown_thunk(&self) -> bool`.
+- Produces: `ValueTy::Thunk(Box<ValueTy>, Box<ValueTy>)`; helper `ValueTy::thunk(arg, ret)`; helper `ValueTy::thunk_parts(&self) -> Option<(&ValueTy, &ValueTy)>`.
+
+**Measured decision: NO sentinel type.** An "unknown" type is already `ValueTy::Var` — a bare reference to `double x = x * 2.0` types as `Thunk([Var(7)], [Var(7)])`, exactly GHC's `id :: a -> a`. The `Thunk([], [])` form that `is_unknown_thunk` looks for is NEVER CONSTRUCTED (measured: `grep -rn 'Thunk(vec![], vec![])' rill-lang/src/` is empty), so both the empty form and the predicate are dead. Do NOT add a `ValueTy::Unknown` variant; delete the dead path instead. (Scala's `Nothing` is a BOTTOM type, not an "unknown" marker, so it is the wrong analogy here.)
 
 - [ ] **Step 1: Write the failing test**
 
@@ -97,12 +99,14 @@ fn arity_is_nesting_not_a_length() {
 }
 
 #[test]
-fn an_unknown_thunk_is_not_a_function_of_nothing() {
-    // A bare named reference has no signature yet; that is a distinct state,
-    // never `Thunk` with an empty argument (which would mean `() -> r`).
-    let u = ValueTy::unknown_thunk();
-    assert!(u.is_unknown_thunk());
-    assert!(u.thunk_parts().is_none(), "unknown is not an arrow");
+fn an_unknown_type_is_a_var_not_a_sentinel_thunk() {
+    // "Not known yet" is `Var` (GHC's `a` in `a -> a`), and a bare named
+    // reference types as `Thunk(Var, Var)`. There is no empty-argument form:
+    // the binary variant cannot express one, which is the point.
+    let t = ValueTy::thunk(ValueTy::Var(7), ValueTy::Var(7));
+    let (a, r) = t.thunk_parts().expect("a bare reference is still an arrow");
+    assert!(matches!(a, ValueTy::Var(_)));
+    assert!(matches!(r, ValueTy::Var(_)));
 }
 ```
 
@@ -113,7 +117,7 @@ Expected: FAIL — `thunk`, `thunk_parts`, `unknown_thunk`, `is_unknown_thunk` d
 
 - [ ] **Step 3: Add the variant and the four helpers**
 
-`ValueTy::Thunk(Box<ValueTy>, Box<ValueTy>)` replaces the vector pair in the enum. `unknown_thunk()` returns `Thunk` over a dedicated `ValueTy::Unknown` marker variant added beside it (doc comment: "a type not yet known — a bare named reference before application"). The three `flatten_thunk` copies and every construction site are updated mechanically in the same commit (`Box::new`, and `Thunk(vec![a], vec![r])` → `Thunk(Box::new(a), Box::new(r))`); the one flat site at `lower.rs:6760` becomes nested.
+`ValueTy::Thunk(Box<ValueTy>, Box<ValueTy>)` replaces the vector pair in the enum. `Thunk(vec![a], vec![r])` → `Thunk(Box::new(a), Box::new(r))`; the one flat site at `lower.rs:6760` becomes nested. Delete `is_unknown_thunk` and both `(vec![], vec![])` fallbacks (`infer.rs:1897, 9835`) — measured dead, and inexpressible in the binary form. `ValueTy::const_ty` (`ty.rs:151`) keeps its meaning but returns the plain value type, not a nullary thunk (Task 5 decides this; for this task leave it returning `t` and let Task 5 delete the wrapper).
 
 - [ ] **Step 4: Run test to verify it passes**
 
