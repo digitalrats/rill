@@ -9083,6 +9083,16 @@ fn infer_apply_impl_inner(
                     .map(|i| i.primitive)
                     .unwrap_or(false);
                 if is_primitive {
+                    // RECORD THE SELECTION, like every other dispatch arm does.
+                    // A kernel-backed method has no source body, but its
+                    // DICTIONARY entry is still a decision the type checker made
+                    // at this call site (`Num Double` for `1.0 + 2.0`), and
+                    // lowering must be able to read it rather than re-derive it.
+                    // MEASURED before this line: a program with `+`, `show_double`
+                    // and `length` recorded exactly ONE selection (the `Monad`),
+                    // because this arm returned without writing — which is why
+                    // lowering had to keep five separate re-derivation paths.
+                    record_selection(ctx, span, &class_name, &selection_evidence(&cv_subst));
                     // A kernel-backed method: its type IS the class signature
                     // with the class variable solved to the dispatch type. The
                     // arguments are unified against the parameter types so a
