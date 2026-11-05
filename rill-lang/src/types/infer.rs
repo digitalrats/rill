@@ -1552,7 +1552,9 @@ fn collect_static_calls(
         Expr::Ref(_, _)
         | Expr::IntegerLit(_, _)
         | Expr::FractionalLit(_, _, _)
-        | Expr::Str(_, _) => {}
+        | Expr::Str(_, _)
+        | Expr::IntHash(_, _)
+        | Expr::DoubleHash(_, _, _) => {}
         Expr::Neg(inner, _) => collect_static_calls(inner, src, bound, nodes, out),
         Expr::Let { decls, body, .. } => {
             let mut inner = bound.clone();
@@ -6013,6 +6015,15 @@ fn infer_expr_expected(
                 "`do` must be desugared before inference ({span:?})"
             )));
         }
+        // An UNBOXED literal's type is the primitive it spells — nothing to
+        // infer and nothing to unify: `42#` IS `Int#` and `1.0##` IS `Double#`.
+        // That is what makes the boxed form buildable (`I# 42#`), which is the
+        // reason these nodes exist.
+        Expr::IntHash(_, _) => Ok(ArrowTy::value_channel(ValueTy::Con("Int#".into(), vec![]))),
+        Expr::DoubleHash(_, _, _) => Ok(ArrowTy::value_channel(ValueTy::Con(
+            "Double#".into(),
+            vec![],
+        ))),
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
         Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::Void)),

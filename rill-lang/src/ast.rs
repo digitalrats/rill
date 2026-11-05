@@ -187,6 +187,25 @@ pub enum Expr {
     /// 104 bytes and overflowed the recursion stack of the lowering pass on a
     /// nested program (the same ceiling earlier stages hit).
     FractionalLit(Box<BigRational>, String, Span),
+    /// An UNBOXED integer literal: `42#`, whose type is `Int#`.
+    ///
+    /// Haskell 2010 spells the primitive payloads with a trailing `#`. They are
+    /// NOT values of a boxed numeric type: `42#` is `Int#` (unlifted), and a
+    /// boxed `Int` is the CONSTRUCTOR application `I# 42#` — measured on GHC
+    /// 9.10.3 (`-ddump-ds`): `a :: Int; a = 42` is `I# 42#`, while
+    /// `a :: Int#; a = 42#` stays `42#`.
+    ///
+    /// The node exists so the BOXED form can be built from it. Without an
+    /// unboxed literal there is nothing for `I#` / `D#` to apply to, which is
+    /// why `1.0 :: Double` could not be lowered to `D# 1.0##`.
+    IntHash(BigInt, Span),
+    /// An UNBOXED fractional literal: `1.0##`, whose type is `Double#`.
+    ///
+    /// The payload is the EXACT value the digits spell (never an `f64` built by
+    /// the lexer), because converting it is the primitive constructor's job.
+    /// Boxed in a `Box<BigRational>` for the same size reason as
+    /// [`Expr::FractionalLit`].
+    DoubleHash(Box<BigRational>, String, Span),
     /// Imaginary literal is gone (Haskell 2010 has no imaginary literal).
     /// Unit literal `()` — the sole inhabitant of `ValueTy::Void`.
     Void(Span),
@@ -556,6 +575,8 @@ impl Expr {
         match self {
             Expr::IntegerLit(_, s)
             | Expr::FractionalLit(_, _, s)
+            | Expr::IntHash(_, s)
+            | Expr::DoubleHash(_, _, s)
             | Expr::Void(s)
             | Expr::Str(_, s)
             | Expr::Ref(_, s)

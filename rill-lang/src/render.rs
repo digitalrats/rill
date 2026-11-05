@@ -478,6 +478,20 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             write!(buf, "{v}").ok();
             Ok(())
         }
+        // The unboxed payloads keep their `#` spelling: `42#` is `Int#` and
+        // `1.0##` is `Double#`, so the round-trip re-parses to the same node.
+        Expr::IntHash(v, _) => {
+            write!(buf, "{v}#").ok();
+            Ok(())
+        }
+        Expr::DoubleHash(v, text, _) => {
+            // The SOURCE SPELLING is authoritative for a fractional payload
+            // (it carries the exact digits, e.g. `1e3` stays `1e3`), exactly as
+            // `FractionalLit` renders.
+            let _ = v;
+            write!(buf, "{text}##").ok();
+            Ok(())
+        }
         Expr::Void(_) => {
             write!(buf, "()").ok();
             Ok(())

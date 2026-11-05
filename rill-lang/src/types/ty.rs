@@ -4358,6 +4358,8 @@ impl TypeEnv {
                 }
                 Ok(())
             }
+            // A payload literal carries no type annotation of its own.
+            Expr::IntHash(..) | Expr::DoubleHash(..) => Ok(()),
             Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars),
             Expr::If {
                 cond, then, els, ..

@@ -2338,6 +2338,14 @@ impl<'a> Parser<'a> {
         let t = self.bump();
         match t.tok {
             Tok::Int(v) => Ok(Expr::IntegerLit(v, t.span)),
+            // `42#` / `1.0##` — the UNBOXED payloads (`Int#` / `Double#`). The
+            // lexer already carries them as separate tokens; they reach the AST
+            // as their own nodes so a boxed value can be built as the
+            // constructor application `I# 42#` / `D# 1.0##`.
+            Tok::IntHash(v) => Ok(Expr::IntHash(v, t.span)),
+            Tok::DoubleHash(v, text) => {
+                Ok(Expr::DoubleHash(Box::new(v.clone()), text.clone(), t.span))
+            }
             Tok::FractionalLit(v, text) => Ok(Expr::FractionalLit(
                 Box::new(v.clone()),
                 text.clone(),
