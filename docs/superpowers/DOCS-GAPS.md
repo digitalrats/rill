@@ -190,3 +190,60 @@ take/put pair stays symmetric (the invariant
 defect today because no dictionary is cloned on the execution path yet (stage 3
 introduces that); it becomes one when dictionaries are constructed at seat.
 
+## Open defects found while narrowing `Thunk` (2026-11-05)
+
+### `FuncSig::value_ins` outlived the multi-arity architecture
+
+Measured: inside a program `value_ins` is ALWAYS `0` or `1` — the parser curries
+every application, so a multi-argument call never reaches lowering as one
+fragment. `f x y z; f 1.0 2.0 3.0`, `(f 1.0) 2.0 3.0` and
+`compose f g = \x -> f (g x)` each lower to ONE fragment with
+`value_ins == 1`; a constant program has zero fragments. The only site that can
+write `>1` is `lower.rs:9001` (`n_buf_args`, the FFI arrow) — the world
+boundary, where a vector is legitimate.
+
+It is NOT dead: `run_call` (`interp.rs:7119`) uses it twice — to split a lazy env
+record into `[captures…, arguments…]` (`fields.len() - value_ins`) and to bound
+the argument copy (`take(value_ins)`). Replacing it needs an explicit FFI
+exception, so it is its own task, not part of the type-encoding change.
+**Owner: the IR value track. Reproduction: any program with a 3-parameter
+definition; read `Ir::fragments[0].sig.value_ins`.**
+
+### `ValueFunc::arity` is dead
+
+`Ir::value_funcs` is `Vec::new()` at every one of the 12 construction sites in
+`rill-lang/src` (`interp.rs` and `program.rs`) and has no `.push` anywhere in
+`rill-lang/src`. `ValueFunc::arity`
+therefore has no reader. **Owner: the IR value track. Remove with the `Thunk`
+plan's Task 7.**
+
+### `FragmentIr::output_value_regs` is a `Vec` read as an `Option`
+
+Every reader takes `.first()` or `.is_empty()`
+(`interp.rs:7202, 7209`). Construction sites pass either `vec![reg]` or a range
+for an FFI arrow. The field encodes "the result register(s)", and the value
+track is unary, so the FFI arrow is again the only multi-element source.
+**Owner: the IR value track. Reproduction: `grep -rn output_value_regs
+rill-lang/src/` — no reader indexes past 0.**
+
+### A unit PATTERN does not parse (`f () = …`)
+
+Measured: `f () = 1.0;` is `parse error … expected a parameter`, while
+`f x = 1.0; f ()` compiles and passes `()`. GHC 9.10.3 accepts
+`u :: () -> Int; u () = 7` and rejects `u 1` with `No instance for Num ()`. rill
+therefore lacks the unit pattern, which is ordinary Haskell 2010 (§3.17: `()` is
+a pattern). **Owner: the parser. Reproduction: `parses("f () = 1.0;")` — the
+parameter position does not accept `()`.**
+
+### `ValueTy::Void` is the unit type, not the empty type
+
+`ValueTy::Void`'s doc says "The unit type `()`", and the registry seeds
+`("()", ValueTy::Void)`. GHC separates them: `:kind ()` is `data Unit = ()`
+(inhabited) and `Void` is `data Void` (empty); both `f :: () -> Int` and
+`g :: Void -> Int` are legal in one module. rill has only the unit type, so the
+variant is misnamed (`Void` → `Unit`), and the EMPTY type does not exist at all.
+The empty type is not needed for the unary value track (`apply_callable` takes an
+argument, so a nullary callable is inexpressible), but it IS what makes "a
+constant as `Void -> a`" expressible, so the absence is a real gap.
+**Owner: the type registry. Reproduction: `TypeEnv::with_builtins().vty_of_name("Void")`
+is `None` while `ValueTy::Void` is documented as unit.**
