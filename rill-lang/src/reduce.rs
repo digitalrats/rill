@@ -840,15 +840,50 @@ fn reduce_expr(
             // the reduction context so an outer definition of the same spelling
             // is not inlined into the lambda (mirrors the shadowing in
             // `substitute`'s Lambda arm).
-            let mut inner_ctx = ctx.clone();
-            for p in params {
-                inner_ctx.remove(&p.name);
+            //
+            // NESTED LAMBDAS ARE WALKED IN A LOOP. A right-nested λ-chain
+            // (`\a -> \b -> … -> e`, which is also the shape a curried
+            // definition and a `do` step produce) has one Lambda level per
+            // parameter, so recursing once per level makes the compiler's stack
+            // proportional to the NESTING DEPTH — measured: `reduce_expr` reached
+            // depth 57 on a 56-lambda expression, with a trail of nothing but
+            // `Lambda` frames. Nothing inside a λ-level does work that needs to
+            // unwind through the recursion, so the chain is collected level by
+            // level and rebuilt once at the end.
+            let mut levels: Vec<(Vec<crate::ast::Param>, crate::error::Span)> = Vec::new();
+            let mut cur_ctx = ctx.clone();
+            let mut cur_body: &Expr = body;
+            let mut cur_params = params.clone();
+            let mut cur_span = *span;
+            loop {
+                for p in &cur_params {
+                    cur_ctx.remove(&p.name);
+                }
+                levels.push((cur_params, cur_span));
+                // Only a PURE lambda chain continues the loop: the body of the
+                // last level is reduced normally.
+                match cur_body {
+                    Expr::Lambda {
+                        params: inner_params,
+                        body: inner_body,
+                        span: inner_span,
+                    } => {
+                        cur_params = inner_params.clone();
+                        cur_span = *inner_span;
+                        cur_body = inner_body;
+                    }
+                    _ => break,
+                }
             }
-            Expr::Lambda {
-                params: params.clone(),
-                body: Box::new(reduce_expr(body, &inner_ctx, cafs, reducing, mode)),
-                span: *span,
+            let mut reduced = reduce_expr(cur_body, &cur_ctx, cafs, reducing, mode);
+            for (level_params, level_span) in levels.into_iter().rev() {
+                reduced = Expr::Lambda {
+                    params: level_params,
+                    body: Box::new(reduced),
+                    span: level_span,
+                };
             }
+            reduced
         }
         Expr::ListLit(elems, span) => Expr::ListLit(
             elems

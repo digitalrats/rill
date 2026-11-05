@@ -2055,15 +2055,35 @@ impl<'a> Parser<'a> {
                 // currying lives in definitions (`foo x y = body` ≡
                 // `foo = \x -> \y -> body`) and applications (`f a b` ≡
                 // `((f a) b)`), never in a single lambda literal.
-                let param = self.parse_param()?;
-                self.eat(&Tok::ThinArrow)?;
-                let body = self.parse_expr(0, true)?;
-                let span = t.span.merge(body.span());
-                Ok(Expr::Lambda {
-                    params: vec![param],
-                    body: Box::new(body),
-                    span,
-                })
+                //
+                // A CHAIN of lambdas (`\a -> \b -> … -> e`) is parsed in a
+                // LOOP. Recursing once per level made the parser's stack
+                // proportional to the NESTING DEPTH: measured, a 56-lambda
+                // expression aborted the compiler on a 2 MiB stack before
+                // desugaring even started. Each level's parameter is collected
+                // and its span recorded, then the chain is rebuilt outward.
+                let mut levels: Vec<(Param, Span)> = Vec::new();
+                let mut start = t.span;
+                loop {
+                    let param = self.parse_param()?;
+                    self.eat(&Tok::ThinArrow)?;
+                    levels.push((param, start));
+                    if self.peek().tok != Tok::Backslash {
+                        break;
+                    }
+                    start = self.peek().span;
+                    self.bump();
+                }
+                let mut body = self.parse_expr(0, true)?;
+                for (param, level_span) in levels.into_iter().rev() {
+                    let span = level_span.merge(body.span());
+                    body = Expr::Lambda {
+                        params: vec![param],
+                        body: Box::new(body),
+                        span,
+                    };
+                }
+                Ok(body)
             }
             Tok::KwDo => self.parse_do_block(),
             Tok::Ident(name) => {
