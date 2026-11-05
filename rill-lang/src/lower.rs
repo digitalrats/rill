@@ -563,20 +563,6 @@ fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
     }
 }
 
-/// Flatten a curried `Thunk` chain into its total argument list and final
-/// result, mirroring `types::infer::flatten_thunk`:
-/// `Thunk([a], [Thunk([b], [r])])` → `(vec![a, b], vec![r])`. A flat signature
-/// (`Thunk([a, b], [r])`) or a non-`Thunk` is returned as its own single level.
-fn flatten_value_thunk(vty: &ValueTy) -> (Vec<ValueTy>, ValueTy) {
-    let mut args: Vec<ValueTy> = Vec::new();
-    let mut cur = vty;
-    while let ValueTy::Thunk(arg, ret) = cur {
-        args.push(arg.as_ref().clone());
-        cur = ret.as_ref();
-    }
-    (args, cur.clone())
-}
-
 /// The DECLARED parameter types of a builtin, from its `foreign fn` signature
 /// in [`TypeEnv::builtin_sigs`]. An empty list means the name has no declared
 /// signature (or its signature is not a function type), in which case the
@@ -1797,8 +1783,9 @@ impl<'a> Lowerer<'a> {
             Some(ce) => self.lower_value_expected(callee, Some(ce))?,
             None => self.lower_value(callee)?,
         };
-        let (arg_tys, ret_ty_of) = flatten_value_thunk(&cty);
-        let ret_tys = vec![ret_ty_of.clone()];
+        let (arg_refs, ret_ref) = crate::types::ty::flatten_thunk(&cty);
+        let arg_tys: Vec<ValueTy> = arg_refs.iter().map(|a| (*a).clone()).collect();
+        let ret_tys = vec![ret_ref.clone()];
         // Inference enforces exact arity (infer_apply_expr); this guard is
         // defensive/unreachable via compilation.
         if args.len() > arg_tys.len() {
@@ -4362,8 +4349,9 @@ impl<'a> Lowerer<'a> {
                 let (callee_reg, callee_ty) = callee_res?;
                 match &callee_ty {
                     ValueTy::Thunk(_, _) => {
-                        let (arg_tys, ret_only) = flatten_value_thunk(&callee_ty);
-                        let ret_tys = vec![ret_only];
+                        let (arg_refs, ret_ref) = crate::types::ty::flatten_thunk(&callee_ty);
+                        let arg_tys: Vec<ValueTy> = arg_refs.iter().map(|a| (*a).clone()).collect();
+                        let ret_tys = vec![ret_ref.clone()];
                         // A decl's SCHEME is the declaration a call site needs:
                         // unifying its result with the caller's expected type
                         // and applying the substitution to its parameters is
@@ -4617,9 +4605,9 @@ impl<'a> Lowerer<'a> {
                         // no flat vector to compare lengths with.
                         _ => match &expected {
                             Some(ty @ ValueTy::Thunk(..)) => {
-                                let (flat, _) = flatten_value_thunk(ty);
+                                let (flat, _) = crate::types::ty::flatten_thunk(ty);
                                 if flat.len() == params.len() {
-                                    flat
+                                    flat.iter().map(|a| (*a).clone()).collect()
                                 } else {
                                     vec![ValueTy::Double; params.len()]
                                 }
@@ -4686,9 +4674,9 @@ impl<'a> Lowerer<'a> {
                     Some(pending) => pending,
                     None => match &expected {
                         Some(ty @ ValueTy::Thunk(..)) => {
-                            let (flat, _) = flatten_value_thunk(ty);
+                            let (flat, _) = crate::types::ty::flatten_thunk(ty);
                             if flat.len() == params.len() {
-                                flat
+                                flat.iter().map(|a| (*a).clone()).collect()
                             } else {
                                 vec![ValueTy::Double; params.len()]
                             }
@@ -11003,8 +10991,8 @@ fn lower_program(
             .decl_schemes
             .iter()
             .map(|(n, s)| {
-                let (_, ret) = flatten_value_thunk(&s.ty.vty);
-                (n.clone(), vec![ret])
+                let (_, ret) = crate::types::ty::flatten_thunk(&s.ty.vty);
+                (n.clone(), vec![ret.clone()])
             })
             .collect(),
         shared_cell_result_tys: tp.shared_cell_result_tys.clone(),

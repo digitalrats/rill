@@ -842,7 +842,7 @@ fn apply_args_curried(
         let cur_vty = ctx.subst.resolve_value(&cur.vty);
         let (cur_params, cur_ret) = match &cur_vty {
             ValueTy::Thunk(..) => {
-                let (flat, ret) = flatten_thunk(&cur_vty);
+                let (flat, ret) = crate::types::ty::flatten_thunk(&cur_vty);
                 (flat, ret.clone())
             }
             other => (Vec::new(), other.clone()),
@@ -1054,19 +1054,6 @@ fn record_selection(ctx: &mut Ctx, span: Span, class: &str, evidence: &ValueTy) 
 }
 
 ///
-/// The unary value model represents a multi-parameter function as a nest of
-/// single-argument thunks (`\a -> \b -> …`), so a call site that applies `n`
-/// arguments peels `n` layers. A non-`Thunk`, or a `Thunk` whose single result
-/// is not itself a `Thunk`, flattens to itself.
-fn flatten_thunk(vty: &ValueTy) -> (Vec<&ValueTy>, &ValueTy) {
-    let mut args: Vec<&ValueTy> = Vec::new();
-    let mut cur = vty;
-    while let ValueTy::Thunk(arg, ret) = cur {
-        args.push(arg.as_ref());
-        cur = ret.as_ref();
-    }
-    (args, cur)
-}
 
 /// The number of leading λs of a definition body.
 ///
@@ -1108,7 +1095,7 @@ fn nest_thunk(arg_tys: &[ValueTy], ret_ty: ValueTy) -> ValueTy {
 /// SURPLUS is then not a function type, and the caller reports the mismatch.
 /// Swallowing the surplus here would silently accept `f 1.0 2.0 3.0`.
 fn applied_result(vty: &ValueTy, n: usize) -> Option<ValueTy> {
-    let (args, ret) = flatten_thunk(vty);
+    let (args, ret) = crate::types::ty::flatten_thunk(vty);
     if n > args.len() {
         return None;
     }
@@ -1829,7 +1816,7 @@ pub(crate) fn method_value_dispatch_env(
     expected: &ValueTy,
 ) -> Option<(String, ValueTy)> {
     let args = match expected {
-        ValueTy::Thunk(..) => flatten_thunk(expected).0,
+        ValueTy::Thunk(..) => crate::types::ty::flatten_thunk(expected).0,
         _ => return None,
     };
     for cand in args.iter() {
@@ -3859,7 +3846,7 @@ pub fn infer_program_with_entry(
             let scheme = ctx.decls.get(name).cloned();
             if let Some(s) = scheme {
                 if let ValueTy::Thunk(..) = &s.ty.vty {
-                    let (arg_tys, _) = flatten_thunk(&s.ty.vty);
+                    let (arg_tys, _) = crate::types::ty::flatten_thunk(&s.ty.vty);
                     let mut resolved: Vec<ValueTy> =
                         arg_tys.iter().map(|t| ctx.subst.resolve_value(t)).collect();
                     resolved.truncate(arity);
@@ -6559,7 +6546,7 @@ fn infer_expr_expected(
             // the arithmetic sees a Buffer (not a Var that later conflicts).
             let expected_args = match &expected {
                 Some(ty @ ValueTy::Thunk(..)) => {
-                    let (flat, _) = flatten_thunk(ty);
+                    let (flat, _) = crate::types::ty::flatten_thunk(ty);
                     Some(flat.iter().map(|a| (*a).clone()).collect::<Vec<ValueTy>>())
                 }
                 _ => None,
@@ -7588,7 +7575,7 @@ fn infer_chain_over_named(
     let mut cur = ctx.subst.resolve_value(head_ty);
     for arg in surplus {
         let (args, rets) = match &cur {
-            ValueTy::Thunk(..) => crate::types::infer::flatten_thunk(&cur),
+            ValueTy::Thunk(..) => crate::types::ty::flatten_thunk(&cur),
             // The method's result is NOT a function, so applying more arguments
             // to it is the over-application the arity rule reports — the same
             // judgement, made after the declared arguments were consumed.
@@ -7727,7 +7714,7 @@ fn infer_apply_expr(
         // (`\a -> \b -> …`), so its total arity comes from flattening.
         ValueTy::Thunk(..) => {
             let resolved = ctx.subst.resolve_value(&cty);
-            let (flat, ret) = flatten_thunk(&resolved);
+            let (flat, ret) = crate::types::ty::flatten_thunk(&resolved);
             let owned: Vec<ValueTy> = flat.iter().map(|a| (*a).clone()).collect();
             (owned, ret.clone())
         }
@@ -10216,7 +10203,7 @@ fn infer_apply_impl_inner(
             // unifies with the lambda actually passed for it.
             let (arg_tys, ret_tys, unresolved) = match &resolved {
                 ValueTy::Thunk(..) => {
-                    let (flat, r) = flatten_thunk(&resolved);
+                    let (flat, r) = crate::types::ty::flatten_thunk(&resolved);
                     let owned: Vec<ValueTy> = flat.iter().map(|a| (*a).clone()).collect();
                     (owned, r.clone(), false)
                 }
@@ -10297,7 +10284,7 @@ fn infer_apply_impl_inner(
                 // bound var and fails.
                 let inst = ctx.instantiate(&scheme);
                 let (arg_tys, ret_tys) = match &inst.vty {
-                    ValueTy::Thunk(..) => flatten_thunk(&inst.vty),
+                    ValueTy::Thunk(..) => crate::types::ty::flatten_thunk(&inst.vty),
                     _ => {
                         return Err(CompileError::Type {
                             msg: format!("`{name}` must be a function value"),
@@ -10403,7 +10390,9 @@ fn infer_apply_impl_inner(
                 // parameter of a function type), so the verdict is taken from
                 // the scheme's own arrow spine, flattened.
                 let arity = match &ref_scheme.ty.vty {
-                    ValueTy::Thunk(..) => flatten_thunk(&ref_scheme.ty.vty).0.len(),
+                    ValueTy::Thunk(..) => {
+                        crate::types::ty::flatten_thunk(&ref_scheme.ty.vty).0.len()
+                    }
                     _ => crate::types::ty::arrow_arity(&ref_scheme.ty.vty),
                 };
                 let ty = ctx.instantiate(&ref_scheme);
@@ -10544,7 +10533,7 @@ fn check_def_call_args(
     fn_ty: &ValueTy,
 ) -> Result<(), CompileError> {
     let formals = match fn_ty {
-        ValueTy::Thunk(..) => flatten_thunk(fn_ty).0,
+        ValueTy::Thunk(..) => crate::types::ty::flatten_thunk(fn_ty).0,
         _ => return Ok(()),
     };
     for (i, (a, formal)) in args.iter().zip(formals.iter()).enumerate() {
@@ -10786,7 +10775,7 @@ fn infer_collection_call(
         // (`\a -> \b -> …`), so its total arity comes from flattening the chain.
         let ok = match &ft {
             ValueTy::Thunk(..) => {
-                let (arg_tys, _) = flatten_thunk(&ft);
+                let (arg_tys, _) = crate::types::ty::flatten_thunk(&ft);
                 arg_tys.is_empty() || arg_tys.len() == want
             }
             _ => false,
@@ -10928,7 +10917,7 @@ fn infer_collection_call(
             let ft = ctx.subst.resolve_value(&ft0.vty);
             let (closure_args, closure_ret) = match &ft {
                 ValueTy::Thunk(..) => {
-                    let (flat, ret) = flatten_thunk(&ft);
+                    let (flat, ret) = crate::types::ty::flatten_thunk(&ft);
                     (flat, ret.clone())
                 }
                 _ => (Vec::new(), ValueTy::Double),
@@ -10967,7 +10956,7 @@ fn infer_collection_call(
             // the unification below pins it.
             let got_ty = ctx.subst.resolve_value(&got.vty);
             if let ValueTy::Thunk(..) = got_ty {
-                let (c_args, _) = flatten_thunk(&got_ty);
+                let (c_args, _) = crate::types::ty::flatten_thunk(&got_ty);
                 if !c_args.is_empty() && c_args.len() != 2 {
                     return Err(CompileError::Type {
                         msg: "`fold` expects a binary function".to_string(),
@@ -10987,8 +10976,8 @@ fn infer_collection_call(
             // `Thunk([a], [Thunk([b], [r])])`, and the two denote the same
             // function. Comparing the raw shapes would reject the flat spelling
             // (`instance Foldable List where { foldr f z xs = fold f z xs }`).
-            let (want_args, want_ret) = flatten_thunk(&want);
-            let (got_args, got_ret) = flatten_thunk(&got_ty);
+            let (want_args, want_ret) = crate::types::ty::flatten_thunk(&want);
+            let (got_args, got_ret) = crate::types::ty::flatten_thunk(&got_ty);
             if got_args.len() != want_args.len() {
                 return Err(CompileError::Type {
                     msg: "`fold` expects a binary function".to_string(),

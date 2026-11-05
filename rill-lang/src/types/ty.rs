@@ -5268,7 +5268,7 @@ fn wrong_buffer_element_error(env: &TypeEnv, declared: &str, span: Span) -> Comp
 /// single-argument thunks (`\a -> \b -> …`), so a call site that applies `n`
 /// arguments peels `n` layers. A non-`Thunk`, or a `Thunk` whose single result
 /// is not itself a `Thunk`, flattens to itself.
-fn flatten_thunk(vty: &ValueTy) -> (Vec<&ValueTy>, &ValueTy) {
+pub fn flatten_thunk(vty: &ValueTy) -> (Vec<&ValueTy>, &ValueTy) {
     let mut args: Vec<&ValueTy> = Vec::new();
     let mut cur = vty;
     while let ValueTy::Thunk(arg, ret) = cur {
