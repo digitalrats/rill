@@ -471,6 +471,16 @@ impl ArenaValue for Value {
         }
     }
 
+    /// A buffer names a page of the world's pool, so releasing the value
+    /// releases the page. The pool's count is per VALUE (one id can sit in two
+    /// arena slots), which is why the page count lives there and not here.
+    fn take_released_page(&mut self) -> Option<u32> {
+        match self {
+            Value::Buffer(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     fn detach_payload(&mut self) -> Option<Vec<ArenaRef>> {
         match self {
             Value::Record(fields) | Value::Sum(_, fields) => Some(std::mem::take(fields)),

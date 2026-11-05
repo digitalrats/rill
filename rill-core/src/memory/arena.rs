@@ -44,6 +44,16 @@ pub trait ArenaValue: Clone + std::fmt::Debug {
     fn detach_payload(&mut self) -> Option<Vec<ArenaRef>> {
         None
     }
+
+    /// The external page this value held, if any, when it was released.
+    ///
+    /// A value whose payload lives OUTSIDE the arena (a buffer naming a page of
+    /// a page pool) must tell the arena so the page can be returned. The arena
+    /// cannot know it: it is generic over the payload, not over the page type.
+    /// Collected in [`Arena::released_pages`]. The default returns `None`.
+    fn take_released_page(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 /// A slot: either live (with an RC) or on the embedded free list.
@@ -80,6 +90,10 @@ pub struct Arena<V: ArenaValue> {
     next_gen: u32,
     /// Payload buffer pool for container payloads.
     pub pool: BufferPool,
+    /// External pages released by values that owned one (see
+    /// [`ArenaValue::take_released_page`]). The owner of the page pool drains
+    /// this and returns the pages there; the arena itself does not know a pool.
+    released_pages: Vec<u32>,
 }
 
 impl<V: ArenaValue> Arena<V> {
@@ -131,6 +145,7 @@ impl<V: ArenaValue> Arena<V> {
             capacity,
             next_gen: 0,
             pool: BufferPool::new(0, false),
+            released_pages: Vec::new(),
         }
     }
 
@@ -153,6 +168,13 @@ impl<V: ArenaValue> Arena<V> {
     /// Return a payload buffer to the pool.
     pub fn put_buf(&mut self, b: Vec<ArenaRef>) {
         self.pool.put(b);
+    }
+
+    /// Take every page released since the last call.
+    ///
+    /// The caller owns the page pool, so it — not the arena — returns them.
+    pub fn drain_released_pages(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.released_pages)
     }
 
     /// Allocate a slot holding `val`. `Err((.., val))` when the arena is full —
@@ -262,10 +284,14 @@ impl<V: ArenaValue> Arena<V> {
             },
             _ => return,
         };
-        // Drop the children first, then recycle the pooled payload buffer.
+        // Drop the children first, then recycle the pooled payload buffer, then
+        // hand any external page back to whoever owns the page pool.
         val.visit_refs(|child| self.drop_ref(child));
         if let Some(buf) = val.detach_payload() {
             self.put_buf(buf);
+        }
+        if let Some(page) = val.take_released_page() {
+            self.released_pages.push(page);
         }
         *Self::slot_mut_in(&mut self.slots, r).expect("slot must exist") =
             Slot::Free { next: self.free };

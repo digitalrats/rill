@@ -226,7 +226,7 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// `RegionHandle<T>` per `Value::Buffer` index, each carved at length
     /// `BUF` from a [`BufferAllocator`] at build. `Value::Buffer(i)` resolves
     /// against `buffers[i]`; mutation is in-place via `with_data_mut`.
-    pub(crate) buffers: rill_core::memory::PagePool<T>,
+    pub(crate) page_pool: rill_core::memory::PagePool<T>,
     /// Current tick's processing length (the external output slice length),
     /// stored so whole-buffer value ops operate on exactly `n` samples.
     pub(crate) block_len: usize,
@@ -352,7 +352,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             block_state_next: Vec::new(),
             // Rebuilt by `seat` at the IR's buffer count; this zero-length
             // pool only serves the degenerate zero-program world.
-            buffers: rill_core::memory::PagePool::new(
+            page_pool: rill_core::memory::PagePool::new(
                 std::rc::Rc::new(std::cell::UnsafeCell::new(
                     rill_core::memory::PageSource::new(),
                 )),
@@ -402,8 +402,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     }
 
     /// Number of program-level signal buffers (`ir.num_buffers`).
-    pub fn buffers_len(&self) -> usize {
-        self.buffers.live()
+    pub fn buffer_pages(&self) -> usize {
+        self.page_pool.live()
     }
 
     /// Seat this world for `ir`: assemble every structural table the program
@@ -443,7 +443,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // instructions (`ValueBufferDelayRead`/`Write`) had no emitter and
         // `delay_lens` was written by nobody — so it is removed rather than
         // carried as a second allocation front.
-        let (buffers, mut allocator) = self.alloc_buffers(ir);
+        let (page_pool, mut allocator) = self.alloc_page_budget(ir);
         // Build every built-in before committing anything, so a failed seat
         // leaves the previous seat's state intact. The world's `ffi` registry is
         // the only factory surface; a name-based resource binding is rejected on
@@ -457,7 +457,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                 Some(&mut allocator),
             )?);
         }
-        self.buffers = buffers;
+        self.page_pool = page_pool;
         self.builtins = builtins;
         self.fill_layout(ir)?;
         Ok(())
@@ -697,7 +697,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// two, so every handle fits within a single chunk (non-spanning). Memory
     /// is static with program lifetime (SP-4 Tier-1); a tick never touches the
     /// allocator.
-    fn alloc_buffers(&self, ir: &Ir) -> (rill_core::memory::PagePool<T>, BufferAllocator<T>) {
+    fn alloc_page_budget(&self, ir: &Ir) -> (rill_core::memory::PagePool<T>, BufferAllocator<T>) {
         let n = ir.num_buffers;
         let chunk_cap = BUF.max(1).next_power_of_two();
         // Even a zero-buffer program needs a LIVE allocator: a seat-time FFI
@@ -896,6 +896,19 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// (`0..num_value_regs`) are cleared — the pre-allocated call scratch is
     /// drained by `run_call` on every dispatch return, so its slots are
     /// already `None`.
+    /// Return every page a dropped value released to the buffer pool.
+    ///
+    /// A value's page is released by the ARENA when the slot's count reaches
+    /// zero (the arena owns no page pool — it is generic over the payload), so
+    /// the world drains that list here. Called wherever values are dropped, so a
+    /// page returns as soon as the last value naming it dies.
+    pub(crate) fn recycle_pages(&mut self) {
+        let released = self.arena.drain_released_pages();
+        for page in released {
+            self.page_pool.release(page);
+        }
+    }
+
     pub(crate) fn clear_value_regs(&mut self, num_value_regs: usize) {
         debug_assert!(
             self.value_regs_top == num_value_regs,
@@ -906,6 +919,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                 self.arena.drop_ref(r);
             }
         }
+        self.recycle_pages();
     }
 
     /// Set a parameter by name. RT-safe for a declared name: an in-place map
@@ -1065,11 +1079,11 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             return false;
         };
         let id = *idx;
-        if id as usize >= self.buffers.capacity() {
+        if id as usize >= self.page_pool.capacity() {
             return false;
         }
         let n = dst.len().min(self.block_len);
-        self.buffers
+        self.page_pool
             .with_data(id, |b| dst[..n].copy_from_slice(&b[..n]));
         true
     }

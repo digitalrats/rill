@@ -1386,10 +1386,13 @@ pub struct Ir {
     pub max_call_regs: usize,
     /// Value-track persistent layout.
     pub value_state: ValueLayout,
-    /// Number of program-level signal buffers (see
-    /// [`WorldState::buffers_len`](crate::program::WorldState::buffers_len)). Each
-    /// `Value::Buffer` index points into this table; the memory is carved from
-    /// a [`BufferAllocator`](rill_core::memory::BufferAllocator) at build.
+    /// Build-time page BUDGET for buffers.
+    ///
+    /// NOT a table length: a buffer page is taken by the constructor that builds
+    /// the buffer, and `Value::Buffer(id)` names a page of the world's pool.
+    /// This number only sizes the allocator handed to built-in factories, and it
+    /// is derived from the program's value-register count, so it is deliberately
+    /// GENEROUS rather than exact — no program carves this many pages.
     pub num_buffers: usize,
     /// The program's runtime dictionaries, in **topological** order: every
     /// descriptor's supers point at already-earlier entries, so

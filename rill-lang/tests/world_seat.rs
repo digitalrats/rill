@@ -51,7 +51,7 @@ fn seat_sizes_structural_tables_from_the_ir() {
     // the defect that gave `1.0 + 2.0` thirteen pages. Seating therefore owns
     // no buffers, and only a program that actually builds one takes a page.
     assert_eq!(
-        world.buffers_len(),
+        world.buffer_pages(),
         0,
         "seat must not pre-carve buffer pages"
     );

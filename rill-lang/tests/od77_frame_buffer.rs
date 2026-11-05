@@ -79,7 +79,7 @@ fn two_constructed_buffers_do_not_share_a_page() {
 fn a_scalar_program_does_not_carve_buffer_pages() {
     let world = eval_ffi("", "1.0 + 2.0", ffi()).expect("must run");
     assert_eq!(
-        world.buffers_len(),
+        world.buffer_pages(),
         0,
         "a program that never builds a buffer must not carve pages for registers"
     );
