@@ -65,10 +65,20 @@ pub enum ValueTy {
     Con(String, Vec<ValueTy>),
     /// A newtype wrapping another value type.
     Newtype(String, Vec<ValueTy>),
-    /// A function/expression type (unary): capture types and result type.
-    /// `Thunk([], [t])` is a constant `t`; `Thunk([a], [b])` is `\x:a -> b`.
-    /// Replaces the legacy `Func` (same two-list shape, unary core model).
-    Thunk(Vec<ValueTy>, Vec<ValueTy>),
+    /// A FUNCTION TYPE, exactly GHC's `* -> *`: one argument type and one
+    /// result type. `Thunk(a, r)` is `a -> r`.
+    ///
+    /// Multi-argument functions are NESTS of unary arrows, because Haskell 2010
+    /// §4.3.3 makes application curried: `\x -> \y -> r` is
+    /// `Thunk(a, Thunk(b, r))`. There is deliberately no flat `Thunk([a, b], r)`
+    /// form — one type, one spelling.
+    ///
+    /// Measured basis (GHC 9.10.3): `:kind (->)` is `* -> * -> *` and
+    /// `:kind (Int# -> Int#)` is `*`, so an arrow is unary whatever its parts
+    /// are. A CONSTANT is not an arrow at all (it is just its value type), and
+    /// "not known yet" is [`ValueTy::Var`] — so neither the nullary
+    /// `Thunk([], [t])` nor the empty `Thunk([], [])` has a meaning here.
+    Thunk(Box<ValueTy>, Box<ValueTy>),
     /// Unresolved value-type unification variable.
     Var(TypeVarId),
     /// Type-constructor variable (kind `* -> *` or higher), bound by a
@@ -142,15 +152,18 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
 }
 
 impl ValueTy {
-    /// The type of a unary function capturing `captures` and producing
-    /// `result`: `\x:a -> b` is `Thunk([a], [b])`.
-    pub fn thunk(captures: Vec<ValueTy>, result: Vec<ValueTy>) -> ValueTy {
-        ValueTy::Thunk(captures, result)
+    /// The type of a unary function `arg -> ret`.
+    pub fn thunk(arg: ValueTy, ret: ValueTy) -> ValueTy {
+        ValueTy::Thunk(Box::new(arg), Box::new(ret))
     }
 
-    /// The type of a constant of type `t`: a nullary thunk `Thunk([], [t])`.
-    pub fn const_ty(t: ValueTy) -> ValueTy {
-        ValueTy::Thunk(vec![], vec![t])
+    /// The two parts of a function type, or `None` when `self` is not one.
+    /// ONE accessor, so no consumer pattern-matches the variant's shape.
+    pub fn thunk_parts(&self) -> Option<(&ValueTy, &ValueTy)> {
+        match self {
+            ValueTy::Thunk(a, r) => Some((a.as_ref(), r.as_ref())),
+            _ => None,
+        }
     }
 
     /// The value type of the Prelude's `data Bool = False | True`.
@@ -170,8 +183,8 @@ impl ValueTy {
 /// source list element when the return is not a `List`.
 pub(crate) fn concat_map_result_elem(closure_ty: &ValueTy, source_elem: ValueTy) -> ValueTy {
     match closure_ty {
-        ValueTy::Thunk(_, rets) => match rets.first() {
-            Some(ValueTy::Con(name, inner)) if name == "List" => {
+        ValueTy::Thunk(_, ret) => match ret.as_ref() {
+            ValueTy::Con(name, inner) if name == "List" => {
                 inner.first().cloned().unwrap_or(source_elem)
             }
             _ => source_elem,
@@ -184,7 +197,7 @@ pub(crate) fn concat_map_result_elem(closure_ty: &ValueTy, source_elem: ValueTy)
 ///
 /// Every `infer_expr` produces one `Ty` (a single value); there is no channel
 /// arity any more (`ins`/`outs` vectors are gone). A function value carries a
-/// `ValueTy::Thunk(captures, result)`; a constant carries its leaf/scalar type.
+/// `ValueTy::Thunk(arg, result)`; a constant carries its leaf/scalar type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ty {
     /// The value type of the expression.
@@ -314,6 +327,8 @@ impl Levity {
     }
 }
 
+/// A predefined (compiler-known) scalar type: the value type its NAME denotes,
+/// whether it is lifted, and the two FFI/buffer roles it may play.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScalarType {
     /// The value type the name denotes.
@@ -4742,12 +4757,17 @@ impl TypeEnv {
                 // representation whatever spelling named it.
                 Some(self.ctor_application(&head, vargs))
             }
-            TypeExpr::TFunc(args, ret) => Some(ValueTy::Thunk(
-                args.iter()
-                    .map(|a| self.vty_of_expr_at(a, depth + 1))
-                    .collect::<Option<Vec<_>>>()?,
-                vec![self.vty_of_expr_at(ret, depth + 1)?],
-            )),
+            TypeExpr::TFunc(args, ret) => {
+                // `a -> b -> r` is `Thunk(a, Thunk(b, r))`: the arrow is unary,
+                // so a multi-argument signature becomes a NEST, built from the
+                // result backwards.
+                let mut ty = self.vty_of_expr_at(ret, depth + 1)?;
+                for a in args.iter().rev() {
+                    let arg = self.vty_of_expr_at(a, depth + 1)?;
+                    ty = ValueTy::thunk(arg, ty);
+                }
+                Some(ty)
+            }
             TypeExpr::TForall(_, inner) | TypeExpr::TConstrained(_, inner) => {
                 self.vty_of_expr_at(inner, depth + 1)
             }
@@ -4813,18 +4833,11 @@ impl TypeEnv {
                     format!("{n} {}", rendered.join(" "))
                 }
             }
-            ValueTy::Thunk(args, rets) => {
-                // A function type, rendered `A -> B` (curried chains flatten),
-                // so a higher-order mismatch names what the parameter really
-                // demands.
-                let (cap, res) = flatten_thunk(&ValueTy::Thunk(args.clone(), rets.clone()));
-                if cap.is_empty() && res.is_empty() {
-                    // A bare named definition reference types as an EMPTY
-                    // `Thunk` until it is applied, so it has no signature to
-                    // spell out.
-                    return "a function value".to_string();
-                }
-                let mut parts: Vec<String> = cap
+            ValueTy::Thunk(..) => {
+                // A function type spells as `A -> B -> R`: the NEST is the
+                // arity, so walking it IS the flattening.
+                let (args, ret) = flatten_thunk(t);
+                let mut parts: Vec<String> = args
                     .iter()
                     .map(|a| {
                         let s = self.type_spelling_named(a, names);
@@ -4835,9 +4848,7 @@ impl TypeEnv {
                         }
                     })
                     .collect();
-                for r in &res {
-                    parts.push(self.type_spelling_named(r, names));
-                }
+                parts.push(self.type_spelling_named(ret, names));
                 parts.join(" -> ")
             }
             ValueTy::Var(v) | ValueTy::TyConVar(v) => var_name(*v, names),
@@ -5170,10 +5181,7 @@ fn normalize_ctor_app(v: &ValueTy) -> ValueTy {
         ValueTy::TyConApp(f, args) => {
             ValueTy::TyConApp(*f, args.iter().map(normalize_ctor_app).collect())
         }
-        ValueTy::Thunk(args, rets) => ValueTy::Thunk(
-            args.iter().map(normalize_ctor_app).collect(),
-            rets.iter().map(normalize_ctor_app).collect(),
-        ),
+        ValueTy::Thunk(a, r) => ValueTy::thunk(normalize_ctor_app(a), normalize_ctor_app(r)),
         // A dictionary has no constructor application to normalize: it is not
         // an instance head, so it passes through unchanged (its class id is
         // already canonical).
@@ -5242,29 +5250,14 @@ fn wrong_buffer_element_error(env: &TypeEnv, declared: &str, span: Span) -> Comp
 /// single-argument thunks (`\a -> \b -> …`), so a call site that applies `n`
 /// arguments peels `n` layers. A non-`Thunk`, or a `Thunk` whose single result
 /// is not itself a `Thunk`, flattens to itself.
-fn flatten_thunk(vty: &ValueTy) -> (Vec<ValueTy>, Vec<ValueTy>) {
-    let mut args: Vec<ValueTy> = Vec::new();
-    let mut cur = vty.clone();
-    loop {
-        match cur {
-            ValueTy::Thunk(caps, res) => {
-                args.extend(caps);
-                if res.len() == 1 {
-                    if let ValueTy::Thunk(..) = &res[0] {
-                        cur = res[0].clone();
-                        continue;
-                    }
-                }
-                return (args, res);
-            }
-            other => {
-                if args.is_empty() {
-                    return (Vec::new(), vec![other]);
-                }
-                return (args, vec![other]);
-            }
-        }
+fn flatten_thunk(vty: &ValueTy) -> (Vec<&ValueTy>, &ValueTy) {
+    let mut args: Vec<&ValueTy> = Vec::new();
+    let mut cur = vty;
+    while let ValueTy::Thunk(arg, ret) = cur {
+        args.push(arg.as_ref());
+        cur = ret.as_ref();
     }
+    (args, cur)
 }
 
 /// Collect the type-variable names an instance head binds: every lowercase
@@ -5441,13 +5434,9 @@ impl Subst {
                 Some(inner) => self.resolve_value_depth(inner, depth + 1),
                 None => t.clone(),
             },
-            ValueTy::Thunk(args, rets) => ValueTy::Thunk(
-                args.iter()
-                    .map(|a| self.resolve_value_depth(a, depth + 1))
-                    .collect(),
-                rets.iter()
-                    .map(|r| self.resolve_value_depth(r, depth + 1))
-                    .collect(),
+            ValueTy::Thunk(a, r) => ValueTy::thunk(
+                self.resolve_value_depth(a, depth + 1),
+                self.resolve_value_depth(r, depth + 1),
             ),
             ValueTy::TyConApp(f, args) => {
                 // Resolve the head variable; a bound head (a concrete
@@ -5502,18 +5491,20 @@ mod funcsig_tests {
 
     #[test]
     fn func_signature_carries_arg_and_result_types() {
-        let f = ValueTy::Thunk(
-            vec![ValueTy::Double, ValueTy::Double],
-            vec![ValueTy::Double],
+        // A two-argument function is a NEST: `Double -> Double -> Double`.
+        let f = ValueTy::thunk(
+            ValueTy::Double,
+            ValueTy::thunk(ValueTy::Double, ValueTy::Double),
         );
         assert_eq!(
             f,
-            ValueTy::Thunk(
-                vec![ValueTy::Double, ValueTy::Double],
-                vec![ValueTy::Double]
+            ValueTy::thunk(
+                ValueTy::Double,
+                ValueTy::thunk(ValueTy::Double, ValueTy::Double)
             )
         );
-        let g = ValueTy::Thunk(vec![ValueTy::Double], vec![ValueTy::Double]);
+        // A one-argument function is NOT the same type.
+        let g = ValueTy::thunk(ValueTy::Double, ValueTy::Double);
         assert_ne!(f, g);
     }
 }

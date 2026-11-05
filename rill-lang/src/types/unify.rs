@@ -38,12 +38,11 @@ fn value_contains_var_impl(
                 None => false,
             }
         }
-        ValueTy::Thunk(args, rets) => {
-            args.iter()
-                .any(|a| value_contains_var_impl(subst, a, v, seen))
-                || rets
-                    .iter()
-                    .any(|r| value_contains_var_impl(subst, r, v, seen))
+        // A function type is one argument and one result: the occurs-check
+        // looks in both, because both are part of the type.
+        ValueTy::Thunk(arg, ret) => {
+            value_contains_var_impl(subst, arg, v, seen)
+                || value_contains_var_impl(subst, ret, v, seen)
         }
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args
             .iter()
@@ -266,21 +265,12 @@ pub fn unify_value(
             subst.value_map.insert(*f, other.clone());
             Ok(())
         }
+        // One arrow per level: the argument types and the result types unify
+        // pairwise. A multi-argument function is a NEST, so its outer level is
+        // still exactly one argument — there is no length to compare.
         (ValueTy::Thunk(ax, rx), ValueTy::Thunk(by, sy)) => {
-            if ax.len() == by.len() && rx.len() == sy.len() {
-                for i in 0..ax.len() {
-                    unify_value(&ax[i], &by[i], subst, span)?;
-                }
-                for i in 0..rx.len() {
-                    unify_value(&rx[i], &sy[i], subst, span)?;
-                }
-                Ok(())
-            } else {
-                Err(CompileError::Type {
-                    msg: format!("cannot unify value type {a:?} with {b:?}"),
-                    span,
-                })
-            }
+            unify_value(ax, by, subst, span)?;
+            unify_value(rx, sy, subst, span)
         }
         // `m b` (a type-constructor variable applied to args) unifies with a
         // concrete application `Maybe Double`: bind the head var to the bare
@@ -357,25 +347,15 @@ mod tests {
         unify_value(&ValueTy::Var(1), &ValueTy::Var(0), &mut s, sp()).unwrap();
         assert_eq!(s.resolve_value(&ValueTy::Var(1)), ValueTy::Double);
         unify_value(&ValueTy::Int, &ValueTy::Int, &mut s, sp()).unwrap();
-        // A Func binds structurally: var 2 -> Func([Double],[Double]).
-        unify_value(
-            &ValueTy::Var(2),
-            &ValueTy::Thunk(vec![ValueTy::Double], vec![ValueTy::Double]),
-            &mut s,
-            sp(),
-        )
-        .unwrap();
-        assert_eq!(
-            s.resolve_value(&ValueTy::Var(2)),
-            ValueTy::Thunk(vec![ValueTy::Double], vec![ValueTy::Double])
-        );
-        // Arity mismatch through a bound var is still rejected.
+        // A function type binds structurally: var 2 -> Double -> Int.
+        let arrow = ValueTy::thunk(ValueTy::Double, ValueTy::Int);
+        unify_value(&ValueTy::Var(2), &arrow, &mut s, sp()).unwrap();
+        assert_eq!(s.resolve_value(&ValueTy::Var(2)), arrow);
+        // A SHAPE mismatch through a bound var is still rejected: `Double -> Int`
+        // is not `(Double -> Int) -> Int`.
         assert!(unify_value(
             &ValueTy::Var(2),
-            &ValueTy::Thunk(
-                vec![ValueTy::Double, ValueTy::Double],
-                vec![ValueTy::Double]
-            ),
+            &ValueTy::thunk(arrow.clone(), ValueTy::Int),
             &mut s,
             sp(),
         )

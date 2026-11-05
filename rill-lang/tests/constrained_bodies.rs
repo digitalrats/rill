@@ -30,9 +30,7 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
     match t {
         ValueTy::Var(v) | ValueTy::TyConVar(v) => *v == id,
         ValueTy::TyConApp(f, args) => *f == id || args.iter().any(|a| mentions_var(a, id)),
-        ValueTy::Thunk(args, rets) => {
-            args.iter().any(|a| mentions_var(a, id)) || rets.iter().any(|r| mentions_var(r, id))
-        }
+        ValueTy::Thunk(a, r) => mentions_var(a, id) || mentions_var(r, id),
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
             args.iter().any(|a| mentions_var(a, id))
         }
@@ -238,7 +236,7 @@ fn dict_has_no_data_interpretation() {
         ValueTy::Con("Pair".to_string(), vec![]),
         ValueTy::Newtype("Wrap".to_string(), vec![]),
         ValueTy::Con("List".to_string(), vec![]),
-        ValueTy::Thunk(vec![], vec![ValueTy::Int]),
+        ValueTy::thunk(ValueTy::Double, ValueTy::Int),
         ValueTy::Var(0),
         ValueTy::TyConVar(0),
         ValueTy::TyConApp(0, vec![]),

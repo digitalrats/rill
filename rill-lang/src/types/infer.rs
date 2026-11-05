@@ -832,7 +832,7 @@ fn apply_args_curried(
     let applied = if rest.is_empty() {
         ArrowTy::value_channel(ret)
     } else {
-        ArrowTy::value(nest_thunk(&rest, vec![ret]))
+        ArrowTy::value(nest_thunk(&rest, ret))
     };
     // SURPLUS arguments apply to the RESULT (`f a b c` = `(f a b) c`). One
     // application per extra argument, against whatever the result type is: a
@@ -841,8 +841,11 @@ fn apply_args_curried(
     for _ in consumed..args.len() {
         let cur_vty = ctx.subst.resolve_value(&cur.vty);
         let (cur_params, cur_ret) = match &cur_vty {
-            ValueTy::Thunk(..) => flatten_thunk(&cur_vty),
-            other => (Vec::new(), vec![other.clone()]),
+            ValueTy::Thunk(..) => {
+                let (flat, ret) = flatten_thunk(&cur_vty);
+                (flat, ret.clone())
+            }
+            other => (Vec::new(), other.clone()),
         };
         if cur_params.is_empty() {
             // Applying a value that is not a function is a type error at the
@@ -855,8 +858,7 @@ fn apply_args_curried(
                 span,
             });
         }
-        let ret_ty = cur_ret.first().cloned().unwrap_or(ValueTy::Double);
-        cur = ArrowTy::value_channel(ret_ty);
+        cur = ArrowTy::value_channel(cur_ret);
     }
     Ok(cur)
 }
@@ -1056,29 +1058,14 @@ fn record_selection(ctx: &mut Ctx, span: Span, class: &str, evidence: &ValueTy) 
 /// single-argument thunks (`\a -> \b -> …`), so a call site that applies `n`
 /// arguments peels `n` layers. A non-`Thunk`, or a `Thunk` whose single result
 /// is not itself a `Thunk`, flattens to itself.
-fn flatten_thunk(vty: &ValueTy) -> (Vec<ValueTy>, Vec<ValueTy>) {
-    let mut args: Vec<ValueTy> = Vec::new();
-    let mut cur = vty.clone();
-    loop {
-        match cur {
-            ValueTy::Thunk(caps, res) => {
-                args.extend(caps);
-                if res.len() == 1 {
-                    if let ValueTy::Thunk(..) = &res[0] {
-                        cur = res[0].clone();
-                        continue;
-                    }
-                }
-                return (args, res);
-            }
-            other => {
-                if args.is_empty() {
-                    return (Vec::new(), vec![other]);
-                }
-                return (args, vec![other]);
-            }
-        }
+fn flatten_thunk(vty: &ValueTy) -> (Vec<&ValueTy>, &ValueTy) {
+    let mut args: Vec<&ValueTy> = Vec::new();
+    let mut cur = vty;
+    while let ValueTy::Thunk(arg, ret) = cur {
+        args.push(arg.as_ref());
+        cur = ret.as_ref();
     }
+    (args, cur)
 }
 
 /// The number of leading λs of a definition body.
@@ -1104,17 +1091,12 @@ pub(crate) fn leading_lambda_count(body: &Expr) -> usize {
 /// single-argument thunks, so a reconstructed signature must be nested: a flat
 /// `Thunk([a, b], [r])` would not unify with an inferred lambda type
 /// (`\a -> \b -> …` infers to the nest).
-fn nest_thunk(arg_tys: &[ValueTy], ret_tys: Vec<ValueTy>) -> ValueTy {
-    match arg_tys.split_last() {
-        Some((last, rest)) => {
-            let mut ty = ValueTy::Thunk(vec![last.clone()], ret_tys);
-            for a in rest.iter().rev() {
-                ty = ValueTy::Thunk(vec![a.clone()], vec![ty]);
-            }
-            ty
-        }
-        None => ret_tys.first().cloned().unwrap_or(ValueTy::Double),
+fn nest_thunk(arg_tys: &[ValueTy], ret_ty: ValueTy) -> ValueTy {
+    let mut ty = ret_ty;
+    for a in arg_tys.iter().rev() {
+        ty = ValueTy::thunk(a.clone(), ty);
     }
+    ty
 }
 
 /// Consume `n` leading λ-captures from a definition's value type: for a
@@ -1122,20 +1104,19 @@ fn nest_thunk(arg_tys: &[ValueTy], ret_tys: Vec<ValueTy>) -> ValueTy {
 /// type is the result (or a `Thunk` over the leftover captures). A non-`Thunk`
 /// (a plain value) is returned unchanged. Nested curried chains are flattened
 /// first, so `applied_result(Thunk([a], [Thunk([b], [r])]), 2)` is `r`.
-fn applied_result(vty: &ValueTy, n: usize) -> ValueTy {
-    if n == 0 {
-        return vty.clone();
+/// Returns `None` when MORE arguments are applied than the type has — the
+/// SURPLUS is then not a function type, and the caller reports the mismatch.
+/// Swallowing the surplus here would silently accept `f 1.0 2.0 3.0`.
+fn applied_result(vty: &ValueTy, n: usize) -> Option<ValueTy> {
+    let (args, ret) = flatten_thunk(vty);
+    if n > args.len() {
+        return None;
     }
-    let (args, res) = flatten_thunk(vty);
-    if args.len() < n {
-        return vty.clone();
+    if n == args.len() {
+        return Some(ret.clone());
     }
-    let rest = args[n..].to_vec();
-    if rest.is_empty() {
-        res.first().cloned().unwrap_or(ValueTy::Double)
-    } else {
-        ValueTy::Thunk(rest, res.clone())
-    }
+    let rest: Vec<ValueTy> = args[n..].iter().map(|a| (*a).clone()).collect();
+    Some(nest_thunk(&rest, ret.clone()))
 }
 
 /// Names of sum types that declare a constructor with the given name.
@@ -1216,12 +1197,7 @@ fn max_placeholder(ty: &ValueTy) -> u32 {
         ValueTy::Con(_, xs) | ValueTy::Newtype(_, xs) => {
             xs.iter().map(max_placeholder).max().unwrap_or(0)
         }
-        ValueTy::Thunk(args, rets) => args
-            .iter()
-            .chain(rets.iter())
-            .map(max_placeholder)
-            .max()
-            .unwrap_or(0),
+        ValueTy::Thunk(arg, ret) => max_placeholder(arg).max(max_placeholder(ret)),
         ValueTy::Buffer(elem) => max_placeholder(elem),
         _ => 0,
     }
@@ -1305,12 +1281,14 @@ pub(crate) fn data_field_vty_with_free(
                 ValueTy::Con(head.clone(), vargs)
             }
         }
-        crate::ast::TypeExpr::TFunc(args, ret) => ValueTy::Thunk(
-            args.iter()
-                .map(|a| data_field_vty_with_free(env, tyvars, a, free))
-                .collect(),
-            vec![data_field_vty_with_free(env, tyvars, ret, free)],
-        ),
+        crate::ast::TypeExpr::TFunc(args, ret) => {
+            let mut ty = data_field_vty_with_free(env, tyvars, ret, free);
+            for a in args.iter().rev() {
+                let arg = data_field_vty_with_free(env, tyvars, a, free);
+                ty = ValueTy::thunk(arg, ty);
+            }
+            ty
+        }
         crate::ast::TypeExpr::TForall(_, inner) => {
             data_field_vty_with_free(env, tyvars, inner, free)
         }
@@ -1350,10 +1328,7 @@ pub(crate) fn substitute_field_params(fty: &ValueTy, args: &[ValueTy]) -> ValueT
                     _ => ValueTy::TyConApp(*f, sub_args),
                 }
             }
-            ValueTy::Thunk(fa, fr) => ValueTy::Thunk(
-                fa.iter().map(|x| sub(x, args)).collect(),
-                fr.iter().map(|x| sub(x, args)).collect(),
-            ),
+            ValueTy::Thunk(a, r) => ValueTy::thunk(sub(a, args), sub(r, args)),
             ValueTy::Con(n, a) => ValueTy::Con(n.clone(), a.iter().map(|x| sub(x, args)).collect()),
             ValueTy::Newtype(n, a) => {
                 ValueTy::Newtype(n.clone(), a.iter().map(|x| sub(x, args)).collect())
@@ -1853,16 +1828,16 @@ pub(crate) fn method_value_dispatch_env(
     env: &crate::types::ty::TypeEnv,
     expected: &ValueTy,
 ) -> Option<(String, ValueTy)> {
-    let (args, rets) = match expected {
-        ValueTy::Thunk(..) => flatten_thunk(expected),
+    let args = match expected {
+        ValueTy::Thunk(..) => flatten_thunk(expected).0,
         _ => return None,
     };
-    for cand in args.iter().chain(rets.iter()) {
+    for cand in args.iter() {
         if matches!(cand, ValueTy::Var(_) | ValueTy::TyConVar(_)) {
             continue;
         }
         if let Some(name) = env.type_name_of_vty(cand) {
-            return Some((name, cand.clone()));
+            return Some((name, (*cand).clone()));
         }
     }
     None
@@ -2194,10 +2169,7 @@ pub(crate) fn first_arg_solves_class_var(env: &TypeEnv, name: &str, selector_ty:
             ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
                 args.iter().any(|t| value_has_var(t, var))
             }
-            ValueTy::Thunk(args, rets) => {
-                args.iter().any(|t| value_has_var(t, var))
-                    || rets.iter().any(|t| value_has_var(t, var))
-            }
+            ValueTy::Thunk(arg, ret) => value_has_var(arg, var) || value_has_var(ret, var),
             ValueTy::TyConApp(id, args) => *id == var || args.iter().any(|t| value_has_var(t, var)),
             // The element is part of the buffer type.
             ValueTy::Buffer(elem) => value_has_var(elem, var),
@@ -2454,12 +2426,14 @@ fn conv(
             // representation, carrying the checked element.
             env.ctor_application(&head, vargs)
         }
-        crate::ast::TypeExpr::TFunc(args, ret) => ValueTy::Thunk(
-            args.iter()
-                .map(|a| conv(env, class_var, class_var_subst, vars, fresh, a))
-                .collect(),
-            vec![conv(env, class_var, class_var_subst, vars, fresh, ret)],
-        ),
+        crate::ast::TypeExpr::TFunc(args, ret) => {
+            let mut ty = conv(env, class_var, class_var_subst, vars, fresh, ret);
+            for a in args.iter().rev() {
+                let arg = conv(env, class_var, class_var_subst, vars, fresh, a);
+                ty = ValueTy::thunk(arg, ty);
+            }
+            ty
+        }
         crate::ast::TypeExpr::TForall(_, inner) => {
             conv(env, class_var, class_var_subst, vars, fresh, inner)
         }
@@ -2760,13 +2734,9 @@ fn prepend_head_args_into_class_var(
                 *t = ValueTy::Con(c.clone(), full);
             }
         }
-        ValueTy::Thunk(args, rets) => {
-            for a in args.iter_mut() {
-                prepend_head_args_into_class_var(a, ctor, ctor_arity, head_values);
-            }
-            for r in rets.iter_mut() {
-                prepend_head_args_into_class_var(r, ctor, ctor_arity, head_values);
-            }
+        ValueTy::Thunk(arg, ret) => {
+            prepend_head_args_into_class_var(arg, ctor, ctor_arity, head_values);
+            prepend_head_args_into_class_var(ret, ctor, ctor_arity, head_values);
         }
         // A buffer's element is walked like an argument: the container can sit
         // under it in a higher-kinded signature.
@@ -3052,11 +3022,17 @@ pub(crate) fn bind_sig_type_vars(
             }
         }
         crate::ast::TypeExpr::TFunc(args, ret) => {
-            if let ValueTy::Thunk(aa, rr) = actual {
-                for (a, av) in args.iter().zip(aa.iter()) {
-                    bind_sig_type_vars(env, a, av, out);
+            // A signature's parameters match the NEST one level at a time:
+            // bind the first parameter against the arrow's argument and recurse
+            // for the rest against its result.
+            if let ValueTy::Thunk(arg, r) = actual {
+                if let Some(first) = args.first() {
+                    bind_sig_type_vars(env, first, arg, out);
                 }
-                if let Some(r) = rr.first() {
+                if args.len() > 1 {
+                    let rest = crate::ast::TypeExpr::TFunc(args[1..].to_vec(), ret.clone());
+                    bind_sig_type_vars(env, &rest, r, out);
+                } else {
                     bind_sig_type_vars(env, ret, r, out);
                 }
             }
@@ -3143,12 +3119,14 @@ fn sig_ty_to_vty_inner(
                 }
             }
         }
-        crate::ast::TypeExpr::TFunc(args, ret) => ValueTy::Thunk(
-            args.iter()
-                .map(|a| sig_ty_to_vty_inner(env, a, bindings, vars, &mut *fresh))
-                .collect(),
-            vec![sig_ty_to_vty_inner(env, ret, bindings, vars, &mut *fresh)],
-        ),
+        crate::ast::TypeExpr::TFunc(args, ret) => {
+            let mut ty = sig_ty_to_vty_inner(env, ret, bindings, vars, &mut *fresh);
+            for a in args.iter().rev() {
+                let arg = sig_ty_to_vty_inner(env, a, bindings, vars, &mut *fresh);
+                ty = ValueTy::thunk(arg, ty);
+            }
+            ty
+        }
         crate::ast::TypeExpr::TForall(_, inner) | crate::ast::TypeExpr::TConstrained(_, inner) => {
             sig_ty_to_vty_inner(env, inner, bindings, vars, &mut *fresh)
         }
@@ -4230,7 +4208,7 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
         // it versus the way a flattened scheme writes it.
         let mut ty = ret_ty.clone();
         for arg in param_tys.iter().skip(spent).rev() {
-            ty = ValueTy::Thunk(vec![arg.clone()], vec![ty]);
+            ty = ValueTy::thunk(arg.clone(), ty);
         }
         ty
     });
@@ -4438,7 +4416,7 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
         let bare = |t: &ValueTy| matches!(t, ValueTy::Var(_));
         match &s.ty.vty {
             ValueTy::Var(_) => true,
-            ValueTy::Thunk(ins, rets) => ins.iter().all(bare) && rets.len() == 1 && bare(&rets[0]),
+            ValueTy::Thunk(arg, ret) => bare(arg) && bare(ret),
             _ => false,
         }
     });
@@ -4460,11 +4438,11 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
         for _ in 0..body_lams {
             let v = ctx.next;
             ctx.next += 1;
-            ty = ValueTy::Thunk(vec![ValueTy::Var(v)], vec![ty]);
+            ty = ValueTy::thunk(ValueTy::Var(v), ty);
         }
         ty
     } else {
-        ValueTy::Thunk(ins, vec![ValueTy::Var(out)])
+        nest_thunk(&ins, ValueTy::Var(out))
     };
     ctx.decls.insert(
         name.to_string(),
@@ -4740,7 +4718,8 @@ fn infer_decl_group_inner(
         let out = ctx.fresh_vty();
         let mut vty = out;
         for _ in 0..body_lams {
-            vty = ValueTy::Thunk(vec![ctx.fresh_vty()], vec![vty]);
+            let arg = ctx.fresh_vty();
+            vty = ValueTy::thunk(arg, vty);
         }
         ctx.decls.insert(
             decl.name().to_string(),
@@ -4798,9 +4777,9 @@ fn infer_decl_group_inner(
         // in the body, not in a parameter list).
         let arity = decl.arity();
         let result_is_unlifted = match &resolved.vty {
-            ValueTy::Thunk(_, rets) => rets
-                .first()
-                .is_some_and(|r| matches!(ctx.subst.resolve_value(r), ValueTy::Prim(_))),
+            ValueTy::Thunk(_, ret) => {
+                matches!(ctx.subst.resolve_value(ret), ValueTy::Prim(_))
+            }
             other => matches!(other, ValueTy::Prim(_)),
         };
         let _ = lam_count;
@@ -5357,10 +5336,7 @@ fn contains_unresolved(t: &ValueTy, subst: &Subst) -> bool {
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
             args.iter().any(|a| contains_unresolved(a, subst))
         }
-        ValueTy::Thunk(a, r) => {
-            a.iter().any(|x| contains_unresolved(x, subst))
-                || r.iter().any(|x| contains_unresolved(x, subst))
-        }
+        ValueTy::Thunk(a, r) => contains_unresolved(a, subst) || contains_unresolved(r, subst),
         ValueTy::Buffer(e) => contains_unresolved(e, subst),
         _ => false,
     }
@@ -5455,7 +5431,7 @@ fn resolved_param_tys(ctx: &Ctx, params: &[Param]) -> Vec<ValueTy> {
 fn curry_thunk(param_tys: &[ValueTy], ret: ValueTy) -> ValueTy {
     let mut ty = ret;
     for p in param_tys.iter().rev() {
-        ty = ValueTy::Thunk(vec![p.clone()], vec![ty]);
+        ty = ValueTy::thunk(p.clone(), ty);
     }
     ty
 }
@@ -5479,7 +5455,7 @@ fn decl_scheme(
         let vty = if sig_params.is_empty() {
             sig_ret
         } else {
-            ValueTy::Thunk(sig_params, vec![sig_ret])
+            nest_thunk(&sig_params, sig_ret)
         };
         let constraints = scheme_constraints(ctx, sig, &vars);
         return Ok((vty, constraints));
@@ -5544,10 +5520,7 @@ fn vty_mentions_tyvar(t: &ValueTy, id: TypeVarId) -> bool {
     match t {
         ValueTy::Var(v) | ValueTy::TyConVar(v) => *v == id,
         ValueTy::TyConApp(f, args) => *f == id || args.iter().any(|a| vty_mentions_tyvar(a, id)),
-        ValueTy::Thunk(args, rets) => {
-            args.iter().any(|a| vty_mentions_tyvar(a, id))
-                || rets.iter().any(|r| vty_mentions_tyvar(r, id))
-        }
+        ValueTy::Thunk(a, r) => vty_mentions_tyvar(a, id) || vty_mentions_tyvar(r, id),
         ValueTy::Con(_, a) | ValueTy::Newtype(_, a) => a.iter().any(|x| vty_mentions_tyvar(x, id)),
         // The element is part of the buffer type: a variable element is
         // mentioned by the buffer, so a region phantom / quantified element
@@ -5593,13 +5566,9 @@ fn value_free_vars_into(t: &ValueTy, subst: &Subst, acc: &mut Vec<TypeVarId>) {
                 value_free_vars_into(a, subst, acc);
             }
         }
-        ValueTy::Thunk(args, rets) => {
-            for a in args {
-                value_free_vars_into(a, subst, acc);
-            }
-            for r in rets {
-                value_free_vars_into(r, subst, acc);
-            }
+        ValueTy::Thunk(a, r) => {
+            value_free_vars_into(a, subst, acc);
+            value_free_vars_into(r, subst, acc);
         }
         ValueTy::Con(_, a) | ValueTy::Newtype(_, a) => {
             for x in a {
@@ -5631,10 +5600,9 @@ fn value_instantiate(t: &ValueTy, fresh: &HashMap<TypeVarId, TypeVarId>) -> Valu
             let f = fresh.get(f).copied().unwrap_or(*f);
             ValueTy::TyConApp(f, args)
         }
-        ValueTy::Thunk(args, rets) => ValueTy::Thunk(
-            args.iter().map(|a| value_instantiate(a, fresh)).collect(),
-            rets.iter().map(|r| value_instantiate(r, fresh)).collect(),
-        ),
+        ValueTy::Thunk(a, r) => {
+            ValueTy::thunk(value_instantiate(a, fresh), value_instantiate(r, fresh))
+        }
         ValueTy::Con(name, a) | ValueTy::Newtype(name, a) => {
             let a = a.iter().map(|x| value_instantiate(x, fresh)).collect();
             match t {
@@ -6590,7 +6558,10 @@ fn infer_expr_expected(
             // 0.5) (sine 440.0 0.5 0.0)` unifies `x : Buffer` BEFORE the body infers, so
             // the arithmetic sees a Buffer (not a Var that later conflicts).
             let expected_args = match &expected {
-                Some(ValueTy::Thunk(es, _)) => Some(es.clone()),
+                Some(ty @ ValueTy::Thunk(..)) => {
+                    let (flat, _) = flatten_thunk(ty);
+                    Some(flat.iter().map(|a| (*a).clone()).collect::<Vec<ValueTy>>())
+                }
                 _ => None,
             };
             for (i, p) in params.iter().enumerate() {
@@ -6608,7 +6579,7 @@ fn infer_expr_expected(
             // The lambda's BODY is expected to produce the lambda's RESULT type, not
             // the whole `Func` type (which is what the caller expects).
             let body_expected = match expected {
-                Some(ValueTy::Thunk(_, rets)) => rets.first().cloned(),
+                Some(ValueTy::Thunk(_, ret)) => Some(ret.as_ref().clone()),
                 _ => None,
             };
             let bt = infer_expr_expected(ctx, body, body_expected)?;
@@ -6621,10 +6592,7 @@ fn infer_expr_expected(
                 });
             }
             let ret_ty = bt.vty.clone();
-            Ok(ArrowTy::value_channel(ValueTy::Thunk(
-                arg_tys,
-                vec![ret_ty],
-            )))
+            Ok(ArrowTy::value_channel(nest_thunk(&arg_tys, ret_ty)))
         }
         Expr::ListLit(elems, _) => {
             // Homogeneous list literal: every element is a value constant of the
@@ -7211,12 +7179,12 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
         // arrow: `abs b : Buffer` over a buffer, `abs 1.0 : Double` over a
         // scalar. The parameter and result are the same type.
         let s = ctx.fresh_vty();
-        return Ok(ArrowTy::value(ValueTy::Thunk(vec![s.clone()], vec![s])));
+        return Ok(ArrowTy::value(ValueTy::thunk(s.clone(), s)));
     }
     if matches!(name, "min" | "max" | "atan2") {
         // Binary math builtin: a curried value function of two arguments.
         let s = ctx.fresh_vty();
-        let ty = nest_thunk(&[s.clone(), s.clone()], vec![s]);
+        let ty = nest_thunk(&[s.clone(), s.clone()], s);
         return Ok(ArrowTy::value(ty));
     }
     // Foreign (FFI) declaration: type through the language-side signature. A bare
@@ -7235,9 +7203,10 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                 // (fn x -> integrator x) (sine 440.0 0.5 0.0)`). Mirrors the partial
                 // application typing in the FFI apply arm.
                 let n_sig = sig.params.len();
-                return Ok(ArrowTy::value_channel(ValueTy::Thunk(
-                    vec![ctx.env.buffer_vty(); n_sig],
-                    vec![ctx.env.buffer_vty(); sig.signal_outs],
+                let bufs = ctx.env.buffer_vty().clone();
+                return Ok(ArrowTy::value_channel(nest_thunk(
+                    &vec![bufs; n_sig],
+                    ctx.env.buffer_vty().clone(),
                 )));
             }
         }
@@ -7373,10 +7342,7 @@ fn type_expr_to_vty_inner(ctx: &Ctx, te: &crate::ast::TypeExpr) -> Result<ValueT
             for a in args {
                 targs.push(type_expr_to_vty_inner(ctx, a)?);
             }
-            Ok(ValueTy::Thunk(
-                targs,
-                vec![type_expr_to_vty_inner(ctx, ret)?],
-            ))
+            Ok(nest_thunk(&targs, type_expr_to_vty_inner(ctx, ret)?))
         }
         crate::ast::TypeExpr::TForall(_, _) => Err(CompileError::Type {
             msg: "a forall-typed signature cannot be applied as a plain builtin".into(),
@@ -7517,9 +7483,9 @@ fn instantiate_builtin_sig_vty_inner(
             for a in args {
                 targs.push(instantiate_builtin_sig_vty_inner(ctx, a, vars)?);
             }
-            Ok(ValueTy::Thunk(
-                targs,
-                vec![instantiate_builtin_sig_vty_inner(ctx, ret, vars)?],
+            Ok(nest_thunk(
+                &targs,
+                instantiate_builtin_sig_vty_inner(ctx, ret, vars)?,
             ))
         }
         TypeExpr::TForall(bound, inner) => {
@@ -7644,9 +7610,7 @@ fn infer_chain_over_named(
         };
         let at = infer_expr_expected(ctx, arg, Some(param.clone()))?;
         unify_value(&at.vty, &param, &mut ctx.subst, span)?;
-        cur = ctx
-            .subst
-            .resolve_value(&rets.first().cloned().unwrap_or(ValueTy::Double));
+        cur = ctx.subst.resolve_value(&rets);
         // More than one argument left: the result must still be callable, which
         // the loop's own head check enforces on the next iteration.
     }
@@ -7744,7 +7708,7 @@ fn infer_apply_expr(
         Expr::Apply { .. } => None,
         _ => expected.map(|exp| {
             let fresh_args: Vec<ValueTy> = (0..args.len()).map(|_| ctx.fresh_vty()).collect();
-            ValueTy::Thunk(fresh_args, vec![exp])
+            nest_thunk(&fresh_args, exp)
         }),
     };
     let ct = match &callee_expected {
@@ -7761,16 +7725,17 @@ fn infer_apply_expr(
     let (arg_tys, ret_tys) = match ctx.subst.resolve_value(&cty) {
         // A function value is a curried NEST of single-argument thunks
         // (`\a -> \b -> …`), so its total arity comes from flattening.
-        ValueTy::Thunk(..) => flatten_thunk(&ctx.subst.resolve_value(&cty)),
+        ValueTy::Thunk(..) => {
+            let resolved = ctx.subst.resolve_value(&cty);
+            let (flat, ret) = flatten_thunk(&resolved);
+            let owned: Vec<ValueTy> = flat.iter().map(|a| (*a).clone()).collect();
+            (owned, ret.clone())
+        }
         ValueTy::Var(_) => {
             let a = (0..args.len()).map(|_| ctx.fresh_vty()).collect::<Vec<_>>();
-            let r = vec![ctx.fresh_vty()];
-            unify_value(
-                &cty,
-                &ValueTy::Thunk(a.clone(), r.clone()),
-                &mut ctx.subst,
-                span,
-            )?;
+            let r = ctx.fresh_vty();
+            let wanted = nest_thunk(&a, r.clone());
+            unify_value(&cty, &wanted, &mut ctx.subst, span)?;
             (a, r)
         }
         _ => {
@@ -7780,7 +7745,7 @@ fn infer_apply_expr(
             })
         }
     };
-    let ret = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
+    let ret = ret_tys.clone();
     apply_args_curried(
         ctx,
         &arg_tys,
@@ -7896,10 +7861,7 @@ fn infer_constrained_apply(
         if ctx.locals.contains_key(rname) {
             continue;
         }
-        let unresolved_thunk = ctx.decls.get(rname).is_some_and(|s| {
-            s.lam_count > 0
-                || matches!(&s.ty.vty, ValueTy::Thunk(c, r) if c.is_empty() && r.is_empty())
-        });
+        let unresolved_thunk = ctx.decls.get(rname).is_some_and(|s| s.lam_count > 0);
         if !unresolved_thunk {
             continue;
         }
@@ -8730,13 +8692,9 @@ fn infer_apply_impl_inner(
                                 .map(|x| freshen_placeholder(x, bindings, ctx))
                                 .collect(),
                         ),
-                        ValueTy::Thunk(fa, fr) => ValueTy::Thunk(
-                            fa.iter()
-                                .map(|x| freshen_placeholder(x, bindings, ctx))
-                                .collect(),
-                            fr.iter()
-                                .map(|x| freshen_placeholder(x, bindings, ctx))
-                                .collect(),
+                        ValueTy::Thunk(a, r) => ValueTy::thunk(
+                            freshen_placeholder(a, bindings, ctx),
+                            freshen_placeholder(r, bindings, ctx),
                         ),
                         ValueTy::Con(n, a) => ValueTy::Con(
                             n.clone(),
@@ -9324,7 +9282,7 @@ fn infer_apply_impl_inner(
                     // the variable free made the residual ambiguous
                     // (`C a`, `Num a`) and REJECTED a program GHC takes.
                     let ret_expected = expected.clone().map(|e| match e {
-                        ValueTy::Thunk(_, rets) if rets.len() == 1 => rets[0].clone(),
+                        ValueTy::Thunk(_, ret) => ret.as_ref().clone(),
                         other => other,
                     });
                     if let Some(exp) = ret_expected {
@@ -10222,9 +10180,10 @@ fn infer_apply_impl_inner(
             // operands, only genuine partial applications reach here, so the
             // result is a `Func` value: `Buffer -> … -> Buffer`.
             if fed_signals > 0 {
-                return Ok(ArrowTy::value_channel(ValueTy::Thunk(
-                    vec![ctx.env.buffer_vty(); fed_signals],
-                    vec![ctx.env.buffer_vty(); sig.signal_outs],
+                let bufs = ctx.env.buffer_vty().clone();
+                return Ok(ArrowTy::value_channel(nest_thunk(
+                    &vec![bufs; fed_signals],
+                    ctx.env.buffer_vty().clone(),
                 )));
             }
             return Ok(ArrowTy::uniform(
@@ -10254,14 +10213,18 @@ fn infer_apply_impl_inner(
             // unifies with the lambda actually passed for it.
             let (arg_tys, ret_tys, unresolved) = match &resolved {
                 ValueTy::Thunk(..) => {
-                    let (a, r) = flatten_thunk(&resolved);
-                    (a, r, false)
+                    let (flat, r) = flatten_thunk(&resolved);
+                    let owned: Vec<ValueTy> = flat.iter().map(|a| (*a).clone()).collect();
+                    (owned, r.clone(), false)
                 }
-                _ => (
-                    (0..args.len()).map(|_| ctx.fresh_vty()).collect::<Vec<_>>(),
-                    vec![ctx.fresh_vty()],
-                    true,
-                ),
+                _ => {
+                    let ret = ctx.fresh_vty();
+                    (
+                        (0..args.len()).map(|_| ctx.fresh_vty()).collect::<Vec<_>>(),
+                        ret,
+                        true,
+                    )
+                }
             };
             if unresolved {
                 // An UNRESOLVED parameter has no signature to count, so the
@@ -10273,14 +10236,13 @@ fn infer_apply_impl_inner(
                     let vt = infer_method_value_vty(ctx, a, "argument")?;
                     unify_value(&vt, pty, &mut ctx.subst, a.span())?;
                 }
-                let ret_ty = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
-                return Ok(ArrowTy::value_channel(ret_ty));
+                return Ok(ArrowTy::value_channel(ret_tys.clone()));
             }
             // A RESOLVED function value has a real curried type: `arg_tys` are
             // its parameters and `ret_tys` its result, so the shared rule
             // decides the call (`f 1.0` of a two-parameter local is the curried
             // remainder).
-            let ret = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
+            let ret = ret_tys.clone();
             let what = format!("`{name}`");
             return apply_args_curried(ctx, &arg_tys, &ret, args, span, &what, ArgUnify::Exact);
         }
@@ -10345,13 +10307,18 @@ fn infer_apply_impl_inner(
                 // `add3 = add 3.0` types as `Func([Double], [Double])`.
                 if args.len() < arg_tys.len() {
                     for (a, pty) in args.iter().zip(arg_tys.iter()) {
-                        let vt =
-                            infer_method_value_vty_expected(ctx, a, "argument", Some(pty.clone()))?;
+                        let vt = infer_method_value_vty_expected(
+                            ctx,
+                            a,
+                            "argument",
+                            Some((*pty).clone()),
+                        )?;
                         unify_value(&vt, pty, &mut ctx.subst, a.span())?;
                     }
-                    let remaining: &[ValueTy] = &arg_tys[args.len()..];
+                    let remaining: Vec<ValueTy> =
+                        arg_tys[args.len()..].iter().map(|a| (*a).clone()).collect();
                     return Ok(ArrowTy::value_channel(nest_thunk(
-                        remaining,
+                        &remaining,
                         ret_tys.clone(),
                     )));
                 }
@@ -10365,12 +10332,7 @@ fn infer_apply_impl_inner(
                 // 3.0` matched by `Just v` → `m := Maybe`) then binds the
                 // monad ahead of the inlined instance bodies, so their
                 // `return`/`bind` resolve by instance.
-                pin_result_to_expected(
-                    ctx,
-                    &ret_tys.first().cloned().unwrap_or(ValueTy::Double),
-                    expected.as_ref(),
-                    span,
-                )?;
+                pin_result_to_expected(ctx, &ret_tys, expected.as_ref(), span)?;
                 for (a, pty) in args.iter().zip(arg_tys.iter()) {
                     // A generalised parameter (`g = \y -> f y`, `g y = f y`
                     // schemes as `a -> a`) is a FRESH variable of this
@@ -10388,7 +10350,7 @@ fn infer_apply_impl_inner(
                         continue;
                     }
                     let vt =
-                        infer_method_value_vty_expected(ctx, a, "argument", Some(pty.clone()))?;
+                        infer_method_value_vty_expected(ctx, a, "argument", Some((*pty).clone()))?;
                     // PARK M10: a signature-less CURRIED definition
                     // (`at a i = a ! i`) is typed as a VALUE (its λ-chain), so
                     // the structured parameter shapes its body recovered
@@ -10413,8 +10375,7 @@ fn infer_apply_impl_inner(
                         return Err(e);
                     }
                 }
-                let ret_ty = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
-                return Ok(ArrowTy::value_channel(ret_ty));
+                return Ok(ArrowTy::value_channel(ret_tys.clone()));
             }
             if let Some(ref_scheme) = target {
                 // The referenced definition's type IS a curried function type
@@ -10455,18 +10416,25 @@ fn infer_apply_impl_inner(
                 // (t0 -> Double)" — the SAME shape the λ-callee path produces,
                 // because arity > 1 is sugar for a curried nest and an extra
                 // argument can only be a wrong TYPE.
-                let applied = applied_result(&ty.vty, args.len());
-                if args.len() > arity {
-                    for a in &args[arity..] {
-                        let at = infer_method_value_vty_expected(
-                            ctx,
-                            a,
-                            "argument",
-                            Some(applied.clone()),
-                        )?;
-                        unify_value(&at, &applied, &mut ctx.subst, a.span())?;
+                let what = format!("`{name}` references `{ref_name}`, which");
+                let applied = match applied_result(&ty.vty, args.len()) {
+                    Some(t) => t,
+                    None => {
+                        // A SURPLUS argument meets the RESULT, which is not a
+                        // function: GHC reports a type mismatch, never an arity
+                        // verdict (measured: "No instance for Fractional (t0 ->
+                        // Double)").
+                        let got = args.len();
+                        check_application_arity(arity, got, span, &what)?;
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "{what} is applied to more arguments than its type takes: \
+                                 the surplus argument meets a non-function result"
+                            ),
+                            span,
+                        });
                     }
-                }
+                };
                 return Ok(ArrowTy::value(applied));
             }
         }
@@ -10484,7 +10452,7 @@ fn infer_apply_impl_inner(
                 }
                 return Ok(ArrowTy::value_channel(nest_thunk(
                     &vec![ValueTy::Double; remaining],
-                    vec![ValueTy::Double],
+                    ValueTy::Double,
                 )));
             }
             // A surplus argument here is still an application step against a
@@ -10507,7 +10475,9 @@ fn infer_apply_impl_inner(
         // `Thunk` captures — exactly the source `TypedProgram::fn_param_tys` is
         // rebuilt from after inference, so the two cannot disagree.
         check_def_call_args(ctx, name, args, &ty.vty)?;
-        return Ok(ArrowTy::value(applied_result(&ty.vty, scheme.lam_count)));
+        return Ok(ArrowTy::value(
+            applied_result(&ty.vty, scheme.lam_count).unwrap_or_else(|| ty.vty.clone()),
+        ));
     }
     // Fallback: builtin reference (abs, sin, +, etc.) applied to arguments.
     // The unary core applies one argument at a time; the parser has already
@@ -10522,9 +10492,7 @@ fn infer_apply_impl_inner(
     // is a SIGNAL constant: infer it with `Buffer` expected so the literal
     // unifies as a buffer value, not a value Double.
     let want_buffer = match ctx.subst.resolve_value(&callee.vty) {
-        ValueTy::Thunk(caps, _) => caps
-            .first()
-            .is_some_and(|c| matches!(c, ValueTy::Buffer(_))),
+        ValueTy::Thunk(arg, _) => matches!(arg.as_ref(), ValueTy::Buffer(_)),
         _ => false,
     };
     let at = if matches!(arg, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _)) && want_buffer
@@ -10626,7 +10594,7 @@ fn check_def_call_args(
                 // unlifted type", so the unification is what must run.
                 if matches!(resolved_actual, ValueTy::Prim(_)) {
                     unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
-                } else if !is_unknown_thunk(&actual) && matches!(resolved_actual, ValueTy::Var(_)) {
+                } else if matches!(resolved_actual, ValueTy::Var(_)) {
                     unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
                 }
             }
@@ -10638,9 +10606,6 @@ fn check_def_call_args(
         // only at ITS call site. There is no type to compare, so the argument
         // defers — rejecting it would refuse every higher-order call that passes
         // a named function, which is valid Haskell 2010.
-        if is_unknown_thunk(&actual) {
-            continue;
-        }
         if let Err(e) = unify_value(&actual, &formal, &mut ctx.subst, a.span()) {
             // PARK M10 — now a contract of Task 10a, not a stopgap.
             //
@@ -10685,10 +10650,6 @@ fn check_def_call_args(
 /// Whether `t` is the empty `Thunk([], [])` that a BARE named definition
 /// reference carries: its arity and parameter types are resolved when it is
 /// applied, so it has no signature to check against a formal parameter.
-fn is_unknown_thunk(t: &ValueTy) -> bool {
-    matches!(t, ValueTy::Thunk(caps, res) if caps.is_empty() && res.is_empty())
-}
-
 /// Infer an argument's value type for the user-definition argument check.
 ///
 /// The formal type is threaded as the argument's EXPECTED type when the
@@ -10735,19 +10696,16 @@ fn apply_one(
     span: Span,
 ) -> Result<ArrowTy, CompileError> {
     match ctx.subst.resolve_value(&callee.vty) {
-        ValueTy::Thunk(caps, res) => {
-            let param = caps.first().cloned().unwrap_or(ValueTy::Double);
-            unify_value(&arg.vty, &param, &mut ctx.subst, span)?;
-            Ok(ArrowTy::value(
-                res.first().cloned().unwrap_or(ValueTy::Double),
-            ))
+        ValueTy::Thunk(param, ret) => {
+            unify_value(&arg.vty, param.as_ref(), &mut ctx.subst, span)?;
+            Ok(ArrowTy::value(ret.as_ref().clone()))
         }
         ValueTy::Var(_) => {
             let p = ctx.fresh_vty();
             let r = ctx.fresh_vty();
             unify_value(
                 &callee.vty,
-                &ValueTy::Thunk(vec![p.clone()], vec![r.clone()]),
+                &ValueTy::thunk(p.clone(), r.clone()),
                 &mut ctx.subst,
                 span,
             )?;
@@ -10958,19 +10916,18 @@ fn infer_collection_call(
             // empty result.
             let elem_ty = require_list(ctx, 1, "source")?;
             let fresh_ret = ctx.fresh_vty();
-            let ft0 = infer_expr_expected(
-                ctx,
-                &args[0],
-                Some(ValueTy::Thunk(vec![elem_ty], vec![fresh_ret])),
-            )?;
+            let ft0 = infer_expr_expected(ctx, &args[0], Some(ValueTy::thunk(elem_ty, fresh_ret)))?;
             // The closure must take exactly one element argument. Flatten the
             // curried nest so a binary closure (`\a -> \b -> b`) is rejected and
             // the result element type is the chain's FINAL result, not the
             // leftover inner closure.
             let ft = ctx.subst.resolve_value(&ft0.vty);
-            let (closure_args, closure_rets) = match &ft {
-                ValueTy::Thunk(..) => flatten_thunk(&ft),
-                _ => (Vec::new(), Vec::new()),
+            let (closure_args, closure_ret) = match &ft {
+                ValueTy::Thunk(..) => {
+                    let (flat, ret) = flatten_thunk(&ft);
+                    (flat, ret.clone())
+                }
+                _ => (Vec::new(), ValueTy::Double),
             };
             if !closure_args.is_empty() && closure_args.len() != 1 {
                 return Err(CompileError::Type {
@@ -10978,7 +10935,7 @@ fn infer_collection_call(
                     span: args[0].span(),
                 });
             }
-            let ret_ty = closure_rets.first().cloned().unwrap_or(ValueTy::Double);
+            let ret_ty = closure_ret;
             Ok(ValueTy::Con("List".into(), vec![ret_ty]))
         }
         "fold" => {
@@ -10994,7 +10951,7 @@ fn infer_collection_call(
             // ill-typed in Haskell 2010, was silently producing no result).
             let zt = arg_vty(ctx, 1)?;
             let elem = require_list(ctx, 2, "source")?;
-            let want = nest_thunk(&[zt.clone(), elem], vec![zt.clone()]);
+            let want = nest_thunk(&[zt.clone(), elem], zt.clone());
             let got = infer_expr_expected(ctx, &args[0], Some(want.clone()))?;
             // The closure must be binary. Flatten the curried nest so a unary
             // or ternary closure is rejected here rather than at the runtime
@@ -11026,8 +10983,8 @@ fn infer_collection_call(
             // `Thunk([a], [Thunk([b], [r])])`, and the two denote the same
             // function. Comparing the raw shapes would reject the flat spelling
             // (`instance Foldable List where { foldr f z xs = fold f z xs }`).
-            let (want_args, want_rets) = flatten_thunk(&want);
-            let (got_args, got_rets) = flatten_thunk(&got_ty);
+            let (want_args, want_ret) = flatten_thunk(&want);
+            let (got_args, got_ret) = flatten_thunk(&got_ty);
             if got_args.len() != want_args.len() {
                 return Err(CompileError::Type {
                     msg: "`fold` expects a binary function".to_string(),
@@ -11037,9 +10994,7 @@ fn infer_collection_call(
             for (g, w) in got_args.iter().zip(want_args.iter()) {
                 unify_value(g, w, &mut ctx.subst, args[0].span())?;
             }
-            for (g, w) in got_rets.iter().zip(want_rets.iter()) {
-                unify_value(g, w, &mut ctx.subst, args[0].span())?;
-            }
+            unify_value(got_ret, &want_ret, &mut ctx.subst, args[0].span())?;
             Ok(zt)
         }
         "filter" => {
@@ -11262,7 +11217,7 @@ mod tests {
             vars: vec![7],
             constraints: vec![("Ix".to_string(), 7)],
             ty: ArrowTy {
-                vty: ValueTy::Thunk(vec![ValueTy::Var(7)], vec![ValueTy::bool_ty()]),
+                vty: ValueTy::thunk(ValueTy::Var(7), ValueTy::bool_ty()),
             },
         };
         let mut ctx = Ctx {
@@ -11433,31 +11388,46 @@ mod tests {
     #[test]
     fn user_def_alias_resolves() {
         let t = ty_of("main x = gain x where { gain y = y * 0.5; }").unwrap();
-        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(
+            t.decl_schemes["main"].ty.vty,
+            ValueTy::Thunk(_, _)
+        ));
     }
 
     #[test]
     fn function_application_ok() {
         let t = ty_of("main x = g x where { g y = y * 0.5; }").unwrap();
-        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(
+            t.decl_schemes["main"].ty.vty,
+            ValueTy::Thunk(_, _)
+        ));
     }
 
     #[test]
     fn where_mutual_visibility() {
         let t = ty_of("main x = a x where { a y = y * 0.5; b y = a y; }").unwrap();
-        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(
+            t.decl_schemes["main"].ty.vty,
+            ValueTy::Thunk(_, _)
+        ));
     }
 
     #[test]
     fn top_level_mutual_visibility() {
         let t = ty_of("a x = x * 0.5; main x = a x").unwrap();
-        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(
+            t.decl_schemes["main"].ty.vty,
+            ValueTy::Thunk(_, _)
+        ));
     }
 
     #[test]
     fn top_level_reverse_order() {
         let t = ty_of("main x = g x; g y = y * 0.5").unwrap();
-        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(
+            t.decl_schemes["main"].ty.vty,
+            ValueTy::Thunk(_, _)
+        ));
     }
 
     #[test]
@@ -11507,7 +11477,10 @@ mod tests {
     #[test]
     fn transitive_var_chain_resolves() {
         let t = ty_of("main x = g x where { f y = y * 0.5; g y = f 0.5; }").unwrap();
-        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(
+            t.decl_schemes["main"].ty.vty,
+            ValueTy::Thunk(_, _)
+        ));
     }
 
     #[test]
@@ -11557,7 +11530,7 @@ mod tests {
             let body = infer_decl_body(&mut ctx, decl).unwrap();
             let lam_count = decl_scheme_arity(decl);
             match decl_scheme(&mut ctx, decl, &body, lam_count).unwrap().0 {
-                ValueTy::Thunk(args, _) => args,
+                ValueTy::Thunk(arg, _) => vec![arg.as_ref().clone()],
                 other => panic!("expected a function scheme, got {other:?}"),
             }
         }
@@ -11577,19 +11550,15 @@ mod tests {
             let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
             let tp = infer_program(&prog, prog.mode).unwrap();
             match &tp.decl_schemes["f"].ty.vty {
-                ValueTy::Thunk(args, rets) => (args.clone(), rets.clone()),
+                ValueTy::Thunk(arg, ret) => (arg.as_ref().clone(), ret.as_ref().clone()),
                 other => panic!("expected a function scheme, got {other:?}"),
             }
         };
-        let (args, rets) = scheme_ty("f a b :: Int -> Int -> Int = a + b;\nmain = 0.0;");
-        assert_eq!(args, vec![ValueTy::Int], "outer level takes ONE parameter");
-        match rets.as_slice() {
-            [ValueTy::Thunk(inner_args, _)] => {
-                assert_eq!(
-                    inner_args,
-                    &vec![ValueTy::Int],
-                    "inner level takes the second"
-                )
+        let (arg, ret) = scheme_ty("f a b :: Int -> Int -> Int = a + b;\nmain = 0.0;");
+        assert_eq!(arg, ValueTy::Int, "the outer level takes ONE parameter");
+        match ret {
+            ValueTy::Thunk(inner_arg, _) => {
+                assert_eq!(*inner_arg, ValueTy::Int, "the inner level takes the second")
             }
             other => panic!("expected a nested Thunk, got {other:?}"),
         }
@@ -11956,15 +11925,12 @@ mod tests {
         // longer parses as two signal channels).
         let t = ty_of(r"foo = \x -> (x , x)").unwrap();
         match &t.decl_schemes["foo"].ty.vty {
-            ValueTy::Thunk(_, ret) => {
-                assert_eq!(ret.len(), 1);
-                match &ret[0] {
-                    ValueTy::Con(name, _) => {
-                        assert_eq!(name.as_str(), "Pair");
-                    }
-                    other => panic!("expected Pair result, got {other:?}"),
+            ValueTy::Thunk(_, ret) => match ret.as_ref() {
+                ValueTy::Con(name, _) => {
+                    assert_eq!(name.as_str(), "Pair");
                 }
-            }
+                other => panic!("expected Pair result, got {other:?}"),
+            },
             other => panic!("expected Func type, got {other:?}"),
         }
     }
@@ -11975,9 +11941,9 @@ mod tests {
         // value params, inferred as Func([Double], [Double]).
         let t = ty_of(r"double = \x -> x * 2.0; foo = double").unwrap();
         match &t.decl_schemes["foo"].ty.vty {
-            ValueTy::Thunk(arg_tys, ret_tys) => {
-                assert_eq!(arg_tys.len(), 1);
-                assert_eq!(ret_tys, &vec![ValueTy::Double]);
+            ValueTy::Thunk(arg, ret) => {
+                assert_eq!(arg.as_ref(), &ValueTy::Double);
+                assert_eq!(ret.as_ref(), &ValueTy::Double);
             }
             other => panic!("expected Func type, got {other:?}"),
         }
@@ -11990,7 +11956,7 @@ mod tests {
         let t = ty_of(r"add = \a -> \b -> a + b; add3 = add 3.0; foo = add3").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Thunk(vec![ValueTy::Double], vec![ValueTy::Double])
+            ValueTy::thunk(ValueTy::Double, ValueTy::Double)
         );
         let t = ty_of(r"add = \a -> \b -> a + b; add3 = add 3.0; foo = add3 4.0").unwrap();
         assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);

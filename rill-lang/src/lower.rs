@@ -60,18 +60,12 @@ fn match_field_expected(
             }
             _ => false,
         },
-        ValueTy::Thunk(pat_args, pat_rets) => match concrete {
-            ValueTy::Thunk(c_args, c_rets) => {
-                pat_args.len() == c_args.len()
-                    && pat_rets.len() == c_rets.len()
-                    && pat_args
-                        .iter()
-                        .zip(c_args.iter())
-                        .all(|(p, c)| match_field_expected(p, c, bindings))
-                    && pat_rets
-                        .iter()
-                        .zip(c_rets.iter())
-                        .all(|(p, c)| match_field_expected(p, c, bindings))
+        // One arrow per level: the argument and the result each match
+        // structurally, and a deeper arrow is the NEST's next level.
+        ValueTy::Thunk(pat_arg, pat_ret) => match concrete {
+            ValueTy::Thunk(c_arg, c_ret) => {
+                match_field_expected(pat_arg, c_arg, bindings)
+                    && match_field_expected(pat_ret, c_ret, bindings)
             }
             _ => false,
         },
@@ -100,10 +94,7 @@ fn param_placeholder_max(ty: &ValueTy) -> u32 {
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
             args.iter().fold(0, |m, a| m.max(param_placeholder_max(a)))
         }
-        ValueTy::Thunk(args, rets) => args
-            .iter()
-            .chain(rets.iter())
-            .fold(0, |m, a| m.max(param_placeholder_max(a))),
+        ValueTy::Thunk(arg, ret) => param_placeholder_max(arg).max(param_placeholder_max(ret)),
         // A buffer's element is a type argument position like any other.
         ValueTy::Buffer(elem) => param_placeholder_max(elem),
         _ => 0,
@@ -447,15 +438,9 @@ fn bind_pattern_vars(
                 bind_pattern_vars(p, a, out);
             }
         }
-        (ValueTy::Thunk(pa, pr), ValueTy::Thunk(aa, ar))
-            if pa.len() == aa.len() && pr.len() == ar.len() =>
-        {
-            for (p, a) in pa.iter().zip(aa.iter()) {
-                bind_pattern_vars(p, a, out);
-            }
-            for (p, a) in pr.iter().zip(ar.iter()) {
-                bind_pattern_vars(p, a, out);
-            }
+        (ValueTy::Thunk(pa, pr), ValueTy::Thunk(aa, ar)) => {
+            bind_pattern_vars(pa, aa, out);
+            bind_pattern_vars(pr, ar, out);
         }
         (ValueTy::Newtype(pn, pa), ValueTy::Newtype(an, aa))
             if pn == an && pa.len() == aa.len() =>
@@ -488,10 +473,9 @@ fn subst_value_vars(t: &ValueTy, vars: &HashMap<crate::types::TypeVarId, ValueTy
         ValueTy::TyConApp(f, args) => {
             ValueTy::TyConApp(*f, args.iter().map(|a| subst_value_vars(a, vars)).collect())
         }
-        ValueTy::Thunk(args, rets) => ValueTy::Thunk(
-            args.iter().map(|a| subst_value_vars(a, vars)).collect(),
-            rets.iter().map(|a| subst_value_vars(a, vars)).collect(),
-        ),
+        ValueTy::Thunk(a, r) => {
+            ValueTy::thunk(subst_value_vars(a, vars), subst_value_vars(r, vars))
+        }
         ValueTy::Buffer(elem) => ValueTy::Buffer(Box::new(subst_value_vars(elem, vars))),
         other => other.clone(),
     }
@@ -583,30 +567,14 @@ fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
 /// result, mirroring `types::infer::flatten_thunk`:
 /// `Thunk([a], [Thunk([b], [r])])` → `(vec![a, b], vec![r])`. A flat signature
 /// (`Thunk([a, b], [r])`) or a non-`Thunk` is returned as its own single level.
-fn flatten_value_thunk(vty: &ValueTy) -> (Vec<ValueTy>, Vec<ValueTy>) {
+fn flatten_value_thunk(vty: &ValueTy) -> (Vec<ValueTy>, ValueTy) {
     let mut args: Vec<ValueTy> = Vec::new();
-    let mut cur = vty.clone();
-    loop {
-        match cur {
-            ValueTy::Thunk(caps, res) if res.len() == 1 && matches!(res[0], ValueTy::Thunk(..)) => {
-                args.extend(caps);
-                cur = res[0].clone();
-            }
-            ValueTy::Thunk(caps, res) => {
-                args.extend(caps);
-                return (args, res);
-            }
-            other => return (args, vec![other]),
-        }
+    let mut cur = vty;
+    while let ValueTy::Thunk(arg, ret) = cur {
+        args.push(arg.as_ref().clone());
+        cur = ret.as_ref();
     }
-}
-
-/// Whether a value type is a curried nest (`Thunk([a], [Thunk(…, …)])`) rather
-/// than a flat single-level signature. A curried nest is applied one argument
-/// at a time; a flat signature consumes all its arguments in one dispatch.
-fn is_curried_thunk(vty: &ValueTy) -> bool {
-    matches!(vty, ValueTy::Thunk(caps, res)
-        if caps.len() == 1 && res.len() == 1 && matches!(res[0], ValueTy::Thunk(..)))
+    (args, cur.clone())
 }
 
 /// The DECLARED parameter types of a builtin, from its `foreign fn` signature
@@ -641,17 +609,12 @@ fn builtin_param_tys(env: &TypeEnv, name: &str) -> Vec<ValueTy> {
 /// value has at runtime: `([b, c], [r])` → `Thunk([b], [Thunk([c], [r])])`.
 /// Keeping the nest (rather than a flat `Thunk([b, c], [r])`) means a further
 /// partial application is applied one argument at a time as well.
-fn nest_value_thunk(arg_tys: &[ValueTy], ret_tys: Vec<ValueTy>) -> ValueTy {
-    match arg_tys.split_last() {
-        Some((last, rest)) => {
-            let mut ty = ValueTy::Thunk(vec![last.clone()], ret_tys);
-            for a in rest.iter().rev() {
-                ty = ValueTy::Thunk(vec![a.clone()], vec![ty]);
-            }
-            ty
-        }
-        None => ret_tys.first().cloned().unwrap_or(ValueTy::Double),
+fn nest_value_thunk(arg_tys: &[ValueTy], ret_ty: ValueTy) -> ValueTy {
+    let mut ty = ret_ty;
+    for a in arg_tys.iter().rev() {
+        ty = ValueTy::thunk(a.clone(), ty);
     }
+    ty
 }
 
 /// Mirror inference's `pin_result_to_expected` at a user-decl call site: when the
@@ -716,10 +679,9 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
                 ValueTy::TyConApp(*f, args)
             }
         }
-        ValueTy::Thunk(a, r) => ValueTy::Thunk(
-            a.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
-            r.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
-        ),
+        ValueTy::Thunk(a, r) => {
+            ValueTy::thunk(subst_tycon_head(a, hv, repl), subst_tycon_head(r, hv, repl))
+        }
         ValueTy::Con(n, a) => ValueTy::Con(
             n.clone(),
             a.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
@@ -1825,13 +1787,18 @@ impl<'a> Lowerer<'a> {
                     })
                 })
                 .collect();
-            ValueTy::Thunk(arg_tys, vec![exp.clone()])
+            let arg_ty = arg_tys
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| ValueTy::Double);
+            ValueTy::thunk(arg_ty, exp.clone())
         });
         let (cr, cty) = match &callee_expected {
             Some(ce) => self.lower_value_expected(callee, Some(ce))?,
             None => self.lower_value(callee)?,
         };
-        let (arg_tys, ret_tys) = flatten_value_thunk(&cty);
+        let (arg_tys, ret_ty_of) = flatten_value_thunk(&cty);
+        let ret_tys = vec![ret_ty_of.clone()];
         // Inference enforces exact arity (infer_apply_expr); this guard is
         // defensive/unreachable via compilation.
         if args.len() > arg_tys.len() {
@@ -1850,14 +1817,20 @@ impl<'a> Lowerer<'a> {
             arg_regs.push(ar);
         }
         let ret_ty = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
-        // A closure value is a curried NEST of single-argument thunks
-        // (`\a -> \b -> …`), so the arguments are applied one at a time:
-        // `f a b` becomes `(f a) b`. A partial application leaves the leftover
-        // closure value in place.
-        if is_curried_thunk(&cty) {
+        // A function type IS a nest of single-argument arrows, so the
+        // arguments are applied one at a time: `f a b` becomes `(f a) b`. A
+        // partial application leaves the leftover closure value in place.
+        {
             let mut cur = cr;
-            for ar in &arg_regs {
-                let callee = {
+            for (i, ar) in arg_regs.iter().enumerate() {
+                // The FIRST application dispatches the callee directly. Only an
+                // INTERMEDIATE result needs forcing: it may be a lazy thunk
+                // (complete mode) or a closure, and forcing a closure is a
+                // no-op. A single-argument call therefore emits no force at all,
+                // which is what the bang-marker count pins.
+                let callee = if i == 0 {
+                    cur
+                } else {
                     let forced = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueForce {
                         dst: forced,
@@ -1870,13 +1843,10 @@ impl<'a> Lowerer<'a> {
                 cur = dst;
             }
             if args.len() < arg_tys.len() {
-                return Ok((cur, nest_value_thunk(&arg_tys[args.len()..], vec![ret_ty])));
+                return Ok((cur, nest_value_thunk(&arg_tys[args.len()..], ret_ty)));
             }
-            return Ok((cur, ret_ty));
+            Ok((cur, ret_ty))
         }
-        let dst = self.fresh_value_reg();
-        self.emit_call(dst, cr, arg_regs);
-        Ok((dst, ret_ty))
     }
 
     fn lower_lazy_arg(&mut self, e: &Expr) -> Result<usize, CompileError> {
@@ -3013,7 +2983,7 @@ impl<'a> Lowerer<'a> {
                             ValueEffectOp::StreamMakeInput => {
                                 ValueTy::Con("IO".into(), vec![maybe_elem])
                             }
-                            _ => ValueTy::Thunk(vec![maybe_elem], vec![io_void]),
+                            _ => ValueTy::thunk(maybe_elem, io_void),
                         };
                         let (r, _) = self.lower_value_expected(&call_args[0], Some(&expected))?;
                         let effect = self.fresh_value_reg();
@@ -3231,7 +3201,12 @@ impl<'a> Lowerer<'a> {
                         let elem = list_type_args(&lt)
                             .and_then(|inner| inner.first().cloned())
                             .unwrap_or(ValueTy::Double);
-                        let fexp = ValueTy::Thunk(vec![elem], vec![]);
+                        // The closure's RESULT type is not known here — only
+                        // its parameter. A free variable says that; it is NOT
+                        // `Void`, which would claim the closure returns unit
+                        // and then reject every element-returning closure.
+                        let ret = self.fresh_sig_var();
+                        let fexp = ValueTy::thunk(elem, ret);
                         let (fr, ft) = self.lower_value_expected(&call_args[0], Some(&fexp))?;
                         arg_regs.push(fr);
                         arg_regs.push(lr);
@@ -4343,13 +4318,16 @@ impl<'a> Lowerer<'a> {
                         if missing_signals > 0 {
                             let (callee_reg, _) =
                                 self.build_ffi_arrow(instance, missing_signals, sig.signal_outs)?;
-                            return Ok((
-                                callee_reg,
-                                ValueTy::Thunk(
-                                    vec![self.env.buffer_vty(); missing_signals],
-                                    vec![self.env.buffer_vty(); sig.signal_outs],
-                                ),
-                            ));
+                            return Ok((callee_reg, {
+                                // The FFI arrow is a NEST of unary arrows,
+                                // one per input buffer; its result is the
+                                // single buffer output.
+                                let bufs = self.env.buffer_vty().clone();
+                                nest_value_thunk(
+                                    &vec![bufs; missing_signals],
+                                    self.env.buffer_vty().clone(),
+                                )
+                            }));
                         }
                         // Build the FFI arrow as a Callable fragment: its body
                         // extracts the Buffer args from the call frame and runs
@@ -4384,7 +4362,8 @@ impl<'a> Lowerer<'a> {
                 let (callee_reg, callee_ty) = callee_res?;
                 match &callee_ty {
                     ValueTy::Thunk(_, _) => {
-                        let (arg_tys, ret_tys) = flatten_value_thunk(&callee_ty);
+                        let (arg_tys, ret_only) = flatten_value_thunk(&callee_ty);
+                        let ret_tys = vec![ret_only];
                         // A decl's SCHEME is the declaration a call site needs:
                         // unifying its result with the caller's expected type
                         // and applying the substitution to its parameters is
@@ -4430,18 +4409,18 @@ impl<'a> Lowerer<'a> {
                         // `(f a) b`. Stopping after a partial application leaves
                         // the leftover closure value in place — no synthetic
                         // curry record is needed.
-                        if is_curried_thunk(&callee_ty) {
+                        {
                             let mut cur = callee_reg;
-                            for ar in &arg_regs {
-                                // In complete mode `emit_call` is a LAZY
-                                // application: it builds a thunk (a callable
-                                // with a memo cell). Applying the next argument
-                                // needs the inner closure itself, so force the
-                                // intermediate to WHNF first (forcing a closure
-                                // is a no-op — only a thunk actually runs).
-                                // Force unconditionally (a non-thunk force is a
-                                // no-op); the mode question was doing no work.
-                                let callee = {
+                            for (i, ar) in arg_regs.iter().enumerate() {
+                                // The FIRST application dispatches the callee
+                                // directly. Only an INTERMEDIATE result needs
+                                // forcing: in complete mode `emit_call` is a
+                                // LAZY application, so applying the next
+                                // argument needs the inner closure itself in
+                                // WHNF (forcing a closure is a no-op).
+                                let callee = if i == 0 {
+                                    cur
+                                } else {
                                     let forced = self.fresh_value_reg();
                                     self.emit_value(ValueInstr::ValueForce {
                                         dst: forced,
@@ -4455,11 +4434,12 @@ impl<'a> Lowerer<'a> {
                             }
                             if call_args.len() < arg_tys.len() {
                                 let remaining = &arg_tys[call_args.len()..];
-                                let leftover = nest_value_thunk(remaining, vec![ret_ty]);
+                                let leftover = nest_value_thunk(remaining, ret_ty);
                                 return Ok((cur, leftover));
                             }
                             return Ok((cur, ret_ty));
                         }
+                        #[allow(unreachable_code)]
                         if call_args.len() < arg_tys.len() {
                             // Partial application → a curry closure. Its env captures
                             // `[func, arg0, arg1, ...]` by value; on call it reads
@@ -4490,7 +4470,7 @@ impl<'a> Lowerer<'a> {
                             // `Thunk([b, c], r)` would claim an n-ary function the
                             // runtime does not have, and the next application
                             // would consume only the first of them.
-                            return Ok((dst, nest_value_thunk(&remaining_arg_tys, vec![ret_ty])));
+                            return Ok((dst, nest_value_thunk(&remaining_arg_tys, ret_ty)));
                         }
                         let dst = self.fresh_value_reg();
                         self.emit_call(dst, callee_reg, arg_regs);
@@ -4632,8 +4612,18 @@ impl<'a> Lowerer<'a> {
                     let saved_pending = self.pending_param_tys.take();
                     let mut all_tys: Vec<ValueTy> = match &saved_pending {
                         Some(p) if p.len() >= params.len() => p.clone(),
+                        // The expected type is a NEST of unary arrows, so its
+                        // parameter list is flattened out of the nest — there is
+                        // no flat vector to compare lengths with.
                         _ => match &expected {
-                            Some(ValueTy::Thunk(es, _)) if es.len() == params.len() => es.clone(),
+                            Some(ty @ ValueTy::Thunk(..)) => {
+                                let (flat, _) = flatten_value_thunk(ty);
+                                if flat.len() == params.len() {
+                                    flat
+                                } else {
+                                    vec![ValueTy::Double; params.len()]
+                                }
+                            }
                             _ => vec![ValueTy::Double; params.len()],
                         },
                     };
@@ -4651,14 +4641,17 @@ impl<'a> Lowerer<'a> {
                     };
                     // The OUTER level gets `[first_ty]`; the remaining types are
                     // already in `pending_param_tys` for the nested call.
-                    let outer_expected = ValueTy::Thunk(
-                        vec![first_ty],
-                        vec![expected.cloned().unwrap_or_else(|| {
-                            ValueTy::Thunk(
-                                params[1..].iter().map(|_| ValueTy::Double).collect(),
-                                vec![ValueTy::Double],
+                    let outer_expected = ValueTy::thunk(
+                        first_ty,
+                        expected.cloned().unwrap_or_else(|| {
+                            nest_value_thunk(
+                                &params[1..]
+                                    .iter()
+                                    .map(|_| ValueTy::Double)
+                                    .collect::<Vec<_>>(),
+                                ValueTy::Double,
                             )
-                        })],
+                        }),
                     );
                     let out = self.lower_value_expected(&outer, Some(&outer_expected));
                     self.pending_param_tys = saved_pending;
@@ -4691,9 +4684,14 @@ impl<'a> Lowerer<'a> {
                         pending
                     }
                     Some(pending) => pending,
-                    None => match expected {
-                        Some(ValueTy::Thunk(arg_tys, _)) if arg_tys.len() == params.len() => {
-                            arg_tys.clone()
+                    None => match &expected {
+                        Some(ty @ ValueTy::Thunk(..)) => {
+                            let (flat, _) = flatten_value_thunk(ty);
+                            if flat.len() == params.len() {
+                                flat
+                            } else {
+                                vec![ValueTy::Double; params.len()]
+                            }
                         }
                         _ => vec![ValueTy::Double; params.len()],
                     },
@@ -4703,7 +4701,7 @@ impl<'a> Lowerer<'a> {
                 // result-directed method call inside (`bind mx (fn x -> return
                 // x)`) resolves by that type.
                 let body_expected = match expected {
-                    Some(ValueTy::Thunk(_, rets)) => rets.first().cloned(),
+                    Some(ValueTy::Thunk(_, ret)) => Some(ret.as_ref().clone()),
                     _ => None,
                 };
                 let frag = self.lower_fragment(
@@ -4730,7 +4728,7 @@ impl<'a> Lowerer<'a> {
                 // `Thunk(param_tys, ret)` here made the call site see an n-ary
                 // function and apply every argument in one dispatch, losing all
                 // but the first.
-                Ok((dst, nest_value_thunk(&param_tys, vec![ret_ty])))
+                Ok((dst, nest_value_thunk(&param_tys, ret_ty)))
             }
             Expr::Void(_) => {
                 let dst = self.fresh_value_reg();
@@ -5143,9 +5141,7 @@ impl<'a> Lowerer<'a> {
                 // `Func` signature of `args[0]`; a closure with no known return
                 // falls back to the source element type.
                 let elem = match args.first() {
-                    Some(ValueTy::Thunk(_, rets)) => {
-                        rets.first().cloned().unwrap_or(ValueTy::Double)
-                    }
+                    Some(ValueTy::Thunk(_, ret)) => ret.as_ref().clone(),
                     _ => match args.get(1).and_then(list_type_args) {
                         Some(inner) => inner.first().cloned().unwrap_or(ValueTy::Double),
                         _ => ValueTy::Double,
@@ -5855,7 +5851,7 @@ impl<'a> Lowerer<'a> {
         // — the `g :: Num b => Int -> b` shape, where the position genuinely IS
         // that variable's type.
         let exp_ty = expected.map(|e| match e {
-            ValueTy::Thunk(_, rets) if rets.len() == 1 => rets[0].clone(),
+            ValueTy::Thunk(_, ret) => ret.as_ref().clone(),
             other => other.clone(),
         });
         if let Some(exp) = &exp_ty {
@@ -6325,7 +6321,7 @@ impl<'a> Lowerer<'a> {
         let position_solves = recorded
             || expected.is_some_and(|e| {
                 let e = match e {
-                    ValueTy::Thunk(_, rets) if rets.len() == 1 => rets[0].clone(),
+                    ValueTy::Thunk(_, ret) => ret.as_ref().clone(),
                     other => other.clone(),
                 };
                 is_concrete_ty(&e)
@@ -6757,7 +6753,7 @@ impl<'a> Lowerer<'a> {
         let elem = list_type_args(&lt)
             .and_then(|inner| inner.first().cloned())
             .unwrap_or(ValueTy::Double);
-        let fexp = ValueTy::Thunk(vec![zt.clone(), elem], vec![zt.clone()]);
+        let fexp = ValueTy::thunk(zt.clone(), ValueTy::thunk(elem, zt.clone()));
         let (fr, ft) = self.lower_value_expected(&call_args[0], Some(&fexp))?;
         Ok((vec![fr, zr, lr], vec![ft, zt, lt]))
     }
@@ -7142,7 +7138,7 @@ impl<'a> Lowerer<'a> {
         };
         // A function expectation carries its result in the LAST slot.
         let exp = match exp {
-            ValueTy::Thunk(_, rets) if rets.len() == 1 => rets[0].clone(),
+            ValueTy::Thunk(_, ret) => ret.as_ref().clone(),
             other => other.clone(),
         };
         if !is_concrete_ty(&exp) || !self.env.instance_exists(class_name, &exp) {
@@ -7763,13 +7759,13 @@ impl<'a> Lowerer<'a> {
                     });
                     let (callee_reg, _) =
                         self.build_ffi_arrow(instance, sig.params.len(), sig.signal_outs)?;
-                    return Ok((
-                        callee_reg,
-                        ValueTy::Thunk(
-                            vec![self.env.buffer_vty(); sig.params.len()],
-                            vec![self.env.buffer_vty(); sig.signal_outs],
-                        ),
-                    ));
+                    return Ok((callee_reg, {
+                        let bufs = self.env.buffer_vty().clone();
+                        nest_value_thunk(
+                            &vec![bufs; sig.params.len()],
+                            self.env.buffer_vty().clone(),
+                        )
+                    }));
                 }
             }
         }
@@ -8013,7 +8009,7 @@ impl<'a> Lowerer<'a> {
                 // `Thunk(args, ret)` is the illegal state this change removes:
                 // it makes the call site apply several arguments in one dispatch,
                 // which the runtime cannot do.
-                Ok((dst, nest_value_thunk(&arg_tys, vec![ret_ty])))
+                Ok((dst, nest_value_thunk(&arg_tys, ret_ty)))
             }
             _ => Err(CompileError::Type {
                 msg: format!("`{name}` is not a value expression in v1"),
@@ -8509,7 +8505,7 @@ impl<'a> Lowerer<'a> {
             // parameter, so the Lambda arm derives them from there.
             let inner_expected = expected_body
                 .cloned()
-                .map(|ret| ValueTy::Thunk(tail_tys.clone(), vec![ret]));
+                .map(|ret| nest_value_thunk(&tail_tys, ret));
             // An UNSIGNED definition has no result type to convert, so the inner
             // λ's parameter types arrive through the pending channel instead
             // (`take = \n -> \xs -> …` carries `[Double, List]`; without the
@@ -8936,7 +8932,7 @@ impl<'a> Lowerer<'a> {
             // what makes `f 2` an `Integer` constant rather than a `Double`
             // constant in an `Integer` fragment slot.
             let arg_tys = self.closure_param_tys(name, decl_params.len());
-            nest_value_thunk(&arg_tys, vec![ret_ty])
+            nest_value_thunk(&arg_tys, ret_ty)
         } else {
             ret_ty
         };
@@ -11006,7 +11002,10 @@ fn lower_program(
         decl_result_tys: tp
             .decl_schemes
             .iter()
-            .map(|(n, s)| (n.clone(), flatten_value_thunk(&s.ty.vty).1))
+            .map(|(n, s)| {
+                let (_, ret) = flatten_value_thunk(&s.ty.vty);
+                (n.clone(), vec![ret])
+            })
             .collect(),
         shared_cell_result_tys: tp.shared_cell_result_tys.clone(),
         pending_param_tys: None,

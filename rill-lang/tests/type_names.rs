@@ -649,10 +649,7 @@ fn the_registry_is_the_single_source() {
     // 6. The diagnostic renderer.
     assert_eq!(env.type_spelling(&ValueTy::Double), "MyDouble");
     assert_eq!(
-        env.type_spelling(&ValueTy::Thunk(
-            vec![ValueTy::Double],
-            vec![ValueTy::Double]
-        )),
+        env.type_spelling(&ValueTy::thunk(ValueTy::Double, ValueTy::Double)),
         "MyDouble -> MyDouble"
     );
     // The unit type's spelling is the registry's `()` (it has no other name).
