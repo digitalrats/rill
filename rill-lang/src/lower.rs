@@ -1145,46 +1145,6 @@ impl<'a> Lowerer<'a> {
     /// its own payload — exactly as `Num Integer`'s `fromInteger` folds for an
     /// unannotated integer literal.
     #[inline(never)]
-    /// Lower `42#` — an unboxed integer payload (`Int#`).
-    ///
-    /// The spelling names the PRIMITIVE, not a boxed numeric type, so there is
-    /// no `fromInteger` here: the exact digits either fit `Int#` (one `i64`
-    /// constant) or have no representation at all, which is the same error the
-    /// lexer's `IntHash` payload implies.
-    fn lower_int_hash_literal(
-        &mut self,
-        v: &num_bigint::BigInt,
-        span: Span,
-    ) -> Result<(usize, ValueTy), CompileError> {
-        use num_traits::ToPrimitive;
-        let Some(n) = v.to_i64() else {
-            return Err(CompileError::Type {
-                msg: format!("`{v}#` has no `Int#` representation: the payload must fit `i64`"),
-                span,
-            });
-        };
-        let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstInt { dst, value: n });
-        Ok((dst, ValueTy::Prim("Int#".into())))
-    }
-
-    /// Lower `1.0##` — an unboxed fractional payload (`Double#`).
-    ///
-    /// The digits are converted HERE (the lexer keeps them exact, so the
-    /// rounding is the primitive constructor's job): one `f64` constant, no
-    /// `Ratio`, no `fromRational`.
-    fn lower_double_hash_literal(
-        &mut self,
-        v: &BigRational,
-        span: Span,
-    ) -> Result<(usize, ValueTy), CompileError> {
-        let _ = span;
-        let value = rational_to_f64(v);
-        let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstDouble { dst, value });
-        Ok((dst, ValueTy::Prim("Double#".into())))
-    }
-
     fn lower_fractional_literal(
         &mut self,
         v: &BigRational,
@@ -2076,14 +2036,6 @@ impl<'a> Lowerer<'a> {
                 v,
                 self.literal_instance(*sp).or_else(|| expected.cloned()),
             ),
-            // An UNBOXED literal is already the primitive payload, so it needs
-            // no conversion: `42#` is ONE `ValueConstInt` at `Int#` and `1.0##`
-            // is ONE `ValueConstDouble` at `Double#`. This is the level the
-            // boxed forms build on (`I# 42#`, `D# 1.0##`), and having it is what
-            // lets those constructors be ordinary applications instead of
-            // special instructions.
-            Expr::IntHash(v, sp) => self.lower_int_hash_literal(v, *sp),
-            Expr::DoubleHash(v, _, sp) => self.lower_double_hash_literal(v, *sp),
             Expr::Ref(name, span) => self.lower_value_ref_expected(name, *span, expected),
             // `e :: T` erases: lowering the inner expression with the same
             // expected type AND returning its own type means the annotation
@@ -8312,8 +8264,6 @@ impl<'a> Lowerer<'a> {
                 }
                 self.free_vars_impl(result, bound, out, seen);
             }
-            // An unboxed payload literal mentions no name.
-            Expr::IntHash(..) | Expr::DoubleHash(..) => {}
             Expr::Ref(name, _) => {
                 // A name bound by an ENCLOSING value scope (a λ-parameter of the
                 // definition being compiled, or a capture of the fragment we are
@@ -10319,8 +10269,6 @@ fn method_param_name(fresh: usize, index: usize) -> String {
 /// `Apply`) must be renamed in callee position too.
 fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
     match e {
-        // An unboxed payload literal binds no name, so it is unchanged.
-        Expr::IntHash(..) | Expr::DoubleHash(..) => e.clone(),
         // `do` is eliminated by desugaring; renaming a stray one keeps its shape
         // rather than dropping it.
         Expr::Do {

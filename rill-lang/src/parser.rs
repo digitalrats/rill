@@ -21,6 +21,11 @@ enum InfixOp {
     /// operator: Haskell 2010's remainder functions are `mod`/`rem`/`div`/
     /// `quot`, and `%` is `Data.Ratio.%`.
     Percent,
+    /// `#` — an ordinary user-definable operator. Haskell 2010 report §2.2
+    /// lists `#` in `ascSymbol`, so `(#) a b = …` is a definition and `a # b`
+    /// an application. The default fixity is `infixl 9` (§4.4.2) until a
+    /// `fixity` declaration says otherwise.
+    Hash,
     CmpEq,
     CmpNe,
     CmpLt,
@@ -60,6 +65,7 @@ impl InfixOp {
             InfixOp::Mul => "*",
             InfixOp::Div => "/",
             InfixOp::Percent => "%",
+            InfixOp::Hash => "#",
             InfixOp::CmpEq => "==",
             InfixOp::CmpNe => "/=",
             InfixOp::CmpLt => "<",
@@ -188,6 +194,9 @@ fn infix_binding_power(t: &Tok) -> Option<(InfixOp, u8, u8)> {
         // Not the remainder operator: that meaning was removed because it took
         // a name Haskell gives to a different function.
         Tok::Percent => (InfixOp::Percent, 13, 14),
+        // `#` has no `fixity` declaration in the Prelude, so it takes the
+        // default `infixl 9` (§4.4.2) — the same level as `!` and a backtick.
+        Tok::Hash => (InfixOp::Hash, 15, 16),
         // `!` — rill's infix array access, the analog of Haskell's `!!` but
         // spelled `!` and bound to the `Ix` accessor `(!)`.
         // `infixl 9`: `a ! i + 1` ≡ `(a ! i) + 1`, `a ! b ! c` ≡ `(a ! b) ! c`.
@@ -301,6 +310,7 @@ fn bare_operator_name(tok: &Tok) -> Option<&'static str> {
         Tok::Star => "*",
         Tok::Slash => "/",
         Tok::Percent => "%",
+        Tok::Hash => "#",
         Tok::EqEq => "==",
         Tok::NotEq => "/=",
         Tok::Lt => "<",
@@ -322,10 +332,6 @@ fn is_atom_start(tok: &Tok) -> bool {
         Tok::Ident(_)
             | Tok::Int(_)
             | Tok::FractionalLit(..)
-            // An unboxed payload literal is an atom, so `f 1#` is an
-            // application, exactly as `f 1` is.
-            | Tok::IntHash(_)
-            | Tok::DoubleHash(..)
             | Tok::Str(_)
             | Tok::LParen
             | Tok::LBrace
@@ -2342,14 +2348,6 @@ impl<'a> Parser<'a> {
         let t = self.bump();
         match t.tok {
             Tok::Int(v) => Ok(Expr::IntegerLit(v, t.span)),
-            // `42#` / `1.0##` — the UNBOXED payloads (`Int#` / `Double#`). The
-            // lexer already carries them as separate tokens; they reach the AST
-            // as their own nodes so a boxed value can be built as the
-            // constructor application `I# 42#` / `D# 1.0##`.
-            Tok::IntHash(v) => Ok(Expr::IntHash(v, t.span)),
-            Tok::DoubleHash(v, text) => {
-                Ok(Expr::DoubleHash(Box::new(v.clone()), text.clone(), t.span))
-            }
             Tok::FractionalLit(v, text) => Ok(Expr::FractionalLit(
                 Box::new(v.clone()),
                 text.clone(),
@@ -2409,6 +2407,7 @@ impl<'a> Parser<'a> {
             Tok::Star => Ok(Expr::Ref("*".into(), t.span)),
             Tok::Slash => Ok(Expr::Ref("/".into(), t.span)),
             Tok::Percent => Ok(Expr::Ref("%".into(), t.span)),
+            Tok::Hash => Ok(Expr::Ref("#".into(), t.span)),
             Tok::Ident(name) => {
                 // `true` / `false` resolve to the constructors `True` /
                 // `False` they name (the Report's spelling is canonical).

@@ -36,12 +36,15 @@ fn integer_is_a_type_whose_constructors_are_matchable() {
 #[test]
 fn the_three_constructors_take_the_primitive_payloads() {
     // The signature is GHC's: `IS` carries `Int#`, `IP`/`IN` carry `ByteArray#`.
+    // Those payload TYPES are not nameable in source (measured: `#` is a symbol
+    // character, so `Int#` reads as `Int #`), so each case is written through
+    // the kernel conversion that produces the payload.
     check(
-        "f :: Int# -> Integer;\nf w = IS w;\nmain = do { write (Just \"ok\") stdout; return () };",
+        "f :: Int -> Integer;\nf w = IS (__unbox_int w);\nmain = do { write (Just \"ok\") stdout; return () };",
     )
-    .expect("IS takes an Int#");
-    check("f :: ByteArray# -> Integer;\nf b = IP b;\ng :: ByteArray# -> Integer;\ng b = IN b;\nmain = do { write (Just \"ok\") stdout; return () };")
-        .expect("IP and IN take a ByteArray#");
+    .expect("IS takes an unboxed payload");
+    check("f :: Integer -> Integer;\nf b = IP (__integer_to_bytes b);\ng :: Integer -> Integer;\ng b = IN (__integer_to_bytes b);\nmain = do { write (Just \"ok\") stdout; return () };")
+        .expect("IP and IN take a byte-array payload");
     // And a wrong payload is rejected, which is what makes the constructor a
     // typed value rather than an untyped tag.
     let err = check(
@@ -49,8 +52,8 @@ fn the_three_constructors_take_the_primitive_payloads() {
     )
     .unwrap_err();
     assert!(
-        err.contains("unify") || err.contains("Int#"),
-        "a boxed Int must not satisfy `IS`'s Int# payload: {err}"
+        err.contains("unify") || err.contains("unlifted"),
+        "a boxed Int must not satisfy `IS`'s payload: {err}"
     );
 }
 

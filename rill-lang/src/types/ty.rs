@@ -890,6 +890,50 @@ pub struct TypeEnv {
 /// One text, one parse unit: there is no separate "category" / "signal" /
 /// "standard" prelude. A buffer is an ordinary value; `Buffer` is an ordinary
 /// type class next to `Functor`/`Monad`/`Monoid`.
+/// The compiler's OWN module of unboxed primitives — the analog of GHC's
+/// `ghc-prim:GHC.Prim` plus the representation wrappers of `GHC.Types` /
+/// `GHC.Num.Integer`.
+///
+/// It is NOT a language module: it is tokenized with
+/// [`crate::lexer::tokenize_with`]`(…, true)`, because Haskell 2010 (report
+/// §2.2) makes `#` an ordinary symbol character — measured, `x# = 1` is a GHC
+/// parse error without `MagicHash` — while GHC's own primitive modules spell
+/// their types `Int#`/`Double#`/`ByteArray#`. Keeping that spelling here, and
+/// only here, is what lets a user program treat `#` as the operator it is.
+///
+/// Measured on GHC 9.10.3, three facts this module mirrors:
+///
+/// 1. the payload types are UNLIFTED (`:kind Int#` → `TYPE IntRep`,
+///    `:kind Double#` → `TYPE DoubleRep`, `:kind ByteArray#` → `UnliftedType`)
+///    but an ARROW over them is lifted (`:kind (Int# -> Int#)` → `*`);
+/// 2. `Integer`'s representation is `IS Int# | IP ByteArray# | IN ByteArray#`,
+///    and a program does not see it: `IS` is not importable under that name and
+///    `I#` needs `import GHC.Types`;
+/// 3. the wrapper constructors (`I#`, `D#`) are declared beside the payload
+///    type, not in the Prelude.
+///
+/// The payload types themselves (`Int#`, `Double#`, `ByteArray#`) are
+/// registered as UNLIFTED scalars by [`TypeEnv::with_builtins`], not declared
+/// here: `data Int#;` would make them ordinary LIFTED types, which is the
+/// measured defect that let `List Int#` compile.
+pub(crate) const PRIMITIVES: &str = r#"
+data Integer = IS Int# | IP ByteArray# | IN ByteArray#;
+
+--  The four primitive conversions (design 2026-11-02 §2.3). These are the ONLY
+--  way in or out of an opaque primitive: no program text can build or read one,
+--  so a conversion is always spelled by one of these names.
+unboxInt n :: Int -> Int# = __unbox_int n;
+boxInt w :: Int# -> Int = __box_int w;
+unboxDouble n :: Double -> Double# = __unbox_double n;
+boxDouble w :: Double# -> Double = __box_double w;
+
+--  The byte container's two directions: the magnitude as big-endian bytes over
+--  whole 8-byte limbs, and back. `BigInt` owns both sides, so the round trip is
+--  exact by construction (design §2.6).
+integerToBytes n :: Integer -> ByteArray# = __integer_to_bytes n;
+integerFromBytes b :: ByteArray# -> Integer = __integer_from_bytes b;
+"#;
+
 pub(crate) const PRELUDE: &str = r#"
 --  --- Bool ----------------------------------------------------------------
 --  Haskell 2010 §4.1.1 declares the boolean type as an ordinary data type
@@ -1429,31 +1473,15 @@ otherwise = True;
 data World;
 data STState;
 
---  --- Unboxed primitives ---------------------------------------------------
---  `Int#`, `Double#` and `ByteArray#` are the UNBOXED payload types a numeric
---  literal's constructor carries. They are NOT declared here: they are
---  registered by the type registry as UNLIFTED scalars
---  ([`ScalarType::levity`]), because spelling them as `data Int#;` made them
---  ordinary LIFTED types — which is why `List Int#` used to be accepted.
---
---  Measured on GHC 9.10.3: `:kind Int#` is `TYPE IntRep`, `:kind Double#` is
---  `TYPE DoubleRep`, `:kind ByteArray#` is `UnliftedType`, while `:kind Int` is
---  `*`. So an unlifted type cannot bind a type variable or a type
---  constructor's lifted parameter, and the registry must say so.
---
---  `ByteArray#` is a real byte container, and its MATHEMATICS is `BigInt`'s:
---  the bytes are the magnitude, big-endian, zero-padded to a multiple of 8
---  bytes, and any arithmetic decodes to `BigInt` first. One arithmetic
---  implementation, two representations of one magnitude (design §2.6).
-
---  Haskell 2010 §6.4.1 / GHC's own declaration: an `Integer` is a machine word
---  when it fits one, and a byte-array magnitude otherwise. `IS` carries the
---  value directly; `IP`/`IN` carry the MAGNITUDE (always non-negative) with the
---  sign in the constructor, so `-2^63-1` is `IN` of `2^63+1`.
---
---  Measured boundary (GHC 9.10.3): `2^63-1` is `IS`, `2^63` is `IP`, `-2^63` is
---  `IS` (it fits as two's complement), `-2^63-1` is `IN`.
-data Integer = IS Int# | IP ByteArray# | IN ByteArray#;
+--  --- The Integer representation ------------------------------------------
+--  `data Integer = IS Int# | IP ByteArray# | IN ByteArray#` lives in the
+--  PRIMITIVE module ([`crate::types::ty::PRIMITIVES`]), exactly as GHC keeps it
+--  in `GHC.Num.Integer` while its payload types come from `ghc-prim:GHC.Prim`.
+--  A program does not see the representation: measured on GHC 9.10.3, `IS` is
+--  not exported by `GHC.Num.Integer` under that name and `I#` is "Data
+--  constructor not in scope" without `import GHC.Types`. rill's kernel builds
+--  the constructor from IR ([`crate::lower`]'s `emit_integer_constructor`), so
+--  the PRELUDE needs neither the declaration nor the payload names.
 
 --  Which constructor a literal's value maps to: 0 = fits `Int#` (will be `IS`),
 --  1 = positive beyond `Int#` (`IP`), 2 = negative beyond `Int#` (`IN`). It is a
@@ -1465,19 +1493,11 @@ integerTag n :: Integer -> Int = __integer_tag n;
 --  never a minimal byte string (design §1.2, §2.6).
 integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
 
---  The four primitive conversions (design 2026-11-02 §2.3). These are the ONLY
---  way in or out of an opaque primitive: no program text can build or read one,
---  so a conversion is always spelled by one of these names.
-unboxInt n :: Int -> Int# = __unbox_int n;
-boxInt w :: Int# -> Int = __box_int w;
-unboxDouble n :: Double -> Double# = __unbox_double n;
-boxDouble w :: Double# -> Double = __box_double w;
-
---  The byte container's two directions: the magnitude as big-endian bytes over
---  whole 8-byte limbs, and back. `BigInt` owns both sides, so the round trip is
---  exact by construction (design §2.6).
-integerToBytes n :: Integer -> ByteArray# = __integer_to_bytes n;
-integerFromBytes b :: ByteArray# -> Integer = __integer_from_bytes b;
+--  The four primitive conversions (`unboxInt`, `boxInt`, `unboxDouble`,
+--  `boxDouble`) and the byte-container pair (`integerToBytes`,
+--  `integerFromBytes`) live in the PRIMITIVE module, because their signatures
+--  name the unboxed types — exactly as GHC keeps `integerToBytes#` beside
+--  `Int#` in `GHC.Num.Integer` rather than in the Prelude.
 -- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
 -- keeps it from escaping its `runST` region.
 data STRef s a;
@@ -1884,7 +1904,13 @@ fn instance_from_template(
 /// [`TypeEnv::register_decls`]. A parse failure is a compiler bug (the
 /// constants are fixed) — assert loudly.
 fn register_prelude(env: &mut TypeEnv, src: &str) {
-    let toks = crate::lexer::tokenize(src);
+    register_prelude_with(env, src, false);
+}
+
+/// [`register_prelude`] with the tokenizer's hash-name mode made explicit: the
+/// compiler's primitive module may spell `Int#`, a language module may not.
+fn register_prelude_with(env: &mut TypeEnv, src: &str, allow_hash_names: bool) {
+    let toks = crate::lexer::tokenize_with(src, allow_hash_names);
     debug_assert!(toks.is_ok(), "prelude must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
     debug_assert!(
@@ -2256,6 +2282,11 @@ impl TypeEnv {
         // tokens, and the buffer type — declared in rill-lang itself so they are
         // first-class entities. A parse failure here is a compiler bug (the
         // constant is fixed) — assert loudly.
+        // The compiler's primitive module FIRST: the Prelude's own declarations
+        // may name what it introduces. Tokenized with hash names allowed — see
+        // [`PRIMITIVES`] — because those names are the compiler's, not the
+        // language's.
+        register_prelude_with(&mut env, PRIMITIVES, true);
         register_prelude(&mut env, PRELUDE);
         // Every `Monad` instance derives its `Applicative`/`Functor`
         // superclasses; one derivation pass after the whole prelude is parsed.
@@ -4546,8 +4577,6 @@ impl TypeEnv {
                 }
                 Ok(())
             }
-            // A payload literal carries no type annotation of its own.
-            Expr::IntHash(..) | Expr::DoubleHash(..) => Ok(()),
             Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars),
             Expr::If {
                 cond, then, els, ..

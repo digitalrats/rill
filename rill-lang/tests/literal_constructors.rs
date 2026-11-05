@@ -36,51 +36,56 @@ fn check(src: &str) -> Result<(), String> {
 }
 
 #[test]
-fn the_three_primitive_types_are_declared_and_nameable() {
-    check("f :: Int# -> Int;\nf x = 1;\nmain = do { write (Just \"ok\") stdout; return () };")
-        .expect("Int# is a registered type name");
-    check(
-        "f :: ByteArray# -> Int;\nf x = 1;\nmain = do { write (Just \"ok\") stdout; return () };",
-    )
-    .expect("ByteArray# is a registered type name");
-    check("f :: Double# -> Int;\nf x = 1;\nmain = do { write (Just \"ok\") stdout; return () };")
-        .expect("Double# is a registered type name");
+fn the_primitive_type_names_are_not_part_of_the_language() {
+    // Measured on GHC 9.10.3 WITHOUT `MagicHash`: `f :: Int# -> Int` is a parse
+    // error on input `->`, because `#` is an ordinary symbol character (report
+    // §2.2) and `Int#` therefore reads as `Int #`. The primitive spellings are
+    // the COMPILER's, in its own module (`ghc-prim:GHC.Prim`), and a program
+    // reaches the payloads only through the kernel conversions
+    // (`__unbox_int`, `__box_int`, …), exactly as GHC exposes `Int#` only
+    // through functions in `ghc-prim`.
+    for ty in ["Int#", "ByteArray#", "Double#"] {
+        let src = format!(
+            "f :: {ty} -> Int;\nf x = 1;\nmain = do {{ write (Just \"ok\") stdout; return () }};"
+        );
+        let err = check(&src).unwrap_err();
+        assert!(
+            err.contains("parse error"),
+            "`{ty}` must not be spellable in a program: {err}"
+        );
+    }
+    // The kernel conversion IS the way in, and it names no primitive type.
+    check("g :: Int -> Int;\ng x = __box_int (__unbox_int x);\nmain = do { write (Just (show_int (g 3))) stdout; return () };")
+        .expect("the kernel conversion types without naming a primitive");
 }
 
 #[test]
 fn a_boxed_int_never_satisfies_an_unboxed_parameter() {
-    // An `Int#` payload IS writable now (`1#`), so opacity is no longer the
-    // property to pin. The property that remains, and that GHC 9.10.3 states as
-    // "Couldn't match a lifted type with an unlifted type", is that a BOXED
-    // `Int` never satisfies an `Int#` parameter: `f 1` is rejected while
-    // `f 1#` is accepted.
-    //
-    // The identity over `Int#` must RETURN `Int#` (measured: `f :: Int# ->
-    // Int#; f x = x` is accepted by GHC 9.10.3), so the boxed/unboxed
-    // distinction is exercised by the ARGUMENT, not by a body that would be a
-    // type error in any implementation.
-    let err = check("f :: Int# -> Int#;\nf x = x;\nmain = do { write (Just (show_int (f 1))) stdout; return () };")
-        .unwrap_err();
-    // The reason must be the LIFTED/UNLIFTED mismatch, not an unknown name: a
-    // test that passed on `unknown type name` would pass whether or not the
-    // primitive is a known type, and would prove nothing about levity.
+    // Measured on GHC 9.10.3: `IS` (which carries `Int#`) rejects a boxed `Int`
+    // with "Couldn't match a lifted type with an unlifted type". The primitive
+    // type itself is not nameable in source (`#` is a symbol, report §2.2), so
+    // the boxed/unboxed boundary is exercised through the kernel conversion that
+    // PRODUCES a payload — and the rejection must be a levity mismatch, not an
+    // unknown name.
+    let err = check(
+        "f :: Int -> Integer;\nf n = IS n;\nmain = do { write (Just \"ok\") stdout; return () };",
+    )
+    .unwrap_err();
     assert!(
         !err.contains("unknown type name"),
-        "the primitive must be a known type, so the rejection is a mismatch: {err}"
+        "the payload type must be known, so the rejection is a mismatch: {err}"
     );
     assert!(
         err.contains("unlifted"),
-        "an `Int` must not satisfy an `Int#` parameter, and the reason must name \
-         levity: {err}"
+        "a boxed `Int` must not satisfy an unboxed payload, and the reason must \
+         name levity: {err}"
     );
-    // The POSITIVE half, which the old opacity wording could not express: the
-    // unboxed spelling DOES satisfy the parameter.
+    // The POSITIVE half: the kernel conversion produces the payload the
+    // constructor takes.
     check(
-        "f :: Int# -> Int#;\nf x = x;\nmain = do { write (Just (show_int 1)) stdout; return () };",
+        "f :: Int -> Integer;\nf n = IS (__unbox_int n);\nmain = do { write (Just \"ok\") stdout; return () };",
     )
-    .expect("the identity over Int# is well typed");
-    check("f :: Int# -> Int#;\nf x = x;\nmain = do { write (Just (show_int 1)) stdout; return () };\ng :: Int -> Int;\ng y = y;")
-        .expect("a boxed Int function beside an unboxed one is well typed");
+    .expect("the unboxed payload from `__unbox_int` satisfies `IS`");
 }
 
 #[test]
@@ -231,9 +236,11 @@ fn a_repeated_operand_survives_the_primitive_conversion() {
         run("g :: Int -> String;\ng x = concat_string (show_int (__box_int (__unbox_int x))) (show_int x);\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77"
     );
-    // A primitive-typed parameter used twice.
+    // A payload value used twice through the kernel conversions. The payload
+    // type is not nameable in source (measured: `#` is a symbol), so the round
+    // trip goes through `Int` on both ends.
     assert_eq!(
-        run("g :: Int# -> String;\ng w = concat_string (show_int (__box_int w)) (show_int (__box_int w));\nmain = do { write (Just (g (__unbox_int 7))) stdout; return () };"),
+        run("g :: Int -> String;\ng x = concat_string (show_int (__box_int (__unbox_int x))) (show_int (__box_int (__unbox_int x)));\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77"
     );
 }
