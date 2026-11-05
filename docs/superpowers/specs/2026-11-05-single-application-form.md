@@ -131,3 +131,60 @@ currying) was considered and rejected on this ground.
   every program measured so far (`result_reg == num_value_regs - 1`, 11/11
   cases) but the invariant is an implementation property, not a type
   guarantee — so the fields stay until a construction makes it unrepresentable.
+
+## OD-73: what the stack measurement says (2026-11-05)
+
+`do` with N statements overflows the compiler stack LINEARLY in N:
+
+| stack | ceiling N |
+|---|---|
+| 2 MiB | ~7 |
+| 4 MiB | ~22 |
+| 8 MiB | 32 passes |
+
+The recursion is REAL but SHALLOW — it is not a runaway:
+
+| quantity | measured |
+|---|---|
+| AST depth of a desugared `do` | `2N+5` (N=4→13, 8→21, 16→37, 32→69) |
+| `lower_value_expected` recursion depth | `2N+6` (14, 22, 38) |
+| stack budget per AST level | **~110 KiB** (4 MiB/38, 2 MiB/22, 8 MiB/70 — the same number three ways) |
+| compile TIME vs N | linear (110→239 ms for N=4→24), so nothing is quadratic |
+
+So the cost is ~110 KiB per level against ~1–3 KiB frames: roughly 40–50 calls per
+node. The per-`do`-node chain is `lower_apply_value` (3256 B) →
+`lower_value_ref_inner` (2632 B) → `lower_fragment` (152 B) → `emit_env_snapshot`
+(1256 B) + `free_vars_impl` (1944 B) + `capture_tys` (88 B).
+
+### `free_vars` / `capture_tys` cannot be removed
+
+- `free_vars` computes a closure's capture set: names the fragment body
+  mentions but does not bind. Without it the fragment gets no env record and the
+  body fails with `unknown X`.
+- `capture_tys` resolves a static type for each captured name (`value_locals` →
+  `fragment_captures` → `shared_cell_result_tys` → `Double`), so a field
+  projection or method call on a captured parameter resolves.
+
+Neither is the multiplier: `capture_tys` is an iterative `map`, and
+`free_vars_impl`'s recursion is bounded by the CURRENT sub-tree (~3–5), not by N.
+Their cost is a constant per level, not a factor in N.
+
+### Trampolines are the wrong tool here
+
+A trampoline applies to recursion over DATA. The deep recursion here is over the
+`bind` CHAIN, and the state it threads is `&mut self` (registers, blocks,
+scopes) — that state IS the stack. Flattening it by hand means reimplementing
+the whole lowering pass.
+
+The technique that already worked twice in this task is ITERATION over a linear
+chain: the parser and `reduce` both iterate the λ-nest instead of recursing per
+level (`f33e1b1`), which removed a linear growth. MEASURED that `do` has exactly
+this shape:
+
+```
+Apply(bind, [action, Lambda x -> Apply(bind, [action2, Lambda y -> …])])
+```
+
+verified by walking the desugared tree: level 0..3 are `callee=Some("bind")`,
+`nargs=1`, `last_is_lambda=true`, then the block result. A linear chain, so one
+loop can process it with O(1) stack in N.
