@@ -726,7 +726,19 @@ fn apply_args_curried(
     what: &str,
     rule: ArgUnify,
 ) -> Result<ArrowTy, CompileError> {
-    check_application_arity(params.len(), args.len(), span, what)?;
+    // ARITY IS NOT A SEPARATE JUDGEMENT. Haskell 2010 §4.3.3 makes application
+    // curried, so `(f a b) c` is "apply `f a b`, then apply the result to `c`" —
+    // an over-application is an ordinary mismatch at the RESULT, not an arity
+    // verdict. GHC measures it that way (9.10.3, `-fno-code`):
+    //
+    //     f a b = a;  g :: Double; g = f 1.0 2.0 3.0
+    //     • No instance for 'Fractional (t0 -> Double)'
+    //       arising from the literal '1.0'
+    //       (maybe you haven't applied a function to enough arguments?)
+    //
+    // So the surplus is applied to the return type below, where unifying it
+    // with a non-function produces the same diagnostic GHC does.
+    //
     // Every supplied argument is unified against its parameter, so the call
     // site — not the result — solves the signature's type variables.
     //
@@ -787,15 +799,44 @@ fn apply_args_curried(
     // resolved through the substitution, so the caller sees the concrete call
     // type rather than the variables the arguments just solved.
     let ret = ctx.subst.resolve_value(ret);
-    let rest: Vec<ValueTy> = params[args.len()..]
+    // `min` keeps the slice in range when the call supplies MORE arguments than
+    // the signature declares: those are the surplus applied to the result below,
+    // so the parameter list is exhausted rather than indexed out of bounds.
+    let consumed = args.len().min(params.len());
+    let rest: Vec<ValueTy> = params[consumed..]
         .iter()
         .map(|t| ctx.subst.resolve_value(t))
         .collect();
-    if rest.is_empty() {
-        Ok(ArrowTy::value_channel(ret))
+    let applied = if rest.is_empty() {
+        ArrowTy::value_channel(ret)
     } else {
-        Ok(ArrowTy::value(nest_thunk(&rest, vec![ret])))
+        ArrowTy::value(nest_thunk(&rest, vec![ret]))
+    };
+    // SURPLUS arguments apply to the RESULT (`f a b c` = `(f a b) c`). One
+    // application per extra argument, against whatever the result type is: a
+    // non-function result is the mismatch GHC reports.
+    let mut cur = applied;
+    for _ in consumed..args.len() {
+        let cur_vty = ctx.subst.resolve_value(&cur.vty);
+        let (cur_params, cur_ret) = match &cur_vty {
+            ValueTy::Thunk(..) => flatten_thunk(&cur_vty),
+            other => (Vec::new(), vec![other.clone()]),
+        };
+        if cur_params.is_empty() {
+            // Applying a value that is not a function is a type error at the
+            // application: this is the honest reading of the source, and the
+            // message is the one the enclosing position expects.
+            return Err(CompileError::Type {
+                msg: format!(
+                    "`{what}` is applied to more arguments than its type takes: `{cur_vty:?}` is not a function"
+                ),
+                span,
+            });
+        }
+        let ret_ty = cur_ret.first().cloned().unwrap_or(ValueTy::Double);
+        cur = ArrowTy::value_channel(ret_ty);
     }
+    Ok(cur)
 }
 
 /// Whether a dispatch's evidence is only the selector's HEAD CONSTRUCTOR name —
@@ -7467,10 +7508,14 @@ fn infer_apply_expected(
 /// Apply a RESULT value of type `head_ty` to `surplus` arguments, one at a time
 /// (Haskell 2010 §4.3.3), returning the final `ArrowTy`.
 ///
-/// Used when a method application has more arguments than the method's arity:
+/// Used when a call supplies more arguments than the callee's declared arity:
 /// the declared application produces `head_ty`, and the remaining arguments are
 /// ordinary applications of THAT value. Each step unifies one argument against
 /// the current function type's parameter and moves to its result.
+///
+/// `what` names the callee in the diagnostic, matching GHC's shape
+/// ("The function 'Just' is applied to two visible arguments, but its type
+/// 'a -> Maybe a' has only one").
 fn infer_chain_over(
     ctx: &mut Ctx,
     _head: &Expr,
@@ -7478,6 +7523,17 @@ fn infer_chain_over(
     surplus: &[Expr],
     span: Span,
     expected: Option<ValueTy>,
+) -> Result<ArrowTy, CompileError> {
+    infer_chain_over_named(ctx, head_ty, surplus, span, expected, "the function")
+}
+
+fn infer_chain_over_named(
+    ctx: &mut Ctx,
+    head_ty: &ValueTy,
+    surplus: &[Expr],
+    span: Span,
+    expected: Option<ValueTy>,
+    what: &str,
 ) -> Result<ArrowTy, CompileError> {
     let mut cur = ctx.subst.resolve_value(head_ty);
     for arg in surplus {
@@ -7488,7 +7544,10 @@ fn infer_chain_over(
             // judgement, made after the declared arguments were consumed.
             other => {
                 return Err(CompileError::Type {
-                    msg: format!("the method's result is not a function: `{other:?}`"),
+                    msg: format!(
+                        "{what} is applied to more arguments than its type takes: \
+                         its result `{other:?}` is not a function"
+                    ),
                     span,
                 })
             }
@@ -7590,10 +7649,20 @@ fn infer_apply_expr(
     // method chain in callee position (`(compose …).unKleisli` in a
     // `Just`-matched scrutinee) resolves its instance from the concrete result
     // type before the callee is inferred — mirroring lowering.
-    let callee_expected: Option<ValueTy> = expected.map(|exp| {
-        let fresh_args: Vec<ValueTy> = (0..args.len()).map(|_| ctx.fresh_vty()).collect();
-        ValueTy::Thunk(fresh_args, vec![exp])
-    });
+    // Thread the expectation into the callee ONLY when the callee is not itself
+    // an application. A callee that IS one (`((\y -> y) 1.0) 2.0`) already has
+    // its result fixed by its own inference; claiming it is `fresh -> expected`
+    // would push a FUNCTION type into that inner application, so `1.0` would be
+    // checked against `a -> Double` and the arity error would surface as
+    // "no instance of Fractional for a -> Double" instead of the honest
+    // "expression expects 1 argument(s), got 2".
+    let callee_expected: Option<ValueTy> = match callee {
+        Expr::Apply { .. } => None,
+        _ => expected.map(|exp| {
+            let fresh_args: Vec<ValueTy> = (0..args.len()).map(|_| ctx.fresh_vty()).collect();
+            ValueTy::Thunk(fresh_args, vec![exp])
+        }),
+    };
     let ct = match &callee_expected {
         Some(ce) => infer_expr_expected(ctx, callee, Some(ce.clone()))?,
         None => infer_expr(ctx, callee)?,
@@ -8078,6 +8147,45 @@ fn infer_kernel(
 }
 
 fn infer_apply_impl(
+    ctx: &mut Ctx,
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    expected: Option<ValueTy>,
+) -> Result<ArrowTy, CompileError> {
+    // ARITY IS NOT A SEPARATE JUDGEMENT. Application is curried (Haskell 2010
+    // §4.3.3), so extra arguments apply to the RESULT: `f a b c` is
+    // `(f a b) c`. A call with more arguments than the callee's declared arity
+    // therefore fails at the RESULT — a value that is not a function — which is
+    // exactly how GHC reports it (9.10.3: "The function 'Just' is applied to
+    // two visible arguments, but its type 'a -> Maybe a' has only one").
+    //
+    // The declared arity is the callee's when it has one; a callee whose arity
+    // is not knowable here keeps every argument (the surplus pass below then
+    // sees an exhausted parameter list and applies the rest to the result).
+    let arity = ctx.env.class_of_method(name).and_then(|class_name| {
+        ctx.env
+            .typeclasses
+            .get(&class_name)
+            .and_then(|info| info.methods.iter().find(|(m, _)| m == name))
+            .map(|(_, sig)| sig.arg_count())
+    });
+    let split = arity.filter(|a| *a > 0 && args.len() > *a);
+    let (call_args, surplus): (&[Expr], &[Expr]) = match split {
+        Some(a) => args.split_at(a),
+        None => (args, &[]),
+    };
+    let head = infer_apply_impl_inner(ctx, name, call_args, span, expected.clone())?;
+    if surplus.is_empty() {
+        return Ok(head);
+    }
+    // One application per surplus argument, against the callee's result type.
+    let head_vty = head.vty.clone();
+    let what = format!("`{name}`");
+    infer_chain_over_named(ctx, &head_vty, surplus, span, expected, &what)
+}
+
+fn infer_apply_impl_inner(
     ctx: &mut Ctx,
     name: &str,
     args: &[Expr],
@@ -9145,15 +9253,6 @@ fn infer_apply_impl(
                     );
                 }
                 let _ = primitive;
-                if args.len() > n_sig_args {
-                    // Over-application is the shared arity judgement. A FULL
-                    // application falls through to selector resolution, which
-                    // selects the instance from the argument types — that is
-                    // dispatch work, not application, and it unifies its own
-                    // arguments against the signature.
-                    let what = format!("method `{name}` of `{class_name}`");
-                    check_application_arity(n_sig_args, args.len(), span, &what)?;
-                }
                 // Selector: the argument whose signature type mentions the class
                 // variable AND which is not a bare nullary method ref — both
                 // criteria must agree, because the same argument's concrete type
@@ -9544,12 +9643,6 @@ fn infer_apply_impl(
                     ),
                     span,
                 })?;
-            if args.len() > n_sig_args {
-                // Over-application is the shared arity judgement: `fmap f m x`
-                // applies a value that is not a function.
-                let what = format!("method `{name}` of `{class_name}`");
-                check_application_arity(n_sig_args, args.len(), span, &what)?;
-            }
             if args.len() < n_sig_args {
                 // A constructor-class method is an ordinary curried function
                 // value like any other (Haskell 2010 §4.3.3): `fmap (+ 1.0)`

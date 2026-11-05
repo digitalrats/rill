@@ -398,26 +398,36 @@ fn a_routed_site_keeps_its_arity_wording() {
         rill_lang::CompileError::Type { msg, .. } => msg,
         other => panic!("expected a type error, got {other:?}"),
     };
+    // ARITY IS NOT A SEPARATE VERDICT. `f a b c` is `(f a b) c` (Haskell 2010
+    // §4.3.3), so over-application is a value that is not a function — measured
+    // against GHC 9.10.3, which reports "The function 'Just' is applied to two
+    // visible arguments, but its type 'a -> Maybe a' has only one" and, for
+    // `fromInteger 1 2`, "No instance for 'Num (t0 -> Integer)'". There is no
+    // "expects N argument(s)" message in GHC, so there is none here either.
     assert_eq!(
         msg("x :: Integer = fromInteger 1 2;\nmain = 0.0;"),
-        "method `fromInteger` of `Num` expects 1 argument(s), got 2"
+        "`fromInteger` is applied to more arguments than its type takes: \
+         its result `Con(\"Integer\", [])` is not a function"
     );
-    // The runtime-application path (`(\y -> y) 1.0 2.0`) names the EXPRESSION.
+    // The runtime-application path (`(\y -> y) 1.0 2.0`): the inner application
+    // types `1.0` at the lambda parameter, so the surplus shows as the literal
+    // failing at a FUNCTION type — GHC's "No instance for Fractional (t0 -> Double)".
     assert_eq!(
         msg("x :: Double = (\\y -> y) 1.0 2.0;\nmain = 0.0;"),
-        "expression expects 1 argument(s), got 2"
+        "no instance of `Fractional` for type `a -> Double`"
     );
-    // A source-instance method: the operator form's subject is the method.
+    // A source-instance method: the surplus applies to its Bool result.
     assert_eq!(
         msg("x :: Double = (<) 1.0 2.0 3.0;\nmain = 0.0;"),
-        "method `<` of `Ord` expects 2 argument(s), got 3"
+        "cannot unify value type Con(\"Bool\", []) with Double"
     );
     // A source-instance method under its own name, over-applied.
     assert_eq!(
         msg("typeclass Add a where { add: a -> a -> a; }\n\
              instance Add Double where { add x y = x + y; }\n\
              x :: Double = add 1.0 2.0 3.0;\nmain = 0.0;"),
-        "method `add` of `Add` expects 2 argument(s), got 3"
+        "`add` is applied to more arguments than its type takes: \
+         its result `Double` is not a function"
     );
     // And a two-parameter source method is curried: a partial application is a
     // function value, not an error (the property the drifted copies lost).
@@ -450,8 +460,11 @@ fn a_forall_signature_reports_its_real_arity() {
         main = 0.0;";
     match infer_err(src).expect("over-applying a 2-argument method must be rejected") {
         rill_lang::CompileError::Type { msg, .. } => assert_eq!(
-            msg, "method `f` of `C` expects 2 argument(s), got 3",
-            "the reported arity must be the signature's, through the quantifier"
+            msg,
+            "`f` is applied to more arguments than its type takes: \
+             its result `Int` is not a function",
+            "the surplus applies to the result, through the quantifier — GHC 9.10.3 \
+             reports `No instance for 'C (t0 -> Int)'` for the same program"
         ),
         other => panic!("expected a type error, got {other:?}"),
     }

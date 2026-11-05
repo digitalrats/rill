@@ -82,9 +82,12 @@ fn a_user_sum_constructor_is_usable_as_a_value() {
 fn a_constructor_checks_its_arity() {
     // GHC: `Just 1 2` is a type error — `Just 1` is not a function.
     let msg = compile_err("x = Just 1 2;\nmain = 0.0;");
+    // GHC's judgement: applying a second argument to `Just 1` fails because that
+    // value (`Maybe a`) is not a function. There is no separate "arity" verdict
+    // — `Just 1 2` IS `(Just 1) 2`, and the second application is the error.
     assert!(
-        msg.contains("expects") && msg.contains("constructor `Just`"),
-        "the error must name the constructor's arity: {msg}"
+        msg.contains("constructor `Just`") && msg.contains("is not a function"),
+        "the error must name the constructor and say a non-function was applied: {msg}"
     );
     // And a partial application still yields a usable value: `Just 1.0` is
     // `Maybe Double`.
@@ -131,8 +134,8 @@ fn a_partially_applied_constructor_lowers() {
     // Over-application is still the arity error GHC reports.
     let msg = compile_err("x = M3 1.0 2.0 3.0;\ndata Three = M3 Double Double;\nmain = 0.0;");
     assert!(
-        msg.contains("expects"),
-        "the error must name the arity: {msg}"
+        msg.contains("constructor `M3`") && msg.contains("is not a function"),
+        "the error must name the constructor and say a non-function was applied: {msg}"
     );
 }
 

@@ -2660,7 +2660,7 @@ fn curry_expr(e: &mut Expr) {
             // error the source deserves (`expression expects 1 argument(s), got
             // 2`). `reduce` and `lower` then apply a function expression's
             // arguments one at a time, so the runtime shape is unchanged.
-            if args.len() > 1 && matches!(callee.as_ref(), Expr::Ref(..)) {
+            if args.len() > 1 {
                 let head = callee.clone();
                 let sp = *span;
                 let mut chain = Expr::Apply {
