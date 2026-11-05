@@ -135,7 +135,6 @@ fn foreign_sig_describes_signal_and_scalar_params() {
     assert!(matches!(sig.params[1], FfiParam::Scalar));
     assert!(matches!(sig.params[2], FfiParam::Scalar));
     assert!(matches!(sig.params[3], FfiParam::Signal(ValueTy::Double)));
-    assert_eq!(sig.signal_outs, 1);
     assert_eq!(sig.param_names, vec!["type", "cutoff", "q"]);
 }
 
@@ -165,7 +164,6 @@ fn foreign_sig_from_parser_flat_curried_form() {
     assert!(matches!(ffi.params[2], FfiParam::Scalar));
     assert!(matches!(ffi.params[3], FfiParam::Scalar));
     assert!(matches!(ffi.params[4], FfiParam::Signal(ValueTy::Double)));
-    assert_eq!(ffi.signal_outs, 1);
 }
 
 #[test]
@@ -246,7 +244,6 @@ fn foreign_fn_lowers_to_callblock() {
         .iter()
         .find(|b| b.name == "gain")
         .expect("gain builtin");
-    assert_eq!(gain.signal_ins, 1, "one signal input");
     assert_eq!(
         gain.params,
         vec![0.5],
@@ -525,7 +522,6 @@ fn combinator_sugar_lowers_positionally() {
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
     let bi = ir.builtins.iter().find(|b| b.name == "onepole").unwrap();
-    assert_eq!(bi.signal_ins, 1);
     assert_eq!(bi.params, vec![200.0, 0.7]);
 }
 

@@ -3,10 +3,8 @@
 use num_bigint::{BigInt, BigUint};
 use num_rational::BigRational;
 use num_traits::{ToPrimitive, Zero};
-use rill_core::buffer::FixedBuffer;
 use rill_core::math::vector::ScalarVector4;
 use rill_core::math::Transcendental;
-use rill_core::traits::MultichannelAlgorithm;
 use rill_core::traits::ProcessError;
 
 use crate::arena::{Arena, ArenaRef, ThunkState, Value};
@@ -60,7 +58,6 @@ pub(crate) fn push_builtin_params<T: Transcendental, const BUF: usize>(
             world.params_dirty[param_idx] = false;
             match &mut world.builtins[instance] {
                 crate::program::BuiltinInst::Block(b) => b.set_param(arg_pos, &v),
-                crate::program::BuiltinInst::MultichannelBlock(b) => b.set_param(arg_pos, &v),
             }
         }
     }
@@ -522,7 +519,59 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// Recount (RC++) every child of a value for a fresh slot that will own them
+/// UNBOX a value into samples, the FFI boundary's INPUT step.
+///
+/// The algorithm keeps its plain-slice API (`Algorithm::process(Option<&[T]>,
+/// &mut [T])`), so everything about how a rill VALUE becomes samples belongs on
+/// this side of the call. Two shapes are accepted:
+///
+/// * `Value::Buffer(page)` — the page's own samples (no copy: the page IS the
+///   region the allocator handed out earlier);
+/// * `Value::Double(x)` / `Value::Int(i)` — a SCALAR, broadcast over `len`
+///   samples into a caller-owned scratch array.
+///
+/// The borrow ends immediately (the caller copies into the algorithm's input),
+/// so returning a borrow of the scratch is not needed and the lifetime stays
+/// local — which is why nothing outside `rill-lang` changes.
+enum Unboxed<'a, T> {
+    /// The value's own page.
+    Page(rill_core::memory::RegionHandle<T>),
+    /// A scalar broadcast into the caller's scratch.
+    Scalar(&'a [T]),
+}
+
+/// Unbox `reg`, or `None` when the value is not something an algorithm can
+/// consume. A `None` is a lowering bug, so the caller faults rather than
+/// inventing samples.
+fn unbox_samples<'a, T: Transcendental, const BUF: usize>(
+    world: &WorldState<T, BUF>,
+    reg: usize,
+    base: usize,
+    len: usize,
+    scratch: &'a mut [T; BUF],
+) -> Option<Unboxed<'a, T>> {
+    let value_ref = world.value_regs.get(reg + base).copied().flatten()?;
+    match world.arena.get(value_ref)? {
+        Value::Buffer(handle) => Some(Unboxed::Page(handle.clone())),
+        Value::Double(x) => {
+            let t = T::from_f64(*x);
+            for s in scratch[..len].iter_mut() {
+                *s = t;
+            }
+            Some(Unboxed::Scalar(&scratch[..len]))
+        }
+        Value::Int(i) => {
+            let t = T::from_f64(*i as f64);
+            for s in scratch[..len].iter_mut() {
+                *s = t;
+            }
+            Some(Unboxed::Scalar(&scratch[..len]))
+        }
+        _ => None,
+    }
+}
+
+/// Recount (RC++) every child of a value/// Recount (RC++) every child of a value for a fresh slot that will own them
 /// independently of the original owner.
 fn recount_children<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
@@ -7405,113 +7454,74 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     base: usize,
 ) {
     let bi = &ir.builtins[instance];
-    let n_in = bi.signal_ins;
-    let n_out = bi.signal_outs;
-    assert!(
-        n_in <= MAX_BUILTIN_CHANNELS && n_out <= MAX_BUILTIN_CHANNELS,
-        "built-in '{0}' has {n_in}→{n_out} channels, exceeding MAX_BUILTIN_CHANNELS ({MAX_BUILTIN_CHANNELS})",
-        bi.name
-    );
+    let name = bi.name.clone();
+    // The INPUT count is the instruction's own argument count — there is no
+    // separate channel counter to disagree with it.
+    let n_in = srcs.len();
     let n = world.block_len;
-    let src_bufs: Vec<rill_core::memory::RegionHandle<T>> = srcs
-        .iter()
-        .map(|&r| buffer_page(ir, world, r, base))
-        .collect();
-    // One PAGE per output channel, taken from the pool. A multi-output built-in
-    // cannot reuse a register-derived id: `dst + ch` is not a page (OD-77).
-    let dst_bufs: Vec<rill_core::memory::RegionHandle<T>> = (0..n_out)
-        .map_while(|_| take_buffer_page(ir, world))
-        .collect();
-    if dst_bufs.len() < n_out {
-        for r in &src_bufs {
-            let _ = r;
+
+    // UNBOX every operand BEFORE the algorithm runs: a buffer yields its page, a
+    // scalar yields a broadcast scratch. This is the only place that knows how a
+    // value becomes samples, and it is why `Algorithm::process` keeps its
+    // plain-slice API.
+    let mut scratches: [Vec<T>; MAX_BUILTIN_CHANNELS] = std::array::from_fn(|_| vec![T::ZERO; n]);
+    let mut src_pages: [Option<rill_core::memory::RegionHandle<T>>; MAX_BUILTIN_CHANNELS] =
+        std::array::from_fn(|_| None);
+    let mut src_scalars: [bool; MAX_BUILTIN_CHANNELS] = [false; MAX_BUILTIN_CHANNELS];
+    for (i, &r) in srcs.iter().enumerate().take(MAX_BUILTIN_CHANNELS) {
+        let mut scratch: [T; BUF] = [T::ZERO; BUF];
+        match unbox_samples(world, r, base, n, &mut scratch) {
+            Some(Unboxed::Page(p)) => src_pages[i] = Some(p),
+            Some(Unboxed::Scalar(s)) => {
+                scratches[i][..n].copy_from_slice(s);
+                src_scalars[i] = true;
+            }
+            None => {
+                world.value_regs[first_dst + base] = None;
+                latch_fault(ir, world, "foreign operand is not a sample value");
+                return;
+            }
         }
-        return;
     }
 
-    if n_in <= 1 && n_out == 1 {
-        assert!(
-            n_in == 0 || first_dst != srcs[0],
-            "ForeignBlock register aliasing: input reg {} == output reg {}.",
-            srcs[0],
-            first_dst,
-        );
-        let mut scratch = [T::ZERO; BUF];
-        let maybe_in = if n_in == 0 {
-            None
-        } else {
-            src_bufs[0].with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
-            Some(&scratch[..n])
-        };
-        match &mut world.builtins[instance] {
-            crate::program::BuiltinInst::Block(b) => {
-                dst_bufs[0].with_data_mut(|out| {
-                    let _ = b.process(maybe_in, &mut out[..n]);
-                });
-            }
-            crate::program::BuiltinInst::MultichannelBlock(_) => {
-                unreachable!("ForeignBlock fast path with multichannel builtin")
-            }
-        }
+    // BOX the result: an algorithm produces ONE buffer of samples, and the
+    // boundary turns it into ONE arena value. Whether that page is the input's
+    // own (in place) or a fresh one is the algorithm's business, not ours — the
+    // runtime only allocates when it must.
+    let Some(out_page) = take_buffer_page(ir, world) else {
+        world.value_regs[first_dst + base] = None;
+        return;
+    };
+
+    // Feed the algorithm. SISO is the only registered shape today
+    // (`BlockBuiltin: Algorithm`), so the fast path is the whole story; the
+    // scalar broadcast means an input may be a constant.
+    let input_owned;
+    let input_slice: Option<&[T]> = if n_in == 0 {
+        None
+    } else if src_scalars[0] {
+        input_owned = scratches[0].clone();
+        Some(&input_owned[..n])
     } else {
-        match &mut world.builtins[instance] {
-            crate::program::BuiltinInst::MultichannelBlock(mb) => {
-                let mut in_bufs: [FixedBuffer<T, BUF>; MAX_BUILTIN_CHANNELS] =
-                    std::array::from_fn(|_| FixedBuffer::new());
-                for ch in 0..n_in {
-                    src_bufs[ch].with_data(|s| {
-                        in_bufs[ch][..n].copy_from_slice(&s[..n]);
-                    });
-                }
-                let input_refs: [&[T]; MAX_BUILTIN_CHANNELS] =
-                    std::array::from_fn(|i| &in_bufs[i][..n]);
-                let mut out_bufs: [FixedBuffer<T, BUF>; MAX_BUILTIN_CHANNELS] =
-                    std::array::from_fn(|_| FixedBuffer::new());
-                let mut empties: [[T; 0]; MAX_BUILTIN_CHANNELS] = std::array::from_fn(|_| []);
-                let mut it = out_bufs
-                    .iter_mut()
-                    .map(|b| &mut b[..n])
-                    .chain(empties.iter_mut().map(|d| &mut d[..]));
-                let mut out_refs: [&mut [T]; MAX_BUILTIN_CHANNELS] =
-                    std::array::from_fn(|_| it.next().unwrap());
-                let _ = MultichannelAlgorithm::process(
-                    mb.as_mut(),
-                    &input_refs[..n_in],
-                    &mut out_refs[..n_out],
-                );
-                for (ch, ob) in out_bufs.iter().take(n_out).enumerate() {
-                    dst_bufs[ch].with_data_mut(|out| {
-                        out[..n].copy_from_slice(&ob[..n]);
-                    });
-                }
+        input_owned = match &src_pages[0] {
+            Some(p) => {
+                let mut v = vec![T::ZERO; n];
+                p.with_data(|s| v[..n].copy_from_slice(&s[..n]));
+                v
             }
-            crate::program::BuiltinInst::Block(b) => {
-                let mut inp: [[T; BUF]; MAX_BUILTIN_CHANNELS] =
-                    std::array::from_fn(|_| [T::ZERO; BUF]);
-                for (ch, _) in srcs.iter().enumerate() {
-                    src_bufs[ch].with_data(|s| {
-                        inp[ch][..n].copy_from_slice(&s[..n]);
-                    });
-                }
-                let mut out_buf: [[T; BUF]; MAX_BUILTIN_CHANNELS] =
-                    std::array::from_fn(|_| [T::ZERO; BUF]);
-                let _ = b.process(
-                    Some(&inp.as_flattened()[..n_in * n]),
-                    &mut out_buf.as_flattened_mut()[..n_out * n],
-                );
-                for (ch, page) in dst_bufs.iter().enumerate().take(n_out) {
-                    page.with_data_mut(|out| {
-                        let start = ch * n;
-                        out[..n].copy_from_slice(&out_buf.as_flattened()[start..start + n]);
-                    });
-                }
-            }
+            None => vec![T::ZERO; n],
+        };
+        Some(&input_owned[..n])
+    };
+    let mut scratch_out: [T; BUF] = [T::ZERO; BUF];
+    match &mut world.builtins[instance] {
+        crate::program::BuiltinInst::Block(b) => {
+            let _ = b.process(input_slice, &mut scratch_out[..n]);
         }
     }
-    for (i, page) in dst_bufs.iter().enumerate().take(n_out) {
-        world.value_regs[first_dst + i + base] =
-            alloc_owned(ir, world, Value::Buffer(page.clone()));
-    }
+    out_page.with_data_mut(|o| o[..n].copy_from_slice(&scratch_out[..n]));
+    world.value_regs[first_dst + base] = alloc_owned(ir, world, Value::Buffer(out_page.clone()));
+    let _ = name;
 }
 
 // ---- T-typed whole-buffer ops (block steps) via the vector eDSL ----

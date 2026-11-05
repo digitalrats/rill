@@ -1822,23 +1822,14 @@ fn is_bare_nullary_method_ref(ctx: &Ctx, e: &Expr, class_name: &str) -> bool {
     }
 }
 
-/// The class-variable type a CLASS METHOD's first-class value dispatches on,
-/// taken from the expected function type.
+/// Pick the concrete type a METHOD's class variable must be, from the shape of
+/// an expected function type.
 ///
-/// A method used as a value (`fold mappend "" xs`) carries no selector
-/// argument, so the only evidence for the instance is the signature the
-/// surrounding context demands. The expected `Thunk` is flattened and its
-/// parameter and result types are tried in order; the first concrete candidate
-/// naming an instance is the dispatch key. `mappend` under `b -> a -> b` with
-/// `(a, b) = (String, String)` therefore selects `Monoid String`.
-///
-/// Returns BOTH the instance lookup key (the head constructor name) and the
-/// candidate's full type. The full type matters: a parameterized instance head
-/// (`instance Monoid List`) must substitute the class variable with `List a`,
-/// not with the arity-0 `Data("List", [])` that the bare head name would give.
-///
-/// Returns `None` when no candidate is concrete — the caller then falls through
-/// to the loud "requires an argument" diagnostic, never a silent default.
+/// The search walks the argument types only. A class variable that occurs ONLY
+/// in the result cannot be solved from a caller's expectation (the expectation
+/// describes the RESULT of the call, i.e. what the method RETURNS, not what it
+/// takes), so that case falls through to the "requires an argument"
+/// diagnostic — which is the honest report.
 pub(crate) fn method_value_dispatch_env(
     env: &crate::types::ty::TypeEnv,
     expected: &ValueTy,
@@ -7210,7 +7201,6 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                 .params
                 .iter()
                 .all(|p| matches!(p, crate::types::ffi::FfiParam::Signal(_)))
-                && sig.signal_outs > 0
             {
                 // A bare FFI ref is a Buffer ARROW (`Buffer -> … -> Buffer`),
                 // not a signal arrow: signals are Buffer values, so a bare
@@ -10049,7 +10039,6 @@ fn infer_apply_impl_inner(
                     });
                 }
             }
-            let mut signal_ins = 0usize;
             let mut pos = 0usize;
             // Trailing signal slots with no explicit call arg: either a
             // combinator-fed channel (the `(_, _) :> node`
@@ -10068,7 +10057,6 @@ fn infer_apply_impl_inner(
                             // to the arity; the remaining params consume no call
                             // args.
                             fed_signals += 1;
-                            signal_ins += 1;
                             pos += 1;
                             continue;
                         }
@@ -10108,7 +10096,6 @@ fn infer_apply_impl_inner(
                                 span: args[pos].span(),
                             });
                         }
-                        signal_ins += at.arity_in();
                         pos += 1;
                     }
                     crate::types::ffi::FfiParam::VariadicSignal(_) => {
@@ -10127,7 +10114,6 @@ fn infer_apply_impl_inner(
                                     span: arg.span(),
                                 });
                             }
-                            signal_ins += ty.arity_in();
                         }
                         pos = end;
                     }
@@ -10204,11 +10190,9 @@ fn infer_apply_impl_inner(
                     ctx.env.buffer_vty().clone(),
                 )));
             }
-            return Ok(ArrowTy::uniform(
-                signal_ins,
-                sig.signal_outs,
-                ctx.env.buffer_vty(),
-            ));
+            // A foreign call's result is ONE value; the value-track type is
+            // that value's type, not an `(n_in → n_out)` channel shape.
+            return Ok(ArrowTy::value_channel(ctx.env.buffer_vty()));
         }
     }
     // A first-class function value bound to a LOCAL (a lambda parameter, a

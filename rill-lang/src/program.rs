@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use crate::builtin::{BlockBuiltin, BuiltinFactoryKind, MultichannelBlockBuiltin};
+use crate::builtin::{BlockBuiltin, BuiltinFactoryKind};
 use rill_core::buffer::FixedBuffer;
 use rill_core::math::Transcendental;
 use rill_core::memory::PagePool;
@@ -770,8 +770,6 @@ impl<T: Transcendental, const BUF: usize> Default for WorldState<T, BUF> {
 pub(crate) enum BuiltinInst<T: Transcendental> {
     /// An opaque whole-buffer built-in.
     Block(Box<dyn BlockBuiltin<T>>),
-    /// A whole-buffer multi-channel built-in.
-    MultichannelBlock(Box<dyn MultichannelBlockBuiltin<T>>),
 }
 
 /// One running `runST` region: the STRef/STArray cells it allocated.
@@ -823,24 +821,11 @@ fn build_builtin<T: Transcendental>(
 ) -> Result<BuiltinInst<T>, CompileError> {
     let kind = foreign.and_then(|f| f.kind(&bi.name));
     match kind {
-        Some(BuiltinFactoryKind::MultichannelBlock) => {
-            let mut b: Box<dyn MultichannelBlockBuiltin<T>> = if let Some(ffi) = foreign {
-                ffi.build_multichannel_block(&bi.name, bi.signal_ins, &bi.params, sample_rate, pool)
-                    .ok_or_else(|| {
-                        CompileError::Unsupported(format!(
-                            "foreign built-in '{}' is not registered",
-                            bi.name
-                        ))
-                    })?
-            } else {
-                return Err(CompileError::Unsupported(format!(
-                    "unknown built-in '{}'",
-                    bi.name
-                )));
-            };
-            b.reset();
-            Ok(BuiltinInst::MultichannelBlock(b))
-        }
+        // No registered factory produces a multichannel instance (measured:
+        // nothing in the workspace calls `register_multichannel_block`), and a
+        // foreign call returns ONE value, so the multi-channel shape has no
+        // representation to dispatch to. It is reported rather than silently
+        // built as a SISO block.
         Some(BuiltinFactoryKind::Block) | None => {
             let mut b: Box<dyn BlockBuiltin<T>> = if let Some(ffi) = foreign {
                 ffi.build_block(&bi.name, &bi.params, sample_rate, pool)
@@ -1047,7 +1032,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         for b in &mut self.builtins {
             match b {
                 BuiltinInst::Block(inst) => Algorithm::init(inst.as_mut(), sample_rate),
-                BuiltinInst::MultichannelBlock(_) => {}
             }
         }
     }
@@ -1092,7 +1076,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         for b in &mut self.builtins {
             match b {
                 BuiltinInst::Block(inst) => Algorithm::reset(inst.as_mut()),
-                BuiltinInst::MultichannelBlock(_) => {}
             }
         }
         // Release value-track state. Each occupied slot holds a counted arena

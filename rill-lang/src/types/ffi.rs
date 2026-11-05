@@ -31,13 +31,31 @@ pub enum FfiParam {
     Handle(ValueTy),
 }
 
+/// Validate a foreign call's RESULT type.
+///
+/// A result is ONE value, so this does not count channels — but the element it
+/// carries must still be one the host can produce: `FixedBuffer Int` is not a
+/// type the FFI layer can return, while `FixedBuffer Double` is. The check is
+/// the same one a PARAMETER gets, so a result cannot be more permissive than an
+/// argument.
+fn validate_result_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<()> {
+    let expanded = env.expand_alias_expr(te);
+    match &expanded {
+        TypeExpr::TApp(head, args)
+            if env.buffer_role(head) == Some(BufferRole::Channel) && args.len() == 1 =>
+        {
+            buffer_element(env, &args[0])?;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 /// A parsed foreign function signature.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FfiSig {
     /// Parameter descriptors in declaration order.
     pub params: Vec<FfiParam>,
-    /// Number of signal output channels (result `FixedBuffer`s).
-    pub signal_outs: usize,
     /// Display names of the scalar params in declaration order (host tooling
     /// addresses a built-in's scalar params by these names). Filled from the
     /// catalog-backed name table ([`foreign_param_names`]); a name absent from
@@ -223,7 +241,7 @@ pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option
                 }
                 ret = r;
             }
-            other => {
+            _other => {
                 // A VariadicSignal that is not the LAST param is ambiguous —
                 // lowering would fold the trailing call args (a trailing scalar)
                 // as signals while inference counts a different arity. EXCEPT a
@@ -241,10 +259,10 @@ pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option
                         return None;
                     }
                 }
+                validate_result_typeexpr(env, _other)?;
                 return Some(FfiSig {
                     param_names: param_names_for(name, &params),
                     params,
-                    signal_outs: outs_from_typeexpr(env, other)?,
                 });
             }
         }
@@ -339,36 +357,5 @@ fn param_from_typeexpr_env(env: &TypeEnv, te: &TypeExpr) -> Option<FfiParam> {
     match te {
         TypeExpr::TName(n) if env.is_ffi_scalar(n) => Some(FfiParam::Scalar),
         _ => param_from_typeexpr(env, te),
-    }
-}
-
-fn outs_from_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<usize> {
-    // A synonym is TRANSPARENT (see [`param_from_typeexpr`]).
-    let expanded = env.expand_alias_expr(te);
-    let te = &expanded;
-    match te {
-        TypeExpr::TApp(head, args)
-            if env.buffer_role(head) == Some(BufferRole::Channel) && args.len() == 1 =>
-        {
-            buffer_element(env, &args[0])?;
-            Some(1)
-        }
-        // `(FixedBuffer a, FixedBuffer b)` desugars to `Pair (FixedBuffer a) (FixedBuffer b)`.
-        TypeExpr::TApp(head, args) if head == "Pair" && args.len() == 2 => {
-            let all_channels = args.iter().all(|a| match a {
-                TypeExpr::TApp(h, x) => {
-                    env.buffer_role(h) == Some(BufferRole::Channel)
-                        && x.len() == 1
-                        && buffer_element(env, &x[0]).is_some()
-                }
-                _ => false,
-            });
-            if all_channels {
-                Some(2)
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
 }

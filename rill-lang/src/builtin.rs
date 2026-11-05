@@ -1,7 +1,8 @@
 //! Built-in factory contracts: whole-buffer built-ins callable from rill-lang.
 //!
-//! Two built-in forms exist: `BlockBuiltin` (`rill_core::Algorithm`, opaque
-//! whole-buffer) and `MultichannelBlockBuiltin` (interleaved multi-channel).
+//! ONE built-in form exists: `BlockBuiltin` (`rill_core::Algorithm`, opaque
+//! whole-buffer). A foreign call returns exactly one value, so a multi-channel
+//! form has no representation to dispatch to.
 //! Concrete bindings live outside this crate (e.g. `rill-adrift`); the language
 //! owns the contract. Built-in SIGNATURES come from the FFI catalog (`foreign`
 //! declarations in `TypeEnv::foreign_sigs`); the
@@ -13,14 +14,6 @@ use rill_core::traits::ParamValue;
 
 /// A whole-buffer built-in with settable params.
 pub trait BlockBuiltin<T: Transcendental>: rill_core::traits::Algorithm<T> {
-    /// Set a parameter by index.
-    fn set_param(&mut self, _index: usize, _value: &ParamValue) {}
-}
-
-/// A whole-buffer multi-channel built-in with settable params.
-pub trait MultichannelBlockBuiltin<T: Transcendental>:
-    rill_core::traits::MultichannelAlgorithm<T>
-{
     /// Set a parameter by index.
     fn set_param(&mut self, _index: usize, _value: &ParamValue) {}
 }
@@ -44,6 +37,4 @@ pub enum BuiltinKind {
 pub enum BuiltinFactoryKind {
     /// A whole-buffer single-channel factory.
     Block,
-    /// A whole-buffer multi-channel factory.
-    MultichannelBlock,
 }

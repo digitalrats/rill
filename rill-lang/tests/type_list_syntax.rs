@@ -355,7 +355,6 @@ fn an_ffi_signature_classifies_the_same_with_bracket_syntax() {
         vec![FfiParam::VariadicSignal(ValueTy::Double)],
         "`[FixedBuffer Double]` must classify as a VARIADIC signal channel"
     );
-    assert_eq!(sig.signal_outs, 1);
 
     // A non-terminal variadic is rejected for BOTH spellings — the classifier's
     // arity rule, not the syntax, decides.

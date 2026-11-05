@@ -16,20 +16,14 @@
 
 use std::collections::HashMap;
 
-use crate::builtin::{BlockBuiltin, BuiltinFactoryKind, MultichannelBlockBuiltin};
+use crate::builtin::{BlockBuiltin, BuiltinFactoryKind};
 use rill_core::math::Transcendental;
 use rill_core::memory::PagePool;
 
 type BlockFactory<T> =
     Box<dyn Fn(&[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn BlockBuiltin<T>> + Send + Sync>;
-type MultichannelBlockFactory<T> = Box<
-    dyn Fn(usize, &[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn MultichannelBlockBuiltin<T>>
-        + Send
-        + Sync,
->;
 enum Factory<T: Transcendental> {
     Block(BlockFactory<T>),
-    MultichannelBlock(MultichannelBlockFactory<T>),
 }
 
 /// A registry of Rust implementations for foreign-declared builtins.
@@ -64,19 +58,6 @@ impl<T: Transcendental> ForeignRegistry<T> {
             .insert(name.into(), Factory::Block(Box::new(factory)));
     }
 
-    /// Register a multi-channel block builtin.
-    pub fn register_multichannel_block(
-        &mut self,
-        name: impl Into<String>,
-        factory: impl Fn(usize, &[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn MultichannelBlockBuiltin<T>>
-            + Send
-            + Sync
-            + 'static,
-    ) {
-        self.entries
-            .insert(name.into(), Factory::MultichannelBlock(Box::new(factory)));
-    }
-
     /// Build a whole-buffer `Block` factory instance for `name`, if registered.
     pub(crate) fn build_block(
         &self,
@@ -87,22 +68,6 @@ impl<T: Transcendental> ForeignRegistry<T> {
     ) -> Option<Box<dyn BlockBuiltin<T>>> {
         match self.entries.get(name)? {
             Factory::Block(f) => Some(f(params, sample_rate, allocator)),
-            Factory::MultichannelBlock(_) => None,
-        }
-    }
-
-    /// Build a multi-channel instance for `name`, if registered.
-    pub(crate) fn build_multichannel_block(
-        &self,
-        name: &str,
-        signal_ins: usize,
-        params: &[f64],
-        sample_rate: f32,
-        allocator: Option<&mut PagePool<T>>,
-    ) -> Option<Box<dyn MultichannelBlockBuiltin<T>>> {
-        match self.entries.get(name)? {
-            Factory::MultichannelBlock(f) => Some(f(signal_ins, params, sample_rate, allocator)),
-            Factory::Block(_) => None,
         }
     }
 
@@ -110,7 +75,6 @@ impl<T: Transcendental> ForeignRegistry<T> {
     pub(crate) fn kind(&self, name: &str) -> Option<BuiltinFactoryKind> {
         self.entries.get(name).map(|f| match f {
             Factory::Block(_) => BuiltinFactoryKind::Block,
-            Factory::MultichannelBlock(_) => BuiltinFactoryKind::MultichannelBlock,
         })
     }
 }

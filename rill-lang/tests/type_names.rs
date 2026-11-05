@@ -469,7 +469,6 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
         ],
         "a synonym must classify as its target"
     );
-    assert_eq!(sig.signal_outs, 1);
 }
 
 #[test]

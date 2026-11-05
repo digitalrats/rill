@@ -4292,8 +4292,6 @@ impl<'a> Lowerer<'a> {
                             name: name.to_string(),
                             params: param_values,
                             kind: crate::builtin::BuiltinKind::Block,
-                            signal_ins: signal_srcs.len() + missing_signals,
-                            signal_outs: sig.signal_outs,
                             param_bindings,
                         });
                         // Partial application: the trailing Buffer slots are
@@ -4304,7 +4302,7 @@ impl<'a> Lowerer<'a> {
                         // runs the single `ValueCallForeign` on call.
                         if missing_signals > 0 {
                             let (callee_reg, _) =
-                                self.build_ffi_arrow(instance, missing_signals, sig.signal_outs)?;
+                                self.build_ffi_arrow(instance, missing_signals)?;
                             return Ok((callee_reg, {
                                 // The FFI arrow is a NEST of unary arrows,
                                 // one per input buffer; its result is the
@@ -4322,20 +4320,13 @@ impl<'a> Lowerer<'a> {
                         // dispatches through run_call like any user function, so
                         // the arrow is a first-class value (HOF works for FFI).
                         let (callee_reg, call_reg) =
-                            self.build_ffi_arrow(instance, signal_srcs.len(), sig.signal_outs)?;
-                        // Apply the arrow to the Buffer args.
-                        if sig.signal_outs == 1 {
-                            self.emit_call(call_reg, callee_reg, signal_srcs);
-                            return Ok((call_reg, self.env.buffer_vty()));
-                        }
-                        // Multi-out: build a tuple value (Buffer, …) from the
-                        // consecutive output registers after the call result.
+                            self.build_ffi_arrow(instance, signal_srcs.len())?;
+                        // Apply the arrow to its Buffer args. A foreign call
+                        // produces ONE value, so there is no multi-output shape
+                        // to assemble: a `Pair` of buffers is one buffer-typed
+                        // value built by ordinary code, not by the call.
                         self.emit_call(call_reg, callee_reg, signal_srcs);
-                        let dst = self.fresh_value_reg();
-                        let fields: Vec<usize> =
-                            (0..sig.signal_outs).map(|i| call_reg + i).collect();
-                        self.emit_value(ValueInstr::ValueConstructRecord { dst, fields });
-                        return Ok((dst, self.env.buffer_vty()));
+                        return Ok((call_reg, self.env.buffer_vty()));
                     }
                 }
                 // Value-function application: `add2 = adder 2.0` — the callee
@@ -7731,7 +7722,6 @@ impl<'a> Lowerer<'a> {
                     .params
                     .iter()
                     .all(|p| matches!(p, crate::types::ffi::FfiParam::Signal(_)))
-                    && sig.signal_outs > 0
                 {
                     // A bare FFI ref (`integrator`) is a first-class Buffer
                     // arrow (`Buffer -> … -> Buffer`): bake an instance with no
@@ -7741,12 +7731,9 @@ impl<'a> Lowerer<'a> {
                         name: name.to_string(),
                         params: Vec::new(),
                         kind: crate::builtin::BuiltinKind::Block,
-                        signal_ins: sig.params.len(),
-                        signal_outs: sig.signal_outs,
                         param_bindings: Vec::new(),
                     });
-                    let (callee_reg, _) =
-                        self.build_ffi_arrow(instance, sig.params.len(), sig.signal_outs)?;
+                    let (callee_reg, _) = self.build_ffi_arrow(instance, sig.params.len())?;
                     return Ok((callee_reg, {
                         let bufs = self.env.buffer_vty().clone();
                         nest_value_thunk(
@@ -8955,7 +8942,6 @@ impl<'a> Lowerer<'a> {
         &mut self,
         instance: usize,
         n_buf_args: usize,
-        n_out: usize,
     ) -> Result<(usize, usize), CompileError> {
         let saved_blocks = std::mem::take(&mut self.value_blocks);
         let saved_cur = self.cur_value_block;
@@ -8964,12 +8950,10 @@ impl<'a> Lowerer<'a> {
         let saved_locals = std::mem::take(&mut self.value_locals);
         let saved_captures = std::mem::take(&mut self.fragment_captures);
 
-        // Fragment-local registers: Buffer args at 0..n_buf_args; the output(s)
-        // follow.
+        // Fragment-local registers: the Buffer args at 0..n_buf_args, then the
+        // ONE result. A foreign call produces a single value, so there is no
+        // output-COUNT to honour here.
         let fst = n_buf_args;
-        for _ in 1..n_out {
-            self.fresh_value_reg();
-        }
         self.emit_value(ValueInstr::ValueCallForeign {
             dst: fst,
             srcs: (0..n_buf_args).collect(),
@@ -8978,11 +8962,11 @@ impl<'a> Lowerer<'a> {
         let frag = FragmentIr {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
-            num_value_regs: fst + n_out,
-            output_value_regs: (0..n_out).map(|i| fst + i).collect(),
+            num_value_regs: fst + 1,
+            output_value_regs: vec![fst],
             num_capture_cells: 0,
             sig: FuncSig {
-                value_ins: { n_buf_args },
+                value_ins: n_buf_args,
             },
         };
         let fid = self.intern_fragment(frag) as usize;
