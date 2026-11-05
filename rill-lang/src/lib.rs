@@ -16,8 +16,6 @@
 #![warn(missing_docs)]
 
 pub mod arena;
-/// The signal-arrow core: combinators as arrow laws over [`arrow::ArrowTy`].
-pub mod arrow;
 pub mod ast;
 pub mod backend;
 /// Element-wise in-place buffer math as scalar loops (LLVM auto-vectorizes).
