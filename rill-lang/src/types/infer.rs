@@ -7861,6 +7861,9 @@ fn infer_constrained_apply(
         if ctx.locals.contains_key(rname) {
             continue;
         }
+        // The λ-HEAD is the right question here: this arm warns about a bare
+        // named reference whose PARAMETERS are unknown, which is a definition
+        // with written λs and no signature.
         let unresolved_thunk = ctx.decls.get(rname).is_some_and(|s| s.lam_count > 0);
         if !unresolved_thunk {
             continue;
@@ -10401,7 +10404,7 @@ fn infer_apply_impl_inner(
                 // the scheme's own arrow spine, flattened.
                 let arity = match &ref_scheme.ty.vty {
                     ValueTy::Thunk(..) => flatten_thunk(&ref_scheme.ty.vty).0.len(),
-                    _ => ref_scheme.lam_count,
+                    _ => crate::types::ty::arrow_arity(&ref_scheme.ty.vty),
                 };
                 let ty = ctx.instantiate(&ref_scheme);
                 // A named definition applied to its full argument list: the
@@ -10438,14 +10441,15 @@ fn infer_apply_impl_inner(
                 return Ok(ArrowTy::value(applied));
             }
         }
-        if args.len() != scheme.lam_count {
+        let scheme_arity = crate::types::ty::arrow_arity(&scheme.ty.vty);
+        if args.len() != scheme_arity {
             // Partial application of a named definition (`add5 = add2 5.0` where
             // `add2` takes two λ-params): the remaining λ-params become the
             // value arguments of a first-class function value. The applied args
             // must be value scalars, unified against Double (v1 λ-params are
             // Double-typed).
-            if args.len() < scheme.lam_count {
-                let remaining = scheme.lam_count - args.len();
+            if args.len() < scheme_arity {
+                let remaining = scheme_arity - args.len();
                 for a in args {
                     let vt = infer_const_value(ctx, a)?;
                     unify_value(&vt, &ValueTy::Double, &mut ctx.subst, a.span())?;
@@ -10462,7 +10466,7 @@ fn infer_apply_impl_inner(
                 msg: format!(
                     "`{name}` expects {} argument(s), got {}: the surplus argument \
                      meets the result type, which is not a function",
-                    scheme.lam_count,
+                    scheme_arity,
                     args.len()
                 ),
                 span,
@@ -10476,7 +10480,7 @@ fn infer_apply_impl_inner(
         // rebuilt from after inference, so the two cannot disagree.
         check_def_call_args(ctx, name, args, &ty.vty)?;
         return Ok(ArrowTy::value(
-            applied_result(&ty.vty, scheme.lam_count).unwrap_or_else(|| ty.vty.clone()),
+            applied_result(&ty.vty, scheme_arity).unwrap_or_else(|| ty.vty.clone()),
         ));
     }
     // Fallback: builtin reference (abs, sin, +, etc.) applied to arguments.

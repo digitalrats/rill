@@ -239,6 +239,24 @@ pub type ArrowTy = Ty;
 /// Back-compat alias: every channel is a value type.
 pub type Block = ValueTy;
 
+/// How many arguments a function TYPE takes: the number of leading arrows in
+/// the nest. `Double -> Double -> Int` is 2; a non-function is 0.
+///
+/// This is THE arity of a call site (Haskell 2010 §4.3.3: application consumes
+/// one arrow), and it is a property of the TYPE. A definition's λ-count is a
+/// different question (how many λs its head binds) and is never a substitute —
+/// measured on GHC 9.10.3, `f :: Double -> (Double -> Double); f x = \y -> x + y`
+/// has ONE λ in its head, TWO arrows in its type, and `f 1.0 2.0` is legal.
+pub fn arrow_arity(t: &ValueTy) -> usize {
+    let mut n = 0;
+    let mut cur = t;
+    while let ValueTy::Thunk(_, ret) = cur {
+        n += 1;
+        cur = ret.as_ref();
+    }
+    n
+}
+
 /// A polymorphic type scheme `∀ vars. C vars => ty`.
 ///
 /// `lam_count` is the number of λ-parameters for this definition (user-defined
