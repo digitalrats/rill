@@ -48,3 +48,22 @@ fn arrow_arity_counts_the_nest() {
         "a flat two-argument signature takes two arguments"
     );
 }
+
+#[test]
+fn a_surplus_argument_may_instantiate_an_unknown_result_as_a_function() {
+    // Measured on GHC 9.10.3: ACCEPTED, because `a := b -> b`.
+    // `f x = x` has type `a -> a`; applying it to TWO function arguments is
+    // legal and the surplus instantiates the result variable at an arrow.
+    // A concrete non-function result still refuses the surplus (the other
+    // two tests).
+    for src in [
+        "f x = x; main = f (\\y -> y) (\\z -> z)",
+        "f :: a -> a; f x = x; main = f (\\y -> y) (\\z -> z)",
+        "ap g = g; main = ap (\\x -> x) (\\y -> y)",
+    ] {
+        assert!(
+            compile_eval::<f32, 256>(src, "main", Mode::Strict).is_ok(),
+            "the result is an unresolved variable, so the surplus may make it a function: {src}"
+        );
+    }
+}

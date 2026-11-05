@@ -1086,24 +1086,52 @@ fn nest_thunk(arg_tys: &[ValueTy], ret_ty: ValueTy) -> ValueTy {
     ty
 }
 
-/// Consume `n` leading λ-captures from a definition's value type: for a
-/// `Thunk(captures, result)` with `n` applied parameters, the remaining value
-/// type is the result (or a `Thunk` over the leftover captures). A non-`Thunk`
-/// (a plain value) is returned unchanged. Nested curried chains are flattened
-/// first, so `applied_result(Thunk([a], [Thunk([b], [r])]), 2)` is `r`.
-/// Returns `None` when MORE arguments are applied than the type has — the
-/// SURPLUS is then not a function type, and the caller reports the mismatch.
-/// Swallowing the surplus here would silently accept `f 1.0 2.0 3.0`.
-fn applied_result(vty: &ValueTy, n: usize) -> Option<ValueTy> {
-    let (args, ret) = crate::types::ty::flatten_thunk(vty);
-    if n > args.len() {
-        return None;
+/// Consume `n` application steps from a function type.
+///
+/// Haskell 2010 §4.3.3 applies ONE argument at a time, so this walks the type n
+/// times:
+///
+/// * a `Thunk(a, r)` consumes the argument and continues at `r`;
+/// * a `Var` instantiates at a fresh nest of the REMAINING arity (GHC's
+///   `t0 := (t1 -> t2)`), which is what makes `f x = x; f (\y -> y) (\z -> z)`
+///   legal — measured ACCEPTED on GHC 9.10.3;
+/// * a CONCRETE non-function with arguments left is the mismatch, and `None`
+///   lets the caller report it (`f x y = x + y; f 1.0 2.0 3.0` is "No instance
+///   for Num (t0 -> Double)").
+fn applied_result(ctx: &mut Ctx, vty: &ValueTy, n: usize) -> Option<ValueTy> {
+    let mut cur = vty.clone();
+    for step in 0..n {
+        match crate::types::ty::flatten_thunk(&cur) {
+            (_args, ValueTy::Var(_) | ValueTy::TyConVar(_)) => {
+                // The result is not known yet: it becomes a fresh nest over the
+                // arguments that are still to come.
+                let remaining = n - step;
+                let args: Vec<ValueTy> = (0..remaining).map(|_| ctx.fresh_vty()).collect();
+                let ret = ctx.fresh_vty();
+                let wanted = nest_thunk(&args, ret.clone());
+                if unify_value(&cur, &wanted, &mut ctx.subst, Span::new(0, 0)).is_err() {
+                    return None;
+                }
+                return Some(ret);
+            }
+            (args, ret) => {
+                if args.is_empty() {
+                    // A concrete non-function with an argument still to apply.
+                    return None;
+                }
+                if step + 1 == n {
+                    let rest: Vec<ValueTy> = args[1..].iter().map(|a| (*a).clone()).collect();
+                    return Some(if rest.is_empty() {
+                        ret.clone()
+                    } else {
+                        nest_thunk(&rest, ret.clone())
+                    });
+                }
+                cur = ValueTy::thunk(args[0].clone(), ret.clone());
+            }
+        }
     }
-    if n == args.len() {
-        return Some(ret.clone());
-    }
-    let rest: Vec<ValueTy> = args[n..].iter().map(|a| (*a).clone()).collect();
-    Some(nest_thunk(&rest, ret.clone()))
+    Some(cur)
 }
 
 /// Names of sum types that declare a constructor with the given name.
@@ -10409,7 +10437,7 @@ fn infer_apply_impl_inner(
                 // because arity > 1 is sugar for a curried nest and an extra
                 // argument can only be a wrong TYPE.
                 let what = format!("`{name}` references `{ref_name}`, which");
-                let applied = match applied_result(&ty.vty, args.len()) {
+                let applied = match applied_result(ctx, &ty.vty, args.len()) {
                     Some(t) => t,
                     None => {
                         // A SURPLUS argument meets the RESULT, which is not a
@@ -10469,7 +10497,7 @@ fn infer_apply_impl_inner(
         // rebuilt from after inference, so the two cannot disagree.
         check_def_call_args(ctx, name, args, &ty.vty)?;
         return Ok(ArrowTy::value(
-            applied_result(&ty.vty, scheme_arity).unwrap_or_else(|| ty.vty.clone()),
+            applied_result(ctx, &ty.vty, scheme_arity).unwrap_or_else(|| ty.vty.clone()),
         ));
     }
     // Fallback: builtin reference (abs, sin, +, etc.) applied to arguments.
