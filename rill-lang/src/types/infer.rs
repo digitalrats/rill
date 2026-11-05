@@ -10779,7 +10779,7 @@ fn infer_collection_call(
     // A `Func([], _)` is an unknown signature (a bare named function ref whose
     // arity resolves at runtime dispatch), so it is allowed; a lambda literal's
     // structural signature must match the expected arity exactly — a wrong-arity
-    // closure would otherwise pass `value_ins` to the pre-sized call scratch and
+    // closure would otherwise pass extra arguments to the pre-sized call scratch and
     // panic the runtime path.
     let expect_closure = |ctx: &mut Ctx, want: usize, what: &str| -> Result<(), CompileError> {
         let ft = arg_vty(ctx, 0)?;

@@ -4575,7 +4575,7 @@ impl<'a> Lowerer<'a> {
                 // `callee` and `arg`). Compiling an n-parameter lambda as one
                 // n-ary fragment therefore materialized an arity the runtime does
                 // not have — measured: `f x y` produced fragments with
-                // `value_ins = 2`.
+                // two fragments, one argument each.
                 //
                 // Rewriting the NODE (not the fragment constructor) keeps every
                 // existing one-argument path intact: the outer lambda is compiled
@@ -8812,7 +8812,7 @@ impl<'a> Lowerer<'a> {
         // (`apply_callable`), so `split_curried_params` — which GLUES the nest
         // back into an n-parameter list — was materializing an arity the runtime
         // does not have. Measured: `f x y` and even a one-argument constructor in
-        // value position (`map Just xs`) produced fragments with `value_ins = 2`.
+        // value position (`map Just xs`) produced TWO-argument fragments.
         //
         // A constructor IS legitimately multi-ary as a VALUE (`Pair` takes two),
         // but that arity is CURRIED at this level too: `Pair a b` is
@@ -11039,7 +11039,7 @@ fn lower_program(
     // Fragments allocate too: each fragment's own instructions allocate at most
     // one slot per alloc-producing instruction, each fragment call binds
     // `num_capture_cells` temp-frame cells (one independent copy per env field),
-    // copies its `value_ins` argument values into the scratch slice, and copies
+    // copies its argument values into the scratch slice, and copies
     // its `output_value_regs` results out. The per-fragment totals are summed
     // conservatively — an upper bound on any single call path (fragments may
     // nest, but the sum over all fragments bounds the deepest nesting as well).

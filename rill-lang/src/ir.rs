@@ -1168,11 +1168,10 @@ pub struct FragmentIr {
 
 /// A named function value: reference to a lowering-time definition.
 ///
-/// The arity is NOT repeated here: it lives in the fragment's
-/// [`FuncSig::value_ins`], which is the only place a frame size belongs. This
-/// struct carried a second `arity` field that nothing read — measured, every
-/// construction site of `Ir::value_funcs` is `Vec::new()` and there is no
-/// `.push` anywhere in the crate.
+/// An arity is NOT recorded here at all: a dispatch applies ONE argument, and a
+/// caller's argument list is the only count. This struct carried an `arity`
+/// field that nothing read — measured, every construction site of
+/// `Ir::value_funcs` is `Vec::new()` and there is no `.push` anywhere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueFunc {
     /// Definition name.

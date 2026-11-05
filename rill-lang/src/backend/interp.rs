@@ -2430,7 +2430,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // env record that concatenates the callable's captured env fields
             // with the (unforced) argument refs. The application does not run —
             // `run_call` splits the env into captures + args by the fragment's
-            // `value_ins` when the thunk is forced.
+            // `num_capture_cells` when the thunk is forced.
             let Some(cr) = world
                 .value_regs
                 .get(*closure_slot + base)
@@ -2501,10 +2501,10 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 let Some(r) = world.value_regs.get(a + base).copied().flatten() else {
                     // An argument register with no value means the application
                     // itself has no value. It must NOT be skipped: the env
-                    // record's split into captures and arguments is `len -
-                    // value_ins` (see `run_call`), so a shorter record moves the
-                    // boundary and the callee reads a capture as an argument (or
-                    // faults). The measured case was a `Value::Bottom` payload
+                    // record's split into captures and arguments uses the
+                    // fragment's capture count (see `run_call`), so a shorter
+                    // record moves the boundary and the callee reads a capture as
+                    // an argument (or faults). The measured case was a `Value::Bottom` payload
                     // reaching a projection (`Ratio`'s zero denominator):
                     // dropping its field built an env of 0 fields for a fragment
                     // taking 1, and the split silently lost the argument.
@@ -5470,8 +5470,8 @@ fn call_closure_args<T: Transcendental, const BUF: usize>(
 ///
 /// An eager call passes the caller's value-register indices
 /// ([`ArgsSource::Registers`]); a lazy thunk carries no stored argument
-/// registers — its env record IS the captured frame, and the LAST
-/// `frag.sig.value_ins` fields of that record are the function's arguments
+/// registers — its env record IS the captured frame, and the fields past the
+/// fragment's `num_capture_cells` are the function's arguments
 /// ([`ArgsSource::EnvTail`]).
 #[derive(Clone, Copy)]
 enum ArgsSource<'a> {
@@ -5480,8 +5480,8 @@ enum ArgsSource<'a> {
     /// `base + regs[i]` — the raw instruction args are fragment-local and must
     /// not be read as absolute registers.
     Registers { regs: &'a [usize], base: usize },
-    /// Value args come from the env-record tail split by the fragment's
-    /// `value_ins` (lazy thunk).
+    /// Value args come from the env-record tail past the fragment's capture
+    /// count (lazy thunk).
     EnvTail,
 }
 
@@ -8543,7 +8543,7 @@ mod lazy_track_tests {
 
     /// The shared thunk-body fragment: computes `ValueConstInt { value: 7 }`.
     /// A thunk body is a closure with no argument registers — the env IS the
-    /// captured frame (`value_ins == 0`, one value out).
+    /// captured frame (no captures, one value out).
     fn const7_fragment() -> Arc<FragmentIr> {
         Arc::new(FragmentIr {
             value_blocks: vec![ValueBlock {
