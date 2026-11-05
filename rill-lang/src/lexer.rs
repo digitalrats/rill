@@ -132,6 +132,10 @@ pub enum Tok {
     Le,
     /// `>=`
     Ge,
+    /// `>>=` — Monad bind, `infixl 1` (Haskell 2010 §4.4.2).
+    Bind,
+    /// `>>` — Monad sequence, `infixl 1` (Haskell 2010 §4.4.2).
+    Then,
     /// `&&`
     AndAnd,
     /// `||`
@@ -568,10 +572,22 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             });
             continue;
         }
-        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+        // LONGEST MATCH FIRST: `>>=` before `>>` before `>=` before `>`. A
+        // shorter operator tested first would consume a prefix and leave the
+        // rest for the next iteration — `>` then `>` then `=` is three tokens
+        // that never form `>>=`, and a rule that consumes nothing loops.
+        if c == b'>' && i + 2 < bytes.len() && bytes[i + 1] == b'>' && bytes[i + 2] == b'=' {
+            i += 3;
+            out.push(Token {
+                tok: Tok::Bind,
+                span: Span::new(start, i),
+            });
+            continue;
+        }
+        if c == b'>' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
             i += 2;
             out.push(Token {
-                tok: Tok::Le,
+                tok: Tok::Then,
                 span: Span::new(start, i),
             });
             continue;
@@ -580,6 +596,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             i += 2;
             out.push(Token {
                 tok: Tok::Ge,
+                span: Span::new(start, i),
+            });
+            continue;
+        }
+        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+            i += 2;
+            out.push(Token {
+                tok: Tok::Le,
                 span: Span::new(start, i),
             });
             continue;

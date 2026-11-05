@@ -27,6 +27,10 @@ enum InfixOp {
     CmpGt,
     CmpLe,
     CmpGe,
+    /// `>>=` — the `Monad` bind method (Haskell 2010 §4.4.2, `infixl 1`).
+    Bind,
+    /// `>>` — the `Monad` sequence method (`infixl 1`).
+    Then,
     LogicAnd,
     LogicOr,
     /// `!` — infix array access (`a ! i` ≡ `(!) a i`, GHC's `Ix` accessor).
@@ -67,6 +71,12 @@ impl InfixOp {
             InfixOp::Index => "!",
             InfixOp::AppendList => "++",
             InfixOp::AppendSemigroup => "<>",
+            InfixOp::Bind => "bind",
+            // `>>` has NO class method: Haskell 2010's `Monad` declares only
+            // `>>=` and `return`, and `>>` is a FUNCTION defaulting to
+            // `m >> k = m >>= \_ -> k`. So `a >> b` desugars to `bind a (\_ ->
+            // b)` — the same shape `do { a; b }` produces.
+            InfixOp::Then => "bind",
             InfixOp::LogicAnd => "&&",
             InfixOp::LogicOr => "||",
             InfixOp::Backtick => return None,
@@ -132,6 +142,12 @@ struct Parser<'a> {
 /// before.
 fn infix_binding_power(t: &Tok) -> Option<(InfixOp, u8, u8)> {
     Some(match t {
+        // `>>=` and `>>` — `infixl 1` (Haskell 2010 §4.4.2): the loosest
+        // operators in the language, left-associative. `do` desugars to `>>=`
+        // chains, so the sugar and the written operator MUST be the same
+        // application.
+        Tok::Bind => (InfixOp::Bind, 0, 1),
+        Tok::Then => (InfixOp::Then, 0, 1),
         // `||` — `infixr 2`.
         Tok::OrOr => (InfixOp::LogicOr, 1, 1),
         // `&&` — `infixr 3`.
@@ -215,6 +231,8 @@ fn infix_op_from_name(name: &str) -> Option<InfixOp> {
         ">" => InfixOp::CmpGt,
         "<=" => InfixOp::CmpLe,
         ">=" => InfixOp::CmpGe,
+        ">>=" => InfixOp::Bind,
+        ">>" => InfixOp::Then,
         "&&" => InfixOp::LogicAnd,
         "||" => InfixOp::LogicOr,
         ":" => InfixOp::Cons,
@@ -725,7 +743,18 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let (name, name_span) = self.expect_ident()?;
+        let (name, name_span) = if self.peek().tok == Tok::Wire {
+            // `_` is a WILDCARD pattern (Haskell 2010 §3.17), legal wherever a
+            // pattern is: `\_ -> e` and `f _ = e` bind nothing. `_` is a
+            // reserved identifier, never a usable name, so it needs no fresh
+            // spelling here — `Param { name: "_" }` already means "binds
+            // nothing" to every consumer (the fragment skips it, `reduce`
+            // refuses to substitute into it).
+            let t = self.bump();
+            ("_".to_string(), t.span)
+        } else {
+            self.expect_ident()?
+        };
         let span = match bang_span {
             Some(s) => s.merge(name_span),
             None => name_span,
