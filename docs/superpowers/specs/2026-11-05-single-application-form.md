@@ -86,3 +86,48 @@ how the call is spelled.
   is only typed at the call site.
 
 After the merge these are applied once, where they belong.
+
+## Outcome (measured)
+
+The merge is done (`60ba3aa`). Gate: **1375 passed, 0 failed, 0 compile
+errors**; zero new failing test names against HEAD, and two HEAD failures
+(`complete_fibs_zipwith_infinite`,
+`a_repeated_operand_survives_the_primitive_conversion`) now pass.
+
+Deleted with the second representation:
+
+| Gone | Why it existed |
+|---|---|
+| `Expr::ApplyExpr` | the second application node |
+| `Lowerer::lower`, `lower_ref` | the block lowering track |
+| `caf_cache`, `caf_lifting`, `locals` fields | read only by that track |
+| `Ir::num_outputs`, `StateLayout::num_outputs` | zero readers; a program yields an `IO t` action, not a value |
+
+## The runtime stays STRICTLY unary
+
+`apply_callable` takes exactly one argument, and a fragment binds exactly one
+parameter. This is a constraint, not an accident to be optimized away:
+
+- `run_call` CAN bind several arguments (`ArgsSource::Registers { regs }`), and
+  `ValueCallFunc`/`ValueCallForeign` carry a `Vec` of them. Those are the FFI
+  and batch shapes at the WORLD BOUNDARY.
+- FFI is a boundary, not a reason to change the execution model: the adapter
+  converts at the edge, and the core stays one-argument.
+
+So `curry_thunk`, `nest_value_thunk`, and `emit_call`'s one-argument loop are
+NOT workarounds for an incomplete `apply_callable` — they are the model. The
+tempting refactor (make `apply_callable` take `&[ArenaRef]` and delete the
+currying) was considered and rejected on this ground.
+
+## Follow-ups this opened
+
+- `ValueBuffer*` instructions (`ValueBufferUn`, `ValueBufferBin`,
+  `ValueBufferFill`, `ValueBufferMove`, `ValueBufferParamRead`,
+  `ValueBufferStateRead`, `ValueBufferStateWrite`) duplicate `ValueUn`/
+  `ValueAdd`/etc. and differ only in operand KIND. If an instruction is
+  supposed to dispatch on its operand, they are redundant; that is the next
+  same-class duplicate to examine.
+- `result_reg` and `num_value_regs` are derivable from the block layout in
+  every program measured so far (`result_reg == num_value_regs - 1`, 11/11
+  cases) but the invariant is an implementation property, not a type
+  guarantee — so the fields stay until a construction makes it unrepresentable.
