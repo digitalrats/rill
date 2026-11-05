@@ -190,6 +190,29 @@ take/put pair stays symmetric (the invariant
 defect today because no dictionary is cloned on the execution path yet (stage 3
 introduces that); it becomes one when dictionaries are constructed at seat.
 
+## `Thunk` is a binary arrow (2026-11-05) — CLOSED
+
+`ValueTy::Thunk` is `Thunk(Box<ValueTy>, Box<ValueTy>)` — exactly `* -> *`, one
+argument and one result. It previously carried a vector pair, which let ONE
+variant mean an arrow, a flat n-ary function, a constant and "not known yet".
+The change deleted: the single flat construction site, three `flatten_thunk`
+copies (now one, public, in `types/ty.rs`), `is_curried_thunk` (unreachable in
+the binary form), `is_unknown_thunk` and `ValueTy::const_ty` (both dead), and the
+call-arity reads of `Scheme::lam_count` (which stays as a λ-HEAD count, its only
+legitimate meaning). Design note and measurements:
+`docs/superpowers/specs/2026-11-05-thunk-as-binary-arrow.md`; plan:
+`docs/superpowers/plans/2026-11-05-thunk-as-binary-arrow.md`.
+
+Two behaviours this change FIXED, both measured against GHC 9.10.3:
+
+- `f :: Double -> (Double -> Double); f x = \y -> x + y; f 1.0 2.0` was rejected
+  ("expects 1 argument(s), got 2") because a λ-head count was read as the call's
+  arity; GHC accepts it.
+- a closure's result type inside `map`/`concat_map` was "unknown"
+  (`Thunk(elem, vec![])`), which now has no spelling; the replacement is a free
+  variable, and the difference is observable — writing `Unit` there instead
+  rejected every element-returning closure reached from `(!)` inside `ixmap`.
+
 ## Open defects found while narrowing `Thunk` (2026-11-05)
 
 ### `FuncSig::value_ins` outlived the multi-arity architecture
@@ -236,7 +259,12 @@ field is the argument, if any" at a boolean.
 **Owner: the IR value track. Reproduction: `f x y z = x + y + z; f 1.0 2.0 3.0`
 → `Ir::fragments[0].sig.value_ins == 1`; `sine 440.0 0.5 0.0` → `== 0`.**
 
-### `is_unknown_thunk` and the `Thunk([], [])` it looks for are both dead
+### `is_unknown_thunk` and the `Thunk([], [])` it looks for are both dead — CLOSED
+
+Removed with the binary-`Thunk` change: the empty-argument form is inexpressible
+in `Thunk(Box, Box)`, "not known yet" is `ValueTy::Var`, and `ValueTy::const_ty`
+(measured: zero callers) was deleted with it. The detail below is the original
+finding.
 
 `infer.rs:10688` defines `is_unknown_thunk` as "the empty `Thunk([], [])` a bare
 named definition reference carries", and uses it at two sites. Measured: that
@@ -297,6 +325,13 @@ Measured: `f () = 1.0;` is `parse error … expected a parameter`, while
 therefore lacks the unit pattern, which is ordinary Haskell 2010 (§3.17: `()` is
 a pattern). **Owner: the parser. Reproduction: `parses("f () = 1.0;")` — the
 parameter position does not accept `()`.**
+
+### `ValueTy::Void` was the unit type — CLOSED (renamed to `Unit`)
+
+Renamed `ValueTy::Void` → `ValueTy::Unit` (23 sites). Measured on GHC 9.10.3,
+`:kind ()` is `data Unit = ()` (inhabited) while `Void` is `data Void` (empty),
+and the two are distinct types; rill has only the inhabited one, so the old name
+was wrong. The EMPTY type still does not exist — see the next entry.
 
 ### `ValueTy::Void` is the unit type, not the empty type
 
