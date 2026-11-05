@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use crate::builtin::{BlockBuiltin, BuiltinFactoryKind, MultichannelBlockBuiltin};
 use rill_core::buffer::FixedBuffer;
 use rill_core::math::Transcendental;
-use rill_core::memory::BufferAllocator;
+use rill_core::memory::PagePool;
 use rill_core::traits::{Algorithm, ParamValue, ProcessError};
 
 use crate::arena::{Arena, BufferPool, Value};
@@ -441,26 +441,23 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // The world's parameter store owns the rate: a caller pre-seeds
         // `params.sample_rate` before seating (there is no rate argument).
         let sample_rate = self.params.sample_rate;
-        // ONE region allocator per world: the sample-buffer table. The `@`
-        // delay path that used to carve a SECOND one was dead — its IR
-        // instructions (`ValueBufferDelayRead`/`Write`) had no emitter and
-        // `delay_lens` was written by nobody — so it is removed rather than
-        // carried as a second allocation front.
-        let (page_pool, mut allocator) = self.alloc_page_budget(ir);
+        // The buffer pool is a view over the world's page source, and it starts
+        // EMPTY: a page is taken by the constructor that builds a buffer. It is
+        // installed before the factories run because a factory may want a page
+        // of its own; a failed seat then leaves an empty pool, not a broken one.
+        self.page_pool = self.alloc_page_budget(ir);
         // Build every built-in before committing anything, so a failed seat
         // leaves the previous seat's state intact. The world's `ffi` registry is
-        // the only factory surface; a name-based resource binding is rejected on
-        // the source path (`compile`), and the tape path resolves by index.
+        // the only factory surface.
         let mut builtins = Vec::with_capacity(ir.builtins.len());
         for bi in &ir.builtins {
             builtins.push(build_builtin(
                 bi,
                 self.config.ffi.as_ref(),
                 sample_rate,
-                Some(&mut allocator),
+                Some(&mut self.page_pool),
             )?);
         }
-        self.page_pool = page_pool;
         self.builtins = builtins;
         self.fill_layout(ir)?;
         Ok(())
@@ -694,25 +691,16 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         crate::kernels::missing_kernels_in(&self.dict_descs)
     }
 
-    /// Carve the program-level buffer table out of a fresh region allocator:
-    /// one `BUF`-length `RegionHandle<T>` per `Ir::num_buffers` (each
-    /// `Value::Buffer` index). Chunk capacity is `BUF` rounded up to a power of
-    /// two, so every handle fits within a single chunk (non-spanning). Memory
-    /// is static with program lifetime (SP-4 Tier-1); a tick never touches the
-    /// allocator.
-    fn alloc_page_budget(&self, ir: &Ir) -> (rill_core::memory::PagePool<T>, BufferAllocator<T>) {
-        let n = ir.num_buffers;
-        let chunk_cap = BUF.max(1).next_power_of_two();
-        // Even a zero-buffer program needs a LIVE allocator: a seat-time FFI
-        // factory carves from it.
-        let allocator = BufferAllocator::new(n.saturating_mul(BUF).max(1), chunk_cap, T::ZERO);
-        // NO eager carve. A page is taken by the CONSTRUCTOR that builds a
-        // buffer (`take_buffer_page`), so a program that never builds one owns
-        // no pages — measured: `1.0 + 2.0` carved 13 pages when the count was
-        // the register count. `num_buffers` is only the build-time page BUDGET
-        // that sizes the FFI allocator above.
-        let pool = rill_core::memory::PagePool::new(std::rc::Rc::clone(&self.pages), BUF);
-        (pool, allocator)
+    /// The buffer pool for this seat: a view over the world's page source.
+    ///
+    /// Deliberately EMPTY. A page is taken by the constructor that builds a
+    /// buffer, so `Ir::num_buffers` sizes nothing here — it is only the
+    /// build-time page BUDGET the design records.
+    fn alloc_page_budget(&self, _ir: &Ir) -> PagePool<T> {
+        // A buffer page is taken by the CONSTRUCTOR that builds the buffer, so
+        // seating pre-carves nothing. The pool shares the world's ONE page
+        // source, which is also what the arena carves from.
+        PagePool::new(std::rc::Rc::clone(&self.pages), BUF)
     }
 }
 
@@ -831,25 +819,19 @@ fn build_builtin<T: Transcendental>(
     bi: &BuiltinInstance,
     foreign: Option<&crate::ffi::ForeignRegistry<T>>,
     sample_rate: f32,
-    allocator: Option<&mut BufferAllocator<T>>,
+    pool: Option<&mut PagePool<T>>,
 ) -> Result<BuiltinInst<T>, CompileError> {
     let kind = foreign.and_then(|f| f.kind(&bi.name));
     match kind {
         Some(BuiltinFactoryKind::MultichannelBlock) => {
             let mut b: Box<dyn MultichannelBlockBuiltin<T>> = if let Some(ffi) = foreign {
-                ffi.build_multichannel_block(
-                    &bi.name,
-                    bi.signal_ins,
-                    &bi.params,
-                    sample_rate,
-                    allocator,
-                )
-                .ok_or_else(|| {
-                    CompileError::Unsupported(format!(
-                        "foreign built-in '{}' is not registered",
-                        bi.name
-                    ))
-                })?
+                ffi.build_multichannel_block(&bi.name, bi.signal_ins, &bi.params, sample_rate, pool)
+                    .ok_or_else(|| {
+                        CompileError::Unsupported(format!(
+                            "foreign built-in '{}' is not registered",
+                            bi.name
+                        ))
+                    })?
             } else {
                 return Err(CompileError::Unsupported(format!(
                     "unknown built-in '{}'",
@@ -861,7 +843,7 @@ fn build_builtin<T: Transcendental>(
         }
         Some(BuiltinFactoryKind::Block) | None => {
             let mut b: Box<dyn BlockBuiltin<T>> = if let Some(ffi) = foreign {
-                ffi.build_block(&bi.name, &bi.params, sample_rate, allocator)
+                ffi.build_block(&bi.name, &bi.params, sample_rate, pool)
                     .ok_or_else(|| {
                         CompileError::Unsupported(format!(
                             "foreign built-in '{}' is not registered",

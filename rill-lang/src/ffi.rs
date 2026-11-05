@@ -18,18 +18,12 @@ use std::collections::HashMap;
 
 use crate::builtin::{BlockBuiltin, BuiltinFactoryKind, MultichannelBlockBuiltin};
 use rill_core::math::Transcendental;
-use rill_core::memory::BufferAllocator;
+use rill_core::memory::PagePool;
 
-type BlockFactory<T> = Box<
-    dyn Fn(&[f64], f32, Option<&mut BufferAllocator<T>>) -> Box<dyn BlockBuiltin<T>> + Send + Sync,
->;
+type BlockFactory<T> =
+    Box<dyn Fn(&[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn BlockBuiltin<T>> + Send + Sync>;
 type MultichannelBlockFactory<T> = Box<
-    dyn Fn(
-            usize,
-            &[f64],
-            f32,
-            Option<&mut BufferAllocator<T>>,
-        ) -> Box<dyn MultichannelBlockBuiltin<T>>
+    dyn Fn(usize, &[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn MultichannelBlockBuiltin<T>>
         + Send
         + Sync,
 >;
@@ -61,7 +55,7 @@ impl<T: Transcendental> ForeignRegistry<T> {
     pub fn register_block(
         &mut self,
         name: impl Into<String>,
-        factory: impl Fn(&[f64], f32, Option<&mut BufferAllocator<T>>) -> Box<dyn BlockBuiltin<T>>
+        factory: impl Fn(&[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn BlockBuiltin<T>>
             + Send
             + Sync
             + 'static,
@@ -74,12 +68,7 @@ impl<T: Transcendental> ForeignRegistry<T> {
     pub fn register_multichannel_block(
         &mut self,
         name: impl Into<String>,
-        factory: impl Fn(
-                usize,
-                &[f64],
-                f32,
-                Option<&mut BufferAllocator<T>>,
-            ) -> Box<dyn MultichannelBlockBuiltin<T>>
+        factory: impl Fn(usize, &[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn MultichannelBlockBuiltin<T>>
             + Send
             + Sync
             + 'static,
@@ -94,7 +83,7 @@ impl<T: Transcendental> ForeignRegistry<T> {
         name: &str,
         params: &[f64],
         sample_rate: f32,
-        allocator: Option<&mut BufferAllocator<T>>,
+        allocator: Option<&mut PagePool<T>>,
     ) -> Option<Box<dyn BlockBuiltin<T>>> {
         match self.entries.get(name)? {
             Factory::Block(f) => Some(f(params, sample_rate, allocator)),
@@ -109,7 +98,7 @@ impl<T: Transcendental> ForeignRegistry<T> {
         signal_ins: usize,
         params: &[f64],
         sample_rate: f32,
-        allocator: Option<&mut BufferAllocator<T>>,
+        allocator: Option<&mut PagePool<T>>,
     ) -> Option<Box<dyn MultichannelBlockBuiltin<T>>> {
         match self.entries.get(name)? {
             Factory::MultichannelBlock(f) => Some(f(signal_ins, params, sample_rate, allocator)),
