@@ -7435,11 +7435,11 @@ fn memoize_bottom<T: Transcendental, const BUF: usize>(
 
 /// Execute a whole-buffer foreign built-in over `Value::Buffer` operands.
 ///
-/// B3-2: the value-track `ValueCallForeign` arm. Reads each `srcs` value
-/// register's `Value::Buffer` handle, calls `Algorithm::process`/
-/// `MultichannelAlgorithm::process` over the handles' `RegionHandle` slices
-/// (no copy at the FFI boundary), and writes the output buffer(s) into
-/// `dst..dst+n_out` (+ the `Value::Buffer` markers).
+/// B3-2: the value-track `ValueCallForeign` arm. UNBOXES every `srcs` value into
+/// samples (a buffer's own page, or a scalar broadcast), calls
+/// `Algorithm::process`, and BOXES the single result into `dst` as one arena
+/// value. The algorithm keeps its plain-slice API: everything about how a value
+/// becomes samples lives on this side of the call.
 fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,

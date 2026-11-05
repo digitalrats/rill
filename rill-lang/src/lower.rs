@@ -8938,7 +8938,7 @@ impl<'a> Lowerer<'a> {
     fn build_ffi_arrow(
         &mut self,
         instance: usize,
-        n_buf_args: usize,
+        operands: usize,
     ) -> Result<(usize, usize), CompileError> {
         let saved_blocks = std::mem::take(&mut self.value_blocks);
         let saved_cur = self.cur_value_block;
@@ -8947,13 +8947,13 @@ impl<'a> Lowerer<'a> {
         let saved_locals = std::mem::take(&mut self.value_locals);
         let saved_captures = std::mem::take(&mut self.fragment_captures);
 
-        // Fragment-local registers: the Buffer args at 0..n_buf_args, then the
-        // ONE result. A foreign call produces a single value, so there is no
-        // output-COUNT to honour here.
-        let fst = n_buf_args;
+        // Fragment-local registers: the operands at 0..operands, then the ONE
+        // result. An operand is an ordinary value — a Buffer, but any value the
+        // boundary can unbox — so there is no "buffer count" to honour.
+        let fst = operands;
         self.emit_value(ValueInstr::ValueCallForeign {
             dst: fst,
-            srcs: (0..n_buf_args).collect(),
+            srcs: (0..operands).collect(),
             instance,
         });
         let frag = FragmentIr {

@@ -1104,10 +1104,10 @@ pub enum ValueInstr {
         /// Source value register (holds `Value::Buffer(src)`).
         src: usize,
     },
-    /// Call a whole-buffer built-in: `srcs` input buffers → `dst` output
-    /// buffer(s) (consecutive registers for multi-output). Dispatches
-    /// `Algorithm::process`/`MultichannelAlgorithm::process` over the buffers'
-    /// `RegionHandle` slices (no copy at the FFI boundary).
+    /// Call a whole-buffer built-in: `srcs` operand registers → ONE result in
+    /// `dst`. The boundary unboxes the operands into samples, runs
+    /// `Algorithm::process`, and boxes the result as one arena value; a foreign
+    /// call therefore has no output COUNT.
     ///
     /// Scalar params are NOT value registers: constants are folded into
     /// `BuiltinInstance.params` at build (currying — the arrow's scalar args

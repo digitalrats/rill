@@ -1022,9 +1022,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// at the world's current
     /// [`params.sample_rate`](rill_core::Params::sample_rate).
     ///
-    /// `BuiltinInst::MultichannelBlock` has no `init` hook, so a
-    /// multichannel built-in keeps whatever state it was built with.
-    ///
     /// The seat already initialises every block built-in, so this is only
     /// needed to re-initialise after the host changed the rate.
     pub fn init(&mut self) {
