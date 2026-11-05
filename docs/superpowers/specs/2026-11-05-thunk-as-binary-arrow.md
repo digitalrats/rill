@@ -121,16 +121,17 @@ stored twice.
 It is NOT dead: `run_call` splits the lazy env record by it
 (`fields.len() - value_ins`) and bounds the argument copy (`take(value_ins)`).
 
-A caution about what this measurement does and does not show. `value_ins` is the
-arity of a DISPATCHED CALL (how many values a fragment frame receives). It is
-not "how many buffers an operation touches": `ValueBufferBin { dst, op, a, b }`
-is an instruction with two buffer operands, and it is how
-`sine 440.0 0.5 0.0 + sine 440.0 0.5 0.0` and
-`lerp :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double;
-lerp a b = a + b` lower — measured, both with every fragment at
-`value_ins == 0`. So "all FFI declarations take one buffer" is a fact about the
-catalog's call shapes, NOT evidence that the language has no two-buffer
-operations.
+The measurement above says what the field IS, not what it should be. `emit_call`
+(`lower.rs:1158`) decomposes a multi-argument call into nested unary dispatches,
+because `apply_callable` takes one argument; `run_call` then reads
+`value_ins` as a COUNT. So the field counts arguments while every dispatch is a
+chain of unary applications, and inside a program the count can only be `0` or
+`1`. `build_ffi_arrow` (`lower.rs:8999`) is the one writer that computes it from
+a SIGNATURE instead of a call shape, so it is where the mismatch becomes
+writeable. FFI is the symptom, not the evidence: an operation over two buffers
+exists (`lerp a b = a + b`) and lowers to `ValueBufferBin { dst, op, a, b }`, an
+instruction over two registers with every fragment at `value_ins == 0`. See the
+gap row for the full argument.
 Two neighbouring fields ARE dead:
 
 - `ValueFunc { arity: usize }` — `Ir::value_funcs` is `Vec::new()` at every one

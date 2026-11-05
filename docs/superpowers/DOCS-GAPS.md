@@ -215,68 +215,50 @@ Two behaviours this change FIXED, both measured against GHC 9.10.3:
 
 ## Open defects found while narrowing `Thunk` (2026-11-05)
 
-### `FuncSig::value_ins` outlived the multi-arity architecture
+### `FuncSig::value_ins` encodes an arity the runtime does not carry
 
-Measured: inside a program `value_ins` is ALWAYS `0` or `1` — the parser curries
-every application, so a multi-argument call never reaches lowering as one
-fragment. `f x y z; f 1.0 2.0 3.0`, `(f 1.0) 2.0 3.0` and
+The defect is a MISMATCH between two representations of arity — not anything
+about buffers, and not an argument from FFI:
+
+- `Lowerer::emit_call` (`lower.rs:1158`) takes a VECTOR of arguments and, when
+  it holds more than one, DECOMPOSES them into nested unary calls
+  (`emit_call_one` in a loop). That is the runtime's shape: `apply_callable`
+  (`interp.rs:5461`) takes exactly ONE argument.
+- `run_call` (`interp.rs:7119`) reads `frag.sig.value_ins` and copies that many
+  values into the callee's frame.
+
+So the field is a COUNT of arguments while every dispatch is a chain of unary
+applications. Measured, inside a program the count is therefore always `0` or
+`1`: `f x y z; f 1.0 2.0 3.0`, `(f 1.0) 2.0 3.0` and
 `compose f g = \x -> f (g x)` each lower to ONE fragment with
-`value_ins == 1`; a constant program has zero fragments. The only site that can
-write `>1` is `lower.rs:9001` (`n_buf_args`, the FFI arrow) — the world
-boundary, where a vector is legitimate.
+`value_ins == 1`; a constant program has zero fragments.
 
-The FFI BOUNDARY also produces `0` or `1` today: measured, each of the 24
-`foreign` declarations takes at most ONE `FixedBuffer` INPUT (`integrator` is
-the maximal shape, `FixedBuffer Double -> FixedBuffer Double`; every
-`... -> FixedBuffer Double -> FixedBuffer Double` has exactly one buffer on the
-input side). So `n_buf_args ∈ {0, 1}`.
+The mismatch is WRITEABLE at exactly one site: `build_ffi_arrow`
+(`lower.rs:8999`) sets `value_ins = n_buf_args`, i.e. it writes the FFI
+SIGNATURE's buffer count instead of the shape of the call that will dispatch the
+fragment. Today that stays `<= 1` (measured: each of the 24 `foreign`
+declarations has at most one `FixedBuffer` input), so nothing misbehaves yet —
+but the field permits a value the unary dispatch cannot honour, and that is what
+makes it a defect rather than a harmless count.
 
-That fact does NOT imply the IR cannot combine two buffers — it can, at a
-DIFFERENT level, and conflating the two is a mistake worth recording:
+FFI is therefore the SYMPTOM, not the evidence: it is merely the one writer that
+computes the number from something other than the call shape. A two-buffer
+operation does exist — `lerp :: FixedBuffer Double -> FixedBuffer Double ->
+FixedBuffer Double; lerp a b = a + b` — and it lowers to
+`ValueBufferBin { dst, op, a, b }`, an INSTRUCTION over two registers, with every
+fragment at `value_ins == 0`. That is the point: the language combines two
+buffers without ever needing an arity-2 frame, so "arities above one do not
+exist here" is a statement about DISPATCH, not about the language's operations.
 
-- `ValueBufferBin { dst, op, a, b }` is an INSTRUCTION with two buffer operands.
-  It is how `sine 440.0 0.5 0.0 + sine 440.0 0.5 0.0` and
-  `lerp :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double;
-  lerp a b = a + b` lower: measured, both produce `ValueBufferBin` with every
-  fragment at `value_ins == 0`.
-- `value_ins` is a FRAGMENT's arity, i.e. how many values a dispatched call
-  copies into the callee's frame. A binary operation on two buffers is one
-  instruction over two registers, not a two-argument call — so its "two
-  buffers" is invisible to `value_ins` by construction.
+It is NOT dead: `run_call` splits the lazy env record by it
+(`fields.len() - value_ins`) and bounds the argument copy (`take(value_ins)`).
+Making it agree with the unary dispatch (a `bool`, no count at all, or a nested
+shape emitted by `build_ffi_arrow`) is a separate change with its own
+measurement; it stays out of the type-encoding work.
 
-Consequence for this gap: `value_ins ∈ {0,1}` is a property of the CALL shape,
-not evidence that the language has no two-buffer operations. Sizing a future
-change on "all FFI has one buffer, so nothing needs arity 2" would be reasoning
-across two levels.
-
-That makes the field a REDUNDANT BIT rather than a leftover size. With the
-binary `Thunk(Box, Box)` encoding the correspondence is exact:
-
-| IR | type | meaning |
-|---|---|---|
-| `value_ins == 1` | `Thunk(a, r)` | a LEFT component exists — the value is a function |
-| `value_ins == 0` | `r` | no left component — the value is not a function |
-
-i.e. `value_ins` answers "is the type a `Thunk`", which is "does a left type
-exist". One bit, stored twice: structurally in the type, numerically in the IR.
-Measured mechanically: `sine 440.0 0.5 0.0` lowers to ONE fragment with
-`value_ins == 0` because every argument is already a capture, so the fragment's
-value is a `Buffer`, not a function.
-
-It is NOT yet DERIVABLE from the IR, because `FragmentIr` carries no type at all
-(measured: no `ty` field; `ValueTyTag` is only a conversion target,
-`Int`/`Integer`/`Double`/`Buffer`). So the count is the IR's only record of the
-bit. Removing it means giving the fragment either its type or a `bool`; replacing
-it needs an explicit FFI decision, so it is its own task, not part of the
-type-encoding change.
-
-It is NOT dead either: `run_call` (`interp.rs:7119`) uses it twice — to split a
-lazy env record into `[captures…, arguments…]` (`fields.len() - value_ins`) and
-to bound the argument copy (`take(value_ins)`); both degenerate to "the last
-field is the argument, if any" at a boolean.
-
-**Owner: the IR value track. Reproduction: `f x y z = x + y + z; f 1.0 2.0 3.0`
-→ `Ir::fragments[0].sig.value_ins == 1`; `sine 440.0 0.5 0.0` → `== 0`.**
+**Owner: the IR value track. Reproduction: `Ir::fragments[0].sig.value_ins` is
+`1` for `f x y z = x + y + z; f 1.0 2.0 3.0` and `0` for `sine 440.0 0.5 0.0`;
+`build_ffi_arrow` is the only site that writes it from a signature count.**
 
 ### `is_unknown_thunk` and the `Thunk([], [])` it looks for are both dead — CLOSED
 
