@@ -365,6 +365,8 @@ pub enum Expr {
         /// Full span of the block.
         span: Span,
     },
+    /// A primitive kernel call (a reserved `__name`), already core: only its
+    /// arguments can carry surface sugar.
     Kernel {
         /// Which kernel is applied.
         kernel: Kernel,

@@ -2683,6 +2683,17 @@ impl TypeEnv {
     /// [`Self::with_builtins`]) and user declarations share one registration
     /// path.
     pub fn register_decls(&mut self, defs: &[Def]) {
+        // A user definition SHADOWS a compiler-owned one of the same name, and
+        // the shadowing must reach THIS registry, not only the def list. A
+        // Prelude constrained definition (`gcd :: Integral a => …`) leaves its
+        // signature here; a user `gcd a b = 99` carries none, so keeping the
+        // Prelude entry made lowering read a signature off a node that has no
+        // signature and panic (`lower_constrained_apply`).
+        for def in defs {
+            if matches!(def, Def::Eval { .. }) {
+                self.constrained_defs.remove(def.name());
+            }
+        }
         // Synonyms first: an instance HEAD may name one (`type B = List;
         // instance Functor B`), and the head is keyed by the type it EXPANDS
         // to, so the alias has to be in the registry before an instance that

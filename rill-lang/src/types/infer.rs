@@ -3428,7 +3428,7 @@ fn program_has_surface_sugar(program: &Program) -> bool {
             Expr::Apply { args, .. } | Expr::ApplyExpr { args, .. } => args.iter().any(expr_has_do),
             Expr::Neg(inner, _) => expr_has_do(inner),
             Expr::Annot { expr, .. } => expr_has_do(expr),
-            Expr::Let { defs, body, .. } => defs.iter().any(|d| def_has_do(d)) || expr_has_do(body),
+            Expr::Let { defs, body, .. } => defs.iter().any(def_has_do) || expr_has_do(body),
             Expr::Record(fields, _) | Expr::MapLit(fields, _) => {
                 fields.iter().any(|(_, v)| expr_has_do(v))
             }
@@ -3462,6 +3462,18 @@ fn program_has_surface_sugar(program: &Program) -> bool {
     program.defs.iter().any(def_has_do)
 }
 
+/// Infer a program against `entry`. Built-in signatures come from the FFI
+/// catalog in the type environment (`foreign` declarations); no external
+/// signature source is needed.
+///
+/// Top-level declarations are mutually recursive: all names are visible to all
+/// bodies. `mode` is carried onto the returned [`TypedProgram`]; the
+/// strict/complete distinction gates later pipeline stages (reduce, lower).
+///
+/// The Prelude is ordinary code and is TYPED FIRST, then merged into one
+/// declaration list with the user's. Typing it first is an ORDER requirement (a
+/// user `data Pair` must not shadow the builtin record the Prelude bodies use),
+/// not a separate-namespace one.
 pub fn infer_program_with_entry(
     program: &Program,
     mode: Mode,
@@ -3511,9 +3523,13 @@ pub fn infer_program_with_entry(
     // sibling's body untypeable. Only the SURVIVING definitions
     // ([`merge_prelude_defs`]) are merged into the program and exposed as
     // schemes; the rest are typed for the Prelude's own sake and discarded.
+    // ONE list: the Prelude's surviving declarations followed by the user's.
+    // The Prelude is typed FIRST (below) because typing it after the user's
+    // `data` declarations would let a user `data Pair` shadow the builtin record
+    // its bodies use — an ORDER requirement, not a separate-namespace one.
     let prelude_defs: Vec<crate::ast::Def> =
         merge_prelude_defs(&env.prelude_defs, &user_defs, mode);
-    let mut prelude_ctx: Option<Ctx> = None;
+    let mut prelude_schemes: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
     if !env.prelude_defs.is_empty() {
         let mut pc = Ctx {
             next: 0,
@@ -3550,7 +3566,14 @@ pub fn infer_program_with_entry(
         // instance body.
         pc.in_instance_body = true;
         infer_def_group(&mut pc, &env.prelude_defs)?;
-        prelude_ctx = Some(pc);
+        // Carry the TYPED Prelude forward: only the schemes and bodies are
+        // needed, because the schemes were formed against the builtin env.
+        for def in &prelude_defs {
+            if let Some(scheme) = pc.defs.get(def.name()).cloned() {
+                let body = pc.def_bodies.get(def.name()).cloned();
+                prelude_schemes.push((def.name().to_string(), scheme, body));
+            }
+        }
         if !prelude_defs.is_empty() {
             let mut all_defs: Vec<crate::ast::Def> =
                 Vec::with_capacity(program.defs.len() + prelude_defs.len());
@@ -3717,14 +3740,10 @@ pub fn infer_program_with_entry(
     // `prelude_defs` is already the SHADOWED list (see `merge_prelude_defs`): a
     // Prelude def whose name a user def owns is absent, so seeding it cannot
     // hand the user's name the Prelude's scheme.
-    if let Some(pc) = prelude_ctx {
-        for def in &prelude_defs {
-            if let Some(scheme) = pc.defs.get(def.name()).cloned() {
-                ctx.defs.insert(def.name().to_string(), scheme);
-            }
-            if let Some(b) = pc.def_bodies.get(def.name()).cloned() {
-                ctx.def_bodies.insert(def.name().to_string(), b);
-            }
+    for (name, scheme, body) in prelude_schemes {
+        ctx.defs.insert(name.clone(), scheme);
+        if let Some(b) = body {
+            ctx.def_bodies.insert(name, b);
         }
     }
     // Every USER definition is inferred, including one that shadows a Prelude

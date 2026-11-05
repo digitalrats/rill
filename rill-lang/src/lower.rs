@@ -9722,11 +9722,9 @@ impl<'a> Lowerer<'a> {
     fn lower(&mut self, e: &Expr, args: &[usize]) -> Result<Vec<usize>, CompileError> {
         match e {
             // `do` is eliminated by desugaring; it cannot reach lowering.
-            Expr::Do { span, .. } => {
-                return Err(CompileError::Unsupported(format!(
-                    "`do` must be desugared before lowering ({span:?})"
-                )));
-            }
+            Expr::Do { span, .. } => Err(CompileError::Unsupported(format!(
+                "`do` must be desugared before lowering ({span:?})"
+            ))),
             Expr::IntegerLit(v, _) => {
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueBufferConst {
