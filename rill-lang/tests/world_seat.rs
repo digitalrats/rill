@@ -46,10 +46,14 @@ fn seat_sizes_structural_tables_from_the_ir() {
         ir.state.block_state_slots,
         "one block-feedback slot per IR block-state slot"
     );
+    // A buffer page is taken by the CONSTRUCTOR that builds a buffer, not at
+    // seat: carving one page per REGISTER (`num_buffers == next_value_reg`) was
+    // the defect that gave `1.0 + 2.0` thirteen pages. Seating therefore owns
+    // no buffers, and only a program that actually builds one takes a page.
     assert_eq!(
         world.buffers_len(),
-        ir.num_buffers,
-        "one buffer-table region per IR buffer"
+        0,
+        "seat must not pre-carve buffer pages"
     );
 }
 

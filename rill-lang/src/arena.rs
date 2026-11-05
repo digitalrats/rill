@@ -276,7 +276,7 @@ pub enum Value {
     /// opaque region id resolved against the program's allocator (SP-4 §7).
     /// Leaf value: owns no arena children; the `RegionHandle`'s RC is the
     /// buffer lifetime.
-    Buffer(usize),
+    Buffer(u32),
     /// The force-state cell behind a thunk (rc 1; mutated by forcing).
     ThunkCell(ThunkState),
     /// Divergent computation (bottom); propagates through strict ops.

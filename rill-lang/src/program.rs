@@ -403,7 +403,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
 
     /// Number of program-level signal buffers (`ir.num_buffers`).
     pub fn buffers_len(&self) -> usize {
-        self.buffers.capacity()
+        self.buffers.live()
     }
 
     /// Seat this world for `ir`: assemble every structural table the program
@@ -702,21 +702,13 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         let chunk_cap = BUF.max(1).next_power_of_two();
         // Even a zero-buffer program needs a LIVE allocator: a seat-time FFI
         // factory carves from it.
-        let mut allocator = BufferAllocator::new(n.saturating_mul(BUF).max(1), chunk_cap, T::ZERO);
-        // The buffer table is a POOL over the world's page source: one page per
-        // buffer id, `BUF` samples each. A page id is handed out by `take` and
-        // is unrelated to value-register numbering.
-        let mut pool = rill_core::memory::PagePool::new(std::rc::Rc::clone(&self.pages), BUF);
-        let mut ids = Vec::with_capacity(n);
-        while ids.len() < n {
-            match pool.take() {
-                Some(id) => ids.push(id),
-                None => {
-                    allocator.grow(T::ZERO);
-                    return (pool, allocator);
-                }
-            }
-        }
+        let allocator = BufferAllocator::new(n.saturating_mul(BUF).max(1), chunk_cap, T::ZERO);
+        // NO eager carve. A page is taken by the CONSTRUCTOR that builds a
+        // buffer (`take_buffer_page`), so a program that never builds one owns
+        // no pages — measured: `1.0 + 2.0` carved 13 pages when the count was
+        // the register count. `num_buffers` is only the build-time page BUDGET
+        // that sizes the FFI allocator above.
+        let pool = rill_core::memory::PagePool::new(std::rc::Rc::clone(&self.pages), BUF);
         (pool, allocator)
     }
 }
