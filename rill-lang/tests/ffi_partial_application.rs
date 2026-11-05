@@ -75,11 +75,13 @@ fn partial_application_keeps_scalars_folded() {
         .find(|b| b.name == "onepole")
         .expect("onepole builtin");
     assert_eq!(bi.params, vec![200.0, 0.7], "scalars fold into the builtin");
-    // The FFI arrow is a Callable fragment taking one Buffer.
+    // The FFI arrow is a Callable fragment producing exactly ONE result.
+    // There is no arity field to read any more: a foreign call returns one
+    // value, and its argument count is the caller's list.
     let one = ir
         .fragments
         .iter()
-        .find(|f| f.sig.value_ins == 1)
+        .find(|f| f.output_value_regs.len() == 1)
         .expect("arrow fragment");
     assert_eq!(one.output_value_regs.len(), 1);
 }

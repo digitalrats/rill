@@ -5423,18 +5423,16 @@ fn call_closure_args<T: Transcendental, const BUF: usize>(
         let frag = ir.fragments.get(fragment_id as usize).cloned()?;
         let base = world.value_regs_top;
         // Bounds-guard: the pre-sized call scratch reserves `max_call_regs`
-        // slots, so a wrong-arity callable (e.g. `fold (fn a -> a) ...`) could
-        // pass more args than the fragment declares and write the raw borrows
-        // past the store. Clamp to `frag.sig.value_ins` and the store's tail;
-        // the type checker rejects wrong-arity callables at compile time, this
+        // slots. One argument per dispatch, so take the next ONE and let the
+        // store bound it; the type checker rejects wrong-arity callables, this
         // is belt-and-suspenders so a bad callable cannot crash the RT path.
         let remaining = &args[start..];
         let n = remaining
             .len()
-            .min(frag.sig.value_ins)
+            .min(1)
             .min(world.value_regs.len().saturating_sub(base));
-        if n < remaining.len() && n < frag.sig.value_ins {
-            // The scratch region cannot hold the arguments: nothing to do.
+        if n < remaining.len() && n < 1 {
+            // The scratch region cannot hold the argument: nothing to do.
             return None;
         }
         for (i, e) in remaining.iter().take(n).enumerate() {
@@ -7165,11 +7163,11 @@ fn run_call<T: Transcendental, const BUF: usize>(
         latch_exhaustion(ir, world, "call scratch (max_call_regs)");
         return None;
     }
-    let value_ins = frag.sig.value_ins;
     // 1. Bind the env Record fields as capture cells. For an eager call every
     //    field is a capture (the args come from the caller's registers); for a
-    //    lazy call the FIRST `fields.len() - value_ins` fields are the lambda's
-    //    free variables and the LAST `value_ins` are the function's arguments.
+    //    lazy call the FIRST `num_capture_cells` fields are the lambda's free
+    //    variables and the REST are the function's arguments. The boundary is
+    //    the fragment's own capture count — an exact number, not a difference.
     let mut arg_refs: Vec<ArenaRef> = Vec::new();
     let cell_base = world.frag_cells.len();
     if let Some(Value::Record(fields)) = world.arena.get(env_ref) {
@@ -7179,21 +7177,18 @@ fn run_call<T: Transcendental, const BUF: usize>(
         let n_capture = match args {
             ArgsSource::Registers { .. } => fields.len(),
             ArgsSource::EnvTail => {
-                // The lazy env record is `[free variables…, arguments…]` with no
-                // stored boundary: the split is `len - value_ins`. That
-                // arithmetic cannot tell a wrong `value_ins` from a correct one,
-                // so a mismatch would silently turn an argument into a capture
-                // (or the reverse) instead of faulting. Assert the invariant the
-                // arithmetic assumes; it costs nothing in release and protects
-                // any future env-borne payload (a dictionary, say) from shifting
-                // the split unnoticed.
+                // The lazy env record is `[captures…, arguments…]`, and the
+                // boundary is the fragment's capture count — the only number
+                // that describes where its own free variables end.
+                let n = frag.num_capture_cells.min(fields.len());
                 debug_assert!(
-                    fields.len() >= value_ins,
-                    "lazy call env has {} field(s) but the fragment takes {value_ins} \
-                     argument(s): the env must be `[captures…, arguments…]`",
-                    fields.len()
+                    fields.len() >= frag.num_capture_cells,
+                    "lazy call env has {} field(s) but the fragment captures {}: the env \
+                     must be `[captures…, arguments…]`",
+                    fields.len(),
+                    frag.num_capture_cells
                 );
-                fields.len().saturating_sub(value_ins)
+                n
             }
         };
         for (i, f) in fields.iter().enumerate() {
@@ -7224,14 +7219,14 @@ fn run_call<T: Transcendental, const BUF: usize>(
             regs,
             base: caller_base,
         } => {
-            for (i, a) in regs.iter().take(value_ins.min(regs.len())).enumerate() {
+            for (i, a) in regs.iter().enumerate() {
                 if let Some(sr) = world.value_regs.get(caller_base + *a).copied().flatten() {
                     world.value_regs[base + i] = copy_owned(ir, world, sr);
                 }
             }
         }
         ArgsSource::EnvTail => {
-            for (i, a) in arg_refs.iter().take(value_ins).enumerate() {
+            for (i, a) in arg_refs.iter().enumerate() {
                 if let Some(c) = copy_owned(ir, world, *a) {
                     world.value_regs[base + i] = Some(c);
                 }
@@ -7573,7 +7568,7 @@ fn apply_bin_slice<T: Transcendental>(op: BinArith, a: &[T], b: &[T], out: &mut 
 #[cfg(test)]
 mod closure_dispatch_tests {
     use crate::backend::interp::exec_entry;
-    use crate::ir::{FragmentIr, FuncSig, Ir, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
+    use crate::ir::{FragmentIr, Ir, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
     use crate::program::{WorldConfig, WorldState};
 
     #[test]
@@ -7626,7 +7621,6 @@ mod closure_dispatch_tests {
                 num_value_regs: 1,
                 output_value_regs: vec![0],
                 num_capture_cells: 0,
-                sig: FuncSig { value_ins: 0 },
             })],
             array_hole_frag: None,
         };
@@ -7701,7 +7695,6 @@ mod closure_dispatch_tests {
                     num_value_regs: 2,
                     output_value_regs: vec![1],
                     num_capture_cells: 0,
-                    sig: FuncSig { value_ins: 0 },
                 }),
                 // Applied body: echo the single argument.
                 std::sync::Arc::new(FragmentIr {
@@ -7713,7 +7706,6 @@ mod closure_dispatch_tests {
                     num_value_regs: 1,
                     output_value_regs: vec![0],
                     num_capture_cells: 0,
-                    sig: FuncSig { value_ins: 1 },
                 }),
             ],
             array_hole_frag: None,
@@ -8545,9 +8537,7 @@ mod value_cmp_tests {
 mod lazy_track_tests {
     use super::*;
     use crate::arena::{ArenaRef, ThunkState, Value};
-    use crate::ir::{
-        FragmentIr, FuncSig, Ir, StateLayout, ValueBlock, ValueInstr, ValueLayout, ValueTerm,
-    };
+    use crate::ir::{FragmentIr, Ir, StateLayout, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
     use crate::program::WorldConfig;
     use std::sync::Arc;
 
@@ -8564,7 +8554,6 @@ mod lazy_track_tests {
             num_value_regs: 1,
             output_value_regs: vec![0],
             num_capture_cells: 0,
-            sig: FuncSig { value_ins: 0 },
         })
     }
 
@@ -8797,7 +8786,6 @@ mod lazy_track_tests {
             num_value_regs: 3,
             output_value_regs: vec![2],
             num_capture_cells: 0,
-            sig: FuncSig { value_ins: 0 },
         });
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![frag0, const7_fragment()]);
         let (t, cell) = alloc_thunk(&ir, &mut world, ThunkState::Unforced);
@@ -8857,7 +8845,6 @@ mod lazy_track_tests {
             num_value_regs: 1,
             output_value_regs: vec![0],
             num_capture_cells: 1,
-            sig: FuncSig { value_ins: 0 },
         })
     }
 

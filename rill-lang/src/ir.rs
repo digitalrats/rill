@@ -1143,25 +1143,6 @@ pub struct ValueLayout {
     pub value_state_slots: usize,
 }
 
-/// Value arity of a function fragment.
-///
-/// A fragment's only cardinality the runtime cannot recover from a register
-/// index is how many ARGUMENTS it takes: they are the leading value registers,
-/// and [`run_call`](crate::backend::interp) needs the count without walking the
-/// body. Results need no field — [`FragmentIr::output_value_regs`] already lists
-/// them, so a separate count could only ever disagree with it.
-///
-/// There is deliberately **no** signal channel. A buffer is an ordinary
-/// first-class value that flows through the same value track as a scalar, so
-/// its arguments are `value_ins` like any other. The former `signal_ins` field
-/// was a leftover of the deleted block track (removed in `b8fff9d`) and had no
-/// reader from the day it was introduced; it is gone rather than repurposed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FuncSig {
-    /// Number of value arguments.
-    pub value_ins: usize,
-}
-
 /// A compiled function body: a fragment of the value track.
 ///
 /// The fragment's value instructions reference fragment-local registers
@@ -1183,8 +1164,6 @@ pub struct FragmentIr {
     /// (the lambda's free variables, one per env Record field). Drives the
     /// build-time arena capacity bound.
     pub num_capture_cells: usize,
-    /// Arity.
-    pub sig: FuncSig,
 }
 
 /// A named function value: reference to a lowering-time definition.

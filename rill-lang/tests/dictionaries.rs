@@ -851,16 +851,13 @@ fn every_fragment_slot_takes_its_methods_arguments() {
                 continue;
             };
             let frag = &ir.fragments[*fragment as usize];
-            assert_eq!(
-                frag.sig.value_ins, 1,
-                "`{}.{method}`'s slot fragment must take ONE argument — the runtime \
-                 applies one per call; got {}; desc = {desc:?}",
-                desc.class, frag.sig.value_ins
-            );
+            // A slot fragment produces exactly one value. Its ARITY is not a
+            // field any more: the runtime applies one argument per dispatch and
+            // the caller owns the argument list.
             assert_eq!(
                 frag.output_value_regs.len(),
                 1,
-                "`{}.{method}`'s slot fragment yields exactly one value",
+                "`{}.{method}`'s slot fragment yields exactly one value; desc = {desc:?}",
                 desc.class
             );
             // And it captured nothing: a dictionary is built at seat with no

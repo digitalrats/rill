@@ -6,8 +6,8 @@ use crate::arena::KernelId;
 use crate::ast::{Decl, Expr, MatchArm, Param, Pattern, Program};
 use crate::error::{CompileError, Span};
 use crate::ir::{
-    BinArith, BuiltinInstance, CmpOp, FragmentIr, FuncSig, Ir, ParamDef, StateLayout, UnOp,
-    ValueBlock, ValueBuiltinOp, ValueEffectOp, ValueInstr, ValueLayout, ValueTerm,
+    BinArith, BuiltinInstance, CmpOp, FragmentIr, Ir, ParamDef, StateLayout, UnOp, ValueBlock,
+    ValueBuiltinOp, ValueEffectOp, ValueInstr, ValueLayout, ValueTerm,
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedProgram;
@@ -8579,9 +8579,6 @@ impl<'a> Lowerer<'a> {
             num_value_regs: self.next_value_reg,
             output_value_regs: vec![result_reg],
             num_capture_cells: free.len(),
-            sig: FuncSig {
-                value_ins: params.len(),
-            },
         };
         let id = self.intern_fragment(frag) as usize;
 
@@ -8965,9 +8962,6 @@ impl<'a> Lowerer<'a> {
             num_value_regs: fst + 1,
             output_value_regs: vec![fst],
             num_capture_cells: 0,
-            sig: FuncSig {
-                value_ins: n_buf_args,
-            },
         };
         let fid = self.intern_fragment(frag) as usize;
 
@@ -9032,9 +9026,6 @@ impl<'a> Lowerer<'a> {
             num_value_regs,
             output_value_regs: vec![call_dst],
             num_capture_cells: 1 + applied,
-            sig: FuncSig {
-                value_ins: { remaining_arity },
-            },
         };
         let id = self.intern_fragment(frag) as usize;
 
@@ -11062,7 +11053,6 @@ fn lower_program(
                 .filter(|i| is_alloc_producing(i))
                 .count()
                 + f.num_capture_cells
-                + f.sig.value_ins
                 + f.output_value_regs.len()
         })
         .sum::<usize>();
@@ -11161,7 +11151,6 @@ fn lower_program(
             num_value_regs: 1,
             output_value_regs: vec![],
             num_capture_cells: 0,
-            sig: FuncSig { value_ins: 0 },
         }));
         lw.array_hole_frag = Some(hole_id);
     }
