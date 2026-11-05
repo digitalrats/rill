@@ -520,6 +520,7 @@ fn the_registry_is_the_single_source() {
         "MyDouble",
         ScalarType {
             vty: ValueTy::Double,
+            levity: rill_lang::types::ty::Levity::Lifted,
             ffi_scalar: true,
             buffer_element: true,
         },

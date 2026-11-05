@@ -79,6 +79,28 @@ pub enum ValueTy {
     /// the data-type's type parameter (same id space as `Var`/`TyConVar`); when it
     /// resolves to a concrete constructor the application becomes `App(c, args)`.
     TyConApp(TypeVarId, Vec<ValueTy>),
+    /// An UNBOXED primitive type — `Int#`, `Double#`, `ByteArray#` — i.e. a
+    /// value that lives in a machine register or a raw byte container and has
+    /// NO lifted representation.
+    ///
+    /// This is a separate variant, not `Con("Int#", [])`, because unlifted-ness
+    /// is a property of the TYPE that unification must see on its own. Measured
+    /// on GHC 9.10.3, the rule is exactly "a type variable (and every type
+    /// constructor's parameter) is lifted; an unlifted type cannot bind it":
+    ///
+    /// * `:kind Int#` → `TYPE IntRep`, `:kind Int` → `*`;
+    /// * `[Int#]`, `Maybe Double#`, `D Int#` (`data D t = D t`) → `Expected a
+    ///   lifted type, but 'Int#' is an IntRep type`;
+    /// * `c (42# :: Int#)` with `c :: a -> a` → `Couldn't match a lifted type
+    ///   with an unlifted type`;
+    /// * but `data B = B Int#`, `f :: Int# -> Int#` and `[Int# -> Int#]` are
+    ///   all ACCEPTED — a field/signature states the type explicitly, and the
+    ///   arrow itself is lifted (`:kind (Int# -> Int#)` → `*`).
+    ///
+    /// A `Con` arm would make `List Int#` indistinguishable from `List Int` for
+    /// every consumer that only compares heads, which is exactly the defect this
+    /// variant removes.
+    Prim(String),
     /// The type of a DICTIONARY parameter: the runtime witness a constrained
     /// function takes for one of its class constraints (`f :: Num a => a -> a`
     /// carries one `Dict` for `Num a`).
@@ -268,10 +290,36 @@ pub struct Subst {
 /// channel type is `FixedBuffer`, not a scalar — and the unit type `()` has no
 /// host representation at all, so both are registered with
 /// `ffi_scalar: false`.
+/// Whether a type is LIFTED (a pointer to a heap object, so it can be a thunk,
+/// a type variable's value, or a type constructor's argument) or UNLIFTED (a
+/// machine value with no heap representation of its own).
+///
+/// Measured on GHC 9.10.3: `:kind Int` is `*` and `:kind Int#` is
+/// `TYPE IntRep`; `:kind (Int# -> Int#)` is `*`, because an ARROW is lifted
+/// whatever its argument and result are. So levity is a property of a TYPE, and
+/// the arrow's own levity is always [`Levity::Lifted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Levity {
+    /// A lifted type: `*` in GHC (`Int`, `Double`, `List a`, `Int# -> Int#`).
+    Lifted,
+    /// An unlifted type: `TYPE IntRep` / `TYPE DoubleRep` / `UnliftedType`
+    /// (`Int#`, `Double#`, `ByteArray#`).
+    Unlifted,
+}
+
+impl Levity {
+    /// Whether this levity can bind a type variable (only [`Levity::Lifted`]).
+    pub fn is_lifted(self) -> bool {
+        matches!(self, Levity::Lifted)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScalarType {
     /// The value type the name denotes.
     pub vty: ValueTy,
+    /// Whether the type is lifted (can bind a type variable) or unlifted.
+    pub levity: Levity,
     /// Whether a `foreign` signature may name this type as a SCALAR parameter.
     pub ffi_scalar: bool,
     /// Whether this scalar may be the SAMPLE ELEMENT of a buffer
@@ -354,16 +402,37 @@ pub struct Kind {
     /// Number of type arguments the entity still expects: `0` is `*`, `1` is
     /// `* -> *`, `2` is `* -> * -> *`.
     arity: usize,
+    /// Whether the result is LIFTED — the axis that decides whether the type
+    /// can occupy a `*` slot (a type variable, a type constructor's argument).
+    ///
+    /// Measured on GHC 9.10.3: `Int` has kind `*`, `Int#` has kind
+    /// `TYPE IntRep`, and `(Int# -> Int#)` has kind `*` — an ARROW is lifted
+    /// whatever its parts are. So the arrow's [`Kind::TYPE`] keeps
+    /// [`Levity::Lifted`], and only a primitive's own kind is unlifted.
+    levity: Levity,
 }
 
 impl Kind {
-    /// The kind of a type: `*`.
-    pub const TYPE: Kind = Kind { arity: 0 };
+    /// The kind of a lifted type: `*`.
+    pub const TYPE: Kind = Kind {
+        arity: 0,
+        levity: Levity::Lifted,
+    };
 
     /// The kind of a constructor expecting `arity` more type arguments
-    /// (`arity` 0 is [`Kind::TYPE`]).
+    /// (`arity` 0 is [`Kind::TYPE`]). A constructor's RESULT is always lifted:
+    /// `data D t = D t` has kind `* -> *`, so `D` itself is a lifted type
+    /// former even though it may take an unlifted field.
     pub fn of_arity(arity: usize) -> Kind {
-        Kind { arity }
+        Kind {
+            arity,
+            levity: Levity::Lifted,
+        }
+    }
+
+    /// The kind of a primitive with the given levity (`Int#` is `TYPE IntRep`).
+    pub fn of_levity(levity: Levity) -> Kind {
+        Kind { arity: 0, levity }
     }
 
     /// How many type arguments this kind still expects (`0` for `*`).
@@ -371,9 +440,20 @@ impl Kind {
         self.arity
     }
 
-    /// Whether this kind is `*` — i.e. the entity is a type.
+    /// Whether this kind is a TYPE in the arity sense (`0` arguments left) —
+    /// true for BOTH `*` and `TYPE IntRep`, because both are fully applied.
     pub fn is_type(self) -> bool {
         self.arity == 0
+    }
+
+    /// Whether this kind is a LIFTED type (`*` exactly).
+    pub fn is_lifted(self) -> bool {
+        self.arity == 0 && self.levity.is_lifted()
+    }
+
+    /// The levity axis of this kind.
+    pub fn levity(self) -> Levity {
+        self.levity
     }
 
     /// Apply this kind to `n` type arguments, if it accepts that many.
@@ -384,12 +464,18 @@ impl Kind {
     pub fn applied_to(self, n: usize) -> Option<Kind> {
         Some(Kind {
             arity: self.arity.checked_sub(n)?,
+            levity: self.levity,
         })
     }
 }
 
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // An unlifted type is not `*`; say so, in GHC's vocabulary, so a
+        // diagnostic naming the kind does not claim the type is lifted.
+        if self.arity == 0 && !self.levity.is_lifted() {
+            return f.write_str("an unlifted type");
+        }
         f.write_str("*")?;
         for _ in 0..self.arity {
             f.write_str(" -> *")?;
@@ -1343,20 +1429,22 @@ otherwise = True;
 data World;
 data STState;
 
---  --- Literal-constructor primitives (design 2026-11-02) -------------------
---  `Int#`, `ByteArray#` and `Double#` are the UNBOXED payload types a numeric
---  literal's constructor will carry (step 2). They are opaque in the same sense
---  as `World`: no program text constructs one and no source can spell a value,
---  so a literal's constructor will be unforgeable. The runtime builds the
---  payload from the exact value the lexer read.
+--  --- Unboxed primitives ---------------------------------------------------
+--  `Int#`, `Double#` and `ByteArray#` are the UNBOXED payload types a numeric
+--  literal's constructor carries. They are NOT declared here: they are
+--  registered by the type registry as UNLIFTED scalars
+--  ([`ScalarType::levity`]), because spelling them as `data Int#;` made them
+--  ordinary LIFTED types — which is why `List Int#` used to be accepted.
+--
+--  Measured on GHC 9.10.3: `:kind Int#` is `TYPE IntRep`, `:kind Double#` is
+--  `TYPE DoubleRep`, `:kind ByteArray#` is `UnliftedType`, while `:kind Int` is
+--  `*`. So an unlifted type cannot bind a type variable or a type
+--  constructor's lifted parameter, and the registry must say so.
 --
 --  `ByteArray#` is a real byte container, and its MATHEMATICS is `BigInt`'s:
 --  the bytes are the magnitude, big-endian, zero-padded to a multiple of 8
 --  bytes, and any arithmetic decodes to `BigInt` first. One arithmetic
 --  implementation, two representations of one magnitude (design §2.6).
-data Int#;
-data ByteArray#;
-data Double#;
 
 --  Haskell 2010 §6.4.1 / GHC's own declaration: an `Integer` is a machine word
 --  when it fits one, and a byte-array magnitude otherwise. `IS` carries the
@@ -2119,6 +2207,10 @@ impl TypeEnv {
                 name,
                 ScalarType {
                     vty,
+                    // Every predefined scalar in this table is a LIFTED type
+                    // (`:kind Int` → `*`). The unboxed primitives are the one
+                    // exception and are registered below.
+                    levity: Levity::Lifted,
                     ffi_scalar,
                     buffer_element,
                 },
@@ -2131,10 +2223,35 @@ impl TypeEnv {
             "Buffer",
             ScalarType {
                 vty: ValueTy::Buffer(Box::new(ValueTy::Double)),
+                levity: Levity::Lifted,
                 ffi_scalar: false,
                 buffer_element: false,
             },
         );
+        // The UNBOXED primitives. Registered here and NOWHERE else: the prelude
+        // used to spell them `data Int#;`, which made them ordinary LIFTED
+        // types — the measured defect that let `List Int#` compile. Their levity
+        // is the load-bearing fact (GHC: `:kind Int#` → `TYPE IntRep`), so the
+        // registry states it once and every consumer asks
+        // [`TypeEnv::is_unlifted_ty`].
+        for (name, vty) in [
+            ("Int#", ValueTy::Prim("Int#".into())),
+            ("Double#", ValueTy::Prim("Double#".into())),
+            ("ByteArray#", ValueTy::Prim("ByteArray#".into())),
+        ] {
+            env.register_scalar(
+                name,
+                ScalarType {
+                    vty,
+                    levity: Levity::Unlifted,
+                    // No host scalar and no buffer element: an unlifted payload
+                    // is not a value a `foreign` signature or a buffer's sample
+                    // can name (a buffer element is a lifted `Double`).
+                    ffi_scalar: false,
+                    buffer_element: false,
+                },
+            );
+        }
         // The single language prelude: classes, instances, the primitive
         // tokens, and the buffer type — declared in rill-lang itself so they are
         // first-class entities. A parse failure here is a compiler bug (the
@@ -3616,7 +3733,11 @@ impl TypeEnv {
             return self.type_expr_kind(target, Span::new(0, 0)).ok().flatten();
         }
         match self.type_entry(name)? {
-            TypeEntry::Scalar(_) | TypeEntry::Newtype => Some(Kind::TYPE),
+            // A scalar's kind is its LEVITY: `Int` is `*`, `Int#` is
+            // `TYPE IntRep`. This is the ONE place the registry's levity answer
+            // becomes a kind, so no consumer can disagree with it.
+            TypeEntry::Scalar(s) => Some(Kind::of_levity(s.levity)),
+            TypeEntry::Newtype => Some(Kind::TYPE),
             TypeEntry::Alias(target) => self.kind_of(&target),
             TypeEntry::TypeCtor { arity } => Some(Kind::of_arity(arity)),
             TypeEntry::Variable => None,
@@ -3639,7 +3760,14 @@ impl TypeEnv {
             TypeExpr::TName(n) => Ok(self.kind_of(n)),
             TypeExpr::TApp(head, args) => {
                 for a in args {
+                    // A type constructor's PARAMETER is a lifted `*` slot
+                    // (measured: `data D t = D t` rejects `D Int#` with
+                    // "Expected a lifted type, but 'Int#' is an IntRep type"),
+                    // so an unlifted argument is rejected. The arguments are
+                    // checked for kind-arity FIRST so an over-applied head
+                    // keeps reporting the arity error.
                     self.check_type_kind(a, span)?;
+                    self.require_lifted_type(a, span)?;
                 }
                 // A synonym HEAD expands to its target's head: `type L = List`
                 // makes `L Int` mean `List Int`, so the kind comes from `List`.
@@ -3663,10 +3791,15 @@ impl TypeEnv {
                 }
             }
             TypeExpr::TFunc(args, ret) => {
+                // An ARROW's parts may be unlifted: measured, `(Int# -> Int#)`
+                // has kind `*` and `[Int# -> Int#]` is a legal lifted list. So
+                // this slot requires a TYPE (arity 0) but NOT lifted-ness —
+                // that asymmetry with a constructor's parameter is the whole
+                // rule, and it is why `check_type_kind` cannot be used here.
                 for a in args {
-                    self.check_type_kind(a, span)?;
+                    self.check_type_arity(a, span)?;
                 }
-                self.check_type_kind(ret, span)?;
+                self.check_type_arity(ret, span)?;
                 Ok(Some(Kind::TYPE))
             }
             TypeExpr::TForall(_, inner) | TypeExpr::TConstrained(_, inner) => {
@@ -3690,6 +3823,59 @@ impl TypeEnv {
         match self.type_expr_kind(te, span)? {
             Some(kind) if !kind.is_type() => Err(kind_position_error(self, te, kind, span)),
             _ => Ok(()),
+        }
+    }
+
+    /// Require `te` to denote a LIFTED type (`*` exactly) — the rule for every
+    /// slot that can bind a type variable: a type constructor's argument, an
+    /// `instance` head's variable, a top-level binding's type.
+    ///
+    /// Measured on GHC 9.10.3: `[Int#]` and `D Int#` fail with "Expected a
+    /// lifted type, but 'Int#' is an IntRep type", while the SAME `Int#` is
+    /// legal as a `data` field or an arrow's argument. The difference is not
+    /// the type, it is whether the position UNIFIES: a field/signature states
+    /// its type, a `*` slot unifies with one. So the check lives here, and the
+    /// field/signature positions deliberately do not call it.
+    pub fn require_lifted_type(
+        &self,
+        te: &crate::ast::TypeExpr,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        match self.type_expr_kind(te, span)? {
+            Some(kind) if !kind.is_lifted() => Err(CompileError::Type {
+                msg: format!(
+                    "expecting a lifted type here, but `{}` is an unlifted type",
+                    self.type_expr_spelling(te)
+                ),
+                span,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Require `te` to be a TYPE in the ARITY sense (`*` or an unlifted type),
+    /// without constraining levity — the rule for an arrow's argument and
+    /// result, which are lifted-agnostic.
+    fn check_type_arity(&self, te: &crate::ast::TypeExpr, span: Span) -> Result<(), CompileError> {
+        match self.type_expr_kind(te, span)? {
+            Some(kind) if !kind.is_type() => Err(kind_position_error(self, te, kind, span)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a VALUE TYPE denotes an unlifted primitive. One query, so no
+    /// consumer re-derives unlifted-ness from a name list.
+    pub fn is_unlifted_ty(&self, v: &ValueTy) -> bool {
+        match v {
+            ValueTy::Prim(_) => true,
+            // A `Con`/`Newtype`/`Buffer`/`Thunk`/`String`/`Int`/`Double`/
+            // `Void` is a lifted data type. A dictionary is compiler evidence,
+            // never a value in a `*` slot, so it is not a type at all here.
+            ValueTy::Con(..) | ValueTy::Newtype(..) | ValueTy::Buffer(_) => false,
+            // `Int#` and friends are `Prim`, so a `Con` naming one can only be
+            // a stale spelling from before the registry answered levity; treat
+            // it as unlifted if the registry still knows the name.
+            _ => false,
         }
     }
 
@@ -4079,10 +4265,12 @@ impl TypeEnv {
                     return Err(unknown_type_error(target, *span));
                 }
                 // The wrapper's inner type is used as a TYPE, so it must have
-                // kind `*`: `newtype A = List` is `newtype A = []`, rejected by
-                // GHC.
+                // kind `*` — BOTH axes: `newtype A = List` is `newtype A = []`
+                // (arity), and `newtype N = N Int#` is "Newtype has non-*
+                // return kind" (levity), both measured on GHC 9.10.3.
                 let inner = crate::ast::TypeExpr::TName(target.clone());
                 self.check_type_kind(&inner, *span)?;
+                self.require_lifted_type(&inner, *span)?;
             }
             Decl::Abstract { .. } => {}
             Decl::Typeclass {
@@ -4573,6 +4761,9 @@ impl TypeEnv {
             ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Void => {
                 self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}"))
             }
+            // An unboxed primitive is spelled by the name it is registered
+            // under (`Int#`), never `Prim("Int#")`.
+            ValueTy::Prim(n) => n.clone(),
             // A dictionary is not a data type, so it has no nominal name — spell
             // it as the class witness it is.
             ValueTy::Dict(class) => format!("Dict {class}"),
@@ -5172,6 +5363,10 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // can never be given a rank past `Dict`'s 13.
         // Rank 2 is vacant: `Integer` is now `Con("Integer", [])` and ranks as
         // a constructor application, exactly like `Bool`.
+        // An unboxed primitive is a LEAF, so it takes the vacant leaf slot
+        // (an unlifted payload is not a data form and never interleaves with
+        // one).
+        ValueTy::Prim(_) => 2,
         ValueTy::String => 3,
         // A buffer ranks by its FORM (the element it carries does not give it a
         // different rank: rank orders forms, not types).

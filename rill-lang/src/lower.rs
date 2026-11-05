@@ -1165,7 +1165,7 @@ impl<'a> Lowerer<'a> {
         };
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueConstInt { dst, value: n });
-        Ok((dst, ValueTy::Con("Int#".into(), vec![])))
+        Ok((dst, ValueTy::Prim("Int#".into())))
     }
 
     /// Lower `1.0##` — an unboxed fractional payload (`Double#`).
@@ -1182,7 +1182,7 @@ impl<'a> Lowerer<'a> {
         let value = rational_to_f64(v);
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueConstDouble { dst, value });
-        Ok((dst, ValueTy::Con("Double#".into(), vec![])))
+        Ok((dst, ValueTy::Prim("Double#".into())))
     }
 
     fn lower_fractional_literal(
@@ -1763,8 +1763,8 @@ impl<'a> Lowerer<'a> {
                 span,
             });
         }
-        let int_hash = || ValueTy::Con("Int#".into(), vec![]);
-        let double_hash = || ValueTy::Con("Double#".into(), vec![]);
+        let int_hash = || ValueTy::Prim("Int#".into());
+        let double_hash = || ValueTy::Prim("Double#".into());
         let (operand_ty, result_ty) = match kernel {
             crate::ast::Kernel::UnboxInt => (ValueTy::Int, int_hash()),
             crate::ast::Kernel::BoxInt => (int_hash(), ValueTy::Int),
@@ -1795,7 +1795,7 @@ impl<'a> Lowerer<'a> {
                 span,
             });
         }
-        let byte_array = || ValueTy::Con("ByteArray#".into(), vec![]);
+        let byte_array = || ValueTy::Prim("ByteArray#".into());
         if kernel == crate::ast::Kernel::IntegerToBytes {
             let (src, _) = self.lower_value_expected(
                 &call_args[0],
@@ -9985,6 +9985,7 @@ impl<'a> Lowerer<'a> {
         match vty {
             ValueTy::Int
             | ValueTy::Double
+            | ValueTy::Prim(_)
             | ValueTy::String
             | ValueTy::Buffer(_)
             | ValueTy::Void

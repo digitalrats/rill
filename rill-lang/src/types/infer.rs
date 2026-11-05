@@ -4051,6 +4051,35 @@ fn decl_given_constraints(
 }
 
 /// with no λ-parameters that fails is genuinely broken and errors.
+/// Reject a TOP-LEVEL binding whose type is an unlifted primitive.
+///
+/// Measured on GHC 9.10.3 (`-fno-code`): `x = 42#` and `x :: Int#; x = 42#` are
+/// both "Top-level bindings for unlifted types aren't allowed", while
+/// `let y = 42# in …` and `(\y -> …) 42#` are accepted. A top-level binding is
+/// a constant applicative form, i.e. a THUNK, and an unlifted value cannot be
+/// the payload of a thunk — so this is a separate rule from the `*`-slot
+/// levity mismatch, and it lives at the declaration site where the signature
+/// is known.
+///
+/// Only a DECLARED unlifted result is rejected: a body that lowers to an
+/// unlifted value with no signature is caught by the same check through the
+/// inferred type below.
+fn check_top_level_binding_levity(ctx: &mut Ctx, decl: &Decl) -> Result<(), CompileError> {
+    let Some(sig) = decl.sig() else {
+        return Ok(());
+    };
+    // Only a value binding (`x = 42#`), never a function (`f :: Int -> Int#` is
+    // a function whose RESULT is unlifted, which GHC accepts).
+    let (args, ret_te) = sig_func_parts(sig);
+    if !args.is_empty() {
+        return Ok(());
+    }
+    // The binding's own body names the site (a `Decl` carries no span of its
+    // own; its expression does).
+    ctx.env.require_lifted_type(ret_te, decl.body().span())?;
+    Ok(())
+}
+
 fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError> {
     // ONE path. A class-constrained definition (`mk p v :: Ix i => Pair i i -> …`)
     // and an unconstrained one differ in exactly two things, and both follow
@@ -4711,6 +4740,14 @@ fn infer_decl_group_inner(
         if decl.is_type_declaration() {
             continue;
         }
+        // A TOP-LEVEL binding may not have an UNLIFTED type. Measured on GHC
+        // 9.10.3: `x = 42#` is "Top-level bindings for unlifted types aren't
+        // allowed". This is NOT the levity-unification rule (`c (42# :: Int#)`
+        // and `List Int#` above): a top-level binding is a CAF, and a CAF whose
+        // value is unlifted would have to be a thunk of an unlifted value, which
+        // has no representation. A LOCAL `let y = 42#` is fine in GHC and stays
+        // fine here — the rule is about CAFs, not about the type.
+        check_top_level_binding_levity(ctx, decl)?;
         if !decl.where_decls().is_empty() {
             // A `where` block captures the declaration's λ-parameters, so its
             // group is nested (Haskell 2010 §4.4.3.3).
@@ -4729,6 +4766,31 @@ fn infer_decl_group_inner(
         let lam_count = decl_scheme_arity(decl);
         let (vty, constraints) = decl_scheme(ctx, decl, &body_ty, lam_count)?;
         let resolved = ctx.subst.apply(&ArrowTy { vty });
+        // A SIGNATURE-LESS top-level value whose INFERRED type is unlifted is
+        // the same defect as the declared case above (GHC: `x = 42#` is "Top-
+        // level bindings for unlifted types aren't allowed"). The inferred type
+        // is only known here, so the check has its two halves at the two points
+        // where each becomes known.
+        // A FUNCTION whose RESULT is unlifted is fine (`f :: Int# -> Int#`), so
+        // the test is the RESULT only when the scheme really has no arguments —
+        // `decl.arity()` counts a WRITTEN parameter list, which is the
+        // distinction `lam_count == 0` gets wrong for `f x = x` (its λ-nest is
+        // in the body, not in a parameter list).
+        let arity = decl.arity();
+        let result_is_unlifted = match &resolved.vty {
+            ValueTy::Thunk(_, rets) => rets
+                .first()
+                .is_some_and(|r| matches!(ctx.subst.resolve_value(r), ValueTy::Prim(_))),
+            other => matches!(other, ValueTy::Prim(_)),
+        };
+        let _ = lam_count;
+        if decl.sig().is_none() && arity == 0 && lam_count == 0 && result_is_unlifted {
+            return Err(CompileError::Type {
+                msg: "a top-level binding cannot have an unlifted type: an unlifted                       value has no thunk representation"
+                    .to_string(),
+                span: decl.body().span(),
+            });
+        }
         let vars = free_vars_quantified(ctx, &resolved);
         ctx.decls.remove(decl.name());
         ctx.decls.insert(
@@ -6019,11 +6081,8 @@ fn infer_expr_expected(
         // infer and nothing to unify: `42#` IS `Int#` and `1.0##` IS `Double#`.
         // That is what makes the boxed form buildable (`I# 42#`), which is the
         // reason these nodes exist.
-        Expr::IntHash(_, _) => Ok(ArrowTy::value_channel(ValueTy::Con("Int#".into(), vec![]))),
-        Expr::DoubleHash(_, _, _) => Ok(ArrowTy::value_channel(ValueTy::Con(
-            "Double#".into(),
-            vec![],
-        ))),
+        Expr::IntHash(_, _) => Ok(ArrowTy::value_channel(ValueTy::Prim("Int#".into()))),
+        Expr::DoubleHash(_, _, _) => Ok(ArrowTy::value_channel(ValueTy::Prim("Double#".into()))),
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
         Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::Void)),
@@ -8079,12 +8138,12 @@ fn infer_kernel(
             let (from, to, what) = if kernel == crate::ast::Kernel::IntegerToBytes {
                 (
                     ValueTy::Con("Integer".into(), vec![]),
-                    ValueTy::Con("ByteArray#".into(), vec![]),
+                    ValueTy::Prim("ByteArray#".into()),
                     "an `Integer`",
                 )
             } else {
                 (
-                    ValueTy::Con("ByteArray#".into(), vec![]),
+                    ValueTy::Prim("ByteArray#".into()),
                     ValueTy::Con("Integer".into(), vec![]),
                     "a `ByteArray#`",
                 )
@@ -8106,9 +8165,9 @@ fn infer_kernel(
         }
         crate::ast::Kernel::UnboxInt | crate::ast::Kernel::BoxInt => {
             let (from, to, what) = if kernel == crate::ast::Kernel::UnboxInt {
-                (ValueTy::Int, ValueTy::Con("Int#".into(), vec![]), "`Int`")
+                (ValueTy::Int, ValueTy::Prim("Int#".into()), "`Int`")
             } else {
-                (ValueTy::Con("Int#".into(), vec![]), ValueTy::Int, "`Int#`")
+                (ValueTy::Prim("Int#".into()), ValueTy::Int, "`Int#`")
             };
             if args.len() != 1 {
                 return Err(CompileError::Type {
@@ -8127,14 +8186,10 @@ fn infer_kernel(
         }
         crate::ast::Kernel::UnboxDouble | crate::ast::Kernel::BoxDouble => {
             let (from, to, what) = if kernel == crate::ast::Kernel::UnboxDouble {
-                (
-                    ValueTy::Double,
-                    ValueTy::Con("Double#".into(), vec![]),
-                    "`Double`",
-                )
+                (ValueTy::Double, ValueTy::Prim("Double#".into()), "`Double`")
             } else {
                 (
-                    ValueTy::Con("Double#".into(), vec![]),
+                    ValueTy::Prim("Double#".into()),
                     ValueTy::Double,
                     "`Double#`",
                 )
@@ -10511,9 +10566,16 @@ fn check_def_call_args(
             // it before the enclosing expectation could.)
             {
                 let actual = infer_method_value_vty(ctx, a, "argument")?;
-                if !is_unknown_thunk(&actual)
-                    && matches!(ctx.subst.resolve_value(&actual), ValueTy::Var(_))
-                {
+                let resolved_actual = ctx.subst.resolve_value(&actual);
+                // An UNBOXED argument does meet the formal HERE, against the
+                // deferral above: its type is not a fresh variable to be
+                // decided later, it is the fixed `Int#`/`Double#` the `#`
+                // spelling names. Measured on GHC 9.10.3, `c (42# :: Int#)`
+                // with `c :: a -> a` is "Couldn't match a lifted type with an
+                // unlifted type", so the unification is what must run.
+                if matches!(resolved_actual, ValueTy::Prim(_)) {
+                    unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
+                } else if !is_unknown_thunk(&actual) && matches!(resolved_actual, ValueTy::Var(_)) {
                     unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
                 }
             }

@@ -322,6 +322,10 @@ fn is_atom_start(tok: &Tok) -> bool {
         Tok::Ident(_)
             | Tok::Int(_)
             | Tok::FractionalLit(..)
+            // An unboxed payload literal is an atom, so `f 1#` is an
+            // application, exactly as `f 1` is.
+            | Tok::IntHash(_)
+            | Tok::DoubleHash(..)
             | Tok::Str(_)
             | Tok::LParen
             | Tok::LBrace

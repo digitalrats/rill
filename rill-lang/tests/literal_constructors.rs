@@ -48,24 +48,39 @@ fn the_three_primitive_types_are_declared_and_nameable() {
 }
 
 #[test]
-fn a_primitive_is_opaque_so_program_text_cannot_construct_one() {
-    // `Int#` has no constructor and no literal, so a value of the type cannot be
-    // written. The observable consequence: an `Int` is not an `Int#`, and there
-    // is nothing else to put in its place. This is what will make a literal's
-    // constructor unforgeable in step 2 (spec §1.4).
-    let err = check("f :: Int# -> Int;\nf x = x;\nmain = do { write (Just (show_int (f 1))) stdout; return () };")
+fn a_boxed_int_never_satisfies_an_unboxed_parameter() {
+    // An `Int#` payload IS writable now (`1#`), so opacity is no longer the
+    // property to pin. The property that remains, and that GHC 9.10.3 states as
+    // "Couldn't match a lifted type with an unlifted type", is that a BOXED
+    // `Int` never satisfies an `Int#` parameter: `f 1` is rejected while
+    // `f 1#` is accepted.
+    //
+    // The identity over `Int#` must RETURN `Int#` (measured: `f :: Int# ->
+    // Int#; f x = x` is accepted by GHC 9.10.3), so the boxed/unboxed
+    // distinction is exercised by the ARGUMENT, not by a body that would be a
+    // type error in any implementation.
+    let err = check("f :: Int# -> Int#;\nf x = x;\nmain = do { write (Just (show_int (f 1))) stdout; return () };")
         .unwrap_err();
-    // The reason must be the TYPE MISMATCH, not an unknown name: a test that
-    // passed on `unknown type name` would pass whether or not the primitive is
-    // declared, and would prove nothing about opacity.
+    // The reason must be the LIFTED/UNLIFTED mismatch, not an unknown name: a
+    // test that passed on `unknown type name` would pass whether or not the
+    // primitive is a known type, and would prove nothing about levity.
     assert!(
         !err.contains("unknown type name"),
         "the primitive must be a known type, so the rejection is a mismatch: {err}"
     );
     assert!(
-        err.contains("unify"),
-        "an `Int` must not satisfy an `Int#` parameter: {err}"
+        err.contains("unlifted"),
+        "an `Int` must not satisfy an `Int#` parameter, and the reason must name \
+         levity: {err}"
     );
+    // The POSITIVE half, which the old opacity wording could not express: the
+    // unboxed spelling DOES satisfy the parameter.
+    check(
+        "f :: Int# -> Int#;\nf x = x;\nmain = do { write (Just (show_int 1)) stdout; return () };",
+    )
+    .expect("the identity over Int# is well typed");
+    check("f :: Int# -> Int#;\nf x = x;\nmain = do { write (Just (show_int 1)) stdout; return () };\ng :: Int -> Int;\ng y = y;")
+        .expect("a boxed Int function beside an unboxed one is well typed");
 }
 
 #[test]

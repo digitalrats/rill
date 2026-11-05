@@ -66,6 +66,27 @@ fn value_contains_var_impl(
     }
 }
 
+/// The error for a unification that would put an unlifted type where a lifted
+/// one belongs (or vice versa).
+///
+/// One wording for both halves of the rule — the variable binding above and a
+/// primitive meeting anything else — because GHC reports one condition: a type
+/// variable and every type constructor's parameter have kind `*`, and an
+/// unlifted type has `TYPE IntRep` / `TYPE DoubleRep` / `UnliftedType`, so the
+/// two cannot meet. The wording is the measured one.
+fn lifted_unlifted_error(a: &ValueTy, b: &ValueTy, span: Span) -> CompileError {
+    // Name the UNLIFTED side, whichever operand it was: the diagnostic must
+    // not depend on the order the two types were handed to unification.
+    let name = match (a, b) {
+        (ValueTy::Prim(n), _) | (_, ValueTy::Prim(n)) => format!("`{n}`"),
+        _ => "an unlifted type".to_string(),
+    };
+    CompileError::Type {
+        msg: format!("cannot unify a lifted type with the unlifted type {name}"),
+        span,
+    }
+}
+
 /// Unify two value types.
 ///
 /// Value-type variables resolve structurally and RECORD their bindings in
@@ -152,6 +173,17 @@ pub fn unify_value(
                     Ok(())
                 }
                 _ => {
+                    // A type variable is a `*` slot, so it cannot bind an
+                    // UNLIFTED type. Measured on GHC 9.10.3: `c (42# :: Int#)`
+                    // with `c :: a -> a` fails with "Couldn't match a lifted
+                    // type with an unlifted type". This is the unification half
+                    // of the levity rule; the kind half lives in
+                    // `TypeEnv::require_lifted_type`, and a `data` FIELD or a
+                    // signature never reaches either because it states its type
+                    // instead of unifying it.
+                    if matches!(other, ValueTy::Prim(_)) {
+                        return Err(lifted_unlifted_error(&a, other, span));
+                    }
                     // Occurs-check: a compound type containing this var would be
                     // self-referential (an infinite type).
                     if value_contains_var(subst, other, *v) {
@@ -186,6 +218,22 @@ pub fn unify_value(
         // type, so every mixed pair (`Dict` vs `Int`/`Con`/…) falls
         // through to the catch-all and is rejected.
         (ValueTy::Dict(x), ValueTy::Dict(y)) if x == y => Ok(()),
+        // An unboxed primitive unifies ONLY with the same primitive: `Int#` is
+        // not `Int`, not `Double#`, and not a data type. Measured on GHC
+        // 9.10.3: `IS` (which carries `Int#`) rejects a boxed `Int`, and
+        // `D#`-style constructors cannot be confused across reps. A `Prim` vs
+        // anything else is the same lifted/unlifted mismatch the variable arm
+        // above reports, so it shares one wording.
+        (ValueTy::Prim(x), ValueTy::Prim(y)) => {
+            if x == y {
+                Ok(())
+            } else {
+                Err(lifted_unlifted_error(&a, &b, span))
+            }
+        }
+        (ValueTy::Prim(_), _) | (_, ValueTy::Prim(_)) => {
+            Err(lifted_unlifted_error(&a, &b, span))
+        }
         // THE constructor-application rule: `Con(x, ax)` ~ `Con(y, ay)` when the
         // heads name the same constructor and the arguments unify positionally.
         // There is exactly one such arm because there is exactly one
