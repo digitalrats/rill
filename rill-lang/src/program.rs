@@ -226,7 +226,7 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// `RegionHandle<T>` per `Value::Buffer` index, each carved at length
     /// `BUF` from a [`BufferAllocator`] at build. `Value::Buffer(i)` resolves
     /// against `buffers[i]`; mutation is in-place via `with_data_mut`.
-    pub(crate) buffers: Vec<RegionHandle<T>>,
+    pub(crate) buffers: rill_core::memory::PagePool<T>,
     /// Current tick's processing length (the external output slice length),
     /// stored so whole-buffer value ops operate on exactly `n` samples.
     pub(crate) block_len: usize,
@@ -350,7 +350,14 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             stderr: Vec::new(),
             block_state: Vec::new(),
             block_state_next: Vec::new(),
-            buffers: Vec::new(),
+            // Rebuilt by `seat` at the IR's buffer count; this zero-length
+            // pool only serves the degenerate zero-program world.
+            buffers: rill_core::memory::PagePool::new(
+                std::rc::Rc::new(std::cell::UnsafeCell::new(
+                    rill_core::memory::PageSource::new(),
+                )),
+                0,
+            ),
             block_len: 0,
             builtins: Vec::new(),
             params,
@@ -396,7 +403,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
 
     /// Number of program-level signal buffers (`ir.num_buffers`).
     pub fn buffers_len(&self) -> usize {
-        self.buffers.len()
+        self.buffers.capacity()
     }
 
     /// Seat this world for `ir`: assemble every structural table the program
@@ -436,7 +443,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // instructions (`ValueBufferDelayRead`/`Write`) had no emitter and
         // `delay_lens` was written by nobody — so it is removed rather than
         // carried as a second allocation front.
-        let (buffers, mut allocator) = Self::alloc_buffers(ir);
+        let (buffers, mut allocator) = self.alloc_buffers(ir);
         // Build every built-in before committing anything, so a failed seat
         // leaves the previous seat's state intact. The world's `ffi` registry is
         // the only factory surface; a name-based resource binding is rejected on
@@ -690,20 +697,27 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// two, so every handle fits within a single chunk (non-spanning). Memory
     /// is static with program lifetime (SP-4 Tier-1); a tick never touches the
     /// allocator.
-    fn alloc_buffers(ir: &Ir) -> (Vec<RegionHandle<T>>, BufferAllocator<T>) {
+    fn alloc_buffers(&self, ir: &Ir) -> (rill_core::memory::PagePool<T>, BufferAllocator<T>) {
         let n = ir.num_buffers;
         let chunk_cap = BUF.max(1).next_power_of_two();
         // Even a zero-buffer program needs a LIVE allocator: a seat-time FFI
-        // factory (a resource/tape binding) carves from it.
+        // factory carves from it.
         let mut allocator = BufferAllocator::new(n.saturating_mul(BUF).max(1), chunk_cap, T::ZERO);
-        let handles = (0..n)
-            .map(|_| {
-                allocator
-                    .allocate(BUF)
-                    .expect("buffer table carve exceeds build-time budget")
-            })
-            .collect();
-        (handles, allocator)
+        // The buffer table is a POOL over the world's page source: one page per
+        // buffer id, `BUF` samples each. A page id is handed out by `take` and
+        // is unrelated to value-register numbering.
+        let mut pool = rill_core::memory::PagePool::new(std::rc::Rc::clone(&self.pages), BUF);
+        let mut ids = Vec::with_capacity(n);
+        while ids.len() < n {
+            match pool.take() {
+                Some(id) => ids.push(id),
+                None => {
+                    allocator.grow(T::ZERO);
+                    return (pool, allocator);
+                }
+            }
+        }
+        (pool, allocator)
     }
 }
 
@@ -1058,11 +1072,13 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         let Some(Value::Buffer(idx)) = self.arena.get(r) else {
             return false;
         };
-        let Some(buf) = self.buffers.get(*idx) else {
+        let id = *idx as u32;
+        if id as usize >= self.buffers.capacity() {
             return false;
-        };
+        }
         let n = dst.len().min(self.block_len);
-        buf.with_data(|b| dst[..n].copy_from_slice(&b[..n]));
+        self.buffers
+            .with_data(id, |b| dst[..n].copy_from_slice(&b[..n]));
         true
     }
 

@@ -32,32 +32,18 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use super::source::{PageId, PageSource};
+use crate::math::Transcendental;
 
-/// The element types a page may be viewed as.
+/// The element types a page may be viewed as: any [`Transcendental`] sample.
 ///
-/// A marker rather than a blanket impl: the cast is only sound for types whose
-/// alignment the source satisfies and whose bit pattern is valid when the page
-/// is zeroed, which is exactly the numeric family here.
-///
-/// # Safety
-///
-/// Implementors must have `align_of::<Self>() <= 8` and must be valid for every
-/// bit pattern (an all-zero page must be a valid `[Self]`).
-pub unsafe trait PageElement: Copy {
-    /// The all-zero value, so a page can be reset without a `Default` bound.
-    const ZERO: Self;
-}
+/// [`Transcendental`] is implemented by exactly `f32` and `f64`, so it already
+/// names the numeric family this pool serves — a second marker trait for the
+/// same set would be one concept with two representations. The cast below is
+/// sound for these types because both are at most 8-aligned (the source's
+/// alignment) and an all-zero page is a valid `[Self]` (`0.0`).
+pub trait PageElement: Transcendental {}
 
-/// `f32`: 4-byte aligned, and all-zero bits are `0.0`.
-#[allow(unsafe_code)]
-unsafe impl PageElement for f32 {
-    const ZERO: Self = 0.0;
-}
-/// `f64`: 8-byte aligned, and all-zero bits are `0.0`.
-#[allow(unsafe_code)]
-unsafe impl PageElement for f64 {
-    const ZERO: Self = 0.0;
-}
+impl<T: Transcendental> PageElement for T {}
 
 /// One page as the pool sees it.
 #[derive(Debug)]
