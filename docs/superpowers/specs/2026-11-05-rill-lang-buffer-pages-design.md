@@ -1,6 +1,7 @@
 # rill: buffers as pages of the shared page source (design)
 
-> **Status:** Design proposed; NOT implemented.
+> **Status:** IMPLEMENTED except step 7, which was dropped on measurement
+> (§5.1). See §5 for the commit of each step.
 > **Date:** 2026-11-05
 > **Measured on:** `82133b1` (after OD-77 was recorded).
 > **Supersedes:** the `world.buffers` half of
@@ -371,19 +372,56 @@ OD-77 disappears as a consequence: no site computes a table index from
 
 Each step compiles, passes the name-set gate, and is its own commit.
 
-| Step | Work | Gate |
+| Step | Work | Status |
 |---|---|---|
-| **1** | `PageSource` + `PagePool<T>` in `rill-core::memory`: take/retain/release, `with_data` round-trip, reuse after release, double-release no-op, class rounding, alignment of the cast | new unit tests green |
-| **2** | `WorldState` gains `pages: PagePool<T>`; `buffers` stays temporarily; `copy_buffer` and `buffers_len` read the pool | no new failures |
-| **3** | Constructors take a page (`ValueBufferConst`, `BufferFromDouble`, `BufferFromArray`, `exec_value_buffer_unary`); `ValueBufferLoadInput` keeps its current no-allocation semantics and is documented as such; `exec_value_foreign` takes `n_out` pages into a pre-sized `Vec<u32>` | no new failures |
-| **4** | The 15 `buffer_index` ops resolve `Value::Buffer(id)` from the arena; delete `buffer_index`, `buffer_index_fallback`, `buffers`, `alloc_buffers`; `num_buffers` becomes a budget | **OD-77 repro passes**; no new failures |
-| **5** | `drop_value_children` gains the `Buffer` arm; the three duplication sites `retain`; a reuse test | two constructors in sequence reuse ONE page |
-| **6** | Factory signature takes `Option<&mut PagePool<T>>`; `register.rs` updated (all 18 ignore it) | no new failures |
-| **7** | Arena and payload pool carve from the same `PageSource` (the older design's steps 2 and 4) | no new failures |
+| **1** | `PageSource` + `PagePool<T>` in `rill-core::memory` | **done** (`c38ce52`) |
+| **2** | Arena carves its slot pages from the world's `PageSource` | **done** (`96f3865`) |
+| **3** | Constructors take a page; `Value::Buffer` names a PAGE, not a register | **done** — OD-77 fixed (`141e7ee`, `03ef709`) |
+| **4** | Rename the pool honestly; drop the eager carve | **done** |
+| **5** | A page is released when the last value naming it dies | **done** (`e1cc031`) |
+| **5b** | `Value<T>` carries `RegionHandle<T>`; the pool hands out handles | **done** (`099aedb`) |
+| **6** | Factory signature takes `Option<&mut PagePool<T>>`; `BufferAllocator` is gone from the language | **done** (`1d14554`) |
+| **7** | Payload `BufferPool` carves its blocks from the same source | **DROPPED — see §5.1** |
 
-Steps 1-6 are the subject of this document; step 7 completes the older design.
+### 5.1 Step 7 is dropped, because allocation is COMPILE-TIME
 
----
+The original step 7 would have replaced the payload pool's `Vec<ArenaRef>` with
+a borrowed page slice, removing 109-704 `Vec` allocations. Measured, that is the
+wrong trade:
+
+**Those allocations are a build-time cost, not a run cost.** A counting global
+allocator over the real execution path reports the SAME 20 allocations per run
+for every program measured — `io` only, `io` + 8 scalars, `io` + `map` over a
+list, `io` + a buffer, `io` + an 8-element list. The payload pool contributes
+**zero** per run:
+
+| Budget | `Vec` allocations at SEAT |
+|---|---|
+| 512 | 7 |
+| 2048 | 109 |
+| 16384 | 704 |
+
+**Why there is no per-run cost to remove.**
+
+1. There are **no ticks**. `main :: IO ()` runs ONCE (`ProgramRunner::run` →
+   `run_main_io`); `seat` happens once in the constructor.
+2. `process()` will **never exist**. Execution models that arrive later are
+   THREAD implementations layered over `rill-io` backends, and those already
+   allocate their working buffers and delay buffers once, at construction —
+   which is what compilation can do.
+
+So every allocation in this system is **compile-time by construction**. The RT
+profile therefore regulates the RUN, and the run allocates nothing per program
+shape.
+
+**The cost of the original step 7** was not the 87 `take_buf`/`put_buf` sites or
+the 57 `Vec<ArenaRef>` sites; it was the LIFETIME. A borrowed payload makes
+`Value<'a, T>`, and `Value` just became an owning `Rc`-based `Value<T>`. That
+trades away the ownership model the rest of this work established, for a saving
+paid once at build time.
+
+**Anti-goal it would violate:** "a buffer that can move". A borrowed payload is
+exactly the kind of aliasing pressure the page model was introduced to remove.
 
 ## 6. Acceptance, measured not asserted
 
