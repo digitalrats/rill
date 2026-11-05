@@ -678,8 +678,30 @@ fn check_application_arity(
     what: &str,
 ) -> Result<(), CompileError> {
     if got > expected {
+        // The DIAGNOSTIC is a TYPE mismatch, because that is what the surplus
+        // argument actually is. Measured on GHC 9.10.3, for a function:
+        //
+        //     f x y = x + y;  f 1.0 2.0 3.0
+        //     • No instance for `Num (t0 -> Double)`
+        //       (maybe you haven't applied a function to enough arguments?)
+        //
+        // and for a constructor (`J :: a -> T a`):
+        //
+        //     J 1 2
+        //     • Couldn't match expected type: `t0 -> T Int`
+        //                   with actual type: `T a1`
+        //     • The function `J` is applied to two visible arguments,
+        //       but its type `a -> T a` has only one
+        //
+        // Neither is an arity verdict: arity > 1 is SUGAR for a curried nest,
+        // so the extra argument meets the RESULT, and the wrong number of
+        // arguments is a wrong TYPE. The count stays in the message as the
+        // concrete help GHC also gives, but the reason is the mismatch.
         return Err(CompileError::Type {
-            msg: format!("{what} expects {expected} argument(s), got {got}"),
+            msg: format!(
+                "{what} expects {expected} argument(s), got {got}: the surplus \
+                 argument meets the result type, which is not a function"
+            ),
             span,
         });
     }
@@ -10403,8 +10425,23 @@ fn infer_apply_impl_inner(
                 // argument CHECKING stays here, because a signature-less
                 // definition's formal types are recovered from its body and get
                 // this site's own diagnostic (PARK M10).
-                let what = format!("`{name}` references `{ref_name}`, which");
-                check_application_arity(ref_scheme.lam_count, args.len(), span, &what)?;
+                // ARITY COMES FROM THE TYPE, not from `lam_count`.
+                // `lam_count` counts the λs of the definition's HEAD, and a
+                // signature whose RESULT is an arrow makes the two disagree:
+                // measured on GHC 9.10.3,
+                //
+                //     f :: Double -> (Double -> Double)
+                //     f x = \y -> x + y
+                //     f 1.0 2.0        -- ACCEPTED
+                //
+                // has `lam_count == 1` and a call arity of 2. The type is the
+                // authority (Haskell 2010 §4.3.3: application consumes one
+                // parameter of a function type), so the verdict is taken from
+                // the scheme's own arrow spine, flattened.
+                let arity = match &ref_scheme.ty.vty {
+                    ValueTy::Thunk(..) => flatten_thunk(&ref_scheme.ty.vty).0.len(),
+                    _ => ref_scheme.lam_count,
+                };
                 let ty = ctx.instantiate(&ref_scheme);
                 // A named definition applied to its full argument list: the
                 // arguments still must match the formal parameter types
@@ -10412,7 +10449,25 @@ fn infer_apply_impl_inner(
                 // polymorphic definition (a generalized `a -> a`) defers instead
                 // of being pinned by this call.
                 check_def_call_args(ctx, name, args, &ty.vty)?;
-                return Ok(ArrowTy::value(applied_result(&ty.vty, args.len())));
+                // A SURPLUS argument is an ordinary application step, not an
+                // arity verdict: it meets the RESULT type. Measured on GHC
+                // 9.10.3, `f x = x; f 1.0 2.0` is "No instance for Fractional
+                // (t0 -> Double)" — the SAME shape the λ-callee path produces,
+                // because arity > 1 is sugar for a curried nest and an extra
+                // argument can only be a wrong TYPE.
+                let applied = applied_result(&ty.vty, args.len());
+                if args.len() > arity {
+                    for a in &args[arity..] {
+                        let at = infer_method_value_vty_expected(
+                            ctx,
+                            a,
+                            "argument",
+                            Some(applied.clone()),
+                        )?;
+                        unify_value(&at, &applied, &mut ctx.subst, a.span())?;
+                    }
+                }
+                return Ok(ArrowTy::value(applied));
             }
         }
         if args.len() != scheme.lam_count {
@@ -10432,9 +10487,13 @@ fn infer_apply_impl_inner(
                     vec![ValueTy::Double],
                 )));
             }
+            // A surplus argument here is still an application step against a
+            // non-function result, so the reason is the mismatch, not a count
+            // (GHC: "No instance for Num (t0 -> Double)").
             return Err(CompileError::Type {
                 msg: format!(
-                    "`{name}` expects {} argument(s), got {}",
+                    "`{name}` expects {} argument(s), got {}: the surplus argument \
+                     meets the result type, which is not a function",
                     scheme.lam_count,
                     args.len()
                 ),

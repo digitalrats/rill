@@ -215,6 +215,21 @@ fn the_user_definition_family_keeps_its_own_arity_rule() {
         over.contains("`f`") && over.contains("2 argument(s), got 3"),
         "the user-definition arity error must name the definition and the arity: {over}"
     );
+    // ARITY IS READ FROM THE TYPE, not from the definition's λ-HEAD. These two
+    // controls pin the distinction, measured on GHC 9.10.3: a signature whose
+    // RESULT is an arrow has a λ-HEAD of ONE parameter, yet `f 1.0 2.0` is a
+    // legal full application, while the same two-argument call against a one-
+    // argument definition is rejected.
+    assert_eq!(
+        run_num("f :: Double -> (Double -> Double); f x = \\y -> x + y; main = f 1.0 2.0;"),
+        3.0,
+        "a signature whose result is an arrow accepts the second argument"
+    );
+    let one = rejection("f x = x; main = f 1.0 2.0;");
+    assert!(
+        one.contains("1 argument(s), got 2"),
+        "a genuinely over-applied definition is still rejected: {one}"
+    );
     // A partial application of the same two-parameter definition is a value.
     assert_eq!(
         run_num("f x y = x + y; g :: Double -> Double; g = f 1.0; main = g 2.0;"),
