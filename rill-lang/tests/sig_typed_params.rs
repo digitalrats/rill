@@ -11,7 +11,7 @@
 pub mod common;
 
 use common::*;
-use rill_lang::arena::Value;
+use rill_lang::arena::Value32 as Value;
 
 /// Compile and evaluate the `main` expression of `src` in a single run,
 /// returning its value.

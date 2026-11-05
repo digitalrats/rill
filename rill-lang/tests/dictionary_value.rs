@@ -19,7 +19,7 @@
 //! a `drop_ref` on the dictionary as "the dictionary released its child".
 
 use rill_core::memory::{Arena, ArenaValue};
-use rill_lang::arena::{DictSlot, KernelId, Value, ValueKind};
+use rill_lang::arena::{DictSlot, KernelId, Value32 as Value, ValueKind};
 
 /// A leaf dictionary: a class with no superclasses and one kernel method.
 fn leaf_dict(method: KernelId) -> Value {

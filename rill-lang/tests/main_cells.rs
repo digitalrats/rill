@@ -8,7 +8,7 @@ pub mod common;
 use common::*;
 use rill_lang::ffi::ForeignRegistry;
 
-fn value_output(prog: &WorldState<f32, 256>) -> rill_lang::arena::Value {
+fn value_output(prog: &WorldState<f32, 256>) -> rill_lang::arena::Value32 {
     prog.arena()
         .get(prog.result().expect("the single run must produce a value"))
         .unwrap()
@@ -24,7 +24,7 @@ fn actor_param_defaults_to_zero() {
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_ffi(defs, expr, ffi).unwrap();
-    assert_eq!(value_output(&prog), rill_lang::arena::Value::Double(0.0));
+    assert_eq!(value_output(&prog), rill_lang::arena::Value32::Double(0.0));
 }
 
 // NOTE — DELETED (re-run surface removed; `test_eval` cannot inject params):

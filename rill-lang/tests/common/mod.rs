@@ -18,7 +18,7 @@
 //! `pub mod common;` in every test file, which keeps its items reachable (and
 //! the test binaries free of dead-code warnings) without a lint allow.
 
-use rill_lang::arena::Value;
+use rill_lang::arena::{Value32 as Value, Value32};
 use rill_lang::error::CompileError;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
@@ -85,7 +85,7 @@ fn eval_mode_at<const BUF: usize>(
 }
 
 /// The run result value of `world` (a clone of the arena slot).
-pub fn out_value(world: &WorldState<f32, 256>) -> Value {
+pub fn out_value(world: &WorldState<f32, 256>) -> Value32 {
     let r = world.result().expect("the program produced no result");
     world
         .arena()
@@ -116,7 +116,7 @@ pub fn buffers(world: &WorldState<f32, 256>, dst: &mut [f32]) -> bool {
 /// `Integer = IS Int# | IP ByteArray# | IN ByteArray#` (GHC's declaration), so a
 /// test that wants the NUMBER must decode the representation. This is the ONE
 /// decoder in the test suite, so a change to the constructors lands in one place.
-pub fn integer_value(prog: &WorldState<f32, 256>, v: &Value) -> num_bigint::BigInt {
+pub fn integer_value(prog: &WorldState<f32, 256>, v: &Value32) -> num_bigint::BigInt {
     match v {
         Value::Sum(tag, payload) => {
             let head = payload.first().and_then(|r| prog.arena().get(*r));
@@ -137,7 +137,7 @@ pub fn integer_value(prog: &WorldState<f32, 256>, v: &Value) -> num_bigint::BigI
     }
 }
 
-pub fn integral(prog: &WorldState<f32, 256>, v: &Value) -> i64 {
+pub fn integral(prog: &WorldState<f32, 256>, v: &Value32) -> i64 {
     match v {
         Value::Int(i) => *i,
         // `Integer` is a SUM now (`IS Int# | IP ByteArray# | IN ByteArray#`).
@@ -177,7 +177,7 @@ pub fn list_elems(
     world: &WorldState<f32, 256>,
     start: rill_lang::arena::ArenaRef,
 ) -> Vec<rill_lang::arena::ArenaRef> {
-    use rill_lang::arena::Value;
+    use rill_lang::arena::Value32 as Value;
     let cap = world.arena().capacity().max(1);
     let mut out = Vec::new();
     let mut cur = start;

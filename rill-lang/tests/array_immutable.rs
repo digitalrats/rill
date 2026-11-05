@@ -18,7 +18,7 @@
 pub mod common;
 
 use common::*;
-use rill_lang::arena::{ArenaRef, Value};
+use rill_lang::arena::{ArenaRef, Value32 as Value};
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program::WorldState;
 

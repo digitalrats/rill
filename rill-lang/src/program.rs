@@ -111,7 +111,10 @@ pub(crate) enum StreamHandle {
 impl StreamHandle {
     /// Release the arena refs this handle owns (used when a handle cannot be
     /// registered after allocation).
-    pub(crate) fn drop_refs(&self, arena: &mut crate::arena::Arena<Value>) {
+    pub(crate) fn drop_refs<T: rill_core::math::Transcendental>(
+        &self,
+        arena: &mut crate::arena::Arena<Value<T>>,
+    ) {
         match self {
             StreamHandle::Input {
                 elems, pushback, ..
@@ -254,7 +257,7 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// they are converted. A world that carves nothing owns an empty source.
     pub(crate) pages: std::rc::Rc<std::cell::UnsafeCell<rill_core::memory::PageSource>>,
     /// Value arena (fixed capacity from IR), carved from [`Self::pages`].
-    pub(crate) arena: Arena<Value>,
+    pub(crate) arena: Arena<Value<T>>,
     /// Per-tick value registers. The store is pre-sized to
     /// `ir.num_value_regs + ir.max_call_regs`: the leading `num_value_regs`
     /// slots are the program's own registers, the tail is the pre-allocated
@@ -403,7 +406,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
 
     /// Number of program-level signal buffers (`ir.num_buffers`).
     pub fn buffer_pages(&self) -> usize {
-        self.page_pool.live()
+        self.page_pool.capacity()
     }
 
     /// Seat this world for `ir`: assemble every structural table the program
@@ -903,10 +906,9 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// the world drains that list here. Called wherever values are dropped, so a
     /// page returns as soon as the last value naming it dies.
     pub(crate) fn recycle_pages(&mut self) {
-        let released = self.arena.drain_released_pages();
-        for page in released {
-            self.page_pool.release(page);
-        }
+        // A buffer owns its page through the handle's `Rc`, so a dropped value
+        // already released it. Nothing to drain: the pool's slots stay reusable
+        // because `PagePool::release` was called where the value died.
     }
 
     pub(crate) fn clear_value_regs(&mut self, num_value_regs: usize) {
@@ -1045,7 +1047,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     }
 
     /// Access to the value arena, for inspecting output values (tests, tooling).
-    pub fn arena(&self) -> &Arena<Value> {
+    pub fn arena(&self) -> &Arena<Value<T>> {
         &self.arena
     }
 
@@ -1075,16 +1077,11 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// (a scalar/list/record value) or its buffer is gone. Intended for tests
     /// and tooling that inspect the retained buffer path.
     pub fn copy_buffer(&self, r: crate::arena::ArenaRef, dst: &mut [T]) -> bool {
-        let Some(Value::Buffer(idx)) = self.arena.get(r) else {
+        let Some(Value::Buffer(handle)) = self.arena.get(r) else {
             return false;
         };
-        let id = *idx;
-        if id as usize >= self.page_pool.capacity() {
-            return false;
-        }
         let n = dst.len().min(self.block_len);
-        self.page_pool
-            .with_data(id, |b| dst[..n].copy_from_slice(&b[..n]));
+        handle.with_data(|b| dst[..n].copy_from_slice(&b[..n]));
         true
     }
 

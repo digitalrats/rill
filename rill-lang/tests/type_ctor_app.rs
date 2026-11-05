@@ -13,7 +13,7 @@
 pub mod common;
 
 use common::*;
-use rill_lang::arena::Value;
+use rill_lang::arena::Value32 as Value;
 
 /// Run `expr` and return the arena value it produced.
 fn value_of(defs: &str, expr: &str) -> Value {

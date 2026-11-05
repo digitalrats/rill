@@ -265,6 +265,37 @@ impl<T> ChunkedVec<T> {
         self.chunks.push(chunk);
     }
 
+    /// A store whose single chunk IS one page of `source`.
+    ///
+    /// `capacity` elements of `T` live in that page; nothing is bump-allocated
+    /// and nothing is ever released (the page belongs to the source). This is
+    /// how a page is presented as a `ChunkedVec`, so a buffer can be a
+    /// [`RegionHandle`](super::region::RegionHandle) instead of a table index.
+    pub fn over_page(
+        source: Rc<UnsafeCell<PageSource>>,
+        page: super::source::PageId,
+        capacity: usize,
+    ) -> Self {
+        assert!(
+            capacity.is_power_of_two(),
+            "chunk_cap must be a power of two"
+        );
+        // SAFETY: single-threaded; no `&mut` into the source is live while we
+        // take the pointer, and a page never moves.
+        #[allow(unsafe_code)]
+        let ptr = unsafe { &mut *source.get() }.bytes_mut(page).as_mut_ptr() as *mut T;
+        let s = Self {
+            chunks: vec![Chunk::Carved { ptr, len: capacity }],
+            pages: Pages::carved(source),
+            chunk_cap: capacity,
+            bits: capacity.trailing_zeros(),
+            len: capacity,
+        };
+        // The page's bytes come zeroed from the source and `T: Zeroable`, so no
+        // element must be written here; `T::ZERO` is what a reader sees.
+        s
+    }
+
     /// Map a logical index to its (chunk, offset) pair.
     #[inline]
     fn split(&self, i: usize) -> (usize, usize) {

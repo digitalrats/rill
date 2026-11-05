@@ -409,7 +409,7 @@ fn alloc_integer<T: Transcendental, const BUF: usize>(
 /// The ONE bridge from the representation to arithmetic: every consumer reads a
 /// `BigInt`, so no caller can invent a second interpretation of the three
 /// constructors.
-fn integer_of(arena: &Arena<Value>, r: ArenaRef) -> Option<BigInt> {
+fn integer_of<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Option<BigInt> {
     let Value::Sum(tag, payload) = arena.get(r)? else {
         return None;
     };
@@ -456,7 +456,7 @@ fn value_reg_ctor<T: Transcendental, const BUF: usize>(
 fn alloc_owned<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    v: Value,
+    v: Value<T>,
 ) -> Option<ArenaRef> {
     match world.arena.alloc(v) {
         Ok(r) => Some(r),
@@ -488,8 +488,8 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     reg: usize,
     base: usize,
-) -> u32 {
-    // A buffer operand's PAGE ID is the only thing that identifies its samples.
+) -> rill_core::memory::RegionHandle<T> {
+    // A buffer operand's PAGE is the only thing that identifies its samples.
     // There is deliberately NO register-number fallback: deriving an id from
     // `reg + base` is exactly the defect that made a buffer created inside a
     // call frame read outside the table (`index out of bounds: the len is 12
@@ -501,15 +501,23 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
         .copied()
         .flatten()
         .and_then(|r| match world.arena.get(r) {
-            Some(Value::Buffer(id)) => Some(*id),
+            Some(Value::Buffer(handle)) => Some(handle.clone()),
             _ => None,
         });
     match found {
-        Some(id) => id,
+        Some(handle) => handle,
         None => {
             world.value_regs[reg + base] = None;
             latch_fault(ir, world, "buffer operand is not a buffer value");
-            0
+            // A dangling handle over a zero-length page: the caller's op then
+            // does nothing useful, and the latched fault ends the tick.
+            rill_core::memory::RegionHandle::new_over(
+                std::rc::Rc::new(std::cell::UnsafeCell::new(
+                    rill_core::memory::MemoryRegion::with_capacity(0, 1, T::ZERO),
+                )),
+                0,
+                0,
+            )
         }
     }
 }
@@ -519,14 +527,10 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
 fn recount_children<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    v: &Value,
+    v: &Value<T>,
 ) {
-    // A duplicated buffer value is one MORE value naming the same page, so the
-    // page's count rises with it. `drop_value_children`'s `Buffer` arm is the
-    // matching release; the two walkers stay symmetric by construction.
-    if let Value::Buffer(id) = v {
-        world.page_pool.retain(*id);
-    }
+    // A buffer clone already increments the page's `Rc`, so duplicating a
+    // buffer value needs no bookkeeping here: ownership IS the handle's count.
     match v {
         Value::Record(fields) | Value::Sum(_, fields) => {
             for f in fields {
@@ -581,11 +585,11 @@ fn recount_children<T: Transcendental, const BUF: usize>(
                 _ = world.arena.copy(*s);
             }
         }
-        // A buffer releases its PAGE. The pool's count is per VALUE, not per
-        // arena slot: `let b = … in [b, b]` puts one id in two slots, and the
-        // arena's RC counts slots, so the page would be freed while a second
-        // value still named it without this.
-        Value::Buffer(id) => world.page_pool.release(*id),
+        // A buffer owns its page through the handle's `Rc`: dropping the last
+        // value over a page frees it, so there is nothing to release here. The
+        // POOL is told separately (see `WorldState::recycle_pages`) so it can
+        // reuse the slot.
+        Value::Buffer(handle) => world.page_pool.release(handle),
         // An unforced/forcing/bottom cell and bottom itself own nothing.
         Value::ThunkCell(_) | Value::Bottom | Value::Nil => {}
         // Leaf values own no children.
@@ -595,8 +599,8 @@ fn recount_children<T: Transcendental, const BUF: usize>(
 
 /// Copy a SLOT's value into a fresh slot: pooled payload copy + child recount.
 ///
-/// Unlike [`alloc_copy`], which takes a `&Value` (used for values not owned by
-/// the arena), this takes the slot ref so no `&Value` borrow of the arena is
+/// Unlike [`alloc_copy`], which takes a `&Value<T>` (used for values not owned by
+/// the arena), this takes the slot ref so no `&Value<T>` borrow of the arena is
 /// held while the pool is mutated — the borrow-checker-safe RT path.
 fn alloc_copy_slot<T: Transcendental, const BUF: usize>(
     ir: &Ir,
@@ -620,7 +624,7 @@ fn alloc_copy_slot<T: Transcendental, const BUF: usize>(
 fn alloc_copy<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    v: &Value,
+    v: &Value<T>,
 ) -> Option<ArenaRef> {
     let cloned = pool_clone_value(ir, world, v);
     recount_children(ir, world, &cloned);
@@ -659,8 +663,8 @@ fn copy_owned<T: Transcendental, const BUF: usize>(
 fn pool_clone_value<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    v: &Value,
-) -> Value {
+    v: &Value<T>,
+) -> Value<T> {
     match v {
         Value::Record(fields) | Value::Sum(_, fields) => {
             let mut out = match world.arena.take_buf(fields.len()) {
@@ -756,7 +760,7 @@ fn read_field_refs<T: Transcendental, const BUF: usize>(
 fn drop_value_children<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    v: &Value,
+    v: &Value<T>,
 ) {
     match v {
         Value::Record(fields) | Value::Sum(_, fields) => {
@@ -826,7 +830,7 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
 ///
 /// `Closure` values are unordered — reaching one is a lowering bug (the type
 /// checker rejects `Ord` over functions).
-fn value_cmp(arena: &Arena<Value>, a: ArenaRef, b: ArenaRef) -> i8 {
+fn value_cmp<T: Transcendental>(arena: &Arena<Value<T>>, a: ArenaRef, b: ArenaRef) -> i8 {
     // A list is a `Cons` chain, and it is compared ELEMENT-WISE: the generic
     // path would order two chains by `kind_rank`, which says nothing about their
     // contents.
@@ -847,7 +851,10 @@ fn value_cmp(arena: &Arena<Value>, a: ArenaRef, b: ArenaRef) -> i8 {
 /// itself a list stops the walk, and a chain longer than the arena capacity
 /// (an infinite list) gives up, which is the only honest answer for an order
 /// that no finite comparison can decide.
-fn flatten_list_ref(arena: &Arena<Value>, r: ArenaRef) -> Option<Vec<ArenaRef>> {
+fn flatten_list_ref<T: Transcendental>(
+    arena: &Arena<Value<T>>,
+    r: ArenaRef,
+) -> Option<Vec<ArenaRef>> {
     if !matches!(arena.get(r), Some(Value::Cons(..)) | Some(Value::Nil)) {
         return None;
     }
@@ -872,7 +879,7 @@ fn flatten_list_ref(arena: &Arena<Value>, r: ArenaRef) -> Option<Vec<ArenaRef>> 
     Some(out)
 }
 
-fn value_cmp_ref(arena: &Arena<Value>, a: &Value, b: &Value) -> i8 {
+fn value_cmp_ref<T: Transcendental>(arena: &Arena<Value<T>>, a: &Value<T>, b: &Value<T>) -> i8 {
     use Value::*;
     match (a, b) {
         (Int(x), Int(y)) => x.cmp(y) as i8,
@@ -955,7 +962,11 @@ fn value_cmp_ref(arena: &Arena<Value>, a: &Value, b: &Value) -> i8 {
     }
 }
 
-fn cmp_ref_slices(arena: &Arena<Value>, xs: &[ArenaRef], ys: &[ArenaRef]) -> i8 {
+fn cmp_ref_slices<T: Transcendental>(
+    arena: &Arena<Value<T>>,
+    xs: &[ArenaRef],
+    ys: &[ArenaRef],
+) -> i8 {
     for (i, x) in xs.iter().enumerate() {
         let Some(y) = ys.get(i) else {
             return 1;
@@ -968,7 +979,7 @@ fn cmp_ref_slices(arena: &Arena<Value>, xs: &[ArenaRef], ys: &[ArenaRef]) -> i8 
     xs.len().cmp(&ys.len()) as i8
 }
 
-fn kind_rank(v: &Value) -> i8 {
+fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
     use Value::*;
     match v {
         // Rank 0 belonged to the retired inline boolean arm. A boolean is now a
@@ -1127,7 +1138,7 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
 
 /// Read a scalar value as `f64`: a Double reads directly, an Int widens.
 /// Non-numeric values (records, sums, closures, `Void`) read as `None`.
-fn value_to_f64(v: &Value) -> Option<f64> {
+fn value_to_f64<T: Transcendental>(v: &Value<T>) -> Option<f64> {
     match v {
         Value::Double(f) => Some(*f),
         Value::Int(i) => Some(*i as f64),
@@ -1477,10 +1488,10 @@ fn reg_is_buffer<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     reg: usize,
     drops: &mut Vec<ArenaRef>,
-) -> Option<u32> {
+) -> Option<rill_core::memory::RegionHandle<T>> {
     let r = forced_operand(ir, world, reg, drops)?;
     match world.arena.get(r) {
-        Some(Value::Buffer(id)) => Some(*id),
+        Some(Value::Buffer(handle)) => Some(handle.clone()),
         _ => None,
     }
 }
@@ -1508,7 +1519,7 @@ fn exec_value_buffer_unary<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     op: ValueUnOp,
     dst: usize,
-    src_idx: u32,
+    src_idx: rill_core::memory::RegionHandle<T>,
     base: usize,
 ) {
     let n = world.block_len;
@@ -1516,10 +1527,8 @@ fn exec_value_buffer_unary<T: Transcendental, const BUF: usize>(
         return;
     };
     let mut scratch = [T::ZERO; BUF];
-    world
-        .page_pool
-        .with_data(src_idx, |s| scratch[..n].copy_from_slice(&s[..n]));
-    world.page_pool.with_data_mut(di, |b| match op {
+    src_idx.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
+    di.with_data_mut(|b| match op {
         ValueUnOp::Negate => apply_un_slice(UnOp::Neg, &scratch[..n], &mut b[..n]),
         ValueUnOp::Abs => apply_un_slice(UnOp::Abs, &scratch[..n], &mut b[..n]),
         ValueUnOp::Signum => {
@@ -1545,7 +1554,7 @@ fn exec_value_buffer_unary<T: Transcendental, const BUF: usize>(
 fn take_buffer_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-) -> Option<u32> {
+) -> Option<rill_core::memory::RegionHandle<T>> {
     match world.page_pool.take() {
         Some(id) => Some(id),
         None => {
@@ -1738,7 +1747,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            world.page_pool.with_data_mut(di, |b| b[..n].fill(out));
+            di.with_data_mut(|b| b[..n].fill(out));
             world.value_regs[dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
     }
@@ -1780,7 +1789,7 @@ fn exec_value_from_rational<T: Transcendental, const BUF: usize>(
                     let Some(di) = take_buffer_page(ir, world) else {
                         return;
                     };
-                    world.page_pool.with_data_mut(di, |b| b[..n].fill(out));
+                    di.with_data_mut(|b| b[..n].fill(out));
                     world.value_regs[dst + base] = alloc_owned(ir, world, Value::Buffer(di));
                 }
                 // `Integer` has no `Fractional` instance (Haskell 2010 §6.4.4),
@@ -1917,7 +1926,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             ) {
                 // A safe copy: recount (RC++) the children so the cell owns
                 // them independently of src.
-                let new_value: Option<Value> = match world.arena.get(sr).cloned() {
+                let new_value: Option<Value<T>> = match world.arena.get(sr).cloned() {
                     Some(v) => {
                         recount_children(ir, world, &v);
                         Some(v.clone())
@@ -2906,9 +2915,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            world.page_pool.with_data_mut(di, |b| {
-                crate::buffer_math::fill_into(&mut b[..n], T::from_f64(*value))
-            });
+            di.with_data_mut(|b| crate::buffer_math::fill_into(&mut b[..n], T::from_f64(*value)));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
         ValueInstr::ValueBufferStateRead { dst, slot } => {
@@ -2916,9 +2923,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            world.page_pool.with_data_mut(di, |b| {
-                b[..n].copy_from_slice(&world.block_state[*slot][..n])
-            });
+            di.with_data_mut(|b| b[..n].copy_from_slice(&world.block_state[*slot][..n]));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
         ValueInstr::ValueBufferUn { dst, op, src } => {
@@ -2928,10 +2933,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 return;
             };
             let mut scratch = [T::ZERO; BUF];
-            world
-                .page_pool
-                .with_data(si, |s| scratch[..n].copy_from_slice(&s[..n]));
-            world.page_pool.with_data_mut(di, |b| {
+            si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
+            di.with_data_mut(|b| {
                 apply_un_slice(*op, &scratch[..n], &mut b[..n]);
             });
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
@@ -2945,13 +2948,9 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             };
             let mut sa = [T::ZERO; BUF];
             let mut sb = [T::ZERO; BUF];
-            world
-                .page_pool
-                .with_data(ai, |s| sa[..n].copy_from_slice(&s[..n]));
-            world
-                .page_pool
-                .with_data(bi, |s| sb[..n].copy_from_slice(&s[..n]));
-            world.page_pool.with_data_mut(di, |out| {
+            ai.with_data(|s| sa[..n].copy_from_slice(&s[..n]));
+            bi.with_data(|s| sb[..n].copy_from_slice(&s[..n]));
+            di.with_data_mut(|out| {
                 apply_bin_slice(*op, &sa[..n], &sb[..n], &mut out[..n]);
             });
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
@@ -2963,12 +2962,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 return;
             };
             let mut scratch = [T::ZERO; BUF];
-            world
-                .page_pool
-                .with_data(si, |s| scratch[..n].copy_from_slice(&s[..n]));
-            world
-                .page_pool
-                .with_data_mut(di, |b| b[..n].copy_from_slice(&scratch[..n]));
+            si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
+            di.with_data_mut(|b| b[..n].copy_from_slice(&scratch[..n]));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
         ValueInstr::ValueBufferFill { dst, src } => {
@@ -2997,17 +2992,13 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            world
-                .page_pool
-                .with_data_mut(di, |b| b[..n].fill(T::from_f64(v)));
+            di.with_data_mut(|b| b[..n].fill(T::from_f64(v)));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
         ValueInstr::ValueBufferStateWrite { slot, src } => {
             let n = world.block_len;
             let si = buffer_page(ir, world, *src, base);
-            world.page_pool.with_data(si, |s| {
-                world.block_state_next[*slot][..n].copy_from_slice(&s[..n])
-            });
+            si.with_data(|s| world.block_state_next[*slot][..n].copy_from_slice(&s[..n]));
         }
         ValueInstr::ValueCallForeign {
             dst,
@@ -3022,7 +3013,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            world.page_pool.with_data_mut(di, |b| b[..n].fill(v));
+            di.with_data_mut(|b| b[..n].fill(v));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
     }
@@ -3346,7 +3337,7 @@ fn array_shape<T: Transcendental, const BUF: usize>(
     // what GHC 9.10.3 answers), so the standard `Ix Integer` /
     // `Ix (Pair Integer Integer)` instances reach here. Both tracks denote the
     // same number for any bounds an arena can hold.
-    let integral = |v: &Value| matches!(v, Value::Int(_) | Value::Sum(..));
+    let integral = |v: &Value<T>| matches!(v, Value::Int(_) | Value::Sum(..));
     match (world.arena.get(f0), world.arena.get(f1)) {
         (Some(a), Some(b)) if integral(a) && integral(b) => {
             let (Some(lo), Some(hi)) = (
@@ -4766,7 +4757,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // came from the `Ix Integer` instance while the stored flat layout
             // was addressed with the narrowed value. Classifying by the
             // OPERAND's own kind keeps the two in step.
-            let integral_kind = |v: &Value| match v {
+            let integral_kind = |v: &Value<T>| match v {
                 Value::Sum(..) => Some(true),
                 Value::Int(_) => Some(false),
                 _ => None,
@@ -5090,9 +5081,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let si = buffer_page(ir, world, args[0], base);
             let n = world.block_len.min(world.page_pool.len());
             let mut scratch = [T::ZERO; BUF];
-            world
-                .page_pool
-                .with_data(si, |s| scratch[..n].copy_from_slice(&s[..n]));
+            si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
             let mut elems = match world.arena.take_buf(n) {
                 Ok(b) => b,
                 Err(_) => {
@@ -5168,7 +5157,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return;
             };
             let n = world.block_len.min(world.page_pool.len());
-            world.page_pool.with_data_mut(di, |b| {
+            di.with_data_mut(|b| {
                 let copy = len.min(n);
                 b[..copy].copy_from_slice(&scratch[..copy]);
                 // Zero-pad a shorter array so the live block is deterministic.
@@ -5212,7 +5201,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return;
             };
             let n = world.block_len.min(world.page_pool.len());
-            world.page_pool.with_data_mut(di, |b| b[..n].fill(value));
+            di.with_data_mut(|b| b[..n].fill(value));
             world.value_regs[dst] = alloc_owned(ir, world, Value::Buffer(di));
         }
         Gcd => {
@@ -7286,7 +7275,7 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
             return r; // already WHNF (eager callable, or a non-callable value)
         };
         let (fragment, env, cell) = (*fragment, *env, *cell);
-        let state: Option<Value> = world.arena.get(cell).cloned();
+        let state: Option<Value<T>> = world.arena.get(cell).cloned();
         match state {
             Some(Value::ThunkCell(ThunkState::Forced(res))) => {
                 // Cycle guard: a memoized result that re-enters a cell already
@@ -7424,13 +7413,13 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         bi.name
     );
     let n = world.block_len;
-    let src_bufs: Vec<u32> = srcs
+    let src_bufs: Vec<rill_core::memory::RegionHandle<T>> = srcs
         .iter()
         .map(|&r| buffer_page(ir, world, r, base))
         .collect();
     // One PAGE per output channel, taken from the pool. A multi-output built-in
     // cannot reuse a register-derived id: `dst + ch` is not a page (OD-77).
-    let dst_bufs: Vec<u32> = (0..n_out)
+    let dst_bufs: Vec<rill_core::memory::RegionHandle<T>> = (0..n_out)
         .map_while(|_| take_buffer_page(ir, world))
         .collect();
     if dst_bufs.len() < n_out {
@@ -7451,14 +7440,12 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         let maybe_in = if n_in == 0 {
             None
         } else {
-            world
-                .page_pool
-                .with_data(src_bufs[0], |s| scratch[..n].copy_from_slice(&s[..n]));
+            src_bufs[0].with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
             Some(&scratch[..n])
         };
         match &mut world.builtins[instance] {
             crate::program::BuiltinInst::Block(b) => {
-                world.page_pool.with_data_mut(dst_bufs[0], |out| {
+                dst_bufs[0].with_data_mut(|out| {
                     let _ = b.process(maybe_in, &mut out[..n]);
                 });
             }
@@ -7472,7 +7459,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
                 let mut in_bufs: [FixedBuffer<T, BUF>; MAX_BUILTIN_CHANNELS] =
                     std::array::from_fn(|_| FixedBuffer::new());
                 for ch in 0..n_in {
-                    world.page_pool.with_data(src_bufs[ch], |s| {
+                    src_bufs[ch].with_data(|s| {
                         in_bufs[ch][..n].copy_from_slice(&s[..n]);
                     });
                 }
@@ -7493,7 +7480,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
                     &mut out_refs[..n_out],
                 );
                 for (ch, ob) in out_bufs.iter().take(n_out).enumerate() {
-                    world.page_pool.with_data_mut(dst_bufs[ch], |out| {
+                    dst_bufs[ch].with_data_mut(|out| {
                         out[..n].copy_from_slice(&ob[..n]);
                     });
                 }
@@ -7502,7 +7489,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
                 let mut inp: [[T; BUF]; MAX_BUILTIN_CHANNELS] =
                     std::array::from_fn(|_| [T::ZERO; BUF]);
                 for (ch, _) in srcs.iter().enumerate() {
-                    world.page_pool.with_data(src_bufs[ch], |s| {
+                    src_bufs[ch].with_data(|s| {
                         inp[ch][..n].copy_from_slice(&s[..n]);
                     });
                 }
@@ -7513,7 +7500,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
                     &mut out_buf.as_flattened_mut()[..n_out * n],
                 );
                 for (ch, page) in dst_bufs.iter().enumerate().take(n_out) {
-                    world.page_pool.with_data_mut(*page, |out| {
+                    page.with_data_mut(|out| {
                         let start = ch * n;
                         out[..n].copy_from_slice(&out_buf.as_flattened()[start..start + n]);
                     });
@@ -7522,7 +7509,8 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         }
     }
     for (i, page) in dst_bufs.iter().enumerate().take(n_out) {
-        world.value_regs[first_dst + i + base] = alloc_owned(ir, world, Value::Buffer(*page));
+        world.value_regs[first_dst + i + base] =
+            alloc_owned(ir, world, Value::Buffer(page.clone()));
     }
 }
 
@@ -8413,7 +8401,7 @@ mod value_cmp_tests {
     #[test]
     fn value_cmp_orders_structural() {
         use crate::arena::{Arena, Value};
-        let mut a = Arena::with_capacity(16);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(16);
         let r1 = a.alloc(Value::Double(1.0)).unwrap();
         let r2 = a.alloc(Value::Double(2.0)).unwrap();
         assert!(value_cmp(&a, r1, r2) < 0);
@@ -8437,7 +8425,7 @@ mod value_cmp_tests {
         );
     }
 
-    fn int_list(a: &mut Arena<Value>, len: usize) -> ArenaRef {
+    fn int_list(a: &mut Arena<Value<f32>>, len: usize) -> ArenaRef {
         // A list is a `Cons` chain ending in `Nil` — the only representation.
         let mut tail = a.alloc(Value::Nil).unwrap();
         for _ in 0..len {
@@ -8450,7 +8438,7 @@ mod value_cmp_tests {
     #[test]
     fn value_cmp_orders_containers() {
         use crate::arena::{Arena, Value};
-        let mut a = Arena::with_capacity(32);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(32);
         let f1 = a.alloc(Value::Double(1.0)).unwrap();
         let f2 = a.alloc(Value::Double(2.0)).unwrap();
 
@@ -8514,7 +8502,7 @@ mod value_cmp_tests {
         // wrap at i8 (127+ elements would otherwise invert the order).
         // A list is a `Cons` chain now, so each element costs one arena slot
         // (plus one `Nil` per list) instead of one slot for the whole list.
-        let mut a = Arena::with_capacity(2048);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(2048);
         let l200a = int_list(&mut a, 200);
         let l200b = int_list(&mut a, 200);
         let l201 = int_list(&mut a, 201);
@@ -9010,7 +8998,7 @@ mod dictionary_walker_tests {
     /// A dictionary whose `supers` names `super_ref` and whose two method slots
     /// are FRAGMENTS `0` and `1` — the two lowest arena refs, which the test
     /// keeps allocated so a ref-walking bug is observable.
-    fn dict(super_ref: ArenaRef) -> Value {
+    fn dict(super_ref: ArenaRef) -> Value<f32> {
         Value::Dictionary {
             supers: vec![super_ref],
             methods: vec![

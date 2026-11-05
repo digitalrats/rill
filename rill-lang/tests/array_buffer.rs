@@ -12,7 +12,7 @@
 pub mod common;
 
 use common::*;
-use rill_lang::arena::Value;
+use rill_lang::arena::Value32 as Value;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program::WorldState;
 use rill_lang::register;

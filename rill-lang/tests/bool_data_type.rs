@@ -15,7 +15,7 @@
 pub mod common;
 
 use common::*;
-use rill_lang::arena::{Value, BOOL_FALSE_TAG, BOOL_TRUE_TAG};
+use rill_lang::arena::{Value32 as Value, BOOL_FALSE_TAG, BOOL_TRUE_TAG};
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 

@@ -12,7 +12,7 @@
 pub mod common;
 
 use common::*;
-use rill_lang::arena::Value;
+use rill_lang::arena::Value32 as Value;
 use rill_lang::error::CompileError;
 
 /// Evaluate the `main` expression of `src` and return its value.

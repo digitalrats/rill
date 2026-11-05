@@ -16,7 +16,7 @@
 pub mod common;
 
 use common::*;
-use rill_lang::arena::Value;
+use rill_lang::arena::Value32 as Value;
 use rill_lang::error::CompileError;
 
 /// Compile `defs` + the value expression `expr`, run it once, and return the

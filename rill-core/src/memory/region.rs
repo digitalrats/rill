@@ -65,6 +65,36 @@ impl<T: Clone> MemoryRegion<T> {
     }
 }
 
+impl<T: Clone> MemoryRegion<T> {
+    /// A region whose slab IS one page of `source`.
+    ///
+    /// The page's bytes are borrowed, not copied: `capacity` is how many `T`
+    /// elements they hold. Nothing bump-allocates from this region — it exists
+    /// so a page can be presented through the same [`RegionHandle`] a
+    /// `MemoryRegion` slab uses, which is what lets a buffer be a typed,
+    /// reference-counted value instead of an index into a side table.
+    ///
+    /// `fill` seeds the elements so a fresh buffer reads as zeros.
+    ///
+    /// # Safety-relevant invariant
+    /// The page must be at least `capacity * size_of::<T>()` bytes and
+    /// 8-aligned; [`PageSource`](super::source::PageSource) guarantees both for
+    /// any `T` with `align_of::<T>() <= 8` (every element in this family).
+    pub fn from_page(
+        source: std::rc::Rc<std::cell::UnsafeCell<super::source::PageSource>>,
+        page: super::source::PageId,
+        capacity: usize,
+        fill: T,
+    ) -> Self {
+        let _ = fill;
+        Self {
+            slab: ChunkedVec::over_page(source, page, capacity),
+            next: capacity,
+            chunk_cap: capacity.max(1),
+        }
+    }
+}
+
 /// A reference-counted view over a [`MemoryRegion`] slab.
 pub struct RegionHandle<T> {
     region: Rc<UnsafeCell<MemoryRegion<T>>>,
@@ -73,6 +103,20 @@ pub struct RegionHandle<T> {
 }
 
 impl<T> RegionHandle<T> {
+    /// A handle over `region` covering `offset..offset+len`.
+    pub fn new_over(region: Rc<UnsafeCell<MemoryRegion<T>>>, offset: usize, len: usize) -> Self {
+        Self {
+            region,
+            offset,
+            len,
+        }
+    }
+
+    /// Whether `other` is a handle over the SAME page (same region and range).
+    pub fn same_page(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.region, &other.region) && self.offset == other.offset
+    }
+
     /// Starting offset in the slab.
     pub fn offset(&self) -> usize {
         self.offset

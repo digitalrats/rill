@@ -21,7 +21,7 @@ pub mod common;
 
 use common::*;
 use rill_core::traits::ParamValue;
-use rill_lang::arena::Value;
+use rill_lang::arena::Value32 as Value;
 use rill_lang::compile;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;

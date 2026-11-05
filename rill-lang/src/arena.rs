@@ -191,8 +191,8 @@ pub enum KernelId {
 }
 
 /// A heap value stored in an [`Arena`] slot.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
+#[derive(Debug, Clone)]
+pub enum Value<T: rill_core::math::Transcendental> {
     /// Signed integer payload.
     Int(i64),
     /// Floating-point payload.
@@ -276,7 +276,13 @@ pub enum Value {
     /// opaque region id resolved against the program's allocator (SP-4 §7).
     /// Leaf value: owns no arena children; the `RegionHandle`'s RC is the
     /// buffer lifetime.
-    Buffer(u32),
+    /// A first-class signal buffer: the PAGE itself, as a region handle.
+    ///
+    /// The handle IS the page (backing slab + offset + length) behind an `Rc`,
+    /// so owning the value owns the page — there is no id and no side table. A
+    /// buffer created inside a call frame therefore cannot address another
+    /// frame's memory (that was OD-77, when this was a register index).
+    Buffer(rill_core::memory::RegionHandle<T>),
     /// The force-state cell behind a thunk (rc 1; mutated by forcing).
     ThunkCell(ThunkState),
     /// Divergent computation (bottom); propagates through strict ops.
@@ -323,7 +329,40 @@ pub enum Value {
     },
 }
 
-impl Value {
+/// The `f32` view of a value.
+///
+/// The engine is generic over `T` because a buffer carries a typed
+/// [`RegionHandle<T>`](rill_core::memory::RegionHandle), but almost every
+/// consumer works with the `f32` instantiation. This alias keeps those call
+/// sites readable.
+pub type Value32 = Value<f32>;
+
+impl<T: rill_core::math::Transcendental> PartialEq for Value<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            // Two buffers are the same value only when they name the SAME page.
+            (Value::Buffer(a), Value::Buffer(b)) => a.same_page(b),
+            // Everything else compares as before; the remaining variants hold no
+            // `T`-typed data, so this defers to a structural comparison of the
+            // non-buffer shapes.
+            (a, b) => match (non_buffer_key(a), non_buffer_key(b)) {
+                (Some(x), Some(y)) => x == y,
+                _ => false,
+            },
+        }
+    }
+}
+
+/// A comparable projection of a non-buffer value, used by the hand-written
+/// `PartialEq` above. `None` for a buffer, which compares by page identity.
+fn non_buffer_key<T: rill_core::math::Transcendental>(v: &Value<T>) -> Option<String> {
+    match v {
+        Value::Buffer(_) => None,
+        other => Some(format!("{other:?}")),
+    }
+}
+
+impl<T: rill_core::math::Transcendental> Value<T> {
     /// The [`ValueKind`] of this value.
     pub fn kind(&self) -> ValueKind {
         match self {
@@ -358,7 +397,7 @@ impl Value {
     /// no producer can disagree about the tag assignment. It is a value-level
     /// helper only — nothing in the type system, the arena, the RC walkers or
     /// the renderer knows that `Sum(1, [])` is `True`.
-    pub fn bool(b: bool) -> Value {
+    pub fn bool(b: bool) -> Value<T> {
         Value::Sum(if b { BOOL_TRUE_TAG } else { BOOL_FALSE_TAG }, Vec::new())
     }
 
@@ -375,7 +414,7 @@ impl Value {
     }
 }
 
-impl ArenaValue for Value {
+impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
     fn visit_refs(&self, mut f: impl FnMut(ArenaRef)) {
         match self {
             Value::Record(fields) | Value::Sum(_, fields) => {
@@ -471,16 +510,6 @@ impl ArenaValue for Value {
         }
     }
 
-    /// A buffer names a page of the world's pool, so releasing the value
-    /// releases the page. The pool's count is per VALUE (one id can sit in two
-    /// arena slots), which is why the page count lives there and not here.
-    fn take_released_page(&mut self) -> Option<u32> {
-        match self {
-            Value::Buffer(id) => Some(*id),
-            _ => None,
-        }
-    }
-
     fn detach_payload(&mut self) -> Option<Vec<ArenaRef>> {
         match self {
             Value::Record(fields) | Value::Sum(_, fields) => Some(std::mem::take(fields)),
@@ -504,15 +533,15 @@ mod tests {
         // widest variant is unchanged. The ceiling still matters: `Rational` and
         // `Bytes` are boxed for exactly this reason.
         assert!(
-            std::mem::size_of::<Value>() <= 48,
+            std::mem::size_of::<Value<f32>>() <= 48,
             "Value must not grow: {} bytes",
-            std::mem::size_of::<Value>()
+            std::mem::size_of::<Value<f32>>()
         );
     }
 
     #[test]
     fn thunk_visits_env_and_cell() {
-        let mut a = Arena::with_capacity(16);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(16);
         let env = a.alloc(Value::Record(vec![])).unwrap();
         let cell = a.alloc(Value::ThunkCell(ThunkState::Unforced)).unwrap();
         let t = a
@@ -531,7 +560,7 @@ mod tests {
 
     #[test]
     fn thunk_cell_forced_keeps_result_alive() {
-        let mut a = Arena::with_capacity(16);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(16);
         let res = a.alloc(Value::Int(7)).unwrap();
         let cell = a.alloc(Value::ThunkCell(ThunkState::Forced(res))).unwrap();
         a.copy(res).unwrap();
@@ -541,7 +570,7 @@ mod tests {
 
     #[test]
     fn array_visits_bounds_then_elems() {
-        let mut a = Arena::with_capacity(24);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
         let lo = a.alloc(Value::Int(0)).unwrap();
         let hi = a.alloc(Value::Int(2)).unwrap();
         let bounds = a.alloc(Value::Record(vec![lo, hi])).unwrap();
@@ -562,7 +591,7 @@ mod tests {
 
     #[test]
     fn array_clone_pooled_preserves_shape() {
-        let mut a = Arena::with_capacity(24);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
         a.pool = BufferPool::new(8, false); // budget one class-0 buffer
         let lo = a.alloc(Value::Int(0)).unwrap();
         let hi = a.alloc(Value::Int(2)).unwrap();
@@ -598,7 +627,7 @@ mod tests {
 
     #[test]
     fn array_detach_payload_reclaims_elems() {
-        let mut a = Arena::with_capacity(24);
+        let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
         let lo = a.alloc(Value::Int(0)).unwrap();
         let hi = a.alloc(Value::Int(2)).unwrap();
         let bounds = a.alloc(Value::Record(vec![lo, hi])).unwrap();

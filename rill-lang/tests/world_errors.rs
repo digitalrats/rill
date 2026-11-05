@@ -8,7 +8,7 @@
 //! instance. These pins lock that boundary and the buffer-copy inspectability
 //! contract (`WorldState::copy_buffer`).
 
-use rill_lang::arena::Value;
+use rill_lang::arena::Value32 as Value;
 use rill_lang::compile_eval;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
