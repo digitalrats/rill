@@ -36,7 +36,7 @@ pub(crate) fn param_at<T: Transcendental, const BUF: usize>(
     idx: usize,
 ) -> f64 {
     match ir.params.get(idx) {
-        Some(def) => param_to_f64(&world.param_value(&def.name)),
+        Some(decl) => param_to_f64(&world.param_value(&decl.name)),
         None => 0.0,
     }
 }

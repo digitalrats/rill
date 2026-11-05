@@ -76,7 +76,7 @@ pub enum Tok {
     KwWhere,
     /// `let` keyword — expression-level mutually-recursive bindings.
     KwLet,
-    /// `in` keyword — separator in `let defs in expr`.
+    /// `in` keyword — separator in `let decls in expr`.
     KwIn,
     /// `data` keyword — product or sum type declaration.
     KwData,

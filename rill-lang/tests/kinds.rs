@@ -286,7 +286,7 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     let src = "typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    env.register_decls(&prog.defs);
+    env.register_decls(&prog.decls);
     env.check_instance_head(
         "Functor",
         &TypeExpr::TApp("Pair".into(), vec![TypeExpr::TName("Int".into())]),
@@ -415,7 +415,7 @@ fn a_variable_head_bound_by_the_class_kind_passes() {
     let src = "typeclass Probe f where { probe: f Int -> Double; }";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    env.register_decls(&prog.defs);
+    env.register_decls(&prog.decls);
     env.check_instance_head(
         "Probe",
         &TypeExpr::TName("f".into()),

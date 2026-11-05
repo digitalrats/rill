@@ -18,10 +18,10 @@ use rill_lang::types::ty::{BufferRole, TypeEnv, ValueTy};
 
 /// Compile + run a whole-buffer program and return the run's samples.
 fn run_buffer(src: &str) -> Vec<f32> {
-    let (defs, expr) = split_main(src);
+    let (decls, expr) = split_main(src);
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let prog = eval_ffi(defs, expr, ffi)
+    let prog = eval_ffi(decls, expr, ffi)
         .unwrap_or_else(|e| panic!("program must compile and run: {e}\nsource:\n{src}"));
     let mut out = [0.0f32; 256];
     assert!(
@@ -35,10 +35,10 @@ fn run_buffer(src: &str) -> Vec<f32> {
 /// Split a one-expression program at its `main = ` binding, the shape the
 /// shared helpers take.
 fn split_main(src: &str) -> (&str, &str) {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
-    (defs, expr.trim().trim_end_matches(';'))
+    (decls, expr.trim().trim_end_matches(';'))
 }
 
 fn compile_err(src: &str) -> String {

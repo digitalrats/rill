@@ -30,51 +30,51 @@ pub use rill_lang::program::WorldState;
 /// The default world sample rate for these suites.
 pub const RATE: f32 = 44_100.0;
 
-/// Compile `expr` against `defs` with an empty foreign registry, run it once in
+/// Compile `expr` against `decls` with an empty foreign registry, run it once in
 /// a fresh `Strict`-mode world, and return that world.
-pub fn eval(defs: &str, expr: &str) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(defs, expr, ForeignRegistry::new(), Mode::Strict)
+pub fn eval(decls: &str, expr: &str) -> Result<WorldState<f32, 256>, CompileError> {
+    eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Strict)
 }
 
 /// Like [`eval`], with the caller's foreign registry (moved into the world).
 pub fn eval_ffi(
-    defs: &str,
+    decls: &str,
     expr: &str,
     ffi: ForeignRegistry<f32>,
 ) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(defs, expr, ffi, Mode::Strict)
+    eval_mode::<256>(decls, expr, ffi, Mode::Strict)
 }
 
 /// Like [`eval`], seeded at the caller's sample rate.
 pub fn eval_at(
-    defs: &str,
+    decls: &str,
     expr: &str,
     ffi: ForeignRegistry<f32>,
     sample_rate: f32,
 ) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode_at::<256>(defs, expr, ffi, Mode::Strict, sample_rate)
+    eval_mode_at::<256>(decls, expr, ffi, Mode::Strict, sample_rate)
 }
 
 /// Like [`eval_ffi`], under an explicit evaluation mode and block size.
 pub fn eval_mode<const BUF: usize>(
-    defs: &str,
+    decls: &str,
     expr: &str,
     ffi: ForeignRegistry<f32>,
     mode: Mode,
 ) -> Result<WorldState<f32, BUF>, CompileError> {
-    eval_mode_at::<BUF>(defs, expr, ffi, mode, RATE)
+    eval_mode_at::<BUF>(decls, expr, ffi, mode, RATE)
 }
 
 /// The common core: compile the value entry, seat a world for it with `ffi` and
 /// `sample_rate` as its initial state, and run it once.
 fn eval_mode_at<const BUF: usize>(
-    defs: &str,
+    decls: &str,
     expr: &str,
     ffi: ForeignRegistry<f32>,
     mode: Mode,
     sample_rate: f32,
 ) -> Result<WorldState<f32, BUF>, CompileError> {
-    let ir = compile_eval::<f32, BUF>(defs, expr, mode)?;
+    let ir = compile_eval::<f32, BUF>(decls, expr, mode)?;
     let mut world = WorldState::<f32, BUF>::new(WorldConfig {
         ffi: Some(ffi),
         params: rill_core::Params::new(sample_rate),

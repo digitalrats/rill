@@ -5,7 +5,7 @@
 //! isomorphism between JSON and DSL representations. Rendering is total:
 //! `if` and `match` render every arm, including guarded alternatives.
 
-use crate::ast::{Def, Expr, Pattern, Program, TypeExpr};
+use crate::ast::{Decl, Expr, Pattern, Program, TypeExpr};
 use crate::error::CompileError;
 use crate::mode::Mode;
 use std::fmt::Write;
@@ -16,11 +16,11 @@ pub fn render(program: &Program) -> Result<String, CompileError> {
     if program.mode != Mode::Strict {
         writeln!(buf, "{{-# MODE {} #-}}", mode_name(program.mode)).ok();
     }
-    for (i, def) in program.defs.iter().enumerate() {
+    for (i, decl) in program.decls.iter().enumerate() {
         if i > 0 {
             buf.push('\n');
         }
-        render_def(def, &mut buf, 0)?;
+        render_decl(decl, &mut buf, 0)?;
     }
     Ok(buf)
 }
@@ -36,7 +36,7 @@ fn mode_name(mode: Mode) -> String {
 /// Render a definition NAME. An operator name (`++`, `+`, `==`) must be
 /// parenthesized to be a valid definition head, exactly as it is written in
 /// source (`(++) a b = …`).
-fn render_def_name(name: &str, buf: &mut String) {
+fn render_decl_name(name: &str, buf: &mut String) {
     if is_plain_ident(name) {
         write!(buf, "{name}").ok();
     } else {
@@ -70,19 +70,19 @@ fn render_callee_name(name: &str, buf: &mut String) {
     }
 }
 
-fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileError> {
+fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), CompileError> {
     let pad = " ".repeat(indent);
-    match def {
-        Def::Eval {
+    match decl {
+        Decl::Eval {
             name,
             body,
-            where_defs,
+            where_decls,
             sig,
             ..
         } => {
             // A bang binding renders its marker before the bound name: `!x = e`.
-            write!(buf, "{pad}{}", if def.is_bang() { "!" } else { "" }).ok();
-            render_def_name(name, buf);
+            write!(buf, "{pad}{}", if decl.is_bang() { "!" } else { "" }).ok();
+            render_decl_name(name, buf);
             // Haskell 2010 signature annotation: `name :: sig = body`.
             //
             // The parameters are NOT re-spelled into the head: they are the
@@ -94,10 +94,10 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             }
             write!(buf, " = ").ok();
             render_expr(body, buf, 3)?;
-            render_where(where_defs, buf, indent, &pad)?;
+            render_where(where_decls, buf, indent, &pad)?;
             Ok(())
         }
-        Def::Data {
+        Decl::Data {
             name,
             tyvars,
             fields,
@@ -121,7 +121,7 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             write!(buf, " }}").ok();
             Ok(())
         }
-        Def::Sum {
+        Decl::Sum {
             name,
             tyvars,
             ctors,
@@ -147,7 +147,7 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             }
             Ok(())
         }
-        Def::Abstract { name, tyvars, .. } => {
+        Decl::Abstract { name, tyvars, .. } => {
             write!(buf, "{pad}data {name}").ok();
             for tv in tyvars {
                 write!(buf, " {tv}").ok();
@@ -155,16 +155,16 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             write!(buf, ";").ok();
             Ok(())
         }
-        Def::TypeAlias { name, target, .. } => {
+        Decl::TypeAlias { name, target, .. } => {
             write!(buf, "{pad}type {name} = ").ok();
             render_type_expr(target, buf);
             Ok(())
         }
-        Def::Newtype { name, target, .. } => {
+        Decl::Newtype { name, target, .. } => {
             write!(buf, "{pad}newtype {name} = {target}").ok();
             Ok(())
         }
-        Def::Typeclass {
+        Decl::Typeclass {
             name,
             var,
             supers,
@@ -186,7 +186,7 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             }
             write!(buf, "{name} {var} where {{ ").ok();
             for (mname, sig) in methods {
-                render_def_name(mname, buf);
+                render_decl_name(mname, buf);
                 write!(buf, ": ").ok();
                 render_type_expr(sig, buf);
                 write!(buf, "; ").ok();
@@ -194,7 +194,7 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             write!(buf, "}}").ok();
             Ok(())
         }
-        Def::Instance {
+        Decl::Instance {
             class,
             head,
             method_bodies,
@@ -212,7 +212,7 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             }
             write!(buf, " where {{ ").ok();
             for (mname, params, body) in method_bodies {
-                render_def_name(mname, buf);
+                render_decl_name(mname, buf);
                 for p in params {
                     write!(buf, " {}", p.name).ok();
                 }
@@ -223,7 +223,7 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
             write!(buf, "}}").ok();
             Ok(())
         }
-        Def::Foreign { name, sig, .. } => {
+        Decl::Foreign { name, sig, .. } => {
             write!(buf, r"{pad}foreign {name}: ").ok();
             render_type_expr(sig, buf);
             write!(buf, ";").ok();
@@ -233,7 +233,7 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
         // [`crate::desugar`], which runs before this renderer in every
         // pipeline. Rendering them anyway keeps the error local to the
         // renderer rather than panicking on an unreachable arm.
-        Def::Equations { .. } | Def::Signature { .. } => Err(CompileError::Unsupported(
+        Decl::Equations { .. } | Decl::Signature { .. } => Err(CompileError::Unsupported(
             "a program reached the renderer before its equation surface was desugared".into(),
         )),
     }
@@ -243,17 +243,17 @@ fn render_def(def: &Def, buf: &mut String, indent: usize) -> Result<(), CompileE
 /// visual block and round-trip through the parser's brace form of
 /// `parse_where_block`.
 fn render_where(
-    where_defs: &[Def],
+    where_decls: &[Decl],
     buf: &mut String,
     indent: usize,
     pad: &str,
 ) -> Result<(), CompileError> {
-    if where_defs.is_empty() {
+    if where_decls.is_empty() {
         return Ok(());
     }
     writeln!(buf, " where {{").ok();
-    for wd in where_defs {
-        render_def(wd, buf, indent + 4)?;
+    for wd in where_decls {
+        render_decl(wd, buf, indent + 4)?;
         writeln!(buf, ";").ok();
     }
     write!(buf, "{pad}}}").ok();
@@ -579,18 +579,18 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             }
             Ok(())
         }
-        Expr::Let { defs, body, .. } => {
+        Expr::Let { decls, body, .. } => {
             write!(buf, "let ").ok();
-            if defs.len() > 1 {
+            if decls.len() > 1 {
                 write!(buf, "{{ ").ok();
-                for d in defs {
-                    render_def(d, buf, 0)?;
+                for d in decls {
+                    render_decl(d, buf, 0)?;
                     write!(buf, "; ").ok();
                 }
                 write!(buf, "}} in ").ok();
             } else {
-                for d in defs {
-                    render_def(d, buf, 0)?;
+                for d in decls {
+                    render_decl(d, buf, 0)?;
                 }
                 write!(buf, " in ").ok();
             }
@@ -876,7 +876,7 @@ fn render_pattern_nested(p: &Pattern, buf: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::Def;
+    use crate::ast::Decl;
     use crate::error::Span;
 
     fn span() -> Span {
@@ -898,7 +898,7 @@ mod tests {
         let prog = Program {
             mode: Mode::Strict,
             mode_explicit: false,
-            defs: vec![Def::Eval {
+            decls: vec![Decl::Eval {
                 name: "main".into(),
                 body: Expr::Apply {
                     name: "sine".into(),
@@ -906,7 +906,7 @@ mod tests {
                     span: span(),
                 },
                 span: span(),
-                where_defs: vec![],
+                where_decls: vec![],
                 sig: None,
                 bang: false,
                 wrote_params: false,
@@ -921,7 +921,7 @@ mod tests {
         let prog = Program {
             mode: Mode::Strict,
             mode_explicit: false,
-            defs: vec![Def::Eval {
+            decls: vec![Decl::Eval {
                 name: "main".into(),
                 body: Expr::Apply {
                     name: "lowpass".into(),
@@ -929,7 +929,7 @@ mod tests {
                     span: span(),
                 },
                 span: span(),
-                where_defs: vec![],
+                where_decls: vec![],
                 sig: None,
                 bang: false,
                 wrote_params: false,
@@ -947,7 +947,7 @@ mod tests {
         let prog = Program {
             mode: Mode::Strict,
             mode_explicit: false,
-            defs: vec![Def::Eval {
+            decls: vec![Decl::Eval {
                 name: "main".into(),
                 body: Expr::Lambda {
                     params: vec![crate::ast::Param {
@@ -963,7 +963,7 @@ mod tests {
                     span: span(),
                 },
                 span: span(),
-                where_defs: vec![],
+                where_decls: vec![],
                 sig: None,
                 bang: false,
                 wrote_params: false,
@@ -978,7 +978,7 @@ mod tests {
         let prog = Program {
             mode: Mode::Strict,
             mode_explicit: false,
-            defs: vec![Def::Eval {
+            decls: vec![Decl::Eval {
                 name: "double".into(),
                 body: Expr::Lambda {
                     params: vec![crate::ast::Param {
@@ -993,7 +993,7 @@ mod tests {
                     }),
                     span: span(),
                 },
-                where_defs: vec![],
+                where_decls: vec![],
                 span: span(),
                 sig: None,
                 bang: false,
@@ -1014,7 +1014,7 @@ mod tests {
         let main_program = Program {
             mode: Mode::Strict,
             mode_explicit: false,
-            defs: vec![program.main_def().unwrap().clone()],
+            decls: vec![program.main_decl().unwrap().clone()],
         };
         let first = render(&main_program).unwrap();
         let tokens2 = crate::lexer::tokenize(&first).unwrap();
@@ -1097,16 +1097,16 @@ mod tests {
     }
 
     #[test]
-    fn render_def_with_signature() {
-        // `Def::Eval` with a `sig` renders the annotation between the head and
+    fn render_decl_with_signature() {
+        // `Decl::Eval` with a `sig` renders the annotation between the head and
         // the `=`.
         let prog = Program {
             mode: Mode::Strict,
             mode_explicit: false,
-            defs: vec![Def::Eval {
+            decls: vec![Decl::Eval {
                 name: "main".into(),
                 body: fl("1.0"),
-                where_defs: vec![],
+                where_decls: vec![],
                 sig: Some(TypeExpr::TName("Double".into())),
                 bang: false,
                 wrote_params: false,
@@ -1194,7 +1194,7 @@ mod tests {
     #[test]
     fn render_roundtrip_foreign_decl() {
         // A `foreign` declaration renders a trailing `;` (render.rs
-        // Def::Foreign arm) that the top-level parse loop — not the def parser
+        // Decl::Foreign arm) that the top-level parse loop — not the decl parser
         // — consumes. Full-program round-trip must stay idempotent.
         let src = r"foreign biquad : FixedBuffer Double -> Double -> Double -> Double -> FixedBuffer Double;
 main = 1.0;";

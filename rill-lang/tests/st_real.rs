@@ -14,12 +14,12 @@ use rill_lang::mode::Mode;
 /// Compile `src`, run it once, and return the single run result's arena value
 /// (cloned out of the program's arena).
 fn run_value_output(src: &str) -> Value {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let v = prog.result().unwrap();
     prog.arena().get(v).unwrap().clone()
 }
@@ -39,12 +39,12 @@ fn two_runst_regions_are_isolated() {
     // Each `runST` allocates a FRESH region: the two cells never share state,
     // so the pair holds each region's own initial value.
     let src = "{-# MODE complete #-}\nmain = Pair { first: runST (\\s -> do { r <- newSTRef 1.0; readSTRef r }), second: runST (\\s -> do { r <- newSTRef 2.0; readSTRef r }) };";
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let v = prog.result().unwrap();
     let fields = match prog.arena().get(v).unwrap() {
         Value::Record(fields) => fields.clone(),

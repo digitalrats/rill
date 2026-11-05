@@ -17,12 +17,12 @@ use rill_lang::register;
 /// Compile `src`, run it once via [`test_eval`] against an empty foreign
 /// registry, and return the already-run program.
 fn run(src: &str) -> WorldState<f32, 256> {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"))
+    eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"))
 }
 
 /// Compile `src`, run it once, and return the single run result's arena value
@@ -42,12 +42,12 @@ fn output(prog: &WorldState<f32, 256>) -> Value {
 
 /// Run `src` expecting the latched value-track fault, returning its detail.
 fn fault(src: &str) -> String {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    match eval_ffi(defs, expr, ffi) {
+    match eval_ffi(decls, expr, ffi) {
         Ok(_) => panic!("expected a fault, but the program ran\nsrc:\n{src}"),
         Err(rill_lang::CompileError::Unsupported(msg)) => msg,
         Err(other) => panic!("expected a latched processing fault, got {other:?}\nsrc:\n{src}"),
@@ -95,11 +95,12 @@ const ARR_0_TO_2: &str = "(arrayFromList (Pair { first: 0, second: 2 }) [10.0, 2
 fn run_buffer(src: &str) -> Vec<f32> {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let prog =
+        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let r = prog.result().expect("whole-buffer result expected");
     let mut got = [0.0f32; 256];
     assert!(prog.copy_buffer(r, &mut got), "the output must be a buffer");
@@ -110,11 +111,11 @@ fn run_buffer(src: &str) -> Vec<f32> {
 fn buffer_fault(src: &str) -> String {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    match eval_ffi(defs, expr, ffi) {
+    match eval_ffi(decls, expr, ffi) {
         Ok(_) => panic!("expected a fault, but the program ran\nsrc:\n{src}"),
         Err(rill_lang::CompileError::Unsupported(msg)) => msg,
         Err(other) => panic!("expected a latched processing fault, got {other:?}\nsrc:\n{src}"),

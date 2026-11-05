@@ -114,9 +114,9 @@ fn a_thirty_digit_value_survives_the_round_trip_through_its_representation() {
     );
 }
 
-/// The IR of `defs` + `entry`, as text (the shape is what these tests assert).
-fn ir_text(defs: &str, entry: &str) -> String {
-    let ir = rill_lang::compile_eval::<f32, 256>(defs, entry, rill_lang::mode::Mode::Strict)
+/// The IR of `decls` + `entry`, as text (the shape is what these tests assert).
+fn ir_text(decls: &str, entry: &str) -> String {
+    let ir = rill_lang::compile_eval::<f32, 256>(decls, entry, rill_lang::mode::Mode::Strict)
         .expect("the program must compile");
     format!("{ir:?}")
 }
@@ -225,8 +225,8 @@ fn no_literal_instruction_survives_in_the_ir() {
         ("a double", "", "show_double 3.14"),
         ("a ratio", "r :: Ratio Integer;\nr = 0.1;", "numerator r"),
     ];
-    for (what, defs, entry) in cases {
-        let text = ir_text(defs, entry);
+    for (what, decls, entry) in cases {
+        let text = ir_text(decls, entry);
         // `ValueConstRational` no longer EXISTS (removed as dead: nothing emitted
         // it once a fractional literal became `Ratio construction +
         // fromRational`), so asserting its absence here would pass vacuously.

@@ -28,12 +28,13 @@ use rill_lang::program::WorldState;
 
 /// Compile `src`, run it once, and return the program (and its single result).
 fn run(src: &str) -> (WorldState<f32, 256>, Value) {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let prog =
+        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = output(&prog);
     (prog, v)
 }
@@ -48,12 +49,12 @@ fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value)
         std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn_scoped(scope, || {
-                let (defs, expr) = src
+                let (decls, expr) = src
                     .rsplit_once("main = ")
                     .expect("the source must bind `main` to the evaluated expression");
                 let expr = expr.trim().trim_end_matches(';');
                 let ffi = ForeignRegistry::<f32>::new();
-                let prog = eval_ffi(defs, expr, ffi)
+                let prog = eval_ffi(decls, expr, ffi)
                     .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
                 let v = output(&prog);
                 f(&prog, &v)
@@ -88,12 +89,12 @@ fn fault(src: &str) -> String {
         std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn_scoped(scope, || {
-                let (defs, expr) = src
+                let (decls, expr) = src
                     .rsplit_once("main = ")
                     .expect("the source must bind `main` to the evaluated expression");
                 let expr = expr.trim().trim_end_matches(';');
                 let ffi = ForeignRegistry::<f32>::new();
-                match eval_ffi(defs, expr, ffi) {
+                match eval_ffi(decls, expr, ffi) {
                     Ok(_) => panic!("expected a fault, but the program ran\nsrc:\n{src}"),
                     Err(rill_lang::CompileError::Unsupported(msg)) => msg,
                     Err(other) => {

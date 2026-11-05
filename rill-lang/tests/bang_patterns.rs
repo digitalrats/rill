@@ -27,14 +27,14 @@ fn run_strict(src: &str) -> Result<f64, String> {
 }
 
 fn run_with(src: &str, mode: Mode) -> Result<f64, String> {
-    // Split the source at the `main` binding: everything before it is `defs`,
+    // Split the source at the `main` binding: everything before it is `decls`,
     // the `main` body is the evaluated expression (`test_eval` compiles the
     // body as a fresh entry and runs it once).
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_mode::<256>(defs, expr, ffi, mode).map_err(|e| e.to_string())?;
+    let prog = eval_mode::<256>(decls, expr, ffi, mode).map_err(|e| e.to_string())?;
     let v = prog.result().ok_or("no value output")?;
     match prog.arena().get(v) {
         Some(rill_lang::arena::Value::Double(x)) => Ok(*x),

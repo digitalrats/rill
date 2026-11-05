@@ -7,13 +7,13 @@ use common::*;
 use rill_lang::ffi::ForeignRegistry;
 
 fn run1(register: fn(&mut ForeignRegistry<f32>), src: &str) -> [f32; 4] {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let mut ffi = ForeignRegistry::<f32>::new();
     register(&mut ffi);
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let mut out = [0.0f32; 4];
     let r = prog.result().expect("whole-buffer result expected");
     assert!(prog.copy_buffer(r, &mut out));
@@ -75,13 +75,13 @@ fn sampler_ffi_end_to_end() {
 /// tick length equals their window size, so the program is built at
 /// [`BUF`] = 64 rather than the default 256.
 fn run_spectral(register: fn(&mut ForeignRegistry<f32>), src: &str) -> [f32; 64] {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let mut ffi = ForeignRegistry::<f32>::new();
     register(&mut ffi);
-    let prog = eval_mode::<64>(defs, expr, ffi, rill_lang::mode::Mode::Strict).unwrap();
+    let prog = eval_mode::<64>(decls, expr, ffi, rill_lang::mode::Mode::Strict).unwrap();
     let mut out = [0.0f32; 64];
     let r = prog.result().expect("whole-buffer result expected");
     assert!(prog.copy_buffer(r, &mut out));

@@ -49,11 +49,11 @@ fn run_block(expr: &str) -> Vec<f32> {
 /// [`run_block`] with source definitions in scope, so a user FUNCTION can be
 /// the thing that reaches a buffer kernel (the shape that used to index out of
 /// bounds).
-fn run_block_with(defs: &str, expr: &str) -> Vec<f32> {
+fn run_block_with(decls: &str, expr: &str) -> Vec<f32> {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let world = eval_ffi(defs, expr, ffi)
-        .unwrap_or_else(|e| panic!("run failed for:\n{defs}\n{expr}\n{e}"));
+    let world = eval_ffi(decls, expr, ffi)
+        .unwrap_or_else(|e| panic!("run failed for:\n{decls}\n{expr}\n{e}"));
     let r = world.result().expect("a whole-buffer result was expected");
     let mut got = [0.0f32; 256];
     assert!(world.copy_buffer(r, &mut got), "`{expr}` must be a buffer");

@@ -9,12 +9,12 @@ use rill_lang::mode::Mode;
 /// Compile `src` against an empty foreign registry and RUN it once (the
 /// single-run value surface), returning the already-run program.
 fn run(src: &str) -> WorldState<f32, 256> {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    eval_ffi(defs, expr, ffi).unwrap()
+    eval_ffi(decls, expr, ffi).unwrap()
 }
 
 #[test]
@@ -131,11 +131,11 @@ fn colon_seq_still_composes_buffers() {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_filters(&mut ffi);
     register::register_foreign_generators(&mut ffi);
-    let (defs, expr) = "main = onepole 200.0 0.7 (square 0.0 1.0 0.0);"
+    let (decls, expr) = "main = onepole 200.0 0.7 (square 0.0 1.0 0.0);"
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let mut out = [0.0f32; 64];
     let r = prog.result().unwrap();
     assert!(prog.copy_buffer(r, &mut out));

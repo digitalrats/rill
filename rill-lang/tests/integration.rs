@@ -11,15 +11,16 @@ fn run_values(src: &str) -> Vec<f64> {
     // A `where` block belongs to the `main` DEFINITION: `test_eval`'s entry
     // `__rill_eval = (expr)` cannot carry one (the parenthesised expression
     // must not contain a parse-level `where`), so keep the whole definition in
-    // `defs` and evaluate `main` itself.
-    let (defs, expr) = match src.rsplit_once("main = ") {
-        Some((defs, tail)) if !tail.contains(" where ") => {
-            (defs, tail.trim().trim_end_matches(';'))
+    // `decls` and evaluate `main` itself.
+    let (decls, expr) = match src.rsplit_once("main = ") {
+        Some((decls, tail)) if !tail.contains(" where ") => {
+            (decls, tail.trim().trim_end_matches(';'))
         }
         _ => (src.trim().trim_end_matches(';'), "main"),
     };
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let prog =
+        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap() {
         _ => list_elems(&prog, v)
@@ -47,11 +48,12 @@ fn math_builtin_abs() {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
     let src = "main = abs (square 0.0 (-1.0) 0.0)";
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let prog =
+        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));

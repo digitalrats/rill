@@ -16,11 +16,11 @@ fn ffi() -> ForeignRegistry<f32> {
 /// Compile `src` against `ffi` and RUN it once (the single-run value surface),
 /// returning the already-run program.
 fn run_value(ffi: ForeignRegistry<f32>, src: &str) -> WorldState<f32, 256> {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    eval_ffi(defs, expr, ffi).unwrap()
+    eval_ffi(decls, expr, ffi).unwrap()
 }
 
 #[test]

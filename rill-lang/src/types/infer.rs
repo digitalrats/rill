@@ -11,7 +11,7 @@ use super::ty::{
     ValueTy,
 };
 use super::unify::unify_value;
-use crate::ast::{Def, Expr, MatchArm, Param, Pattern, Program};
+use crate::ast::{Decl, Expr, MatchArm, Param, Pattern, Program};
 use crate::error::{CompileError, Span};
 use crate::mode::Mode;
 use crate::reduce::pattern_vars;
@@ -24,26 +24,26 @@ pub struct TypedProgram {
     /// wires) but otherwise unchanged; the caller's source is untouched.
     pub program: Program,
     /// Resolved type schemes of every top-level definition, keyed by name.
-    /// The entry definition's scheme (`def_schemes[entry]`) replaces the old
+    /// The entry definition's scheme (`decl_schemes[entry]`) replaces the old
     /// `process_ty`: lowering reads the entry's resolved type from here.
-    pub def_schemes: HashMap<String, Scheme>,
+    pub decl_schemes: HashMap<String, Scheme>,
     /// Names of closed top-level definitions (CAFs): zero λ-parameters and
     /// zero signal input channels. Referenced by name, shared across the graph.
     pub cafs: HashSet<String>,
     /// The compile-time type environment (aliases, newtypes, data types),
     /// built once here and shared with lowering.
     pub type_env: TypeEnv,
-    /// Resolved λ-parameter value types of every def whose parameters live in
+    /// Resolved λ-parameter value types of every decl whose parameters live in
     /// its scheme, keyed by definition name: named lambda-literal definitions
     /// (`take = \n -> \xs -> …`, a curried λ-nest) and signature-less
-    /// single-parameter defs (`first p = p.x`, a flat `Thunk([Point],[Double])`).
+    /// single-parameter decls (`first p = p.x`, a flat `Thunk([Point],[Double])`).
     /// Lowering types fragment-local parameter registers with these so a
     /// higher-order parameter is a `Func`, a record parameter its `Data` type,
     /// and field projection / function dispatch resolve at compile time.
     pub fn_param_tys: HashMap<String, Vec<ValueTy>>,
-    /// Static RESULT value type of every shared-cell def (a named λ-parameter
+    /// Static RESULT value type of every shared-cell decl (a named λ-parameter
     /// function or a self-recursive local), from the final substitution.
-    /// Lowering types the def's shared cell with this so a recursive reference
+    /// Lowering types the decl's shared cell with this so a recursive reference
     /// inside the body (`tail fibs`) resolves its static type (List) instead of
     /// the Double fallback.
     pub shared_cell_result_tys: HashMap<String, ValueTy>,
@@ -115,11 +115,11 @@ pub struct TypedProgram {
 struct Ctx {
     next: TypeVarId,
     subst: Subst,
-    defs: HashMap<String, Scheme>,
-    /// Definition name → body expression, for every non-declaration def that
+    decls: HashMap<String, Scheme>,
+    /// Definition name → body expression, for every non-declaration decl that
     /// has been registered. Used to resolve a func value's transitively
     /// referenced definition at application time (see [`func_target`]).
-    def_bodies: HashMap<String, Expr>,
+    decl_bodies: HashMap<String, Expr>,
     locals: HashMap<String, ArrowTy>,
     /// The compile-time type environment (aliases, newtypes, data types).
     env: TypeEnv,
@@ -134,13 +134,13 @@ struct Ctx {
     /// concrete type via the expected-type threading.
     type_var_bindings: HashMap<String, ValueTy>,
     /// Names of SIGNATURE-LESS CURRIED definitions (`at a i = a ! i`, whose
-    /// body is a λ-nest). Such a def is typed as a VALUE (its λ-chain), so its
+    /// body is a λ-nest). Such a decl is typed as a VALUE (its λ-chain), so its
     /// scheme carries the structured parameter shapes the body recovered
     /// (`Array i e` from the constrained `(!)`) — shapes the user never
     /// wrote. A call-site mismatch then dumps those recovered shapes as if
     /// they were the user's own source. The M10 diagnostic consults this set
     /// to point at the missing annotation instead.
-    retry_inferred_defs: HashSet<String>,
+    retry_inferred_decls: HashSet<String>,
     /// Names of definitions that carry an explicit `::` signature.
     ///
     /// A signature IS the call-site contract: `f x :: Double -> Double` rejects a
@@ -151,9 +151,9 @@ struct Ctx {
     /// for a `Num`-polymorphic parameter, so the call-site argument check must
     /// not treat it as the concrete type the user wrote — see
     /// [`numeric_default_widens`].
-    sig_defs: HashSet<String>,
+    sig_decls: HashSet<String>,
     /// The evaluation mode (strict/complete). Complete mode's value-track
-    /// retry re-registers a recursive def's scheme with value-rate channels
+    /// retry re-registers a recursive decl's scheme with value-rate channels
     /// (§: recursion is the lazy value track).
     mode: Mode,
     /// Span (`start`, `end`) of every `runST` / `runSTArray` application whose
@@ -165,7 +165,7 @@ struct Ctx {
     runst_payload_tys: HashMap<(usize, usize), ValueTy>,
     /// How many NESTED definition groups (`let`/`where`) enclose the expression
     /// being inferred. A nested group's bodies see the enclosing λ-parameters,
-    /// so `infer_def_body` keeps `ctx.locals` instead of clearing it.
+    /// so `infer_decl_body` keeps `ctx.locals` instead of clearing it.
     nested_group_depth: usize,
     /// The class constraints GIVEN to the body currently being inferred, in
     /// declaration order. Inside `mk :: Ix i => …` this holds one `Ix`/`i`
@@ -235,14 +235,14 @@ struct Ctx {
     /// A Ctx field, not a hardcoded `"main"`, because `main` is an ordinary
     /// identifier everywhere else: [`compile_eval`] compiles an expression
     /// under the internal marker `__rill_eval` and documents that a `main`
-    /// binding in its `defs` is an ordinary value. Keying the contract on the
+    /// binding in its `decls` is an ordinary value. Keying the contract on the
     /// NAME would give that value an `IO t` type it never asked for.
     ///
     /// [`compile_eval`]: crate::compile_eval
     entry_name: String,
     /// Whether inference is in a definition group's FINAL pass.
     ///
-    /// [`infer_def_group_inner`] types every body twice — first with placeholder
+    /// [`infer_decl_group_inner`] types every body twice — first with placeholder
     /// schemes (to recover each definition's shape), then again with the real
     /// schemes (so signal port counts are right). Only the second pass's type
     /// variables are the ones the finished program carries, and only it can see
@@ -357,7 +357,7 @@ impl Ctx {
 /// re-instantiate `u`'s type at each use with FRESH `m a b`, severing the link
 /// between the parameter's container (`k : Kleisli m a b`) and the result
 /// (`u x : m b`) — so a result-directed method chain (`apply (compose (arr f)
-/// (arr g)) 3.0`) never learns its monad. A top-level def (empty environment)
+/// (arr g)) 3.0`) never learns its monad. A top-level decl (empty environment)
 /// still generalizes fully and stays polymorphic at every call site.
 fn free_vars_quantified(ctx: &Ctx, t: &ArrowTy) -> Vec<TypeVarId> {
     let all = ctx.free_vars(t);
@@ -1349,92 +1349,92 @@ fn infer_const_value_expected(
 /// that reaches one. This mirrors `is_closure_def` in `reduce.rs` (which keeps
 /// such applications un-β-reduced for runtime dispatch).
 fn fragment_target(
-    defs: &HashMap<String, Def>,
+    decls: &HashMap<String, Decl>,
     name: &str,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     if !seen.insert(name.to_string()) {
         return None;
     }
-    match defs.get(name) {
-        Some(Def::Eval { body, .. }) if leading_lambda_count(body) == 0 => match body {
+    match decls.get(name) {
+        Some(Decl::Eval { body, .. }) if leading_lambda_count(body) == 0 => match body {
             Expr::Apply { .. } => Some(name.to_string()),
-            Expr::Ref(next, _) => fragment_target(defs, next, seen),
+            Expr::Ref(next, _) => fragment_target(decls, next, seen),
             _ => None,
         },
-        Some(def @ Def::Eval { .. }) if def.arity() > 0 => Some(name.to_string()),
+        Some(decl @ Decl::Eval { .. }) if decl.arity() > 0 => Some(name.to_string()),
         _ => None,
     }
 }
 
-/// Collect the names of fragment-valued definitions reachable from `defs`
-/// (top-level defs and their nested `where` defs).
+/// Collect the names of fragment-valued definitions reachable from `decls`
+/// (top-level decls and their nested `where` decls).
 /// Collect every `let`-bound definition inside `e`, recursively (a `let` may be
 /// nested inside another `let`'s body).
-fn collect_let_defs<'a>(e: &'a Expr, out: &mut Vec<&'a Def>) {
+fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
     match e {
-        Expr::Let { defs, body, .. } => {
-            for d in defs {
-                if !d.is_decl() {
+        Expr::Let { decls, body, .. } => {
+            for d in decls {
+                if !d.is_type_declaration() {
                     out.push(d);
-                    collect_let_defs(d.body(), out);
+                    collect_let_decls(d.body(), out);
                 }
             }
-            collect_let_defs(body, out);
+            collect_let_decls(body, out);
         }
         Expr::Apply { args, .. } | Expr::ApplyExpr { args, .. } => {
             for a in args {
-                collect_let_defs(a, out);
+                collect_let_decls(a, out);
             }
         }
-        Expr::Lambda { body, .. } => collect_let_defs(body, out),
-        Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => collect_let_defs(inner, out),
+        Expr::Lambda { body, .. } => collect_let_decls(body, out),
+        Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => collect_let_decls(inner, out),
         Expr::If {
             cond, then, els, ..
         } => {
-            collect_let_defs(cond, out);
-            collect_let_defs(then, out);
-            collect_let_defs(els, out);
+            collect_let_decls(cond, out);
+            collect_let_decls(then, out);
+            collect_let_decls(els, out);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_let_defs(scrutinee, out);
+            collect_let_decls(scrutinee, out);
             for arm in arms {
                 for (_, b) in &arm.guards {
-                    collect_let_defs(b, out);
+                    collect_let_decls(b, out);
                 }
             }
         }
-        Expr::FieldProject { record, .. } => collect_let_defs(record, out),
+        Expr::FieldProject { record, .. } => collect_let_decls(record, out),
         Expr::FieldUpdate { record, value, .. } => {
-            collect_let_defs(record, out);
-            collect_let_defs(value, out);
+            collect_let_decls(record, out);
+            collect_let_decls(value, out);
         }
         Expr::Record(fields, _) => {
             for (_, f) in fields {
-                collect_let_defs(f, out);
+                collect_let_decls(f, out);
             }
         }
         Expr::ListLit(elems, _) => {
             for el in elems {
-                collect_let_defs(el, out);
+                collect_let_decls(el, out);
             }
         }
         Expr::MapLit(entries, _) => {
             for (_, v) in entries {
-                collect_let_defs(v, out);
+                collect_let_decls(v, out);
             }
         }
         _ => {}
     }
 }
 
-fn fragment_valued_names(defs: &[Def]) -> HashSet<String> {
-    let mut all: Vec<&Def> = Vec::new();
-    for d in defs {
+fn fragment_valued_names(decls: &[Decl]) -> HashSet<String> {
+    let mut all: Vec<&Decl> = Vec::new();
+    for d in decls {
         all.push(d);
-        for wd in d.where_defs() {
+        for wd in d.where_decls() {
             all.push(wd);
         }
         // A `let`-bound definition is a graph NODE too. Omitting it was the first
@@ -1443,12 +1443,12 @@ fn fragment_valued_names(defs: &[Def]) -> HashSet<String> {
         // until the compiler overflowed the stack.
         //
         // A DECLARATION (and an `Equations` group) has no single `Expr` body, so
-        // it contributes no `let`s; asking for one is `unreachable!` in `Def::body`.
-        if !d.is_decl() {
-            collect_let_defs(d.body(), &mut all);
+        // it contributes no `let`s; asking for one is `unreachable!` in `Decl::body`.
+        if !d.is_type_declaration() {
+            collect_let_decls(d.body(), &mut all);
         }
     }
-    let mut map: HashMap<String, Def> = HashMap::new();
+    let mut map: HashMap<String, Decl> = HashMap::new();
     for d in all {
         map.insert(d.name().to_string(), d.clone());
     }
@@ -1515,13 +1515,13 @@ fn collect_static_calls(
         | Expr::FractionalLit(_, _, _)
         | Expr::Str(_, _) => {}
         Expr::Neg(inner, _) => collect_static_calls(inner, src, bound, nodes, out),
-        Expr::Let { defs, body, .. } => {
+        Expr::Let { decls, body, .. } => {
             let mut inner = bound.clone();
-            for d in defs {
+            for d in decls {
                 inner.insert(d.name().to_string());
             }
-            for d in defs {
-                // A `let`-bound def's OWN calls are attributed to it, not to the
+            for d in decls {
+                // A `let`-bound decl's OWN calls are attributed to it, not to the
                 // enclosing definition. With `src` left as the outer name, a
                 // local `g`'s self-call was recorded as `f → g` — an edge that
                 // closes no cycle — so `let`/`where` recursion escaped the check
@@ -1605,22 +1605,22 @@ fn collect_static_calls(
 /// STATIC named calls are tracked: a higher-order parameter (`f` in
 /// `twice = fn f x -> f (f x)`) dispatches whatever closure the caller
 /// passes, and is not itself a recursion source.
-fn check_recursion(defs: &[Def]) -> Result<(), CompileError> {
-    let (nodes, edges) = def_call_graph(defs);
+fn check_recursion(decls: &[Decl]) -> Result<(), CompileError> {
+    let (nodes, edges) = decl_call_graph(decls);
     // Self-recursion is a self-loop; report it directly for a clear message.
     //
     // Every node is examined, not just the top-level ones: a `where`/`let`
-    // helper is absent from `defs`, and skipping it was the third half of the
+    // helper is absent from `decls`, and skipping it was the third half of the
     // local-recursion defect — the EDGE `f → f` existed but the loop below never
     // looked at `f`, so the cycle was never reported and lowering ran away.
-    let mut all: Vec<&Def> = Vec::new();
-    for d in defs {
+    let mut all: Vec<&Decl> = Vec::new();
+    for d in decls {
         all.push(d);
-        for wd in d.where_defs() {
+        for wd in d.where_decls() {
             all.push(wd);
         }
-        if !d.is_decl() {
-            collect_let_defs(d.body(), &mut all);
+        if !d.is_type_declaration() {
+            collect_let_decls(d.body(), &mut all);
         }
     }
     for d in all {
@@ -1668,7 +1668,7 @@ fn check_recursion(defs: &[Def]) -> Result<(), CompileError> {
     }
     // Every NODE is a start point, not just the top-level names: a `where`/`let`
     // helper lives in `all`, and a cycle between two of them (`a x = b x; b x =
-    // a x`) would never be visited if only `defs` seeded the search.
+    // a x`) would never be visited if only `decls` seeded the search.
     for n in nodes.iter() {
         dfs(n.as_str(), &edges, &mut visiting, &mut visited)?;
     }
@@ -2730,7 +2730,7 @@ pub(crate) fn is_constrained_sig(sig: &crate::ast::TypeExpr) -> bool {
 /// (`mk :: Ix i => …`, or `forall i. Ix i => …`). The returned node is the
 /// `TConstrained` itself — [`sig_constraints`] and [`sig_func_parts`] look
 /// through the `forall` binder from there.
-fn constrained_def_sig(def: &Def) -> Option<&crate::ast::TypeExpr> {
+fn constrained_decl_sig(decl: &Decl) -> Option<&crate::ast::TypeExpr> {
     fn constrained_node(te: &crate::ast::TypeExpr) -> Option<&crate::ast::TypeExpr> {
         match te {
             te @ crate::ast::TypeExpr::TConstrained(..) => Some(te),
@@ -2738,7 +2738,7 @@ fn constrained_def_sig(def: &Def) -> Option<&crate::ast::TypeExpr> {
             _ => None,
         }
     }
-    def.sig().and_then(constrained_node)
+    decl.sig().and_then(constrained_node)
 }
 
 /// The `(class, type variable)` constraints of a signature, looking through a
@@ -2754,7 +2754,7 @@ fn sig_constraints(sig: &crate::ast::TypeExpr) -> &[(String, String)] {
 /// Turn a signature's `(class, type-variable NAME)` context into a scheme's
 /// `(class, type-variable ID)` constraints.
 ///
-/// `vars` is the name→type map the signature conversion ([`def_sig_tys`])
+/// `vars` is the name→type map the signature conversion ([`decl_sig_tys`])
 /// produced for the scheme's value type, so a variable the type mentions keeps
 /// the SAME id in the constraint — that is what lets a later dictionary
 /// argument be paired with the parameter it witnesses. A recorded constraint's
@@ -2827,13 +2827,13 @@ type DefSigTys = (Vec<ValueTy>, ValueTy, HashMap<String, ValueTy>);
 ///
 /// Returns the variable map too: it is where the constraint discharge reads the
 /// solved class variable (`i → Int`).
-fn def_sig_tys(ctx: &mut Ctx, sig: &crate::ast::TypeExpr) -> Result<DefSigTys, CompileError> {
+fn decl_sig_tys(ctx: &mut Ctx, sig: &crate::ast::TypeExpr) -> Result<DefSigTys, CompileError> {
     let env = ctx.env.clone();
-    def_sig_tys_conv(&env, sig, || ctx.fresh_vty())
+    decl_sig_tys_conv(&env, sig, || ctx.fresh_vty())
 }
 
-/// [`def_sig_tys`] without a `Ctx`: `fresh` supplies fresh variables.
-fn def_sig_tys_conv(
+/// [`decl_sig_tys`] without a `Ctx`: `fresh` supplies fresh variables.
+fn decl_sig_tys_conv(
     env: &TypeEnv,
     sig: &crate::ast::TypeExpr,
     mut fresh: impl FnMut() -> ValueTy,
@@ -2874,7 +2874,7 @@ pub(crate) fn is_declared_type_name(env: &TypeEnv, name: &str) -> bool {
 /// dictionary to fall back to, so the error must not be postponed.
 pub(crate) fn discharge_def_constraints(
     env: &TypeEnv,
-    def_name: &str,
+    decl_name: &str,
     sig: &crate::ast::TypeExpr,
     bindings: &HashMap<String, ValueTy>,
     span: Span,
@@ -2900,7 +2900,9 @@ pub(crate) fn discharge_def_constraints(
             env.type_name_of_vty(bound)
         };
         if std::env::var("RILL_DBG_ENT").is_ok() {
-            eprintln!("ENT class={class} def={def_name} bound={bound:?} arity={arity} key={key:?}");
+            eprintln!(
+                "ENT class={class} decl={decl_name} bound={bound:?} arity={arity} key={key:?}"
+            );
         }
         let Some(key) = key else {
             continue;
@@ -2942,7 +2944,7 @@ pub(crate) fn discharge_def_constraints(
         if !registered {
             return Err(CompileError::Type {
                 msg: format!(
-                    "no instance of `{class}` for type `{key}` (constraint of `{def_name}`)"
+                    "no instance of `{class}` for type `{key}` (constraint of `{decl_name}`)"
                 ),
                 span,
             });
@@ -3262,19 +3264,19 @@ pub fn infer_program_with(program: &Program, mode: Mode) -> Result<TypedProgram,
 /// A Prelude definition supplies a name only while the program does not: a
 /// user definition of the same name SHADOWS it, and the Prelude definition is
 /// dropped entirely. The returned list is therefore the exact merged top-level
-/// definition list both inference and lowering must consume — Prelude defs
+/// definition list both inference and lowering must consume — Prelude decls
 /// first, then the user's.
 ///
 /// Dropping rather than relying on "last one wins" is what makes the rule
 /// explicit at both call sites. Before this rule existed, inference filtered
-/// user defs OUT by Prelude name (so the name was typed with the Prelude's
-/// scheme) while lowering's `name -> Def` map overwrote last-wins (so the
-/// name RAN the user's body): a user def shadowing a Prelude value definition
+/// user decls OUT by Prelude name (so the name was typed with the Prelude's
+/// scheme) while lowering's `name -> Decl` map overwrote last-wins (so the
+/// name RAN the user's body): a user decl shadowing a Prelude value definition
 /// was silently typed with the Prelude's arity and then failed to unify, or
 /// worse, ran a body of the wrong shape.
 ///
 /// Definitions that cannot own a value name (data/typeclass/instance/foreign
-/// declarations) never shadow anything: only [`Def::Eval`] defs enter the
+/// declarations) never shadow anything: only [`Decl::Eval`] decls enter the
 /// name space here, so a Prelude `data`/`instance` is always kept.
 ///
 /// **Strict mode also drops recursive Prelude definitions.** Strict's contract
@@ -3306,22 +3308,22 @@ pub fn infer_program_with(program: &Program, mode: Mode) -> Result<TypedProgram,
 ///
 /// `{-# MODE complete #-}` — the default for [`compile`](crate::compile) —
 /// keeps recursive Prelude helpers and is the mode to use for them.
-pub(crate) fn merge_prelude_defs(
-    prelude_defs: &[crate::ast::Def],
-    user_defs: &[crate::ast::Def],
+pub(crate) fn merge_prelude_decls(
+    prelude_decls: &[crate::ast::Decl],
+    user_decls: &[crate::ast::Decl],
     mode: Mode,
-) -> Vec<crate::ast::Def> {
-    let user_names: HashSet<&str> = user_defs
+) -> Vec<crate::ast::Decl> {
+    let user_names: HashSet<&str> = user_decls
         .iter()
-        .filter(|d| matches!(d, crate::ast::Def::Eval { .. }))
+        .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
         .map(|d| d.name())
         .collect();
     let unavailable: HashSet<String> = if mode == Mode::Strict {
-        cyclic_def_names(prelude_defs)
+        cyclic_decl_names(prelude_decls)
     } else {
         HashSet::new()
     };
-    prelude_defs
+    prelude_decls
         .iter()
         .filter(|d| !user_names.contains(d.name()) && !unavailable.contains(d.name()))
         .cloned()
@@ -3332,11 +3334,11 @@ pub(crate) fn merge_prelude_defs(
 /// mutual (`from n = cons n (from (n + 1.0))` → `{from}`).
 ///
 /// Shares the call graph CONSTRUCTION with [`check_recursion`] (see
-/// [`def_call_graph`]); the cycle DETECTION below is its own implementation, not
+/// [`decl_call_graph`]); the cycle DETECTION below is its own implementation, not
 /// [`check_recursion`]'s DFS. The two therefore agree on what a call edge is,
 /// but not on how a cycle is found.
-fn cyclic_def_names(defs: &[Def]) -> HashSet<String> {
-    let (nodes, edges) = def_call_graph(defs);
+fn cyclic_decl_names(decls: &[Decl]) -> HashSet<String> {
+    let (nodes, edges) = decl_call_graph(decls);
     cyclic_in_call_graph(&nodes, &edges)
 }
 
@@ -3345,34 +3347,34 @@ fn cyclic_def_names(defs: &[Def]) -> HashSet<String> {
 /// named call from `A`'s body to `B`.
 ///
 /// Only the CONSTRUCTION is shared, by [`check_recursion`] (which diagnoses a
-/// cycle as a Strict-mode error) and [`cyclic_def_names`] (which uses reachability
+/// cycle as a Strict-mode error) and [`cyclic_decl_names`] (which uses reachability
 /// as the Prelude availability test). Cycle DETECTION is duplicated: here
 /// [`cyclic_in_call_graph`] (an explicit-stack reachability search feeding a
 /// name set) and in [`check_recursion`] (a recursive DFS that reports the first
 /// offending edge with its span). The two could in principle disagree about a
 /// pathological graph, so a change to the notion of "recursive" must touch both.
-fn def_call_graph(defs: &[Def]) -> (HashSet<String>, Vec<(String, String)>) {
-    let nodes = fragment_valued_names(defs);
+fn decl_call_graph(decls: &[Decl]) -> (HashSet<String>, Vec<(String, String)>) {
+    let nodes = fragment_valued_names(decls);
     let mut edges: Vec<(String, String)> = Vec::new();
     // Every node contributes its OWN outgoing edges — including a `let`-bound
-    // one collected from inside a body. Walking only the top-level `defs` left a
+    // one collected from inside a body. Walking only the top-level `decls` left a
     // local function with no edges at all, so a `let`/`where` self-call could not
     // close a cycle and lowering then inlined the body into itself until the
     // compiler overflowed (the second half of the local-recursion defect).
-    let mut all: Vec<&Def> = Vec::new();
-    for d in defs {
+    let mut all: Vec<&Decl> = Vec::new();
+    for d in decls {
         all.push(d);
-        for wd in d.where_defs() {
+        for wd in d.where_decls() {
             all.push(wd);
         }
-        if !d.is_decl() {
-            collect_let_defs(d.body(), &mut all);
+        if !d.is_type_declaration() {
+            collect_let_decls(d.body(), &mut all);
         }
     }
     for d in all {
         // A declaration variant (`g :: Num b => Int -> b;` on its own) carries
         // no expression body, so it has no calls and cannot be a node either.
-        if d.is_decl() || !nodes.contains(d.name()) {
+        if d.is_type_declaration() || !nodes.contains(d.name()) {
             continue;
         }
         collect_static_calls(d.body(), d.name(), &HashSet::new(), &nodes, &mut edges);
@@ -3412,9 +3414,9 @@ fn cyclic_in_call_graph(nodes: &HashSet<String>, edges: &[(String, String)]) -> 
 /// Infer a program with an explicit entry name.
 ///
 /// Inference is blind to the entry name: every top-level definition is typed
-/// symmetrically and `def_schemes` carries all their schemes. The entry name
+/// symmetrically and `decl_schemes` carries all their schemes. The entry name
 /// is accepted for call-compatibility (the compile pipeline threads it to
-/// lowering, which reads the entry's scheme from `def_schemes`), but it does
+/// lowering, which reads the entry's scheme from `decl_schemes`), but it does
 /// not influence inference. All other behaviour is identical to
 /// [`infer_program_with`].
 /// Whether `program` still carries a SURFACE form that inference cannot see.
@@ -3428,7 +3430,7 @@ fn program_has_surface_sugar(program: &Program) -> bool {
             Expr::Apply { args, .. } | Expr::ApplyExpr { args, .. } => args.iter().any(expr_has_do),
             Expr::Neg(inner, _) => expr_has_do(inner),
             Expr::Annot { expr, .. } => expr_has_do(expr),
-            Expr::Let { defs, body, .. } => defs.iter().any(def_has_do) || expr_has_do(body),
+            Expr::Let { decls, body, .. } => decls.iter().any(decl_has_do) || expr_has_do(body),
             Expr::Record(fields, _) | Expr::MapLit(fields, _) => {
                 fields.iter().any(|(_, v)| expr_has_do(v))
             }
@@ -3451,15 +3453,15 @@ fn program_has_surface_sugar(program: &Program) -> bool {
             _ => false,
         }
     }
-    fn def_has_do(d: &Def) -> bool {
+    fn decl_has_do(d: &Decl) -> bool {
         match d {
-            Def::Eval {
-                body, where_defs, ..
-            } => expr_has_do(body) || where_defs.iter().any(def_has_do),
+            Decl::Eval {
+                body, where_decls, ..
+            } => expr_has_do(body) || where_decls.iter().any(decl_has_do),
             _ => false,
         }
     }
-    program.defs.iter().any(def_has_do)
+    program.decls.iter().any(decl_has_do)
 }
 
 /// Infer a program against `entry`. Built-in signatures come from the FFI
@@ -3500,48 +3502,48 @@ pub fn infer_program_with_entry(
     let mut env = TypeEnv::with_builtins();
     // Typeclass/instance declarations are registered by `register_decls` (the
     // same path the category prelude uses).
-    env.register_decls(&program.defs);
+    env.register_decls(&program.decls);
     // The USER's own definitions, captured BEFORE the Prelude merge below. This
     // is the list Strict mode's recursion check inspects (the Prelude is
-    // trusted library code — a recursive prelude def such as `from` must not
+    // trusted library code — a recursive prelude decl such as `from` must not
     // make every Strict-mode program fail) and the shadowing set
-    // [`merge_prelude_defs`] consults.
-    let user_defs: Vec<crate::ast::Def> = program.defs.clone();
+    // [`merge_prelude_decls`] consults.
+    let user_decls: Vec<crate::ast::Decl> = program.decls.clone();
     // Prelude function definitions are typed HERE, BEFORE the user's `data`
     // declarations register (a user `data` would otherwise shadow a builtin
     // record the prelude bodies use). They are pure functions, so typing them
-    // against the builtin env is sound; they then flow into `program.defs` so
-    // reduce/lower see them as ordinary top-level defs.
+    // against the builtin env is sound; they then flow into `program.decls` so
+    // reduce/lower see them as ordinary top-level decls.
     //
     // This list is EMPTY at present: the Faust-style Buffer-arrow combinators
     // (`seq`/`par`/`split`/`merge`) were removed — `seq` occupies a Haskell
     // 2010 Prelude name with an unrelated meaning, and the other three were
     // dead. The mechanism stays for the next prelude value definition.
     //
-    // The Prelude is typed as a WHOLE: one of its defs may call another
+    // The Prelude is typed as a WHOLE: one of its decls may call another
     // (`from` is recursive), and a user shadowing one name must not make a
     // sibling's body untypeable. Only the SURVIVING definitions
-    // ([`merge_prelude_defs`]) are merged into the program and exposed as
+    // ([`merge_prelude_decls`]) are merged into the program and exposed as
     // schemes; the rest are typed for the Prelude's own sake and discarded.
     // ONE list: the Prelude's surviving declarations followed by the user's.
     // The Prelude is typed FIRST (below) because typing it after the user's
     // `data` declarations would let a user `data Pair` shadow the builtin record
     // its bodies use — an ORDER requirement, not a separate-namespace one.
-    let prelude_defs: Vec<crate::ast::Def> =
-        merge_prelude_defs(&env.prelude_defs, &user_defs, mode);
+    let prelude_decls: Vec<crate::ast::Decl> =
+        merge_prelude_decls(&env.prelude_decls, &user_decls, mode);
     let mut prelude_schemes: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
-    if !env.prelude_defs.is_empty() {
+    if !env.prelude_decls.is_empty() {
         let mut pc = Ctx {
             next: 0,
             subst: Subst::default(),
-            defs: HashMap::new(),
-            def_bodies: HashMap::new(),
+            decls: HashMap::new(),
+            decl_bodies: HashMap::new(),
             locals: HashMap::new(),
             env: env.clone(),
             method_lifting: HashSet::new(),
             type_var_bindings: HashMap::new(),
-            retry_inferred_defs: HashSet::new(),
-            sig_defs: HashSet::new(),
+            retry_inferred_decls: HashSet::new(),
+            sig_decls: HashSet::new(),
             mode,
             runst_payload_tys: HashMap::new(),
             nested_group_depth: 0,
@@ -3565,37 +3567,37 @@ pub fn infer_program_with_entry(
         // stays only because the Prelude is typed on its own pass, outside an
         // instance body.
         pc.in_instance_body = true;
-        infer_def_group(&mut pc, &env.prelude_defs)?;
+        infer_decl_group(&mut pc, &env.prelude_decls)?;
         // Carry the TYPED Prelude forward: only the schemes and bodies are
         // needed, because the schemes were formed against the builtin env.
-        for def in &prelude_defs {
-            if let Some(scheme) = pc.defs.get(def.name()).cloned() {
-                let body = pc.def_bodies.get(def.name()).cloned();
-                prelude_schemes.push((def.name().to_string(), scheme, body));
+        for decl in &prelude_decls {
+            if let Some(scheme) = pc.decls.get(decl.name()).cloned() {
+                let body = pc.decl_bodies.get(decl.name()).cloned();
+                prelude_schemes.push((decl.name().to_string(), scheme, body));
             }
         }
-        if !prelude_defs.is_empty() {
-            let mut all_defs: Vec<crate::ast::Def> =
-                Vec::with_capacity(program.defs.len() + prelude_defs.len());
-            all_defs.extend(prelude_defs.iter().cloned());
-            all_defs.extend(program.defs.iter().cloned());
-            program.defs = all_defs;
+        if !prelude_decls.is_empty() {
+            let mut all_defs: Vec<crate::ast::Decl> =
+                Vec::with_capacity(program.decls.len() + prelude_decls.len());
+            all_defs.extend(prelude_decls.iter().cloned());
+            all_defs.extend(program.decls.iter().cloned());
+            program.decls = all_defs;
         }
     }
-    for def in &program.defs {
-        match def {
-            Def::TypeAlias { name, target, .. } => {
+    for decl in &program.decls {
+        match decl {
+            Decl::TypeAlias { name, target, .. } => {
                 env.type_aliases.insert(name.clone(), target.clone());
             }
-            Def::Newtype { name, target, .. } => {
+            Decl::Newtype { name, target, .. } => {
                 env.newtypes.insert(name.clone(), target.clone());
             }
             _ => {}
         }
     }
-    for def in &program.defs {
-        match def {
-            Def::Data {
+    for decl in &program.decls {
+        match decl {
+            Decl::Data {
                 name,
                 tyvars,
                 fields,
@@ -3621,7 +3623,7 @@ pub fn infer_program_with_entry(
                     env.data_arities.insert(name.clone(), tyvars.len());
                 }
             }
-            Def::Abstract { name, tyvars, .. } => {
+            Decl::Abstract { name, tyvars, .. } => {
                 // Opaque types register exactly like records for NAME
                 // resolution (so signatures may mention them), but carry no
                 // constructors or fields — inference rejects constructing,
@@ -3631,7 +3633,7 @@ pub fn infer_program_with_entry(
                     env.data_arities.insert(name.clone(), tyvars.len());
                 }
             }
-            Def::Sum {
+            Decl::Sum {
                 name,
                 tyvars,
                 ctors,
@@ -3683,20 +3685,20 @@ pub fn infer_program_with_entry(
     // order inside the program does not matter, and it covers every consumer
     // of a type name at once because each of them resolves through this same
     // environment.
-    env.validate_type_names(&user_defs)?;
+    env.validate_type_names(&user_decls)?;
 
     // Reject recursive function definitions (v1's acyclic call contract): a
     // runtime dispatch chain must terminate, so the call stack is statically
     // bounded (see `check_recursion`). Complete mode lifts the ban: recursion
-    // is supported via lazy thunks (bottom at runtime for a divergent def).
+    // is supported via lazy thunks (bottom at runtime for a divergent decl).
     //
-    // USER defs only: the Prelude is trusted library code and may declare
+    // USER decls only: the Prelude is trusted library code and may declare
     // recursive helpers (the lazy list producer `from`). Checking the merged
     // list would reject every Strict-mode program the moment such a helper
     // exists. A user definition that shadows a Prelude name is still a user
     // definition, so its recursion is still rejected.
     if mode == Mode::Strict {
-        check_recursion(&user_defs)?;
+        check_recursion(&user_decls)?;
     }
 
     // Derive `Eq`/`Ord` instances for every concrete data type (user + builtin)
@@ -3706,14 +3708,14 @@ pub fn infer_program_with_entry(
     let mut ctx = Ctx {
         next: 0,
         subst: Subst::default(),
-        defs: HashMap::new(),
-        def_bodies: HashMap::new(),
+        decls: HashMap::new(),
+        decl_bodies: HashMap::new(),
         locals: HashMap::new(),
         env,
         method_lifting: HashSet::new(),
         type_var_bindings: HashMap::new(),
-        retry_inferred_defs: HashSet::new(),
-        sig_defs: HashSet::new(),
+        retry_inferred_decls: HashSet::new(),
+        sig_decls: HashSet::new(),
         mode,
         runst_payload_tys: HashMap::new(),
         nested_group_depth: 0,
@@ -3737,32 +3739,32 @@ pub fn infer_program_with_entry(
     // shadow the builtin `Pair` the bodies use). The list is empty today; see
     // the note above on the removed Buffer-arrow combinators.
     //
-    // `prelude_defs` is already the SHADOWED list (see `merge_prelude_defs`): a
-    // Prelude def whose name a user def owns is absent, so seeding it cannot
+    // `prelude_decls` is already the SHADOWED list (see `merge_prelude_decls`): a
+    // Prelude decl whose name a user decl owns is absent, so seeding it cannot
     // hand the user's name the Prelude's scheme.
     for (name, scheme, body) in prelude_schemes {
-        ctx.defs.insert(name.clone(), scheme);
+        ctx.decls.insert(name.clone(), scheme);
         if let Some(b) = body {
-            ctx.def_bodies.insert(name, b);
+            ctx.decl_bodies.insert(name, b);
         }
     }
     // Every USER definition is inferred, including one that shadows a Prelude
-    // name: the shadowing rule already removed the Prelude def from the merged
-    // list, and lowering builds its `name -> Def` map from that same list, so
+    // name: the shadowing rule already removed the Prelude decl from the merged
+    // list, and lowering builds its `name -> Decl` map from that same list, so
     // inference and execution see one definition per name.
     ctx.entry_name = entry.to_string();
     // §4.5.1: inference runs group by group, in DEPENDENCY order.
-    for group in declaration_groups(&user_defs) {
-        let defs: Vec<Def> = group.iter().map(|&i| user_defs[i].clone()).collect();
-        infer_def_group(&mut ctx, &defs)?;
+    for group in declaration_groups(&user_decls) {
+        let decls: Vec<Decl> = group.iter().map(|&i| user_decls[i].clone()).collect();
+        infer_decl_group(&mut ctx, &decls)?;
     }
     // The top-level group closed, so stage 2 and stage 3 ran over it. Anything
     // still residual belongs to the top level's own body inference (a nested
     // group ran its own pair), so spend it here too: a residual that outlives
     // every group would otherwise reach lowering unresolved.
-    let top_names: HashSet<String> = user_defs
+    let top_names: HashSet<String> = user_decls
         .iter()
-        .filter(|d| !d.is_decl())
+        .filter(|d| !d.is_type_declaration())
         .map(|d| d.name().to_string())
         .collect();
     // Every top-level group is typed, so the module is complete: this is where
@@ -3777,7 +3779,7 @@ pub fn infer_program_with_entry(
     // Defaulting happened AFTER every group built its schemes, so the stored
     // types still carry the variables it has now solved. Re-resolve them all —
     // the per-group refresh cannot, because this pass runs later.
-    refresh_group_schemes(&mut ctx, &user_defs);
+    refresh_group_schemes(&mut ctx, &user_decls);
 
     // Validate instance method bodies even when the instance is never called:
     // each body must infer to a single value channel with its parameter bound
@@ -3787,11 +3789,11 @@ pub fn infer_program_with_entry(
     validate_instances(&mut ctx)?;
 
     let cafs = program
-        .defs
+        .decls
         .iter()
-        .filter_map(|def| match def {
-            Def::Eval { name, .. } => ctx
-                .defs
+        .filter_map(|decl| match decl {
+            Decl::Eval { name, .. } => ctx
+                .decls
                 .get(name)
                 .filter(|s| s.lam_count == 0)
                 .map(|_| name.clone()),
@@ -3807,20 +3809,20 @@ pub fn infer_program_with_entry(
     // constrained it to (an unconstrained parameter stays a structural `Var`,
     // which lowering treats as an untyped scalar).
     let mut fn_param_tys: HashMap<String, Vec<ValueTy>> = HashMap::new();
-    for def in &program.defs {
-        if let Def::Eval { name, .. } = def {
+    for decl in &program.decls {
+        if let Decl::Eval { name, .. } = decl {
             // A definition with parameters (`f x = …`, which IS `f = \x -> …`
             // — Haskell 2010 §4.4.3.1) carries them in its scheme. Its scheme is
             // a NEST of unary thunks (`take = \n -> \xs -> …`); flatten to the
             // flat λ-parameter list so the nested lambdas in lowering can
-            // consume their own leading slice, then truncate to the def's own
+            // consume their own leading slice, then truncate to the decl's own
             // arity — a body that itself returns a function (`f x = \y -> …`)
             // flattens PAST the definition's parameters into the inner λ's.
-            let arity = def_head_arity(def);
+            let arity = decl_head_arity(decl);
             if arity == 0 {
                 continue;
             }
-            let scheme = ctx.defs.get(name).cloned();
+            let scheme = ctx.decls.get(name).cloned();
             if let Some(s) = scheme {
                 if let ValueTy::Thunk(..) = &s.ty.vty {
                     let (arg_tys, _) = flatten_thunk(&s.ty.vty);
@@ -3832,43 +3834,43 @@ pub fn infer_program_with_entry(
             }
         }
     }
-    // Resolve the static RESULT value type of every shared-cell def (a named
-    // λ-parameter function or a self-recursive local). Lowering types the def's
+    // Resolve the static RESULT value type of every shared-cell decl (a named
+    // λ-parameter function or a self-recursive local). Lowering types the decl's
     // shared cell with this, so a recursive reference inside the body (`tail
     // fibs` — `fibs` still being compiled) resolves its static type (List)
     // instead of the Double fallback.
     let mut shared_cell_result_tys: HashMap<String, ValueTy> = HashMap::new();
-    for def in &program.defs {
-        // Shared-cell defs: named λ-parameter functions (Anchor) and local
+    for decl in &program.decls {
+        // Shared-cell decls: named λ-parameter functions (Anchor) and local
         // definitions whose body is not a lambda literal (a self-recursive CAF
-        // like `fibs = cons … fibs …`). Collecting every such def is harmless —
+        // like `fibs = cons … fibs …`). Collecting every such decl is harmless —
         // lowering only consults the map for shared-cell references.
-        let is_shared = match def {
-            // Every value definition is a shared-cell def: one with parameters
+        let is_shared = match decl {
+            // Every value definition is a shared-cell decl: one with parameters
             // is a name bound to a function value (`f x = e` IS `f = \x -> e`),
             // and one without is a CAF whose body is evaluated through its cell.
-            Def::Eval { .. } => true,
+            Decl::Eval { .. } => true,
             _ => false,
         };
         if is_shared {
-            if let Some(s) = ctx.defs.get(def.name()).cloned() {
+            if let Some(s) = ctx.decls.get(decl.name()).cloned() {
                 let out = &s.ty.vty;
                 let resolved = ctx.subst.resolve_value(out);
-                // The def's scheme already carries its FULL function type
+                // The decl's scheme already carries its FULL function type
                 // (`countup : Func([Double],[Double])`, `nth : <curried nest>`),
                 // so the shared-cell capture type IS that signature. Wrapping it
                 // in another λ layer would double the parameter list, and an
                 // application through the captured value would then return the
                 // leftover function type instead of the result.
                 let capture_ty = resolved;
-                shared_cell_result_tys.insert(def.name().to_string(), capture_ty);
+                shared_cell_result_tys.insert(decl.name().to_string(), capture_ty);
             }
         }
     }
 
     Ok(TypedProgram {
         program: program.clone(),
-        def_schemes: ctx.defs.clone(),
+        decl_schemes: ctx.decls.clone(),
         cafs,
         type_env: ctx.env.clone(),
         fn_param_tys,
@@ -3904,20 +3906,20 @@ fn literal_types(ctx: &Ctx) -> HashMap<(usize, usize), ValueTy> {
 ///
 /// Haskell 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`, and
 /// `Parser::parse_equations` performs exactly that rewrite, so a definition's
-/// parameters and its body's leading λs are ONE thing and `Def::arity()` counts
+/// parameters and its body's leading λs are ONE thing and `Decl::arity()` counts
 /// them; this function returns them with the body's leading λs peeled off.
-pub(crate) fn effective_def_params(def: &Def) -> (Vec<crate::ast::Param>, Expr) {
-    crate::types::ty::split_curried_params(def_head_arity(def), &[], def.body())
+pub(crate) fn effective_decl_params(decl: &Decl) -> (Vec<crate::ast::Param>, Expr) {
+    crate::types::ty::split_curried_params(decl_head_arity(decl), &[], decl.body())
 }
 
 /// The number of λ-parameters a definition's SCHEME advertises: the same ONE
-/// arity as [`def_head_arity`].
+/// arity as [`decl_head_arity`].
 ///
 /// There is no second notion. A scheme's `lam_count` and the definition's head
 /// parameters describe one fact (Haskell 2010 §4.4.3.1), so a caller can read
 /// either without the two disagreeing.
-pub(crate) fn def_scheme_arity(def: &Def) -> usize {
-    def_head_arity(def)
+pub(crate) fn decl_scheme_arity(decl: &Decl) -> usize {
+    decl_head_arity(decl)
 }
 
 /// The number of λs in a definition's HEAD — the parameters it binds, as opposed
@@ -3927,17 +3929,17 @@ pub(crate) fn def_scheme_arity(def: &Def) -> usize {
 /// definition's head arity is its body's λ-nest depth. A `::` signature caps it:
 /// `f :: Double -> (Double -> Double); f = \x -> \y -> …` binds ONE parameter
 /// and returns a function.
-pub(crate) fn def_head_arity(def: &Def) -> usize {
-    match def.sig() {
-        Some(sig) => sig.arg_count().min(def.arity()),
-        None => def.arity(),
+pub(crate) fn decl_head_arity(decl: &Decl) -> usize {
+    match decl.sig() {
+        Some(sig) => sig.arg_count().min(decl.arity()),
+        None => decl.arity(),
     }
 }
 
 /// A definition body's inferred type, plus the signature argument types its
 /// λ-parameters were bound to (empty when the definition is unannotated).
 ///
-/// [`def_scheme`] reuses the EXACT types the body was checked against:
+/// [`decl_scheme`] reuses the EXACT types the body was checked against:
 /// re-converting the signature would allocate fresh variables and lose the
 /// sharing between a parameter and the result (`f x :: a -> a = x`).
 struct DefBodyTy {
@@ -3957,8 +3959,8 @@ struct DefBodyTy {
     sig_vars: HashMap<String, ValueTy>,
     /// Recovered λ-parameter types from the value-track retry, if any: empty
     /// when the first attempt typed the body (with signature types or the
-    /// scalar default). [`def_scheme`] prefers these over the `Double`
-    /// fallback so a signature-less def's scheme carries its structured
+    /// scalar default). [`decl_scheme`] prefers these over the `Double`
+    /// fallback so a signature-less decl's scheme carries its structured
     /// parameters (`first p = p.x` → `p : Point`) instead of flattening them.
     lambda_param_tys: Vec<ValueTy>,
 }
@@ -3968,7 +3970,7 @@ struct DefBodyTy {
 /// channels (fresh unresolved value types): a value function's λ-parameter
 /// (`first p = p.x`) has no signal meaning, so its body only typechecks when
 /// the parameter is a value. The failed attempt's substitution and fresh-var
-/// counter are rolled back so the retry starts from a clean context. A def
+/// counter are rolled back so the retry starts from a clean context. A decl
 /// The signature's declared context, as GIVEN witnesses with the ids the
 /// signature conversion gave their variables.
 ///
@@ -3976,7 +3978,7 @@ struct DefBodyTy {
 /// (`Ix Int => …`) needs no dictionary — it is discharged by that instance — and
 /// one the signature does not mention at all is ambiguous; both are skipped,
 /// mirroring [`scheme_constraints`].
-fn def_given_constraints(
+fn decl_given_constraints(
     ctx: &Ctx,
     sig: &crate::ast::TypeExpr,
     vars: &HashMap<String, ValueTy>,
@@ -4013,7 +4015,7 @@ fn def_given_constraints(
 }
 
 /// with no λ-parameters that fails is genuinely broken and errors.
-fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
+fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError> {
     // ONE path. A class-constrained definition (`mk p v :: Ix i => Pair i i -> …`)
     // and an unconstrained one differ in exactly two things, and both follow
     // from the context being NON-EMPTY (design §3.0):
@@ -4029,11 +4031,11 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     // with a non-empty `given`, and keeping them apart meant a fix in one was
     // silently missing from the other (OD-55: `discharge_def_constraints` and
     // the signature's rigidity existed only on the constrained side).
-    let constrained_sig = constrained_def_sig(def);
+    let constrained_sig = constrained_decl_sig(decl);
     // Effective parameters: the parser writes every definition's parameters into
     // the body's leading λ-nest (`f x = e` IS `f = \x -> e`, Haskell 2010
     // §4.4.3.1), so no definition carries a second parameter list.
-    let (params, body) = effective_def_params(def);
+    let (params, body) = effective_decl_params(decl);
     let saved_locals = ctx.locals.clone();
     let saved_next = ctx.next;
     // The signature's declared context, as GIVEN witnesses. Empty for an
@@ -4043,14 +4045,14 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     // result alike: the class variable and the element variables must be the
     // SAME ids in the context, in the parameter types the body is typed against
     // and in the result type it is checked against.
-    let def_sig = def.sig();
-    let sig_conversion = match def_sig {
-        Some(sig) => Some(def_sig_tys(ctx, sig)?),
+    let decl_sig = decl.sig();
+    let sig_conversion = match decl_sig {
+        Some(sig) => Some(decl_sig_tys(ctx, sig)?),
         None => None,
     };
     let empty_vars: HashMap<String, ValueTy> = HashMap::new();
-    let given = match (constrained_sig, def_sig, sig_conversion.as_ref()) {
-        (Some(sig), Some(_), Some((_, _, vars))) => def_given_constraints(ctx, sig, vars)?,
+    let given = match (constrained_sig, decl_sig, sig_conversion.as_ref()) {
+        (Some(sig), Some(_), Some((_, _, vars))) => decl_given_constraints(ctx, sig, vars)?,
         _ => {
             let _ = empty_vars;
             Vec::new()
@@ -4061,13 +4063,13 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     // are NOT on a given variable travel out.
     let saved_residual = (!given.is_empty()).then(|| std::mem::take(&mut ctx.residual));
     let saved_given = ctx.given.clone();
-    // Restore the defs/def_bodies too: a failed first attempt may leave stale
-    // nested placeholder schemes in `ctx.defs`, so the retry's re-inference
+    // Restore the decls/decl_bodies too: a failed first attempt may leave stale
+    // nested placeholder schemes in `ctx.decls`, so the retry's re-inference
     // would trip the `duplicate definition` guard. Note the empty-param path
-    // restores `ctx.locals` by design — such defs capture the enclosing scope,
+    // restores `ctx.locals` by design — such decls capture the enclosing scope,
     // matching top-level semantics.
-    let saved_defs = ctx.defs.clone();
-    let saved_bodies = ctx.def_bodies.clone();
+    let saved_decls = ctx.decls.clone();
+    let saved_bodies = ctx.decl_bodies.clone();
     // A nested group (`let`/`where`) keeps the enclosing λ-parameters in scope:
     // a `where` definition may reference the declaration's parameters (Haskell
     // 2010 §4.4.3.3). A top-level group starts from an empty local scope.
@@ -4103,7 +4105,7 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
                 if let ValueTy::Var(v) | ValueTy::TyConVar(v) = t {
                     ctx.subst
                         .rigid_name
-                        .insert(*v, (def.name().to_string(), letter.clone()));
+                        .insert(*v, (decl.name().to_string(), letter.clone()));
                 }
             }
             // The signature is the body's contract at EVERY arity, not only when
@@ -4171,7 +4173,7 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
     // A SIGNED definition's body is checked against its declared context (§4.1.3);
     // an unsigned binding's context is inferred, so it is exempt.
     let saved_signed = ctx.in_signed_body;
-    ctx.in_signed_body = def.sig().is_some();
+    ctx.in_signed_body = decl.sig().is_some();
     let (result, lambda_param_tys) = match infer_expr_expected(ctx, &body, sig_ret.clone()) {
         Ok(t) => {
             // The body's result must BE the declared result (Haskell 2010
@@ -4200,15 +4202,15 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
                 // The parameter types the body was checked against, resolved
                 // through the substitution: an unconstrained parameter stays a
                 // structural `Var` (polymorphic), a constrained one is concrete.
-                // `def_scheme` lifts these into the definition's scheme.
+                // `decl_scheme` lifts these into the definition's scheme.
                 resolved_param_tys(ctx, &params),
             )
         }
         Err(_) => {
             ctx.subst = saved_subst.clone();
             ctx.next = saved_next;
-            ctx.defs = saved_defs.clone();
-            ctx.def_bodies = saved_bodies.clone();
+            ctx.decls = saved_decls.clone();
+            ctx.decl_bodies = saved_bodies.clone();
             ctx.locals.clear();
             for (i, p) in params.iter().enumerate() {
                 // The retry changes the parameter's RATE (signal → value), not
@@ -4230,25 +4232,25 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
                     .insert(p.name.clone(), ArrowTy::value_channel(ty));
             }
             // Complete-mode recursion: the value-track retry re-registers the
-            // CURRENT def's placeholder scheme with VALUE-rate channels, so a
+            // CURRENT decl's placeholder scheme with VALUE-rate channels, so a
             // self-recursive reference (`countdown (n - 1)` inside `countdown`)
             // resolves to the value track. Recursion in the lazy model IS the
             // value track; the placeholder's signal default would otherwise
             // leak into the recursive call and fail any value-demanding site.
             if ctx.mode == Mode::Complete {
-                // Re-register the CURRENT def as value-rate (self-recursion).
-                rerate_value(ctx, def.name(), params.len(), leading_lambda_count(&body));
-                // Also re-register the top-level defs this body REFERENCES —
+                // Re-register the CURRENT decl as value-rate (self-recursion).
+                rerate_value(ctx, decl.name(), params.len(), leading_lambda_count(&body));
+                // Also re-register the top-level decls this body REFERENCES —
                 // mutual recursion (`even` calls `odd`) would otherwise leave
                 // the partner on a signal placeholder and fail value-demanding
                 // sites inside this body.
                 let mut refs = HashSet::new();
                 collect_ref_names(&body, &mut refs);
                 for n in refs {
-                    if let Some(s) = ctx.defs.get(n.as_str()) {
+                    if let Some(s) = ctx.decls.get(n.as_str()) {
                         let lam_count = s.lam_count;
                         let body_lams = ctx
-                            .def_bodies
+                            .decl_bodies
                             .get(n.as_str())
                             .map(leading_lambda_count)
                             .unwrap_or(0);
@@ -4261,7 +4263,7 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
             // returned body type: the body's value demands (`tail xs` → xs :
             // List, `k - 1.0` → k : Double) resolve the fresh param vars here,
             // and the final scheme would otherwise discard them (λ-params are
-            // stored as signal scalars). `def_scheme` lifts them into the
+            // stored as signal scalars). `decl_scheme` lifts them into the
             // scheme, and lowering's `fn_param_tys` rebuild reads them from
             // there — no separate side-channel is needed.
             let lambda_param_tys = if retry.is_ok() {
@@ -4333,7 +4335,7 @@ fn infer_def_body(ctx: &mut Ctx, def: &Def) -> Result<DefBodyTy, CompileError> {
 ///
 /// GIVEN constraints are visible to nested λ-bodies and `where` definitions too
 /// (`ctx.given` is saved and restored around the body, and λ bodies clear the
-/// Re-register a def's placeholder scheme with VALUE-rate channels (complete
+/// Re-register a decl's placeholder scheme with VALUE-rate channels (complete
 /// mode): recursion in the lazy model IS the value track, and a signal-default
 /// placeholder would leak into a recursive call and fail any value-demanding
 /// site. `lam_count` is the number of λ-parameters.
@@ -4347,7 +4349,7 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
     // The placeholder is recognisable by SHAPE: every parameter and the result
     // are BARE variables. A declared signature always puts something else
     // somewhere — `numerator :: Ratio a -> a` is `Thunk([Con(Ratio,[Var])],[Var])`.
-    let is_placeholder = ctx.defs.get(name).is_some_and(|s| {
+    let is_placeholder = ctx.decls.get(name).is_some_and(|s| {
         let bare = |t: &ValueTy| matches!(t, ValueTy::Var(_));
         match &s.ty.vty {
             ValueTy::Var(_) => true,
@@ -4379,7 +4381,7 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
     } else {
         ValueTy::Thunk(ins, vec![ValueTy::Var(out)])
     };
-    ctx.defs.insert(
+    ctx.decls.insert(
         name.to_string(),
         Scheme {
             lam_count,
@@ -4415,21 +4417,21 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
 ///
 /// Module boundaries DO stop a dependency: a `foo = 1` compiled in module A is
 /// `Integer` no matter how module C applies it.
-fn declaration_groups(defs: &[Def]) -> Vec<Vec<usize>> {
-    let n = defs.len();
+fn declaration_groups(decls: &[Decl]) -> Vec<Vec<usize>> {
+    let n = decls.len();
     let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(n);
-    for (i, d) in defs.iter().enumerate() {
-        if !d.is_decl() {
+    for (i, d) in decls.iter().enumerate() {
+        if !d.is_type_declaration() {
             index_of.insert(d.name(), i);
         }
     }
     let mut edges: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-    for (i, def) in defs.iter().enumerate() {
-        if def.is_decl() {
+    for (i, decl) in decls.iter().enumerate() {
+        if decl.is_type_declaration() {
             continue;
         }
         let mut refs = HashSet::new();
-        collect_ref_names(def.body(), &mut refs);
+        collect_ref_names(decl.body(), &mut refs);
         for r in refs {
             if let Some(&j) = index_of.get(r.as_str()) {
                 if j != i {
@@ -4515,8 +4517,8 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
             }
         }
         // A kernel contributes no NAME (there is no callee to resolve), but an
-        // argument may reference a top-level def whose value-rate
-        // re-registration this walk feeds (`infer_def_body`'s complete-mode
+        // argument may reference a top-level decl whose value-rate
+        // re-registration this walk feeds (`infer_decl_body`'s complete-mode
         // retry). Stopping at the node left a mutual-recursion partner on its
         // signal-rate placeholder, so a value-demanding site inside the
         // kernel argument failed.
@@ -4544,9 +4546,9 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
         // any definition with parameters — which put mutually recursive bindings
         // in separate §4.5.1 groups (`even x = odd x` looked reference-free).
         Expr::Lambda { body, .. } => collect_ref_names(body, out),
-        Expr::Let { defs, body, .. } => {
-            for d in defs {
-                if !d.is_decl() {
+        Expr::Let { decls, body, .. } => {
+            for d in decls {
+                if !d.is_type_declaration() {
                     collect_ref_names(d.body(), out);
                 }
             }
@@ -4577,8 +4579,8 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
 /// Infer a group of mutually-recursive definitions (top-level, where, or let).
 /// Two-phase: first register placeholder schemes for all names, then infer
 /// each body with the full mutual environment.
-fn infer_def_group(ctx: &mut Ctx, defs: &[Def]) -> Result<(), CompileError> {
-    infer_def_group_scoped(ctx, defs, false)
+fn infer_decl_group(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
+    infer_decl_group_scoped(ctx, decls, false)
 }
 
 /// Infer a group of definitions, saying whether the group is NESTED inside
@@ -4588,76 +4590,80 @@ fn infer_def_group(ctx: &mut Ctx, defs: &[Def]) -> Result<(), CompileError> {
 /// bodies are inferred with the enclosing `ctx.locals` still in scope (Haskell
 /// 2010 §4.4.3.3: a `where` clause sees the declaration's formal parameters).
 /// A top-level group starts from an empty local scope.
-fn infer_def_group_scoped(ctx: &mut Ctx, defs: &[Def], nested: bool) -> Result<(), CompileError> {
-    infer_def_group_scoped_at(ctx, defs, nested, None)
+fn infer_decl_group_scoped(
+    ctx: &mut Ctx,
+    decls: &[Decl],
+    nested: bool,
+) -> Result<(), CompileError> {
+    infer_decl_group_scoped_at(ctx, decls, nested, None)
 }
 
-/// [`infer_def_group_scoped`] carrying the ENCLOSING position's expectation,
+/// [`infer_decl_group_scoped`] carrying the ENCLOSING position's expectation,
 /// so a `let` binding is not defaulted while that position can still solve it
 /// (Haskell 2010 §4.4.1.2, OD-56).
-fn infer_def_group_scoped_at(
+fn infer_decl_group_scoped_at(
     ctx: &mut Ctx,
-    defs: &[Def],
+    decls: &[Decl],
     nested: bool,
     deferred_position: Option<&ValueTy>,
 ) -> Result<(), CompileError> {
-    if defs.is_empty() {
+    if decls.is_empty() {
         return Ok(());
     }
     let saved_depth = ctx.nested_group_depth;
     // A nested group's definitions shadow the enclosing ones, so their
     // signature status is scoped to the group: a `let`/`where` definition
     // without a `::` must not inherit the signature-ness of the top-level
-    // definition it shadows (see [`Ctx::sig_defs`]).
-    let saved_sig_defs = ctx.sig_defs.clone();
+    // definition it shadows (see [`Ctx::sig_decls`]).
+    let saved_sig_defs = ctx.sig_decls.clone();
     if nested {
         ctx.nested_group_depth += 1;
     }
-    let result = infer_def_group_inner(ctx, defs, deferred_position);
+    let result = infer_decl_group_inner(ctx, decls, deferred_position);
     ctx.nested_group_depth = saved_depth;
-    ctx.sig_defs = saved_sig_defs;
+    ctx.sig_decls = saved_sig_defs;
     result
 }
 
-fn infer_def_group_inner(
+fn infer_decl_group_inner(
     ctx: &mut Ctx,
-    defs: &[Def],
+    decls: &[Decl],
     deferred_position: Option<&ValueTy>,
 ) -> Result<(), CompileError> {
     // Phase 1: placeholder schemes for all names
-    for def in defs {
-        if def.is_decl() {
+    for decl in decls {
+        if decl.is_type_declaration() {
             continue;
         }
-        if ctx.defs.contains_key(def.name()) {
+        if ctx.decls.contains_key(decl.name()) {
             return Err(CompileError::Type {
-                msg: format!("duplicate definition `{}`", def.name()),
-                span: def.body().span(),
+                msg: format!("duplicate definition `{}`", decl.name()),
+                span: decl.body().span(),
             });
         }
         // Bodies are unchanged by inference; record them once so func-value
         // application can resolve the transitively referenced definition.
-        ctx.def_bodies
-            .insert(def.name().to_string(), def.body().clone());
+        ctx.decl_bodies
+            .insert(decl.name().to_string(), decl.body().clone());
         // An explicit `::` signature is the call-site contract: remember the
         // name so the argument check treats its parameter types as the concrete
-        // types the user wrote (see [`Ctx::sig_defs`]).
-        if def.sig().is_some() {
-            ctx.sig_defs.insert(def.name().to_string());
+        // types the user wrote (see [`Ctx::sig_decls`]).
+        if decl.sig().is_some() {
+            ctx.sig_decls.insert(decl.name().to_string());
         }
         // The placeholder's shape comes from the BODY: a definition binds a name
         // to an expression (Haskell 2010 §4.4.3.1), so its λ-count is how many
         // λs the body's head builds. A nest must already be a function value,
         // otherwise a recursive self-call in the body cannot dispatch — `take`
         // would see a bare placeholder var and report "expects 0 argument(s)".
-        let body_lams = leading_lambda_count(def.body());
+        let body_lams = leading_lambda_count(decl.body());
         let out = ctx.fresh_vty();
         let mut vty = out;
         for _ in 0..body_lams {
             vty = ValueTy::Thunk(vec![ctx.fresh_vty()], vec![vty]);
         }
-        ctx.defs.insert(
-            def.name().to_string(),
+        ctx.decls.insert(
+            decl.name().to_string(),
             Scheme {
                 lam_count: body_lams,
                 vars: vec![],
@@ -4670,32 +4676,32 @@ fn infer_def_group_inner(
     }
 
     // Phase 2: infer bodies with placeholder visibility
-    for def in defs {
-        if def.is_decl() {
+    for decl in decls {
+        if decl.is_type_declaration() {
             continue;
         }
-        if !def.where_defs().is_empty() {
+        if !decl.where_decls().is_empty() {
             // A `where` block captures the declaration's λ-parameters, so its
             // group is nested (Haskell 2010 §4.4.3.3).
-            infer_def_group_scoped(ctx, def.where_defs(), true)?;
+            infer_decl_group_scoped(ctx, decl.where_decls(), true)?;
         }
-        let body_ty = infer_def_body(ctx, def)?;
+        let body_ty = infer_decl_body(ctx, decl)?;
         // M10 marker: a signature-less CURRIED definition (`at a i = a ! i`,
         // whose body is a λ-nest) recovers structured parameter types
         // (`Array i e`) from the constrained `(!)` inside the λ-body, but the
         // recovered shapes surface only at the call site. Remember the name so
         // a call-site mismatch can point at the missing annotation instead of
         // dumping the recovered shapes.
-        if def.sig().is_none() && leading_lambda_count(def.body()) > 0 {
-            ctx.retry_inferred_defs.insert(def.name().to_string());
+        if decl.sig().is_none() && leading_lambda_count(decl.body()) > 0 {
+            ctx.retry_inferred_decls.insert(decl.name().to_string());
         }
-        let lam_count = def_scheme_arity(def);
-        let (vty, constraints) = def_scheme(ctx, def, &body_ty, lam_count)?;
+        let lam_count = decl_scheme_arity(decl);
+        let (vty, constraints) = decl_scheme(ctx, decl, &body_ty, lam_count)?;
         let resolved = ctx.subst.apply(&ArrowTy { vty });
         let vars = free_vars_quantified(ctx, &resolved);
-        ctx.defs.remove(def.name());
-        ctx.defs.insert(
-            def.name().to_string(),
+        ctx.decls.remove(decl.name());
+        ctx.decls.insert(
+            decl.name().to_string(),
             Scheme {
                 lam_count,
                 vars,
@@ -4709,9 +4715,9 @@ fn infer_def_group_inner(
     // This is the pass whose variables the finished program carries, so literal
     // typing is recorded only here.
     let saved_final = ctx.final_pass;
-    let group_names: HashSet<String> = defs
+    let group_names: HashSet<String> = decls
         .iter()
-        .filter(|d| !d.is_decl())
+        .filter(|d| !d.is_type_declaration())
         .map(|d| d.name().to_string())
         .collect();
     // The placeholder pass's residuals name ITS variables, which the finished
@@ -4719,18 +4725,18 @@ fn infer_def_group_inner(
     // discharged and defaulted.
     ctx.residual.clear();
     ctx.final_pass = true;
-    for def in defs {
-        if def.is_decl() {
+    for decl in decls {
+        if decl.is_type_declaration() {
             continue;
         }
-        let body_ty = infer_def_body(ctx, def)?;
-        let lam_count = def_scheme_arity(def);
-        let (vty, constraints) = def_scheme(ctx, def, &body_ty, lam_count)?;
+        let body_ty = infer_decl_body(ctx, decl)?;
+        let lam_count = decl_scheme_arity(decl);
+        let (vty, constraints) = decl_scheme(ctx, decl, &body_ty, lam_count)?;
         let resolved = ctx.subst.apply(&ArrowTy { vty });
-        let vars = quantified_vars(ctx, def, &resolved);
-        ctx.defs.remove(def.name());
-        ctx.defs.insert(
-            def.name().to_string(),
+        let vars = quantified_vars(ctx, decl, &resolved);
+        ctx.decls.remove(decl.name());
+        ctx.decls.insert(
+            decl.name().to_string(),
             Scheme {
                 lam_count,
                 vars,
@@ -4784,7 +4790,7 @@ fn infer_def_group_inner(
         // declares `Double`" — while GHC keeps `h :: forall b. Num b => b` and
         // accepts BOTH projections.
         let quantified: HashSet<TypeVarId> = ctx
-            .defs
+            .decls
             .iter()
             .filter(|(n, _)| group_names.contains(n.as_str()))
             .flat_map(|(_, sc)| sc.vars.iter().copied())
@@ -4806,8 +4812,8 @@ fn infer_def_group_inner(
     discharge_residuals(ctx)?;
     // Stage 3 solved variables the schemes above were built from, so re-resolve
     // them: a scheme that kept a pre-defaulting variable would leave `1 + 2`'s
-    // type a `Var` in `def_schemes`, which is what call sites and lowering read.
-    refresh_group_schemes(ctx, defs);
+    // type a `Var` in `decl_schemes`, which is what call sites and lowering read.
+    refresh_group_schemes(ctx, decls);
 
     Ok(())
 }
@@ -4829,7 +4835,7 @@ fn infer_def_group_inner(
 /// A FUNCTION binding (`add2 a b = a + b`) has a parameter list and is
 /// generalized normally, so it stays `Num a => a -> a -> a` and applies at
 /// whatever type its call sites demand.
-fn quantified_vars(ctx: &Ctx, def: &Def, resolved: &ArrowTy) -> Vec<TypeVarId> {
+fn quantified_vars(ctx: &Ctx, decl: &Decl, resolved: &ArrowTy) -> Vec<TypeVarId> {
     let mut vars = free_vars_quantified(ctx, resolved);
     // §4.5.5 applies ONLY to a binding with no explicit signature. The Report
     // states the restriction for a group whose bindings have none: an
@@ -4843,11 +4849,11 @@ fn quantified_vars(ctx: &Ctx, def: &Def, resolved: &ArrowTy) -> Vec<TypeVarId> {
     // Without this guard `h` stayed a shared monomorphic variable and stage 3
     // defaulted it to `Integer`, so `(h :: Integer, h :: Double)` — legal in
     // one GHC program — was a rejection here.
-    if def.sig().is_none() && !def.wrote_params() {
+    if decl.sig().is_none() && !decl.wrote_params() {
         // §4.5.5 applies to a SIMPLE PATTERN BINDING — `v = …`, and also
         // `v = \x -> …`, because a λ on the right-hand side does not turn the
         // binding into a function binding. That is the Report's distinction
-        // between `pat` and `funlhs`, and it is why `def.wrote_params()` — not
+        // between `pat` and `funlhs`, and it is why `decl.wrote_params()` — not
         // the arity — is what this guard reads: after Task 10a every definition
         // with parameters carries them as the body's λ-nest, so `f x = e` and
         // `f = \x -> e` have the SAME arity and only the spelling tells them
@@ -4878,7 +4884,7 @@ fn quantified_vars(ctx: &Ctx, def: &Def, resolved: &ArrowTy) -> Vec<TypeVarId> {
     vars
 }
 
-/// Re-resolve every scheme in `defs` through the substitution after stages 2
+/// Re-resolve every scheme in `decls` through the substitution after stages 2
 /// and 3.
 ///
 /// The second inference pass builds each scheme from the body type it just
@@ -4886,12 +4892,12 @@ fn quantified_vars(ctx: &Ctx, def: &Def, resolved: &ArrowTy) -> Vec<TypeVarId> {
 /// inferred to know which variables are ambiguous). Defaulting then binds a
 /// variable the scheme carries, so the stored type must be resolved again or a
 /// caller sees `a` where the answer is `Integer`.
-fn refresh_group_schemes(ctx: &mut Ctx, defs: &[Def]) {
-    for def in defs {
-        if def.is_decl() {
+fn refresh_group_schemes(ctx: &mut Ctx, decls: &[Decl]) {
+    for decl in decls {
+        if decl.is_type_declaration() {
             continue;
         }
-        let Some(scheme) = ctx.defs.get(def.name()).cloned() else {
+        let Some(scheme) = ctx.decls.get(decl.name()).cloned() else {
             continue;
         };
         let resolved = ctx.subst.apply(&scheme.ty);
@@ -4906,13 +4912,13 @@ fn refresh_group_schemes(ctx: &mut Ctx, defs: &[Def]) {
         // `quantified_vars` had correctly left it monomorphic, and the program
         // used at two incompatible types compiled instead of being rejected
         // (GHC 9.10.3 rejects it).
-        let vars = if def.sig().is_none() && !def.wrote_params() {
+        let vars = if decl.sig().is_none() && !decl.wrote_params() {
             scheme.vars
         } else {
             free_vars_quantified(ctx, &resolved)
         };
-        ctx.defs.insert(
-            def.name().to_string(),
+        ctx.decls.insert(
+            decl.name().to_string(),
             Scheme {
                 vars,
                 ty: resolved,
@@ -5256,7 +5262,7 @@ fn contains_unresolved(t: &ValueTy, subst: &Subst) -> bool {
 /// resolve by picking a type.
 fn group_type_vars(ctx: &Ctx, group: &HashSet<String>) -> HashSet<TypeVarId> {
     let mut out = HashSet::new();
-    for (name, scheme) in ctx.defs.iter() {
+    for (name, scheme) in ctx.decls.iter() {
         // A binder this group is generalizing is not yet part of the enclosing
         // environment: the group IS what is being typed, so its own inferred
         // type cannot make its variables unambiguous. Counting it would mean
@@ -5309,7 +5315,7 @@ fn resolved_param_tys(ctx: &Ctx, params: &[Param]) -> Vec<ValueTy> {
 /// was deferred (it has no inferred type of its own), and the signature's
 /// argument/result types are exactly the call-site contract. The signature's
 /// arity — not `lam_count` — decides the shape, because a multi-parameter
-/// definition is stored curried (`Def::Eval::params` empty, body a λ-chain).
+/// definition is stored curried (`Decl::Eval::params` empty, body a λ-chain).
 /// An annotated definition reuses the argument types its body was checked
 /// against (`body_ty.sig_params`), so the scheme and the lowered parameter
 /// registers agree — a `Double` scheme for an `Int`-typed parameter is exactly
@@ -5326,21 +5332,21 @@ fn resolved_param_tys(ctx: &Ctx, params: &[Param]) -> Vec<ValueTy> {
 /// dictionary) can rely on the pairing. A constraint whose variable the
 /// substitution solved to a concrete type is dropped: it needs no dictionary
 /// because it is already determined.
-fn def_scheme(
+fn decl_scheme(
     ctx: &mut Ctx,
-    def: &Def,
+    decl: &Decl,
     body_ty: &DefBodyTy,
     lam_count: usize,
 ) -> Result<(ValueTy, Vec<(String, TypeVarId)>), CompileError> {
-    if let Some(sig) = constrained_def_sig(def) {
+    if let Some(sig) = constrained_decl_sig(decl) {
         // The SAME conversion the body was typed under. Converting the signature
         // again allocated fresh ids for its type variables, so the body's class
         // demands hung off variables the scheme never mentioned.
         let (sig_params, sig_ret, vars) = match body_ty.sig_ret.clone() {
             Some(ret) => (body_ty.sig_params.clone(), ret, body_ty.sig_vars.clone()),
-            // The body carries no signature conversion (`def_sig_tys` is lazy
+            // The body carries no signature conversion (`decl_sig_tys` is lazy
             // about a definition it could not convert), so convert it once.
-            None => def_sig_tys(ctx, sig)?,
+            None => decl_sig_tys(ctx, sig)?,
         };
         let vty = if sig_params.is_empty() {
             sig_ret
@@ -5826,7 +5832,7 @@ fn check_exhaustive_sum(
 /// value type.
 ///
 /// The conversion is exactly the one a definition signature gets
-/// ([`def_sig_tys_conv`]): a declared type name resolves through the env, a
+/// ([`decl_sig_tys_conv`]): a declared type name resolves through the env, a
 /// lowercase name is a fresh type VARIABLE shared by every occurrence of that
 /// name in the annotation. Sharing the conversion is what makes `(e :: T)`
 /// and `f :: T; f = e` equivalent, which is Haskell 2010's rule.
@@ -5931,7 +5937,7 @@ fn infer_literal(
 /// This is Task 10's one channel: lowering has no unification substitution, so
 /// today it asks inference for an answer through seven parallel maps
 /// (`literal_tys`, `literal_instances`, `runst_payload_tys`, `fn_param_tys`,
-/// `dict_selections`, `shared_cell_result_tys`, `def_schemes`). Every defect the
+/// `dict_selections`, `shared_cell_result_tys`, `decl_schemes`). Every defect the
 /// Task 7 work hit — `h + 2.5`, `Ix` across a `runSTArray` lambda, `!` inside a
 /// fragment — is one of those maps missing. Recording the type of EVERY
 /// expression, keyed by its span, gives lowering the same answer everywhere.
@@ -5994,11 +6000,11 @@ fn infer_expr_expected(
         Expr::Kernel { kernel, args, span } => infer_kernel(ctx, *kernel, args, *span, expected),
         Expr::Str(_, _) => Ok(ArrowTy::value_channel(ValueTy::String)),
         Expr::Let {
-            defs,
+            decls,
             body,
             span: _,
         } => {
-            let saved_defs = ctx.defs.clone();
+            let saved_decls = ctx.decls.clone();
             // THE EXPECTATION CHANNEL into a `let` block.
             //
             // Haskell 2010 §4.4.1.2: `let` bindings are generalised ONLY when
@@ -6016,9 +6022,9 @@ fn infer_expr_expected(
             // body against the expectation itself. A multi-binding group and a
             // function-valued `let` keep the generalising path — their shape is
             // a different judgement and is not narrowed here.
-            infer_def_group_scoped_at(ctx, defs, true, expected.as_ref())?;
+            infer_decl_group_scoped_at(ctx, decls, true, expected.as_ref())?;
             let ty = infer_expr_expected(ctx, body, expected)?;
-            ctx.defs = saved_defs;
+            ctx.decls = saved_decls;
             Ok(ty)
         }
         Expr::Record(_, _) => Ok(ArrowTy::uniform(0, 1, ValueTy::Double)),
@@ -6556,7 +6562,7 @@ fn infer_ref_expected(
     // variable appears only in the RESULT of the signature, so the instance is
     // selected by the expected result type. `g` (a lambda or match binding) and
     // user definitions shadow class methods.
-    if !ctx.locals.contains_key(name) && !ctx.defs.contains_key(name) {
+    if !ctx.locals.contains_key(name) && !ctx.decls.contains_key(name) {
         if let Some(class_name) = ctx.env.class_of_method(name) {
             let class_info = ctx.env.typeclasses.get(&class_name).cloned().unwrap();
             let sig = class_info
@@ -6886,7 +6892,7 @@ fn infer_ref_expected(
     // NOTE — the "numeric constant in a Buffer-expected position is a signal
     // constant" carve-out was REMOVED (OD-69). It let a bound scalar (`c = 440.0`)
     // satisfy a `Buffer` parameter with no conversion at all, which is the same
-    // implicit `Double → Buffer` coercion `def_arg_widens_to` used to permit and
+    // implicit `Double → Buffer` coercion `decl_arg_widens_to` used to permit and
     // is exactly what a buffer being an ORDINARY value forbids. Measured:
     // `g :: FixedBuffer Double -> Int; y :: Double; y = 0.5; g y` was ACCEPT
     // while `g (0.5)` (a literal, typed BEFORE the parameter is seen) was
@@ -6918,9 +6924,9 @@ fn infer_ref_expected(
 }
 
 /// The original `infer_ref` body: resolve a named reference (data type, sum
-/// constructor, newtype, nullary constructor, method, builtin, def, local).
+/// constructor, newtype, nullary constructor, method, builtin, decl, local).
 fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, CompileError> {
-    // Data-type names and constructors are checked before builtins/user defs:
+    // Data-type names and constructors are checked before builtins/user decls:
     // `Point` (record type) is a value channel; a bare sum constructor like
     // `Circle` must be applied to its payload.
     if let Some(info) = ctx.env.data_types.get(name) {
@@ -7002,8 +7008,8 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // A bare typeclass method reference is an unapplied method call: `show`
     // needs an argument to select the instance. User definitions shadow class
     // methods (a user `eq`/`lt` is a plain function, not the builtin Eq/Ord
-    // method), so this only fires when no def/local of that name exists.
-    if !ctx.locals.contains_key(name) && !ctx.defs.contains_key(name) {
+    // method), so this only fires when no decl/local of that name exists.
+    if !ctx.locals.contains_key(name) && !ctx.decls.contains_key(name) {
         if let Some(class_name) = ctx.env.class_of_method(name) {
             // A PRIMITIVE method is an ordinary curried value
             // (`(+) :: Num a => a -> a -> a`): a bare `(+)` or a partial
@@ -7112,7 +7118,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     if let Some(t) = ctx.locals.get(name) {
         return Ok(t.clone());
     }
-    if let Some(scheme) = ctx.defs.get(name).cloned() {
+    if let Some(scheme) = ctx.decls.get(name).cloned() {
         // A bare reference instantiates the definition's scheme, giving the
         // reference that definition's FUNCTION type — `at1` is
         // `Array i e -> e`, so a bare `at1` is a function value of that type,
@@ -7146,7 +7152,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
 
 /// Resolve the definition a func value dispatches to.
 ///
-/// A func value binding (`f = double`) is a bare `Def::Eval` whose body is a bare
+/// A func value binding (`f = double`) is a bare `Decl::Eval` whose body is a bare
 /// `Ref` to another definition; chains (`g = f`) follow the body refs until a
 /// definition that is itself not a func value is reached (the referenced
 /// definition, with λ-parameters). The structural `ValueTy::Thunk` no longer
@@ -7154,18 +7160,18 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
 /// (A later task replaces this with signature-based dispatch.)
 fn func_target(ctx: &Ctx, name: &str) -> String {
     let mut cur = name.to_string();
-    for _ in 0..=ctx.defs.len() {
+    for _ in 0..=ctx.decls.len() {
         let is_func_value = ctx
-            .defs
+            .decls
             .get(cur.as_str())
             .is_some_and(|s| matches!(s.ty.vty, ValueTy::Thunk(_, _)));
-        match ctx.def_bodies.get(cur.as_str()) {
+        match ctx.decl_bodies.get(cur.as_str()) {
             // Follow the alias ONLY while the referenced name is itself a
             // definition. A body that names a BUILTIN (`plus = (+)`) has no
             // scheme to instantiate: stopping here types the call from the
             // alias's own scheme, which is the builtin operator's curried
             // signature.
-            Some(Expr::Ref(next, _)) if is_func_value && ctx.defs.contains_key(next.as_str()) => {
+            Some(Expr::Ref(next, _)) if is_func_value && ctx.decls.contains_key(next.as_str()) => {
                 cur = next.clone();
                 continue;
             }
@@ -7239,7 +7245,7 @@ fn type_expr_to_vty_inner(ctx: &Ctx, te: &crate::ast::TypeExpr) -> Result<ValueT
             msg: "a forall-typed signature cannot be applied as a plain builtin".into(),
             span: Span::new(0, 0),
         }),
-        // The class context is not enforced yet (constrained-def dispatch is a
+        // The class context is not enforced yet (constrained-decl dispatch is a
         // later task); the type itself is the body's type.
         crate::ast::TypeExpr::TConstrained(_, inner) => type_expr_to_vty_inner(ctx, inner),
     }
@@ -7604,9 +7610,9 @@ fn infer_constrained_apply(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    let (param_tys, ret_ty, vars) = def_sig_tys(ctx, sig)?;
+    let (param_tys, ret_ty, vars) = decl_sig_tys(ctx, sig)?;
     // No arity comparison with the definition here: that judgement is made ONCE
-    // at the declaration ([`infer_def_body`], which HAS the body to count
+    // at the declaration ([`infer_decl_body`], which HAS the body to count
     // λ-parameters from), and a declaration whose body cannot be typed is
     // rejected before any call site exists. Repeating it here would need the
     // definition back, which is precisely what this path never takes.
@@ -7640,7 +7646,7 @@ fn infer_constrained_apply(
         if ctx.locals.contains_key(rname) {
             continue;
         }
-        let unresolved_thunk = ctx.defs.get(rname).is_some_and(|s| {
+        let unresolved_thunk = ctx.decls.get(rname).is_some_and(|s| {
             s.lam_count > 0
                 || matches!(&s.ty.vty, ValueTy::Thunk(c, r) if c.is_empty() && r.is_empty())
         });
@@ -7652,7 +7658,7 @@ fn infer_constrained_apply(
         // body's leading λ-nest (Haskell 2010 §4.4.3.1), and the signature's
         // arity says how many λs belong to the head.
         let pname = ctx
-            .def_bodies
+            .decl_bodies
             .get(name)
             .and_then(|body| {
                 crate::types::ty::split_curried_params(sig.arg_count(), &[], body)
@@ -7722,14 +7728,14 @@ fn infer_constrained_apply(
 ///
 /// The PRELUDE no longer contains such a name: `!` is the array accessor and
 /// `index` the pure `Ix` method, one role each.
-fn method_shadowed_by_def(ctx: &mut Ctx, name: &str, args: &[Expr]) -> bool {
+fn method_shadowed_by_decl(ctx: &mut Ctx, name: &str, args: &[Expr]) -> bool {
     // Inference only knows about locals; fragment captures are a lowering-only
     // concept, so lowering checks them separately.
     if ctx.locals.contains_key(name) {
         return true;
     }
-    let constrained = ctx.env.constrained_defs.contains_key(name);
-    if !constrained && !ctx.defs.contains_key(name) {
+    let constrained = ctx.env.constrained_sigs.contains_key(name);
+    if !constrained && !ctx.decls.contains_key(name) {
         return false;
     }
     if constrained && ctx.env.class_of_method(name).is_some() {
@@ -7994,7 +8000,7 @@ fn infer_apply_impl(
     // The phantom is bound in `ctx.locals` as a VALUE channel whose vty is
     // `TyConVar(s_id)` (save/restore like the `Expr::Lambda` arm), so
     // `Ref("s")` resolves to the phantom AND the phantom shadows any outer
-    // value binder named `s` (locals take precedence over defs in
+    // value binder named `s` (locals take precedence over decls in
     // `infer_ref_inner`). The lambda BODY is inferred with `s` visible. The
     // result `a` must not mention `s`: because `s` is quantified (a fresh var,
     // not free in the enclosing scope), a result that unified with the phantom
@@ -8293,7 +8299,7 @@ fn infer_apply_impl(
     // does. A non-`String` message is rejected here, before lowering. A USER
     // definition of the name shadows it (a Prelude name is a binding, not a
     // keyword), the same precedence every other builtin name follows.
-    if name == "error" && !ctx.locals.contains_key(name) && !ctx.defs.contains_key(name) {
+    if name == "error" && !ctx.locals.contains_key(name) && !ctx.decls.contains_key(name) {
         if args.len() != 1 {
             return Err(CompileError::Type {
                 msg: format!("`error` expects 1 argument, got {}", args.len()),
@@ -8619,7 +8625,7 @@ fn infer_apply_impl(
     // instance). The instance's body is β-reduced in place of the call; its
     // inferred type is the method's return type (v1 drops the declared return
     // signature). User definitions shadow class methods, so this only fires
-    // when no def/local of that name exists.
+    // when no decl/local of that name exists.
     //
     // Resolution modes:
     //   - result-directed methods (`pure a`, `return x`, `mempty`): the class
@@ -8630,7 +8636,7 @@ fn infer_apply_impl(
     //     (`mempty`) resolve by the same name.
     //   - constructor classes (`Functor f`, arity ≥ 1): the class-var-applied
     //     argument selects the instance by constructor via `match_ctor_pattern`.
-    if !method_shadowed_by_def(ctx, name, args) {
+    if !method_shadowed_by_decl(ctx, name, args) {
         if let Some(class_name) = ctx.env.class_of_method(name) {
             let class_info = ctx.env.typeclasses.get(&class_name).cloned().unwrap();
             let class_var = class_info.var.clone();
@@ -9950,7 +9956,7 @@ fn infer_apply_impl(
     }
     // A first-class function value bound to a LOCAL (a lambda parameter, a
     // let/match binding): `f x` where `f` is a `Func`. Locals SHADOW top-level
-    // defs of the same name (lexical scoping), so this runs before the def
+    // decls of the same name (lexical scoping), so this runs before the decl
     // path. The local's value type is unified with a fresh `Func` signature of
     // the applied arity — this both type-checks the arguments AND binds an
     // as-yet unresolved lambda parameter to a `Func` (value variables record
@@ -10007,7 +10013,7 @@ fn infer_apply_impl(
     // body's GIVEN constraint witnesses the METHOD's class-var pattern, the call
     // is the method, not the definition.
     if !ctx.locals.contains_key(name) {
-        if let Some(sig) = ctx.env.constrained_defs.get(name).cloned() {
+        if let Some(sig) = ctx.env.constrained_sigs.get(name).cloned() {
             let routes_to_method = args.first().is_some_and(|first| {
                 ctx.env.class_of_method(name).is_some()
                     && probe_first_arg_solves_class_var(ctx, name, first)
@@ -10018,7 +10024,7 @@ fn infer_apply_impl(
         }
     }
     // User-defined function: λ-params are consumed, signal ports remain open
-    if let Some(scheme) = ctx.defs.get(name).cloned() {
+    if let Some(scheme) = ctx.decls.get(name).cloned() {
         // Func-value application: `f = double` binds `f` to `ValueTy::Thunk`,
         // and `f x` dispatches to the referenced definition by instantiating
         // its scheme (v1 resolves calls at compile time — `reduce` β-reduces
@@ -10026,7 +10032,7 @@ fn infer_apply_impl(
         // the applied arguments.
         if let ValueTy::Thunk(_, _) = &scheme.ty.vty {
             let ref_name = func_target(ctx, name);
-            let target = ctx.defs.get(ref_name.as_str()).cloned();
+            let target = ctx.decls.get(ref_name.as_str()).cloned();
             // A closure-valued definition (a lambda literal, or an
             // application/ref chain that produces one) dispatches at
             // RUNTIME — `add2 = adder 2.0`, `main = add2 3.0`. Its call
@@ -10039,7 +10045,7 @@ fn infer_apply_impl(
                 // Instantiate the quantified Func signature so every call
                 // site gets FRESH value-type variables (rank-N value
                 // polymorphism). Without instantiation, a closure-valued
-                // def with a free value var in its signature
+                // decl with a free value var in its signature
                 // (`id2 = fn x -> x` → `Func([Var(v)],[Var(v)])`) shares
                 // that var across applications: the first call binds it,
                 // and a second call at another type re-unifies against the
@@ -10112,7 +10118,7 @@ fn infer_apply_impl(
                     // they were the user's own source. Point at the missing
                     // signature instead of dumping those shapes.
                     if let Err(e) = unify_value(&vt, pty, &mut ctx.subst, a.span()) {
-                        if ctx.retry_inferred_defs.contains(name) {
+                        if ctx.retry_inferred_decls.contains(name) {
                             return Err(CompileError::Type {
                                 msg: format!(
                                     "argument mismatch in a call to `{name}`: {e}. \
@@ -10325,7 +10331,7 @@ fn check_def_call_args(
             // advice is to annotate. Naming the definition and pointing at the
             // annotation is what makes the recovered shape legible instead of
             // dumping it as if the user had written it.
-            if ctx.retry_inferred_defs.contains(name) {
+            if ctx.retry_inferred_decls.contains(name) {
                 return Err(CompileError::Type {
                     msg: format!(
                         "argument {} of `{name}` does not match: {e}. \
@@ -10938,14 +10944,14 @@ mod tests {
         let mut ctx = Ctx {
             next: 0,
             subst: Subst::default(),
-            defs: HashMap::new(),
-            def_bodies: HashMap::new(),
+            decls: HashMap::new(),
+            decl_bodies: HashMap::new(),
             locals: HashMap::new(),
             env: TypeEnv::with_builtins(),
             method_lifting: HashSet::new(),
             type_var_bindings: HashMap::new(),
-            retry_inferred_defs: HashSet::new(),
-            sig_defs: HashSet::new(),
+            retry_inferred_decls: HashSet::new(),
+            sig_decls: HashSet::new(),
             mode: Mode::Strict,
             runst_payload_tys: HashMap::new(),
             nested_group_depth: 0,
@@ -11039,7 +11045,7 @@ mod tests {
         // runner applies it to the realized `World`.
         let t = ty_of("foo = do { write Nothing stdout; return () }").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("IO".into(), vec![ValueTy::Void])
         );
     }
@@ -11085,7 +11091,7 @@ mod tests {
         // A buffer-valued signal expression over a literal generator.
         let t = ty_of(r"foo = sine 440.0 0.5 0.0 * 0.5;").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Buffer(Box::new(ValueTy::Double))
         );
     }
@@ -11095,7 +11101,7 @@ mod tests {
         // A foreign 1→1 builtin applied to a buffer value.
         let t = ty_of("foo = integrator (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Buffer(Box::new(ValueTy::Double))
         );
     }
@@ -11103,37 +11109,37 @@ mod tests {
     #[test]
     fn user_def_alias_resolves() {
         let t = ty_of("main x = gain x where { gain y = y * 0.5; }").unwrap();
-        assert!(matches!(t.def_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
     }
 
     #[test]
     fn function_application_ok() {
         let t = ty_of("main x = g x where { g y = y * 0.5; }").unwrap();
-        assert!(matches!(t.def_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
     }
 
     #[test]
     fn where_mutual_visibility() {
         let t = ty_of("main x = a x where { a y = y * 0.5; b y = a y; }").unwrap();
-        assert!(matches!(t.def_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
     }
 
     #[test]
     fn top_level_mutual_visibility() {
         let t = ty_of("a x = x * 0.5; main x = a x").unwrap();
-        assert!(matches!(t.def_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
     }
 
     #[test]
     fn top_level_reverse_order() {
         let t = ty_of("main x = g x; g y = y * 0.5").unwrap();
-        assert!(matches!(t.def_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
     }
 
     #[test]
     fn let_expression_scoping() {
         let t = ty_of("foo = let g = 0.5 in g * 0.5").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11152,7 +11158,7 @@ mod tests {
     fn builtin_call_is_1_to_1() {
         let t = ty_with("foo = lowpass 1000.0 0.7 (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Buffer(Box::new(ValueTy::Double))
         );
     }
@@ -11177,7 +11183,7 @@ mod tests {
     #[test]
     fn transitive_var_chain_resolves() {
         let t = ty_of("main x = g x where { f y = y * 0.5; g y = f 0.5; }").unwrap();
-        assert!(matches!(t.def_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
+        assert!(matches!(t.decl_schemes["main"].ty.vty, ValueTy::Thunk(ref c, _) if c.len() == 1));
     }
 
     #[test]
@@ -11185,7 +11191,7 @@ mod tests {
         let t = ty_of("foo = sine 440.0 0.5 0.0 * 0.5").unwrap();
         // A buffer-valued main is the program's single signal output.
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Buffer(Box::new(ValueTy::Double))
         );
     }
@@ -11200,14 +11206,14 @@ mod tests {
             let mut ctx = Ctx {
                 next: 0,
                 subst: Subst::default(),
-                defs: HashMap::new(),
-                def_bodies: HashMap::new(),
+                decls: HashMap::new(),
+                decl_bodies: HashMap::new(),
                 locals: HashMap::new(),
                 env: TypeEnv::with_builtins(),
                 method_lifting: HashSet::new(),
                 type_var_bindings: HashMap::new(),
-                retry_inferred_defs: HashSet::new(),
-                sig_defs: HashSet::new(),
+                retry_inferred_decls: HashSet::new(),
+                sig_decls: HashSet::new(),
                 mode: Mode::Strict,
                 runst_payload_tys: HashMap::new(),
                 nested_group_depth: 0,
@@ -11223,10 +11229,10 @@ mod tests {
                 final_pass: false,
                 deferred_defaults: Vec::new(),
             };
-            let def = &prog.defs[0];
-            let body = infer_def_body(&mut ctx, def).unwrap();
-            let lam_count = def_scheme_arity(def);
-            match def_scheme(&mut ctx, def, &body, lam_count).unwrap().0 {
+            let decl = &prog.decls[0];
+            let body = infer_decl_body(&mut ctx, decl).unwrap();
+            let lam_count = decl_scheme_arity(decl);
+            match decl_scheme(&mut ctx, decl, &body, lam_count).unwrap().0 {
                 ValueTy::Thunk(args, _) => args,
                 other => panic!("expected a function scheme, got {other:?}"),
             }
@@ -11269,7 +11275,7 @@ mod tests {
         assert_eq!(sig_constraints(&sig), [("Ix".to_string(), "i".to_string())]);
         // Registration recovers the formal parameters from the signature's
         // arity, exactly as for a bare `C i => T` signature.
-        let def = Def::Eval {
+        let decl = Decl::Eval {
             name: "mk".into(),
             body: Expr::Lambda {
                 params: vec![crate::ast::Param {
@@ -11280,16 +11286,16 @@ mod tests {
                 body: Box::new(Expr::Ref("rangeSize".into(), Span::new(0, 0))),
                 span: Span::new(0, 0),
             },
-            where_defs: vec![],
+            where_decls: vec![],
             sig: Some(sig),
             bang: false,
             wrote_params: false,
             span: Span::new(0, 0),
         };
         let mut env = TypeEnv::with_builtins();
-        env.register_decls(std::slice::from_ref(&def));
+        env.register_decls(std::slice::from_ref(&decl));
         let sig = env
-            .constrained_defs
+            .constrained_sigs
             .get("mk")
             .expect("a forall-wrapped class context must register as constrained");
         // The registry holds the SIGNATURE; the λ-parameter comes from the
@@ -11298,7 +11304,7 @@ mod tests {
             sig,
             TypeExpr::TForall(_, _) | TypeExpr::TConstrained(_, _)
         ));
-        let (params, _) = effective_def_params(&def);
+        let (params, _) = effective_decl_params(&decl);
         assert_eq!(params.len(), 1, "the λ-parameter is recovered");
     }
 
@@ -11311,7 +11317,7 @@ mod tests {
     #[test]
     fn actor_param_no_default_typechecks() {
         let t = ty_of(r"foo = if ?gain > 0.5 then 1.0 else 2.0").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11320,7 +11326,7 @@ mod tests {
         // program's single signal output.
         let t = ty_of(r"foo = sine 440.0 ?gain=0.5 0.0").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Buffer(Box::new(ValueTy::Double))
         );
     }
@@ -11359,7 +11365,7 @@ mod tests {
         let t =
             ty_of("data Point = { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("Point".into(), vec![])
         );
     }
@@ -11369,7 +11375,7 @@ mod tests {
         let t =
             ty_of("data Point = { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x")
                 .unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11378,7 +11384,7 @@ mod tests {
             r"data Shape = Circle Double | Rect Double Double; foo = case Circle 1.0 of { Circle r -> r; Rect w h -> w; }",
         )
         .unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11388,7 +11394,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("Point".into(), vec![])
         );
     }
@@ -11473,14 +11479,14 @@ mod tests {
     #[test]
     fn if_infers_bool_condition_and_branch_types() {
         let t = ty_of("foo = if 1.0 < 2.0 then 1.0 else 2.0").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
         assert!(ty_of("foo = if 1.0 then 1.0 else 2.0").is_err());
         assert!(ty_of("foo = if 1.0 < 2.0 then 1 else 2").is_ok());
         // GHC 9.10.3: the arms are unresolved `Num a`, so `default (Integer,
         // Double)` takes its FIRST entry — `Integer`, not `Int`.
         let t2 = ty_of("foo = if 1.0 < 2.0 then 1 else 2").unwrap();
         assert_eq!(
-            t2.def_schemes["foo"].ty.vty,
+            t2.decl_schemes["foo"].ty.vty,
             ValueTy::Con("Integer".into(), vec![])
         );
     }
@@ -11488,10 +11494,10 @@ mod tests {
     #[test]
     fn scalar_match_infers_literal_patterns_and_totality() {
         let t = ty_of(r"foo = case 0 of { 0 -> 1.0; _ -> 2.0; }").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
         assert!(ty_of(r"foo = case 0 of { 0 -> 1.0 }").is_err());
         let t2 = ty_of(r"foo = case true of { true -> 1.0; false -> 2.0 }").unwrap();
-        assert_eq!(t2.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t2.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11499,13 +11505,13 @@ mod tests {
         // `match 0 of {...}`: a bare Int literal is a signal-rate channel in v1
         // but value-compatible in value positions (mirroring arm_result_vty).
         let t = ty_of(r"foo = case 0 of { 0 -> 1.0; _ -> 2.0; }").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
         // GHC 9.10.3: `case 0.0 of { 0.0 -> 1; _ -> 2 }` is `Integer` —
         // the arms' unresolved `Num a` takes `default (Integer, Double)`'s
         // FIRST entry, not `Int` (Task 7's stage 3).
         let t2 = ty_of(r"foo = case 0.0 of { 0.0 -> 1; _ -> 2; }").unwrap();
         assert_eq!(
-            t2.def_schemes["foo"].ty.vty,
+            t2.decl_schemes["foo"].ty.vty,
             ValueTy::Con("Integer".into(), vec![])
         );
     }
@@ -11516,7 +11522,7 @@ mod tests {
         // NOT `Maybe`. The sum context must be re-derived from the payload type
         // at each pattern level.
         let t = ty_of(r"foo = case Just (Left 2.0) of { Just (Left x) -> x; _ -> 0.0; }").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11527,7 +11533,7 @@ mod tests {
             r"data Inner = Foo Double; data Outer = Wrap Inner | Empty; foo = case Wrap (Foo 2.0) of { Wrap (Foo x) -> x; _ -> 0.0; }",
         )
         .unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11536,7 +11542,7 @@ mod tests {
         // Registration must be order-independent (two-phase: aliases first).
         let t = ty_of("data P = { x: Angles }; type Angles = Double; foo = P { x: 1.0 }").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("P".into(), vec![])
         );
     }
@@ -11548,7 +11554,7 @@ mod tests {
         // it requires the explicit `Hz 440.0` wrapper.
         let t = ty_of("data P = { f: Hz }; newtype Hz = Double; foo = P { f: Hz 440.0 }").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("P".into(), vec![])
         );
         // Newtypes are distinct wrappers: a bare Double does not satisfy a Hz
@@ -11562,7 +11568,7 @@ mod tests {
         let t =
             ty_of("data P = { f: A }; type A = B; type B = Double; foo = P { f: 1.0 }").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("P".into(), vec![])
         );
     }
@@ -11586,17 +11592,17 @@ mod tests {
         let t =
             ty_of("data Point = { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("Point".into(), vec![])
         );
     }
 
     #[test]
     fn lambda_def_infers_as_func() {
-        // A bare Def::Eval whose body is a lambda literal infers to a Func value
-        // channel via the normal def-body inference path.
+        // A bare Decl::Eval whose body is a lambda literal infers to a Func value
+        // channel via the normal decl-body inference path.
         let t = ty_of(r"double = \x -> x; foo = double").unwrap();
-        assert!(matches!(t.def_schemes["foo"].ty.vty, ValueTy::Thunk(_, _)));
+        assert!(matches!(t.decl_schemes["foo"].ty.vty, ValueTy::Thunk(_, _)));
     }
 
     #[test]
@@ -11605,7 +11611,7 @@ mod tests {
         // 0→1 value channel, so the lambda body is well-typed (the tuple no
         // longer parses as two signal channels).
         let t = ty_of(r"foo = \x -> (x , x)").unwrap();
-        match &t.def_schemes["foo"].ty.vty {
+        match &t.decl_schemes["foo"].ty.vty {
             ValueTy::Thunk(_, ret) => {
                 assert_eq!(ret.len(), 1);
                 match &ret[0] {
@@ -11624,7 +11630,7 @@ mod tests {
         // double = fn x -> x * 2.0  -> lambda body is value arithmetic over
         // value params, inferred as Func([Double], [Double]).
         let t = ty_of(r"double = \x -> x * 2.0; foo = double").unwrap();
-        match &t.def_schemes["foo"].ty.vty {
+        match &t.decl_schemes["foo"].ty.vty {
             ValueTy::Thunk(arg_tys, ret_tys) => {
                 assert_eq!(arg_tys.len(), 1);
                 assert_eq!(ret_tys, &vec![ValueTy::Double]);
@@ -11639,19 +11645,19 @@ mod tests {
         // Func([Double], [Double]); fully applying it yields a Double.
         let t = ty_of(r"add = \a -> \b -> a + b; add3 = add 3.0; foo = add3").unwrap();
         assert_eq!(
-            t.def_schemes["foo"].ty.vty,
+            t.decl_schemes["foo"].ty.vty,
             ValueTy::Thunk(vec![ValueTy::Double], vec![ValueTy::Double])
         );
         let t = ty_of(r"add = \a -> \b -> a + b; add3 = add 3.0; foo = add3 4.0").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
     fn named_def_partial_application_types_as_func() {
-        // add5 = add2 5.0 (partial application of a named def) types as
+        // add5 = add2 5.0 (partial application of a named decl) types as
         // Func([Double], [Double]).
         let t = ty_of("add2 a b = a + b; add5 = add2 5.0; foo = add5 2.0").unwrap();
-        assert_eq!(t.def_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
     #[test]
@@ -11720,10 +11726,10 @@ mod tests {
     #[test]
     fn collect_ref_names_walks_a_kernel_arguments() {
         // `collect_ref_names` feeds the complete-mode value-`rerate` of the
-        // top-level defs a body REFERENCES. A kernel node has no callee name —
+        // top-level decls a body REFERENCES. A kernel node has no callee name —
         // there is nothing to collect for the node itself — but its ARGUMENTS
-        // are ordinary expressions that can name a def. An arm that stops at
-        // the node leaves that def on its signal-rate placeholder.
+        // are ordinary expressions that can name a decl. An arm that stops at
+        // the node leaves that decl on its signal-rate placeholder.
         //
         // MEASURED: no program in the suite discriminates this at the public
         // surface (a partner reachable only through a kernel argument compiles
@@ -11736,7 +11742,7 @@ mod tests {
         // parser binds to the node.
         let src = r"f = __gcd (h 1) (h 2); h x = x; foo = f";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        let body = p.defs.iter().find(|d| d.name() == "f").unwrap().body();
+        let body = p.decls.iter().find(|d| d.name() == "f").unwrap().body();
         let mut refs = HashSet::new();
         collect_ref_names(body, &mut refs);
         assert!(

@@ -26,11 +26,11 @@ const BLOCK: usize = 256;
 fn run(src: &str) -> WorldState<f32, 256> {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"))
+    eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"))
 }
 
 /// Run `src` and return the live block of its single BUFFER output.
@@ -47,13 +47,13 @@ fn run_buffer(src: &str) -> Vec<f32> {
 
 /// Run `src` expecting a clean latched fault, returning its detail.
 fn fault(src: &str) -> String {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    match eval_ffi(defs, expr, ffi) {
+    match eval_ffi(decls, expr, ffi) {
         Ok(_) => panic!("expected a fault, but the program ran\nsrc:\n{src}"),
         Err(rill_lang::CompileError::Unsupported(msg)) => msg,
         Err(other) => panic!("expected a latched processing fault, got {other:?}\nsrc:\n{src}"),

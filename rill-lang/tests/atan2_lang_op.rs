@@ -21,12 +21,12 @@ fn atan2_over_buffers_is_elementwise() {
     // `atan2 a b : Buffer` is a curried value function over buffers
     // (elementwise). Feeding a known constant pair: (1.0, 1.0) → π/4.
     let src = format!("main = atan2 ({DC_ONE}) ({DC_ONE});");
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ffi();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));

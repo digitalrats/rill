@@ -18,12 +18,12 @@ fn value_output(prog: &WorldState<f32, 256>) -> rill_lang::arena::Value32 {
 #[test]
 fn actor_param_defaults_to_zero() {
     // `?gain` is a runtime-stack cell, not intern_param; its default is 0.
-    let (defs, expr) = "main = ?gain"
+    let (decls, expr) = "main = ?gain"
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     assert_eq!(value_output(&prog), rill_lang::arena::Value32::Double(0.0));
 }
 

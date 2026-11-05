@@ -115,7 +115,7 @@ fn a_user_tower_is_registered_and_entailed() {
     let src = "typeclass (Eq a) => MyOrd a where { mycmp: a -> a -> Bool; };";
     let toks = lexer::tokenize(src).expect("lexes");
     let program = parser::parse(&toks, src.as_bytes()).expect("parses");
-    env.register_decls(&program.defs);
+    env.register_decls(&program.decls);
     let info = env.typeclasses.get("MyOrd").expect("registered");
     assert_eq!(
         info.superclasses,

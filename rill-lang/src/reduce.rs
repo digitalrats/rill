@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Def, Expr, MatchArm, Pattern, Program};
+use crate::ast::{Decl, Expr, MatchArm, Pattern, Program};
 use crate::mode::Mode;
 
 /// All variable bindings introduced by a pattern (for shadowing-aware
@@ -198,17 +198,17 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             args: args.iter().map(|a| substitute(a, subst)).collect(),
             span: *span,
         },
-        Expr::Let { defs, body, span } => {
+        Expr::Let { decls, body, span } => {
             // Let bindings shadow outer names inside the body: drop them from
-            // the substitution while descending. The def bodies themselves are
+            // the substitution while descending. The decl bodies themselves are
             // substituted with the outer map (they may reference the enclosing
             // function's parameters).
             let mut inner = subst.clone();
-            for d in defs {
+            for d in decls {
                 inner.remove(d.name());
             }
             Expr::Let {
-                defs: defs.iter().map(|d| substitute_def(d, subst)).collect(),
+                decls: decls.iter().map(|d| substitute_decl(d, subst)).collect(),
                 body: Box::new(substitute(body, &inner)),
                 span: *span,
             }
@@ -217,24 +217,24 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
     }
 }
 
-/// Substitute inside a definition's body (and its `where` defs), used when
+/// Substitute inside a definition's body (and its `where` decls), used when
 /// descending into a `Let` block.
-fn substitute_def(def: &Def, subst: &HashMap<String, Expr>) -> Def {
-    match def {
-        Def::Eval {
+fn substitute_decl(decl: &Decl, subst: &HashMap<String, Expr>) -> Decl {
+    match decl {
+        Decl::Eval {
             name,
             body,
-            where_defs,
+            where_decls,
             sig,
             bang,
             wrote_params,
             span,
-        } => Def::Eval {
+        } => Decl::Eval {
             name: name.clone(),
             body: substitute(body, subst),
-            where_defs: where_defs
+            where_decls: where_decls
                 .iter()
-                .map(|w| substitute_def(w, subst))
+                .map(|w| substitute_decl(w, subst))
                 .collect(),
             sig: sig.clone(),
             bang: *bang,
@@ -245,8 +245,9 @@ fn substitute_def(def: &Def, subst: &HashMap<String, Expr>) -> Def {
     }
 }
 
-fn defs_map(defs: &[Def]) -> HashMap<String, Def> {
-    defs.iter()
+fn defs_map(decls: &[Decl]) -> HashMap<String, Decl> {
+    decls
+        .iter()
         .map(|d| (d.name().to_string(), d.clone()))
         .collect()
 }
@@ -272,8 +273,8 @@ fn defs_map(defs: &[Def]) -> HashMap<String, Def> {
 /// carried by its own expression, and annotating it would change nothing that
 /// the call site's expected type does not already say — keeping the rewrite off
 /// every other argument keeps this pass's blast radius to the reported defect.
-fn annotate_formal_arg_types(def: &Def, args: Vec<Expr>) -> Vec<Expr> {
-    let Some(sig) = def.sig() else {
+fn annotate_formal_arg_types(decl: &Decl, args: Vec<Expr>) -> Vec<Expr> {
+    let Some(sig) = decl.sig() else {
         return args;
     };
     let formals = sig.arg_types();
@@ -303,7 +304,7 @@ fn is_integer_literal(e: &Expr) -> bool {
     e.is_int_literal()
 }
 
-/// Whether `name` resolves to a closure-VALUED definition: a bare `Def::Eval`
+/// Whether `name` resolves to a closure-VALUED definition: a bare `Decl::Eval`
 /// whose body is a reference/application chain that produces a closure
 /// (`add2 = adder 2.0`). Applying a closure value is a RUNTIME dispatch
 /// (`ValueCallFunc`), so such `Apply` nodes must survive reduction — inlining
@@ -313,12 +314,12 @@ fn is_integer_literal(e: &Expr) -> bool {
 /// `double x = …` parses to — Haskell 2010 §4.4.3.1) is NOT one of these: its
 /// application is an ordinary β-reduct and [`reduce_expr`] reduces it through
 /// the λ, exactly like a λ literal application.
-fn is_closure_def(ctx: &HashMap<String, Def>, name: &str, seen: &mut HashSet<String>) -> bool {
+fn is_closure_def(ctx: &HashMap<String, Decl>, name: &str, seen: &mut HashSet<String>) -> bool {
     if !seen.insert(name.to_string()) {
         return false;
     }
     match ctx.get(name) {
-        Some(Def::Eval { body, .. }) => match body {
+        Some(Decl::Eval { body, .. }) => match body {
             Expr::Ref(next, _) => is_closure_def(ctx, next, seen),
             Expr::Apply { .. } => true,
             _ => false,
@@ -327,21 +328,21 @@ fn is_closure_def(ctx: &HashMap<String, Def>, name: &str, seen: &mut HashSet<Str
     }
 }
 
-/// Whether `def` is a class-constrained definition (`mk :: Ix i => …`).
+/// Whether `decl` is a class-constrained definition (`mk :: Ix i => …`).
 ///
 /// Such a definition has no standalone body: lowering specializes it per CALL
 /// SITE, where the argument types solve the class variable. Inlining or
 /// β-reducing it here would drop the class dispatch and lower the deferred body
 /// against an unsolved variable.
-fn is_constrained_def(def: &Def) -> bool {
-    def.sig().is_some_and(|s| s.is_constrained())
+fn is_constrained_decl(decl: &Decl) -> bool {
+    decl.sig().is_some_and(|s| s.is_constrained())
 }
 
-/// Whether any of `def`'s parameters is a BANG parameter (`f !x = …`).
+/// Whether any of `decl`'s parameters is a BANG parameter (`f !x = …`).
 ///
 /// Every parameter lives in the body's leading λ-nest — Haskell 2010 §4.4.3.1:
 /// `f !x = e` is `f = \ !x -> e` — so the flags are read from there.
-/// Whether `def`'s own body mentions `def` (directly or under lambdas).
+/// Whether `decl`'s own body mentions `decl` (directly or under lambdas).
 ///
 /// Such a definition cannot be β-reduced: substitution would re-create the same
 /// call inside the body and any guard that is released between steps lets the
@@ -349,8 +350,8 @@ fn is_constrained_def(def: &Def) -> bool {
 /// through the curried `ApplyExpr` arm expanded forever, and pushing the name
 /// onto `reducing` around the recursive `reduce_expr` call did not stop it —
 /// the nested call is re-applied by a LATER step after the guard is released.
-pub(crate) fn is_self_recursive(def: &Def) -> bool {
-    let name = def.name();
+pub(crate) fn is_self_recursive(decl: &Decl) -> bool {
+    let name = decl.name();
     fn mentions(e: &Expr, name: &str) -> bool {
         match e {
             Expr::Ref(n, _) => n == name,
@@ -361,17 +362,17 @@ pub(crate) fn is_self_recursive(def: &Def) -> bool {
                 mentions(callee, name) || args.iter().any(|a| mentions(a, name))
             }
             Expr::Lambda { body, .. } => mentions(body, name),
-            Expr::Let { defs, body, .. } => {
-                mentions(body.as_ref(), name) || defs.iter().any(|d| mentions(d.body(), name))
+            Expr::Let { decls, body, .. } => {
+                mentions(body.as_ref(), name) || decls.iter().any(|d| mentions(d.body(), name))
             }
             _ => false,
         }
     }
-    mentions(def.body(), name)
+    mentions(decl.body(), name)
 }
 
-pub(crate) fn has_bang_param(def: &Def) -> bool {
-    let mut body = def.body();
+pub(crate) fn has_bang_param(decl: &Decl) -> bool {
+    let mut body = decl.body();
     while let Expr::Lambda {
         params,
         body: inner,
@@ -386,9 +387,9 @@ pub(crate) fn has_bang_param(def: &Def) -> bool {
     false
 }
 
-/// Whether `def`'s body names any definition in `group` — used to detect a
+/// Whether `decl`'s body names any definition in `group` — used to detect a
 /// self- or mutually-recursive `let` group, which β-reduction must NOT inline.
-fn group_mentions(def: &Def, group: &HashSet<&str>) -> bool {
+fn group_mentions(decl: &Decl, group: &HashSet<&str>) -> bool {
     fn walk(e: &Expr, group: &HashSet<&str>) -> bool {
         match e {
             Expr::Ref(n, _) => group.contains(n.as_str()),
@@ -399,8 +400,8 @@ fn group_mentions(def: &Def, group: &HashSet<&str>) -> bool {
                 walk(callee, group) || args.iter().any(|a| walk(a, group))
             }
             Expr::Lambda { body, .. } => walk(body, group),
-            Expr::Let { defs, body, .. } => {
-                walk(body, group) || defs.iter().any(|d| walk(d.body(), group))
+            Expr::Let { decls, body, .. } => {
+                walk(body, group) || decls.iter().any(|d| walk(d.body(), group))
             }
             Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => walk(inner, group),
             Expr::If {
@@ -424,7 +425,7 @@ fn group_mentions(def: &Def, group: &HashSet<&str>) -> bool {
             _ => false,
         }
     }
-    !def.is_decl() && walk(def.body(), group)
+    !decl.is_type_declaration() && walk(decl.body(), group)
 }
 
 /// Resolve a unary β-reduct: the (definition name, parameter name, body) of a
@@ -437,7 +438,7 @@ fn group_mentions(def: &Def, group: &HashSet<&str>) -> bool {
 /// definitions, and non-lambda definitions are not reducible here.
 fn unary_reduct<'a>(
     callee: &'a Expr,
-    ctx: &'a HashMap<String, Def>,
+    ctx: &'a HashMap<String, Decl>,
     cafs: &HashSet<String>,
 ) -> Option<(Option<&'a str>, &'a str, &'a Expr)> {
     match callee {
@@ -445,9 +446,9 @@ fn unary_reduct<'a>(
             Some((None, params[0].name.as_str(), body.as_ref()))
         }
         Expr::Ref(name, _) if !cafs.contains(name) => {
-            let def = ctx.get(name.as_str())?;
-            if !def.is_decl() && !is_constrained_def(def) {
-                if let Expr::Lambda { params, body, .. } = def.body() {
+            let decl = ctx.get(name.as_str())?;
+            if !decl.is_type_declaration() && !is_constrained_decl(decl) {
+                if let Expr::Lambda { params, body, .. } = decl.body() {
                     if params.len() == 1 && !params[0].bang {
                         return Some((Some(name.as_str()), params[0].name.as_str(), body.as_ref()));
                     }
@@ -459,41 +460,41 @@ fn unary_reduct<'a>(
     }
 }
 
-fn reduce_def(
-    def: &Def,
-    ctx: &HashMap<String, Def>,
+fn reduce_decl(
+    decl: &Decl,
+    ctx: &HashMap<String, Decl>,
     cafs: &HashSet<String>,
     reducing: &mut HashSet<String>,
     mode: Mode,
-) -> Def {
-    if def.is_decl() {
-        return def.clone();
+) -> Decl {
+    if decl.is_type_declaration() {
+        return decl.clone();
     }
-    let name = def.name().to_string();
+    let name = decl.name().to_string();
     let in_reducing = !reducing.insert(name.clone());
-    let reduced_body = reduce_expr(def.body(), ctx, cafs, reducing, mode);
-    let reduced_where: Vec<Def> = def
-        .where_defs()
+    let reduced_body = reduce_expr(decl.body(), ctx, cafs, reducing, mode);
+    let reduced_where: Vec<Decl> = decl
+        .where_decls()
         .iter()
-        .map(|d| reduce_def(d, ctx, cafs, reducing, mode))
+        .map(|d| reduce_decl(d, ctx, cafs, reducing, mode))
         .collect();
-    let result = match def {
-        Def::Eval {
+    let result = match decl {
+        Decl::Eval {
             name,
             sig,
             bang,
             span,
             ..
-        } => Def::Eval {
+        } => Decl::Eval {
             name: name.clone(),
             body: reduced_body,
-            where_defs: reduced_where,
+            where_decls: reduced_where,
             sig: sig.clone(),
             bang: *bang,
             span: *span,
             wrote_params: false,
         },
-        _ => def.clone(),
+        _ => decl.clone(),
     };
     if !in_reducing {
         reducing.remove(&name);
@@ -503,7 +504,7 @@ fn reduce_def(
 
 fn reduce_expr(
     e: &Expr,
-    ctx: &HashMap<String, Def>,
+    ctx: &HashMap<String, Decl>,
     cafs: &HashSet<String>,
     reducing: &mut HashSet<String>,
     mode: Mode,
@@ -514,12 +515,12 @@ fn reduce_expr(
                 // Closed top-level definition (CAF): keep the shared reference so
                 // lowering can lift it once instead of duplicating state here.
                 e.clone()
-            } else if let Some(def) = ctx.get(name) {
-                if !def.is_decl()
-                    && !def.is_bang()
-                    && !is_constrained_def(def)
-                    && !has_bang_param(def)
-                    && crate::types::infer::leading_lambda_count(def.body()) == 0
+            } else if let Some(decl) = ctx.get(name) {
+                if !decl.is_type_declaration()
+                    && !decl.is_bang()
+                    && !is_constrained_decl(decl)
+                    && !has_bang_param(decl)
+                    && crate::types::infer::leading_lambda_count(decl.body()) == 0
                 {
                     // Local binding with arity 0 (its body builds no λ) — inline
                     // the body. A bang binding (`let !x = e`) is NOT inlined: its
@@ -542,7 +543,7 @@ fn reduce_expr(
                     if !reducing.insert(name.clone()) {
                         return e.clone();
                     }
-                    let out = reduce_expr(def.body(), ctx, cafs, reducing, mode);
+                    let out = reduce_expr(decl.body(), ctx, cafs, reducing, mode);
                     reducing.remove(name);
                     out
                 } else {
@@ -562,7 +563,7 @@ fn reduce_expr(
             // A class-constrained definition keeps its call: the class variable
             // is solved at this call site during lowering, which β-substitutes
             // the body with the parameter bindings in scope.
-            if ctx.get(name).is_some_and(is_constrained_def) {
+            if ctx.get(name).is_some_and(is_constrained_decl) {
                 return Expr::Apply {
                     name: name.clone(),
                     args: reduced_args,
@@ -588,7 +589,9 @@ fn reduce_expr(
             // behave exactly like a call from any other function). Leave the
             // Apply for lowering to build the closure + `ValueCallLazy`.
             if mode == Mode::Complete
-                && ctx.get(name).is_some_and(|d| !d.is_decl() && d.arity() > 0)
+                && ctx
+                    .get(name)
+                    .is_some_and(|d| !d.is_type_declaration() && d.arity() > 0)
             {
                 return Expr::Apply {
                     name: name.clone(),
@@ -596,8 +599,8 @@ fn reduce_expr(
                     span: *span,
                 };
             }
-            if let Some(def) = ctx.get(name) {
-                if def.is_decl() {
+            if let Some(decl) = ctx.get(name) {
+                if decl.is_type_declaration() {
                     // Type declarations aren't signal definitions — keep the
                     // application as-is rather than inlining a sentinel body.
                     Expr::Apply {
@@ -605,7 +608,7 @@ fn reduce_expr(
                         args: reduced_args,
                         span: *span,
                     }
-                } else if has_bang_param(def) {
+                } else if has_bang_param(decl) {
                     // A bang parameter forces its argument on entry. Inlining
                     // the body would drop that force (the argument may be
                     // unused in the body), so the call is left for lowering to
@@ -619,7 +622,7 @@ fn reduce_expr(
                         span: *span,
                     }
                 } else if reducing.contains(name) {
-                    // Recursion (complete mode): a call to a def currently on
+                    // Recursion (complete mode): a call to a decl currently on
                     // the β-reduction path. Leave the Apply for lowering to
                     // suspend as a lazy thunk — inlining would recurse forever.
                     Expr::Apply {
@@ -627,7 +630,7 @@ fn reduce_expr(
                         args: reduced_args,
                         span: *span,
                     }
-                } else if is_self_recursive(def) {
+                } else if is_self_recursive(decl) {
                     // A SELF-referential definition can never be inlined: the
                     // substituted body re-creates the very call being reduced,
                     // and the `reducing` guard is released between steps, so the
@@ -658,7 +661,7 @@ fn reduce_expr(
                     // attached — so `lower_value_expected`'s `Expr::Annot` arm
                     // can emit the same constant the un-reduced call site
                     // would.
-                    let reduced_args = annotate_formal_arg_types(def, reduced_args);
+                    let reduced_args = annotate_formal_arg_types(decl, reduced_args);
                     // Arity is a property of the BODY (Haskell 2010 §4.4.3.1):
                     // `f x y = e` IS `f = \x -> \y -> e`, so the parameters are
                     // the leading λs and β-reduction is substitution through
@@ -667,11 +670,11 @@ fn reduce_expr(
                     // e) a` reduces to `\y -> e[x := a]`, and the remaining λs
                     // stay in the body — exactly Haskell 2010 §4.4.3.1's
                     // currying.
-                    let np = reduced_args.len().min(def.arity());
-                    let (def_params, uncurried) =
-                        crate::types::ty::split_curried_params(np, &[], def.body());
+                    let np = reduced_args.len().min(decl.arity());
+                    let (decl_params, uncurried) =
+                        crate::types::ty::split_curried_params(np, &[], decl.body());
                     let mut subst = HashMap::new();
-                    for (idx, p) in def_params.iter().enumerate() {
+                    for (idx, p) in decl_params.iter().enumerate() {
                         if p.name != "_" {
                             subst.insert(p.name.clone(), reduced_args[idx].clone());
                         }
@@ -679,7 +682,7 @@ fn reduce_expr(
                     let inlined = substitute(&uncurried, &subst);
                     // A func-value call (`f = double; main = f 21.0`) applies
                     // a definition with FEWER λ-params than arguments: the
-                    // def's body is a `Ref` to the referenced definition, and
+                    // decl's body is a `Ref` to the referenced definition, and
                     // the leftover arguments must be re-applied to it
                     // (`double 21.0`), not dropped. In v1 func values are
                     // named references only, so the inlined body is always a
@@ -691,7 +694,7 @@ fn reduce_expr(
                                 args: reduced_args[np..].to_vec(),
                                 span: *span,
                             },
-                            // A nullary func-value def whose body is not a `Ref`
+                            // A nullary func-value decl whose body is not a `Ref`
                             // (a field projection, a lambda, an application
                             // chain): re-apply the leftover arguments to the
                             // inlined callee so they are not dropped
@@ -737,11 +740,11 @@ fn reduce_expr(
             // (`twice = \f -> \x -> f (f x)`) reduces the same way: after
             // currying its parameter list is empty and its body is a lambda.
             if ra.len() == 1 {
-                if let Some((def_name, param, body)) = unary_reduct(&rc, ctx, cafs) {
+                if let Some((decl_name, param, body)) = unary_reduct(&rc, ctx, cafs) {
                     // A call to a definition currently on the β-reduction path
                     // is recursion: leave it for lowering to suspend as a lazy
                     // thunk — inlining would recurse forever.
-                    let recursive = def_name.is_some_and(|n| reducing.contains(n));
+                    let recursive = decl_name.is_some_and(|n| reducing.contains(n));
                     // A SELF-referential definition is recursion even when
                     // `reducing` is empty at this instant: the substituted body
                     // re-creates the call, and since the guard is released
@@ -750,7 +753,7 @@ fn reduce_expr(
                     // through the parser's curried `ApplyExpr` chain expanded
                     // forever while `reducing` stayed `{__rill_eval}`).
                     let self_recursive =
-                        def_name.is_some_and(|n| ctx.get(n).is_some_and(is_self_recursive));
+                        decl_name.is_some_and(|n| ctx.get(n).is_some_and(is_self_recursive));
                     if param != "_" && !recursive && !self_recursive {
                         let mut subst = HashMap::new();
                         subst.insert(param.to_string(), ra[0].clone());
@@ -781,13 +784,13 @@ fn reduce_expr(
                 .collect(),
             span: *span,
         },
-        Expr::Let { defs, body, span } => {
-            // Reduce let defs, build context, reduce body
-            let reduced_defs: Vec<Def> = defs
+        Expr::Let { decls, body, span } => {
+            // Reduce let decls, build context, reduce body
+            let reduced_decls: Vec<Decl> = decls
                 .iter()
-                .map(|d| reduce_def(d, ctx, cafs, reducing, mode))
+                .map(|d| reduce_decl(d, ctx, cafs, reducing, mode))
                 .collect();
-            let let_ctx = merge_contexts(ctx, &defs_map(&reduced_defs));
+            let let_ctx = merge_contexts(ctx, &defs_map(&reduced_decls));
             let reduced_body = reduce_expr(body, &let_ctx, cafs, reducing, mode);
             // β-reduction inlines a parameterless binding at each use site, but it
             // deliberately leaves a FUNCTION call alone in one case: a local
@@ -796,22 +799,22 @@ fn reduce_expr(
             // still names one of its function bindings. A bang binding always
             // keeps it — its force happens at the binding point.
             let mut applied = HashSet::new();
-            crate::lower::collect_def_ref_names(&reduced_body, &mut applied);
+            crate::lower::collect_decl_ref_names(&reduced_body, &mut applied);
             // A `let` group that mentions ITSELF must keep the node: inlining a
             // parameterless self-referential binding (`let xs = cons 1.0 xs in xs`)
             // expands the body into itself forever and overflows the compiler's
             // stack. This is the same rule `is_self_recursive` applies to a
             // top-level definition (OD-72), applied to the GROUP so mutual
             // recursion (`let a = b; b = a`) is covered too.
-            let group: HashSet<&str> = defs.iter().map(|d| d.name()).collect();
-            let cyclic = defs.iter().any(|d| group_mentions(d, &group));
+            let group: HashSet<&str> = decls.iter().map(|d| d.name()).collect();
+            let cyclic = decls.iter().any(|d| group_mentions(d, &group));
             let keep = cyclic
-                || defs
+                || decls
                     .iter()
                     .any(|d| d.is_bang() || (d.arity() > 0 && applied.contains(d.name())));
             if keep {
                 Expr::Let {
-                    defs: reduced_defs,
+                    decls: reduced_decls,
                     body: Box::new(reduced_body),
                     span: *span,
                 }
@@ -868,10 +871,10 @@ fn reduce_expr(
         } => {
             // A match-arm binding shadows an outer name of the same spelling:
             // drop it from the reduction context while descending into the arm
-            // body. Reducing the scrutinee β-reduces def calls inside it (a
+            // body. Reducing the scrutinee β-reduces decl calls inside it (a
             // `match (apply ...) of` scrutinee inlines `apply`), so lowering
-            // never sees a λ-def call whose params it cannot bind.
-            let inner_ctx: HashMap<String, Def> = arms
+            // never sees a λ-decl call whose params it cannot bind.
+            let inner_ctx: HashMap<String, Decl> = arms
                 .iter()
                 .flat_map(|arm| pattern_vars(&arm.pattern))
                 .fold(ctx.clone(), |mut c, v| {
@@ -906,9 +909,9 @@ fn reduce_expr(
 }
 
 fn merge_contexts(
-    outer: &HashMap<String, Def>,
-    inner: &HashMap<String, Def>,
-) -> HashMap<String, Def> {
+    outer: &HashMap<String, Decl>,
+    inner: &HashMap<String, Decl>,
+) -> HashMap<String, Decl> {
     let mut merged = outer.clone();
     for (k, v) in inner {
         merged.insert(k.clone(), v.clone());
@@ -919,7 +922,7 @@ fn merge_contexts(
 /// β-reduce all user-defined function calls in the program, keeping references
 /// to closed top-level definitions (`cafs`) un-inlined.
 ///
-/// CAFs (closed top-level `Def::Eval`s with zero signal inputs and zero
+/// CAFs (closed top-level `Decl::Eval`s with zero signal inputs and zero
 /// λ-parameters) are shared state: duplicating their body at each use site
 /// would fork the stateful process. They are left as `Expr::Ref`s so lowering
 /// can lift them once and route multiple consumers to the single instance.
@@ -933,40 +936,40 @@ pub fn reduce_with_cafs(program: &Program, cafs: &HashSet<String>) -> Program {
 /// reduction (recursion-aware CAF extraction in `complete` mode).
 pub fn reduce_with_cafs_mode(program: &Program, cafs: &HashSet<String>, mode: Mode) -> Program {
     let mut reducing: HashSet<String> = HashSet::new();
-    let top_ctx: HashMap<String, Def> = program
-        .defs
+    let top_ctx: HashMap<String, Decl> = program
+        .decls
         .iter()
         .map(|d| (d.name().to_string(), d.clone()))
         .collect();
 
-    let mut reduced_defs: Vec<Def> = Vec::new();
-    for def in &program.defs {
-        // Build context for this def: top-level defs + this def's where_defs
+    let mut reduced_decls: Vec<Decl> = Vec::new();
+    for decl in &program.decls {
+        // Build context for this decl: top-level decls + this decl's where_decls
         let mut ctx = top_ctx.clone();
-        for wd in def.where_defs() {
+        for wd in decl.where_decls() {
             ctx.insert(wd.name().to_string(), wd.clone());
         }
-        let d = reduce_def(def, &ctx, cafs, &mut reducing, mode);
-        reduced_defs.push(d);
+        let d = reduce_decl(decl, &ctx, cafs, &mut reducing, mode);
+        reduced_decls.push(d);
     }
-    // Re-reduce with the reduced defs to handle references between top-level defs
-    let final_ctx: HashMap<String, Def> = reduced_defs
+    // Re-reduce with the reduced decls to handle references between top-level decls
+    let final_ctx: HashMap<String, Decl> = reduced_decls
         .iter()
         .map(|d| (d.name().to_string(), d.clone()))
         .collect();
     let mut result = Program {
-        defs: Vec::new(),
+        decls: Vec::new(),
         mode: program.mode,
         mode_explicit: program.mode_explicit,
     };
-    for def in &reduced_defs {
+    for decl in &reduced_decls {
         let mut ctx = final_ctx.clone();
-        for wd in def.where_defs() {
+        for wd in decl.where_decls() {
             ctx.insert(wd.name().to_string(), wd.clone());
         }
         result
-            .defs
-            .push(reduce_def(def, &ctx, cafs, &mut reducing, mode));
+            .decls
+            .push(reduce_decl(decl, &ctx, cafs, &mut reducing, mode));
     }
     result
 }
@@ -974,7 +977,7 @@ pub fn reduce_with_cafs_mode(program: &Program, cafs: &HashSet<String>, mode: Mo
 /// β-reduce all user-defined function calls in the program.
 ///
 /// After this pass, no `Apply` node targets a user-defined function.
-/// `let` blocks with all defs inlined collapse to their reduced body.
+/// `let` blocks with all decls inlined collapse to their reduced body.
 /// With no CAF set, every closed top-level local is inlined (back-compat
 /// for callers that do not distinguish CAFs).
 pub fn reduce(program: &Program) -> Program {
@@ -992,7 +995,7 @@ mod tests {
         let tokens = tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let reduced = reduce(&program);
-        let main = reduced.main_def().unwrap();
+        let main = reduced.main_decl().unwrap();
         main.body().clone()
     }
 
@@ -1019,8 +1022,8 @@ mod tests {
             }
             Expr::Neg(i, _) => contains_name(i.as_ref(), name),
             Expr::Annot { expr, .. } => contains_name(expr.as_ref(), name),
-            Expr::Let { defs, body, .. } => {
-                defs.iter().any(|d| contains_name(d.body(), name))
+            Expr::Let { decls, body, .. } => {
+                decls.iter().any(|d| contains_name(d.body(), name))
                     || contains_name(body.as_ref(), name)
             }
             _ => false,
@@ -1068,7 +1071,7 @@ mod tests {
         // c = 440.0 is a closed top-level local (CAF): main must keep the shared
         // reference `c` instead of inlining the constant at both use sites.
         let reduced = reduced_with_cafs("c = 440.0; main = c + c");
-        let main = reduced.main_def().unwrap();
+        let main = reduced.main_decl().unwrap();
         assert!(contains_name(main.body(), "c"));
     }
 
@@ -1077,7 +1080,7 @@ mod tests {
         // gain x = x * 0.5 is open (1 λ-parameter) — a macro. After reduce, no
         // `gain` reference may remain in main.
         let reduced = reduced_with_cafs("gain x = x * 0.5; main = gain 2.0");
-        let main = reduced.main_def().unwrap();
+        let main = reduced.main_decl().unwrap();
         assert!(!contains_name(main.body(), "gain"));
     }
 
@@ -1133,7 +1136,7 @@ mod tests {
         .unwrap();
         let reduced = reduce(&program);
         assert!(matches!(
-            reduced.main_def().unwrap().body(),
+            reduced.main_decl().unwrap().body(),
             Expr::Ref(name, _) if name == "Point"
         ));
     }

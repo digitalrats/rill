@@ -115,13 +115,13 @@ fn a_buffer_does_not_satisfy_a_scalar_parameter() {
 /// accepted); the explicit constructor is the spelling that works.
 #[test]
 fn buffer_times_a_bound_scalar_is_rejected_but_works_through_the_constructor() {
-    let defs = "osc = bufferFromDouble 3.0;\ngain :: Double;\ngain = 0.5;";
-    let implicit = eval_ffi(defs, "osc * gain", ffi());
+    let decls = "osc = bufferFromDouble 3.0;\ngain :: Double;\ngain = 0.5;";
+    let implicit = eval_ffi(decls, "osc * gain", ffi());
     assert!(
         implicit.is_err(),
         "`osc * gain` with a bound `Double` must be a type error, not a coercion"
     );
-    let explicit = eval_ffi(defs, "osc * bufferFromDouble gain", ffi())
+    let explicit = eval_ffi(decls, "osc * bufferFromDouble gain", ffi())
         .expect("the explicit constructor is the legal spelling");
     let r = explicit.result().expect("a buffer result");
     let mut out = [0.0f32; 4];

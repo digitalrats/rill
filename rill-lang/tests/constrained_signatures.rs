@@ -1,4 +1,4 @@
-//! Haskell 2010 class contexts (`=>`) on `Def::Eval` signatures:
+//! Haskell 2010 class contexts (`=>`) on `Decl::Eval` signatures:
 //! `listArray : Ix i => …`, `ixmap : (Ix i, Ix j) => …`.
 //!
 //! The context is carried on the signature; it is not yet enforced by the
@@ -50,13 +50,13 @@ fn constrained_signature_does_not_break_typechecking() {
     // The constraint is recorded but not enforced yet; the body is an ordinary
     // unconstrained function and must compile and run.
     let src = "f x :: Ix i => Double -> Double = x; main = f 1.0;";
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
     let prog =
-        eval_ffi(defs, expr, ffi).expect("a constrained signature must not break compilation");
+        eval_ffi(decls, expr, ffi).expect("a constrained signature must not break compilation");
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -79,19 +79,19 @@ fn class_name_is_not_hardcoded() {
 #[test]
 fn constrained_signature_survives_typing() {
     // Pins the T5 contract: typing must NOT strip the context from
-    // `Def::Eval.sig` — constrained-def dispatch reads it from there.
+    // `Decl::Eval.sig` — constrained-def dispatch reads it from there.
     let src = "f x :: Ix i => Double -> Double = x;\nmain = f 1.0;";
     let prog = program(src);
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode)
         .expect("a constrained signature must typecheck");
     let def = typed
         .program
-        .defs
+        .decls
         .iter()
         .find(|d| d.name() == "f")
         .expect("the typed program keeps def `f`");
     match def {
-        rill_lang::ast::Def::Eval {
+        rill_lang::ast::Decl::Eval {
             sig: Some(rill_lang::ast::TypeExpr::TConstrained(constraints, body)),
             ..
         } => {
@@ -116,12 +116,12 @@ fn bare_named_fn_into_function_shaped_param_names_the_annotation() {
     // the parameter's type (or wrapping the ref in a lambda).
     let src = r#"f p = p;
 main = ixmap (Pair { first: 0, second: 2 }) f (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]);"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(defs, expr, ffi) {
+    let msg = match eval_ffi(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("the bare named-function argument must fail to compile"),
     };

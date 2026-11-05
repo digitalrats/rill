@@ -8,7 +8,7 @@ use rill_lang::ffi::ForeignRegistry;
 #[test]
 fn haskell2010_syntax_end_to_end() {
     // The whole program is written in the new surface: `--` comments, `\x ->`
-    // lambdas, top-level defs separated by lines (no braces/semicolons), and a
+    // lambdas, top-level decls separated by lines (no braces/semicolons), and a
     // layout `do` block whose statements live at the same indentation column.
     let src = r#"
         -- gain and offset composition

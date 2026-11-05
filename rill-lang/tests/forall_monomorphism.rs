@@ -145,7 +145,7 @@ fn a_function_binding_with_the_same_body_is_generalised() {
     // What must NOT happen is the pattern-binding behaviour: the function form
     // is not one shared variable, so the definition's own scheme is quantified.
     let t = scheme_of("double x = x * 2.0;");
-    let double = t.def_schemes.get("double").expect("double has a scheme");
+    let double = t.decl_schemes.get("double").expect("double has a scheme");
     assert!(
         !double.vars.is_empty(),
         "`double x = x * 2.0` is a function binding, so §4.5.5 does not apply and \
@@ -159,7 +159,7 @@ fn the_pattern_binding_keeps_one_shared_variable() {
     // The mirror image: the pattern form must NOT quantify, because the one
     // shared variable is what makes every use agree on a single type.
     let t = scheme_of("double = \\x -> x * 2.0;");
-    let double = t.def_schemes.get("double").expect("double has a scheme");
+    let double = t.decl_schemes.get("double").expect("double has a scheme");
     assert!(
         double.vars.is_empty(),
         "`double = \\x -> x * 2.0` is a SIMPLE PATTERN BINDING (§4.5.5), so its \

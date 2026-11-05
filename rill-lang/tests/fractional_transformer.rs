@@ -74,11 +74,11 @@ fn from_integer_is_reachable_by_hand() {
 /// not a silent infinity.
 #[test]
 fn a_zero_denominator_faults() {
-    let (defs, expr) = (
+    let (decls, expr) = (
         "q = (1 :: Integer) % 0;\nmain = ",
         "show_double (fromRational q :: Double)",
     );
-    let world = eval(defs, expr);
+    let world = eval(decls, expr);
     match world {
         Ok(w) => {
             // A fault latches the program's error state; the run must not have

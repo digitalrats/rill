@@ -17,7 +17,7 @@
 //! So the AST has three distinct shapes and this test pins the line between the
 //! first two: a bare name is `Ref`, an application is `Apply { args: 1.. }`.
 
-use rill_lang::ast::{Def, Expr};
+use rill_lang::ast::{Decl, Expr};
 use rill_lang::{lexer::tokenize, parser::parse};
 
 fn walk(e: &Expr, bad: &mut Vec<String>) {
@@ -37,9 +37,9 @@ fn walk(e: &Expr, bad: &mut Vec<String>) {
                 walk(a, bad);
             }
         }
-        Expr::Let { defs, body, .. } => {
-            for d in defs {
-                if let Def::Eval { body, .. } = d {
+        Expr::Let { decls, body, .. } => {
+            for d in decls {
+                if let Decl::Eval { body, .. } = d {
                     walk(body, bad);
                 }
             }
@@ -92,7 +92,7 @@ fn walk(e: &Expr, bad: &mut Vec<String>) {
 fn a_bare_name_is_a_reference_not_a_zero_argument_application() {
     let toks = tokenize("c = 42.0; main = c;").unwrap();
     let p = parse(&toks, b"c = 42.0; main = c;").unwrap();
-    let main = p.defs.iter().find(|d| d.name() == "main").unwrap();
+    let main = p.decls.iter().find(|d| d.name() == "main").unwrap();
     assert!(
         matches!(main.body(), Expr::Ref(n, _) if n == "c"),
         "`main = c` must be a REFERENCE (a handle), got {:?}",
@@ -115,8 +115,8 @@ fn an_application_always_carries_an_argument() {
     for src in srcs {
         let toks = tokenize(src).unwrap();
         let p = parse(&toks, src.as_bytes()).unwrap();
-        for d in &p.defs {
-            if let Def::Eval { body, .. } = d {
+        for d in &p.decls {
+            if let Decl::Eval { body, .. } = d {
                 walk(body, &mut bad);
             }
         }

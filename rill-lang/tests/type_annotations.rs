@@ -10,7 +10,7 @@ pub mod common;
 
 use common::*;
 use rill_lang::arena::Value32 as Value;
-use rill_lang::ast::{Def, Expr, TypeExpr};
+use rill_lang::ast::{Decl, Expr, TypeExpr};
 use rill_lang::compile_eval;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::lexer::tokenize;
@@ -20,23 +20,24 @@ use rill_lang::parser::parse;
 /// Compile and evaluate the `main` expression of `src` in a single run,
 /// returning its value.
 fn run_value(src: &str) -> Value {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let prog =
+        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
     prog.arena().get(v).expect("the result ref is live").clone()
 }
 
 /// Compile `src` and return the compile error, panicking when it compiles.
 fn compile_err(src: &str) -> String {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    match eval_ffi(defs, expr, ForeignRegistry::<f32>::new()) {
+    match eval_ffi(decls, expr, ForeignRegistry::<f32>::new()) {
         Ok(_) => panic!("expected the program to be rejected\nsrc:\n{src}"),
         Err(e) => format!("{e}"),
     }
@@ -123,7 +124,7 @@ fn annotation_ast_groups_the_application_inside() {
     let src = "main = f x :: Int;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    let Def::Eval { body, .. } = prog.main_def().expect("`main` must be parsed") else {
+    let Decl::Eval { body, .. } = prog.main_decl().expect("`main` must be parsed") else {
         panic!("`main = f x :: Int` must parse to an Eval definition");
     };
     let body = body;

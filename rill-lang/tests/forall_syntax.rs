@@ -16,12 +16,12 @@ use rill_lang::CompileError;
 /// so an instance body that adds projected integer fields yields `Int` while a
 /// float-literal body yields `Double`; both are compared as `f64`.
 fn run(src: &str) -> f64 {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).expect("the program must compile and run");
+    let prog = eval_ffi(decls, expr, ffi).expect("the program must compile and run");
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v) {
         Some(rill_lang::arena::Value::Double(x)) => *x,

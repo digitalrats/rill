@@ -9,12 +9,12 @@ use rill_lang::ffi::ForeignRegistry;
 /// Compile `src` (which must bind `main` to the evaluated expression) and RUN
 /// it once on the single-run value surface, returning the already-run program.
 fn run(src: &str) -> WorldState<f32, 256> {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    eval_ffi(defs, expr, ffi).unwrap()
+    eval_ffi(decls, expr, ffi).unwrap()
 }
 
 #[test]

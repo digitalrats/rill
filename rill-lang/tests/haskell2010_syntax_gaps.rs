@@ -19,28 +19,28 @@ use common::*;
 use rill_lang::arena::Value32 as Value;
 use rill_lang::error::CompileError;
 
-/// Compile `defs` + the value expression `expr`, run it once, and return the
+/// Compile `decls` + the value expression `expr`, run it once, and return the
 /// run's result value.
-fn value_of(defs: &str, expr: &str) -> Value {
-    let world = eval(defs, expr).expect("the source must compile and run");
+fn value_of(decls: &str, expr: &str) -> Value {
+    let world = eval(decls, expr).expect("the source must compile and run");
     out_value(&world)
 }
 
 /// The compile error for a source that must be rejected.
-fn error_of(defs: &str, expr: &str) -> CompileError {
-    match eval(defs, expr) {
+fn error_of(decls: &str, expr: &str) -> CompileError {
+    match eval(decls, expr) {
         Ok(_) => panic!("expected a compile error for `{expr}`"),
         Err(e) => e,
     }
 }
 
-/// The `Double` payloads of the `List` that `defs` + `expr` evaluates to.
+/// The `Double` payloads of the `List` that `decls` + `expr` evaluates to.
 ///
 /// Order-sensitive: the `++` fixity tests assert ELEMENT ORDER, because
 /// `length`/sum are invariant under regrouping and would pass under both the
 /// correct and the incorrect reading.
-fn list_of(defs: &str, expr: &str) -> Vec<f64> {
-    let world = eval(defs, expr).expect("the source must compile and run");
+fn list_of(decls: &str, expr: &str) -> Vec<f64> {
+    let world = eval(decls, expr).expect("the source must compile and run");
     let start = world.result().expect("the program produced no result");
     list_elems(&world, start)
         .iter()
@@ -52,8 +52,8 @@ fn list_of(defs: &str, expr: &str) -> Vec<f64> {
 }
 
 /// The `Double` payload of the value expression.
-fn float_of(defs: &str, expr: &str) -> f64 {
-    match value_of(defs, expr) {
+fn float_of(decls: &str, expr: &str) -> f64 {
+    match value_of(decls, expr) {
         Value::Double(f) => f,
         other => panic!("expected a Double result, got {other:?}"),
     }
@@ -61,8 +61,8 @@ fn float_of(defs: &str, expr: &str) -> f64 {
 
 /// The boolean a `Bool` constructor value denotes (`False` → tag 0,
 /// `True` → tag 1 — `data Bool = False | True`).
-fn bool_of(defs: &str, expr: &str) -> bool {
-    let v = value_of(defs, expr);
+fn bool_of(decls: &str, expr: &str) -> bool {
+    let v = value_of(decls, expr);
     v.as_bool()
         .unwrap_or_else(|| panic!("expected a Bool result, got {v:?}"))
 }
@@ -135,11 +135,11 @@ mod list_append {
         // `a` and `b` as `a * 10 + b`:
         //   right: 1 * 10 + (2 * 10 + 3) = 33
         //   left:  (1 * 10 + 2) * 10 + 3 = 123
-        let defs = "(++) a b = a * 10.0 + b;";
-        assert_eq!(float_of(defs, "1.0 ++ 2.0 ++ 3.0"), 33.0);
+        let decls = "(++) a b = a * 10.0 + b;";
+        assert_eq!(float_of(decls, "1.0 ++ 2.0 ++ 3.0"), 33.0);
         // The parenthesized spellings pin what the numbers mean.
-        assert_eq!(float_of(defs, "(1.0 ++ 2.0) ++ 3.0"), 123.0);
-        assert_eq!(float_of(defs, "1.0 ++ (2.0 ++ 3.0)"), 33.0);
+        assert_eq!(float_of(decls, "(1.0 ++ 2.0) ++ 3.0"), 123.0);
+        assert_eq!(float_of(decls, "1.0 ++ (2.0 ++ 3.0)"), 33.0);
     }
 
     #[test]
@@ -289,8 +289,8 @@ mod block_comments {
     #[test]
     fn nested_block_comment_is_skipped() {
         // Three levels of nesting, straddling a definition boundary.
-        let defs = "{- outer {- middle {- deepest -} -} still outer -}\nx = 1.0;";
-        assert_eq!(value_of(defs, "x + 2.0"), Value::Double(3.0));
+        let decls = "{- outer {- middle {- deepest -} -} still outer -}\nx = 1.0;";
+        assert_eq!(value_of(decls, "x + 2.0"), Value::Double(3.0));
 
         // The same inside an expression, with code on both sides.
         assert_eq!(
@@ -303,8 +303,8 @@ mod block_comments {
     fn block_comment_may_span_lines() {
         // A multi-line comment is whitespace: the definitions before and after
         // it stay separate top-level definitions (layout must not fuse them).
-        let defs = "x = 1.0;\n{- a comment\n   spanning {- two -}\n   lines -}\ny = 2.0;";
-        assert_eq!(value_of(defs, "x + y"), Value::Double(3.0));
+        let decls = "x = 1.0;\n{- a comment\n   spanning {- two -}\n   lines -}\ny = 2.0;";
+        assert_eq!(value_of(decls, "x + y"), Value::Double(3.0));
     }
 
     #[test]
@@ -336,28 +336,28 @@ mod pragmas {
         // rejected as recursive — so the computed value proves both the lexing
         // and the effect of the pragma. (Depth is kept at 2: the value arena
         // caps deeper recursion independently of this change.)
-        let defs = "{-# MODE complete #-}\n\
+        let decls = "{-# MODE complete #-}\n\
                     sum_to n = if n == 0.0 then 0.0 else n + sum_to (n - 1.0);";
-        assert_eq!(value_of(defs, "sum_to 2.0"), Value::Double(3.0));
+        assert_eq!(value_of(decls, "sum_to 2.0"), Value::Double(3.0));
     }
 
     #[test]
     fn mode_pragma_is_not_a_comment_even_after_a_comment() {
         // A block comment first, then the pragma: the pragma must still be
         // recognised as the program's mode directive.
-        let defs = "{- a leading comment -}\n\
+        let decls = "{- a leading comment -}\n\
                     {-# MODE complete #-}\n\
                     sum_to n = if n == 0.0 then 0.0 else n + sum_to (n - 1.0);";
-        assert_eq!(value_of(defs, "sum_to 2.0"), Value::Double(3.0));
+        assert_eq!(value_of(decls, "sum_to 2.0"), Value::Double(3.0));
     }
 
     #[test]
     fn strict_pragma_still_rejects_recursion() {
         // The mirror image: `MODE strict` must keep Strict semantics, i.e. the
         // pragma is interpreted (not ignored as a comment) in both directions.
-        let defs = "{-# MODE strict #-}\n\
+        let decls = "{-# MODE strict #-}\n\
                     sum_to n = if n == 0.0 then 0.0 else n + sum_to (n - 1.0);";
-        let err = error_of(defs, "sum_to 3.0");
+        let err = error_of(decls, "sum_to 3.0");
         assert!(
             err.to_string().contains("recursive"),
             "expected a recursion diagnostic, got {err}"
@@ -446,20 +446,20 @@ mod function_guards {
 
     #[test]
     fn function_guards_with_otherwise() {
-        let defs = "f x | x > 0.0 = 1.0 | otherwise = 2.0;";
+        let decls = "f x | x > 0.0 = 1.0 | otherwise = 2.0;";
         // Both sides of the guard, so the test distinguishes a working guard
         // from one that always takes the first alternative.
-        assert_eq!(value_of(defs, "f 1.0"), Value::Double(1.0));
-        assert_eq!(value_of(defs, "f (0.0 - 1.0)"), Value::Double(2.0));
+        assert_eq!(value_of(decls, "f 1.0"), Value::Double(1.0));
+        assert_eq!(value_of(decls, "f (0.0 - 1.0)"), Value::Double(2.0));
     }
 
     #[test]
     fn guards_are_tried_in_source_order() {
         // `x > 1.0` is checked first: 2.0 takes the first body, 0.5 the second.
-        let defs = "f x | x > 2.0 = 10.0 | x > 1.0 = 20.0 | otherwise = 30.0;";
-        assert_eq!(value_of(defs, "f 3.0"), Value::Double(10.0));
-        assert_eq!(value_of(defs, "f 1.5"), Value::Double(20.0));
-        assert_eq!(value_of(defs, "f 0.0"), Value::Double(30.0));
+        let decls = "f x | x > 2.0 = 10.0 | x > 1.0 = 20.0 | otherwise = 30.0;";
+        assert_eq!(value_of(decls, "f 3.0"), Value::Double(10.0));
+        assert_eq!(value_of(decls, "f 1.5"), Value::Double(20.0));
+        assert_eq!(value_of(decls, "f 0.0"), Value::Double(30.0));
     }
 
     #[test]
@@ -511,10 +511,10 @@ mod function_guards {
 
     #[test]
     fn guards_combine_with_argument_patterns() {
-        let defs = "f (Just x) | x > 2.0 = 10.0 | otherwise = 0.0; f Nothing = 99.0;";
-        assert_eq!(value_of(defs, "f (Just 3.0)"), Value::Double(10.0));
-        assert_eq!(value_of(defs, "f (Just 1.0)"), Value::Double(0.0));
-        assert_eq!(value_of(defs, "f Nothing"), Value::Double(99.0));
+        let decls = "f (Just x) | x > 2.0 = 10.0 | otherwise = 0.0; f Nothing = 99.0;";
+        assert_eq!(value_of(decls, "f (Just 3.0)"), Value::Double(10.0));
+        assert_eq!(value_of(decls, "f (Just 1.0)"), Value::Double(0.0));
+        assert_eq!(value_of(decls, "f Nothing"), Value::Double(99.0));
     }
 
     #[test]
@@ -538,29 +538,29 @@ mod argument_patterns {
 
     #[test]
     fn patterns_in_function_arguments() {
-        let defs = "f 0.0 = 1.0; f x = x;";
+        let decls = "f 0.0 = 1.0; f x = x;";
         // The first equation wins for 0.0; the variable equation covers the
         // rest. Both directions are asserted, so a group that always took the
         // first (or the last) equation fails.
-        assert_eq!(value_of(defs, "f 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(defs, "f 3.0"), Value::Double(3.0));
+        assert_eq!(value_of(decls, "f 0.0"), Value::Double(1.0));
+        assert_eq!(value_of(decls, "f 3.0"), Value::Double(3.0));
     }
 
     #[test]
     fn equations_are_tried_in_source_order() {
         // `f 0.0 0.0`, then `f 0.0 y`, then the catch-all — each more general
         // than the last, so a wrong order changes every answer.
-        let defs = "f 0.0 0.0 = 1.0; f 0.0 y = 2.0; f x y = x + y;";
-        assert_eq!(value_of(defs, "f 0.0 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(defs, "f 0.0 5.0"), Value::Double(2.0));
-        assert_eq!(value_of(defs, "f 5.0 6.0"), Value::Double(11.0));
+        let decls = "f 0.0 0.0 = 1.0; f 0.0 y = 2.0; f x y = x + y;";
+        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(1.0));
+        assert_eq!(value_of(decls, "f 0.0 5.0"), Value::Double(2.0));
+        assert_eq!(value_of(decls, "f 5.0 6.0"), Value::Double(11.0));
     }
 
     #[test]
     fn constructor_patterns_in_arguments() {
-        let defs = "f Nothing = 1.0; f (Just x) = x;";
-        assert_eq!(value_of(defs, "f Nothing"), Value::Double(1.0));
-        assert_eq!(value_of(defs, "f (Just 3.0)"), Value::Double(3.0));
+        let decls = "f Nothing = 1.0; f (Just x) = x;";
+        assert_eq!(value_of(decls, "f Nothing"), Value::Double(1.0));
+        assert_eq!(value_of(decls, "f (Just 3.0)"), Value::Double(3.0));
     }
 
     #[test]
@@ -642,16 +642,16 @@ mod standalone_signatures {
 
     #[test]
     fn standalone_signature_attaches_to_an_equation_group() {
-        let defs = "f :: Double -> Double;\nf 0.0 = 1.0; f x = x;";
-        assert_eq!(value_of(defs, "f 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(defs, "f 3.0"), Value::Double(3.0));
+        let decls = "f :: Double -> Double;\nf 0.0 = 1.0; f x = x;";
+        assert_eq!(value_of(decls, "f 0.0"), Value::Double(1.0));
+        assert_eq!(value_of(decls, "f 3.0"), Value::Double(3.0));
     }
 
     #[test]
     fn standalone_signature_attaches_to_a_guarded_group() {
-        let defs = "f :: Double -> Double;\nf x | x > 0.0 = 1.0 | otherwise = 2.0;";
-        assert_eq!(value_of(defs, "f 1.0"), Value::Double(1.0));
-        assert_eq!(value_of(defs, "f (0.0 - 1.0)"), Value::Double(2.0));
+        let decls = "f :: Double -> Double;\nf x | x > 0.0 = 1.0 | otherwise = 2.0;";
+        assert_eq!(value_of(decls, "f 1.0"), Value::Double(1.0));
+        assert_eq!(value_of(decls, "f (0.0 - 1.0)"), Value::Double(2.0));
     }
 
     #[test]
@@ -724,12 +724,12 @@ mod equation_order {
         // so it must still apply to every first argument except those consumed
         // earlier — including 0.0, which the first two equations only cover for
         // their SECOND argument.
-        let defs = "f 0.0 0.0 = 1.0; f 0.0 2.0 = 3.0; f x y = x + y;";
-        assert_eq!(value_of(defs, "f 0.0 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(defs, "f 0.0 2.0"), Value::Double(3.0));
+        let decls = "f 0.0 0.0 = 1.0; f 0.0 2.0 = 3.0; f x y = x + y;";
+        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(1.0));
+        assert_eq!(value_of(decls, "f 0.0 2.0"), Value::Double(3.0));
         // Not covered by either literal equation, so the catch-all runs.
-        assert_eq!(value_of(defs, "f 0.0 5.0"), Value::Double(5.0));
-        assert_eq!(value_of(defs, "f 5.0 6.0"), Value::Double(11.0));
+        assert_eq!(value_of(decls, "f 0.0 5.0"), Value::Double(5.0));
+        assert_eq!(value_of(decls, "f 5.0 6.0"), Value::Double(11.0));
     }
 
     #[test]
@@ -737,8 +737,8 @@ mod equation_order {
         // The reverse order: the general equation comes first, so the specific
         // one is unreachable (Haskell warns about that; it does not warn about
         // the order above). The computed value proves which equation ran.
-        let defs = "f x y = x + y; f 0.0 0.0 = 1.0;";
-        assert_eq!(value_of(defs, "f 0.0 0.0"), Value::Double(0.0));
+        let decls = "f x y = x + y; f 0.0 0.0 = 1.0;";
+        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(0.0));
     }
 
     #[test]
@@ -746,18 +746,18 @@ mod equation_order {
         // Two arguments, each equation pinning a different one: Haskell tries
         // `f 0.0 y` first (it covers 0.0 in the first position) and only then
         // `f x 0.0`.
-        let defs = "f 0.0 y = 10.0 + y; f x 0.0 = 20.0 + x; f x y = x + y;";
-        assert_eq!(value_of(defs, "f 0.0 0.0"), Value::Double(10.0));
-        assert_eq!(value_of(defs, "f 1.0 0.0"), Value::Double(21.0));
-        assert_eq!(value_of(defs, "f 1.0 2.0"), Value::Double(3.0));
+        let decls = "f 0.0 y = 10.0 + y; f x 0.0 = 20.0 + x; f x y = x + y;";
+        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(10.0));
+        assert_eq!(value_of(decls, "f 1.0 0.0"), Value::Double(21.0));
+        assert_eq!(value_of(decls, "f 1.0 2.0"), Value::Double(3.0));
     }
 
     #[test]
     fn a_where_block_belongs_to_its_own_equation() {
         // Each equation's `where` scopes over that equation only.
-        let defs = "f 0.0 = y where { y = 10.0; }; f x = x;";
-        assert_eq!(value_of(defs, "f 0.0"), Value::Double(10.0));
-        assert_eq!(value_of(defs, "f 5.0"), Value::Double(5.0));
+        let decls = "f 0.0 = y where { y = 10.0; }; f x = x;";
+        assert_eq!(value_of(decls, "f 0.0"), Value::Double(10.0));
+        assert_eq!(value_of(decls, "f 5.0"), Value::Double(5.0));
     }
 }
 
@@ -766,7 +766,7 @@ mod equation_order {
 /// Every module above asserts through `compile_eval` (a definition list plus a
 /// value expression). That surface shares the parser, desugar and inference with
 /// `compile`, but not the *entry*: `compile` runs a `main : IO ()` action to
-/// completion. A desugaring bug that changes the shape of a top-level `Def`
+/// completion. A desugaring bug that changes the shape of a top-level `Decl`
 /// (`params` vs a λ-nest) can work on one and break the other, so each construct
 /// this task added is asserted here as a real program whose `stdout` is checked.
 ///

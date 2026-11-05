@@ -1,6 +1,6 @@
 //! Recursive-descent + Pratt (operator-precedence) parser.
 
-use crate::ast::{Def, Expr, Kernel, MatchArm, Param, Pattern, Program, TypeExpr};
+use crate::ast::{Decl, Expr, Kernel, MatchArm, Param, Pattern, Program, TypeExpr};
 use crate::error::{CompileError, Span};
 use crate::lexer::{Tok, Token};
 use crate::mode::Mode;
@@ -416,7 +416,7 @@ enum DoStmt {
 /// Returns the parameter list (with each argument's own source span and bang
 /// marker) and the right-hand side. Any other shape — several equations, a
 /// guarded alternative, or a non-variable argument pattern — yields `None`, and
-/// the group stays in the intermediate [`Def::Equations`] form for the desugar
+/// the group stays in the intermediate [`Decl::Equations`] form for the desugar
 /// pass.
 fn plain_definition(
     equations: &[crate::ast::Equation],
@@ -826,9 +826,9 @@ impl<'a> Parser<'a> {
                 _ => unreachable!("pragma token expected"),
             }
         }
-        let mut defs = Vec::new();
+        let mut decls = Vec::new();
         while self.peek().tok != Tok::Eof {
-            defs.push(self.parse_top_def()?);
+            decls.push(self.parse_top_def()?);
             if self.peek().tok == Tok::Semi {
                 self.bump();
             }
@@ -836,7 +836,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if defs.is_empty() {
+        if decls.is_empty() {
             return Err(CompileError::Parse {
                 msg: "empty program (expected at least one definition)".into(),
                 span: self.peek().span,
@@ -845,11 +845,11 @@ impl<'a> Parser<'a> {
         Ok(Program {
             mode,
             mode_explicit,
-            defs,
+            decls,
         })
     }
 
-    fn parse_top_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_top_def(&mut self) -> Result<Decl, CompileError> {
         let t = self.peek().clone();
         match t.tok {
             Tok::KwData => return self.parse_data_def(),
@@ -955,7 +955,7 @@ impl<'a> Parser<'a> {
                         span: Span::new(start, self.span_from(start).end),
                     });
                 }
-                return Ok(Def::Signature {
+                return Ok(Decl::Signature {
                     name,
                     sig: sig.expect("the signature was just parsed"),
                     span: self.span_from(start),
@@ -1052,9 +1052,9 @@ impl<'a> Parser<'a> {
     ///
     /// The whole Haskell 2010 equation surface is accepted here: argument
     /// patterns (§4.4.3), guard alternatives (§4.4.3.1), and a per-equation
-    /// `where` block. The plain `f x = e` shape stays a `Def::Eval` (its `where`
+    /// `where` block. The plain `f x = e` shape stays a `Decl::Eval` (its `where`
     /// clause included) so the long-standing AST contract is untouched; any
-    /// other shape becomes the intermediate [`Def::Equations`] form, and
+    /// other shape becomes the intermediate [`Decl::Equations`] form, and
     /// exactly one place turns an equation group into core AST nodes: the
     /// [`crate::desugar`] pass.
     fn parse_equations(
@@ -1065,19 +1065,19 @@ impl<'a> Parser<'a> {
         pattern_spans: Vec<Span>,
         sig: Option<TypeExpr>,
         start: usize,
-    ) -> Result<Def, CompileError> {
+    ) -> Result<Decl, CompileError> {
         // A bang binding (`!x = e`) is a single variable binding, not a function
-        // equation; its shape is the plain `Def::Eval`, which carries the
+        // equation; its shape is the plain `Decl::Eval`, which carries the
         // binding-point force.
         if bang {
             self.eat(&Tok::Eq)?;
             let body = self.parse_expr(0, false)?;
-            let where_defs = self.parse_trailing_where()?;
+            let where_decls = self.parse_trailing_where()?;
             let span = Span::new(start, body.span().end);
-            return Ok(Def::Eval {
+            return Ok(Decl::Eval {
                 name,
                 body,
-                where_defs,
+                where_decls,
                 sig,
                 bang: true,
                 wrote_params: false,
@@ -1096,15 +1096,15 @@ impl<'a> Parser<'a> {
         }
         // The plain shape — one equation, every argument a (possibly bang)
         // variable, one unconditional alternative — becomes the classic
-        // `Def::Eval`, with its parameters as the body's leading λ-nest
+        // `Decl::Eval`, with its parameters as the body's leading λ-nest
         // (Haskell 2010 §4.4.3.1: `f x = e` IS `f = \x -> e`).
         if let Some((params, body)) = plain_definition(&equations, &pattern_spans) {
             let span = Span::new(start, body.span().end);
             let wrote_params = !params.is_empty();
-            return Ok(Def::Eval {
+            return Ok(Decl::Eval {
                 name,
                 body: Param::lambda_wrap(&params, body),
-                where_defs: equations[0].where_defs.clone(),
+                where_decls: equations[0].where_decls.clone(),
                 sig,
                 bang: false,
                 // §4.4.3.1: the spelling is recorded because §4.5.5 treats
@@ -1117,7 +1117,7 @@ impl<'a> Parser<'a> {
             .first()
             .map(|e| e.span)
             .unwrap_or_else(|| Span::new(start, start));
-        Ok(Def::Equations {
+        Ok(Decl::Equations {
             name,
             equations,
             sig,
@@ -1151,11 +1151,11 @@ impl<'a> Parser<'a> {
             guards.push((None, body));
         }
         let end = guards.last().map(|(_, b)| b.span().end).unwrap_or(start);
-        let where_defs = self.parse_trailing_where()?;
+        let where_decls = self.parse_trailing_where()?;
         Ok(crate::ast::Equation {
             patterns,
             guards,
-            where_defs,
+            where_decls,
             span: Span::new(start, end.max(start)),
         })
     }
@@ -1217,7 +1217,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse the `where` clause that trails an equation, if present.
-    fn parse_trailing_where(&mut self) -> Result<Vec<Def>, CompileError> {
+    fn parse_trailing_where(&mut self) -> Result<Vec<Decl>, CompileError> {
         if self.peek().tok == Tok::KwWhere {
             self.bump();
             self.parse_where_block()
@@ -1226,12 +1226,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_def(&mut self) -> Result<Decl, CompileError> {
         self.parse_top_def()
     }
 
     /// `data Name = ...` — product or sum type declaration.
-    fn parse_data_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_data_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         let (name, _) = self.expect_ident()?;
         let mut tyvars = Vec::new();
@@ -1242,7 +1242,7 @@ impl<'a> Parser<'a> {
         // An abstract (opaque) type declaration has no `= …` body:
         // `data World;` / `data STRef s a;`.
         if self.peek().tok == Tok::Semi {
-            return Ok(Def::Abstract {
+            return Ok(Decl::Abstract {
                 name,
                 tyvars,
                 span: self.span_from(start),
@@ -1269,7 +1269,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.eat(&Tok::RBrace)?;
-            Ok(Def::Data {
+            Ok(Decl::Data {
                 name,
                 tyvars,
                 fields,
@@ -1284,7 +1284,7 @@ impl<'a> Parser<'a> {
                 // A payload type stops at a newline boundary: `peek` skips
                 // layout newlines, so without this check the NEXT definition's
                 // name (e.g. `main` on the following line) would be swallowed
-                // as one more payload type. The renderer's def separator is the
+                // as one more payload type. The renderer's decl separator is the
                 // bare newline — the same boundary a definition would hit.
                 //
                 // Every token that can START a type is accepted here, not only a
@@ -1308,7 +1308,7 @@ impl<'a> Parser<'a> {
                 }
                 ctors.push((cname, payload));
                 // A sum declaration ends when no further constructor follows
-                // (`|`): a bare newline (the renderer's def separator) or `;`
+                // (`|`): a bare newline (the renderer's decl separator) or `;`
                 // terminates it exactly like a definition boundary would.
                 if self.peek().tok == Tok::Pipe {
                     self.bump();
@@ -1316,7 +1316,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            Ok(Def::Sum {
+            Ok(Decl::Sum {
                 name,
                 tyvars,
                 ctors,
@@ -1593,7 +1593,7 @@ impl<'a> Parser<'a> {
     /// `type Name = T` — synonym (pure substitution). Haskell 2010 §4.1.2 puts
     /// no restriction on `T`: it is a full type, so a synonym may name a
     /// parameterized type (`type IntBox = Box Int`) or a function type.
-    fn parse_type_alias_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_type_alias_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         let (name, _) = self.expect_ident()?;
         self.eat(&Tok::Eq)?;
@@ -1606,7 +1606,7 @@ impl<'a> Parser<'a> {
         let parsed = self.parse_type_expr();
         self.type_layout_col = saved_col;
         let target = parsed?;
-        Ok(Def::TypeAlias {
+        Ok(Decl::TypeAlias {
             name,
             target,
             span: self.span_from(start),
@@ -1614,12 +1614,12 @@ impl<'a> Parser<'a> {
     }
 
     /// `newtype Name = T` — distinct wrapper.
-    fn parse_newtype_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_newtype_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         let (name, _) = self.expect_ident()?;
         self.eat(&Tok::Eq)?;
         let (target, _) = self.expect_ident()?;
-        Ok(Def::Newtype {
+        Ok(Decl::Newtype {
             name,
             target,
             span: self.span_from(start),
@@ -1634,7 +1634,7 @@ impl<'a> Parser<'a> {
     /// The Haskell 2010 superclass form carries a context before the class
     /// head: `typeclass (C1 a, C2 a) => D a where { … }`. The context is
     /// stored on the declaration; the plain form leaves it empty.
-    fn parse_typeclass_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_typeclass_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         // Superclass context. The `(C1 a, C2 a) =>` prefix is a class context
         // exactly like a signature's, so it reuses the same reader. A
@@ -1676,7 +1676,7 @@ impl<'a> Parser<'a> {
             self.eat(&Tok::Semi)?;
         }
         self.eat(&Tok::RBrace)?;
-        Ok(Def::Typeclass {
+        Ok(Decl::Typeclass {
             name,
             var,
             supers,
@@ -1718,7 +1718,7 @@ impl<'a> Parser<'a> {
     ///
     /// The head may be constraint-qualified and/or partially applied:
     /// `instance (Monad m) => Arrow (Kleisli m) where { … }`.
-    fn parse_instance_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_instance_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         let mut constraints = Vec::new();
         if self.peek().tok == Tok::LParen {
@@ -1775,7 +1775,7 @@ impl<'a> Parser<'a> {
             self.eat(&Tok::Semi)?;
         }
         self.eat(&Tok::RBrace)?;
-        Ok(Def::Instance {
+        Ok(Decl::Instance {
             class,
             head,
             ty,
@@ -1788,23 +1788,23 @@ impl<'a> Parser<'a> {
 
     /// `foreign name : TypeExpr;` — a foreign builtin signature declared in the
     /// language. Parsed by the standard type parser; the carried arrow's `FixedBuffer`
-    /// channels are ordinary buffer arguments. Like every sibling def parser
+    /// channels are ordinary buffer arguments. Like every sibling decl parser
     /// (data/sum/typeclass/instance/alias/newtype), leaves the trailing `;` for the
     /// caller (`parse_program` / `parse_where_block`) to consume.
-    fn parse_foreign_def(&mut self) -> Result<Def, CompileError> {
+    fn parse_foreign_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         let (name, _) = self.expect_ident()?;
         self.eat(&Tok::Colon)?;
         let sig = self.parse_type_expr()?;
-        Ok(Def::Foreign {
+        Ok(Decl::Foreign {
             name,
             sig,
             span: self.span_from(start),
         })
     }
 
-    fn parse_where_block(&mut self) -> Result<Vec<Def>, CompileError> {
-        let mut defs = Vec::new();
+    fn parse_where_block(&mut self) -> Result<Vec<Decl>, CompileError> {
+        let mut decls = Vec::new();
         if self.peek().tok == Tok::LBrace {
             self.bump();
             loop {
@@ -1813,7 +1813,7 @@ impl<'a> Parser<'a> {
                 }
                 let d = self.parse_def()?;
                 self.eat(&Tok::Semi)?;
-                defs.push(d);
+                decls.push(d);
                 if self.peek().tok == Tok::RBrace {
                     break;
                 }
@@ -1826,7 +1826,7 @@ impl<'a> Parser<'a> {
                 && self.cur_col() >= layout_col
             {
                 let d = self.parse_def()?;
-                defs.push(d);
+                decls.push(d);
                 if self.peek().tok == Tok::Semi {
                     self.bump();
                 } else if self.peek().tok == Tok::Eof
@@ -1837,7 +1837,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(defs)
+        Ok(decls)
     }
 
     /// Pratt loop. When `no_comma` is set, a top-level `,` terminates the
@@ -1948,12 +1948,12 @@ impl<'a> Parser<'a> {
         match t.tok {
             Tok::KwLet => {
                 self.bump();
-                let defs = self.parse_where_block()?;
+                let decls = self.parse_where_block()?;
                 self.eat(&Tok::KwIn)?;
                 let body = self.parse_expr(0, no_comma)?;
                 let span = t.span.merge(body.span());
                 Ok(Expr::Let {
-                    defs,
+                    decls,
                     body: Box::new(body),
                     span,
                 })
@@ -2523,26 +2523,26 @@ pub fn parse(tokens: &[Token], src: &[u8]) -> Result<Program, CompileError> {
 /// `f x = e` SHORTENING for `f = \x -> e`, and [`Parser::parse_equations`]
 /// already wraps them as the body's leading λ-nest ([`Param::lambda_wrap`]).
 pub(crate) fn desugar_program(p: &mut Program) {
-    curry_defs_in(&mut p.defs);
+    curry_decls_in(&mut p.decls);
 }
 
-/// Walk every expression contained in the defs (`where`/`let` blocks,
+/// Walk every expression contained in the decls (`where`/`let` blocks,
 /// instance/default method bodies) for application currying.
-fn curry_defs_in(defs: &mut Vec<Def>) {
-    for d in defs {
+fn curry_decls_in(decls: &mut Vec<Decl>) {
+    for d in decls {
         match d {
-            Def::Eval {
-                body, where_defs, ..
+            Decl::Eval {
+                body, where_decls, ..
             } => {
-                curry_defs_in(where_defs);
+                curry_decls_in(where_decls);
                 curry_expr(body);
             }
-            Def::Typeclass { defaults, .. } => {
+            Decl::Typeclass { defaults, .. } => {
                 for (_, _, body) in defaults {
                     curry_expr(body);
                 }
             }
-            Def::Instance { method_bodies, .. } => {
+            Decl::Instance { method_bodies, .. } => {
                 for (_, _, body) in method_bodies {
                     curry_expr(body);
                 }
@@ -2613,8 +2613,8 @@ fn curry_expr(e: &mut Expr) {
         }
         Expr::Neg(inner, _) => curry_expr(inner),
         Expr::Annot { expr, .. } => curry_expr(expr),
-        Expr::Let { defs, body, .. } => {
-            curry_defs_in(defs);
+        Expr::Let { decls, body, .. } => {
+            curry_decls_in(decls);
             curry_expr(body);
         }
         Expr::Record(fields, _) => {
@@ -2676,7 +2676,7 @@ mod tests {
     }
     fn body(src: &str) -> Expr {
         let p = prog(src);
-        let main = p.main_def().expect("no main def");
+        let main = p.main_decl().expect("no main decl");
         main.body().clone()
     }
 
@@ -2772,7 +2772,7 @@ mod tests {
     #[test]
     fn parses_main_without_params() {
         let p = prog("main = 1.0 * 0.5");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         assert_eq!(main.arity(), 0);
         assert!(!matches!(main.body(), Expr::Lambda { .. }));
     }
@@ -2780,7 +2780,7 @@ mod tests {
     #[test]
     fn parses_main_with_params() {
         let p = prog("main f x = 1.0 * 0.5");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         // Haskell 2010 §4.4.3.1: `main f x = body` IS `main = \f -> \x -> body`.
         assert_eq!(main.arity(), 2);
         match main.body() {
@@ -2807,31 +2807,31 @@ mod tests {
     fn parses_main_with_where_block() {
         let p =
             prog("main = osc where { osc freq = sin freq * 0.5; lpf cut = lowpass 1.0 cut 0.7; }");
-        let main = p.main_def().unwrap();
-        assert_eq!(main.where_defs().len(), 2);
+        let main = p.main_decl().unwrap();
+        assert_eq!(main.where_decls().len(), 2);
         // `osc freq = …` binds `freq` in the BODY's leading λ (Haskell 2010
-        // §4.4.3.1) — there is no separate parameter list on the def.
-        match &main.where_defs()[0] {
-            Def::Eval { name, body, .. } => {
+        // §4.4.3.1) — there is no separate parameter list on the decl.
+        match &main.where_decls()[0] {
+            Decl::Eval { name, body, .. } => {
                 assert_eq!(name, "osc");
                 assert!(
                     matches!(body, Expr::Lambda { params, .. }
                         if params.len() == 1 && params[0].name == "freq"),
                     "`osc freq = …` must be `osc = \\freq -> …`, got {body:?}"
                 );
-                assert_eq!(main.where_defs()[0].arity(), 1);
+                assert_eq!(main.where_decls()[0].arity(), 1);
             }
             _ => panic!("expected Eval"),
         }
-        match &main.where_defs()[1] {
-            Def::Eval { name, body, .. } => {
+        match &main.where_decls()[1] {
+            Decl::Eval { name, body, .. } => {
                 assert_eq!(name, "lpf");
                 assert!(
                     matches!(body, Expr::Lambda { params, .. }
                         if params.len() == 1 && params[0].name == "cut"),
                     "`lpf cut = …` must be `lpf = \\cut -> …`, got {body:?}"
                 );
-                assert_eq!(main.where_defs()[1].arity(), 1);
+                assert_eq!(main.where_decls()[1].arity(), 1);
             }
             _ => panic!("expected Eval"),
         }
@@ -2840,9 +2840,9 @@ mod tests {
     #[test]
     fn parses_where_local_binding() {
         let p = prog("main = osc where { freq = 440; }");
-        let main = p.main_def().unwrap();
-        assert_eq!(main.where_defs().len(), 1);
-        matches!(&main.where_defs()[0], Def::Eval { name, .. } if name == "freq");
+        let main = p.main_decl().unwrap();
+        assert_eq!(main.where_decls().len(), 1);
+        matches!(&main.where_decls()[0], Decl::Eval { name, .. } if name == "freq");
     }
 
     #[test]
@@ -2892,7 +2892,7 @@ mod tests {
     #[test]
     fn application_uses_juxtaposition() {
         let p = prog("main = gain 1.0 2");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         match curry_head(main.body()) {
             Some(("gain", args)) => {
                 assert_eq!(args.len(), 2);
@@ -3138,7 +3138,7 @@ mod tests {
     #[test]
     fn application_arg_may_be_a_composed_expression() {
         let p = prog("main = let g = 1.0 : list in f g 2");
-        match p.main_def().unwrap().body() {
+        match p.main_decl().unwrap().body() {
             Expr::Let { body, .. } => match curry_head(body) {
                 Some(("f", args)) => {
                     assert_eq!(args.len(), 2);
@@ -3155,10 +3155,10 @@ mod tests {
     fn juxtaposition_parse() {
         let p = prog("main regs = ay38910 1750000.0 regs : list");
         // `main regs = …` IS `main = \regs -> …` (Haskell 2010 §4.4.3.1).
-        let Expr::Lambda { body, .. } = p.main_def().unwrap().body() else {
+        let Expr::Lambda { body, .. } = p.main_decl().unwrap().body() else {
             panic!(
                 "expected `main = \\regs -> …`, got {:?}",
-                p.main_def().unwrap().body()
+                p.main_decl().unwrap().body()
             );
         };
         match curry_head(body) {
@@ -3185,7 +3185,7 @@ mod tests {
             r#"main = f "x""#.as_bytes(),
         )
         .unwrap();
-        match p.main_def().unwrap().body() {
+        match p.main_decl().unwrap().body() {
             Expr::Apply { name, args, .. } => {
                 assert_eq!(name, "f");
                 assert_eq!(args.len(), 1);
@@ -3198,15 +3198,15 @@ mod tests {
     fn parses_program_without_main() {
         // `main` is not required by the parser anymore: the entry name is a
         // compile-time pipeline parameter (compile selects `main`; eval selects
-        // its synthesized marker). A def list without `main` is a valid program.
+        // its synthesized marker). A decl list without `main` is a valid program.
         let p = prog("double x = x * 2.0");
-        assert_eq!(p.defs.len(), 1);
-        assert_eq!(p.defs[0].name(), "double");
+        assert_eq!(p.decls.len(), 1);
+        assert_eq!(p.decls[0].name(), "double");
     }
 
     #[test]
     fn rejects_empty_program() {
-        // Def-less input is still rejected (the empty-program rule stays).
+        // Decl-less input is still rejected (the empty-program rule stays).
         assert!(parse(&tokenize("").unwrap(), "".as_bytes()).is_err());
         assert!(parse(&tokenize("_ * 0.5").unwrap(), "_ * 0.5".as_bytes()).is_err());
     }
@@ -3214,25 +3214,25 @@ mod tests {
     #[test]
     fn parses_top_level_multi_def() {
         let p = prog("sq x = x * x; main = sq 1.0");
-        assert_eq!(p.defs.len(), 2);
-        assert_eq!(p.defs[0].name(), "sq");
-        assert_eq!(p.defs[1].name(), "main");
+        assert_eq!(p.decls.len(), 2);
+        assert_eq!(p.decls[0].name(), "sq");
+        assert_eq!(p.decls[1].name(), "main");
     }
 
     #[test]
     fn parses_top_level_multi_def_no_semicolon() {
         let p = prog("gain = 1.0 * 0.5; main = gain");
-        assert_eq!(p.defs.len(), 2);
+        assert_eq!(p.decls.len(), 2);
     }
 
     #[test]
     fn parses_let_expression() {
         let p = prog("main = let gain = 1.0 * 0.5 in gain");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         match main.body() {
-            Expr::Let { defs, body, .. } => {
-                assert_eq!(defs.len(), 1);
-                assert_eq!(defs[0].name(), "gain");
+            Expr::Let { decls, body, .. } => {
+                assert_eq!(decls.len(), 1);
+                assert_eq!(decls[0].name(), "gain");
                 match body.as_ref() {
                     Expr::Ref(name, _) => assert_eq!(name, "gain"),
                     _ => panic!("expected Ref"),
@@ -3245,7 +3245,7 @@ mod tests {
     #[test]
     fn parses_let_with_braces() {
         let p = prog("main = let { g = 1.0 * 0.5; } in g");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         assert!(matches!(main.body(), Expr::Let { .. }));
     }
 
@@ -3288,44 +3288,44 @@ mod tests {
         // The layout block must close when the next line is indented LESS than
         // the alternatives, so the following top-level definition is separate.
         let p = prog("main = case n of\n    Just v -> v\n    Nothing -> 0.0\nother = 1.0\n");
-        assert_eq!(p.defs.len(), 2);
-        assert_eq!(p.defs[1].name(), "other");
+        assert_eq!(p.decls.len(), 2);
+        assert_eq!(p.decls[1].name(), "other");
     }
 
     #[test]
     fn parses_do_layout_then_top_level_def() {
         let p = prog("main = do\n    write (Just 1.0) stdout\n    return ()\nother = 1.0\n");
-        assert_eq!(p.defs.len(), 2);
-        assert_eq!(p.defs[1].name(), "other");
+        assert_eq!(p.decls.len(), 2);
+        assert_eq!(p.decls[1].name(), "other");
     }
 
     #[test]
     fn parses_where_block_layout_no_semicolons() {
-        // Offside defs in a `where` clause, separated only by the layout
+        // Offside decls in a `where` clause, separated only by the layout
         // context's column (no `;`).
         let src = "main = myFilter where\n    myFilter = sin 440.0\n    gain = 1.0 * 0.5\n";
         let p = prog(src);
-        let main = p.main_def().unwrap();
-        let where_defs = main.where_defs();
-        assert_eq!(where_defs.len(), 2);
-        assert_eq!(where_defs[0].name(), "myFilter");
-        assert_eq!(where_defs[1].name(), "gain");
+        let main = p.main_decl().unwrap();
+        let where_decls = main.where_decls();
+        assert_eq!(where_decls.len(), 2);
+        assert_eq!(where_decls[0].name(), "myFilter");
+        assert_eq!(where_decls[1].name(), "gain");
         assert!(matches!(main.body(), Expr::Ref(name, _) if name == "myFilter"));
     }
 
     #[test]
     fn parses_do_inside_layout_where() {
-        // Nested layout contexts: a `do` block indented inside a `where` def.
+        // Nested layout contexts: a `do` block indented inside a `where` decl.
         let src =
             "main = run where\n    run = do\n        write (Just 1.0) stdout\n        return ()\n";
         let p = prog(src);
-        let main = p.main_def().unwrap();
-        let where_defs = main.where_defs();
-        assert_eq!(where_defs.len(), 1);
-        assert_eq!(where_defs[0].name(), "run");
-        let body = match &where_defs[0] {
-            Def::Eval { body, .. } => body,
-            other => panic!("expected an eval def, got {other:?}"),
+        let main = p.main_decl().unwrap();
+        let where_decls = main.where_decls();
+        assert_eq!(where_decls.len(), 1);
+        assert_eq!(where_decls[0].name(), "run");
+        let body = match &where_decls[0] {
+            Decl::Eval { body, .. } => body,
+            other => panic!("expected an eval decl, got {other:?}"),
         };
         assert!(
             matches!(body, Expr::Do { .. }),
@@ -3358,9 +3358,9 @@ mod tests {
     #[test]
     fn main_with_where_and_top_level() {
         let p = prog("gain = 1.0 * 0.5; main = gain where { x = 1; }");
-        assert_eq!(p.defs.len(), 2);
-        let main = p.main_def().unwrap();
-        assert_eq!(main.where_defs().len(), 1);
+        assert_eq!(p.decls.len(), 2);
+        let main = p.main_decl().unwrap();
+        assert_eq!(main.where_decls().len(), 1);
     }
 
     #[test]
@@ -3459,7 +3459,7 @@ mod tests {
     #[test]
     fn parse_actor_param_no_default() {
         let p = prog("main = 1.0 * ?gain");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         match curry_head(main.body()) {
             Some(("*", args)) => match args[1] {
                 Expr::ActorParam { name, default, .. } => {
@@ -3475,7 +3475,7 @@ mod tests {
     #[test]
     fn parse_actor_param_with_default() {
         let p = prog("main = 1.0 * ?gain=0.5");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         match curry_head(main.body()) {
             Some(("*", args)) => match args[1] {
                 Expr::ActorParam { name, default, .. } => {
@@ -3494,7 +3494,7 @@ mod tests {
     #[test]
     fn parse_multiple_actor_params() {
         let p = prog("main = lofi ?bitdepth=8 ?sr=44100 0.5 1.0");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         match curry_head(main.body()) {
             Some(("lofi", args)) => {
                 assert_eq!(args.len(), 4);
@@ -3520,20 +3520,20 @@ mod tests {
     #[test]
     fn parses_data_record_declaration() {
         let p = prog("data Point = { x: Double, y: Double }; main = Point { x: 1.0, y: 2.0 }");
-        assert!(p.defs.iter().any(|d| matches!(d, Def::Data { .. })));
+        assert!(p.decls.iter().any(|d| matches!(d, Decl::Data { .. })));
     }
 
     #[test]
     fn parses_data_sum_declaration() {
         let p = prog("data Shape = Circle Double | Rect Double Double; main = Circle 1.0");
-        assert!(p.defs.iter().any(|d| matches!(d, Def::Sum { .. })));
+        assert!(p.decls.iter().any(|d| matches!(d, Decl::Sum { .. })));
     }
 
     #[test]
     fn parse_strict_product_field() {
         let p = prog("data P = { x: !Double, y: Double }; main = P { x: 1.0, y: 2.0 }");
-        match &p.defs[0] {
-            Def::Data { fields, .. } => {
+        match &p.decls[0] {
+            Decl::Data { fields, .. } => {
                 assert_eq!(
                     fields,
                     &vec![
@@ -3549,8 +3549,8 @@ mod tests {
     #[test]
     fn parse_strict_sum_payload() {
         let p = prog("data T = C !Int | D Double; main = C 1");
-        match &p.defs[0] {
-            Def::Sum { ctors, .. } => {
+        match &p.decls[0] {
+            Decl::Sum { ctors, .. } => {
                 assert_eq!(
                     ctors,
                     &vec![
@@ -3576,21 +3576,21 @@ mod tests {
     #[test]
     fn parses_type_and_newtype() {
         let p = prog("type Angles = Double; newtype Hz = Double; main = Hz 440.0");
-        assert!(p.defs.iter().any(|d| matches!(d, Def::TypeAlias { .. })));
-        assert!(p.defs.iter().any(|d| matches!(d, Def::Newtype { .. })));
+        assert!(p.decls.iter().any(|d| matches!(d, Decl::TypeAlias { .. })));
+        assert!(p.decls.iter().any(|d| matches!(d, Decl::Newtype { .. })));
     }
 
     #[test]
     fn parses_typeclass_declaration() {
         let p = prog("typeclass Envelope a where { slope: a; }; main = 1.0");
-        assert!(p.defs.iter().any(|d| matches!(d, Def::Typeclass { .. })));
+        assert!(p.decls.iter().any(|d| matches!(d, Decl::Typeclass { .. })));
     }
 
     #[test]
     fn parses_parameterized_data_and_typeclass() {
         let p = prog("data Box a = { value: a }; typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }; main = 1.0");
-        match &p.defs[0] {
-            Def::Data {
+        match &p.decls[0] {
+            Decl::Data {
                 name,
                 tyvars,
                 fields,
@@ -3605,8 +3605,8 @@ mod tests {
             }
             other => panic!("expected Data, got {other:?}"),
         }
-        match &p.defs[1] {
-            Def::Typeclass {
+        match &p.decls[1] {
+            Decl::Typeclass {
                 name, var, methods, ..
             } => {
                 assert_eq!(name, "Functor");
@@ -3640,8 +3640,8 @@ mod tests {
         // `mname : sig = p1 p2 body;` — a class-level default body the
         // instances may omit. Params bind between `=` and the body.
         let p = prog("typeclass Arrow a where { arr: (b -> c) -> a b c; second: a b c -> a (Pair d b) (Pair d c) = k (compose (first k)); both: a b c -> a d e -> a (Pair b d) (Pair c e) = f g (compose (first f) (second g)); }; main = 1.0");
-        match &p.defs[0] {
-            Def::Typeclass { name, defaults, .. } => {
+        match &p.decls[0] {
+            Decl::Typeclass { name, defaults, .. } => {
                 assert_eq!(name, "Arrow");
                 assert_eq!(defaults.len(), 2);
                 // `second k = compose (first k)` — one param `k`.
@@ -3661,11 +3661,11 @@ mod tests {
     #[test]
     fn tuple_type_desugars_to_pair() {
         // `(Double, Double)` in type position must desugar to `TApp("Pair", …)` —
-        // typeclass defs store the raw TypeExpr (no resolution), so compilation
+        // typeclass decls store the raw TypeExpr (no resolution), so compilation
         // alone cannot catch a wrong desugar target.
         let p = prog("typeclass T a where { m: a (Double, Double) -> Double; }; main = 1.0");
-        match &p.defs[0] {
-            Def::Typeclass { methods, .. } => {
+        match &p.decls[0] {
+            Decl::Typeclass { methods, .. } => {
                 assert_eq!(
                     methods[0].1,
                     TypeExpr::TFunc(
@@ -3687,11 +3687,11 @@ mod tests {
         }
     }
 
-    /// The `TypeExpr` stored as a `Def::Eval` signature.
+    /// The `TypeExpr` stored as a `Decl::Eval` signature.
     fn eval_sig(src: &str) -> TypeExpr {
         let p = prog(src);
-        match &p.defs[0] {
-            Def::Eval { sig: Some(sig), .. } => sig.clone(),
+        match &p.decls[0] {
+            Decl::Eval { sig: Some(sig), .. } => sig.clone(),
             other => panic!("expected Eval with a signature, got {other:?}"),
         }
     }
@@ -3795,8 +3795,8 @@ mod tests {
     #[test]
     fn parses_type_application() {
         let p = prog("data V = { xs: List Double }; main = 1.0");
-        match &p.defs[0] {
-            Def::Data { fields, .. } => {
+        match &p.decls[0] {
+            Decl::Data { fields, .. } => {
                 assert_eq!(
                     fields[0].1,
                     TypeExpr::TApp("List".into(), vec![TypeExpr::TName("Double".into())])
@@ -3809,22 +3809,22 @@ mod tests {
     #[test]
     fn parses_instance_declaration() {
         let p = prog("instance Envelope Linear where { slope = 0.5; }; main = 1.0");
-        assert!(p.defs.iter().any(|d| matches!(d, Def::Instance { .. })));
+        assert!(p.decls.iter().any(|d| matches!(d, Decl::Instance { .. })));
     }
 
     #[test]
     fn parses_foreign_def_in_brace_where_block() {
-        // `foreign` inside a brace-style where-block: the def parser must
+        // `foreign` inside a brace-style where-block: the decl parser must
         // leave the trailing `;` for `parse_where_block` to consume
         // (regression: it used to eat its own semi, double-eating and failing
-        // on the next def with "expected Semi").
+        // on the next decl with "expected Semi").
         let p = prog(
             r"main = x where { foreign biquad : FixedBuffer Double -> FixedBuffer Double; x = 1.0; }",
         );
-        let main = p.main_def().unwrap();
-        assert_eq!(main.where_defs().len(), 2);
-        match &main.where_defs()[0] {
-            Def::Foreign { name, .. } => assert_eq!(name, "biquad"),
+        let main = p.main_decl().unwrap();
+        assert_eq!(main.where_decls().len(), 2);
+        match &main.where_decls()[0] {
+            Decl::Foreign { name, .. } => assert_eq!(name, "biquad"),
             other => panic!("expected Foreign, got {other:?}"),
         }
     }
@@ -3833,11 +3833,11 @@ mod tests {
     fn parses_constraint_instance_head() {
         let p = prog("instance (Monad m) => Arrow (Kleisli m) where { arr f = f; }; main = 1.0");
         let inst = p
-            .defs
+            .decls
             .iter()
-            .find(|d| matches!(d, Def::Instance { .. }))
+            .find(|d| matches!(d, Decl::Instance { .. }))
             .unwrap();
-        let Def::Instance {
+        let Decl::Instance {
             class,
             ty,
             constraints,
@@ -3846,7 +3846,7 @@ mod tests {
             ..
         } = inst
         else {
-            unreachable!("expected an instance def")
+            unreachable!("expected an instance decl")
         };
         assert_eq!(class, "Arrow");
         assert_eq!(ty, "Kleisli");
@@ -3860,17 +3860,17 @@ mod tests {
         // Backward compatibility: `instance C T where { … }` (no constraint
         // list, no parenthesized head) must keep both new fields empty.
         let p = prog("instance Envelope Linear where { slope = 0.5; }; main = 1.0");
-        let Def::Instance {
+        let Decl::Instance {
             constraints,
             head_args,
             ..
         } = p
-            .defs
+            .decls
             .iter()
-            .find(|d| matches!(d, Def::Instance { .. }))
+            .find(|d| matches!(d, Decl::Instance { .. }))
             .unwrap()
         else {
-            unreachable!("expected an instance def")
+            unreachable!("expected an instance decl")
         };
         assert!(constraints.is_empty());
         assert!(head_args.is_empty());
@@ -3879,7 +3879,7 @@ mod tests {
     #[test]
     fn parses_match_expression() {
         let p = prog(r"area x = case x of { Circle r -> r; Rect w h -> w; }; main = area");
-        let area = p.defs.iter().find(|d| d.name() == "area").unwrap();
+        let area = p.decls.iter().find(|d| d.name() == "area").unwrap();
         // `area x = …` IS `area = \x -> …` (Haskell 2010 §4.4.3.1), so the
         // match sits under the definition's own λ.
         assert!(
@@ -3895,7 +3895,7 @@ mod tests {
     #[test]
     fn parse_if_expression() {
         let p = prog("main = if true then 1.0 else 2.0;");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         assert!(matches!(main.body(), Expr::If { .. }));
     }
 
@@ -3904,7 +3904,7 @@ mod tests {
         let p = prog(
             r"data Shape = Circle Double | Rect Double Double; main = case s of { Circle r -> r; 0 -> 0.0; _ -> 1.0; n | n > 0 -> n; };",
         );
-        let Expr::Match { arms, .. } = p.main_def().unwrap().body() else {
+        let Expr::Match { arms, .. } = p.main_decl().unwrap().body() else {
             panic!("expected a match expression");
         };
         assert_eq!(arms.len(), 4, "mixed ctor/literal/wildcard/var arms");
@@ -3964,7 +3964,7 @@ mod tests {
     fn parses_field_projection() {
         let p = prog("main = p.x");
         assert!(matches!(
-            p.main_def().unwrap().body(),
+            p.main_decl().unwrap().body(),
             Expr::FieldProject { .. }
         ));
     }
@@ -3973,7 +3973,7 @@ mod tests {
     fn parses_field_update() {
         let p = prog("main = p.x := 1.0");
         assert!(matches!(
-            p.main_def().unwrap().body(),
+            p.main_decl().unwrap().body(),
             Expr::FieldUpdate { .. }
         ));
     }
@@ -3981,7 +3981,7 @@ mod tests {
     #[test]
     fn parses_field_access_as_argument() {
         let p = prog("main = f p.x");
-        match p.main_def().unwrap().body() {
+        match p.main_decl().unwrap().body() {
             Expr::Apply { name, args, .. } => {
                 assert_eq!(name, "f");
                 assert_eq!(args.len(), 1);
@@ -3994,14 +3994,14 @@ mod tests {
     #[test]
     fn parses_lambda_literal() {
         let p = prog(r"double = \x -> x * 2.0; main = double");
-        let d = p.defs.iter().find(|d| d.name() == "double").unwrap();
+        let d = p.decls.iter().find(|d| d.name() == "double").unwrap();
         assert!(matches!(d.body(), Expr::Lambda { .. }));
     }
 
     #[test]
     fn parses_nested_lambda() {
         let p = prog(r"adder = \n -> \x -> x + n; main = adder 2.0");
-        let d = p.defs.iter().find(|d| d.name() == "adder").unwrap();
+        let d = p.decls.iter().find(|d| d.name() == "adder").unwrap();
         assert!(matches!(d.body(), Expr::Lambda { .. }));
     }
 
@@ -4140,7 +4140,7 @@ mod tests {
         // `f !x = …` — the bang marker rides on the parameter, and the
         // parameter IS the body's leading λ (Haskell 2010 §4.4.3.1).
         let p = prog("main !x = 1.0");
-        let main = p.main_def().unwrap();
+        let main = p.main_decl().unwrap();
         assert_eq!(main.arity(), 1);
         match main.body() {
             Expr::Lambda { params, .. } => {
@@ -4186,10 +4186,10 @@ mod tests {
     #[test]
     fn bang_let_binding_parses() {
         match body("main = let !x = 1.0 in x") {
-            Expr::Let { defs, .. } => {
-                assert_eq!(defs.len(), 1);
-                assert_eq!(defs[0].name(), "x");
-                assert!(defs[0].is_bang(), "`let !x = e` must set Def::Eval.bang");
+            Expr::Let { decls, .. } => {
+                assert_eq!(decls.len(), 1);
+                assert_eq!(decls[0].name(), "x");
+                assert!(decls[0].is_bang(), "`let !x = e` must set Decl::Eval.bang");
             }
             other => panic!("expected Let, got {other:?}"),
         }

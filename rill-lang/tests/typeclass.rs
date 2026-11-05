@@ -27,12 +27,12 @@ fn run_out(src: &str) -> String {
 /// Compile `src` (which must bind `main` to the evaluated expression) and RUN
 /// it once on the single-run value surface, returning the already-run program.
 fn run(src: &str) -> WorldState<f32, 256> {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    eval_ffi(defs, expr, ffi).unwrap()
+    eval_ffi(decls, expr, ffi).unwrap()
 }
 
 #[test]
@@ -84,11 +84,11 @@ fn typeclass_selects_instance_by_argument_type() {
         instance Probe Int where { probe _f = 2.5; }
         main = probe 1;
     "#;
-    let (defs, expr) = ambiguous
+    let (decls, expr) = ambiguous
         .rsplit_once("main = ")
         .expect("the source must bind `main`");
     match eval_ffi(
-        defs,
+        decls,
         expr.trim().trim_end_matches(';'),
         ForeignRegistry::<f32>::new(),
     ) {
@@ -286,7 +286,7 @@ fn user_def_shadows_builtin_eq_ord_method_names() {
 /// the program is rejected — use [`infer_err`] for a program that must fail.
 fn infer_x(src: &str) -> ValueTy {
     let typed = infer_typed(src);
-    typed.def_schemes["x"].ty.vty.clone()
+    typed.decl_schemes["x"].ty.vty.clone()
 }
 
 /// Infer `src` at `Mode::Complete`, panicking with the diagnostic if rejected.
@@ -481,9 +481,9 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
         rill_lang::types::infer::infer_program(&prog, Mode::Strict)
     };
     let run = |src: &str| {
-        let (defs, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
+        let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
         let world = eval_ffi(
-            defs,
+            decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
         )
@@ -538,9 +538,9 @@ fn from_integral_is_from_integer_of_to_integer() {
         rill_lang::types::infer::infer_program(&prog, Mode::Strict)
     };
     let run = |src: &str| {
-        let (defs, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
+        let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
         let world = eval_ffi(
-            defs,
+            decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
         )
@@ -582,9 +582,9 @@ fn integral_division_satisfies_the_report_sign_laws() {
     // Every value below is GHC 9.10.3's, measured:
     //   (3, 1, 3, 1, -3, -1, -4, 1)
     let run_num = |src: &str| {
-        let (defs, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
+        let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
         let world = eval_ffi(
-            defs,
+            decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
         )
@@ -665,9 +665,9 @@ fn integral_division_satisfies_the_report_sign_laws() {
     }
     // `toInteger` widens exactly.
     let to_int = |src: &str| {
-        let (defs, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
+        let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
         let world = eval_ffi(
-            defs,
+            decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
         )
@@ -756,11 +756,11 @@ fn an_open_expectation_defers_instead_of_failing() {
     // expectation and reject the program; the bare-reference path already
     // deferred, which is why `2 + 0.5` worked while `fromInteger 2 + 0.5` did not.
     let run_num = |src: &str| {
-        let (defs, expr) = src
+        let (decls, expr) = src
             .rsplit_once("main = ")
             .expect("the source must bind `main`");
         let world = eval_ffi(
-            defs,
+            decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
         )
@@ -791,9 +791,9 @@ fn an_open_expectation_defers_instead_of_failing() {
     // GHC rejects `z + 0.5` for `z :: Z a => a`, and so must rill.
     let user =
         "typeclass Z a where { z: a; }\ninstance Z Double where { z = 1.5; }\nmain = z + 0.5;";
-    let (defs, expr) = user.rsplit_once("main = ").unwrap();
+    let (decls, expr) = user.rsplit_once("main = ").unwrap();
     let err = match eval_ffi(
-        defs,
+        decls,
         expr.trim().trim_end_matches(';'),
         ForeignRegistry::<f32>::new(),
     ) {

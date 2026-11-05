@@ -25,12 +25,12 @@ fn sig_of(src: &str, name: &str) -> TypeExpr {
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
     let def = prog
-        .defs
+        .decls
         .iter()
         .find(|d| d.name() == name)
         .unwrap_or_else(|| panic!("no definition named `{name}` in: {src}"));
     match def {
-        rill_lang::ast::Def::Foreign { sig, .. } => sig.clone(),
+        rill_lang::ast::Decl::Foreign { sig, .. } => sig.clone(),
         other => other
             .sig()
             .unwrap_or_else(|| panic!("`{name}` has no signature in: {src}"))
@@ -180,11 +180,11 @@ fn a_list_signature_runs_end_to_end() {
         len xs = length xs
         main = len [1.0, 2.0, 3.0]
     "#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ForeignRegistry::<f32>::new())
+    let prog = eval_ffi(decls, expr, ForeignRegistry::<f32>::new())
         .unwrap_or_else(|e| panic!("a list-typed program must compile and run: {e}"));
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(
@@ -258,7 +258,7 @@ fn bracket_sugar_kind_checks_like_its_nominal_form() {
 
 #[test]
 fn renderer_prints_the_source_spelling() {
-    // The renderer takes a DESUGARED program (a standalone `Def::Signature` is
+    // The renderer takes a DESUGARED program (a standalone `Decl::Signature` is
     // rejected by design), so the definitions are written in the signature +
     // equation form and rendered as a whole.
     let src = "f a :: [Int] -> [Maybe [Double]] -> (Int, [Bool]) -> [FixedBuffer Double] = a;\nmain = 1.0;";

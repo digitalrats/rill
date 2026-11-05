@@ -13,11 +13,11 @@ use rill_lang::mode::Mode;
 /// Compile `src`, run it once under `mode`, and return the world plus the
 /// single run result's arena ref.
 fn eval_main(src: &str, mode: Mode) -> (WorldState<f32, 256>, ArenaRef) {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_mode::<256>(defs, expr, ForeignRegistry::new(), mode)
+    let prog = eval_mode::<256>(decls, expr, ForeignRegistry::new(), mode)
         .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
     (prog, v)

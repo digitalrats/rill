@@ -964,7 +964,7 @@ fn every_bare_operator_name_a_section_can_name_has_an_infix_op() {
 // helper below was dropped by `reduce`'s binding-pruning step ("unknown `g` in
 // value lowering") while the `where` spelling of the same program survived.
 //
-// The walkers that visit expression children are `lower::collect_def_ref_names`
+// The walkers that visit expression children are `lower::collect_decl_ref_names`
 // — which ALSO backs `lower::compute_recursive_locals` and
 // `lower::body_carries_class_demand` — and `infer::collect_ref_names` (the
 // complete-mode recursion re-rate). Every test here uses a binding reachable

@@ -27,44 +27,44 @@ use rill_lang::error::CompileError;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 
-/// Compile `defs` + `expr` in Strict mode, run it once, and return the result.
-fn strict(defs: &str, expr: &str) -> Result<Value, CompileError> {
-    eval(defs, expr).map(|world| out_value(&world))
+/// Compile `decls` + `expr` in Strict mode, run it once, and return the result.
+fn strict(decls: &str, expr: &str) -> Result<Value, CompileError> {
+    eval(decls, expr).map(|world| out_value(&world))
 }
 
 /// The same, in Complete (lazy) mode — the mode `compile` defaults to.
-fn complete(defs: &str, expr: &str) -> Result<Value, CompileError> {
-    eval_mode::<256>(defs, expr, ForeignRegistry::new(), Mode::Complete)
+fn complete(decls: &str, expr: &str) -> Result<Value, CompileError> {
+    eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Complete)
         .map(|world| out_value(&world))
 }
 
 /// The `Double` payload of a Strict-mode result.
-fn float_of(defs: &str, expr: &str) -> f64 {
-    match strict(defs, expr).expect("the source must compile and run") {
+fn float_of(decls: &str, expr: &str) -> f64 {
+    match strict(decls, expr).expect("the source must compile and run") {
         Value::Double(f) => f,
         other => panic!("expected a Double result, got {other:?}"),
     }
 }
 
 /// The `Int` payload of a Strict-mode result.
-fn int_of(defs: &str, expr: &str) -> i64 {
-    match strict(defs, expr).expect("the source must compile and run") {
+fn int_of(decls: &str, expr: &str) -> i64 {
+    match strict(decls, expr).expect("the source must compile and run") {
         Value::Int(i) => i,
         other => panic!("expected an Int result, got {other:?}"),
     }
 }
 
 /// The `String` payload of a Strict-mode result.
-fn string_of(defs: &str, expr: &str) -> String {
-    match strict(defs, expr).expect("the source must compile and run") {
+fn string_of(decls: &str, expr: &str) -> String {
+    match strict(decls, expr).expect("the source must compile and run") {
         Value::String(s) => s,
         other => panic!("expected a String result, got {other:?}"),
     }
 }
 
 /// The `Double` payloads of a `List` result — ORDER-sensitive.
-fn list_of(defs: &str, expr: &str) -> Vec<f64> {
-    let world = eval(defs, expr).expect("the source must compile and run");
+fn list_of(decls: &str, expr: &str) -> Vec<f64> {
+    let world = eval(decls, expr).expect("the source must compile and run");
     let start = world.result().expect("the program produced no result");
     list_elems(&world, start)
         .iter()
@@ -75,13 +75,13 @@ fn list_of(defs: &str, expr: &str) -> Vec<f64> {
         .collect()
 }
 
-/// Assert that `defs` + `expr` is a LOUD diagnosis in `mode`, never a value.
+/// Assert that `decls` + `expr` is a LOUD diagnosis in `mode`, never a value.
 ///
 /// A compile-time rejection and a clean value-track fault both satisfy the
 /// "no silent partial support" rule; a wrong VALUE does not. Returns the
 /// diagnostic text so callers can pin its shape.
-fn loud(mode: Mode, defs: &str, expr: &str) -> String {
-    match eval_mode::<256>(defs, expr, ForeignRegistry::new(), mode) {
+fn loud(mode: Mode, decls: &str, expr: &str) -> String {
+    match eval_mode::<256>(decls, expr, ForeignRegistry::new(), mode) {
         Ok(world) => match world.result() {
             Some(r) => match world.arena().get(r) {
                 // A `Bottom`/fault placeholder is a clean latch, not an answer.

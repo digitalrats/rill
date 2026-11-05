@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Def, Expr, TypeExpr};
+use crate::ast::{Decl, Expr, TypeExpr};
 use crate::error::{CompileError, Span};
 
 use super::unify::unify_value;
@@ -614,7 +614,7 @@ impl InstanceInfo {
 /// β-substitution, never a runtime dictionary). That specialisation is the
 /// transitional model this registry exists for; the dictionary design replaces
 /// it with a passed dictionary argument (design §3.7 step 8). See
-/// [`TypeEnv::constrained_defs`] and `lower::lower_constrained_apply`.
+/// [`TypeEnv::constrained_sigs`] and `lower::lower_constrained_apply`.
 ///
 /// Limits of the per-call-site model (all deliberate, all diagnosed):
 ///
@@ -633,22 +633,22 @@ impl InstanceInfo {
 ///   without applying it`. The reducer likewise never inlines such a reference
 ///   (β-reducing the deferred body would lower it against an unsolved variable).
 ///
-/// A class-constrained definition is an ORDINARY [`crate::ast::Def::Eval`]:
+/// A class-constrained definition is an ORDINARY [`crate::ast::Decl::Eval`]:
 /// there is no second record for it. The definition already carries its
-/// signature (`Def::Eval::sig`), its body — whose leading λ-nest IS its
+/// signature (`Decl::Eval::sig`), its body — whose leading λ-nest IS its
 /// parameter list (Haskell 2010 §4.4.3.1) — and its `where` block. The former
 /// `ConstrainedDef` struct stored those four fields again, with `params`/`body`
 /// pre-computed by [`split_curried_params`]: the same call
-/// [`crate::types::infer::effective_def_params`] makes on demand.
+/// [`crate::types::infer::effective_decl_params`] makes on demand.
 ///
-/// [`TypeEnv::constrained_defs`] is therefore the SIGNATURE of each such
+/// [`TypeEnv::constrained_sigs`] is therefore the SIGNATURE of each such
 /// definition, not a copy of the definition.
 ///
 /// Recover a definition's formal parameters from its curried body.
 ///
 /// The parser turns `f a b = e` into a bare binding whose body is
 /// `\a -> \b -> e` and clears the definition's `params` (see
-/// `parser::curry_defs_in`), so the formal parameters of a multi-parameter
+/// `parser::curry_decls_in`), so the formal parameters of a multi-parameter
 /// definition live in the body's leading lambdas. `arity` is the definition
 /// signature's argument count — it says exactly how many lambdas belong to the
 /// definition head rather than to a function-valued body — and the returned
@@ -759,29 +759,29 @@ pub struct TypeEnv {
     pub builtin_sigs: HashMap<String, crate::ast::TypeExpr>,
     /// Ordinary function definitions declared by the prelude (`gcd`,
     /// `fromIntegral`, the array surface, …). Unlike
-    /// typeclasses/instances/foreign decls, these are plain `Def::Eval`s, so
+    /// typeclasses/instances/foreign decls, these are plain `Decl::Eval`s, so
     /// they are visible to inference as top-level definitions.
     ///
-    /// **They are kept apart from the user's defs only to apply the shadowing
-    /// rule** ([`crate::types::infer::merge_prelude_defs`]): a user definition of
+    /// **They are kept apart from the user's decls only to apply the shadowing
+    /// rule** ([`crate::types::infer::merge_prelude_decls`]): a user definition of
     /// the same name replaces the Prelude's.
     ///
     /// **Measured**: the Prelude is ORDINARY code — it passes the same §4.1.3
     /// context check as user code, and removing its privilege changed no test.
-    /// So the separation buys nothing a `compiler_owned` flag on `Def` would not
+    /// So the separation buys nothing a `compiler_owned` flag on `Decl` would not
     /// buy, and it costs:
     /// - a second `Ctx` (a full field-by-field copy) to type the Prelude on its
     ///   own pass;
-    /// - a shadowing rule that applies to `program.defs` but NOT to the
-    ///   name-keyed registries (`constrained_defs`, `foreign_sigs`,
+    /// - a shadowing rule that applies to `program.decls` but NOT to the
+    ///   name-keyed registries (`constrained_sigs`, `foreign_sigs`,
     ///   `instances`), which are filled from BOTH sources;
     /// - a real defect: a user `gcd a b = 99` shadows the Prelude `gcd` in the
-    ///   def list while `constrained_defs` keeps the Prelude signature, so
+    ///   decl list while `constrained_sigs` keeps the Prelude signature, so
     ///   lowering read a signature off a node that carries none and panicked.
     ///
-    /// Merging the two lists into one, with `compiler_owned` on the `Def`, would
+    /// Merging the two lists into one, with `compiler_owned` on the `Decl`, would
     /// delete all three costs and fix that defect at its source.
-    pub prelude_defs: Vec<crate::ast::Def>,
+    pub prelude_decls: Vec<crate::ast::Decl>,
     /// Class-constrained definitions (`mk :: Ix i => …`), keyed by name.
     ///
     /// Their bodies ARE type-checked once, at load, under the GIVEN constraints
@@ -793,7 +793,7 @@ pub struct TypeEnv {
     ///
     /// [`TypedProgram::dict_selections`]:
     ///     crate::types::infer::TypedProgram::dict_selections
-    pub constrained_defs: HashMap<String, crate::ast::TypeExpr>,
+    pub constrained_sigs: HashMap<String, crate::ast::TypeExpr>,
 }
 
 /// The single language prelude, declared in rill-lang itself and registered by
@@ -1755,13 +1755,13 @@ fn instance_from_template(
     debug_assert!(toks.is_ok(), "derived instance template must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
     debug_assert!(program.is_ok(), "derived instance template must parse");
-    let defs = program.ok().unwrap().defs;
-    let inst = defs
+    let decls = program.ok().unwrap().decls;
+    let inst = decls
         .iter()
-        .find(|d| matches!(d, Def::Instance { .. }))
+        .find(|d| matches!(d, Decl::Instance { .. }))
         .cloned()
         .unwrap();
-    let Def::Instance {
+    let Decl::Instance {
         head,
         ty,
         head_args,
@@ -1789,7 +1789,7 @@ fn instance_from_template(
     }
 }
 
-/// Parse a prelude/catalog fragment and register its defs: `Def::Data` through
+/// Parse a prelude/catalog fragment and register its decls: `Decl::Data` through
 /// the phase-2 path ([`crate::types::infer::data_field_vty`], the same path
 /// user data declarations use) and every other declaration
 /// (`typeclass`/`instance`/`foreign`) through
@@ -1804,21 +1804,21 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
         "prelude must parse: {:?}",
         program.as_ref().err()
     );
-    let defs = program.ok().unwrap().defs;
+    let decls = program.ok().unwrap().decls;
     // Prelude `data` declarations (`data Kleisli m a b = …`, the catalog's
     // record types), ABSTRACT declarations (`data World;` — the primitive
     // opaque tokens) and SUM declarations (`data Bool = False | True`, the
     // Prelude's data types) register here. User `data` declarations register in
     // infer phase 2 (`infer_program_with`) — `register_decls` deliberately does
-    // NOT handle `Def::Data`/`Def::Sum`, so a declaration reaches exactly one
+    // NOT handle `Decl::Data`/`Decl::Sum`, so a declaration reaches exactly one
     // registration path (no double-register).
-    for def in &defs {
-        if let Def::Data {
+    for decl in &decls {
+        if let Decl::Data {
             name,
             tyvars,
             fields,
             ..
-        } = def
+        } = decl
         {
             let mut free: Vec<String> = Vec::new();
             let fields_ty: Vec<ConstructorField> = fields
@@ -1840,12 +1840,12 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
                 env.data_arities.insert(name.clone(), tyvars.len());
             }
         }
-        if let Def::Sum {
+        if let Decl::Sum {
             name,
             tyvars,
             ctors,
             ..
-        } = def
+        } = decl
         {
             let mut free: Vec<String> = Vec::new();
             let ctors_ty: Vec<ConstructorInfo> = ctors
@@ -1870,7 +1870,7 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
                 env.data_arities.insert(name.clone(), tyvars.len());
             }
         }
-        if let Def::Abstract { name, tyvars, .. } = def {
+        if let Decl::Abstract { name, tyvars, .. } = decl {
             env.data_types.insert(name.clone(), DataInfo::Opaque);
             if !tyvars.is_empty() {
                 env.data_arities.insert(name.clone(), tyvars.len());
@@ -1889,16 +1889,16 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
     // registering reports "unknown type name `Rational`" against a type the
     // same fragment declares. Register the aliases first — that is also the
     // order `register_decls` itself uses for instance heads.
-    for def in &defs {
-        if let Def::TypeAlias { name, target, .. } = def {
+    for decl in &decls {
+        if let Decl::TypeAlias { name, target, .. } = decl {
             env.type_aliases.insert(name.clone(), target.clone());
         }
     }
-    if let Err(e) = env.validate_type_names(&defs).and_then(|()| {
-        for def in &defs {
-            if let Def::Instance {
+    if let Err(e) = env.validate_type_names(&decls).and_then(|()| {
+        for decl in &decls {
+            if let Decl::Instance {
                 class, head, span, ..
-            } = def
+            } = decl
             {
                 env.check_instance_head(class, head, *span)?;
             }
@@ -1907,14 +1907,14 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
     }) {
         panic!("compiler-owned prelude/catalog is ill-kinded: {e}");
     }
-    env.register_decls(&defs);
+    env.register_decls(&decls);
     // Mark the instances this fragment declares as trusted compiler machinery;
     // their bodies are not re-validated against the user's (possibly
     // shadowing) data declarations — see [`InstanceInfo::from_prelude`]. The
     // flag is per DECLARATION: a user instance with the same `(class, type)`
     // key replaces this entry with its own `from_prelude: false`.
-    for def in &defs {
-        if let Def::Instance { class, ty, .. } = def {
+    for decl in &decls {
+        if let Decl::Instance { class, ty, .. } = decl {
             if let Some(info) = env
                 .instances
                 .get_mut(class.as_str())
@@ -1925,8 +1925,8 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
         }
     }
     // Plain function definitions in a prelude (`&& True y = y`,
-    // `otherwise = True`) become top-level defs visible to inference — see
-    // [`TypeEnv::prelude_defs`]. `Def::Foreign`/`Typeclass`/`Instance`/`Data`/
+    // `otherwise = True`) become top-level decls visible to inference — see
+    // [`TypeEnv::prelude_decls`]. `Decl::Foreign`/`Typeclass`/`Instance`/`Data`/
     // `Sum` are registered by the loops above and `register_decls`; only value
     // definitions (an `Eval`, or the parser's intermediate `Equations` form for
     // an equation group) land here, plus the type-level `type`/`newtype`
@@ -1934,32 +1934,32 @@ fn register_prelude(env: &mut TypeEnv, src: &str) {
     //
     // An `Equations` group is DESUGARED here: nothing else desugars a prelude
     // fragment, and inference/lowering never read the intermediate form. The
-    // group is rewritten exactly as a user program's is — into a `Def::Eval`
+    // group is rewritten exactly as a user program's is — into a `Decl::Eval`
     // whose body is the `case`-shaped match chain — so the Prelude's `&&`/`||`
     // are ordinary functions with ordinary constructor patterns.
-    let mut desugared: Vec<Def> = Vec::with_capacity(defs.len());
-    for def in defs {
-        match def {
-            Def::Equations { .. } => {
+    let mut desugared: Vec<Decl> = Vec::with_capacity(decls.len());
+    for decl in decls {
+        match decl {
+            Decl::Equations { .. } => {
                 let mut one = crate::ast::Program {
-                    defs: vec![def],
+                    decls: vec![decl],
                     mode: crate::mode::Mode::Complete,
                     mode_explicit: false,
                 };
                 crate::desugar::desugar_program(&mut one)
                     .expect("compiler-owned prelude equations must desugar");
-                desugared.extend(one.defs);
+                desugared.extend(one.decls);
             }
             other => desugared.push(other),
         }
     }
-    for def in &desugared {
+    for decl in &desugared {
         if matches!(
-            def,
-            Def::Eval { .. } | Def::TypeAlias { .. } | Def::Newtype { .. }
-        ) && def.name() != "main"
+            decl,
+            Decl::Eval { .. } | Decl::TypeAlias { .. } | Decl::Newtype { .. }
+        ) && decl.name() != "main"
         {
-            env.prelude_defs.push(def.clone());
+            env.prelude_decls.push(decl.clone());
         }
     }
 }
@@ -2102,14 +2102,14 @@ impl TypeEnv {
         // every consumer asks [`TypeEnv::type_entry`].
         // `Bool` is NOT here: it is a declared data type
         // (`data Bool = False | True` in the PRELUDE), registered by the
-        // prelude's own `Def::Sum` path like every other sum. Nothing in this
+        // prelude's own `Decl::Sum` path like every other sum. Nothing in this
         // registry knows a boolean.
         for (name, vty, ffi_scalar, buffer_element) in [
             ("Int", ValueTy::Int, true, false),
             ("Double", ValueTy::Double, true, true),
             // `Integer` is NOT registered here: it is a DECLARED data type
             // (`data Integer = IS Int# | IP ByteArray# | IN ByteArray#` in the
-            // PRELUDE), registered by the prelude's own `Def::Sum` path like
+            // PRELUDE), registered by the prelude's own `Decl::Sum` path like
             // every other sum. The registration above would give one name two
             // types — the dual representation this design removes.
             ("String", ValueTy::String, true, false),
@@ -2585,7 +2585,7 @@ impl TypeEnv {
         // an index-typed `List (Pair i e)` association list whose offsets are
         // resolved against the construction bounds by the interpreter;
         // `arraySeed` fills every position with one value. Both are
-        // UNCONSTRAINED like their siblings — the language defs carry the
+        // UNCONSTRAINED like their siblings — the language decls carry the
         // `Ix i =>` context.
         env.builtin_sigs.insert(
             "arrayFromAssocs".to_string(),
@@ -2678,40 +2678,40 @@ impl TypeEnv {
         env
     }
 
-    /// Register declaration defs (`typeclass`/`instance`/`foreign`) into the
+    /// Register declaration decls (`typeclass`/`instance`/`foreign`) into the
     /// env. Extracted from inference phase 1 so the category prelude (parsed in
     /// [`Self::with_builtins`]) and user declarations share one registration
     /// path.
-    pub fn register_decls(&mut self, defs: &[Def]) {
+    pub fn register_decls(&mut self, decls: &[Decl]) {
         // A user definition SHADOWS a compiler-owned one of the same name, and
-        // the shadowing must reach THIS registry, not only the def list. A
+        // the shadowing must reach THIS registry, not only the decl list. A
         // Prelude constrained definition (`gcd :: Integral a => …`) leaves its
         // signature here; a user `gcd a b = 99` carries none, so keeping the
         // Prelude entry made lowering read a signature off a node that has no
         // signature and panic (`lower_constrained_apply`).
-        for def in defs {
-            if matches!(def, Def::Eval { .. }) {
-                self.constrained_defs.remove(def.name());
+        for decl in decls {
+            if matches!(decl, Decl::Eval { .. }) {
+                self.constrained_sigs.remove(decl.name());
             }
         }
         // Synonyms first: an instance HEAD may name one (`type B = List;
         // instance Functor B`), and the head is keyed by the type it EXPANDS
         // to, so the alias has to be in the registry before an instance that
         // mentions it is keyed. A synonym is transparent (Haskell 2010 §4.1.2).
-        for def in defs {
-            match def {
-                Def::TypeAlias { name, target, .. } => {
+        for decl in decls {
+            match decl {
+                Decl::TypeAlias { name, target, .. } => {
                     self.type_aliases.insert(name.clone(), target.clone());
                 }
-                Def::Newtype { name, target, .. } => {
+                Decl::Newtype { name, target, .. } => {
                     self.newtypes.insert(name.clone(), target.clone());
                 }
                 _ => {}
             }
         }
-        for def in defs {
-            match def {
-                Def::Typeclass {
+        for decl in decls {
+            match decl {
+                Decl::Typeclass {
                     name,
                     var,
                     supers,
@@ -2743,7 +2743,7 @@ impl TypeEnv {
                         },
                     );
                 }
-                Def::Instance {
+                Decl::Instance {
                     class,
                     head,
                     ty,
@@ -2789,7 +2789,7 @@ impl TypeEnv {
                         },
                     );
                 }
-                Def::Foreign { name, sig, .. } => {
+                Decl::Foreign { name, sig, .. } => {
                     self.foreign_sigs.insert(name.clone(), sig.clone());
                 }
                 // A class-constrained definition (`mk :: Ix i => …`, also under
@@ -2797,22 +2797,22 @@ impl TypeEnv {
                 // specialization. Its body is NOT typed here (nor by the eager
                 // body pass) — the class variable is abstract until a call site
                 // solves it.
-                Def::Eval {
+                Decl::Eval {
                     name,
                     sig: Some(sig),
                     body,
-                    where_defs,
+                    where_decls,
                     ..
                 } if crate::types::infer::is_constrained_sig(sig) => {
                     // The registry stores the SIGNATURE and nothing else. The
                     // former `ConstrainedDef` repeated the definition's body,
-                    // parameters and `where` block — all of which the `Def::Eval`
+                    // parameters and `where` block — all of which the `Decl::Eval`
                     // itself carries (parameters as its body's leading λ-nest,
                     // Haskell 2010 §4.4.3.1), and which
-                    // `effective_def_params` peels on demand. The signature is
+                    // `effective_decl_params` peels on demand. The signature is
                     // the ONE piece `TypeEnv` has no other way to reach (it does
-                    // not hold the program's `Def`s), so it is kept here.
-                    self.constrained_defs.insert(name.clone(), sig.clone());
+                    // not hold the program's `Decl`s), so it is kept here.
+                    self.constrained_sigs.insert(name.clone(), sig.clone());
                 }
                 _ => {}
             }
@@ -3979,7 +3979,7 @@ impl TypeEnv {
         self.type_entry(name).is_some()
     }
 
-    /// Reject every type expression in `defs` that names a type the registry
+    /// Reject every type expression in `decls` that names a type the registry
     /// does not have.
     ///
     /// This is the enforcement point of Haskell 2010 §3.1: an uppercase
@@ -3994,18 +3994,18 @@ impl TypeEnv {
     /// typeclass method and default signatures, and `instance` heads and
     /// contexts. The prelude and the builtin `foreign` catalog are not walked —
     /// they are compiler-owned and correct by construction.
-    pub fn validate_type_names(&self, defs: &[Def]) -> Result<(), CompileError> {
-        for def in defs {
-            self.validate_def_type_names(def)?;
+    pub fn validate_type_names(&self, decls: &[Decl]) -> Result<(), CompileError> {
+        for decl in decls {
+            self.validate_decl_type_names(decl)?;
         }
         Ok(())
     }
 
     /// [`Self::validate_type_names`] for one definition, recursing into
     /// `where` blocks and the type annotations of its body.
-    fn validate_def_type_names(&self, def: &Def) -> Result<(), CompileError> {
-        match def {
-            Def::Data {
+    fn validate_decl_type_names(&self, decl: &Decl) -> Result<(), CompileError> {
+        match decl {
+            Decl::Data {
                 tyvars,
                 fields,
                 span,
@@ -4015,7 +4015,7 @@ impl TypeEnv {
                     self.validate_type_expr(t, tyvars, *span)?;
                 }
             }
-            Def::Sum {
+            Decl::Sum {
                 tyvars,
                 ctors,
                 span,
@@ -4038,7 +4038,7 @@ impl TypeEnv {
             // checks `Box`'s name and arity like any signature would). A
             // `newtype` target stays a bare name (this task does not widen it)
             // and is validated as one.
-            Def::TypeAlias {
+            Decl::TypeAlias {
                 target, span, name, ..
             } => {
                 // A synonym must name something: an expansion that meets
@@ -4074,7 +4074,7 @@ impl TypeEnv {
                 // without the `*` requirement a type POSITION imposes.
                 self.type_expr_kind(target, *span)?;
             }
-            Def::Newtype { target, span, .. } => {
+            Decl::Newtype { target, span, .. } => {
                 if !self.is_known_type_name(target) || !self.is_type_name(target) {
                     return Err(unknown_type_error(target, *span));
                 }
@@ -4084,8 +4084,8 @@ impl TypeEnv {
                 let inner = crate::ast::TypeExpr::TName(target.clone());
                 self.check_type_kind(&inner, *span)?;
             }
-            Def::Abstract { .. } => {}
-            Def::Typeclass {
+            Decl::Abstract { .. } => {}
+            Decl::Typeclass {
                 var,
                 methods,
                 defaults,
@@ -4100,7 +4100,7 @@ impl TypeEnv {
                     self.validate_body_type_names(body, &tyvars)?;
                 }
             }
-            Def::Instance {
+            Decl::Instance {
                 class,
                 head,
                 constraints,
@@ -4121,29 +4121,29 @@ impl TypeEnv {
                     self.validate_body_type_names(body, &tyvars)?;
                 }
             }
-            Def::Foreign { sig, span, .. } => {
+            Decl::Foreign { sig, span, .. } => {
                 self.validate_type_expr(sig, &[], *span)?;
             }
-            Def::Eval {
+            Decl::Eval {
                 sig,
                 body,
-                where_defs,
+                where_decls,
                 span,
                 ..
             } => {
                 if let Some(sig) = sig {
                     self.validate_type_expr(sig, &[], *span)?;
                 }
-                for w in where_defs {
-                    self.validate_def_type_names(w)?;
+                for w in where_decls {
+                    self.validate_decl_type_names(w)?;
                 }
                 self.validate_body_type_names(body, &[])?;
             }
             // The parser's equation form: the bodies live in the equations,
             // each with its own `where` block. `desugar` turns them into a
-            // `Def::Eval` before inference, so walking them here is what makes
+            // `Decl::Eval` before inference, so walking them here is what makes
             // an unknown type in `f 0 = …` caught either way.
-            Def::Equations {
+            Decl::Equations {
                 sig,
                 equations,
                 span,
@@ -4153,8 +4153,8 @@ impl TypeEnv {
                     self.validate_type_expr(sig, &[], *span)?;
                 }
                 for eq in equations {
-                    for w in &eq.where_defs {
-                        self.validate_def_type_names(w)?;
+                    for w in &eq.where_decls {
+                        self.validate_decl_type_names(w)?;
                     }
                     for (g, b) in &eq.guards {
                         if let Some(g) = g {
@@ -4164,7 +4164,7 @@ impl TypeEnv {
                     }
                 }
             }
-            Def::Signature { sig, span, .. } => {
+            Decl::Signature { sig, span, .. } => {
                 self.validate_type_expr(sig, &[], *span)?;
             }
         }
@@ -4336,9 +4336,9 @@ impl TypeEnv {
                 self.validate_type_expr(ty, tyvars, *span)?;
                 self.validate_body_type_names(expr, tyvars)
             }
-            Expr::Let { defs, body, .. } => {
-                for d in defs {
-                    self.validate_def_type_names(d)?;
+            Expr::Let { decls, body, .. } => {
+                for d in decls {
+                    self.validate_decl_type_names(d)?;
                 }
                 self.validate_body_type_names(body, tyvars)
             }
@@ -5412,7 +5412,7 @@ mod hkt_value_ty_tests {
         assert_eq!(env.vty_of_name("Int"), Some(ValueTy::Int));
         // `Integer` is a DECLARED SUM type (Haskell 2010 §6.4 / GHC's own
         // declaration): its name denotes `Con("Integer", [])`, registered by the
-        // prelude's `Def::Sum` path, and NOT a scalar leaf.
+        // prelude's `Decl::Sum` path, and NOT a scalar leaf.
         let integer_ty = env.vty_of_name("Integer").expect("Integer is a type");
         assert!(
             crate::types::ty::is_integer_ty(&integer_ty),
@@ -5479,12 +5479,12 @@ mod hkt_value_ty_tests {
         // failure mode, caught here instead of at a user's first compile.
         let toks = crate::lexer::tokenize(PRELUDE).unwrap();
         let prog = crate::parser::parse(&toks, PRELUDE.as_bytes()).unwrap();
-        env.validate_type_names(&prog.defs)
+        env.validate_type_names(&prog.decls)
             .expect("the prelude must pass the same name check a program does");
 
         let toks = crate::lexer::tokenize(BUILTIN_FOREIGN_DECLS).unwrap();
         let prog = crate::parser::parse(&toks, BUILTIN_FOREIGN_DECLS.as_bytes()).unwrap();
-        env.validate_type_names(&prog.defs)
+        env.validate_type_names(&prog.decls)
             .expect("the builtin catalog must pass the same name check a program does");
     }
 

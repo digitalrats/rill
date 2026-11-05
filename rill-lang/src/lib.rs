@@ -125,28 +125,28 @@ pub fn compile<T: Transcendental, const BUF: usize>(
 /// Compile a value expression against a set of definitions into an [`Ir`].
 ///
 /// This is the compile half of the value-evaluation surface: `expr` is compiled
-/// as a fresh entry definition in the context of `defs`. The compiled IR is
+/// as a fresh entry definition in the context of `decls`. The compiled IR is
 /// then run against a caller-owned world with [`test_eval`].
 ///
 /// Compilation is the SAME pipeline as [`compile`]: the source
-/// `"{defs}\n__rill_eval = ({expr});"` is parsed, inferred and lowered with the
+/// `"{decls}\n__rill_eval = ({expr});"` is parsed, inferred and lowered with the
 /// internal `__rill_eval` marker as the entry name. `main` is not special here:
-/// a `main` binding inside `defs` is an ordinary value definition, so
+/// a `main` binding inside `decls` is an ordinary value definition, so
 /// `compile_eval::<f32, 256>("main = 42.0", "main * 2.0", …)` evaluates to
 /// `Double(84.0)`.
 ///
 /// The scalar type `T` and block size `BUF` name the world the expression is
 /// meant to be run in; the emitted IR is scalar-type and block-size agnostic.
 pub fn compile_eval<T: Transcendental, const BUF: usize>(
-    defs: &str,
+    decls: &str,
     expr: &str,
     mode: Mode,
 ) -> Result<Ir, CompileError> {
-    // The internal entry marker is a valid identifier (`__rill_eval`); a defs
+    // The internal entry marker is a valid identifier (`__rill_eval`); a decls
     // that defines the same name is a user error (last-wins — the appended
     // entry shadows it).
     const EVAL_ENTRY: &str = "__rill_eval";
-    let src = format!("{defs}\n{EVAL_ENTRY} = ({expr});");
+    let src = format!("{decls}\n{EVAL_ENTRY} = ({expr});");
     compile_to_ir_entry(&src, mode, EVAL_ENTRY)
 }
 

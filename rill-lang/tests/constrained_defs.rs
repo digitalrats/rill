@@ -52,12 +52,12 @@ fn env_of(src: &str) -> TypeEnv {
 /// Compile and evaluate the `main` expression of `src` in a single run,
 /// returning its Double value.
 fn run(src: &str) -> f64 {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v) {
         Some(rill_lang::arena::Value::Double(x)) => *x,
@@ -74,9 +74,9 @@ fn constrained_def_registers_without_eager_body_inference() {
     let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Pair Int Int) 0.0;");
     let env = env_of(&src);
     let sig = env
-        .constrained_defs
+        .constrained_sigs
         .get("mk")
-        .expect("a `=>` definition must register in `constrained_defs`");
+        .expect("a `=>` definition must register in `constrained_sigs`");
     // The registry holds the signature and nothing else: the definition stays the
     // single record of its body and parameters, which are the body's own leading
     // λ-nest. What is asserted here is that the registration KEPT the class
@@ -101,12 +101,12 @@ fn unconstrained_defs_do_not_register_as_constrained() {
     let src = "g x = x + 1.0;\nmain = g 1.0;";
     let env = env_of(src);
     assert!(
-        !env.constrained_defs.contains_key("g"),
+        !env.constrained_sigs.contains_key("g"),
         "a plain signature is inferred eagerly and must not be deferred; present: {:?}",
-        env.constrained_defs.keys().collect::<Vec<_>>()
+        env.constrained_sigs.keys().collect::<Vec<_>>()
     );
     assert!(
-        env.constrained_defs.contains_key("listArray"),
+        env.constrained_sigs.contains_key("listArray"),
         "the standard prelude's array surface is registered as constrained"
     );
 }

@@ -19,17 +19,17 @@ use rill_lang::arena::{Value32 as Value, BOOL_FALSE_TAG, BOOL_TRUE_TAG};
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 
-/// Compile `defs` + `expr` in complete (lazy) mode and run it once.
-fn run(defs: &str, expr: &str) -> Result<Value, String> {
-    match eval_mode::<256>(defs, expr, ForeignRegistry::new(), Mode::Complete) {
+/// Compile `decls` + `expr` in complete (lazy) mode and run it once.
+fn run(decls: &str, expr: &str) -> Result<Value, String> {
+    match eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Complete) {
         Ok(world) => Ok(out_value(&world)),
         Err(e) => Err(e.to_string()),
     }
 }
 
 /// The host boolean a run denotes.
-fn boolean(defs: &str, expr: &str) -> bool {
-    let v = run(defs, expr).unwrap_or_else(|e| panic!("`{expr}` must run: {e}"));
+fn boolean(decls: &str, expr: &str) -> bool {
+    let v = run(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must run: {e}"));
     v.as_bool()
         .unwrap_or_else(|| panic!("`{expr}` must be a Bool constructor, got {v:?}"))
 }

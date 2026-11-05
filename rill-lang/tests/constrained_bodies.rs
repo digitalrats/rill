@@ -54,7 +54,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     let prog = parse(&toks, src.as_bytes()).unwrap();
     let typed = infer_program(&prog, Mode::Strict).expect("a constrained signature must typecheck");
 
-    let scheme = &typed.def_schemes["mk"];
+    let scheme = &typed.decl_schemes["mk"];
     assert_eq!(
         scheme.constraints.len(),
         1,
@@ -81,9 +81,9 @@ fn a_constrained_scheme_carries_its_constraint() {
 
     // An unconstrained scheme carries no constraints.
     assert!(
-        typed.def_schemes["unused"].constraints.is_empty(),
+        typed.decl_schemes["unused"].constraints.is_empty(),
         "an unconstrained scheme has an empty context, got {:?}",
-        typed.def_schemes["unused"].constraints
+        typed.decl_schemes["unused"].constraints
     );
 
     // A multi-constraint context records one entry per class, in declaration
@@ -95,7 +95,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     let prog = parse(&toks, multi.as_bytes()).unwrap();
     let typed =
         infer_program(&prog, Mode::Strict).expect("a two-constraint signature must typecheck");
-    let scheme = &typed.def_schemes["two"];
+    let scheme = &typed.decl_schemes["two"];
     assert_eq!(
         scheme
             .constraints
@@ -124,7 +124,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     let prog = parse(&toks, foralled.as_bytes()).unwrap();
     let typed =
         infer_program(&prog, Mode::Strict).expect("a forall-wrapped context must typecheck");
-    let scheme = &typed.def_schemes["mk2"];
+    let scheme = &typed.decl_schemes["mk2"];
     assert_eq!(
         scheme
             .constraints
@@ -452,11 +452,11 @@ fn an_ix_body_still_compiles() {
     // ... and they still RUN. The value exercises `listArray` (whose body calls
     // the GIVEN `rangeSize`) and the accessor `(!)` (whose body calls the GIVEN
     // `inRange` and `index`, the latter being the `Ix` METHOD).
-    let (defs, expr) = (
+    let (decls, expr) = (
         "",
         "(listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) ! 1",
     );
-    let world = eval_ffi(defs, expr, rill_lang::ffi::ForeignRegistry::<f32>::new())
+    let world = eval_ffi(decls, expr, rill_lang::ffi::ForeignRegistry::<f32>::new())
         .expect("the array helpers must keep working end to end");
     let v = world
         .result()

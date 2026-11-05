@@ -16,9 +16,9 @@ use common::*;
 use rill_lang::arena::Value32 as Value;
 
 /// Run `expr` and return the arena value it produced.
-fn value_of(defs: &str, expr: &str) -> Value {
+fn value_of(decls: &str, expr: &str) -> Value {
     let prog = eval_mode::<256>(
-        defs,
+        decls,
         expr,
         rill_lang::ffi::ForeignRegistry::new(),
         rill_lang::mode::Mode::Strict,
@@ -29,13 +29,13 @@ fn value_of(defs: &str, expr: &str) -> Value {
 
 /// Whether `expr` evaluates to `True` (the Prelude `data Bool = False | True`;
 /// `True` is tag 1).
-fn is_true(defs: &str, expr: &str) -> bool {
-    value_of(defs, expr) == Value::Sum(1, Vec::new())
+fn is_true(decls: &str, expr: &str) -> bool {
+    value_of(decls, expr) == Value::Sum(1, Vec::new())
 }
 
 /// Whether `expr` evaluates to `False` (tag 0).
-fn is_false(defs: &str, expr: &str) -> bool {
-    value_of(defs, expr) == Value::Sum(0, Vec::new())
+fn is_false(decls: &str, expr: &str) -> bool {
+    value_of(decls, expr) == Value::Sum(0, Vec::new())
 }
 
 // ---------------------------------------------------------------------------
@@ -71,34 +71,34 @@ fn false_is_less_than_true() {
 
 #[test]
 fn user_sum_orders_by_tag() {
-    let defs = "data MyB = Off | On;";
-    assert!(is_true(defs, "Off < On"));
+    let decls = "data MyB = Off | On;";
+    assert!(is_true(decls, "Off < On"));
     // The mirror, so a rule that answered `True` unconditionally fails.
-    assert!(is_false(defs, "On < Off"));
-    assert!(is_true(defs, "Off == Off"));
-    assert!(is_false(defs, "Off == On"));
+    assert!(is_false(decls, "On < Off"));
+    assert!(is_true(decls, "Off == Off"));
+    assert!(is_false(decls, "Off == On"));
 }
 
 #[test]
 fn parameterized_sum_payload_equality() {
-    let defs = "data Opt a = Some a | None;";
-    assert!(is_true(defs, "Some 1.0 == Some 1.0"));
+    let decls = "data Opt a = Some a | None;";
+    assert!(is_true(decls, "Some 1.0 == Some 1.0"));
     // A different payload is a different value — the payload really is
     // compared, not ignored.
-    assert!(is_false(defs, "Some 1.0 == Some 2.0"));
+    assert!(is_false(decls, "Some 1.0 == Some 2.0"));
     // A different TAG outranks the payload.
-    assert!(is_false(defs, "Some 1.0 == None"));
+    assert!(is_false(decls, "Some 1.0 == None"));
 }
 
 #[test]
 fn parameterized_sum_payload_ordering() {
-    let defs = "data Opt a = Some a | None;";
+    let decls = "data Opt a = Some a | None;";
     // Same tag: the payload decides.
-    assert!(is_true(defs, "Some 1.0 < Some 2.0"));
-    assert!(is_false(defs, "Some 2.0 < Some 1.0"));
+    assert!(is_true(decls, "Some 1.0 < Some 2.0"));
+    assert!(is_false(decls, "Some 2.0 < Some 1.0"));
     // Tag first: `Some` (tag 0) sorts before `None` (tag 1) whatever the
     // payload is — GHC's derived `Ord` for a sum type.
-    assert!(is_true(defs, "Some 100.0 < None"));
+    assert!(is_true(decls, "Some 100.0 < None"));
 }
 
 // ---------------------------------------------------------------------------
@@ -124,9 +124,9 @@ fn list_of_int_and_list_of_bool_are_both_constructible() {
     // either element type type-checks. (Whether `List Int` and `List Bool` are
     // DISTINCT is OD-18, out of scope here.)
     assert_eq!(value_of("", "length [1.0, 2.0]"), Value::Int(2));
-    let defs = "data Color = Red | Green;";
+    let decls = "data Color = Red | Green;";
     assert_eq!(
-        value_of(defs, "length [Red, Green, Red]"),
+        value_of(decls, "length [Red, Green, Red]"),
         Value::Int(3),
         "a list of a declared sum type is constructible through the same `Con`"
     );

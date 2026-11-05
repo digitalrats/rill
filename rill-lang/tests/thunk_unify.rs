@@ -11,12 +11,12 @@ use common::*;
 
 /// Compile `src` in `Complete` mode, run it once, and return the single result.
 fn run_complete(src: &str) -> rill_lang::arena::Value32 {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_mode::<256>(defs, expr, ffi, rill_lang::mode::Mode::Complete).unwrap();
+    let prog = eval_mode::<256>(decls, expr, ffi, rill_lang::mode::Mode::Complete).unwrap();
     let v = prog.result().unwrap();
     prog.arena().get(v).unwrap().clone()
 }

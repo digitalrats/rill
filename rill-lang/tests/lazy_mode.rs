@@ -10,12 +10,12 @@ use rill_lang::mode::Mode;
 /// evaluated by [`compile_eval`] + [`rill_lang::test_eval`] and read with
 /// [`WorldState::result`].
 fn eval_complete(src: &str) -> (WorldState<f32, 256>, rill_lang::arena::ArenaRef) {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim_end_matches(';').trim();
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_mode::<256>(defs, expr, ffi, Mode::Complete)
+    let prog = eval_mode::<256>(decls, expr, ffi, Mode::Complete)
         .expect("the program must compile and run");
     let v = prog.result().expect("the run must produce a result");
     (prog, v)
@@ -446,11 +446,11 @@ fn deep_recursion_is_latched_error_not_panic() {
     // §10), not a debug panic or a silent `None`/`Bottom`. Under the single-run
     // surface the latched error surfaces as `CompileError::Unsupported`.
     let src = "{-# MODE complete #-}\ncountdown n = if n == 0.0 then 0.0 else countdown (n - 1.0)\nmain = countdown 2000.0";
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let err = eval_mode::<256>(defs, expr, ffi, Mode::Complete)
+    let err = eval_mode::<256>(decls, expr, ffi, Mode::Complete)
         .err()
         .expect("deep recursion must exhaust the pre-allocated budget and latch an error");
     let msg = err.to_string();

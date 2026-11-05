@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::arena::KernelId;
-use crate::ast::{Def, Expr, MatchArm, Param, Pattern, Program};
+use crate::ast::{Decl, Expr, MatchArm, Param, Pattern, Program};
 use crate::error::{CompileError, Span};
 use crate::ir::{
     BinArith, BuiltinInstance, CmpOp, FragmentIr, FuncSig, Ir, ParamDef, StateLayout, UnOp,
@@ -631,7 +631,7 @@ fn nest_value_thunk(arg_tys: &[ValueTy], ret_tys: Vec<ValueTy>) -> ValueTy {
     }
 }
 
-/// Mirror inference's `pin_result_to_expected` at a user-def call site: when the
+/// Mirror inference's `pin_result_to_expected` at a user-decl call site: when the
 /// callee's result is a type-constructor variable applied to args (`m b`) and the
 /// call site expects a concrete container (`Maybe`, from a match arm or an
 /// enclosing method parameter), bind that head var to the expected's constructor
@@ -711,7 +711,7 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
 }
 
 struct Lowerer<'a> {
-    defs: HashMap<String, Def>,
+    decls: HashMap<String, Decl>,
     cafs: &'a HashSet<String>,
     /// Lowered registers of each lifted CAF, keyed by `(name, call-site args)`.
     /// Task 5 threads the caller's signal args into a value-CAF's body (a
@@ -838,7 +838,7 @@ struct Lowerer<'a> {
     /// callee dispatches), a record parameter its `Data` type (so field
     /// projection resolves indices).
     fn_param_tys: HashMap<String, Vec<ValueTy>>,
-    /// Flat RESULT value types of every def's inferred scheme (from inference),
+    /// Flat RESULT value types of every decl's inferred scheme (from inference),
     /// parallel in spirit to [`Self::fn_param_tys`]. The signature-less
     /// call-site specialization needs them to mirror the ordinary application
     /// path's `pin_ret_head_types`: a polymorphic result (`apply k x =
@@ -846,9 +846,9 @@ struct Lowerer<'a> {
     /// caller's expected type pins so a result-directed/constructor-class
     /// method inside an argument (`arr f`) threads the concrete monad into its
     /// instance body.
-    def_result_tys: HashMap<String, Vec<ValueTy>>,
-    /// Static RESULT value type of every shared-cell def (named λ-parameter
-    /// function or self-recursive local), from inference. Types the def's
+    decl_result_tys: HashMap<String, Vec<ValueTy>>,
+    /// Static RESULT value type of every shared-cell decl (named λ-parameter
+    /// function or self-recursive local), from inference. Types the decl's
     /// shared cell so a recursive reference inside the body (`tail fibs`)
     /// resolves its static type (List) instead of the Double fallback.
     shared_cell_result_tys: HashMap<String, ValueTy>,
@@ -856,8 +856,8 @@ struct Lowerer<'a> {
     /// is a NAMED lambda-literal definition. Consumed by the `Expr::Lambda`
     /// arm; anonymous lambdas leave it unset and default to `Double`.
     pending_param_tys: Option<Vec<ValueTy>>,
-    /// Complete-mode shared cells for top-level Anchor defs (name → cell reg).
-    /// A named λ-param def referenced as a value compiles its closure ONCE and
+    /// Complete-mode shared cells for top-level Anchor decls (name → cell reg).
+    /// A named λ-param decl referenced as a value compiles its closure ONCE and
     /// stores it in this cell; every other reference — including a mutually
     /// recursive partner (`even`/`odd`) — captures the CELL, not a recompiled
     /// closure. This is the STG model: a top-level binding is a thunk in a
@@ -865,18 +865,18 @@ struct Lowerer<'a> {
     /// binding on reference is what made mutual recursion overflow the
     /// compile-time stack.
     anchor_cells: HashMap<String, usize>,
-    /// Memoized closures of top-level Anchor defs (name → closure value reg),
-    /// so a def's fragment is compiled exactly once per program.
+    /// Memoized closures of top-level Anchor decls (name → closure value reg),
+    /// so a decl's fragment is compiled exactly once per program.
     anchor_closures: HashMap<String, usize>,
-    /// Static `Func` type of each memoized Anchor-def closure, parallel to
+    /// Static `Func` type of each memoized Anchor-decl closure, parallel to
     /// [`Self::anchor_closures`].
     anchor_types: HashMap<String, ValueTy>,
-    /// Top-level Anchor defs whose closures are currently being compiled (the
+    /// Top-level Anchor decls whose closures are currently being compiled (the
     /// mutual-recursion guard): when `even`'s compile reaches `odd` and `odd`'s
     /// compile reaches `even` again, the cell (not a fresh compile) is the
     /// forward reference.
     anchor_compiling: HashSet<String>,
-    /// Complete mode: LOCAL defs that participate in a reference cycle (self-
+    /// Complete mode: LOCAL decls that participate in a reference cycle (self-
     /// OR mutual-recursion: `a = a`, `a = b; b = a`). Like Anchor closures,
     /// they get a SHARED cell so the recursion resolves through the cell and
     /// forcing a divergent cycle yields `Bottom` (not an unbound register).
@@ -940,7 +940,7 @@ fn check_specialized_result(
 /// Whether a `let`/`where` binding denotes a FUNCTION: a body whose leading
 /// λ-nest binds at least one parameter (`g y = e` IS `g = \y -> e`, Haskell
 /// 2010 §4.4.3.1, so arity is a property of the BODY).
-fn is_local_function(d: &Def) -> bool {
+fn is_local_function(d: &Decl) -> bool {
     d.arity() > 0
 }
 
@@ -1723,12 +1723,12 @@ impl<'a> Lowerer<'a> {
             return Ok(r);
         }
         // A lazy argument that is ALREADY a value (a lambda literal → a
-        // closure, a constant, or a reference to a shared-cell def → its thunk
+        // closure, a constant, or a reference to a shared-cell decl → its thunk
         // in the cell) needs no wrapping: wrapping it would spawn a fragment
-        // whose lowered body re-enters the shared-cell def's compile, recursing
+        // whose lowered body re-enters the shared-cell decl's compile, recursing
         // forever. Only a COMPOUND expression (`tail fibs`) becomes a thunk.
         match e {
-            // A bare reference is already lazy: to a shared-cell def it is its
+            // A bare reference is already lazy: to a shared-cell decl it is its
             // thunk/closure in the cell; to anything else it is a capture or an
             // inlined constant — never a computation that must be suspended.
             Expr::Ref(..) => {
@@ -2369,7 +2369,7 @@ impl<'a> Lowerer<'a> {
                 self.set_value_term(self.cur_value_block, ValueTerm::Fallthrough(join));
                 // A branch whose static type lowering never resolved is the
                 // RECURSIVE-call shape (`countdown n = … else countdown (n -
-                // 1.0)`): the placeholder scheme of a def being lowered carries
+                // 1.0)`): the placeholder scheme of a decl being lowered carries
                 // a bare variable for its own result, so the recursive branch
                 // has no type of its own. Inference already unified the two
                 // branches, so the branch's type IS the other one's — take it
@@ -2483,9 +2483,9 @@ impl<'a> Lowerer<'a> {
                 {
                     return out;
                 }
-                // A signature-less curried def (`at a i = a ! i` — the parser
+                // A signature-less curried decl (`at a i = a ! i` — the parser
                 // drains its parameter list into a λ-nest) is specialized HERE
-                // just like a class-constrained def. Its recovered λ-parameter
+                // just like a class-constrained decl. Its recovered λ-parameter
                 // types (`fn_param_tys`) carry type variables lowering cannot
                 // substitute, so a body that dispatches on a parameter's shape
                 // (`a ! i` → the constrained accessor `(!)`) died in the typeclass
@@ -2977,7 +2977,7 @@ impl<'a> Lowerer<'a> {
                 // form below would answer the body with "`error` expects a
                 // String message, got Double" (a valid H2010 program rejected).
                 if name == "error"
-                    && !self.defs.contains_key(name)
+                    && !self.decls.contains_key(name)
                     && !self.value_locals.iter().any(|s| s.contains_key(name))
                     && !self.fragment_captures.iter().any(|(n, _)| n == name)
                 {
@@ -2987,7 +2987,7 @@ impl<'a> Lowerer<'a> {
                 // `fold`, `filter`, `list`, `insert`, `lookup`, `member`,
                 // `empty_map`, `empty_set`): a reserved name dispatched by
                 // `ValueCallBuiltin`. Checked before the record/sum/newtype/
-                // method/user-def resolution so a collection op can never be
+                // method/user-decl resolution so a collection op can never be
                 // shadowed by a definition of the same name.
                 if let Some(op) = self.value_builtin(name, call_args.len()) {
                     let mut arg_regs = Vec::with_capacity(call_args.len());
@@ -3253,7 +3253,7 @@ impl<'a> Lowerer<'a> {
                 // bound to the argument's registers — β-substitution at compile
                 // time, zero runtime dispatch. User definitions shadow class
                 // methods (a user `eq`/`lt` is a plain function), so this only
-                // fires when no user def of that name exists. Constructor
+                // fires when no user decl of that name exists. Constructor
                 // classes (`Functor f`) resolve by the class-var-applied
                 // argument's constructor head (`App("List", ..)` → `List`).
                 // Typeclass method call: the argument's static type selects the
@@ -3261,11 +3261,11 @@ impl<'a> Lowerer<'a> {
                 // bound to the argument's registers — β-substitution at compile
                 // time, zero runtime dispatch. User definitions shadow class
                 // methods (a user `eq`/`lt` is a plain function), so this only
-                // fires when no user def of that name exists. Three resolution
+                // fires when no user decl of that name exists. Three resolution
                 // modes: result-directed (`pure`/`return`/`mempty`), arity-0
                 // (`Monoid mappend`, `Show show`), and constructor classes
                 // (`Functor f`, by the class-var-applied argument).
-                if !self.method_shadowed_by_def(name, call_args) {
+                if !self.method_shadowed_by_decl(name, call_args) {
                     if let Some(class_name) = self.env.class_of_method(name) {
                         let class_info = self.env.typeclasses.get(&class_name).cloned().unwrap();
                         let class_var = class_info.var.clone();
@@ -4141,7 +4141,7 @@ impl<'a> Lowerer<'a> {
                 match &callee_ty {
                     ValueTy::Thunk(_, _) => {
                         let (arg_tys, ret_tys) = flatten_value_thunk(&callee_ty);
-                        // A def's SCHEME is the declaration a call site needs:
+                        // A decl's SCHEME is the declaration a call site needs:
                         // unifying its result with the caller's expected type
                         // and applying the substitution to its parameters is
                         // what makes `a -> a` pin BOTH (`f x = x; g y = f y`),
@@ -4267,7 +4267,7 @@ impl<'a> Lowerer<'a> {
             Expr::ApplyExpr { callee, args, span } => {
                 // Re-associate a name-based curried chain into a single Apply so
                 // the name-dispatched arms below (collection ops, constructors,
-                // FFI, user defs, IO primitives) see the full argument list.
+                // FFI, user decls, IO primitives) see the full argument list.
                 if let Some((name, mut all_args)) = uncurry_apply_chain(callee) {
                     all_args.extend(args.iter().cloned());
                     let apply = Expr::Apply {
@@ -4559,7 +4559,7 @@ impl<'a> Lowerer<'a> {
                 self.note_container(&ret);
                 Ok((dst, ret))
             }
-            Expr::Let { defs, body, span } => {
+            Expr::Let { decls, body, span } => {
                 // A bang binding forces its right-hand side AT the binding
                 // point, so the RHS must be a value distinct from the binding
                 // itself: `let !x = x` has nothing to force (the RHS is the
@@ -4567,7 +4567,7 @@ impl<'a> Lowerer<'a> {
                 // name. Reject it with a bang-specific diagnostic instead of a
                 // confusing "unknown `x`" (complete) or "recursive value
                 // definition" (strict) error.
-                if let Some(d) = defs
+                if let Some(d) = decls
                     .iter()
                     .find(|d| d.is_bang() && bang_binding_refers_to_itself(d))
                 {
@@ -4590,18 +4590,18 @@ impl<'a> Lowerer<'a> {
                 // A local FUNCTION binding (`g y = e`, which the currying pass
                 // spells `g = \y -> e`) is not bound here at all: it is applied by
                 // name and has no standalone scheme, so lowering installs it from
-                // the def table. Sibling bindings are mutually visible, so a
+                // the decl table. Sibling bindings are mutually visible, so a
                 // function's body may reference a sibling VALUE binding and vice
                 // versa; installing the whole group keeps that resolution working
                 // inside the nested fragment compiles.
-                let saved = self.defs.clone();
+                let saved = self.decls.clone();
                 let mut bound = HashSet::new();
-                for d in defs {
+                for d in decls {
                     bound.insert(d.name().to_string());
-                    self.defs.insert(d.name().to_string(), d.clone());
+                    self.decls.insert(d.name().to_string(), d.clone());
                 }
                 let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
-                for d in defs.iter().filter(|d| !is_local_function(d)) {
+                for d in decls.iter().filter(|d| !is_local_function(d)) {
                     // A thunk's fragment starts with an EMPTY frame, so every
                     // enclosing binding its body mentions must be CAPTURED —
                     // including this fragment's own parameters (`\s -> let p = …
@@ -4650,7 +4650,7 @@ impl<'a> Lowerer<'a> {
                 self.value_locals.push(scope);
                 let res = self.lower_value_expected(body, expected);
                 self.value_locals.pop();
-                self.defs = saved;
+                self.decls = saved;
                 res
             }
             Expr::ActorParam {
@@ -4773,7 +4773,7 @@ impl<'a> Lowerer<'a> {
             // lexer rule): the definition-site arms in the `Apply` lowering
             // place it first, so it is unconditional here too (see
             // `ir::VALUE_FAULT_PRIMITIVE`).
-            || (name == "error" && !self.defs.contains_key(name))
+            || (name == "error" && !self.decls.contains_key(name))
             || name == crate::ir::VALUE_FAULT_PRIMITIVE
     }
 
@@ -5297,15 +5297,15 @@ impl<'a> Lowerer<'a> {
     /// something around a partial method (`h = f . fmap g`) is an ordinary
     /// closure and keeps the runtime path.
     fn under_applied_method_body(&self, name: &str) -> Option<(Vec<Expr>, usize)> {
-        let def @ Def::Eval { .. } = self.defs.get(name)? else {
+        let decl @ Decl::Eval { .. } = self.decls.get(name)? else {
             return None;
         };
         // Arity 0 only: a binding with parameters (`h x = …`) is a function
         // value, not a partial method application.
-        if def.arity() != 0 {
+        if decl.arity() != 0 {
             return None;
         }
-        let body = def.body();
+        let body = decl.body();
         let Expr::Apply {
             name: callee, args, ..
         } = body
@@ -5329,7 +5329,7 @@ impl<'a> Lowerer<'a> {
     /// The method name [`Self::under_applied_method_body`] found, when the
     /// binding qualifies.
     fn under_applied_method_name(&self, name: &str) -> Option<String> {
-        let Def::Eval { body, .. } = self.defs.get(name)? else {
+        let Decl::Eval { body, .. } = self.decls.get(name)? else {
             return None;
         };
         match body {
@@ -5373,10 +5373,10 @@ impl<'a> Lowerer<'a> {
         let env = self.env;
         // The definition IS the record: no separate `ConstrainedDef` copy exists
         // any more, so body and parameters come from the AST on demand.
-        if !env.constrained_defs.contains_key(name) {
+        if !env.constrained_sigs.contains_key(name) {
             return None;
         }
-        let def = self.defs.get(name)?.clone();
+        let decl = self.decls.get(name)?.clone();
         // A value binding named like the definition shadows it: a λ-parameter
         // or a fragment capture (`\ listArray -> listArray 1.0`).
         if self.value_locals.iter().any(|s| s.contains_key(name))
@@ -5402,19 +5402,19 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        Some(self.lower_constrained_apply(name, &def, call_args, expected, span))
+        Some(self.lower_constrained_apply(name, &decl, call_args, expected, span))
     }
 
     /// Whether `name` is shadowed by a DEFINITION at this call site, i.e. the
     /// call must NOT be a class-method dispatch.
     ///
-    /// Mirrors inference's `method_shadowed_by_def`: a plain user definition
+    /// Mirrors inference's `method_shadowed_by_decl`: a plain user definition
     /// shadows a method outright; a class-CONSTRAINED definition sharing its
     /// name with a method (a DUAL name — none exists in the prelude today)
     /// routes by the FIRST argument's static type — an argument that solves the
     /// method's class variable goes to the method, everything else to the
     /// definition.
-    fn method_shadowed_by_def(&mut self, name: &str, args: &[Expr]) -> bool {
+    fn method_shadowed_by_decl(&mut self, name: &str, args: &[Expr]) -> bool {
         // Lowering sees fragment captures; inference never does, so the
         // asymmetry is intentional and safe: captures only exist in lowering.
         if self.value_locals.iter().any(|s| s.contains_key(name))
@@ -5422,8 +5422,8 @@ impl<'a> Lowerer<'a> {
         {
             return true;
         }
-        let constrained = self.env.constrained_defs.contains_key(name);
-        if !constrained && !self.defs.contains_key(name) {
+        let constrained = self.env.constrained_sigs.contains_key(name);
+        if !constrained && !self.decls.contains_key(name) {
             return false;
         }
         if constrained && self.env.class_of_method(name).is_some() {
@@ -5486,7 +5486,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply(
         &mut self,
         name: &str,
-        def: &crate::ast::Def,
+        decl: &crate::ast::Decl,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
@@ -5497,14 +5497,14 @@ impl<'a> Lowerer<'a> {
         // ordinary binding), and the registry is keyed by NAME while the AST
         // node is the user's — which carries no signature of its own. Reading
         // the signature off the node panicked here for exactly that program.
-        let sig = def
+        let sig = decl
             .sig()
-            .or_else(|| self.env.constrained_defs.get(name))
+            .or_else(|| self.env.constrained_sigs.get(name))
             .expect("a constrained definition carries a signature in the registry");
         let (arg_tes, _ret_te) = crate::types::infer::sig_func_parts(sig);
         // The parameters and the list they are peeled from come from the AST:
-        // `Def::Eval` already carries them as its body's leading λ-nest.
-        let (def_params, unpeeled_body) = crate::types::infer::effective_def_params(def);
+        // `Decl::Eval` already carries them as its body's leading λ-nest.
+        let (decl_params, unpeeled_body) = crate::types::infer::effective_decl_params(decl);
         // A definition that binds FEWER λs than its signature has arguments is a
         // POINT-FREE definition (Haskell 2010 §4.4.3.1: `n = negate` at
         // `n :: Num a => a -> a`), so its body IS the remaining function and the
@@ -5513,30 +5513,31 @@ impl<'a> Lowerer<'a> {
         // path, which already lowers a bare method reference at a signature's
         // parameter type. Expanding the body in place (what the arity rejection
         // used to force) is what made every such definition a compile error.
-        if def_params.is_empty() && !arg_tes.is_empty() {
+        if decl_params.is_empty() && !arg_tes.is_empty() {
             let applied = Expr::ApplyExpr {
                 callee: Box::new(unpeeled_body.clone()),
                 args: call_args.to_vec(),
                 span,
             };
-            let res = self.lower_constrained_body(name, def.where_defs(), &applied, expected, span);
+            let res =
+                self.lower_constrained_body(name, decl.where_decls(), &applied, expected, span);
             return res;
         }
-        if arg_tes.len() != def_params.len() {
+        if arg_tes.len() != decl_params.len() {
             return Err(CompileError::Type {
                 msg: format!(
                     "signature of `{name}` declares {} argument(s), but the definition binds {}",
                     arg_tes.len(),
-                    def_params.len()
+                    decl_params.len()
                 ),
                 span,
             });
         }
-        if call_args.len() > def_params.len() {
+        if call_args.len() > decl_params.len() {
             return Err(CompileError::Type {
                 msg: format!(
                     "`{name}` expects {} argument(s), got {}",
-                    def_params.len(),
+                    decl_params.len(),
                     call_args.len()
                 ),
                 span,
@@ -5548,7 +5549,7 @@ impl<'a> Lowerer<'a> {
         // the BODY is lowered (see [`Self::lower_constrained_body`]), not here:
         // the call's arguments are ordinary expressions and may legitimately
         // contain another use of the same definition.
-        self.lower_constrained_apply_inner(name, def, call_args, expected, span)
+        self.lower_constrained_apply_inner(name, decl, call_args, expected, span)
     }
 
     /// Lower a constrained definition's body under the recursion guard.
@@ -5562,7 +5563,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_body(
         &mut self,
         name: &str,
-        where_defs: &[Def],
+        where_decls: &[Decl],
         body: &Expr,
         expected: Option<&ValueTy>,
         span: Span,
@@ -5574,7 +5575,7 @@ impl<'a> Lowerer<'a> {
             });
         }
         self.constrained_lifting.insert(name.to_string());
-        let result = self.lower_with_where_defs(where_defs, body, expected);
+        let result = self.lower_with_where_defs(where_decls, body, expected);
         self.constrained_lifting.remove(name);
         result
     }
@@ -5584,7 +5585,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply_inner(
         &mut self,
         name: &str,
-        def: &crate::ast::Def,
+        decl: &crate::ast::Decl,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
@@ -5594,14 +5595,14 @@ impl<'a> Lowerer<'a> {
         // definition may SHADOW the Prelude's constrained one and carries no
         // signature of its own: `gcd a b = (99 :: Integer)` is legal (H2010
         // Prelude §6.4.2 makes `gcd` an ordinary binding) and used to panic here.
-        let sig = def
+        let sig = decl
             .sig()
-            .or_else(|| env.constrained_defs.get(name))
+            .or_else(|| env.constrained_sigs.get(name))
             .expect("a constrained definition carries a signature in the registry");
         let (arg_tes, ret_te) = crate::types::infer::sig_func_parts(sig);
         // The definition's parameters, peeled from its body's leading λ-nest on
-        // demand (there is no stored copy — see `TypeEnv::constrained_defs`).
-        let (def_params, unpeeled_body) = crate::types::infer::effective_def_params(def);
+        // demand (there is no stored copy — see `TypeEnv::constrained_sigs`).
+        let (decl_params, unpeeled_body) = crate::types::infer::effective_decl_params(decl);
         // Pass 1: lower the arguments and solve the signature's type variables
         // from their static types.
         //
@@ -5690,7 +5691,7 @@ impl<'a> Lowerer<'a> {
         crate::types::infer::discharge_def_constraints(
             env,
             name,
-            def.sig()
+            decl.sig()
                 .expect("a constrained definition carries a signature"),
             &bindings,
             span,
@@ -5706,13 +5707,13 @@ impl<'a> Lowerer<'a> {
         let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         for (i, (r, t)) in lowered.iter().enumerate() {
-            scope.insert(def_params[i].name.clone(), (*r, t.clone()));
+            scope.insert(decl_params[i].name.clone(), (*r, t.clone()));
             ctor_scope.insert(
-                def_params[i].name.clone(),
+                decl_params[i].name.clone(),
                 self.static_scrutinee_ctor(&call_args[i]),
             );
         }
-        if call_args.len() < def_params.len() {
+        if call_args.len() < decl_params.len() {
             // Partial application: the remaining λ-parameters stay a function
             // value. The applied arguments are captured by value (they are in
             // scope as locals), and the remaining parameters are typed from the
@@ -5729,14 +5730,14 @@ impl<'a> Lowerer<'a> {
             self.value_locals.push(scope);
             self.value_local_ctors.push(ctor_scope);
             let remaining = Expr::Lambda {
-                params: def_params[call_args.len()..].to_vec(),
+                params: decl_params[call_args.len()..].to_vec(),
                 body: Box::new(unpeeled_body.clone()),
                 span,
             };
             let saved_pending = self.pending_param_tys.take();
             self.pending_param_tys = Some(remaining_tys);
             let res =
-                self.lower_constrained_body(name, def.where_defs(), &remaining, expected, span);
+                self.lower_constrained_body(name, decl.where_decls(), &remaining, expected, span);
             self.pending_param_tys = saved_pending;
             self.value_locals.pop();
             self.value_local_ctors.pop();
@@ -5751,7 +5752,7 @@ impl<'a> Lowerer<'a> {
         self.value_local_ctors.push(ctor_scope);
         let res = self.lower_constrained_body(
             name,
-            def.where_defs(),
+            decl.where_decls(),
             &unpeeled_body,
             Some(&body_expected),
             span,
@@ -5782,16 +5783,16 @@ impl<'a> Lowerer<'a> {
     /// Returns `None` (falling through to the ordinary application paths)
     /// unless the callee is exactly such a definition:
     ///
-    /// - a value def in [`Self::defs`] that is NOT class-constrained (those
+    /// - a value decl in [`Self::decls`] that is NOT class-constrained (those
     ///   belong to [`Self::lower_constrained_apply_site`]) and carries no `::`
     ///   annotation;
     /// - an empty-parameter λ-nest whose recovered λ-parameter list holds at
-    ///   least one non-`Double` type (a fully-`Double` def like `add a b = a + b`
+    ///   least one non-`Double` type (a fully-`Double` decl like `add a b = a + b`
     ///   keeps the ordinary eager path — nothing needs a concrete type) and
     ///   lines up with the λ-nest's depth;
     /// - and not a recursive definition: `take n xs = …`/`zipWith` must keep
     ///   their eager shared-cell path, because specializing a recursive body
-    ///   would expand forever at compile time. A recursing DEFERRED def
+    ///   would expand forever at compile time. A recursing DEFERRED decl
     ///   (whose body also dispatches on a class method) is reported as a
     ///   compile error instead; the non-class recursion keeps its eager path.
     ///
@@ -5808,23 +5809,23 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Option<Result<(usize, ValueTy), CompileError>> {
         let env = self.env;
-        // Class-constrained defs are specialized by the constrained site (which
-        // runs first in the `Apply` arm); a def sharing a name with a method or
+        // Class-constrained decls are specialized by the constrained site (which
+        // runs first in the `Apply` arm); a decl sharing a name with a method or
         // runtime primitive there must never reach this site twice.
-        if env.constrained_defs.contains_key(name) {
+        if env.constrained_sigs.contains_key(name) {
             return None;
         }
-        let def = self.defs.get(name)?.clone();
-        let Def::Eval {
+        let decl = self.decls.get(name)?.clone();
+        let Decl::Eval {
             body,
-            where_defs: _,
+            where_decls: _,
             sig,
             ..
-        } = &def
+        } = &decl
         else {
             return None;
         };
-        // "Signature-less multi-parameter def": `at a i = …` parses to
+        // "Signature-less multi-parameter decl": `at a i = …` parses to
         // `at = \a -> \i -> …` (Haskell 2010 §4.4.3.1), carries no `::`
         // annotation, and has more than one parameter for a call site to
         // specialize. A SINGLE-parameter definition is ordinary first-class
@@ -5833,11 +5834,11 @@ impl<'a> Lowerer<'a> {
         if sig.is_some() || !matches!(body, Expr::Lambda { .. }) {
             return None;
         }
-        if def.arity() < 1 || crate::reduce::has_bang_param(&def) {
+        if decl.arity() < 1 || crate::reduce::has_bang_param(&decl) {
             return None;
         }
         let param_tys = self.fn_param_tys.get(name).cloned()?;
-        // The recovered λ-parameter list must line up with the def's λ-nest
+        // The recovered λ-parameter list must line up with the decl's λ-nest
         // depth; a shape the currying pass did not normalize falls through to
         // the ordinary application paths instead of mis-aligning parameters
         // against the wrong body lambdas.
@@ -5846,13 +5847,13 @@ impl<'a> Lowerer<'a> {
         }
         // At least one non-`Double` recovered λ-parameter: a type the eager
         // path cannot dispatch on with lowering's missing substitution. A
-        // fully-`Double` def (`add a b = a + b`) has nothing to substitute and
+        // fully-`Double` decl (`add a b = a + b`) has nothing to substitute and
         // stays on the eager path.
         if param_tys.is_empty() || param_tys.iter().all(|t| matches!(t, ValueTy::Double)) {
             return None;
         }
-        // Recursion safety: a recursive signature-less curried def's body calls
-        // the same def, which would specialize forever (its cycle only resolves
+        // Recursion safety: a recursive signature-less curried decl's body calls
+        // the same decl, which would specialize forever (its cycle only resolves
         // at runtime through the shared-cell closure path). Keep those on the
         // eager anchor path.
         if self.recursive_locals.contains(name) {
@@ -5891,9 +5892,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        // `param_tys` and `def` are owned clones, so the `&mut self` call below
+        // `param_tys` and `decl` are owned clones, so the `&mut self` call below
         // is unencumbered by the guard's borrows.
-        Some(self.lower_signature_less_apply(name, &def, call_args, &param_tys, expected, span))
+        Some(self.lower_signature_less_apply(name, &decl, call_args, &param_tys, expected, span))
     }
 
     /// The body of [`Self::lower_signature_less_apply_site`]: bind the applied
@@ -5901,26 +5902,26 @@ impl<'a> Lowerer<'a> {
     fn lower_signature_less_apply(
         &mut self,
         name: &str,
-        def: &Def,
+        decl: &Decl,
         call_args: &[Expr],
         param_tys: &[ValueTy],
         expected: Option<&ValueTy>,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        let Def::Eval {
-            body: def_body,
-            where_defs,
+        let Decl::Eval {
+            body: decl_body,
+            where_decls,
             ..
-        } = def
+        } = decl
         else {
-            unreachable!("the site only fires for `Def::Eval`");
+            unreachable!("the site only fires for `Decl::Eval`");
         };
         // Recover the formal parameters from the λ-nest
         // (`\a -> \i -> a ! i` → params `[a, i]`, body `a ! i`): `arity` is the
-        // number of recovered λ-parameter types, so exactly the def's head
+        // number of recovered λ-parameter types, so exactly the decl's head
         // lambdas are peeled off.
         let (params, uncurried_body) =
-            crate::types::ty::split_curried_params(param_tys.len(), &[], def_body);
+            crate::types::ty::split_curried_params(param_tys.len(), &[], decl_body);
         if call_args.len() > params.len() {
             return Err(CompileError::Type {
                 msg: format!(
@@ -5935,7 +5936,7 @@ impl<'a> Lowerer<'a> {
         // callee's SCHEME (`a -> a` pins both sides of one bind), which is the
         // same rule the ordinary application path applies. The structural
         // fallback runs only when no scheme of this arity exists.
-        let result_tys = self.def_result_tys.get(name).cloned().unwrap_or_default();
+        let result_tys = self.decl_result_tys.get(name).cloned().unwrap_or_default();
         let (arg_tys, _) = match self.scheme_pinned_params(name, param_tys.len(), expected, span) {
             Some(params) => (params, result_tys),
             None => pin_ret_head_types(param_tys, &result_tys, expected),
@@ -5981,7 +5982,7 @@ impl<'a> Lowerer<'a> {
             // call's value, compiled here with the parameters bound to the
             // argument registers — compile-time β-substitution, one
             // specialization per call site.
-            self.lower_with_where_defs(where_defs, &uncurried_body, expected)
+            self.lower_with_where_defs(where_decls, &uncurried_body, expected)
         };
         self.value_locals.pop();
         self.value_local_ctors.pop();
@@ -6007,13 +6008,13 @@ impl<'a> Lowerer<'a> {
     /// λ-nest the CURRYING pass produced — `f x y = …`, arity ≥ 2 — has
     /// per-call-site parameter shapes to recover.
     fn is_deferred_sigless_def(&self, name: &str) -> bool {
-        if self.env.constrained_defs.contains_key(name) {
+        if self.env.constrained_sigs.contains_key(name) {
             return false;
         }
-        let Some(Def::Eval { body, sig, .. }) = self.defs.get(name) else {
+        let Some(Decl::Eval { body, sig, .. }) = self.decls.get(name) else {
             return false;
         };
-        if sig.is_some() || !matches!(body, Expr::Lambda { .. }) || self.defs[name].arity() < 2 {
+        if sig.is_some() || !matches!(body, Expr::Lambda { .. }) || self.decls[name].arity() < 2 {
             return false;
         }
         let Some(param_tys) = self.fn_param_tys.get(name) else {
@@ -6042,19 +6043,19 @@ impl<'a> Lowerer<'a> {
     /// restoring the previous definition map afterwards.
     fn lower_with_where_defs(
         &mut self,
-        where_defs: &[Def],
+        where_decls: &[Decl],
         e: &Expr,
         expected: Option<&ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
-        if where_defs.is_empty() {
+        if where_decls.is_empty() {
             return self.lower_value_expected(e, expected);
         }
-        let saved = self.defs.clone();
-        for d in where_defs {
-            self.defs.insert(d.name().to_string(), d.clone());
+        let saved = self.decls.clone();
+        for d in where_decls {
+            self.decls.insert(d.name().to_string(), d.clone());
         }
         let res = self.lower_value_expected(e, expected);
-        self.defs = saved;
+        self.decls = saved;
         res
     }
 
@@ -6106,7 +6107,7 @@ impl<'a> Lowerer<'a> {
                 };
                 is_concrete_ty(&e)
             });
-        if self.env.constrained_defs.contains_key(name)
+        if self.env.constrained_sigs.contains_key(name)
             && !position_solves
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
@@ -6122,17 +6123,17 @@ impl<'a> Lowerer<'a> {
         // same way a call site does. Only a NULLARY definition reaches this
         // (a reference carries no arguments, so a definition with parameters is
         // a partial application and keeps its function value).
-        if self.env.constrained_defs.contains_key(name) && position_solves {
+        if self.env.constrained_sigs.contains_key(name) && position_solves {
             // A NULLARY constrained definition has no parameter λ at all.
             let nullary = self
-                .defs
+                .decls
                 .get(name)
-                .map(|d: &crate::ast::Def| {
-                    crate::types::infer::effective_def_params(d).0.is_empty()
+                .map(|d: &crate::ast::Decl| {
+                    crate::types::infer::effective_decl_params(d).0.is_empty()
                 })
                 .unwrap_or(false);
             if nullary {
-                if let Some(def) = self.defs.get(name).cloned() {
+                if let Some(decl) = self.decls.get(name).cloned() {
                     if self.value_locals.iter().all(|s| !s.contains_key(name)) {
                         // Inference's decision for THIS reference wins: it is the
                         // one judgement about the program (`h + 2.5` → `Double`),
@@ -6145,13 +6146,13 @@ impl<'a> Lowerer<'a> {
                             .map(|(_, ty)| ty.clone());
                         let exp = inferred.as_ref().or(expected);
                         let (r, ty) =
-                            self.lower_constrained_apply_inner(name, &def, &[], exp, span)?;
+                            self.lower_constrained_apply_inner(name, &decl, &[], exp, span)?;
                         return Ok((r, ty));
                     }
                 }
             }
         }
-        // A DEFERRED signature-less curried def has no standalone value either:
+        // A DEFERRED signature-less curried decl has no standalone value either:
         // its body dispatches on a parameter's shape at a call site (`a ! i`
         // lowers to the constrained accessor `(!)`), so a bare
         // reference (`f = at`) would lower the absent body against an unsolved
@@ -6159,7 +6160,7 @@ impl<'a> Lowerer<'a> {
         // the constrained guard reports instead. A value local or fragment
         // capture of the same name shadows the definition.
         //
-        // EXCEPT in complete mode, where a recursive def lives in a shared cell
+        // EXCEPT in complete mode, where a recursive decl lives in a shared cell
         // (the STG model): the cell's closure is compiled once from the body, so
         // the reference resolves there and needs no specialization.
         let anchored_cycle = self.policy.allow_cycles && self.recursive_locals.contains(name);
@@ -6181,7 +6182,7 @@ impl<'a> Lowerer<'a> {
         // `\ arr -> …` that names its handle `arr` must not resolve to the
         // `Arrow` class's `arr`).
         let captured = self.fragment_captures.iter().any(|(n, _)| n == name);
-        if !self.defs.contains_key(name)
+        if !self.decls.contains_key(name)
             && !captured
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
@@ -7460,7 +7461,7 @@ impl<'a> Lowerer<'a> {
         // already implemented). A USER definition of the same name wins: it is a
         // real binding, so it is handled below. (`%` is not here: it was removed
         // in `218a981` — Haskell 2010 has no `(%)` in the Prelude.)
-        if matches!(name, "+" | "-" | "*" | "/") && !self.defs.contains_key(name) {
+        if matches!(name, "+" | "-" | "*" | "/") && !self.decls.contains_key(name) {
             return self.lower_operator_value(name, span);
         }
         // Bare zero-argument collection constructors: `list`, `empty_map`,
@@ -7612,20 +7613,20 @@ impl<'a> Lowerer<'a> {
             }
             return self.lower_value(&lam);
         }
-        let def = self
-            .defs
+        let decl = self
+            .decls
             .get(name)
             .cloned()
             .ok_or_else(|| CompileError::Type {
                 msg: format!("unknown `{name}` in value lowering"),
                 span,
             })?;
-        match def {
-            Def::Eval { body, bang, .. } if def.arity() == 0 => {
+        match decl {
+            Decl::Eval { body, bang, .. } if decl.arity() == 0 => {
                 // Complete mode: a RECURSIVE local definition (`fibs = cons …
                 // fibs …`) is a self-referential THUNK in a shared cell (the
                 // STG model) — the same shared-cell mechanism as Anchor
-                // closures. Detected by the def participating in a reference
+                // closures. Detected by the decl participating in a reference
                 // cycle (self- OR mutual-recursion: `a = a`, `a = b; b = a`);
                 // the recursion resolves through the cell, not inline.
                 if self.policy.allow_cycles && self.recursive_locals.contains(name) {
@@ -7710,12 +7711,12 @@ impl<'a> Lowerer<'a> {
                     other => other,
                 }
             }
-            Def::Eval { span, .. } => {
+            Decl::Eval { span, .. } => {
                 let dspan = span;
                 // The head λ-nest of the body IS the parameter list (Haskell
                 // 2010 §4.4.3.1), so one split yields the parameters the
                 // fragment binds and the body it lowers.
-                let (def_params, body) = crate::types::infer::effective_def_params(&def);
+                let (decl_params, body) = crate::types::infer::effective_decl_params(&decl);
                 // A bare reference to a user definition with λ-parameters in
                 // value position is a first-class function value: compile its
                 // body into a real FragmentIr and capture free variables by
@@ -7726,7 +7727,7 @@ impl<'a> Lowerer<'a> {
                 // just like lambdas.
                 //
                 // Complete mode uses the STG model for mutual recursion
-                // (`even`/`odd`): each top-level Anchor def's closure is
+                // (`even`/`odd`): each top-level Anchor decl's closure is
                 // compiled EXACTLY ONCE (memoized in `anchor_closures`) and
                 // stored in a SHARED cell; references capture the cell, not a
                 // recompiled closure, so the recursion never re-enters this
@@ -7744,7 +7745,7 @@ impl<'a> Lowerer<'a> {
                 // would make it look like a free variable of that fragment
                 // (`unknown \`y\``).
                 let param_names: HashSet<String> =
-                    def_params.iter().map(|p| p.name.clone()).collect();
+                    decl_params.iter().map(|p| p.name.clone()).collect();
                 let free = self.free_vars(&body, &param_names);
                 // A definition carries its λ-parameter types in its scheme
                 // (rebuilt into `fn_param_tys`); the scalar default is only
@@ -7755,12 +7756,12 @@ impl<'a> Lowerer<'a> {
                 let param_tys: Vec<ValueTy> = self
                     .fn_param_tys
                     .get(name)
-                    .filter(|tys| tys.len() == def_params.len())
+                    .filter(|tys| tys.len() == decl_params.len())
                     .cloned()
-                    .unwrap_or_else(|| vec![ValueTy::Double; def_params.len()]);
+                    .unwrap_or_else(|| vec![ValueTy::Double; decl_params.len()]);
                 let declared_result = self.declared_result_leaf(name);
                 let (fragment_id, ret_ty) = self.lower_fragment(
-                    &def_params,
+                    &decl_params,
                     &body,
                     &free,
                     &self.capture_tys(&free),
@@ -7791,7 +7792,7 @@ impl<'a> Lowerer<'a> {
                 // converts from `Integer`; advertising a DECLARED one is what
                 // makes `f 2` at `Integer -> Integer` an `Integer` constant in
                 // the fragment slot instead of a `Double` one.
-                let arg_tys = self.closure_param_tys(name, def_params.len());
+                let arg_tys = self.closure_param_tys(name, decl_params.len());
                 Ok((dst, ValueTy::Thunk(arg_tys, vec![ret_ty])))
             }
             _ => Err(CompileError::Type {
@@ -7827,7 +7828,7 @@ impl<'a> Lowerer<'a> {
     /// exact conversion rather than being converted against a guess.
     ///
     /// `None` also means "no scheme of this arity", so a local/closure value whose
-    /// signature lowering synthesized is never pinned by a def's scheme.
+    /// signature lowering synthesized is never pinned by a decl's scheme.
     fn scheme_pinned_params(
         &self,
         name: &str,
@@ -7837,7 +7838,7 @@ impl<'a> Lowerer<'a> {
     ) -> Option<Vec<ValueTy>> {
         let exp = expected.filter(|e| is_concrete_ty(e))?;
         let param_tys = self.fn_param_tys.get(name).filter(|t| t.len() == arity)?;
-        let ret = self.def_result_tys.get(name)?.first()?;
+        let ret = self.decl_result_tys.get(name)?.first()?;
         let mut subst = Subst::default();
         unify_value(ret, exp, &mut subst, span).ok()?;
         Some(param_tys.iter().map(|t| subst.resolve_value(t)).collect())
@@ -7874,7 +7875,7 @@ impl<'a> Lowerer<'a> {
     /// a bare `x = 2` (whose inferred type is a default) stays on the `Int`
     /// track, exactly as before.
     fn declared_binding_ty(&self, name: &str) -> Option<ValueTy> {
-        let sig = self.defs.get(name)?.sig()?;
+        let sig = self.decls.get(name)?.sig()?;
         if !crate::types::infer::sig_func_parts(sig).0.is_empty() {
             return None;
         }
@@ -7898,7 +7899,7 @@ impl<'a> Lowerer<'a> {
     /// Only the written `::` counts — a defaulted result type is not a
     /// declaration.
     fn declared_result_leaf(&self, name: &str) -> Option<ValueTy> {
-        let sig = self.defs.get(name)?.sig()?;
+        let sig = self.decls.get(name)?.sig()?;
         let (_, ret) = crate::types::infer::sig_func_parts(sig);
         numeric_leaf_of(ret, self.env)
     }
@@ -7933,7 +7934,7 @@ impl<'a> Lowerer<'a> {
                 if let Some((_, ty)) = self.fragment_captures.iter().find(|(f, _)| f == n) {
                     return ty.clone();
                 }
-                // A shared-cell def (named function or self-recursive local)
+                // A shared-cell decl (named function or self-recursive local)
                 // captured by value: its static RESULT type from inference
                 // (`fibs` : List, so `tail fibs` inside fibs' own body resolves).
                 if let Some(ty) = self.shared_cell_result_tys.get(n) {
@@ -7953,7 +7954,7 @@ impl<'a> Lowerer<'a> {
             // `error` is lowered directly (a fault instruction), so it is a
             // compile-time primitive like the collection ops and must never be
             // captured as a free variable — unless a user definition shadows it.
-            || (name == "error" && !self.defs.contains_key(name))
+            || (name == "error" && !self.decls.contains_key(name))
             // `__fault`, `__ratio_percent` and `__gcd` are the PRELUDE's
             // internal reserved spellings, lowered directly to instructions
             // unconditionally (see `ir::VALUE_FAULT_PRIMITIVE`,
@@ -7969,11 +7970,11 @@ impl<'a> Lowerer<'a> {
             || self.env.builtin_sigs.contains_key(name)
             // A class-constrained definition (`listArray`, `newArray`, …) is
             // specialized per CALL SITE at lowering, exactly like an inlined
-            // top-level def: it has no standalone value, so it must never be
+            // top-level decl: it has no standalone value, so it must never be
             // captured as one. Without this a `do`-block continuation lambda
             // captured `writeArray`/`modifyArray` as closures and the
             // specialized application was then shadowed by the capture.
-            || self.env.constrained_defs.contains_key(name)
+            || self.env.constrained_sigs.contains_key(name)
     }
 
     /// Record a name that appears in callee position of an application as a
@@ -8006,12 +8007,12 @@ impl<'a> Lowerer<'a> {
         }
         // A class-constrained definition is specialized per CALL SITE at
         // lowering: it has no standalone value, so it is never a capture —
-        // not even in complete mode (where ordinary defs are captured as
+        // not even in complete mode (where ordinary decls are captured as
         // shared self-cells for recursion).
-        if self.env.constrained_defs.contains_key(name) {
+        if self.env.constrained_sigs.contains_key(name) {
             return;
         }
-        if self.defs.contains_key(name) {
+        if self.decls.contains_key(name) {
             if self.policy.allow_cycles {
                 out.push(name.to_string());
             }
@@ -8047,7 +8048,7 @@ impl<'a> Lowerer<'a> {
                 // A name bound by an ENCLOSING value scope (a λ-parameter of the
                 // definition being compiled, or a capture of the fragment we are
                 // already inside) is a runtime value HERE, whatever it may also
-                // mean globally: a def named `arr`/`show`/`index` must still be
+                // mean globally: a decl named `arr`/`show`/`index` must still be
                 // captured. This must be checked BEFORE the
                 // `resolves_at_lowering` suppression — a parameter named `arr`
                 // would otherwise be dropped as "the `Arrow` class method" and
@@ -8061,13 +8062,13 @@ impl<'a> Lowerer<'a> {
                     }
                     return;
                 }
-                // Top-level value defs are inlined at each use site (see
+                // Top-level value decls are inlined at each use site (see
                 // `lower_value_ref_inner`), so they are never captured. A name
                 // that resolves at lowering (a builtin, constructor, typeclass
                 // method or builtin signature) is not a runtime value either.
                 if !bound.contains(name)
                     && !self.resolves_at_lowering(name)
-                    && (self.policy.allow_cycles || !self.defs.contains_key(name))
+                    && (self.policy.allow_cycles || !self.decls.contains_key(name))
                     && seen.insert(name.clone())
                 {
                     out.push(name.clone());
@@ -8119,28 +8120,28 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            Expr::Let { defs, body, .. } => {
+            Expr::Let { decls, body, .. } => {
                 // Inner `let` bindings shadow outer names inside the body, and
                 // each binding's own parameters (a local FUNCTION `g y = e`, or
                 // the λ-nest the currying pass leaves for it) shadow inside that
-                // binding's body. The def bodies may still reference outer frees.
+                // binding's body. The decl bodies may still reference outer frees.
                 let mut inner = bound.clone();
-                for d in defs {
+                for d in decls {
                     inner.insert(d.name().to_string());
                 }
-                for d in defs {
+                for d in decls {
                     // A binding's own body sees its own parameters — the body's
                     // leading λ-nest, which is where `g y = e` keeps `y`
                     // (Haskell 2010 §4.4.3.1) — and its SIBLINGS (the block is
                     // mutually recursive, and a `where`-bound function routinely
                     // calls a sibling value binding).
-                    let mut def_bound = inner.clone();
+                    let mut decl_bound = inner.clone();
                     if let Expr::Lambda { params, .. } = d.body() {
                         for p in params {
-                            def_bound.insert(p.name.clone());
+                            decl_bound.insert(p.name.clone());
                         }
                     }
-                    self.free_vars_impl(d.body(), &def_bound, out, seen);
+                    self.free_vars_impl(d.body(), &decl_bound, out, seen);
                 }
                 self.free_vars_impl(body, &inner, out, seen);
             }
@@ -8316,12 +8317,12 @@ impl<'a> Lowerer<'a> {
     /// `lower_value_ref`, so a top-level definition inlines its value while a
     /// name captured by an enclosing lambda reads its env-frame cell.
     /// Build the env Record for a closure/lambda capture. A free variable that
-    /// names the CURRENT def (`self_name == name`) is a recursive self-
-    /// reference: instead of re-lowering the def (which would recurse at
+    /// names the CURRENT decl (`self_name == name`) is a recursive self-
+    /// reference: instead of re-lowering the decl (which would recurse at
     /// compile time), the field is a reference to a fresh cell that the caller
     /// fills with the closure AFTER it is created. Reading the field through
     /// the cell yields the closure — this is the live self-reference that makes
-    /// recursion productive. In complete mode a top-level Anchor def uses its
+    /// recursion productive. In complete mode a top-level Anchor decl uses its
     /// SHARED cell (the STG model: a binding is a thunk in a cell holding a
     /// closure or a pure value) so a mutually-recursive partner (`even`/`odd`)
     /// captures the CELL, not a recompiled closure — recompiling the partner
@@ -8336,7 +8337,7 @@ impl<'a> Lowerer<'a> {
         let mut field_regs = Vec::with_capacity(free.len());
         let mut self_cell: Option<usize> = None;
         for name in free {
-            // Inside a fragment, a shared-cell def is a CAPTURE (a
+            // Inside a fragment, a shared-cell decl is a CAPTURE (a
             // `ValueReadCell` into the frame), not a global cell register:
             // fragment registers are local, so `anchor_cell`'s main-block reg
             // would alias a fragment-local register. Only at the top level
@@ -8347,7 +8348,7 @@ impl<'a> Lowerer<'a> {
                 self.policy.allow_cycles && self.is_shared_cell_def(name) && !in_fragment;
             if self_name == Some(name.as_str()) {
                 if is_shared_here {
-                    // Self-recursive top-level def: reference its SHARED cell
+                    // Self-recursive top-level decl: reference its SHARED cell
                     // (created by the Anchor arm before the fragment compiled),
                     // which the caller fills with the closure/thunk.
                     let cell_reg = self.anchor_cell(name);
@@ -8384,35 +8385,37 @@ impl<'a> Lowerer<'a> {
         Ok((dst, self_cell))
     }
 
-    /// Whether `name` is a top-level def that gets a SHARED cell in complete
+    /// Whether `name` is a top-level decl that gets a SHARED cell in complete
     /// mode: a definition with parameters (a name bound to a function value,
     /// Haskell 2010 §4.4.3.1) OR a self-recursive local definition
     /// (`fibs = cons … fibs …`). Every reference — self or mutual — goes through
     /// the cell.
     fn is_shared_cell_def(&self, name: &str) -> bool {
-        match self.defs.get(name) {
-            Some(def @ Def::Eval { .. }) => def.arity() > 0 || self.recursive_locals.contains(name),
+        match self.decls.get(name) {
+            Some(decl @ Decl::Eval { .. }) => {
+                decl.arity() > 0 || self.recursive_locals.contains(name)
+            }
             _ => false,
         }
     }
 
-    /// Compute the set of LOCAL defs that participate in a reference cycle
-    /// (self- OR mutual-recursion): a def whose body transitively references
+    /// Compute the set of LOCAL decls that participate in a reference cycle
+    /// (self- OR mutual-recursion): a decl whose body transitively references
     /// its own name. `a = a` is a self-loop; `a = b; b = a` is a two-node
-    /// cycle. Both must be shared-cell defs so the recursion resolves through
+    /// cycle. Both must be shared-cell decls so the recursion resolves through
     /// the cell and forcing a divergent cycle yields `Bottom` (not an unbound
-    /// register). Computed once at lowering start from the def-reference graph.
-    fn compute_recursive_locals(defs: &HashMap<String, Def>) -> HashSet<String> {
+    /// register). Computed once at lowering start from the decl-reference graph.
+    fn compute_recursive_locals(decls: &HashMap<String, Decl>) -> HashSet<String> {
         let mut refs_of: HashMap<String, HashSet<String>> = HashMap::new();
-        for (name, def) in defs {
+        for (name, decl) in decls {
             let mut refs = HashSet::new();
-            if !def.is_decl() {
-                collect_def_ref_names(def.body(), &mut refs);
+            if !decl.is_type_declaration() {
+                collect_decl_ref_names(decl.body(), &mut refs);
             }
             refs_of.insert(name.clone(), refs);
         }
         let mut recursive = HashSet::new();
-        let names: Vec<String> = defs.keys().cloned().collect();
+        let names: Vec<String> = decls.keys().cloned().collect();
         for start in &names {
             // DFS from `start`'s body references; if we ever return to `start`,
             // it is part of a cycle.
@@ -8439,7 +8442,7 @@ impl<'a> Lowerer<'a> {
         recursive
     }
 
-    /// Get-or-create the SHARED cell for a top-level Anchor def (complete
+    /// Get-or-create the SHARED cell for a top-level Anchor decl (complete
     /// mode). The cell is a forward reference: its closure is compiled exactly
     /// once (eagerly, on first sight — see [`Self::compile_anchor_closure`])
     /// and written into the cell, so any number of references (including
@@ -8463,11 +8466,11 @@ impl<'a> Lowerer<'a> {
         c
     }
 
-    /// Compile the closure of a top-level Anchor def (complete mode) into its
+    /// Compile the closure of a top-level Anchor decl (complete mode) into its
     /// SHARED cell, unless it is already compiled or currently being compiled
     /// (the mutual-recursion guard: `even`'s compile reaching `odd` reaching
     /// `even` again uses `even`'s cell as the forward reference). The closure
-    /// is memoized in [`Self::anchor_closures`], so each def's fragment is
+    /// is memoized in [`Self::anchor_closures`], so each decl's fragment is
     /// compiled exactly once. Returns the closure's value register.
     fn compile_anchor_closure(&mut self, name: &str, span: Span) -> Result<usize, CompileError> {
         if let Some(&reg) = self.anchor_closures.get(name) {
@@ -8479,8 +8482,8 @@ impl<'a> Lowerer<'a> {
             // it by the in-flight compile. Nothing to do here.
             return Ok(self.anchor_cells.get(name).cloned().unwrap());
         }
-        let def = self
-            .defs
+        let decl = self
+            .decls
             .get(name)
             .cloned()
             .ok_or_else(|| CompileError::Type {
@@ -8494,7 +8497,7 @@ impl<'a> Lowerer<'a> {
         //
         // The whole init sequence (bind cell + compile closure/thunk + write
         // cell) is hoisted into the value-track ENTRY block: the first
-        // reference to a shared-cell def can appear inside a branch arm, and
+        // reference to a shared-cell decl can appear inside a branch arm, and
         // the cell register must be bound and filled on every execution path
         // (block 0 always runs before any branch). Nested fragment compiles
         // save/restore their own blocks, so this wrap is re-entrant.
@@ -8502,7 +8505,7 @@ impl<'a> Lowerer<'a> {
         self.cur_value_block = self.value_entry;
         let cell = self.anchor_cell(name);
         // Seed the static result type BEFORE the fragment compiles, so a
-        // recursive reference inside the body (`tail fibs`) resolves the def's
+        // recursive reference inside the body (`tail fibs`) resolves the decl's
         // type (List) instead of the Double fallback. Computed later from the
         // lowered body if inference did not pin it (the seeded value is the
         // forward-declared type; the fragment ret type refines it).
@@ -8511,7 +8514,7 @@ impl<'a> Lowerer<'a> {
         // (Haskell 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`), so one
         // split yields both the parameters to bind and the body to lower. A
         // definition whose body builds no λ is a CAF and gets no parameters.
-        let Def::Eval { body, span, .. } = &def else {
+        let Decl::Eval { body, span, .. } = &decl else {
             self.anchor_compiling.remove(name);
             self.cur_value_block = saved_block;
             return Err(CompileError::Type {
@@ -8520,11 +8523,11 @@ impl<'a> Lowerer<'a> {
             });
         };
         let head_arity = crate::types::infer::leading_lambda_count(body);
-        let (def_params, body) = crate::types::ty::split_curried_params(head_arity, &[], body);
+        let (decl_params, body) = crate::types::ty::split_curried_params(head_arity, &[], body);
         let (body, dspan, is_anchor) = (body, *span, head_arity > 0);
-        let param_names: HashSet<String> = def_params.iter().map(|p| p.name.clone()).collect();
+        let param_names: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
         let free = self.free_vars(&body, &param_names);
-        // The def's λ-parameter value types come from its scheme, rebuilt into
+        // The decl's λ-parameter value types come from its scheme, rebuilt into
         // `fn_param_tys` by inference (`tail xs` → xs : List; a signature
         // `:: Pair … -> …` types `p` as the record). Falling back to Double
         // keeps unconstrained scalar params working.
@@ -8532,13 +8535,13 @@ impl<'a> Lowerer<'a> {
             self.fn_param_tys
                 .get(name)
                 .cloned()
-                .unwrap_or_else(|| vec![ValueTy::Double; def_params.len()])
+                .unwrap_or_else(|| vec![ValueTy::Double; decl_params.len()])
         } else {
             Vec::new()
         };
         // Seed `anchor_types` with the inferred result type before the body
         // lowers, so a recursive reference inside (`tail fibs`) resolves the
-        // def's static type via the Anchor arm.
+        // decl's static type via the Anchor arm.
         if let Some(seed) = seeded_ty.clone() {
             self.anchor_types.insert(name.to_string(), seed);
         }
@@ -8549,13 +8552,13 @@ impl<'a> Lowerer<'a> {
         if !is_anchor {
             self.pending_param_tys = self.fn_param_tys.get(name).cloned();
         }
-        // The fragment's body expected type is the def's DECLARED result leaf:
+        // The fragment's body expected type is the decl's DECLARED result leaf:
         // a closure body is its own fragment, so no call-site expected type can
         // reach it, and `f :: Double -> Double; f p = 1234…890` otherwise
         // lowered the literal on the `Int` track.
         let declared_result = self.declared_result_leaf(name);
         let frag = self.lower_fragment(
-            &def_params,
+            &decl_params,
             &body,
             &free,
             &self.capture_tys(&free),
@@ -8599,7 +8602,7 @@ impl<'a> Lowerer<'a> {
             // (`f :: Integer -> Integer`) still reaches the call site, which is
             // what makes `f 2` an `Integer` constant rather than a `Double`
             // constant in an `Integer` fragment slot.
-            let arg_tys = self.closure_param_tys(name, def_params.len());
+            let arg_tys = self.closure_param_tys(name, decl_params.len());
             ValueTy::Thunk(arg_tys, vec![ret_ty])
         } else {
             ret_ty
@@ -8832,7 +8835,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Def::Eval { body, .. }) = self.defs.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
                     visited.insert(name.clone());
                     let r = self.static_scrutinee_ctor_impl(&body, visited);
                     visited.remove(name);
@@ -8848,7 +8851,7 @@ impl<'a> Lowerer<'a> {
                 }
                 // A bare nullary constructor (`Nothing`, `Red`) is a complete
                 // sum value: its constructor is statically known even though it
-                // is not a bare `Def::Eval` body.
+                // is not a bare `Decl::Eval` body.
                 if let Some((_, _, payload)) = self.sum_ctor(name) {
                     if payload.is_empty() {
                         return Some(name.clone());
@@ -8923,7 +8926,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Def::Eval { body, .. }) = self.defs.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
                     visited.insert(name.clone());
                     let r = self.static_list_nonempty(&body, visited);
                     visited.remove(name);
@@ -8971,7 +8974,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Def::Eval { body, .. }) = self.defs.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
                     visited.insert(name.clone());
                     let r = self.static_map_has_key(&body, key, visited);
                     visited.remove(name);
@@ -8993,7 +8996,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Def::Eval { body, .. }) = self.defs.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
                     visited.insert(name.clone());
                     let r = self.static_string_literal(&body, visited);
                     visited.remove(name);
@@ -9028,7 +9031,7 @@ impl<'a> Lowerer<'a> {
                 if !seen.insert(name.clone()) {
                     return vec![];
                 }
-                if let Some(Def::Eval { body, .. }) = self.defs.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
                     let r = self.builtin_sum_scrutinee_args_impl(&body, seen);
                     seen.remove(name);
                     return r;
@@ -10112,7 +10115,7 @@ impl<'a> Lowerer<'a> {
                 // User-defined function: prepend λ-arguments to caller's args. The Anchor
                 // splits by params().len() — first N entries fill the scope, remainder are
                 // passed to the body. Builtins receive arg_regs directly (no λ-params).
-                if self.defs.contains_key(name) {
+                if self.decls.contains_key(name) {
                     let mut combined = arg_regs.clone();
                     combined.extend_from_slice(args);
                     self.lower_ref(name, &combined, *span)
@@ -10125,16 +10128,16 @@ impl<'a> Lowerer<'a> {
                 span: *span,
             }),
             Expr::Let {
-                defs,
+                decls,
                 body,
                 span: _,
             } => {
-                let saved = self.defs.clone();
-                for d in defs {
-                    self.defs.insert(d.name().to_string(), d.clone());
+                let saved = self.decls.clone();
+                for d in decls {
+                    self.decls.insert(d.name().to_string(), d.clone());
                 }
                 let result = self.lower(body, args);
-                self.defs = saved;
+                self.decls = saved;
                 result
             }
             Expr::Record(..) => unreachable!("Record should be desugared before lowering"),
@@ -10365,7 +10368,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(ref_name) {
                     return None;
                 }
-                if let Some(Def::Eval { body, .. }) = self.defs.get(ref_name) {
+                if let Some(Decl::Eval { body, .. }) = self.decls.get(ref_name) {
                     visited.insert(ref_name.clone());
                     let v = self.caf_const_impl(body, visited);
                     visited.remove(ref_name);
@@ -10492,19 +10495,19 @@ impl<'a> Lowerer<'a> {
                 return Ok(regs.clone());
             }
         }
-        let def = self
-            .defs
+        let decl = self
+            .decls
             .get(name)
             .cloned()
             .ok_or_else(|| CompileError::Type {
                 msg: format!("unknown `{name}` in value lowering"),
                 span: crate::error::Span::new(0, 0),
             })?;
-        match def {
+        match decl {
             // A definition's parameters ARE its body's leading λ-nest (Haskell
             // 2010 §4.4.3.1: `f x = e` IS `f = \x -> e`), so there is no
             // separate parameter list to bind here — the λ arm below binds them.
-            Def::Eval { ref body, .. } => {
+            Decl::Eval { ref body, .. } => {
                 if let Expr::Lambda {
                     params: lp,
                     body: lbody,
@@ -10572,7 +10575,7 @@ impl<'a> Lowerer<'a> {
                     }
                     // Lift the closed body once: no signal inputs, so lower it
                     // with the caller's argument registers threaded through
-                    // (a closed value def applied in signal position, e.g.
+                    // (a closed value decl applied in signal position, e.g.
                     // `amp2 = amp 2.0; main = amp2 _`, is a signal-lambda macro:
                     // the value args are consumed positionally and the caller's
                     // signal args flow into the body). A genuine signal CAF has
@@ -10692,13 +10695,13 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             ty: ty.clone(),
             span: *span,
         },
-        Expr::Let { defs, body, span } => {
+        Expr::Let { decls, body, span } => {
             let mut inner = renames.clone();
-            for d in defs {
+            for d in decls {
                 inner.remove(d.name());
             }
             Expr::Let {
-                defs: defs.iter().map(|d| rename_bound_def(d, renames)).collect(),
+                decls: decls.iter().map(|d| rename_bound_def(d, renames)).collect(),
                 body: Box::new(rename_bound(body, &inner)),
                 span: *span,
             }
@@ -10819,20 +10822,20 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
 /// substitution: `rename_bound`'s `Expr::Lambda`/`Expr::Let` arms already drop
 /// them when it descends, so the body is renamed as a whole rather than
 /// pre-peeling the currying λ-nest.
-fn rename_bound_def(d: &Def, renames: &HashMap<String, String>) -> Def {
+fn rename_bound_def(d: &Decl, renames: &HashMap<String, String>) -> Decl {
     match d {
-        Def::Eval {
+        Decl::Eval {
             name,
             body,
-            where_defs,
+            where_decls,
             sig,
             bang,
             wrote_params,
             span,
-        } => Def::Eval {
+        } => Decl::Eval {
             name: name.clone(),
             body: rename_bound(body, renames),
-            where_defs: where_defs
+            where_decls: where_decls
                 .iter()
                 .map(|w| rename_bound_def(w, renames))
                 .collect(),
@@ -10848,9 +10851,9 @@ fn rename_bound_def(d: &Def, renames: &HashMap<String, String>) -> Def {
 /// Whether a bang binding's right-hand side mentions the bound name (a
 /// self-recursive strict binding — `!x = x`, `!x = f x`). Such a binding has no
 /// value to force at the binding point, so it is rejected rather than lowered.
-fn bang_binding_refers_to_itself(d: &Def) -> bool {
+fn bang_binding_refers_to_itself(d: &Decl) -> bool {
     let mut refs = HashSet::new();
-    collect_def_ref_names(d.body(), &mut refs);
+    collect_decl_ref_names(d.body(), &mut refs);
     refs.contains(d.name())
 }
 
@@ -10858,7 +10861,7 @@ fn bang_binding_refers_to_itself(d: &Def) -> bool {
 /// callee) into `out`. Used by the recursion-cycle detection for shared-cell
 /// locals, and by `reduce` to decide whether a `let`-bound function is still
 /// needed after β-reduction.
-pub(crate) fn collect_def_ref_names(e: &Expr, out: &mut HashSet<String>) {
+pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
     match e {
         Expr::Ref(n, _) => {
             out.insert(n.clone());
@@ -10866,7 +10869,7 @@ pub(crate) fn collect_def_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Apply { name: n, args, .. } => {
             out.insert(n.clone());
             for a in args {
-                collect_def_ref_names(a, out);
+                collect_decl_ref_names(a, out);
             }
         }
         // A kernel has NO callee name — that is what makes it
@@ -10878,64 +10881,64 @@ pub(crate) fn collect_def_ref_names(e: &Expr, out: &mut HashSet<String>) {
         // self-reference reachable only through a kernel argument.
         Expr::Kernel { args, .. } => {
             for a in args {
-                collect_def_ref_names(a, out);
+                collect_decl_ref_names(a, out);
             }
         }
         Expr::ApplyExpr { callee, args, .. } => {
-            collect_def_ref_names(callee, out);
+            collect_decl_ref_names(callee, out);
             for a in args {
-                collect_def_ref_names(a, out);
+                collect_decl_ref_names(a, out);
             }
         }
-        Expr::Neg(inner, _) => collect_def_ref_names(inner, out),
-        Expr::Annot { expr, .. } => collect_def_ref_names(expr, out),
+        Expr::Neg(inner, _) => collect_decl_ref_names(inner, out),
+        Expr::Annot { expr, .. } => collect_decl_ref_names(expr, out),
         Expr::If {
             cond, then, els, ..
         } => {
-            collect_def_ref_names(cond, out);
-            collect_def_ref_names(then, out);
-            collect_def_ref_names(els, out);
+            collect_decl_ref_names(cond, out);
+            collect_decl_ref_names(then, out);
+            collect_decl_ref_names(els, out);
         }
-        Expr::Let { defs, body, .. } => {
-            for d in defs {
-                if !d.is_decl() {
-                    collect_def_ref_names(d.body(), out);
+        Expr::Let { decls, body, .. } => {
+            for d in decls {
+                if !d.is_type_declaration() {
+                    collect_decl_ref_names(d.body(), out);
                 }
             }
-            collect_def_ref_names(body, out);
+            collect_decl_ref_names(body, out);
         }
-        Expr::Lambda { body, .. } => collect_def_ref_names(body, out),
+        Expr::Lambda { body, .. } => collect_decl_ref_names(body, out),
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_def_ref_names(scrutinee, out);
+            collect_decl_ref_names(scrutinee, out);
             for arm in arms {
                 for (g, b) in &arm.guards {
                     if let Some(g) = g {
-                        collect_def_ref_names(g, out);
+                        collect_decl_ref_names(g, out);
                     }
-                    collect_def_ref_names(b, out);
+                    collect_decl_ref_names(b, out);
                 }
             }
         }
         Expr::Record(fields, _) => {
             for (_, f) in fields {
-                collect_def_ref_names(f, out);
+                collect_decl_ref_names(f, out);
             }
         }
         Expr::ListLit(elems, _) => {
             for e in elems {
-                collect_def_ref_names(e, out);
+                collect_decl_ref_names(e, out);
             }
         }
         Expr::MapLit(entries, _) => {
             for (_, v) in entries {
-                collect_def_ref_names(v, out);
+                collect_decl_ref_names(v, out);
             }
         }
         Expr::ActorParam {
             default: Some(d), ..
-        } => collect_def_ref_names(d, out),
+        } => collect_decl_ref_names(d, out),
         _ => {}
     }
 }
@@ -10968,7 +10971,7 @@ fn body_carries_class_demand(env: &TypeEnv, e: &Expr, params: &HashSet<String>) 
         if env.class_of_method(name).is_some() {
             return true;
         }
-        if env.constrained_defs.contains_key(name) && mention_needs_a_site(env, name, &args, params)
+        if env.constrained_sigs.contains_key(name) && mention_needs_a_site(env, name, &args, params)
         {
             return true;
         }
@@ -11010,9 +11013,9 @@ fn body_carries_class_demand(env: &TypeEnv, e: &Expr, params: &HashSet<String>) 
             kids.push(record);
             kids.push(value);
         }
-        Expr::Let { defs, body, .. } => {
-            for d in defs {
-                if !d.is_decl() {
+        Expr::Let { decls, body, .. } => {
+            for d in decls {
+                if !d.is_type_declaration() {
                     kids.push(d.body());
                 }
             }
@@ -11081,7 +11084,7 @@ fn mention_needs_a_site(
     args: &[&Expr],
     params: &HashSet<String>,
 ) -> bool {
-    let Some(sig) = env.constrained_defs.get(name) else {
+    let Some(sig) = env.constrained_sigs.get(name) else {
         return false;
     };
     for var in signature_constraint_vars(sig) {
@@ -11119,7 +11122,7 @@ fn signature_constraint_vars(sig: &crate::ast::TypeExpr) -> Vec<String> {
 /// Whether `e` references any of `names` (`Ref` or applied callee).
 fn expr_names_any_of(e: &Expr, names: &HashSet<String>) -> bool {
     let mut refs = HashSet::new();
-    collect_def_ref_names(e, &mut refs);
+    collect_decl_ref_names(e, &mut refs);
     refs.iter().any(|n| names.contains(n))
 }
 
@@ -11265,7 +11268,7 @@ pub fn lower_with_cafs_mode(
 /// Like [`lower_with_cafs_mode`], with an explicit entry name. The entry
 /// definition supplies the program's single value result; upstream,
 /// [`infer_program_with_entry`](crate::types::infer::infer_program_with_entry)
-/// recorded the entry's scheme in `tp.def_schemes`, which this function reads.
+/// recorded the entry's scheme in `tp.decl_schemes`, which this function reads.
 pub(crate) fn lower_with_cafs_mode_entry(
     tp: &TypedProgram,
     cafs: &HashSet<String>,
@@ -11296,38 +11299,38 @@ fn lower_program(
     let lazy_calls = policy.lazy_calls;
     let allow_cycles = policy.allow_cycles;
     let main = program
-        .defs
+        .decls
         .iter()
         .find(|d| d.name() == entry)
         .ok_or_else(|| {
             CompileError::Unsupported(format!("program must have a `{entry}` definition"))
         })?;
 
-    // Definition lookup for the whole body walk. `program.defs` is the MERGED
+    // Definition lookup for the whole body walk. `program.decls` is the MERGED
     // top-level list inference settled on: Prelude definitions first, the user's
     // after, with any Prelude definition the user SHADOWS already dropped (see
-    // `types::infer::merge_prelude_defs`). Building the map in that order makes
+    // `types::infer::merge_prelude_decls`). Building the map in that order makes
     // last-wins the deliberate expression of the shadowing rule rather than an
     // accident of insertion order — but the rule itself is enforced upstream,
     // so a shadowed Prelude body can never reach this map and be executed
     // against the scheme inference gave the user's name.
     //
-    // Only `Def::Eval` names are unique in the merged list (declaration kinds
+    // Only `Decl::Eval` names are unique in the merged list (declaration kinds
     // such as `instance` deliberately repeat their class name), so the guard
     // below scopes the uniqueness check to value definitions.
-    let mut defs: HashMap<String, Def> = HashMap::new();
-    for d in &program.defs {
-        defs.insert(d.name().to_string(), d.clone());
-        for wd in d.where_defs() {
-            defs.insert(wd.name().to_string(), wd.clone());
+    let mut decls: HashMap<String, Decl> = HashMap::new();
+    for d in &program.decls {
+        decls.insert(d.name().to_string(), d.clone());
+        for wd in d.where_decls() {
+            decls.insert(wd.name().to_string(), wd.clone());
         }
     }
     debug_assert!(
         {
             let evals: Vec<&str> = program
-                .defs
+                .decls
                 .iter()
-                .filter(|d| matches!(d, Def::Eval { .. }))
+                .filter(|d| matches!(d, Decl::Eval { .. }))
                 .map(|d| d.name())
                 .collect();
             let unique: std::collections::HashSet<&&str> = evals.iter().collect();
@@ -11338,12 +11341,12 @@ fn lower_program(
          while inference typed the other"
     );
 
-    let recursive_locals = Lowerer::compute_recursive_locals(&defs);
+    let recursive_locals = Lowerer::compute_recursive_locals(&decls);
     // `main` is an ordinary value definition; `?name` / `SetParameter` remains
     // for dynamic builtin params only.
     //
     let mut lw = Lowerer {
-        defs,
+        decls,
         cafs,
         caf_cache: HashMap::new(),
         caf_lifting: HashSet::new(),
@@ -11376,8 +11379,8 @@ fn lower_program(
         fragments: Vec::new(),
         fragment_captures: Vec::new(),
         fn_param_tys: tp.fn_param_tys.clone(),
-        def_result_tys: tp
-            .def_schemes
+        decl_result_tys: tp
+            .decl_schemes
             .iter()
             .map(|(n, s)| (n.clone(), flatten_value_thunk(&s.ty.vty).1))
             .collect(),
@@ -11409,7 +11412,7 @@ fn lower_program(
     // action the runner applies to the realized `World`. Its value register is
     // the program's single value output (no special-casing here).
     let entry_scheme = tp
-        .def_schemes
+        .decl_schemes
         .get(entry)
         .ok_or_else(|| CompileError::Unsupported(format!("no inferred scheme for `{entry}`")))?;
     let has_value_out = !matches!(entry_scheme.ty.vty, ValueTy::Buffer(_));
@@ -11672,7 +11675,7 @@ mod tests {
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
-            def_schemes: typed.def_schemes.clone(),
+            decl_schemes: typed.decl_schemes.clone(),
             cafs,
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
@@ -11717,7 +11720,7 @@ mod tests {
     fn lw<'a>(env: &'a TypeEnv, cafs: &'a HashSet<String>) -> Lowerer<'a> {
         Lowerer {
             literal_instances: HashMap::new(),
-            defs: HashMap::new(),
+            decls: HashMap::new(),
             cafs,
             caf_cache: HashMap::new(),
             caf_lifting: HashSet::new(),
@@ -11749,7 +11752,7 @@ mod tests {
             fragments: Vec::new(),
             fragment_captures: Vec::new(),
             fn_param_tys: HashMap::new(),
-            def_result_tys: HashMap::new(),
+            decl_result_tys: HashMap::new(),
             shared_cell_result_tys: HashMap::new(),
             pending_param_tys: None,
             anchor_cells: HashMap::new(),
@@ -11773,9 +11776,9 @@ mod tests {
 
     #[test]
     fn compute_recursive_locals_sees_a_kernel_argument() {
-        // `compute_recursive_locals` asks `collect_def_ref_names` whether a def's
+        // `compute_recursive_locals` asks `collect_decl_ref_names` whether a decl's
         // body references it. A kernel node has no callee name, but its
-        // ARGUMENTS can carry the self-reference — and a def that participates in
+        // ARGUMENTS can carry the self-reference — and a decl that participates in
         // a cycle needs a SHARED CELL, or forcing the cycle reads an unbound
         // register instead of yielding `Bottom`.
         //
@@ -11785,16 +11788,17 @@ mod tests {
         // pinned directly rather than through a golden value.
         let src = r"main = let { f = __gcd f 1; } in f";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        let defs: HashMap<String, Def> = {
-            let main = p.defs.iter().find(|d| d.name() == "main").unwrap();
-            let Expr::Let { defs, .. } = main.body() else {
+        let decls: HashMap<String, Decl> = {
+            let main = p.decls.iter().find(|d| d.name() == "main").unwrap();
+            let Expr::Let { decls, .. } = main.body() else {
                 panic!("main body must be a let");
             };
-            defs.iter()
+            decls
+                .iter()
                 .map(|d| (d.name().to_string(), d.clone()))
                 .collect()
         };
-        let recursive = Lowerer::compute_recursive_locals(&defs);
+        let recursive = Lowerer::compute_recursive_locals(&decls);
         assert!(
             recursive.contains("f"),
             "a self-reference inside a kernel argument must be detected: {recursive:?}"
@@ -11813,7 +11817,7 @@ mod tests {
             r"outer = \f -> \x -> f x; main = 1.0".as_bytes(),
         )
         .unwrap();
-        let outer = p.defs.iter().find(|d| d.name() == "outer").unwrap();
+        let outer = p.decls.iter().find(|d| d.name() == "outer").unwrap();
         let Expr::Lambda { body: inner, .. } = outer.body() else {
             panic!("outer body must be a lambda");
         };
@@ -11848,11 +11852,11 @@ mod tests {
         // method's other parameter and is free in the body.
         let src = r"t = (\m -> m) 1.0 + 2.0; main = 1.0";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        let def = p.defs.iter().find(|d| d.name() == "t").unwrap();
+        let decl = p.decls.iter().find(|d| d.name() == "t").unwrap();
         let mut renames = HashMap::new();
         renames.insert("m".to_string(), "$m0_0".to_string());
         renames.insert("f".to_string(), "$m0_1".to_string());
-        let renamed = rename_bound(def.body(), &renames);
+        let renamed = rename_bound(decl.body(), &renames);
         let text = format!("{renamed:?}");
         // The inner λ rebinds `m`, so neither its binder nor its body reference
         // is renamed: the shadowing rule holds.
@@ -11867,7 +11871,7 @@ mod tests {
         // A genuinely free `f` IS renamed — that is the capture fix.
         let src2 = r"t = f + 1.0; main = 1.0";
         let p2 = parse(&tokenize(src2).unwrap(), src2.as_bytes()).unwrap();
-        let def2 = p2.defs.iter().find(|d| d.name() == "t").unwrap();
+        let def2 = p2.decls.iter().find(|d| d.name() == "t").unwrap();
         let renamed2 = rename_bound(def2.body(), &renames);
         assert!(
             format!("{renamed2:?}").contains("$m0_1"),
@@ -11986,7 +11990,7 @@ mod tests {
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
-            def_schemes: typed.def_schemes.clone(),
+            decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
@@ -12016,7 +12020,7 @@ mod tests {
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
-            def_schemes: typed.def_schemes.clone(),
+            decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
@@ -12047,7 +12051,7 @@ mod tests {
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
-            def_schemes: typed.def_schemes.clone(),
+            decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
@@ -12083,7 +12087,7 @@ mod tests {
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
-            def_schemes: typed.def_schemes.clone(),
+            decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
@@ -12253,7 +12257,7 @@ mod tests {
 
     #[test]
     fn lower_if_emits_branch_ctor() {
-        // A non-constant Bool condition (here: a comparison over a value def,
+        // A non-constant Bool condition (here: a comparison over a value decl,
         // whose result is a runtime value, not a literal) must lower to runtime
         // dispatch. The condition is an ordinary `Bool` SUM value, so the
         // terminator is the constructor-tag branch a `case` uses — there is no

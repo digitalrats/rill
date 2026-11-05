@@ -27,12 +27,12 @@ fn single_algorithm_works() {
 #[test]
 fn engine_executes_and_produces_output() {
     let src = "main = sine 440.0 0.5 0.0";
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ffi();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
 
     let r = prog.result().expect("whole-buffer result expected");
     let mut output = [0.0f32; 8];
@@ -54,12 +54,12 @@ fn engine_with_param_compiles_and_processes() {
     // deleted: only the default-param run — a single `test_eval` run — is
     // retained.
     let src = "main = sine 440.0 ?level 0.0";
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ffi();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
 
     let r = prog.result().expect("whole-buffer result expected");
     let mut output = [0.0f32; 8];

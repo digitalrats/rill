@@ -444,12 +444,12 @@ fn each_mentioned_pair_has_exactly_one_dictionary() {
     // Six `Num Double` call sites still produce ONE descriptor and one arena
     // slot. A dictionary is built once per *pair*, not once per call site or per
     // reference (design §3.2, anti-goal "a dictionary that allocates per call").
-    let defs = r#"
+    let decls = r#"
 plus a b :: Double -> Double -> Double = (+) a b;
 sub a b :: Double -> Double -> Double = (-) a b;
 mul a b :: Double -> Double -> Double = (*) a b;
 "#;
-    let src = format!("{defs}\nmain = plus 1.0 2.0;");
+    let src = format!("{decls}\nmain = plus 1.0 2.0;");
     let ir = ir_of(&src);
     let nums: Vec<&DictDesc> = ir.dicts.iter().filter(|d| d.class == "Num").collect();
     assert_eq!(
@@ -460,7 +460,7 @@ mul a b :: Double -> Double -> Double = (*) a b;
     );
     assert_eq!(nums[0].ty_key, "Double");
 
-    let world = eval(defs, "plus 1.0 2.0").expect("the program must run");
+    let world = eval(decls, "plus 1.0 2.0").expect("the program must run");
     assert_eq!(world.dicts_len(), ir.dicts.len());
     assert_eq!(world.dict_consistency(), Vec::<String>::new());
 }
@@ -638,7 +638,7 @@ fn a_superclass_dictionary_precedes_its_referrer() {
         "add a b :: Double -> Double -> Bool = (==) a b;\nadd 1.0 2.0",
     )
     .err();
-    assert!(world.is_some(), "a `defs`-less call is not a program");
+    assert!(world.is_some(), "a `decls`-less call is not a program");
 }
 
 #[test]
@@ -783,14 +783,14 @@ fn a_dictionary_and_its_instance_agree_on_the_type() {
     // `ty_key` is the instance registry's own identity, so a dictionary can
     // never describe a type its instance does not. `Pair Int Int` is the sharp
     // case: the full applied spelling, not the bare `Pair` head.
-    let defs = r#"
+    let decls = r#"
 typeclass Size a where { size: a -> Int; }
 instance Size Int where { size x = 1; }
 instance Size (Pair Int Int) where { size p = 2; }
 on_pair p :: Pair Int Int -> Int = size p;
 on_int x :: Int -> Int = size x;
 "#;
-    let src = format!("{defs}\nmain = on_pair (Pair {{ first: 1, second: 2 }}) + on_int 5;");
+    let src = format!("{decls}\nmain = on_pair (Pair {{ first: 1, second: 2 }}) + on_int 5;");
     let ir = ir_of(&src);
     assert!(
         has(&ir, "Size", "Pair Int Int"),
@@ -814,7 +814,7 @@ on_int x :: Int -> Int = size x;
         2,
         "one dictionary per distinct instance key, not per spelling; got {size_keys:?}"
     );
-    let world = eval(defs, "on_pair (Pair { first: 1, second: 2 }) + on_int 5")
+    let world = eval(decls, "on_pair (Pair { first: 1, second: 2 }) + on_int 5")
         .expect("the program must run");
     assert_eq!(world.dict_consistency(), Vec::<String>::new());
     assert_eq!(
@@ -1389,11 +1389,11 @@ fn a_method_body_that_needs_a_capture_is_reported_not_silently_dropped() {
     // Strict mode inlines top-level definitions at each use site, so the same
     // program describes fine there. Pinning both is what makes this a property
     // of the capture rule rather than a flaky gap.
-    let defs = "typeclass S a where { s: a -> a; }\n\
+    let decls = "typeclass S a where { s: a -> a; }\n\
                 instance S Double where { s x = double_it x; }\n\
                 double_it y = y + y;\n\
                 use_s x :: Double -> Double = s x;";
-    let strict = ir_of(&format!("{defs}\nmain = use_s 21.0;"));
+    let strict = ir_of(&format!("{decls}\nmain = use_s 21.0;"));
     assert!(
         has(&strict, "S", "Double"),
         "Strict mode inlines the top-level reference, so the slot compiles; \
@@ -1402,7 +1402,7 @@ fn a_method_body_that_needs_a_capture_is_reported_not_silently_dropped() {
         strict.dict_gaps
     );
 
-    let complete_src = format!("{{-# MODE complete #-}}\n{defs}\nmain = use_s 21.0;");
+    let complete_src = format!("{{-# MODE complete #-}}\n{decls}\nmain = use_s 21.0;");
     let complete = compile_eval::<f32, 256>(&complete_src, "main", Mode::Complete)
         .expect("the program still compiles and runs");
     let gap = complete
@@ -1426,7 +1426,7 @@ fn a_method_body_that_needs_a_capture_is_reported_not_silently_dropped() {
         "the un-compilable pair must not become a half-filled dictionary"
     );
     // The RUN is unaffected: no dispatch goes through the table yet.
-    let world = eval(&format!("{{-# MODE complete #-}}\n{defs}"), "use_s 21.0")
+    let world = eval(&format!("{{-# MODE complete #-}}\n{decls}"), "use_s 21.0")
         .expect("the program must run");
     assert_eq!(out_value(&world), Value::Double(42.0));
 }
@@ -1464,8 +1464,8 @@ fn the_table_does_not_change_what_a_program_computes() {
             Value::Double(42.0),
         ),
     ];
-    for (what, defs, expr, expected) in cases {
-        let world = eval(defs, expr).unwrap_or_else(|e| panic!("`{what}` must run: {e}"));
+    for (what, decls, expr, expected) in cases {
+        let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{what}` must run: {e}"));
         let got = out_value(&world);
         // An `Integer` result is a SUM now, so it is compared by VALUE rather
         // than by representation — the assertion is about the number, not the

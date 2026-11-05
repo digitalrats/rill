@@ -22,7 +22,7 @@ loop n = loop n; main = do { write (Just "x") stdout; return () };"#;
 
 #[test]
 fn user_recursion_is_rejected_even_when_it_shadows_a_prelude_name() {
-    // Scoping the recursion check to user defs must not create a hole: a user
+    // Scoping the recursion check to user decls must not create a hole: a user
     // definition named like a Prelude one is still a USER definition, so its
     // recursion is rejected on its own body, not excused by the Prelude.
     let src = r#"{-# MODE strict #-}
@@ -40,7 +40,7 @@ main = do { write (Just "x") stdout; return () };"#;
 #[test]
 fn recursive_prelude_def_does_not_fail_strict_mode() {
     // The Prelude declares `from` recursively. Strict mode bans recursion in
-    // USER definitions only: the recursion check runs before the Prelude defs
+    // USER definitions only: the recursion check runs before the Prelude decls
     // are merged in, so merely compiling a Strict-mode program must not trip
     // "recursive function call" on Prelude code. This program does not mention
     // `from`; the check that rejected it lived in the merge, not in the
@@ -56,7 +56,7 @@ fn recursive_prelude_def_does_not_fail_strict_mode() {
 fn user_definition_shadows_a_prelude_definition() {
     // The user's `from` takes TWO arguments; the Prelude's takes one. If
     // inference kept the Prelude scheme for the name (its old filter excluded
-    // user defs named like Prelude defs) this call would be rejected with an
+    // user decls named like Prelude decls) this call would be rejected with an
     // arity error even though lowering runs the user's body. Shadowing means
     // the user's ARITY and body both win.
     let src = r#"from a b = a + b;
@@ -142,9 +142,9 @@ main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Jus
     // demand-independent. Pinning both is what keeps the `lower.rs` capacity
     // comment honest about which expression owns which numbers.
     fn length_capacity(n: usize) -> (usize, usize) {
-        let defs = r#"take k xs = if k == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));"#;
+        let decls = r#"take k xs = if k == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));"#;
         let expr = format!("length (take {n}.0 (from 1.0))");
-        let ir = rill_lang::compile_eval::<f32, 256>(defs, &expr, rill_lang::mode::Mode::Complete)
+        let ir = rill_lang::compile_eval::<f32, 256>(decls, &expr, rill_lang::mode::Mode::Complete)
             .expect("program must compile");
         (ir.value_state.capacity, ir.value_state.buffer_budget)
     }

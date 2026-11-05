@@ -9,15 +9,15 @@
 use rill_lang::{compile_eval, mode::Mode};
 
 /// `true` when the program typechecks in `mode`.
-fn accepts(defs: &str, entry: &str, mode: Mode) -> bool {
-    compile_eval::<f32, 256>(defs, entry, mode).is_ok()
+fn accepts(decls: &str, entry: &str, mode: Mode) -> bool {
+    compile_eval::<f32, 256>(decls, entry, mode).is_ok()
 }
 
 /// The verdict pair for one program: (`Strict`, `Complete`).
-fn verdict(defs: &str, entry: &str) -> (bool, bool) {
+fn verdict(decls: &str, entry: &str) -> (bool, bool) {
     (
-        accepts(defs, entry, Mode::Strict),
-        accepts(defs, entry, Mode::Complete),
+        accepts(decls, entry, Mode::Strict),
+        accepts(decls, entry, Mode::Complete),
     )
 }
 
@@ -121,9 +121,9 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, bool, bool)> {
 
 #[test]
 fn the_selection_matrix_is_what_it_is_measured_to_be() {
-    for (label, defs, entry, strict, complete) in rows() {
+    for (label, decls, entry, strict, complete) in rows() {
         assert_eq!(
-            verdict(defs, entry),
+            verdict(decls, entry),
             (strict, complete),
             "`{label}` changed verdict"
         );

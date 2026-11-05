@@ -13,9 +13,9 @@ pub mod common;
 use rill_lang::mode::Mode;
 
 fn compiles(src: &str) -> bool {
-    let (defs, expr) = src.rsplit_once("main = ").expect("source must bind main");
+    let (decls, expr) = src.rsplit_once("main = ").expect("source must bind main");
     let expr = expr.trim().trim_end_matches(';').trim();
-    rill_lang::compile_eval::<f32, 256>(defs, expr, Mode::Complete).is_ok()
+    rill_lang::compile_eval::<f32, 256>(decls, expr, Mode::Complete).is_ok()
 }
 
 /// The reported shape: two parameters, recursive call, curried application.
@@ -43,11 +43,11 @@ fn a_recursive_two_arg_definition_with_explicit_lambdas_compiles() {
 /// not turn into "never inline").
 #[test]
 fn a_non_recursive_two_arg_definition_still_reduces() {
-    let (defs, expr) = "add2 g x = g + x;\nmain = add2 1.0 2.0;"
+    let (decls, expr) = "add2 g x = g + x;\nmain = add2 1.0 2.0;"
         .rsplit_once("main = ")
         .expect("bind main");
     let expr = expr.trim().trim_end_matches(';').trim();
-    let ir = rill_lang::compile_eval::<f32, 256>(defs, expr, Mode::Complete)
+    let ir = rill_lang::compile_eval::<f32, 256>(decls, expr, Mode::Complete)
         .expect("non-recursive must compile");
     // β-reduction inlines `add2`, so no closure fragment survives for it.
     assert_eq!(

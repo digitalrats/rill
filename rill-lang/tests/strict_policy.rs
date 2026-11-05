@@ -24,8 +24,8 @@ fn all_instrs(ir: &rill_lang::ir::Ir) -> Vec<String> {
 }
 
 fn compile(src: &str, mode: Mode) -> rill_lang::ir::Ir {
-    let (defs, expr) = src.rsplit_once("main = ").expect("source must bind main");
-    rill_lang::compile_eval::<f32, 256>(defs, expr.trim().trim_end_matches(';').trim(), mode)
+    let (decls, expr) = src.rsplit_once("main = ").expect("source must bind main");
+    rill_lang::compile_eval::<f32, 256>(decls, expr.trim().trim_end_matches(';').trim(), mode)
         .unwrap_or_else(|e| panic!("must compile in {mode:?}: {e}\nsource:\n{src}"))
 }
 
@@ -92,14 +92,14 @@ fn the_same_program_in_complete_does_suspend() {
 #[test]
 fn strict_rejects_recursion_that_complete_accepts() {
     let src = "fact n = if n == 0.0 then 1.0 else n * fact (n - 1.0);\nmain = fact 5.0";
-    let (defs, expr) = src.rsplit_once("main = ").unwrap();
+    let (decls, expr) = src.rsplit_once("main = ").unwrap();
     let expr = expr.trim().trim_end_matches(';').trim();
     assert!(
-        rill_lang::compile_eval::<f32, 256>(defs, expr, Mode::Strict).is_err(),
+        rill_lang::compile_eval::<f32, 256>(decls, expr, Mode::Strict).is_err(),
         "Strict must reject recursion"
     );
     assert!(
-        rill_lang::compile_eval::<f32, 256>(defs, expr, Mode::Complete).is_ok(),
+        rill_lang::compile_eval::<f32, 256>(decls, expr, Mode::Complete).is_ok(),
         "Complete must accept recursion"
     );
 }

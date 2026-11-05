@@ -23,11 +23,11 @@ use rill_lang::types::ty::{ScalarType, TypeEntry, TypeEnv, ValueTy};
 /// Compile `src` (which must bind `main`) and report either the compile error
 /// message or the value the run produced.
 fn compile(src: &str) -> Result<String, String> {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main`");
     let expr = expr.trim().trim_end_matches(';');
-    match eval_ffi(defs, expr, ForeignRegistry::<f32>::new()) {
+    match eval_ffi(decls, expr, ForeignRegistry::<f32>::new()) {
         Ok(world) => {
             let v = world.result().expect("the run must produce a result");
             // An `Integer` is a SUM now, so its readable form is its VALUE —
@@ -68,12 +68,12 @@ fn compile_err(src: &str) -> String {
     }
 }
 
-/// Build the environment the compiler builds for `defs`: run inference and
+/// Build the environment the compiler builds for `decls`: run inference and
 /// hand back the resulting type environment. That is exactly the object every
 /// consumer reads, so a registry assertion here is an assertion about the
 /// compiler, not about a test-local copy.
-fn env_of(defs: &str) -> TypeEnv {
-    let src = format!("{defs}\nmain = 1.0;");
+fn env_of(decls: &str) -> TypeEnv {
+    let src = format!("{decls}\nmain = 1.0;");
     let toks = rill_lang::lexer::tokenize(&src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     rill_lang::types::infer::infer_program(&prog, rill_lang::mode::Mode::Strict)
@@ -536,13 +536,13 @@ fn the_registry_is_the_single_source() {
     //    the old spelling must now fail).
     assert!(env.is_type_name("MyDouble"));
     assert!(!env.is_type_name("Double"));
-    let defs = rill_lang::parser::parse(
+    let decls = rill_lang::parser::parse(
         &rill_lang::lexer::tokenize("f :: MyDouble -> MyDouble; f x = x; main = x;").unwrap(),
         b"f :: MyDouble -> MyDouble; f x = x; main = x;",
     )
     .unwrap();
     assert!(
-        env.validate_type_names(&defs.defs).is_ok(),
+        env.validate_type_names(&decls.decls).is_ok(),
         "the declaration check must accept a registered name"
     );
     let old = rill_lang::parser::parse(
@@ -551,7 +551,7 @@ fn the_registry_is_the_single_source() {
     )
     .unwrap();
     assert!(
-        env.validate_type_names(&old.defs).is_err(),
+        env.validate_type_names(&old.decls).is_err(),
         "the declaration check must reject a name the registry no longer has"
     );
 

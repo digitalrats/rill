@@ -12,7 +12,7 @@ fn arrowty(src: &str) -> rill_lang::types::ty::ArrowTy {
     let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
     infer_program(&p, rill_lang::mode::Mode::default())
         .unwrap()
-        .def_schemes["foo"]
+        .decl_schemes["foo"]
         .ty
         .clone()
 }

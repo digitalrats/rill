@@ -9,8 +9,8 @@
 //!
 //! The cause was positional in two places:
 //!
-//! - `fragment_valued_names` collected only TOP-LEVEL defs and their `where`
-//!   defs, so a `let`-bound function was not a graph NODE at all;
+//! - `fragment_valued_names` collected only TOP-LEVEL decls and their `where`
+//!   decls, so a `let`-bound function was not a graph NODE at all;
 //! - `collect_static_calls`' `Expr::Let` arm walked a bound def's body with the
 //!   ENCLOSING definition's name as `src`, so `g`'s self-call was recorded as
 //!   `f → g` instead of `g → g` — an edge that closes no cycle.
@@ -21,8 +21,8 @@ use rill_lang::mode::Mode;
 
 /// `Some(message)` when the program is rejected, `None` when it compiles.
 fn reject_msg(src: &str, mode: Mode) -> Option<String> {
-    let (defs, expr) = src.rsplit_once("main = ").expect("source must bind main");
-    match rill_lang::compile_eval::<f32, 256>(defs, expr.trim().trim_end_matches(';').trim(), mode)
+    let (decls, expr) = src.rsplit_once("main = ").expect("source must bind main");
+    match rill_lang::compile_eval::<f32, 256>(decls, expr.trim().trim_end_matches(';').trim(), mode)
     {
         Ok(_) => None,
         Err(e) => Some(format!("{e:?}")),

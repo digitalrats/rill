@@ -21,12 +21,12 @@ use rill_lang::mode::Mode;
 /// Compile and evaluate the `main` expression of `src` in a single run,
 /// returning its value.
 fn run_value(src: &str) -> Value {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     prog.arena().get(v).unwrap().clone()
 }
@@ -67,12 +67,12 @@ fn signature_less_st_accessor_reads_a_cell_in_strict() {
 #[test]
 fn signature_less_array_accessor_reads_a_cell_in_complete() {
     // Same accessor under `Mode::Complete` (the mode region/ST programs use).
-    let (defs, expr) = (
+    let (decls, expr) = (
         "at a i = a ! i;",
         "at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1",
     );
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_mode::<256>(defs, expr, ffi, Mode::Complete).unwrap();
+    let prog = eval_mode::<256>(decls, expr, ffi, Mode::Complete).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap().clone() {
         Value::Double(x) => assert_eq!(x, 2.0),
@@ -117,9 +117,9 @@ fn signature_less_list_accessor_keeps_working() {
 fn mismatching_call_still_names_the_annotation() {
     // PARK M10 stays: a mismatching call to the signature-less accessor still
     // names `at` and points at the missing parameter annotation.
-    let (defs, expr) = ("at a i = a ! i;", "at (0, 9) 9");
+    let (decls, expr) = ("at a i = a ! i;", "at (0, 9) 9");
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(defs, expr, ffi) {
+    let msg = match eval_ffi(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("the mismatching call must fail to compile"),
     };
@@ -167,9 +167,9 @@ fn bare_ref_to_a_signature_less_accessor_is_a_compile_error() {
     // Report it like a class-constrained def (`cannot use … without applying
     // it`) instead of lowering the absent body against an unsolved variable
     // and surfacing a misleading `no instance of `Ix` for type `Pair``.
-    let (defs, expr) = ("at a i = a ! i;\ng = at;", "g");
+    let (decls, expr) = ("at a i = a ! i;\ng = at;", "g");
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(defs, expr, ffi) {
+    let msg = match eval_ffi(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("a bare reference to the accessor must fail to compile"),
     };
@@ -199,12 +199,12 @@ fn render_accessor_def_is_idempotent() {
     // an annotation into the AST.
     let at_def = typed
         .program
-        .defs
+        .decls
         .iter()
         .find(|d| d.name() == "at")
         .expect("the typed program keeps the accessor def");
     match at_def {
-        rill_lang::ast::Def::Eval { sig, .. } => assert!(
+        rill_lang::ast::Decl::Eval { sig, .. } => assert!(
             sig.is_none(),
             "typing must not synthesize a signature for `at`"
         ),
@@ -217,9 +217,9 @@ fn render_accessor_def_is_idempotent() {
     let render_prog = rill_lang::ast::Program {
         mode: program.mode,
         mode_explicit: program.mode_explicit,
-        defs: typed
+        decls: typed
             .program
-            .defs
+            .decls
             .iter()
             .filter(|d| matches!(d.name(), "at" | "main"))
             .cloned()
@@ -239,7 +239,7 @@ fn render_accessor_def_is_idempotent() {
     let at_prog = rill_lang::ast::Program {
         mode: typed.mode,
         mode_explicit: false,
-        defs: vec![at_def.clone()],
+        decls: vec![at_def.clone()],
     };
     let at_first = rill_lang::render::render(&at_prog).unwrap();
     let toks2 = rill_lang::lexer::tokenize(&at_first).unwrap();
@@ -261,12 +261,12 @@ fn recursive_signature_less_accessor_is_a_compile_error() {
     // lowering — Double-only arithmetic pins `i : Double`, so the `Int` index
     // demand dies in inference (`cannot unify Int with Double`). This reachable
     // shape keeps `i` on the class-variable track and lands in lowering.
-    let (defs, expr) = (
+    let (decls, expr) = (
         "at a i = if 0.0 == (a ! i) then a ! i else at a i;",
         "at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1",
     );
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(defs, expr, ffi) {
+    let msg = match eval_ffi(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("a recursive accessor must fail to compile"),
     };

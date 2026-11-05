@@ -4,7 +4,7 @@
 //! registers agree.
 //!
 //! The parser curries every multi-parameter definition into a λ-nest and clears
-//! `Def::Eval::params`, so an annotated `f a b :: Int -> Int -> Int` recovers
+//! `Decl::Eval::params`, so an annotated `f a b :: Int -> Int -> Int` recovers
 //! its formal parameters from the signature's arity. Without that recovery the
 //! parameters fell back to the scalar `Double` default: the `Int` call site
 //! could not type-check, and a `Double` scheme contradicted an `Int`-typed body.
@@ -16,12 +16,12 @@ use rill_lang::arena::Value32 as Value;
 /// Compile and evaluate the `main` expression of `src` in a single run,
 /// returning its value.
 fn run_value(src: &str) -> Value {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     prog.arena().get(v).unwrap().clone()
 }
@@ -36,12 +36,12 @@ fn run_value(src: &str) -> Value {
 fn run_num(src: &str) -> f64 {
     // The `Integer` sum needs the arena to decode its payload, so the value and
     // the world it came from travel together here.
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap() {
         Value::Double(x) => *x,
@@ -102,9 +102,9 @@ fn signature_less_accessor_call_names_the_missing_annotation() {
     // pair — `at (0, 9) 9` — reports an opaque `cannot unify Pair … with Array`
     // instead of pointing at the cause. The diagnostic must name `at` and
     // suggest annotating the parameter's type.
-    let (defs, expr) = ("at a i = a ! i;", "at (0, 9) 9");
+    let (decls, expr) = ("at a i = a ! i;", "at (0, 9) 9");
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(defs, expr, ffi) {
+    let msg = match eval_ffi(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("the signature-less accessor call must fail to compile"),
     };

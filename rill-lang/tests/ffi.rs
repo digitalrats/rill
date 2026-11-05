@@ -39,12 +39,12 @@ fn buffer_typeclass_registers_from_signal_prelude() {
     "#;
     // Compile + single run must succeed: the SIGNAL_PRELUDE parses, registers,
     // and the instance kind-checks, and `main = 1.0` runs to a Double(1.0).
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     assert_eq!(
         prog.arena().get(prog.result().unwrap()).unwrap(),
         &rill_lang::arena::Value::Double(1.0)
@@ -61,10 +61,10 @@ fn foreign_fn_in_brace_where_block_parses() {
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let main = prog.main_def().expect("main def");
-    assert!(main.where_defs().iter().any(|d| matches!(
+    let main = prog.main_decl().expect("main def");
+    assert!(main.where_decls().iter().any(|d| matches!(
         d,
-        rill_lang::ast::Def::Foreign { name, .. } if name == "biquad"
+        rill_lang::ast::Decl::Foreign { name, .. } if name == "biquad"
     )));
 }
 
@@ -79,10 +79,10 @@ fn foreign_fn_declaration_parses() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let foreign = prog
-        .defs
+        .decls
         .iter()
         .find_map(|d| match d {
-            rill_lang::ast::Def::Foreign { name, sig, .. } if name == "biquad" => Some(sig),
+            rill_lang::ast::Decl::Foreign { name, sig, .. } if name == "biquad" => Some(sig),
             _ => None,
         })
         .expect(r"foreign biquad not found");
@@ -150,10 +150,10 @@ fn foreign_sig_from_parser_flat_curried_form() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let sig = prog
-        .defs
+        .decls
         .iter()
         .find_map(|d| match d {
-            rill_lang::ast::Def::Foreign { sig, .. } => Some(sig),
+            rill_lang::ast::Decl::Foreign { sig, .. } => Some(sig),
             _ => None,
         })
         .expect(r"foreign biquad not found");
@@ -180,7 +180,7 @@ fn foreign_decl_registers_into_type_env() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let mut env = TypeEnv::with_builtins();
-    env.register_decls(&prog.defs);
+    env.register_decls(&prog.decls);
     let sig = env
         .foreign_sigs
         .get("biquad")
@@ -201,9 +201,9 @@ fn foreign_fn_types_as_signal_arrow() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
-    // `def_schemes["main"].ty` is the value type of the whole program (main).
-    assert_eq!(typed.def_schemes["main"].ty.arity_in(), 0);
-    assert_eq!(typed.def_schemes["main"].ty.arity_out(), 1);
+    // `decl_schemes["main"].ty` is the value type of the whole program (main).
+    assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
 
 #[test]
@@ -394,11 +394,11 @@ fn foreign_fn_runs_end_to_end() {
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -436,8 +436,8 @@ fn builtin_catalog_is_auto_registered() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
-    assert_eq!(typed.def_schemes["main"].ty.arity_in(), 0);
-    assert_eq!(typed.def_schemes["main"].ty.arity_out(), 1);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
 
 #[test]
@@ -452,8 +452,8 @@ fn signal_input_builtin_legacy_call_style_sugar() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
-    assert_eq!(typed.def_schemes["main"].ty.arity_in(), 0);
-    assert_eq!(typed.def_schemes["main"].ty.arity_out(), 1);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
 
 // Task 13b: the following tests were removed with the signal surface syntax —
@@ -490,8 +490,8 @@ fn combinator_sugar_binds_both_seq_operands() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
-    assert_eq!(typed.def_schemes["main"].ty.arity_in(), 0);
-    assert_eq!(typed.def_schemes["main"].ty.arity_out(), 1);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
 
 #[test]
@@ -506,8 +506,8 @@ fn combinator_sugar_rewrites_where_block_defs() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
-    assert_eq!(typed.def_schemes["main"].ty.arity_in(), 0);
-    assert_eq!(typed.def_schemes["main"].ty.arity_out(), 1);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
+    assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
 
 #[test]
@@ -718,11 +718,11 @@ fn analog_moog_ffi_end_to_end() {
     register_foreign_model(&mut ffi);
 
     let src = r#"main = analog_moog 500.0 0.7 (square 0.0 1.0 0.0)"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -751,11 +751,11 @@ fn eq_parametric_ffi_end_to_end() {
     let src = r#"
         main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0.0 } ] } (square 0.0 1.0 0.0);
     "#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -825,11 +825,11 @@ fn digital_effects_ffi_end_to_end() {
     let src = r#"
         main = delay 0.1 0.3 0.5 (square 0.0 1.0 0.0);
     "#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -854,11 +854,11 @@ fn digital_effects_distortion_runs() {
     let src = r#"
         main = distortion 2.0 1.0 (square 0.0 1.0 0.0);
     "#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -891,11 +891,11 @@ fn digital_effects_limiter_runs() {
     let src = r#"
         main = limiter (-6.0) 0.1 (square 0.0 1.0 0.0);
     "#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -918,11 +918,11 @@ fn generators_ffi_end_to_end() {
     register_foreign_generators(&mut ffi);
 
     let src = r#"main = sine 440.0 1.0 0.0;"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -951,11 +951,11 @@ fn saw_ffi_end_to_end() {
     register_foreign_generators(&mut ffi);
 
     let src = r#"main = saw 440.0 1.0 0.0;"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -979,11 +979,11 @@ fn square_ffi_end_to_end() {
     register_foreign_generators(&mut ffi);
 
     let src = r#"main = square 440.0 1.0 0.0;"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1006,11 +1006,11 @@ fn triangle_ffi_end_to_end() {
     register_foreign_generators(&mut ffi);
 
     let src = r#"main = triangle 440.0 1.0 0.0;"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1035,11 +1035,11 @@ fn noise_ffi_end_to_end() {
     register_foreign_generators(&mut ffi);
 
     let src = r#"main = noise 1.0 0.5;"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1062,11 +1062,11 @@ fn leaky_integrator_ffi_end_to_end() {
     register_foreign_generators(&mut ffi);
 
     let src = r#"main = leaky_integrator 0.5 (square 0.0 1.0 0.0);"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1096,11 +1096,11 @@ fn lowpass_ffi_end_to_end() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"main = lowpass 1000.0 0.7 (square 0.0 1.0 0.0);"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1128,11 +1128,11 @@ fn biquad_ffi_end_to_end() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"main = biquad 0.0 1000.0 0.7 0.0 (square 0.0 1.0 0.0);"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1159,11 +1159,11 @@ fn integrator_ffi_end_to_end() {
     register_foreign_generators(&mut ffi);
 
     let src = r#"main = integrator (square 0.0 1.0 0.0);"#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1190,11 +1190,11 @@ fn eq_parametric_ffi_two_bands() {
             { freq: 3000.0, q: 1.0, gain_db: -3.0, band_type: 4.0 }
         ] } (square 0.0 1.0 0.0);
     "#;
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(defs, expr, ffi).unwrap();
+    let prog = eval_ffi(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));

@@ -18,21 +18,22 @@ use rill_lang::program::WorldState;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Split `src` at the `main = ` binding into `(defs, expr)` for the eval
-/// surface: `main` is not special inside `test_eval`'s defs, so the entry
+/// Split `src` at the `main = ` binding into `(decls, expr)` for the eval
+/// surface: `main` is not special inside `test_eval`'s decls, so the entry
 /// expression is passed separately (and its trailing `;` dropped).
 fn split_main(src: &str) -> (&str, &str) {
-    let (defs, expr) = src
+    let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
-    (defs, expr.trim().trim_end_matches(';'))
+    (decls, expr.trim().trim_end_matches(';'))
 }
 
 /// Compile `src`, run it once, and return the program and its single result.
 fn run(src: &str) -> (WorldState<f32, 256>, Value) {
-    let (defs, expr) = split_main(src);
+    let (decls, expr) = split_main(src);
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let prog =
+        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = output(&prog);
     (prog, v)
 }
@@ -76,10 +77,11 @@ fn output(prog: &WorldState<f32, 256>) -> Value {
 /// buffer generators `sine`/`square` are FFI builtins), so a program may
 /// bridge buffers and arrays.
 fn buffer_program(src: &str) -> (WorldState<f32, 256>, Value) {
-    let (defs, expr) = split_main(src);
+    let (decls, expr) = split_main(src);
     let mut ffi = ForeignRegistry::<f32>::new();
     rill_lang::register::register_foreign_generators(&mut ffi);
-    let prog = eval_ffi(defs, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let prog =
+        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = output(&prog);
     (prog, v)
 }
@@ -91,9 +93,9 @@ fn buffer_program(src: &str) -> (WorldState<f32, 256>, Value) {
 /// text preserved inside the string; a panic in the interpreter fails this
 /// helper outright (the harness reports the panic).
 fn fault(src: &str) -> String {
-    let (defs, expr) = split_main(src);
+    let (decls, expr) = split_main(src);
     let ffi = ForeignRegistry::<f32>::new();
-    match eval_ffi(defs, expr, ffi) {
+    match eval_ffi(decls, expr, ffi) {
         Ok(_) => panic!("expected a fault, but the program ran\nsrc:\n{src}"),
         Err(rill_lang::CompileError::Unsupported(msg)) => msg,
         Err(other) => panic!("expected a latched processing fault, got {other:?}\nsrc:\n{src}"),

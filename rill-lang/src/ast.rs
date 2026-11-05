@@ -235,10 +235,10 @@ pub enum Expr {
     },
     /// Unary negation `-expr`.
     Neg(Box<Expr>, Span),
-    /// `let defs in body` — expression-level mutually-recursive bindings.
+    /// `let decls in body` — expression-level mutually-recursive bindings.
     Let {
         /// Definitions (may contain Anchors and Locals).
-        defs: Vec<Def>,
+        decls: Vec<Decl>,
         /// The expression these bindings are visible in.
         body: Box<Expr>,
         /// Full span.
@@ -575,7 +575,7 @@ impl Param {
 /// This is the intermediate form the parser produces for the Haskell 2010
 /// equation surface (guards, argument patterns). It is consumed by
 /// [`crate::desugar`], which rewrites the whole group into a plain
-/// [`Def::Eval`]; it never reaches inference or lowering.
+/// [`Decl::Eval`]; it never reaches inference or lowering.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Equation {
@@ -587,7 +587,7 @@ pub struct Equation {
     /// §4.4.3). Never empty.
     pub guards: Vec<(Option<Expr>, Expr)>,
     /// The equation's own `where` block (empty when absent).
-    pub where_defs: Vec<Def>,
+    pub where_decls: Vec<Decl>,
     /// Span of the whole equation.
     pub span: Span,
 }
@@ -595,7 +595,7 @@ pub struct Equation {
 /// A definition — top-level, `where`-block, or `let`-block.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum Def {
+pub enum Decl {
     /// `name p1 p2 = body` — one definition form. `sig` is an optional `::`
     /// type annotation (inference-only hint/constraint). Named so it reads as
     /// «evaluable definition» in contrast to the `is_decl()` declarations.
@@ -605,7 +605,7 @@ pub enum Def {
     /// SHORTENING for `f = \x -> e`, so a definition binds a NAME to an
     /// EXPRESSION and the only carrier of parameters is the body's leading
     /// [`Expr::Lambda`] nest (one argument each, curried). A constant is the
-    /// arity-0 case — its body builds no λ. [`Def::arity`] is that one arity.
+    /// arity-0 case — its body builds no λ. [`Decl::arity`] is that one arity.
     Eval {
         /// Definition name.
         name: String,
@@ -613,7 +613,7 @@ pub enum Def {
         /// as its leading λ-nest.
         body: Expr,
         /// Optional where-block definitions.
-        where_defs: Vec<Def>,
+        where_decls: Vec<Decl>,
         /// Optional `:: TypeExpr` signature annotation.
         sig: Option<TypeExpr>,
         /// Bang binding (`let !x = e`): force the right-hand side to WHNF at
@@ -642,7 +642,7 @@ pub enum Def {
         /// ERROR; using the function-bound one at the same two types is legal.
         /// Both facts are load-bearing, so the classification is recorded.
         ///
-        /// It is NOT a second carrier of arity: arity stays [`Def::arity`], the
+        /// It is NOT a second carrier of arity: arity stays [`Decl::arity`], the
         /// body's λ-nest depth. This is a fact about the SOURCE SPELLING, which
         /// the Report makes semantically relevant.
         #[cfg_attr(feature = "serde", serde(default))]
@@ -654,7 +654,7 @@ pub enum Def {
     /// intermediate form the parser records for the whole equation surface
     /// (argument patterns, guards, per-equation `where`). Consecutive
     /// equations of one name form a group; [`crate::desugar`] rewrites the
-    /// group into a single [`Def::Eval`] whose body is a `case`-shaped
+    /// group into a single [`Decl::Eval`] whose body is a `case`-shaped
     /// [`Expr::Match`]. This variant never reaches inference or lowering.
     Equations {
         /// Definition name.
@@ -663,7 +663,7 @@ pub enum Def {
         equations: Vec<Equation>,
         /// Optional `:: TypeExpr` signature annotation written inline
         /// (`f x :: Double -> Double = …`). A standalone signature
-        /// ([`Def::Signature`]) is attached to its group by
+        /// ([`Decl::Signature`]) is attached to its group by
         /// [`crate::desugar`].
         sig: Option<TypeExpr>,
         /// Span of the whole equation.
@@ -804,31 +804,31 @@ pub enum Def {
     },
 }
 
-impl Def {
+impl Decl {
     /// Returns the identifier name of this definition.
     pub fn name(&self) -> &str {
         match self {
-            Def::Eval { name, .. } => name,
-            Def::Equations { name, .. } => name,
-            Def::Signature { name, .. } => name,
-            Def::Data { name, .. } => name,
-            Def::Sum { name, .. } => name,
-            Def::Abstract { name, .. } => name,
-            Def::TypeAlias { name, .. } => name,
-            Def::Newtype { name, .. } => name,
-            Def::Typeclass { name, .. } => name,
-            Def::Instance { class, .. } => class,
-            Def::Foreign { name, .. } => name,
+            Decl::Eval { name, .. } => name,
+            Decl::Equations { name, .. } => name,
+            Decl::Signature { name, .. } => name,
+            Decl::Data { name, .. } => name,
+            Decl::Sum { name, .. } => name,
+            Decl::Abstract { name, .. } => name,
+            Decl::TypeAlias { name, .. } => name,
+            Decl::Newtype { name, .. } => name,
+            Decl::Typeclass { name, .. } => name,
+            Decl::Instance { class, .. } => class,
+            Decl::Foreign { name, .. } => name,
         }
     }
 
     /// Returns the body expression of this definition.
     ///
     /// Declaration variants (`is_decl()`) carry no expression body — callers
-    /// must skip them via [`Def::is_decl`] before calling this.
+    /// must skip them via [`Decl::is_decl`] before calling this.
     pub fn body(&self) -> &Expr {
         match self {
-            Def::Eval { body, .. } => body,
+            Decl::Eval { body, .. } => body,
             _ => unreachable!("declaration variant has no body"),
         }
     }
@@ -844,7 +844,7 @@ impl Def {
     /// ([`crate::types::ty::split_curried_params`]).
     pub fn arity(&self) -> usize {
         match self {
-            Def::Eval { body, .. } => crate::types::infer::leading_lambda_count(body),
+            Decl::Eval { body, .. } => crate::types::infer::leading_lambda_count(body),
             _ => 0,
         }
     }
@@ -863,7 +863,7 @@ impl Def {
     /// is a user-written pattern binding.
     pub fn wrote_params(&self) -> bool {
         match self {
-            Def::Eval { wrote_params, .. } => *wrote_params,
+            Decl::Eval { wrote_params, .. } => *wrote_params,
             _ => false,
         }
     }
@@ -871,13 +871,13 @@ impl Def {
     /// Whether this is a bang binding (`let !x = e`): the right-hand side is
     /// forced to WHNF at the binding point.
     pub fn is_bang(&self) -> bool {
-        matches!(self, Def::Eval { bang: true, .. })
+        matches!(self, Decl::Eval { bang: true, .. })
     }
 
     /// Returns the where-block definitions of this definition.
-    pub fn where_defs(&self) -> &[Def] {
+    pub fn where_decls(&self) -> &[Decl] {
         match self {
-            Def::Eval { where_defs, .. } => where_defs,
+            Decl::Eval { where_decls, .. } => where_decls,
             _ => &[],
         }
     }
@@ -886,35 +886,37 @@ impl Def {
     /// declaration variant or an unannotated binding).
     pub fn sig(&self) -> Option<&TypeExpr> {
         match self {
-            Def::Eval { sig, .. } => sig.as_ref(),
-            Def::Equations { sig, .. } => sig.as_ref(),
-            Def::Signature { sig, .. } => Some(sig),
+            Decl::Eval { sig, .. } => sig.as_ref(),
+            Decl::Equations { sig, .. } => sig.as_ref(),
+            Decl::Signature { sig, .. } => Some(sig),
             _ => None,
         }
     }
 
-    /// Whether this definition is a type declaration (`data`, `type`,
-    /// `newtype`, `typeclass`, `instance`, `foreign`) rather than a signal
-    /// expression definition. Declaration variants carry no inferable body —
-    /// the inference/lowering pipeline skips them via this flag.
+    /// Whether this declaration carries NO inferable body.
     ///
-    /// The parser's intermediate forms ([`Def::Equations`], [`Def::Signature`])
-    /// count as declarations too: they carry no `Def::Eval` body, and
-    /// [`crate::desugar`] removes them before inference. A leak past that pass
-    /// is then skipped rather than misread as an empty binding.
-    pub fn is_decl(&self) -> bool {
+    /// A `data`/`type`/`newtype`/`typeclass`/`instance`/`foreign` declaration is
+    /// METADATA: inference and lowering skip it. The parser's intermediate forms
+    /// ([`Decl::Equations`], [`Decl::Signature`]) are the same — they carry no
+    /// [`Decl::Eval`] body, and [`crate::desugar`] removes them before inference,
+    /// so a leak past that pass is skipped rather than misread as an empty
+    /// binding.
+    ///
+    /// The name states what CALLERS need: not "is this a declaration" (every
+    /// variant is one) but "does this declare metadata instead of a value".
+    pub fn is_type_declaration(&self) -> bool {
         matches!(
             self,
-            Def::Data { .. }
-                | Def::Sum { .. }
-                | Def::Abstract { .. }
-                | Def::TypeAlias { .. }
-                | Def::Newtype { .. }
-                | Def::Typeclass { .. }
-                | Def::Instance { .. }
-                | Def::Foreign { .. }
-                | Def::Equations { .. }
-                | Def::Signature { .. }
+            Decl::Data { .. }
+                | Decl::Sum { .. }
+                | Decl::Abstract { .. }
+                | Decl::TypeAlias { .. }
+                | Decl::Newtype { .. }
+                | Decl::Typeclass { .. }
+                | Decl::Instance { .. }
+                | Decl::Foreign { .. }
+                | Decl::Equations { .. }
+                | Decl::Signature { .. }
         )
     }
 }
@@ -925,7 +927,7 @@ impl Def {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Program {
     /// Top-level definitions.
-    pub defs: Vec<Def>,
+    pub decls: Vec<Decl>,
     /// Evaluation mode selected by a leading `{-# MODE ... #-}` pragma.
     #[cfg_attr(feature = "serde", serde(default))]
     pub mode: Mode,
@@ -938,8 +940,8 @@ pub struct Program {
 
 impl Program {
     /// Returns the `main` definition, if present.
-    pub fn main_def(&self) -> Option<&Def> {
-        self.defs.iter().find(|d| d.name() == "main")
+    pub fn main_decl(&self) -> Option<&Decl> {
+        self.decls.iter().find(|d| d.name() == "main")
     }
 }
 
@@ -1045,7 +1047,7 @@ mod type_expr_tests {
     #[cfg(feature = "serde")]
     #[test]
     fn data_strictness_ast_serde_roundtrips() {
-        let d = Def::Data {
+        let d = Decl::Data {
             name: "P".into(),
             tyvars: vec![],
             fields: vec![
@@ -1054,15 +1056,15 @@ mod type_expr_tests {
             ],
             span: Span::new(0, 10),
         };
-        let s = Def::Sum {
+        let s = Decl::Sum {
             name: "T".into(),
             tyvars: vec![],
             ctors: vec![("C".to_string(), vec![(TypeExpr::TName("Int".into()), true)])],
             span: Span::new(0, 10),
         };
-        for def in [d, s] {
-            let json = serde_json::to_string(&def).unwrap();
-            assert_eq!(serde_json::from_str::<Def>(&json).unwrap(), def);
+        for decl in [d, s] {
+            let json = serde_json::to_string(&decl).unwrap();
+            assert_eq!(serde_json::from_str::<Decl>(&json).unwrap(), decl);
         }
     }
 }

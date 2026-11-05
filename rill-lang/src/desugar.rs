@@ -19,21 +19,21 @@
 //! `where`.
 //!
 //! This is also why the parser keeps a single equation record
-//! ([`Def::Equations`]) for every head it cannot express as the plain
+//! ([`Decl::Equations`]) for every head it cannot express as the plain
 //! `f x = e` shape: the `case`-arm construction for equations lives HERE and
 //! nowhere else. The `case` EXPRESSION parser builds its arms directly from
 //! source text, so the two paths never overlap.
 
 use std::collections::HashMap;
 
-use crate::ast::{Def, DoStmt, Equation, Expr, MatchArm, Param, Pattern, Program, TypeExpr};
+use crate::ast::{Decl, DoStmt, Equation, Expr, MatchArm, Param, Pattern, Program, TypeExpr};
 use crate::error::{CompileError, Span};
 
 /// Rewrite every equation-surface construct in `program` into the core AST.
 ///
 /// Runs after parsing and before inference.
 pub fn desugar_program(program: &mut Program) -> Result<(), CompileError> {
-    program.defs = desugar_defs(std::mem::take(&mut program.defs))?;
+    program.decls = desugar_decls(std::mem::take(&mut program.decls))?;
     Ok(())
 }
 
@@ -43,14 +43,14 @@ pub fn desugar_program(program: &mut Program) -> Result<(), CompileError> {
 /// Standalone signatures are gathered first and attached to the binding of the
 /// same name, so a signature's position never matters to the rest of the
 /// pipeline.
-fn desugar_defs(defs: Vec<Def>) -> Result<Vec<Def>, CompileError> {
-    let signatures = collect_signatures(&defs);
-    let mut out = Vec::with_capacity(defs.len());
-    for def in defs {
-        match def {
+fn desugar_decls(decls: Vec<Decl>) -> Result<Vec<Decl>, CompileError> {
+    let signatures = collect_signatures(&decls);
+    let mut out = Vec::with_capacity(decls.len());
+    for decl in decls {
+        match decl {
             // A standalone signature declares no value of its own.
-            Def::Signature { .. } => {}
-            Def::Equations {
+            Decl::Signature { .. } => {}
+            Decl::Equations {
                 name,
                 equations,
                 sig,
@@ -59,10 +59,10 @@ fn desugar_defs(defs: Vec<Def>) -> Result<Vec<Def>, CompileError> {
                 let sig = sig.or_else(|| signatures.get(&name).cloned());
                 out.push(desugar_equations(&name, &equations, sig, span)?);
             }
-            Def::Eval {
+            Decl::Eval {
                 name,
                 body,
-                where_defs,
+                where_decls,
                 sig,
                 bang,
                 span,
@@ -72,20 +72,20 @@ fn desugar_defs(defs: Vec<Def>) -> Result<Vec<Def>, CompileError> {
                 // A CLASS-CONSTRAINED definition keeps its `where` block on the
                 // node: its body is deferred to per-call-site specialization in
                 // lowering, which reads the block from the registration
-                // (`TypeEnv::constrained_defs`). Every other definition gets the
+                // (`TypeEnv::constrained_sigs`). Every other definition gets the
                 // block as an `Expr::Let` inside its body, so it resolves in the
                 // enclosing λ-environment (Haskell 2010 §4.4.3.3).
                 let constrained = sig.as_ref().is_some_and(|s| s.is_constrained());
                 let body = desugar_expr(body)?;
-                let (body, where_defs) = if constrained {
-                    (body, desugar_defs(where_defs)?)
+                let (body, where_decls) = if constrained {
+                    (body, desugar_decls(where_decls)?)
                 } else {
-                    (attach_where(body, &where_defs)?, Vec::new())
+                    (attach_where(body, &where_decls)?, Vec::new())
                 };
-                out.push(Def::Eval {
+                out.push(Decl::Eval {
                     name,
                     body,
-                    where_defs,
+                    where_decls,
                     sig,
                     bang,
                     wrote_params,
@@ -98,11 +98,12 @@ fn desugar_defs(defs: Vec<Def>) -> Result<Vec<Def>, CompileError> {
     Ok(out)
 }
 
-/// `name → signature` for the standalone `::` declarations in `defs`.
-fn collect_signatures(defs: &[Def]) -> HashMap<String, TypeExpr> {
-    defs.iter()
+/// `name → signature` for the standalone `::` declarations in `decls`.
+fn collect_signatures(decls: &[Decl]) -> HashMap<String, TypeExpr> {
+    decls
+        .iter()
         .filter_map(|d| match d {
-            Def::Signature { name, sig, .. } => Some((name.clone(), sig.clone())),
+            Decl::Signature { name, sig, .. } => Some((name.clone(), sig.clone())),
             _ => None,
         })
         .collect()
@@ -111,9 +112,9 @@ fn collect_signatures(defs: &[Def]) -> HashMap<String, TypeExpr> {
 /// Desugar the bodies of a declaration that carries expressions
 /// (`typeclass` defaults, `instance` method bodies). Every other declaration
 /// passes through untouched.
-fn desugar_decl(def: Def) -> Result<Def, CompileError> {
-    Ok(match def {
-        Def::Typeclass {
+fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
+    Ok(match decl {
+        Decl::Typeclass {
             name,
             var,
             supers,
@@ -125,7 +126,7 @@ fn desugar_decl(def: Def) -> Result<Def, CompileError> {
             for (mname, params, body) in defaults {
                 out.push((mname, params, desugar_expr(body)?));
             }
-            Def::Typeclass {
+            Decl::Typeclass {
                 name,
                 var,
                 supers,
@@ -134,7 +135,7 @@ fn desugar_decl(def: Def) -> Result<Def, CompileError> {
                 span,
             }
         }
-        Def::Instance {
+        Decl::Instance {
             class,
             head,
             ty,
@@ -147,7 +148,7 @@ fn desugar_decl(def: Def) -> Result<Def, CompileError> {
                 let taken = std::mem::replace(body, Expr::Void(span));
                 *body = desugar_expr(taken)?;
             }
-            Def::Instance {
+            Decl::Instance {
                 class,
                 head,
                 ty,
@@ -161,7 +162,7 @@ fn desugar_decl(def: Def) -> Result<Def, CompileError> {
     })
 }
 
-/// Rewrite one equation group into a single `Def::Eval`.
+/// Rewrite one equation group into a single `Decl::Eval`.
 ///
 /// Three shapes, in order:
 ///
@@ -184,7 +185,7 @@ fn desugar_equations(
     equations: &[Equation],
     sig: Option<TypeExpr>,
     span: Span,
-) -> Result<Def, CompileError> {
+) -> Result<Decl, CompileError> {
     // Equations of one group must agree on arity (Haskell 2010 §4.4.3.1).
     let arity = equations.first().map(|e| e.patterns.len()).unwrap_or(0);
     if let Some(bad) = equations.iter().find(|e| e.patterns.len() != arity) {
@@ -352,10 +353,10 @@ fn equation_leaf(equation: &Equation, params: &[Param]) -> Result<Expr, CompileE
         }
         let span = equation.span;
         body = Expr::Let {
-            defs: vec![Def::Eval {
+            decls: vec![Decl::Eval {
                 name: name.clone(),
                 body: Expr::Ref(param.name.clone(), span),
-                where_defs: Vec::new(),
+                where_decls: Vec::new(),
                 sig: None,
                 bang,
                 wrote_params: false,
@@ -391,12 +392,12 @@ fn equation_arm(equation: &Equation) -> Result<MatchArm, CompileError> {
 
 /// Wrap `body` in the equation's `where` bindings, if it has any.
 fn wrap_equation_where(equation: &Equation, body: Expr) -> Result<Expr, CompileError> {
-    if equation.where_defs.is_empty() {
+    if equation.where_decls.is_empty() {
         return Ok(body);
     }
     let span = body.span();
     Ok(Expr::Let {
-        defs: desugar_defs(equation.where_defs.clone())?,
+        decls: desugar_decls(equation.where_decls.clone())?,
         body: Box::new(body),
         span,
     })
@@ -411,16 +412,16 @@ fn wrap_equation_where(equation: &Equation, body: Expr) -> Result<Expr, CompileE
 /// `let` wraps the body directly.
 ///
 /// The parser marks each of its currying λs with the SPAN OF THE PARAMETER it
-/// binds (`curry_defs_in`), which distinguishes them from a λ the user wrote in
+/// binds (`curry_decls_in`), which distinguishes them from a λ the user wrote in
 /// the right-hand side: an explicit `\x -> …` gets the span of the whole
 /// lambda. A `where` clause around such a λ therefore does NOT capture `x` —
 /// exactly Haskell's scoping.
-fn attach_where(body: Expr, where_defs: &[Def]) -> Result<Expr, CompileError> {
-    if where_defs.is_empty() {
+fn attach_where(body: Expr, where_decls: &[Decl]) -> Result<Expr, CompileError> {
+    if where_decls.is_empty() {
         return Ok(body);
     }
-    let defs = desugar_defs(where_defs.to_vec())?;
-    // Peel the parser's curried λ-nest. `curry_defs_in` rewrites every
+    let decls = desugar_decls(where_decls.to_vec())?;
+    // Peel the parser's curried λ-nest. `curry_decls_in` rewrites every
     // multi-parameter definition into a λ-chain and gives each λ the SPAN OF THE
     // PARAMETER it binds; a λ the user wrote in the right-hand side carries the
     // span of the whole lambda instead. That is the only distinction needed:
@@ -443,7 +444,7 @@ fn attach_where(body: Expr, where_defs: &[Def]) -> Result<Expr, CompileError> {
     }
     let span = cur.span();
     let mut result = Expr::Let {
-        defs,
+        decls,
         body: Box::new(cur),
         span,
     };
@@ -466,10 +467,10 @@ fn curried_eval_def(
     body: Expr,
     sig: Option<TypeExpr>,
     span: Span,
-) -> Def {
+) -> Decl {
     let wrote_params = !params.is_empty();
     let mut d = eval_def(name, lambda_wrap(&params, body), sig, span);
-    if let Def::Eval {
+    if let Decl::Eval {
         wrote_params: wp, ..
     } = &mut d
     {
@@ -478,11 +479,11 @@ fn curried_eval_def(
     d
 }
 
-fn eval_def(name: &str, body: Expr, sig: Option<TypeExpr>, span: Span) -> Def {
-    Def::Eval {
+fn eval_def(name: &str, body: Expr, sig: Option<TypeExpr>, span: Span) -> Decl {
+    Decl::Eval {
         name: name.to_string(),
         body,
-        where_defs: Vec::new(),
+        where_decls: Vec::new(),
         sig,
         bang: false,
         wrote_params: false,
@@ -616,10 +617,10 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                     DoStmt::Let(name, e) => {
                         // `let x = e` scopes over the REST of the block: wrap it.
                         tail = Expr::Let {
-                            defs: vec![Def::Eval {
+                            decls: vec![Decl::Eval {
                                 name,
                                 body: desugar_expr(*e)?,
-                                where_defs: vec![],
+                                where_decls: vec![],
                                 sig: None,
                                 bang: false,
                                 wrote_params: false,
@@ -648,8 +649,8 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             }
             tail
         }
-        Expr::Let { defs, body, span } => Expr::Let {
-            defs: desugar_defs(defs)?,
+        Expr::Let { decls, body, span } => Expr::Let {
+            decls: desugar_decls(decls)?,
             body: Box::new(desugar_expr(*body)?),
             span,
         },
@@ -781,46 +782,48 @@ mod tests {
     use num_rational::BigRational;
 
     /// Desugar `src` and return the resulting definitions.
-    fn desugared(src: &str) -> Vec<Def> {
+    fn desugared(src: &str) -> Vec<Decl> {
         let mut program = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         desugar_program(&mut program).unwrap();
-        program.defs
+        program.decls
     }
 
-    fn eval_def_of<'a>(defs: &'a [Def], name: &str) -> &'a Def {
-        defs.iter()
-            .find(|d| d.name() == name && matches!(d, Def::Eval { .. }))
-            .unwrap_or_else(|| panic!("no `Def::Eval` named {name}"))
+    fn eval_decl_of<'a>(decls: &'a [Decl], name: &str) -> &'a Decl {
+        decls
+            .iter()
+            .find(|d| d.name() == name && matches!(d, Decl::Eval { .. }))
+            .unwrap_or_else(|| panic!("no `Decl::Eval` named {name}"))
     }
 
     #[test]
     fn no_intermediate_forms_survive_the_pass() {
         // The pass is the ONLY consumer of the equation surface, so nothing but
-        // core `Def::Eval` nodes may leave it.
+        // core `Decl::Eval` nodes may leave it.
         for src in [
             "f 0.0 = 1.0; f x = x;",
             "f x | x > 0.0 = 1.0 | otherwise = 2.0;",
             "f :: Double -> Double;\nf x = x;",
             "f x = g where { g = x; };",
         ] {
-            let defs = desugared(src);
+            let decls = desugared(src);
             assert!(
-                defs.iter()
-                    .all(|d| !matches!(d, Def::Equations { .. } | Def::Signature { .. })),
-                "`{src}` left an intermediate form behind: {defs:?}"
+                decls
+                    .iter()
+                    .all(|d| !matches!(d, Decl::Equations { .. } | Decl::Signature { .. })),
+                "`{src}` left an intermediate form behind: {decls:?}"
             );
         }
     }
 
     #[test]
     fn guards_become_a_match_arm_with_one_alternative_per_guard() {
-        let defs = desugared("f x | x > 0.0 = 1.0 | otherwise = 2.0;");
-        let def = eval_def_of(&defs, "f");
+        let decls = desugared("f x | x > 0.0 = 1.0 | otherwise = 2.0;");
+        let decl = eval_decl_of(&decls, "f");
         // `f x = …` IS `f = \x -> …` (Haskell 2010 §4.4.3.1), so the parameter
         // is the body's leading λ and the guarded match sits under it.
-        assert_eq!(def.arity(), 1);
-        let Expr::Lambda { body, .. } = def.body() else {
-            panic!("expected `f = \\x -> …`, got {:?}", def.body());
+        assert_eq!(decl.arity(), 1);
+        let Expr::Lambda { body, .. } = decl.body() else {
+            panic!("expected `f = \\x -> …`, got {:?}", decl.body());
         };
         let Expr::Match { arms, .. } = body.as_ref() else {
             panic!("expected a match, got {body:?}");
@@ -837,10 +840,10 @@ mod tests {
 
     #[test]
     fn argument_patterns_become_a_match_chain_over_the_parameters() {
-        let defs = desugared("f 0.0 = 1.0; f x = x;");
-        let def = eval_def_of(&defs, "f");
-        let Expr::Lambda { body, .. } = def.body() else {
-            panic!("expected `f = \\x -> …`, got {:?}", def.body());
+        let decls = desugared("f 0.0 = 1.0; f x = x;");
+        let decl = eval_decl_of(&decls, "f");
+        let Expr::Lambda { body, .. } = decl.body() else {
+            panic!("expected `f = \\x -> …`, got {:?}", decl.body());
         };
         let Expr::Match { arms, .. } = body.as_ref() else {
             panic!("expected a match, got {body:?}");
@@ -855,8 +858,8 @@ mod tests {
         ));
         assert!(matches!(arms[1].pattern, Pattern::Wild));
         assert!(
-            matches!(&arms[1].guards[0].1, Expr::Let { defs, .. }
-                if matches!(&defs[0], Def::Eval { name, .. } if name == "x")),
+            matches!(&arms[1].guards[0].1, Expr::Let { decls, .. }
+                if matches!(&decls[0], Decl::Eval { name, .. } if name == "x")),
             "the catch-all must re-bind `x`: {:?}",
             arms[1].guards[0].1
         );
@@ -864,13 +867,13 @@ mod tests {
 
     #[test]
     fn where_becomes_a_let_inside_the_curried_parameter_nest() {
-        let defs = desugared("f x y = g where { g = x + y; };");
-        let def = eval_def_of(&defs, "f");
-        assert!(def.where_defs().is_empty(), "where must be consumed");
+        let decls = desugared("f x y = g where { g = x + y; };");
+        let decl = eval_decl_of(&decls, "f");
+        assert!(decl.where_decls().is_empty(), "where must be consumed");
         // Two parameters curry into a λ-nest; the `let` sits at its centre so
         // both are in scope.
-        let Expr::Lambda { body, .. } = def.body() else {
-            panic!("expected a curried lambda, got {:?}", def.body());
+        let Expr::Lambda { body, .. } = decl.body() else {
+            panic!("expected a curried lambda, got {:?}", decl.body());
         };
         let Expr::Lambda { body, .. } = body.as_ref() else {
             panic!("expected a second lambda, got {body:?}");
@@ -883,10 +886,10 @@ mod tests {
 
     #[test]
     fn standalone_signature_attaches_to_the_binding() {
-        let defs = desugared("f :: Double -> Double;\nf x = x;");
-        assert_eq!(defs.len(), 1, "the signature is consumed: {defs:?}");
+        let decls = desugared("f :: Double -> Double;\nf x = x;");
+        assert_eq!(decls.len(), 1, "the signature is consumed: {decls:?}");
         assert!(
-            eval_def_of(&defs, "f").sig().is_some(),
+            eval_decl_of(&decls, "f").sig().is_some(),
             "the binding must carry the signature"
         );
     }

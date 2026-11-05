@@ -172,7 +172,7 @@ fn no_second_registry_of_builtin_classes() {
     let toks = lexer::tokenize(src).expect("lexes");
     let program = parser::parse(&toks, src.as_bytes()).expect("parses");
     let mut env = TypeEnv::with_builtins();
-    env.register_decls(&program.defs);
+    env.register_decls(&program.decls);
     assert!(
         env.typeclasses.contains_key("Probe"),
         "a textual declaration registers the class"
