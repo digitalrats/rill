@@ -6,7 +6,7 @@
 //! pages appended only under the `growable-arena` path). RC is a non-atomic
 //! `u32` — the arena is owned by a single thread.
 
-use super::chunked::ChunkedVec;
+use super::chunked::{ChunkedVec, Pages};
 use super::pool::BufferPool;
 
 /// Opaque index into an [`Arena`] slot. Stable across slot reuse.
@@ -84,8 +84,31 @@ pub struct Arena<V: ArenaValue> {
 
 impl<V: ArenaValue> Arena<V> {
     /// Create an arena with `capacity` pre-allocated slots linked into the
-    /// embedded free list.
+    /// embedded free list, owning its slot pages.
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::alloc_slots(capacity, Pages::Owned)
+    }
+
+    /// Create an arena whose slot pages are carved from `pages`.
+    ///
+    /// A world uses this to route the arena through the same [`PageSource`] as
+    /// the sample buffers, so one allocator serves all of its memory. The
+    /// arena NEVER returns a page to the source: logical slot indices map to
+    /// pages by `i >> bits`, so a page that left would break that mapping for
+    /// every later index. Recycling happens at the SLOT level (the free list),
+    /// which is what an `ST` region's `drop_ref` uses.
+    ///
+    /// [`PageSource`]: super::source::PageSource
+    pub fn with_source(
+        capacity: usize,
+        source: std::rc::Rc<std::cell::UnsafeCell<super::source::PageSource>>,
+    ) -> Self {
+        Self::alloc_slots(capacity, Pages::carved(source))
+    }
+
+    /// The one slot-store constructor: `pages` decides where the chunk bytes
+    /// come from, everything else is identical.
+    fn alloc_slots(capacity: usize, pages: Pages<Slot<V>>) -> Self {
         // The page size is CAPPED at 256 slots even when the arena is larger:
         // a single page of `capacity.next_power_of_two()` slots rounds 620 up to
         // 1024 (56 KiB), and an oversized page is what makes a growable arena
@@ -98,7 +121,7 @@ impl<V: ArenaValue> Arena<V> {
         // A small arena keeps its own small page (`min`), so a 4-slot test arena
         // stays one 4-slot page rather than 14 KiB.
         let page_cap = capacity.max(1).next_power_of_two().min(256);
-        let slots = ChunkedVec::with_capacity(capacity, page_cap, |i| Slot::Free {
+        let slots = ChunkedVec::with_pages(pages, capacity, page_cap, |i| Slot::Free {
             next: (i + 1 < capacity).then_some((i + 1) as ArenaRef),
         });
         Self {
@@ -474,6 +497,83 @@ mod tests {
         let a = arena(4);
         assert_eq!(a.slots.chunk_cap(), 4);
         assert_eq!(a.slots.num_chunks(), 1);
+    }
+
+    // ---- carved from a page source ----
+
+    fn carved_arena(
+        cap: usize,
+    ) -> (
+        Arena<Node>,
+        std::rc::Rc<std::cell::UnsafeCell<super::super::source::PageSource>>,
+    ) {
+        let src = std::rc::Rc::new(std::cell::UnsafeCell::new(
+            super::super::source::PageSource::new(),
+        ));
+        (Arena::with_source(cap, std::rc::Rc::clone(&src)), src)
+    }
+
+    #[test]
+    fn a_carved_arena_allocates_and_recycles_like_an_owned_one() {
+        let (mut a, _src) = carved_arena(4);
+        assert_eq!(a.live(), 0);
+        let r = a.alloc(leaf()).unwrap();
+        assert_eq!(a.live(), 1);
+        a.drop_ref(r);
+        assert_eq!(a.live(), 0);
+        let r2 = a.alloc(leaf()).unwrap();
+        assert_eq!(
+            r2, r,
+            "the slot free list is independent of the page source"
+        );
+    }
+
+    #[test]
+    fn a_carved_arena_takes_its_pages_from_the_source() {
+        let (a, src) = carved_arena(620);
+        assert_eq!(a.slots.chunk_cap(), 256, "the page size is unchanged");
+        assert_eq!(a.slots.num_chunks(), 3, "620 slots -> 3 pages of 256");
+        // SAFETY: single-threaded, no live slice.
+        #[allow(unsafe_code)]
+        let live = unsafe { &*src.get() }.live();
+        assert_eq!(live, 3, "each arena page is one source page");
+    }
+
+    #[test]
+    fn a_carved_arena_drops_children_and_recycles_payloads() {
+        let (mut a, _src) = carved_arena(8);
+        let f = a.alloc(leaf()).unwrap();
+        let r = a.alloc(Node { kids: vec![f] }).unwrap();
+        a.copy(f).unwrap();
+        a.drop_ref(r);
+        assert_eq!(a.rc(f), 1, "child survives via extra ref");
+        a.drop_ref(f);
+        assert_eq!(a.rc(f), 0);
+    }
+
+    #[test]
+    fn dropping_slots_does_not_release_pages_to_the_source() {
+        // An `ST` region drops its cells on exit. The arena must recycle SLOTS
+        // without handing a page back: logical indices map to pages by shift, so
+        // a page that left would re-address everything after it.
+        let (mut a, src) = carved_arena(300);
+        let pages_before = {
+            #[allow(unsafe_code)]
+            unsafe { &*src.get() }.slots()
+        };
+        let refs: Vec<_> = (0..300).map(|_| a.alloc(leaf()).unwrap()).collect();
+        for r in refs {
+            a.drop_ref(r);
+        }
+        let live = {
+            #[allow(unsafe_code)]
+            unsafe { &*src.get() }.live()
+        };
+        assert_eq!(live, pages_before, "pages stay carved for the arena's life");
+        // The recycled slots still address correctly.
+        for _ in 0..300 {
+            assert!(a.alloc(leaf()).is_ok(), "freed slots must all be reusable");
+        }
     }
 
     #[test]

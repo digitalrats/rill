@@ -249,7 +249,11 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// maps a declared name back to its IR declaration (for the range clamp and
     /// the built-in push dirt).
     pub(crate) param_names: HashMap<String, usize>,
-    /// Value arena (fixed capacity from IR).
+    /// The world's ONE byte source. Every paged consumer carves from it: the
+    /// value arena's slot pages now, the sample buffers and the payload pool as
+    /// they are converted. A world that carves nothing owns an empty source.
+    pub(crate) pages: std::rc::Rc<std::cell::UnsafeCell<rill_core::memory::PageSource>>,
+    /// Value arena (fixed capacity from IR), carved from [`Self::pages`].
     pub(crate) arena: Arena<Value>,
     /// Per-tick value registers. The store is pre-sized to
     /// `ir.num_value_regs + ir.max_call_regs`: the leading `num_value_regs`
@@ -353,6 +357,9 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             params_dirty: Vec::new(),
             params_meta: Vec::new(),
             param_names: HashMap::new(),
+            pages: std::rc::Rc::new(std::cell::UnsafeCell::new(
+                rill_core::memory::PageSource::new(),
+            )),
             arena: Arena::with_capacity(0),
             value_regs: Vec::new(),
             value_regs_top: 0,
@@ -509,7 +516,13 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // The arena is sized EXACTLY from the IR's build-time capacity bound
         // (computed during lowering); the page door appends pages only when a
         // run outgrows it and the world's `growable` policy allows it.
-        let mut arena = Arena::with_capacity(ir.value_state.capacity);
+        //
+        // Its slot pages come from the world's page source, so the arena and
+        // every later paged consumer share one allocator. The arena never
+        // returns a page (logical slot indices map to pages by shift); an `ST`
+        // region's `drop_ref` recycles SLOTS, which is unaffected.
+        let mut arena =
+            Arena::with_source(ir.value_state.capacity, std::rc::Rc::clone(&self.pages));
         arena.pool = BufferPool::new(ir.value_state.buffer_budget, self.config.growable);
         self.arena = arena;
         self.build_dicts(ir)?;
