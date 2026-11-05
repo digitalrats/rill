@@ -215,50 +215,42 @@ Two behaviours this change FIXED, both measured against GHC 9.10.3:
 
 ## Open defects found while narrowing `Thunk` (2026-11-05)
 
-### `FuncSig::value_ins` encodes an arity the runtime does not carry
+### The FFI channel counters — CLOSED
 
-The defect is a MISMATCH between two representations of arity — not anything
-about buffers, and not an argument from FFI:
+Four counters described a shape the language does not have. All four are gone.
 
-- `Lowerer::emit_call` (`lower.rs:1158`) takes a VECTOR of arguments and, when
-  it holds more than one, DECOMPOSES them into nested unary calls
-  (`emit_call_one` in a loop). That is the runtime's shape: `apply_callable`
-  (`interp.rs:5461`) takes exactly ONE argument.
-- `run_call` (`interp.rs:7119`) reads `frag.sig.value_ins` and copies that many
-  values into the callee's frame.
+- **`FuncSig::value_ins`** — a fragment's "arity". Measured: inside a program it
+  was ALWAYS `0` or `1` (647×`1`, 383×`0`), because `emit_call` decomposes a
+  multi-argument call into nested unary dispatches and the parser curries every
+  application; `f x y z; f 1.0 2.0 3.0` lowers to fragments of `1`. A λ with two
+  parameters is not even expressible (`\\a b -> a` is a parse error). The field
+  is deleted; `run_call` splits a lazy env by `num_capture_cells` (an exact
+  number) and binds the caller's argument list as it is.
+- **`signal_ins`** — duplicated `srcs.len()` (measured 4/4 identical). Deleted.
+- **`signal_outs`** — a foreign call returns ONE value, so an output COUNT cannot
+  describe it: a `Pair (FixedBuffer Double) (FixedBuffer Double)` is one
+  record-typed value with two FIELDS, and `Pair Int Int` has two fields and zero
+  buffers. Deleted, with the multi-output assembly in lowering.
+- **`n_buf_args`** — an `operands` count that was always the site's own
+  `srcs.len()`; renamed and reduced to that.
 
-So the field is a COUNT of arguments while every dispatch is a chain of unary
-applications. Measured, inside a program the count is therefore always `0` or
-`1`: `f x y z; f 1.0 2.0 3.0`, `(f 1.0) 2.0 3.0` and
-`compose f g = \x -> f (g x)` each lower to ONE fragment with
-`value_ins == 1`; a constant program has zero fragments.
+The `MultichannelBlock` path went with them: measured, nothing in the workspace
+calls `register_multichannel_block`, and a foreign call has one result to
+dispatch to. `MultichannelBlockBuiltin`, `BuiltinFactoryKind::MultichannelBlock`,
+`register_multichannel_block`, `BuiltinInst::MultichannelBlock` and
+`outs_from_typeexpr` are removed. The result-element VALIDATION they carried was
+not dropped: `validate_result_typeexpr` keeps "the host must be able to produce
+the result's element" (`FixedBuffer Int` is still rejected).
 
-The mismatch is WRITEABLE at exactly one site: `build_ffi_arrow`
-(`lower.rs:8999`) sets `value_ins = n_buf_args`, i.e. it writes the FFI
-SIGNATURE's buffer count instead of the shape of the call that will dispatch the
-fragment. Today that stays `<= 1` (measured: each of the 24 `foreign`
-declarations has at most one `FixedBuffer` input), so nothing misbehaves yet —
-but the field permits a value the unary dispatch cannot honour, and that is what
-makes it a defect rather than a harmless count.
-
-FFI is therefore the SYMPTOM, not the evidence: it is merely the one writer that
-computes the number from something other than the call shape. A two-buffer
-operation does exist — `lerp :: FixedBuffer Double -> FixedBuffer Double ->
-FixedBuffer Double; lerp a b = a + b` — and it lowers to
-`ValueBufferBin { dst, op, a, b }`, an INSTRUCTION over two registers, with every
-fragment at `value_ins == 0`. That is the point: the language combines two
-buffers without ever needing an arity-2 frame, so "arities above one do not
-exist here" is a statement about DISPATCH, not about the language's operations.
-
-It is NOT dead: `run_call` splits the lazy env record by it
-(`fields.len() - value_ins`) and bounds the argument copy (`take(value_ins)`).
-Making it agree with the unary dispatch (a `bool`, no count at all, or a nested
-shape emitted by `build_ffi_arrow`) is a separate change with its own
-measurement; it stays out of the type-encoding work.
-
-**Owner: the IR value track. Reproduction: `Ir::fragments[0].sig.value_ins` is
-`1` for `f x y z = x + y + z; f 1.0 2.0 3.0` and `0` for `sine 440.0 0.5 0.0`;
-`build_ffi_arrow` is the only site that writes it from a signature count.**
+**What replaced the heuristics.** `exec_value_foreign` now UNBOXES each operand
+(a buffer's own page, or a scalar broadcast) and BOXES one result, so
+`Algorithm::process(Option<&[T]>, &mut [T])` keeps its plain-slice API and
+nothing outside `rill-lang` changed. The old code asserted that input and output
+registers must DIFFER and copied the input into a scratch buffer first; both were
+guesses about the algorithm's behaviour, and `rill-core-dsp`'s design permits
+writing the output in place (`OnePole::process` reads `input[i]` then writes
+`output[i]`). Tests: `tests/ffi_boundary.rs`, `tests/one_result_one_arity.rs`.
+Gate: 1396 passing / 27 failing, the same SET as HEAD.
 
 ### `is_unknown_thunk` and the `Thunk([], [])` it looks for are both dead — CLOSED
 
