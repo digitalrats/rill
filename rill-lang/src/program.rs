@@ -443,8 +443,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// declaration (the field owns it).
     pub fn seat(&mut self, ir: &Ir) -> Result<(), CompileError> {
         // The world's parameter store owns the rate: a caller pre-seeds
-        // `params.sample_rate` before seating (there is no rate argument).
-        let sample_rate = self.params.sample_rate;
+        // `params.sample_rate` before seating (there is no rate argument). The
+        // rate matters at CREATION time now, not here.
         // The buffer pool is a view over the world's page source, and it starts
         // EMPTY: a page is taken by the constructor that builds a buffer. It is
         // installed before the factories run because a factory may want a page

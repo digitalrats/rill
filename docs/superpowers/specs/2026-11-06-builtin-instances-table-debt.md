@@ -1,7 +1,7 @@
 # Built-in instances: table-at-seat as architectural debt
 
-**Status:** architectural debt, scheduled decoupling for OD-71/OD-68.
-**No measured behavioural defect.**
+**Status:** DECOUPLING DONE (`aff533b`); remaining work is the per-thread
+region (OD-71/OD-68). **No measured behavioural defect was ever found.**
 
 This note exists because an earlier version of `DOCS-GAPS.md` called
 "built-in instances are created BEFORE the program runs" the *root defect* of
