@@ -646,9 +646,10 @@ fn infer_method_under_given(
     span: Span,
 ) -> Result<ArrowTy, CompileError> {
     let cv_subst = ClassVarSubst::Ty(given.abstract_ty());
-    let env = ctx.env.clone();
     let (param_tys, ret) =
-        signature_param_and_result_tys_conv(&env, class_var, &cv_subst, sig, || ctx.fresh_vty());
+        signature_param_and_result_tys_conv(&ctx.env, class_var, &cv_subst, sig, || {
+            ValueTy::Var(ctx.bump())
+        });
     let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
     apply_args_curried(ctx, &param_tys, &ret, args, span, "method", ArgUnify::Exact)
 }
@@ -2506,7 +2507,8 @@ pub(crate) fn prepend_instance_head_args(
 /// The caller restores `ctx.given` to the returned value afterwards.
 fn set_instance_given(ctx: &mut Ctx, class: &str, ctor: &str) -> Vec<GivenVar> {
     let saved = ctx.given.clone();
-    for (cclass, cvar) in instance_constraints(&ctx.env.clone(), class, ctor) {
+    let constraints = instance_constraints(&ctx.env, class, ctor);
+    for (cclass, cvar) in constraints {
         let Some(bound) = ctx.type_var_bindings.get(&cvar).cloned() else {
             continue;
         };
@@ -2635,12 +2637,12 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // 3. Method parameters, with the instance's head arguments restored.
     let mut param_tys = signature_param_tys(ctx, class_var, &cv_subst, sig);
     prepend_instance_head_args(
-        &ctx.env.clone(),
+        &ctx.env,
         class_name,
         &mut param_tys,
         ty_name,
-        &ctx.type_var_bindings.clone(),
-        || ctx.fresh_vty(),
+        &ctx.type_var_bindings,
+        || ValueTy::Var(ctx.bump()),
     );
     for (i, p) in params.iter().enumerate() {
         let ty = match param_bindings {
@@ -3244,17 +3246,14 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // return, class var → concrete constructor): result-directed method
             // calls inside (`pure x = return x`) resolve by it.
             let body_expected = match (class_var, method_sig) {
-                (Some(cv), Some(crate::ast::TypeExpr::TFunc(_, ret))) => {
-                    let env = ctx.env.clone();
-                    Some(
-                        signature_param_tys_conv(&env, &cv, &cv_subst, ret.as_ref(), || {
-                            ctx.fresh_vty()
-                        })
-                        .first()
-                        .cloned()
-                        .unwrap_or(ValueTy::Double),
-                    )
-                }
+                (Some(cv), Some(crate::ast::TypeExpr::TFunc(_, ret))) => Some(
+                    signature_param_tys_conv(&ctx.env, &cv, &cv_subst, ret.as_ref(), || {
+                        ValueTy::Var(ctx.bump())
+                    })
+                    .first()
+                    .cloned()
+                    .unwrap_or(ValueTy::Double),
+                ),
                 _ => None,
             };
             for (p, pt) in params.iter().zip(param_tys.iter()) {
@@ -6691,7 +6690,6 @@ fn infer_ref_expected(
                     });
                 };
                 let sig = sig.as_ref().expect("result-directed sig");
-                let env = ctx.env.clone();
                 let cv_var = ctx.fresh_id();
                 // The expected type may still be a VARIABLE that a sibling
                 // argument will constrain (`mappend mempty 3.5`: `mempty`'s
@@ -6739,16 +6737,21 @@ fn infer_ref_expected(
                     // `sig` here rather than guessed from the arity — routing a
                     // bare `m` through the curried application would wrap it in
                     // a `Thunk`, which no class variable can unify with.
-                    let env = ctx.env.clone();
                     // `signature_param_and_result_tys_conv` reports `None` for
                     // the result EXACTLY when the signature is not a function
                     // type — a nullary method. That is the reliable signal: a
                     // `sig_arg_count()` on the wrapped spelling can disagree.
-                    let mut it = (0..8).map(|_| ctx.fresh_vty());
-                    let (first, ret) =
-                        signature_param_and_result_tys_conv(&env, &class_var, &subst, sig, || {
-                            it.next().unwrap_or(ValueTy::Double)
-                        });
+                    let mut it = (0..8)
+                        .map(|_| ctx.fresh_vty())
+                        .collect::<Vec<_>>()
+                        .into_iter();
+                    let (first, ret) = signature_param_and_result_tys_conv(
+                        &ctx.env,
+                        &class_var,
+                        &subst,
+                        sig,
+                        || it.next().unwrap_or(ValueTy::Double),
+                    );
                     let nullary = ret.is_none();
                     if nullary {
                         let value_ty = ret
@@ -6775,13 +6778,13 @@ fn infer_ref_expected(
                     );
                 } else {
                     match method_dispatch_key(
-                        &env,
+                        &ctx.env,
                         &class_name,
                         &class_var,
                         sig,
                         &exp,
                         cv_var,
-                        || ctx.fresh_vty(),
+                        || ValueTy::Var(ctx.bump()),
                     ) {
                         Some(pair) => pair,
                         None => {
@@ -6957,13 +6960,12 @@ fn infer_ref_expected(
                     // `fold mappend …` compare against the implementation's own
                     // parameter names.
                     let cv_subst = ClassVarSubst::Ty(cand_ty);
-                    let env = ctx.env.clone();
                     let (arg_tys, ret_ty) = signature_param_and_result_tys_conv(
-                        &env,
+                        &ctx.env,
                         &class_var,
                         &cv_subst,
                         sig,
-                        || ctx.fresh_vty(),
+                        || ValueTy::Var(ctx.bump()),
                     );
                     // The method's contract is its curried signature: a
                     // nullary method's single signature type stands alone, a
@@ -8968,12 +8970,17 @@ fn infer_apply_impl_inner(
                         literal: false,
                     });
                     let subst = ClassVarSubst::Var(cv_var);
-                    let env = ctx.env.clone();
-                    let mut it = (0..8).map(|_| ctx.fresh_vty());
-                    let (param_tys, ret) =
-                        signature_param_and_result_tys_conv(&env, &class_var, &subst, sig, || {
-                            it.next().unwrap_or(ValueTy::Double)
-                        });
+                    let mut it = (0..8)
+                        .map(|_| ctx.fresh_vty())
+                        .collect::<Vec<_>>()
+                        .into_iter();
+                    let (param_tys, ret) = signature_param_and_result_tys_conv(
+                        &ctx.env,
+                        &class_var,
+                        &subst,
+                        sig,
+                        || it.next().unwrap_or(ValueTy::Double),
+                    );
                     // A NULLARY method's value IS the container, with no arrow to
                     // apply — `signature_param_and_result_tys_conv` reports `None`
                     // for its result exactly then.
@@ -8996,7 +9003,6 @@ fn infer_apply_impl_inner(
                         ArgUnify::Exact,
                     );
                 };
-                let env = ctx.env.clone();
                 // An expectation that is still a VARIABLE is not a failure: it
                 // is the ordinary mid-inference state (Haskell 2010 §4.3.4).
                 // `fromInteger 2 + 0.5` has ONE `a` shared by `(+)`, `Num a`
@@ -9026,12 +9032,17 @@ fn infer_apply_impl_inner(
                         ValueTy::Var(id) => ClassVarSubst::Var(*id),
                         _ => ClassVarSubst::Ty(resolved_exp2.clone()),
                     };
-                    let env2 = ctx.env.clone();
-                    let mut it = (0..8).map(|_| ctx.fresh_vty());
-                    let (param_tys, ret) =
-                        signature_param_and_result_tys_conv(&env2, &class_var, &subst, sig, || {
-                            it.next().unwrap_or(ValueTy::Double)
-                        });
+                    let mut it = (0..8)
+                        .map(|_| ctx.fresh_vty())
+                        .collect::<Vec<_>>()
+                        .into_iter();
+                    let (param_tys, ret) = signature_param_and_result_tys_conv(
+                        &ctx.env,
+                        &class_var,
+                        &subst,
+                        sig,
+                        || it.next().unwrap_or(ValueTy::Double),
+                    );
                     if ret.is_none() {
                         let value_ty = param_tys
                             .first()
@@ -9060,11 +9071,15 @@ fn infer_apply_impl_inner(
                         ArgUnify::Exact,
                     );
                 }
-                let Some((ty_name, cv_subst)) =
-                    method_dispatch_key(&env, &class_name, &class_var, sig, &exp, cv_var, || {
-                        ctx.fresh_vty()
-                    })
-                else {
+                let Some((ty_name, cv_subst)) = method_dispatch_key(
+                    &ctx.env,
+                    &class_name,
+                    &class_var,
+                    sig,
+                    &exp,
+                    cv_var,
+                    || ValueTy::Var(ctx.bump()),
+                ) else {
                     return Err(CompileError::Type {
                         msg: format!(
                             "cannot resolve method `{name}` of `{class_name}`: the expected type is not concrete"
@@ -9296,7 +9311,6 @@ fn infer_apply_impl_inner(
                 // position. `?gain > 0.5` has an unresolved actor parameter in
                 // the selector slot and a `Double` literal beside it; Haskell
                 // unifies the two and selects `Ord Double`.
-                let env = ctx.env.clone();
                 // A NON-selector operand's own typing failure is not this
                 // dispatch's to report: the argument is typed again against the
                 // method's parameter type below, where the diagnostic names the
@@ -9335,13 +9349,13 @@ fn infer_apply_impl_inner(
                         // `Var` in the selector position names no instance.
                         let vty = ctx.subst.resolve_value(&vty);
                         Ok(method_dispatch_key(
-                            &env,
+                            &ctx.env,
                             &class_name,
                             &class_var,
                             sig,
                             &vty,
                             cv_var,
-                            || ctx.fresh_vty(),
+                            || ValueTy::Var(ctx.bump()),
                         ))
                     };
                 // An integer LITERAL is `fromInteger`-polymorphic (Haskell 2010
@@ -9443,13 +9457,12 @@ fn infer_apply_impl_inner(
                         ClassVarSubst::Var(v) => ValueTy::Var(v),
                         _ => unreachable!("a fresh abstract class variable"),
                     };
-                    let env_clone = ctx.env.clone();
                     let (param_tys, ret) = signature_param_and_result_tys_conv(
-                        &env_clone,
+                        &ctx.env,
                         &class_var,
                         &cv_subst,
                         sig,
-                        || ctx.fresh_vty(),
+                        || ValueTy::Var(ctx.bump()),
                     );
                     let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
                     let what = format!("method `{name}` of `{class_name}`");
@@ -9614,13 +9627,12 @@ fn infer_apply_impl_inner(
                 // body's tail a `Num Int` application instead of a result-directed
                 // call with no expected type.
                 let body_expected = {
-                    let env_clone = ctx.env.clone();
                     let (_p_tys, ret) = signature_param_and_result_tys_conv(
-                        &env_clone,
+                        &ctx.env,
                         &class_var,
                         &cv_subst,
                         sig,
-                        || ctx.fresh_vty(),
+                        || ValueTy::Var(ctx.bump()),
                     );
                     ret
                 };
@@ -9829,11 +9841,11 @@ fn infer_apply_impl_inner(
             // as expected (so `bind mx (fn x -> return x)` resolves `return` by
             // the monad), then bind all params.
             let (mut param_tys, result_ty) = signature_param_and_result_tys_conv(
-                &ctx.env.clone(),
+                &ctx.env,
                 &class_var,
                 &ClassVarSubst::Ctor(ctor.clone(), Vec::new()),
                 sig,
-                || ctx.fresh_vty(),
+                || ValueTy::Var(ctx.bump()),
             );
             // A partial instance head (`Kleisli m` → head arg `m`): the
             // signature-converted container type drops the head (`a b c` →
@@ -9843,12 +9855,12 @@ fn infer_apply_impl_inner(
             // result-directed second arg (`arr g`) then resolves `return` by the
             // monad.
             prepend_instance_head_args(
-                &ctx.env.clone(),
+                &ctx.env,
                 &class_name,
                 &mut param_tys,
                 &ctor,
-                &ctx.type_var_bindings.clone(),
-                || ctx.fresh_vty(),
+                &ctx.type_var_bindings,
+                || ValueTy::Var(ctx.bump()),
             );
             // The body's expected type is the method's own RESULT (with the
             // instance head args restored), so a default/instance body that
@@ -9859,12 +9871,12 @@ fn infer_apply_impl_inner(
             // type unknown". The result shares fresh vars with `param_tys`.
             let body_expected = result_ty.map(|mut rt| {
                 prepend_instance_head_args(
-                    &ctx.env.clone(),
+                    &ctx.env,
                     &class_name,
                     std::slice::from_mut(&mut rt),
                     &ctor,
-                    &ctx.type_var_bindings.clone(),
-                    || ctx.fresh_vty(),
+                    &ctx.type_var_bindings,
+                    || ValueTy::Var(ctx.bump()),
                 );
                 rt
             });
