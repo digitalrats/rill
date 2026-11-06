@@ -883,13 +883,6 @@ pub enum ValueInstr {
         /// Index into [`Ir::fragments`].
         fragment: usize,
     },
-    /// Share a value (RC++).
-    ValueCopy {
-        /// Destination value register (same slot).
-        dst: usize,
-        /// Source value register.
-        src: usize,
-    },
     /// Drop a value (RC--, free at 0).
     ValueDrop {
         /// Value register to drop.
@@ -1043,11 +1036,9 @@ pub enum ValueInstr {
         /// Source value register.
         src: usize,
     },
-    // ---- Whole-buffer value ops (B3-2: signal programs on the value track) ----
-    // Each op operates on a `Value::Buffer(usize)` value register — the buffer
-    // index IS the value register index (block-register 1:1 translation). The
-    // physical memory is the program's `Vec<RegionHandle<T>>` table (SP-4
-    // big-object memory); mutation is in-place via `with_data_mut`.
+    // ---- Whole-buffer value ops ----
+    // Each op operates on a `Value::Buffer(usize)` value register. The physical
+    // memory is the world's page pool; mutation is in-place via `with_data_mut`.
     /// Fill the destination buffer with a constant.
     ValueBufferConst {
         /// Destination value register (holds `Value::Buffer(dst)`).
@@ -1074,13 +1065,6 @@ pub enum ValueInstr {
         a: usize,
         /// Second operand value register (holds `Value::Buffer(b)`).
         b: usize,
-    },
-    /// Copy one buffer to another (wire).
-    ValueBufferMove {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Source value register (holds `Value::Buffer(src)`).
-        src: usize,
     },
     /// Fill a buffer with a scalar value register's Double payload.
     ValueBufferFill {
@@ -1116,13 +1100,6 @@ pub enum ValueInstr {
         dst: usize,
         /// Index into [`Ir::builtins`] — the RECIPE to build.
         recipe: usize,
-    },
-    /// Fill the destination buffer with a named parameter value.
-    ValueBufferParamRead {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Index into [`Ir::params`].
-        idx: usize,
     },
     /// One-pole scan across a block: `y[0] = a·x[0]`,
     /// `y[i] = y[i-1] + a·(x[i] - y[i-1])`.
@@ -1335,9 +1312,9 @@ pub struct Ir {
     /// result. Set at lower time (`lw.value_regs_out[0]`) and captured by
     /// [`exec_entry`](crate::backend::interp::exec_entry) — which forces it to
     /// WHNF and copies it into [`WorldState::result`](crate::program::WorldState::result).
-    /// Architecturally there are no signal programs (no output channels): every
-    /// program is a value program whose result is one register — buffer results
-    /// are `Value::Buffer(idx)` arena values, not channels.
+    /// Every program's result is one register: a buffer result is a
+    /// `Value::Buffer(idx)` arena value, an ordinary value like any other. There
+    /// is no output-channel count to reconcile.
     pub result_reg: usize,
     /// Named function values referenced by [`ValueInstr::ValueCallFunc`].
     pub value_funcs: Vec<ValueFunc>,

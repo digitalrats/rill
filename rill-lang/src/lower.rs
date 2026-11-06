@@ -273,10 +273,8 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueBufferConst { .. }
             | ValueInstr::ValueBufferUn { .. }
             | ValueInstr::ValueBufferBin { .. }
-            | ValueInstr::ValueBufferMove { .. }
             | ValueInstr::ValueBufferFill { .. }
             | ValueInstr::ValueCallForeign { .. }
-            | ValueInstr::ValueBufferParamRead { .. }
             // The scan allocates the `Value::Buffer` marker slot like every
             // other buffer op.
             | ValueInstr::ValueBufferScan { .. }
@@ -11166,16 +11164,9 @@ fn lower_program(
         array_hole_frag: None,
     };
 
-    // `main :: IO ()` takes NO channel arguments: a program's input arrives
-    // through the IO monad (`read stdin`, `makeInputStream`), never as a
-    // pre-materialized buffer argument. The former channel loop here emitted
-    // one `ValueBufferLoadInput` per input and pushed its register into
-    // `main_args`; both died with the signal-transform surface, and
-    // `input_channels` has been 0 at every call site, so the loop never ran.
-    // Value-output programs lower through the value track; signal-output
-    // programs through the block track. The two tracks never mix — inference
-    // guarantees a value-typed body has arity_in() == 0, so `main_args` is
-    // empty on the value path.
+    // `main :: IO ()` takes NO arguments: a program's input arrives through the
+    // IO monad (`read stdin`, `makeInputStream`), never as a pre-materialized
+    // buffer. There is no channel parameter and no input table to fill.
     //
     // An IO program is just a value program: `main`'s value is the `IO ()`
     // action the runner applies to the realized `World`. Its value register is

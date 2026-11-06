@@ -158,9 +158,10 @@ impl StreamHandle {
 /// The config carries **policy and external wiring only — no storage sizes**.
 /// Every structural size is read from the compiled [`Ir`] at
 /// [`seat`](WorldState::seat) time (the register store from
-/// `ir.num_value_regs + ir.max_call_regs`, the buffer table from
-/// `ir.num_buffers`, the arena from `ir.value_state.capacity`), so a world can
-/// never be sized by a guess that disagrees with the program it runs.
+/// `ir.num_value_regs + ir.max_call_regs`, the arena from
+/// `ir.value_state.capacity`), so a world can never be sized by a guess that
+/// disagrees with the program it runs. Buffer pages are NOT sized from the IR:
+/// a page is taken by the constructor that builds a buffer.
 ///
 /// [`Default`] carries the caller-independent policy: arena growth follows the
 /// `growable-arena` crate feature, no FFI registry is attached, and the
@@ -240,7 +241,7 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// Lines written to `stderr`, in program order.
     pub stderr: Vec<String>,
     /// Delay lines: region-backed ring buffers, one per `@` site.
-    /// Program-level signal buffer table (SP-4 big-object memory): one
+    /// Program-level buffer table: one
     /// `RegionHandle<T>` per `Value::Buffer` index, each carved at length
     /// `BUF` from a [`BufferAllocator`] at build. `Value::Buffer(i)` resolves
     /// against `buffers[i]`; mutation is in-place via `with_data_mut`.
@@ -455,8 +456,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// [`ffi`](WorldConfig::ffi) registry.
     ///
     /// The seat is the code-meets-memory boundary. It reads **only** the IR's
-    /// layout (register store, block state, buffer table, tapes, delay sites,
-    /// arena capacity, parameter declarations) and applies the world's
+    /// layout (register store, arena capacity, parameter declarations) and
+    /// applies the world's
     /// [`growable`](WorldConfig::growable) memory policy; no storage size comes
     /// from configuration. An unresolvable built-in name is a [`CompileError`]
     /// here — before any run can reach an effect.
@@ -495,9 +496,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         Ok(())
     }
 
-    /// Size the IR-derived structural tables (everything the seat owns except
-    /// the tapes, delay sites and built-in instances built from the
-    /// allocator).
+    /// Size the IR-derived structural tables: the register store, the arena,
+    /// the parameter metadata and the dictionary table.
     fn fill_layout(&mut self, ir: &Ir) -> Result<(), CompileError> {
         // A seat (re)defines the whole value track. Refs from an earlier
         // seat/run belong to the arena replaced below, so the bookkeeping is

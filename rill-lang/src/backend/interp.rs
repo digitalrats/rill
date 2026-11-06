@@ -84,21 +84,18 @@ pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
 /// completion and capture the result register into [`world.main`].
 ///
 /// This is the single execution mode of a rill-lang program. It evaluates ALL
-/// of the program's value-level semantics (whole-buffer `Value::Buffer` ops,
-/// value ops, effectful `IO` actions built as values) by walking the top-level
-/// track — the program's own `value_blocks` at base 0, exactly like a fragment
-/// body but WITHOUT a call frame. There is NO env record, NO `run_call`, NO
-/// fragment wrapper: the entry is a plain top-level value-track binding, and
-/// architecturally the language has no signal programs (0/1-argument lambdas
-/// only) — the run is one block-walk that ends at the entry's terminal. There
-/// is NO per-block signal tick loop: the walk runs once to its terminal and
-/// the result register is captured into the world's `main`.
+/// of the program's semantics (whole-buffer `Value::Buffer` ops, value ops,
+/// effectful `IO` actions built as values) by walking the top-level track — the
+/// program's own `value_blocks` at base 0, exactly like a fragment body but
+/// WITHOUT a call frame. There is NO env record, NO `run_call`, NO fragment
+/// wrapper: the entry is a plain top-level binding. The walk runs ONCE to the
+/// entry's terminal and the result register is captured into the world's
+/// `main` — there is no per-block tick loop to iterate.
 /// Returns a `ProcessError` when the run latched one (a collection capacity
 /// overflow — a user error, not a build bug).
 ///
-/// The run length is [`BUF`]: the whole-buffer value operations fill a full
-/// block, and the value state reads (`smooth`, delay lines) read `block_len`,
-/// so it must equal the length the block was written with.
+/// The run length is [`BUF`]: the whole-buffer operations fill a full block, so
+/// `block_len` must equal the length the block was written with.
 pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -288,8 +285,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), ProcessError> {
-    // Run one value-track pass with no signal outputs: `main`'s value (the IO
-    // action) lands in `world.main`.
+    // Run the entry once: `main`'s value (the IO action) lands in `world.main`.
     exec_entry(ir, world)?;
 
     let mut drops = std::mem::take(&mut world.drops_scratch);
@@ -524,16 +520,15 @@ fn alloc_owned<T: Transcendental, const BUF: usize>(
 /// value.
 ///
 /// The fallback is the ABSOLUTE register index `reg + base` whenever the buffer
-/// table covers it (the normal program-level case: 1-to-1 signal lowering and
-/// `Ir::num_buffers == Ir::next_value_reg`), so a fragment-relative caller can
-/// no longer silently address a different program register's buffer.
+/// table covers it — the normal program-level case, where a register and its
+/// buffer slot are the same index — so a fragment-relative caller can no longer
+/// silently address a different program register's buffer.
 ///
-/// `Ir::num_buffers` counts PROGRAM-level registers only: a fragment's scratch
-/// registers are numbered from 0 in the fragment IR and offset by `base` at run
-/// time, so `base + reg` can exceed the table. Signal-lowering buffer ops inside
-/// a fragment therefore keep addressing their fragment-relative index (the
-/// established convention); the guard keeps that from becoming an out-of-bounds
-/// table access.
+/// The table covers PROGRAM-level registers only: a fragment's scratch registers
+/// are numbered from 0 in the fragment IR and offset by `base` at run time, so
+/// `base + reg` can exceed it. A buffer op inside a fragment therefore keeps
+/// addressing its fragment-relative index; the guard keeps that from becoming an
+/// out-of-bounds table access.
 fn buffer_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -2665,13 +2660,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 },
             );
         }
-        ValueInstr::ValueCopy { dst, src } => match world.value_regs[*src + base] {
-            Some(sr) => {
-                let copied = copy_owned(ir, world, sr);
-                world.value_regs[*dst + base] = copied;
-            }
-            None => world.value_regs[*dst + base] = None,
-        },
         ValueInstr::ValueMove { dst, src } => {
             // A move overwrites `dst`, so release any previous occupant (dst
             // regs are SSA in lowering, but re-assignment must not leak) — and
@@ -2939,8 +2927,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // unbound env (v1 named references) falls back to a fresh Void slot
             // the callable owns outright. The cell is created with rc 1 and is
             // referenced only by this callable value — copies of it SHARE the
-            // slot (`ValueCopy`/`copy_owned`), never duplicating the cell, so
-            // forcing can mutate it in place.
+            // slot (`copy_owned`), never duplicating the cell, so forcing can
+            // mutate it in place.
             let cell = match world.arena.alloc(Value::ThunkCell(ThunkState::Unforced)) {
                 Ok(c) => c,
                 Err(_) => {
@@ -2989,12 +2977,12 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 None => world.value_regs[*dst + base] = None,
             }
         }
-        // ---- Whole-buffer value ops (B3-2) ----
-        // Each op reads its operand value registers' `Value::Buffer` indices,
-        // operates on the program's `RegionHandle` buffer table IN-PLACE (via
+        // ---- Whole-buffer value ops ----
+        // Each op reads its operand value registers' `Value::Buffer` handles,
+        // operates on the program's page-backed buffers IN-PLACE (via
         // `with_data`/`with_data_mut`), and stores a fresh `Value::Buffer(dst)`
-        // marker into the destination value register. The buffer index equals
-        // the value register index (1:1 signal lowering).
+        // marker into the destination value register. A buffer op therefore
+        // allocates exactly one arena slot: the marker.
         ValueInstr::ValueBufferConst { dst, value } => {
             let n = world.block_len;
             let di = match take_buffer_page(ir, world) {
@@ -3084,17 +3072,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             });
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
-        ValueInstr::ValueBufferMove { dst, src } => {
-            let n = world.block_len;
-            let si = buffer_page(ir, world, *src, base);
-            let Some(di) = take_buffer_page(ir, world) else {
-                return;
-            };
-            let mut scratch = [T::ZERO; BUF];
-            si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
-            di.with_data_mut(|b| b[..n].copy_from_slice(&scratch[..n]));
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
-        }
         ValueInstr::ValueBufferFill { dst, src } => {
             // Broadcast a scalar Double value register into a buffer constant.
             let n = world.block_len;
@@ -3157,15 +3134,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 return;
             };
             exec_value_foreign(ir, world, *dst, srcs, instance, base);
-        }
-        ValueInstr::ValueBufferParamRead { dst, idx } => {
-            let n = world.block_len;
-            let v = T::from_f64(param_at(ir, world, *idx));
-            let Some(di) = take_buffer_page(ir, world) else {
-                return;
-            };
-            di.with_data_mut(|b| b[..n].fill(v));
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
     }
 }
@@ -7908,8 +7876,8 @@ fn memoize_bottom<T: Transcendental, const BUF: usize>(
 
 /// Execute a whole-buffer foreign built-in over `Value::Buffer` operands.
 ///
-/// B3-2: the value-track `ValueCallForeign` arm. UNBOXES every `srcs` value into
-/// samples (a buffer's own page, or a scalar broadcast), calls
+/// The `ValueCallForeign` arm. UNBOXES every `srcs` value into samples (a
+/// buffer's own page, or a scalar broadcast), calls
 /// `Algorithm::process`, and BOXES the single result into `dst` as one arena
 /// value. The algorithm keeps its plain-slice API: everything about how a value
 /// becomes samples lives on this side of the call.
