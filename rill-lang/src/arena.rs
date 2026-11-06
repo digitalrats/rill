@@ -190,6 +190,67 @@ pub enum KernelId {
     ToInteger,
 }
 
+/// The shared handle count of one built-in instance.
+///
+/// This is `Rc<Cell<u32>>` PLUS a `Drop`: the last count owner to disappear
+/// marks the instance's table slot free. A plain `Rc<Cell<u32>>` would need
+/// every drop site to remember to check the count, and the arena's own release
+/// path (`visit_refs` + `detach_payload`) is not one of the interpreter's
+/// `drop_value_children` sites — a hook there silently never fired (measured:
+/// counts were identical with the hook removed).
+/// The shared handle count of one built-in instance.
+///
+/// Cloning acquires, dropping releases, and the world reconciles its table
+/// against this count: an instance whose count is zero has no value referring to
+/// it and its slot may be freed. That reconciliation is what the world does, so
+/// the value needs no back-reference to it.
+#[derive(Debug)]
+pub struct BuiltinRefCount {
+    /// Live handle count, shared by every `Value::Builtin` over the instance.
+    count: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
+impl BuiltinRefCount {
+    /// The count for a fresh instance.
+    ///
+    /// There is NO separate counter to keep in step with anything: the number of
+    /// live handles is exactly `strong_count - 1` (the instance table holds one
+    /// of the `Rc`s, every live `Value::Builtin` holds another). Deriving it
+    /// this way is what makes the release unmissable — a hand-maintained counter
+    /// has to be bumped at every minting point, and the arena's own `copy`
+    /// (which bumps a SLOT's rc without cloning the `Value`) is not one of them.
+    /// Measured with a counter: 2 owners where 1 existed, then 0 where 1.
+    pub(crate) fn fresh() -> Self {
+        Self {
+            count: std::rc::Rc::new(std::cell::Cell::new(0)),
+        }
+    }
+
+    /// The current live handle count (zero means nothing can reach it).
+    pub fn handles(&self) -> u32 {
+        self.count.get()
+    }
+}
+
+impl Clone for BuiltinRefCount {
+    fn clone(&self) -> Self {
+        // A cloned `Value` is a new live handle: this is the ONE place the
+        // count grows, because a `Value` only ever reaches a new slot by being
+        // cloned into it. `arena.copy` shares an existing slot and so copies
+        // nothing — it must not count.
+        self.count.set(self.count.get() + 1);
+        Self {
+            count: self.count.clone(),
+        }
+    }
+}
+
+impl Drop for BuiltinRefCount {
+    fn drop(&mut self) {
+        self.count.set(self.count.get().saturating_sub(1));
+    }
+}
+
 /// A heap value stored in an [`Arena`] slot.
 #[derive(Debug, Clone)]
 pub enum Value<T: rill_core::math::Transcendental> {
@@ -321,8 +382,18 @@ pub enum Value<T: rill_core::math::Transcendental> {
     /// the same shape [`Value::Opaque`] and [`Value::Callable`]'s `fragment`
     /// already use.
     Builtin {
-        /// Index into `WorldState::builtin_instances`.
+        /// Index into `WorldState::builtins`.
         instance: u32,
+        /// The instance's shared handle count.
+        ///
+        /// An instance is freed when the LAST value over it dies — the same
+        /// rule `Value::Buffer`'s page follows. Holding the count is also what
+        /// makes the release unmissable: every drop path (arena `drop_ref`,
+        /// register cleanup, a region exit) drops a `Value`, and the count's
+        /// `Drop` runs there. That matters because the arena's release path
+        /// calls `visit_refs`/`detach_payload`, not the interpreter's
+        /// `drop_value_children`.
+        refs: crate::arena::BuiltinRefCount,
     },
     /// A runtime class dictionary — the vtable of a type.
     ///

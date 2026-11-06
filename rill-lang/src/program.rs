@@ -238,7 +238,7 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// A `Value::Builtin { instance }` handle indexes this table. Nothing is
     /// built at seat: an algorithm comes into existence where the program
     /// needs it, so an unreached call site constructs nothing.
-    pub(crate) builtins: Vec<BuiltinInst<T>>,
+    pub(crate) builtins: Vec<Option<BuiltinInst<T>>>,
     /// The world's parameter store: `sample_rate` (the field owns `?sample_rate`)
     /// plus the named parameter map. Addressed **by name** only —
     /// [`set_param`](Self::set_param) writes here, [`param`](Self::param) reads
@@ -761,10 +761,18 @@ impl<T: Transcendental, const BUF: usize> Default for WorldState<T, BUF> {
     }
 }
 
-/// A runtime built-in instance, indexed directly by IR `instance` fields.
-pub(crate) enum BuiltinInst<T: Transcendental> {
-    /// An opaque whole-buffer built-in.
-    Block(Box<dyn Builtin<T>>),
+/// A runtime built-in instance: the algorithm plus its shared handle count.
+///
+/// The count is the number of live `Value::Builtin` handles over this instance,
+/// exactly like a buffer's page `Rc`. When the last handle dies the table slot
+/// becomes `None` and the algorithm is dropped — so an instance lives as long as
+/// anything still refers to it, which is what makes handing one out of a `runST`
+/// region safe.
+pub(crate) struct BuiltinInst<T: Transcendental> {
+    /// The algorithm itself.
+    pub(crate) algo: Box<dyn Builtin<T>>,
+    /// Live handle count, shared with every `Value::Builtin` over this slot.
+    pub(crate) refs: crate::arena::BuiltinRefCount,
 }
 
 /// One running `runST` region: the STRef/STArray cells it allocated.
@@ -778,6 +786,14 @@ pub(crate) struct RegionState {
     /// `st_cells.len()` when the region was entered. Cells are always appended,
     /// and regions nest LIFO, so the table truncates back to this mark on exit.
     pub(crate) cell_base: usize,
+    /// `builtins.len()` when the region was entered.
+    ///
+    /// A built-in instance created INSIDE the region is site-local: on exit its
+    /// slot is truncated back to this mark. That is safe only because an
+    /// instance's life is its handle count — a handle that escaped the region
+    /// keeps the algorithm alive through the shared count, and truncation only
+    /// removes the (already `None`) slots of instances nothing refers to.
+    pub(crate) builtin_base: usize,
 }
 
 /// One ST cell: the mutable state behind an opaque region handle.
@@ -813,7 +829,7 @@ fn build_builtin<T: Transcendental>(
     foreign: Option<&crate::ffi::ForeignRegistry<T>>,
     sample_rate: f32,
     pool: Option<&mut PagePool<T>>,
-) -> Result<BuiltinInst<T>, CompileError> {
+) -> Result<Box<dyn Builtin<T>>, CompileError> {
     let kind = foreign.and_then(|f| f.kind(&bi.name));
     match kind {
         // No registered factory produces a multichannel instance (measured:
@@ -837,7 +853,7 @@ fn build_builtin<T: Transcendental>(
                 )));
             };
             Algorithm::init(b.as_mut(), sample_rate);
-            Ok(BuiltinInst::Block(b))
+            Ok(b)
         }
     }
 }
@@ -851,15 +867,33 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// start from fresh instances (that is what keeps runs independent).
     pub(crate) fn create_builtin(&mut self, recipe: &BuiltinSpec) -> Result<u32, CompileError> {
         let sample_rate = self.params.sample_rate;
-        let inst = build_builtin(
+        let algo = build_builtin(
             recipe,
             self.config.ffi.as_ref(),
             sample_rate,
             Some(&mut self.page_pool),
         )?;
         let id = self.builtins.len() as u32;
-        self.builtins.push(inst);
+        self.builtins.push(Some(BuiltinInst {
+            algo,
+            refs: crate::arena::BuiltinRefCount::fresh(),
+        }));
         Ok(id)
+    }
+
+    /// Free every instance no value refers to any more.
+    ///
+    /// A `Value::Builtin` clone acquires and its `Drop` releases, so a count of
+    /// zero means nothing can reach that slot. Called after value registers are
+    /// released, so it is the point where a run's dead instances are collected.
+    pub(crate) fn reap_builtins(&mut self) {
+        for slot in &mut self.builtins {
+            if let Some(inst) = slot {
+                if inst.refs.handles() == 0 {
+                    *slot = None;
+                }
+            }
+        }
     }
 
     /// How many built-in instances exist right now.
@@ -868,6 +902,24 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// what the program has actually built.
     pub fn builtin_instance_count(&self) -> usize {
         self.builtins.len()
+    }
+
+    /// How many built-in instances are ALIVE (their handle count is non-zero).
+    ///
+    /// The table keeps freed slots (`None`) so an index stays meaningful for the
+    /// life of the world; this counts only the live ones.
+    /// The handle count of every live instance (diagnostics).
+    pub fn builtin_ref_counts(&self) -> Vec<u32> {
+        self.builtins
+            .iter()
+            .flatten()
+            .map(|i| i.refs.handles())
+            .collect()
+    }
+
+    /// How many instances are still reachable from a value.
+    pub fn live_builtin_count(&self) -> usize {
+        self.builtins.iter().filter(|s| s.is_some()).count()
     }
 
     /// Swap the double-buffered block feedback state at the end of a tick.
@@ -1048,10 +1100,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// needed to re-initialise after the host changed the rate.
     pub fn init(&mut self) {
         let sample_rate = self.params.sample_rate;
-        for b in &mut self.builtins {
-            match b {
-                BuiltinInst::Block(inst) => Algorithm::init(inst.as_mut(), sample_rate),
-            }
+        for b in self.builtins.iter_mut().flatten() {
+            Algorithm::init(b.algo.as_mut(), sample_rate);
         }
     }
 
@@ -1092,10 +1142,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         for b in &mut self.block_state_next {
             b.fill(T::ZERO);
         }
-        for b in &mut self.builtins {
-            match b {
-                BuiltinInst::Block(inst) => Algorithm::reset(inst.as_mut()),
-            }
+        for b in self.builtins.iter_mut().flatten() {
+            Algorithm::reset(b.algo.as_mut());
         }
         // Release value-track state. Each occupied slot holds a counted arena
         // ref; dropping it (rather than just clearing the `Option`) keeps the

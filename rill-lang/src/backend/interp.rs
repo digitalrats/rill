@@ -65,10 +65,8 @@ pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
             continue;
         };
         let pv = rill_core::traits::ParamValue::Float(*v as f32);
-        match &mut world.builtins[idx] {
-            crate::program::BuiltinInst::Block(b) => {
-                let _ = b.write_parameter(name, pv);
-            }
+        if let Some(inst) = world.builtins.get_mut(idx).and_then(|s| s.as_mut()) {
+            let _ = inst.algo.write_parameter(name, pv);
         }
     }
     for &(arg_pos, param_idx) in &spec.param_bindings {
@@ -76,10 +74,8 @@ pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
             continue;
         };
         let v = world.param_value(&ir.params[param_idx].name);
-        match &mut world.builtins[idx] {
-            crate::program::BuiltinInst::Block(b) => {
-                let _ = b.write_parameter(name, v);
-            }
+        if let Some(inst) = world.builtins.get_mut(idx).and_then(|s| s.as_mut()) {
+            let _ = inst.algo.write_parameter(name, v);
         }
     }
 }
@@ -183,6 +179,9 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // the run-to-run delay store, and `ValueStateWrite` already drops the
     // previous ref when overwriting a slot.
     world.clear_value_regs(ir.num_value_regs);
+    // Instances whose last handle died here are unreachable now: collect them so
+    // a world does not accumulate an algorithm per call site per run.
+    world.reap_builtins();
     match latched {
         Some(Err(err)) => Err(err),
         _ => value_res,
@@ -618,6 +617,11 @@ fn recount_children<T: Transcendental, const BUF: usize>(
         Value::BuiltinCallable { env, .. } => {
             _ = world.arena.copy(*env);
         }
+        // A built-in handle needs no bookkeeping here: the count lives in the
+        // value itself, so `Value`'s `Clone` already acquired and its `Drop`
+        // releases. Adding an acquire here would double-count every copy —
+        // measured: a handled value reported 2 owners where only 1 existed.
+        Value::Builtin { .. } => {}
         Value::Map { pairs, .. } => {
             for (k, v) in pairs {
                 _ = world.arena.copy(*k);
@@ -659,6 +663,9 @@ fn recount_children<T: Transcendental, const BUF: usize>(
         // POOL is told separately (see `WorldState::recycle_pages`) so it can
         // reuse the slot.
         Value::Buffer(handle) => world.page_pool.release(handle),
+        // A built-in handle releases the instance on its LAST reference, so an
+        // algorithm lives exactly as long as a value still points at it — the
+        // rule that makes handing one out of a `runST` region safe.
         // An unforced/forcing/bottom cell and bottom itself own nothing.
         Value::ThunkCell(_) | Value::Bottom | Value::Nil => {}
         // Leaf values own no children.
@@ -3078,8 +3085,14 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             match world.create_builtin(spec) {
                 Ok(id) => {
                     apply_builtin_params(ir, world, id, *recipe);
-                    world.value_regs[*dst + base] =
-                        alloc_owned(ir, world, Value::Builtin { instance: id });
+                    let refs = world
+                        .builtins
+                        .get(id as usize)
+                        .and_then(|s| s.as_ref())
+                        .map(|i| i.refs.clone());
+                    world.value_regs[*dst + base] = refs.and_then(|refs| {
+                        alloc_owned(ir, world, Value::Builtin { instance: id, refs })
+                    });
                 }
                 Err(e) => {
                     world.value_regs[*dst + base] = None;
@@ -3092,7 +3105,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // index: an instance exists because the program created it.
             let handle = world.value_regs.get(*callee + base).copied().flatten();
             let Some(instance) = handle.and_then(|r| match world.arena.get(r) {
-                Some(Value::Builtin { instance }) => Some(*instance as usize),
+                Some(Value::Builtin { instance, .. }) => Some(*instance as usize),
                 _ => None,
             }) else {
                 world.value_regs[*dst + base] = None;
@@ -7061,9 +7074,11 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
     };
     let region_id = world.regions.len() as u32;
     let cell_base = world.st_cells.len();
+    let builtin_base = world.builtins.len();
     world.regions.push(crate::program::RegionState {
         cells: Vec::new(),
         cell_base,
+        builtin_base,
     });
     let result = match un_st {
         Some(un_st) => {
@@ -7155,6 +7170,17 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
             }
         }
         world.st_cells.truncate(region.cell_base);
+        // Instances created in this region are site-local. Any handle that
+        // ESCAPED kept its algorithm alive through the shared count, so the
+        // slot here is either already `None` or still referenced — and a still
+        // referenced one must not be truncated. Only slots that are FREE are
+        // removed, and truncation stops at the first live one to keep indices
+        // of outer instances stable.
+        while world.builtins.len() > region.builtin_base
+            && world.builtins.last().map(|s| s.is_none()).unwrap_or(false)
+        {
+            world.builtins.pop();
+        }
     }
 }
 
@@ -7554,10 +7580,8 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         Some(&input_owned[..n])
     };
     let mut scratch_out: [T; BUF] = [T::ZERO; BUF];
-    match &mut world.builtins[instance] {
-        crate::program::BuiltinInst::Block(b) => {
-            let _ = b.process(input_slice, &mut scratch_out[..n]);
-        }
+    if let Some(inst) = world.builtins.get_mut(instance).and_then(|s| s.as_mut()) {
+        let _ = inst.algo.process(input_slice, &mut scratch_out[..n]);
     }
     out_page.with_data_mut(|o| o[..n].copy_from_slice(&scratch_out[..n]));
     world.value_regs[first_dst + base] = alloc_owned(ir, world, Value::Buffer(out_page.clone()));
