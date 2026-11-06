@@ -148,3 +148,26 @@ is **not an open behavioural defect**: the language has no concurrency
 primitives at all (measured: no `forkIO`, no `spawn`, no `par` in the catalog —
 `par` appears only in a comment about deleted Faust combinators). A single-threaded
 program cannot observe the difference.
+
+## Per-region ownership (done, `b7b5bb2`)
+
+The last piece was release by ORDER. `RegionState` carried `cell_base` and
+`builtin_base` — table lengths captured on entry — and exit truncated the shared
+tables back to them. Two things follow from that shape, and both block a region
+per thread:
+
+1. **Release is LIFO.** Only the innermost region can close first; two live
+   regions could not be released independently.
+2. **The region id is `regions.len()`.** After a pop the next region gets the
+   same id, so a stale token could alias a new region.
+
+Now a region records the ids it created (`cells`, `builtins`) and release visits
+exactly those ids. Ids come from a monotonic `next_region`, so a released id is
+never handed out again. `WorldState::region_mut(id)` looks a region up by id, not
+by stack depth, so "the region holding this token" is answerable without assuming
+LIFO.
+
+Measured: two sequential sibling regions leave `(next_region, open_regions) =
+(2, 0)` — two DISTINCT ids, nothing left open. With the old `regions.len()` id the
+same program reports `(0, 0)`, i.e. both regions used id 0. That is the failing
+case `tests/region_owns_its_state.rs::ids_advance_monotonically` pins.
