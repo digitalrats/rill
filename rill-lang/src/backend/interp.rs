@@ -45,6 +45,22 @@ pub(crate) fn push_builtin_params<T: Transcendental, const BUF: usize>(
 ) {
     let n = ir.builtins.len();
     for instance in 0..n {
+        // A CONSTANT scalar argument is an ordinary applied argument (partial
+        // application of the declaration's arrow), so it arrives here the same
+        // way a `?name` driver does: as a VALUE pushed with `set_param`.
+        //
+        // It has to be re-pushed every tick because `seat` builds the algorithm
+        // with its default state: overwriting a parameter is what keeps the
+        // instance's own history (`y1`, `phase`, coefficients) while the value
+        // changes — which is exactly what `rill-core-dsp` implements
+        // (`set_cutoff` recomputes coefficients and leaves `y1` alone).
+        let constant = ir.builtins[instance].params.clone();
+        for (arg_pos, v) in constant.iter().enumerate() {
+            let pv = rill_core::traits::ParamValue::Float(*v as f32);
+            match &mut world.builtins[instance] {
+                crate::program::BuiltinInst::Block(b) => b.set_param(arg_pos, &pv),
+            }
+        }
         let blen = ir.builtins[instance].param_bindings.len();
         for k in 0..blen {
             let (arg_pos, param_idx) = ir.builtins[instance].param_bindings[k];

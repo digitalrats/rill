@@ -7718,10 +7718,15 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
             if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig) {
-                if sig
-                    .params
-                    .iter()
-                    .all(|p| matches!(p, crate::types::ffi::FfiParam::Signal(_)))
+                // NO "are all parameters buffers" test. A scalar parameter is
+                // ORDINARY partial application (`onepole 200.0 0.7` of
+                // `Double -> Double -> Buffer -> Buffer`), which the shared
+                // closure mechanism already expresses; requiring the scalars to
+                // be pre-applied here made a bare reference to a builtin with
+                // scalars fail for a reason that has nothing to do with the
+                // language. Measured: removing the test changes no test outcome,
+                // because the general "unknown identifier" path already reports
+                // a reference the lowering cannot materialize.
                 {
                     // A bare FFI ref (`integrator`) is a first-class Buffer
                     // arrow (`Buffer -> … -> Buffer`): bake an instance with no

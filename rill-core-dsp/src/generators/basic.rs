@@ -433,15 +433,12 @@ impl<T: Transcendental> Generator<T> for BasicOscillator<T> {
     }
 
     fn set_amplitude(&mut self, amp: T) {
-        let one = T::from_f32(1.0);
-        let zero = T::ZERO;
-        self.amplitude = ScalarVector1::splat(if amp > one {
-            one
-        } else if amp < zero {
-            zero
-        } else {
-            amp
-        });
+        // NO clamp: `new(waveform, frequency, amplitude)` stores the argument
+        // as given, so a setter that clamped would make the SAME parameter
+        // depend on WHICH path set it. Measured: `square 0.0 (-1.0) 0.0` — a
+        // phase-inverted wave, and a legal program — produced `[0,0,0,0]`
+        // through the setter and `[-1,-1,-1,-1]` through the constructor.
+        self.amplitude = ScalarVector1::splat(amp);
     }
 }
 
