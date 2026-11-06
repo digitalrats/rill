@@ -17,7 +17,7 @@ use rill_lang::lexer::tokenize;
 use rill_lang::mode::Mode;
 use rill_lang::parser::parse;
 use rill_lang::render::render;
-use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiParam};
+use rill_lang::types::ffi::ffi_sig_from_typeexpr;
 use rill_lang::types::ty::{TypeEnv, ValueTy};
 
 /// Parse `src` and return the `TypeExpr` of definition `name`'s signature.
@@ -330,10 +330,15 @@ fn diagnostics_quote_the_source_spelling() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn an_ffi_signature_classifies_the_same_with_bracket_syntax() {
-    // Both spellings are the SAME TypeExpr, so the classifier cannot tell them
-    // apart — this is the structural proof, and the assertions below show what
-    // it actually classifies to.
+fn bracket_and_list_syntax_build_the_same_tree() {
+    // Both spellings are the SAME TypeExpr, so the parser cannot tell them
+    // apart. That is the whole point of the bracket form — a spelling, not a
+    // second type — and it is asserted structurally, without going through the
+    // FFI classifier.
+    //
+    // A list of buffers is an ordinary `List` parameter; only `FixedBuffer`
+    // itself is a signal slot, so `[FixedBuffer Double]` lowers as a LIST
+    // argument like any other value.
     let nominal = sig_of(
         "foreign merge : List (FixedBuffer Double) -> FixedBuffer Double; main = 1.0;",
         "merge",
@@ -346,31 +351,6 @@ fn an_ffi_signature_classifies_the_same_with_bracket_syntax() {
         bracket, nominal,
         "`[FixedBuffer Double]` and `List (FixedBuffer Double)` must be the same tree"
     );
-
-    let env = TypeEnv::with_builtins();
-    let sig = ffi_sig_from_typeexpr(&env, "merge", &bracket)
-        .expect("a variadic-signal signature classifies");
-    assert_eq!(
-        sig.params,
-        vec![FfiParam::VariadicSignal(ValueTy::Double)],
-        "`[FixedBuffer Double]` must classify as a VARIADIC signal channel"
-    );
-
-    // A non-terminal variadic is rejected for BOTH spellings — the classifier's
-    // arity rule, not the syntax, decides.
-    let terminal_rule_is_spelling_independent =
-        |te: &rill_lang::ast::TypeExpr| ffi_sig_from_typeexpr(&env, "bad", te);
-    let nominal_bad = sig_of(
-        "foreign bad : List (FixedBuffer Double) -> Double -> FixedBuffer Double; main = 1.0;",
-        "bad",
-    );
-    let bracket_bad = sig_of(
-        "foreign bad : [FixedBuffer Double] -> Double -> FixedBuffer Double; main = 1.0;",
-        "bad",
-    );
-    assert_eq!(bracket_bad, nominal_bad);
-    assert_eq!(terminal_rule_is_spelling_independent(&nominal_bad), None);
-    assert_eq!(terminal_rule_is_spelling_independent(&bracket_bad), None);
 }
 
 #[test]
@@ -407,13 +387,13 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
 }
 
 #[test]
-fn a_bracket_spelled_ffi_declaration_reaches_inference_identically() {
-    // End to end through the front end: a `foreign` declaration written with
-    // bracket syntax registers and types a variadic call exactly like the
-    // nominal spelling. (Lowering a variadic in VALUE position is a separate,
-    // pre-existing limitation — it rejects both spellings with the same
-    // message, which is itself the equivalence being proved.)
-    let with = |ty: &str| {
+fn a_list_of_buffers_is_not_a_signal_signature() {
+    // `FixedBuffer Double` is a signal slot; `List (FixedBuffer Double)` is a
+    // LIST of buffers, an ordinary value. There is no variadic-signal channel
+    // form: the two spellings are the same tree, and neither classifies as a
+    // foreign signature, so a declaration using one registers nothing and a
+    // call to it is an unknown identifier.
+    let src = |ty: &str| {
         format!(
             r#"
             foreign sine : Double -> FixedBuffer Double;
@@ -422,43 +402,47 @@ fn a_bracket_spelled_ffi_declaration_reaches_inference_identically() {
             "#
         )
     };
-    let error_of = |src: &str| {
-        let toks = tokenize(src).unwrap();
-        let prog = parse(&toks, src.as_bytes()).unwrap();
-        match rill_lang::types::infer::infer_program(&prog, Mode::Strict) {
-            Ok(_) => None,
-            Err(e) => Some(e.to_string()),
-        }
+    let nominal = src("List (FixedBuffer Double)");
+    let bracket = src("[FixedBuffer Double]");
+    let sig_of_src = |text: &str| {
+        let toks = tokenize(text).unwrap();
+        let prog = parse(&toks, text.as_bytes()).unwrap();
+        let env = TypeEnv::with_builtins();
+        prog.decls.iter().find_map(|d| match d {
+            rill_lang::ast::Decl::Foreign { name, sig, .. } if name == "merge" => {
+                Some(ffi_sig_from_typeexpr(&env, "merge", sig))
+            }
+            _ => None,
+        })
     };
-    let nominal = with("List (FixedBuffer Double)");
-    let bracket = with("[FixedBuffer Double]");
     assert_eq!(
-        error_of(&bracket),
-        error_of(&nominal),
-        "`[FixedBuffer Double]` and `List (FixedBuffer Double)` must type identically"
+        sig_of_src(&bracket),
+        sig_of_src(&nominal),
+        "`[FixedBuffer Double]` and `List (FixedBuffer Double)` must classify identically"
     );
     assert_eq!(
-        error_of(&bracket),
-        None,
-        "a variadic FFI call must reach lowering, not fail in the type checker"
+        sig_of_src(&bracket),
+        Some(None),
+        "the declaration is found but does not classify: a list of buffers is \
+         not a signal channel"
     );
 
-    // And the declaration is registered under the same name with the same
-    // parameter descriptors, so the factory-facing contract is unchanged.
-    let env_of = |src: &str| {
-        let toks = tokenize(src).unwrap();
-        let prog = parse(&toks, src.as_bytes()).unwrap();
+    // Both spellings therefore fail the same way: `merge` never registers, so
+    // the call is an unknown identifier either way.
+    let error_of = |text: &str| {
+        let toks = tokenize(text).unwrap();
+        let prog = parse(&toks, text.as_bytes()).unwrap();
         rill_lang::types::infer::infer_program(&prog, Mode::Strict)
-            .expect("the program must typecheck")
-            .type_env
+            .err()
+            .map(|e| e.to_string())
     };
-    let env_bracket = env_of(&bracket);
-    let env_nominal = env_of(&nominal);
-    let describe = |env: &TypeEnv| {
-        let sig = env.foreign_sigs["merge"].clone();
-        ffi_sig_from_typeexpr(env, "merge", &sig).expect("the registered signature classifies")
-    };
-    assert_eq!(describe(&env_bracket), describe(&env_nominal));
+    for text in [&bracket, &nominal] {
+        let err = error_of(text).expect("an unregistered `merge` must fail inference");
+        assert!(
+            err.contains("unknown identifier `merge`"),
+            "expected an unknown-identifier error, got: {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

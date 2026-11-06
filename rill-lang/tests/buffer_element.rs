@@ -13,7 +13,7 @@ pub mod common;
 use common::*;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::register;
-use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiParam};
+use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};
 use rill_lang::types::ty::{BufferRole, TypeEnv, ValueTy};
 
 /// Compile + run a whole-buffer program and return the run's samples.
@@ -259,7 +259,12 @@ fn ffi_distinguishes_buffer_elements() {
     // The declared element is RECORDED, not erased: `FixedBuffer Double` and a
     // would-be `FixedBuffer Int` do not classify identically.
     let ok = sig(buf("Double")).expect("a `FixedBuffer Double` signature is valid");
-    assert_eq!(ok.params, vec![FfiParam::Signal(ValueTy::Double)]);
+    assert_eq!(
+        ok.params,
+        vec![ValueTy::Buffer(Box::new(ValueTy::Double))],
+        "a buffer parameter IS its value type"
+    );
+    assert_eq!(ok.role_of(&env, 0), Some(FfiSlot::Buffer));
 
     // An element the language does not have makes the signature invalid — the
     // FFI layer cannot accept a channel whose element the host cannot produce.
@@ -293,17 +298,18 @@ fn ffi_distinguishes_buffer_elements() {
         .is_none(),
         "a wrong-element `Tape` must be rejected"
     );
+    // A `Tape` parameter is rejected outright now: a handle is a constructor
+    // APPLIED to its element, which has no boundary role, so nothing at a call
+    // site could produce one. The declaration is refused where it is written.
     let good_tape = TypeExpr::TApp("Tape".into(), vec![TypeExpr::TName("Double".into())]);
-    let handle = ffi_sig_from_typeexpr(
-        &env,
-        "probe",
-        &TypeExpr::TFunc(vec![good_tape], Box::new(buf("Double"))),
-    )
-    .expect("a `Tape Double` signature is valid");
-    assert_eq!(
-        handle.params,
-        vec![FfiParam::Handle(ValueTy::Double)],
-        "a handle distinguishes its element"
+    assert!(
+        ffi_sig_from_typeexpr(
+            &env,
+            "probe",
+            &TypeExpr::TFunc(vec![good_tape], Box::new(buf("Double"))),
+        )
+        .is_none(),
+        "a `Tape` parameter has no boundary role, so the signature is rejected"
     );
 
     // The roles themselves are registry data, not a list in the FFI layer.

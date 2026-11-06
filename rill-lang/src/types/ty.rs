@@ -1818,9 +1818,8 @@ __prelude_end = ();
 /// Scope note: signal-input builtins are listed here so a program can apply
 /// them to a signal value directly — `onepole 200.0 0.7 buf` applies the
 /// partial application to the buffer. The record-param builtins
-/// (`mixer`/`eq_parametric`/`dry_wet`) declare their record configs here too
-/// (`mixer`'s leading `List (FixedBuffer Double)` is a VariadicSignal followed
-/// only by a record — [`crate::types::ffi::ffi_sig_from_typeexpr`] accepts the
+/// (`eq_parametric`/`dry_wet`) declare their record configs here too
+/// ([`crate::types::ffi::ffi_sig_from_typeexpr`] resolves the record type).
 pub(crate) const BUILTIN_FOREIGN_DECLS: &str = r#"
 foreign sine : Double -> Double -> Double -> FixedBuffer Double;
 foreign saw : Double -> Double -> Double -> FixedBuffer Double;

@@ -300,10 +300,9 @@ owns (`WorldConfig::ffi`); seating resolves every declared built-in against it.
 | Lofi | `lofi`, `ay38910` (block) | `lofi` |
 | Tape | `tape_loop`, `write_head`, `read_head` | `sampler` |
 
-Built-ins use **unified argument syntax**: signals are first-class arguments
-passed by juxtaposition (e.g. `lowpass _ 1000.0 0.7`). Some built-ins accept
-variadic signal inputs — `mixer` takes any number of signals followed by a
-record:
+Built-ins use **unified argument syntax**: buffers are first-class arguments
+passed by juxtaposition (e.g. `lowpass _ 1000.0 0.7`). A built-in's record
+config is the last argument:
 
 ```haskell
 main = mixer _ ch2 ch3 ch4 { buses: 4, master_vol: 1.0 };
@@ -344,14 +343,18 @@ time. **The language owns the signature; Rust owns the implementation.**
 A foreign built-in is declared with the `foreign fn name : TypeExpr;` syntax.
 The signature is a curried arrow (`a -> b -> r`). Signal channels are typed
 `FixedBuffer elem`; scalar parameters use the scalar value types `Double` /
-`Int` / `Bool` / `String`; a variadic signal tail is `List (FixedBuffer elem)`.
-The element is checked: `Double` is the one legal buffer element today, and any
-other element (`Int`, `Bool`, …) is a compile error naming the requirement.
+`Int` / `Bool` / `String`. The element is checked: `Double` is the one legal
+buffer element today, and any other element (`Int`, `Bool`, …) is a compile
+error naming the requirement.
+
+Every parameter is one argument; a signature has no variadic tail. A list of
+buffers (`List (FixedBuffer Double)`) is an ordinary list VALUE, not a way to
+spell "any number of signal channels", so it does not classify as a foreign
+signature parameter.
 
 ```haskell
 foreign fn biquad : FixedBuffer Double -> Double -> Double -> Double -> FixedBuffer Double;
 foreign fn add    : FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double;
-foreign fn sum    : FixedBuffer Double -> List (FixedBuffer Double) -> FixedBuffer Double;
 ```
 
 Parameters occupy positional argument slots in declaration order — the signal
@@ -363,9 +366,7 @@ main = gain _ 0.5;
 ```
 
 The result type is one or more `FixedBuffer` channels (`FixedBuffer Double` → 1
-out; `(FixedBuffer Double, FixedBuffer Double)` → 2 outs). A
-`List (FixedBuffer Double)` variadic parameter must be **last** — a
-mid-signature variadic does not resolve as a foreign built-in.
+out; `(FixedBuffer Double, FixedBuffer Double)` → 2 outs).
 
 ### The signal-track types
 

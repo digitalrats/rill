@@ -7198,9 +7198,9 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     if let Some(fsig) = ctx.env.foreign_sigs.get(name).cloned() {
         if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig) {
             if sig
-                .params
+                .roles(&ctx.env)
                 .iter()
-                .all(|p| matches!(p, crate::types::ffi::FfiParam::Signal(_)))
+                .all(|r| matches!(r, Some(crate::types::ffi::FfiSlot::Buffer)))
             {
                 // A bare FFI ref is a Buffer ARROW (`Buffer -> … -> Buffer`),
                 // not a signal arrow: signals are Buffer values, so a bare
@@ -9949,35 +9949,32 @@ fn infer_apply_impl_inner(
     }
     // Foreign (FFI) declaration: validate arity + scalar params from the
     // language signature, then type as a signal arrow. Signal and scalar params
-    // occupy positional arg slots in declaration order (`gain _ 0.5` → the wire
-    // at args[0], the constant at args[1]); a variadic signal tail consumes all
-    // remaining args.
+    // occupy positional arg slots in declaration order (`gain _ 0.5` → the
+    // buffer at args[0], the constant at args[1]). The arity is the DECLARED
+    // count: a signature has no variadic tail.
     if let Some(fsig) = ctx.env.foreign_sigs.get(name).cloned() {
         if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig) {
-            let variadic_idx = sig
+            // Required params are the params that must appear as call args:
+            // buffer slots + scalars + non-all-default records. An all-default
+            // record is optional. A call may omit a TRAILING run of required
+            // buffer slots — those are fed by a combinator — but omitting a
+            // scalar/record is an arity error.
+            let roles = sig.roles(&ctx.env);
+            let required_params: Vec<crate::types::ffi::FfiSlot> = sig
                 .params
                 .iter()
-                .position(|p| matches!(p, crate::types::ffi::FfiParam::VariadicSignal(_)));
-            // Required params = non-variadic params that must appear as call
-            // args: Signal slots (positional wires) + scalars/resources +
-            // non-all-default records. An all-default record is optional
-            // (mirrors legacy `BuiltinSig::min_args`). A call may omit a
-            // TRAILING run of required Signal slots — those are fed by the
-            // combinator (the `(_, _) :> mixer` style emits
-            // no signal call args) — but omitting a scalar/record is an arity
-            // error.
-            let required_params: Vec<crate::types::ffi::FfiParam> = sig
-                .params
-                .iter()
-                .filter(|p| match p {
-                    crate::types::ffi::FfiParam::VariadicSignal(_) => false,
-                    crate::types::ffi::FfiParam::Record(rec_ty) => {
-                        let schema = crate::types::ffi::ffi_record_schema(&ctx.env, rec_ty);
-                        !schema.is_some_and(|s| s.fields.iter().all(|(_, _, d)| d.is_some()))
+                .zip(&roles)
+                .filter_map(|(p, r)| {
+                    let role = (*r)?;
+                    match (&role, p) {
+                        (crate::types::ffi::FfiSlot::Record, ValueTy::Con(rec_ty, _)) => {
+                            let schema = crate::types::ffi::ffi_record_schema(&ctx.env, rec_ty);
+                            (!schema.is_some_and(|s| s.fields.iter().all(|(_, _, d)| d.is_some())))
+                                .then_some(role)
+                        }
+                        _ => Some(role),
                     }
-                    _ => true,
                 })
-                .cloned()
                 .collect();
             let required = required_params.len();
             if args.len() < required {
@@ -9986,7 +9983,7 @@ fn infer_apply_impl_inner(
                     .iter()
                     .rev()
                     .take(deficit)
-                    .all(|p| matches!(p, crate::types::ffi::FfiParam::Signal(_)));
+                    .all(|r| matches!(r, crate::types::ffi::FfiSlot::Buffer));
                 if !missing_are_signals {
                     return Err(CompileError::Type {
                         msg: format!(
@@ -9997,25 +9994,15 @@ fn infer_apply_impl_inner(
                     });
                 }
             }
-            let max_args = if sig
-                .params
-                .iter()
-                .any(|p| matches!(p, crate::types::ffi::FfiParam::VariadicSignal(_)))
-            {
-                None
-            } else {
-                Some(sig.params.len())
-            };
-            if let Some(max) = max_args {
-                if args.len() > max {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "foreign `{name}` expects at most {max} arg(s), got {}",
-                            args.len()
-                        ),
-                        span,
-                    });
-                }
+            let max = sig.params.len();
+            if args.len() > max {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "foreign `{name}` expects at most {max} arg(s), got {}",
+                        args.len()
+                    ),
+                    span,
+                });
             }
             let mut pos = 0usize;
             // Trailing signal slots with no explicit call arg: either a
@@ -10026,9 +10013,9 @@ fn infer_apply_impl_inner(
             // Buffer remains). Count them; the arm's result distinguishes the
             // two at the end.
             let mut fed_signals = 0usize;
-            for p in &sig.params {
-                match p {
-                    crate::types::ffi::FfiParam::Signal(_) => {
+            for (slot_idx, p) in sig.params.iter().enumerate() {
+                match sig.role_of(&ctx.env, slot_idx) {
+                    Some(crate::types::ffi::FfiSlot::Buffer) => {
                         if pos >= args.len() {
                             // Combinator-fed signal / partial-application slot:
                             // no explicit wire call arg. The channel contributes
@@ -10076,26 +10063,7 @@ fn infer_apply_impl_inner(
                         }
                         pos += 1;
                     }
-                    crate::types::ffi::FfiParam::VariadicSignal(_) => {
-                        // The variadic's explicit signal span stops before the
-                        // trailing non-variadic params (each consumes one
-                        // trailing call arg — mixer's trailing `Record` config).
-                        let trailing = variadic_idx.map(|i| sig.params.len() - i - 1).unwrap_or(0);
-                        let end = args.len().saturating_sub(trailing);
-                        for arg in &args[pos..end] {
-                            let ty = infer_expr(ctx, arg)?;
-                            if ty.arity_out() == 0 {
-                                return Err(CompileError::Type {
-                                    msg: format!(
-                                        "variadic signal argument of `{name}` has no outputs"
-                                    ),
-                                    span: arg.span(),
-                                });
-                            }
-                        }
-                        pos = end;
-                    }
-                    crate::types::ffi::FfiParam::Scalar => {
+                    Some(crate::types::ffi::FfiSlot::Scalar) => {
                         if pos >= args.len() {
                             break;
                         }
@@ -10110,7 +10078,10 @@ fn infer_apply_impl_inner(
                         }
                         pos += 1;
                     }
-                    crate::types::ffi::FfiParam::Record(rec_ty) => {
+                    Some(crate::types::ffi::FfiSlot::Record) => {
+                        let ValueTy::Con(rec_ty, _) = p else {
+                            unreachable!("a Record role implies Con(name, [])")
+                        };
                         if pos >= args.len() {
                             break;
                         }
@@ -10139,14 +10110,16 @@ fn infer_apply_impl_inner(
                         }
                         pos += 1;
                     }
-                    crate::types::ffi::FfiParam::Handle(_) => {
-                        // `Tape elem` is a buffer handle whose samples live
-                        // outside the value. No constructor produces one (the
-                        // tape constructor was removed), so this is a typing
-                        // dead end rather than a usable channel.
+                    // A parameter type with no boundary role — a function
+                    // type, a unit, or a constructor applied to arguments such
+                    // as a `Tape` handle. Nothing can be passed for it: no
+                    // expression produces the value, so this is a declaration
+                    // error rather than a usable slot.
+                    None => {
                         return Err(CompileError::Type {
                             msg: format!(
-                                "`{name}` takes a buffer handle, and no constructor produces one"
+                                "`{name}` takes a parameter type with no FFI role \
+                                 (`{p:?}`), and no expression produces one"
                             ),
                             span: args.get(pos).map(|a| a.span()).unwrap_or(span),
                         });

@@ -112,7 +112,7 @@ fn foreign_fn_declaration_parses() {
 #[test]
 fn foreign_sig_describes_signal_and_scalar_params() {
     use rill_lang::ast::TypeExpr;
-    use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiParam};
+    use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};
 
     // `Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double` — the
     // signal channel trails the scalar params (buffer-LAST).
@@ -133,10 +133,26 @@ fn foreign_sig_describes_signal_and_scalar_params() {
     // `biquad` is the LOWPASS variant by identity now, so it takes
     // (cutoff, q, gain_db, input) — the filter type is no longer a parameter.
     assert_eq!(sig.params.len(), 4);
-    assert!(matches!(sig.params[0], FfiParam::Scalar));
-    assert!(matches!(sig.params[1], FfiParam::Scalar));
-    assert!(matches!(sig.params[2], FfiParam::Scalar));
-    assert!(matches!(sig.params[3], FfiParam::Signal(ValueTy::Double)));
+    // A parameter's TYPE is the value type its spelling denotes; its boundary
+    // ROLE is read off it.
+    assert_eq!(
+        sig.params,
+        vec![
+            ValueTy::Double,
+            ValueTy::Double,
+            ValueTy::Double,
+            ValueTy::Buffer(Box::new(ValueTy::Double)),
+        ]
+    );
+    assert_eq!(
+        sig.roles(&env),
+        vec![
+            Some(FfiSlot::Scalar),
+            Some(FfiSlot::Scalar),
+            Some(FfiSlot::Scalar),
+            Some(FfiSlot::Buffer),
+        ]
+    );
     assert_eq!(sig.param_names, vec!["cutoff", "q", "gain_db"]);
 }
 
@@ -145,7 +161,7 @@ fn foreign_sig_from_parser_flat_curried_form() {
     // The parser emits a FLAT `TFunc(args: Vec, ret)` for carried arrows
     // (`a -> b -> c -> r` → `TFunc([a, b, c], r)`, not nested one-arg-at-a-time).
     // Feed the real parser output into the descriptor to pin that compatibility.
-    use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiParam};
+    use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};
 
     let src = r"foreign biquad : Double -> Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double; main = 1.0;";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -161,11 +177,16 @@ fn foreign_sig_from_parser_flat_curried_form() {
     let env = TypeEnv::with_builtins();
     let ffi = ffi_sig_from_typeexpr(&env, "biquad", sig).expect("FFI sig from parser output");
     assert_eq!(ffi.params.len(), 5);
-    assert!(matches!(ffi.params[0], FfiParam::Scalar));
-    assert!(matches!(ffi.params[1], FfiParam::Scalar));
-    assert!(matches!(ffi.params[2], FfiParam::Scalar));
-    assert!(matches!(ffi.params[3], FfiParam::Scalar));
-    assert!(matches!(ffi.params[4], FfiParam::Signal(ValueTy::Double)));
+    assert_eq!(
+        ffi.roles(&env),
+        vec![
+            Some(FfiSlot::Scalar),
+            Some(FfiSlot::Scalar),
+            Some(FfiSlot::Scalar),
+            Some(FfiSlot::Scalar),
+            Some(FfiSlot::Buffer),
+        ]
+    );
 }
 
 #[test]
@@ -322,74 +343,6 @@ fn foreign_fn_signal_slot_rejects_value() {
 }
 
 #[test]
-fn foreign_sig_rejects_non_terminal_variadic_signal() {
-    // A VariadicSignal (`List (FixedBuffer Double)`) that is not the LAST param
-    // is ambiguous: lowering would fold any trailing scalar as a signal, while
-    // inference counts a different arity. The descriptor must reject it.
-    use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiParam};
-
-    // `List (FixedBuffer Double) -> Double -> FixedBuffer Double` — variadic mid-signature.
-    let te = rill_lang::ast::TypeExpr::TFunc(
-        vec![
-            rill_lang::ast::TypeExpr::TApp(
-                "List".into(),
-                vec![rill_lang::ast::TypeExpr::TApp(
-                    "FixedBuffer".into(),
-                    vec![rill_lang::ast::TypeExpr::TName("Double".into())],
-                )],
-            ),
-            rill_lang::ast::TypeExpr::TName("Double".into()),
-        ],
-        Box::new(rill_lang::ast::TypeExpr::TApp(
-            "FixedBuffer".into(),
-            vec![rill_lang::ast::TypeExpr::TName("Double".into())],
-        )),
-    );
-    let env = TypeEnv::with_builtins();
-    assert_eq!(ffi_sig_from_typeexpr(&env, "bad", &te), None);
-
-    // A terminal VariadicSignal is still accepted (`List (FixedBuffer Double) ->
-    // FixedBuffer Double`).
-    let ok = rill_lang::ast::TypeExpr::TFunc(
-        vec![rill_lang::ast::TypeExpr::TApp(
-            "List".into(),
-            vec![rill_lang::ast::TypeExpr::TApp(
-                "FixedBuffer".into(),
-                vec![rill_lang::ast::TypeExpr::TName("Double".into())],
-            )],
-        )],
-        Box::new(rill_lang::ast::TypeExpr::TApp(
-            "FixedBuffer".into(),
-            vec![rill_lang::ast::TypeExpr::TName("Double".into())],
-        )),
-    );
-    let env = TypeEnv::with_builtins();
-    let sig = ffi_sig_from_typeexpr(&env, "sum_all", &ok).expect("terminal variadic is accepted");
-    assert!(matches!(
-        sig.params[0],
-        FfiParam::VariadicSignal(ValueTy::Double)
-    ));
-}
-
-#[test]
-fn foreign_fn_non_terminal_variadic_fails_inference() {
-    // `foreign fn bad : List (FixedBuffer Double) -> Double -> FixedBuffer Double;`
-    // — a non-terminal VariadicSignal — must be rejected: the descriptor
-    // returns None, so `bad` does not resolve as a foreign builtin and any
-    // call to it fails inference (value-model call form).
-    let src = r"
-        foreign bad : List (FixedBuffer Double) -> Double -> FixedBuffer Double;
-        main = bad 0.5 (square 0.0 1.0 0.0);
-    ";
-    let toks = rill_lang::lexer::tokenize(src).unwrap();
-    let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    assert!(
-        rill_lang::types::infer::infer_program(&prog, prog.mode).is_err(),
-        "non-terminal variadic signal must be rejected at inference"
-    );
-}
-
-#[test]
 fn foreign_fn_runs_end_to_end() {
     use rill_core::traits::Algorithm;
     use rill_core::traits::ParameterWrite;
@@ -517,8 +470,6 @@ fn signal_input_builtin_legacy_call_style_sugar() {
 //                                              — the positional wire sugar
 //   foreign_fn_multi_signal_wires_distinct_inputs
 //                                              — multi-channel signal routing
-//   foreign_variadic_signal_merge_accepts_channels
-//                                              — variadic channel merge
 //
 // The surviving `combinator_sugar_*` tests below cover the value-model
 // equivalents (partial application applied to a constant buffer).
@@ -817,7 +768,7 @@ fn foreign_param_names_never_fallback_to_index_for_catalog() {
     // Follow-up C: every catalog builtin with scalar params must have real
     // display names — a missed `foreign_param_names` entry would silently fall
     // back to param0/param1 and corrupt the param ordering.
-    use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiParam};
+    use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};
 
     let env = TypeEnv::with_builtins();
     let mut scalar_builtins = 0usize;
@@ -826,9 +777,9 @@ fn foreign_param_names_never_fallback_to_index_for_catalog() {
             continue;
         };
         let n_scalar = sig
-            .params
+            .roles(&env)
             .iter()
-            .filter(|p| matches!(p, FfiParam::Scalar))
+            .filter(|r| matches!(r, Some(FfiSlot::Scalar)))
             .count();
         if n_scalar == 0 {
             continue;

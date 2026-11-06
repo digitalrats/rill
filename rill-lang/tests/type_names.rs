@@ -441,32 +441,23 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
     // signal channel, and an element alias stays its element. Without this the
     // widened `type` syntax could name a parameter the classifier saw as an
     // opaque record.
-    use rill_lang::types::ffi::FfiParam;
+    use rill_lang::types::ffi::FfiSlot;
 
-    let env = env_of("type B = FixedBuffer Double; type E = Double; type L = List;");
+    let env = env_of("type B = FixedBuffer Double; type E = Double;");
     let sig_te = TypeExpr::TFunc(
-        vec![
-            TypeExpr::TName("E".into()),
-            TypeExpr::TName("B".into()),
-            TypeExpr::TApp(
-                "L".into(),
-                vec![TypeExpr::TApp(
-                    "FixedBuffer".into(),
-                    vec![TypeExpr::TName("Double".into())],
-                )],
-            ),
-        ],
+        vec![TypeExpr::TName("E".into()), TypeExpr::TName("B".into())],
         Box::new(TypeExpr::TApp("B".into(), vec![])),
     );
     let sig = ffi_sig_from_typeexpr(&env, "probe", &sig_te)
         .expect("a synonym must not hide a signal signature");
     assert_eq!(
         sig.params,
-        vec![
-            FfiParam::Scalar,
-            FfiParam::Signal(ValueTy::Double),
-            FfiParam::VariadicSignal(ValueTy::Double),
-        ],
+        vec![ValueTy::Double, ValueTy::Buffer(Box::new(ValueTy::Double))],
+        "a synonym must denote its target"
+    );
+    assert_eq!(
+        sig.roles(&env),
+        vec![Some(FfiSlot::Scalar), Some(FfiSlot::Buffer)],
         "a synonym must classify as its target"
     );
 }
@@ -614,7 +605,12 @@ fn the_registry_is_the_single_source() {
     let sig = ffi_sig_from_typeexpr(&env, "probe", &te).expect("FFI sig");
     assert_eq!(
         sig.params,
-        vec![rill_lang::types::ffi::FfiParam::Scalar],
+        vec![ValueTy::Double],
+        "a registered FFI scalar denotes the same leaf value type"
+    );
+    assert_eq!(
+        sig.role_of(&env, 0),
+        Some(rill_lang::types::ffi::FfiSlot::Scalar),
         "a registered FFI scalar must classify as a Scalar parameter"
     );
     let old_te = TypeExpr::TFunc(
@@ -624,11 +620,11 @@ fn the_registry_is_the_single_source() {
             vec![TypeExpr::TName("MyDouble".into())],
         )),
     );
-    let old_sig = ffi_sig_from_typeexpr(&env, "probe", &old_te).expect("FFI sig");
-    assert_eq!(
-        old_sig.params,
-        vec![rill_lang::types::ffi::FfiParam::Record("Double".into())],
-        "the old spelling must no longer classify as a Scalar"
+    // The old spelling no longer names a type, so its parameter denotes nothing
+    // and the signature does not convert.
+    assert!(
+        ffi_sig_from_typeexpr(&env, "probe", &old_te).is_none(),
+        "the old spelling must not classify as a Scalar"
     );
     // ... and the old spelling is no longer a legal buffer element.
     assert!(!env.is_buffer_element("Double"));

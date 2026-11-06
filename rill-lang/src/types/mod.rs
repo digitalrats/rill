@@ -5,5 +5,5 @@ pub mod infer;
 pub mod ty;
 pub mod unify;
 
-pub use ffi::{ffi_sig_from_typeexpr, FfiParam, FfiSig};
+pub use ffi::{ffi_sig_from_typeexpr, FfiSig, FfiSlot};
 pub use ty::{ArrowTy, Block, Kind, Scheme, Subst, TypeVarId, ValueTy};

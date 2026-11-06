@@ -1,34 +1,30 @@
 //! FFI signature descriptors: the language-side contract for foreign builtins.
 //!
-//! A `foreign name : TypeExpr;` declaration is converted into an [`FfiSig`]
-//! — a flat list of parameter descriptors consumed by inference and lowering.
-//! `FixedBuffer a` is the signal-channel type; scalars are
-//! compile-time params; `Tape a` is a shared-buffer resource handle.
+//! A `foreign name : TypeExpr;` declaration is converted into an [`FfiSig`] — a
+//! flat list of PARAMETER TYPES consumed by inference and lowering. There is no
+//! separate parameter enum: a parameter is a [`ValueTy`], and its ROLE at the
+//! boundary is read off that type by [`FfiSig::role_of`]. One representation of
+//! "a parameter" therefore serves both the type checker and the FFI layer.
 
 use crate::ast::TypeExpr;
 use crate::types::ty::{BufferRole, TypeEnv, ValueTy};
 
-/// One parameter of a foreign function signature.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FfiParam {
-    /// A signal channel: `FixedBuffer elem`. Carries the ELEMENT the signature
-    /// declares, so the layer distinguishes `FixedBuffer Double` from
-    /// `FixedBuffer Int` instead of erasing both to "a signal". Contributes one
-    /// input arity.
-    Signal(ValueTy),
-    /// A compile-time scalar parameter: `Double`/`Int`/`Bool`/`String`.
+/// The ROLE a foreign parameter's type plays at the FFI boundary.
+///
+/// This is a VIEW of [`ValueTy`], not a second type: each variant is exactly
+/// one shape a parameter type can have, and [`FfiSig::role_of`] is the only
+/// place the mapping is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiSlot {
+    /// `FixedBuffer elem` — a buffer argument. It may be omitted at a call site
+    /// (a combinator feeds it, or the call is a partial application).
+    Buffer,
+    /// A compile-time constant the factory folds into its builtin's params: a
+    /// registered FFI scalar (`Double`/`Int`/`String`, and whatever else the
+    /// registry marks).
     Scalar,
-    /// Variadic signal channels: `List (FixedBuffer elem)`. Consumes all
-    /// remaining signal arguments, all with the declared element.
-    VariadicSignal(ValueTy),
-    /// A `Data`-typed record parameter (e.g. a mixer config).
-    Record(String),
-    /// A shared-buffer HANDLE (`Tape elem`): an ordinary buffer value whose
-    /// samples live outside the value, so the parameter names where they are
-    /// rather than carrying them. It is NOT a signal channel and contributes no
-    /// signal arity. Carries the element for the same reason [`Self::Signal`]
-    /// does.
-    Handle(ValueTy),
+    /// A record config, lowered by flattening its schema fields.
+    Record,
 }
 
 /// Validate a foreign call's RESULT type.
@@ -54,13 +50,55 @@ fn validate_result_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<()> {
 /// A parsed foreign function signature.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FfiSig {
-    /// Parameter descriptors in declaration order.
-    pub params: Vec<FfiParam>,
+    /// Parameter TYPES in declaration order. The role each plays at the boundary
+    /// is [`Self::role_of`]'s answer, not a field here.
+    pub params: Vec<ValueTy>,
     /// Display names of the scalar params in declaration order (host tooling
     /// addresses a built-in's scalar params by these names). Filled from the
     /// catalog-backed name table ([`foreign_param_names`]); a name absent from
     /// the table falls back to index names (`param0`, `param1`, …).
     pub param_names: Vec<String>,
+}
+
+impl FfiSig {
+    /// The boundary ROLE of the parameter at `index`.
+    pub fn role_of(&self, env: &TypeEnv, index: usize) -> Option<FfiSlot> {
+        role_of_vty(env, self.params.get(index)?)
+    }
+
+    /// The role of every parameter, in declaration order.
+    pub fn roles(&self, env: &TypeEnv) -> Vec<Option<FfiSlot>> {
+        (0..self.params.len())
+            .map(|i| self.role_of(env, i))
+            .collect()
+    }
+}
+
+/// THE mapping from a parameter's [`ValueTy`] to its boundary role.
+///
+/// This is the only place a value type becomes an [`FfiSlot`]. Every legal
+/// parameter shape maps to exactly one role:
+///
+/// * `Buffer(_)` → [`FfiSlot::Buffer`] — a `FixedBuffer elem` argument;
+/// * a leaf scalar (`Int`/`Double`/`String` — the shapes a registry-marked FFI
+///   scalar denotes) → [`FfiSlot::Scalar`], folded into the builtin's params;
+/// * a constructor-only declared type (`Con(name, [])` where the name is data)
+///   → [`FfiSlot::Record`], flattened field by field. `Bool` and the config
+///   records are this shape;
+/// * anything else — a unit, a function type, or a constructor APPLIED to
+///   arguments such as a `Tape` handle — has no role, because nothing at a call
+///   site produces one.
+pub fn role_of_vty(env: &TypeEnv, ty: &ValueTy) -> Option<FfiSlot> {
+    if matches!(ty, ValueTy::Buffer(_)) {
+        return Some(FfiSlot::Buffer);
+    }
+    match ty {
+        ValueTy::Int | ValueTy::Double | ValueTy::String => Some(FfiSlot::Scalar),
+        ValueTy::Con(name, args) if args.is_empty() && env.is_declared_data(name) => {
+            Some(FfiSlot::Record)
+        }
+        _ => None,
+    }
 }
 
 /// A record schema (field name, scalar type, default), mirroring the legacy
@@ -215,25 +253,21 @@ pub fn ffi_record_schema(env: &TypeEnv, type_name: &str) -> Option<FfiRecordSche
 
 /// Convert a carried `TypeExpr` (`a -> b -> c -> r`) into an [`FfiSig`].
 ///
-/// Supported parameter types:
-/// - `FixedBuffer elem` → [`FfiParam::Signal(elem)`]
-/// - a name the registry marks as an FFI scalar (`Double`/`Int`/`Bool`/`String`)
-///   → [`FfiParam::Scalar`] — the REGISTRY decides, not a list here
-/// - `List (FixedBuffer elem)` → [`FfiParam::VariadicSignal(elem)`]
-/// - `Tape elem` → [`FfiParam::Handle(elem)`] — a buffer handle, not a channel
-/// - any other `TName` (a `Data` record type) → [`FfiParam::Record(name)`]
+/// A parameter is stored as the [`ValueTy`] its written type DENOTES, so the
+/// signature carries one representation and [`FfiSig::role_of`] reads the
+/// boundary role off it. A parameter type that denotes nothing, or a buffer
+/// whose element the host cannot produce, makes the whole signature `None`:
 ///
-/// A buffer parameter's ELEMENT is resolved through the registry and CHECKED:
-/// an element the registry does not mark as a buffer element
-/// ([`TypeEnv::is_buffer_element`]) makes the parameter a wrong element, so the
-/// signature converts to `None` and the declaration is rejected by the same
-/// walk that rejects unknown names, with a `wrong buffer element` diagnostic
-/// naming the requirement. `FixedBuffer Double` and `FixedBuffer Int`
-/// therefore classify differently instead of both becoming "a signal".
+/// * a buffer parameter's element is resolved through the registry and CHECKED
+///   ([`TypeEnv::is_buffer_element_ty`]) — `FixedBuffer Double` converts,
+///   `FixedBuffer Int` does not;
+/// * a non-buffer parameter must denote a value type ([`TypeEnv::vty_of_expr`]),
+///   which is what tells a registered scalar (`Double`/`Int`/`String`) from a
+///   declared record (`Bool`, a config type).
 ///
-/// The result type is one or more `FixedBuffer` channels (`FixedBuffer elem` →
-/// 1 out; `(FixedBuffer elem, FixedBuffer elem)` → 2 outs). Returns `None` for a
-/// malformed signature (non-carried, unsupported result, or a wrong element).
+/// The result type must be one `FixedBuffer` channel with a legal element.
+/// Returns `None` for a malformed signature (non-carried, unsupported result,
+/// or a wrong element).
 pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option<FfiSig> {
     // Unroll the carried arrows into a flat param list.
     let mut params = Vec::new();
@@ -244,28 +278,11 @@ pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option
                 // The parser's carried arrows are flat (`a -> b -> c -> r` →
                 // `TFunc([a,b,c], r)`); a nested one-arg TFunc also unrolls here.
                 for a in args {
-                    params.push(param_from_typeexpr_env(env, a)?);
+                    params.push(param_vty(env, a)?);
                 }
                 ret = r;
             }
             _other => {
-                // A VariadicSignal that is not the LAST param is ambiguous —
-                // lowering would fold the trailing call args (a trailing scalar)
-                // as signals while inference counts a different arity. EXCEPT a
-                // trailing RECORD param: the record is the config scalar and the
-                // variadic's signal span stops before it (mixer's `List
-                // (FixedBuffer Double) -> MixerConfig`). `[Signal, VariadicSignal,
-                // Scalar]` stays invalid.
-                if let Some(i) = params
-                    .iter()
-                    .rposition(|p| matches!(p, FfiParam::VariadicSignal(_)))
-                {
-                    let trailing = &params[i + 1..];
-                    let only_records = trailing.iter().all(|p| matches!(p, FfiParam::Record(_)));
-                    if i != params.len() - 1 && !only_records {
-                        return None;
-                    }
-                }
                 validate_result_typeexpr(env, _other)?;
                 return Some(FfiSig {
                     param_names: param_names_for(name, &params),
@@ -278,13 +295,13 @@ pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option
 
 /// Scalar display names in declaration order: the catalog table for known
 /// builtins, index names (`param0`, `param1`, …) for unknown/foreign ones.
-fn param_names_for(name: &str, params: &[FfiParam]) -> Vec<String> {
+fn param_names_for(name: &str, params: &[ValueTy]) -> Vec<String> {
     let table = foreign_param_names(name);
     let mut next = 0usize;
     let mut scalar_idx = 0usize;
     let mut out = Vec::new();
     for p in params {
-        if matches!(p, FfiParam::Scalar) {
+        if matches!(p, ValueTy::Int | ValueTy::Double | ValueTy::String) {
             out.push(
                 table
                     .get(next)
@@ -298,38 +315,28 @@ fn param_names_for(name: &str, params: &[FfiParam]) -> Vec<String> {
     out
 }
 
-fn param_from_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<FfiParam> {
-    // A synonym is TRANSPARENT: `type B = FixedBuffer Double` names a signal
-    // channel exactly as the target does, so the SHAPE test below runs on the
-    // expansion.
+/// The [`ValueTy`] one written parameter type denotes, checked for the FFI
+/// boundary.
+///
+/// A parameter must denote a type the boundary can actually carry, so the
+/// signature conversion rejects a parameter whose type has no role
+/// ([`role_of_vty`]) — a declaration a program could never satisfy is refused
+/// where it is written, not at every call site. A BUFFER parameter
+/// (`FixedBuffer elem`) separately keeps its element checked, so a wrong
+/// element is rejected by the same walk.
+fn param_vty(env: &TypeEnv, te: &TypeExpr) -> Option<ValueTy> {
+    // A synonym is TRANSPARENT: `type B = FixedBuffer Double` names a buffer
+    // exactly as the target does.
     let expanded = env.expand_alias_expr(te);
     let te = &expanded;
-    match te {
-        // `FixedBuffer elem` — a signal channel, carrying its element.
-        TypeExpr::TApp(head, args)
-            if env.buffer_role(head) == Some(BufferRole::Channel) && args.len() == 1 =>
-        {
-            Some(FfiParam::Signal(buffer_element(env, &args[0])?))
+    if let TypeExpr::TApp(head, args) = te {
+        if env.buffer_role(head) == Some(BufferRole::Channel) && args.len() == 1 {
+            return Some(ValueTy::Buffer(Box::new(buffer_element(env, &args[0])?)));
         }
-        TypeExpr::TApp(head, args) if head == "List" && args.len() == 1 => {
-            // `List (FixedBuffer elem)` — variadic signal channels, all with
-            // the declared element.
-            if let TypeExpr::TApp(h, a) = &args[0] {
-                if env.buffer_role(h) == Some(BufferRole::Channel) && a.len() == 1 {
-                    return Some(FfiParam::VariadicSignal(buffer_element(env, &a[0])?));
-                }
-            }
-            None
-        }
-        // `Tape elem` — a shared-buffer handle, not a signal channel.
-        TypeExpr::TApp(head, args)
-            if env.buffer_role(head) == Some(BufferRole::Handle) && args.len() == 1 =>
-        {
-            Some(FfiParam::Handle(buffer_element(env, &args[0])?))
-        }
-        TypeExpr::TName(n) => Some(FfiParam::Record(n.clone())),
-        _ => None,
     }
+    let vty = env.vty_of_expr(te)?;
+    role_of_vty(env, &vty)?;
+    Some(vty)
 }
 
 /// The buffer ELEMENT a written element type-expression declares, checked
@@ -349,20 +356,4 @@ fn buffer_element(env: &TypeEnv, te: &TypeExpr) -> Option<ValueTy> {
         return None;
     }
     Some(elem)
-}
-
-/// [`param_from_typeexpr`] with the type registry in hand: a `TName` that the
-/// registry marks as an FFI scalar (`Double`/`Int`/`Bool`/`String`) is a SCALAR
-/// parameter; any other name is a record type. The registry decides — no
-/// private scalar-name list lives here.
-fn param_from_typeexpr_env(env: &TypeEnv, te: &TypeExpr) -> Option<FfiParam> {
-    // A synonym is TRANSPARENT before the scalar test too: `type D = Double`
-    // names the scalar `Double`, and `type B = FixedBuffer Double` names a
-    // signal channel — neither is an opaque record.
-    let expanded = env.expand_alias_expr(te);
-    let te = &expanded;
-    match te {
-        TypeExpr::TName(n) if env.is_ffi_scalar(n) => Some(FfiParam::Scalar),
-        _ => param_from_typeexpr(env, te),
-    }
 }

@@ -4318,9 +4318,18 @@ impl<'a> Lowerer<'a> {
                         // fold at build, the Buffer stays open). The resulting
                         // FFI arrow is a `Func` value applied on call.
                         let mut missing_signals = 0usize;
-                        for p in &sig.params {
-                            match p {
-                                crate::types::ffi::FfiParam::Signal(_) => {
+                        for (slot_idx, p) in sig.params.iter().enumerate() {
+                            let role = sig.role_of(self.env, slot_idx).ok_or_else(|| {
+                                CompileError::Type {
+                                    msg: format!(
+                                        "foreign `{name}` has a parameter type lowering \
+                                         does not accept"
+                                    ),
+                                    span: *span,
+                                }
+                            })?;
+                            match (&role, p) {
+                                (crate::types::ffi::FfiSlot::Buffer, _) => {
                                     if pos >= call_args.len() {
                                         // Partial application: the scalar params
                                         // before this slot were consumed; the
@@ -4344,7 +4353,7 @@ impl<'a> Lowerer<'a> {
                                     signal_srcs.push(r);
                                     pos += 1;
                                 }
-                                crate::types::ffi::FfiParam::Scalar => {
+                                (crate::types::ffi::FfiSlot::Scalar, _) => {
                                     if pos >= call_args.len() {
                                         // Missing scalar before a trailing
                                         // signal slot — a partial application
@@ -4359,8 +4368,7 @@ impl<'a> Lowerer<'a> {
                                     if let Expr::Ref(ref_name, _) = &call_args[pos] {
                                         if let Some(&pidx) = self.param_names.get(ref_name) {
                                             param_values.push(0.0);
-                                            param_bindings
-                                                .push((param_values.len() - 1, pidx));
+                                            param_bindings.push((param_values.len() - 1, pidx));
                                             pos += 1;
                                             continue;
                                         }
@@ -4399,7 +4407,7 @@ impl<'a> Lowerer<'a> {
                                     param_values.push(v);
                                     pos += 1;
                                 }
-                                crate::types::ffi::FfiParam::Record(rec_ty) => {
+                                (crate::types::ffi::FfiSlot::Record, ValueTy::Con(rec_ty, _)) => {
                                     if pos >= call_args.len() {
                                         break;
                                     }
@@ -4415,14 +4423,9 @@ impl<'a> Lowerer<'a> {
                                     )?;
                                     pos += 1;
                                 }
-                                _ => {
-                                    return Err(CompileError::Type {
-                                        msg: format!(
-                                            "foreign `{name}` with variadic/record params is not yet supported in value position"
-                                        ),
-                                        span: *span,
-                                    })
-                                }
+                                // `role_of` returned a record role, so the type IS
+                                // a record constructor; the arm above binds it.
+                                _ => unreachable!("a Record role implies Con(name, [])"),
                             }
                         }
                         let instance = self.builtins.len();
