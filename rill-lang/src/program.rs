@@ -184,12 +184,6 @@ pub struct WorldConfig<T: Transcendental> {
     /// that declares a `TVar` still works; two worlds that are meant to talk must
     /// be given the SAME `Arc` by their host.
     pub stm: Option<std::sync::Arc<crate::stm::StmStore>>,
-    /// The COMPILED program, shared with any thread a `forkIO` creates.
-    ///
-    /// A forked thread needs its own `WorldState` (an arena is not `Send`), and
-    /// seating one requires the IR. `Ir` is `Send + Sync`, so an `Arc` hands the
-    /// same code to every thread without copying it.
-    pub program: Option<std::sync::Arc<crate::ir::Ir>>,
     /// The world's parameter bag (`sample_rate` + named parameters).
     ///
     /// This is the **initial state** the world is created with: the seat seeds
@@ -207,7 +201,6 @@ impl<T: Transcendental> Default for WorldConfig<T> {
             growable: cfg!(feature = "growable-arena"),
             ffi: None,
             stm: None,
-            program: None,
             params: rill_core::Params::default(),
         }
     }
