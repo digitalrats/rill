@@ -84,6 +84,13 @@ pub(crate) enum StreamHandle {
         /// True after the closing `write Nothing`.
         closed: bool,
     },
+    /// A stream slot whose REGION has exited.
+    ///
+    /// Stream indices are embedded in `Value::Opaque` handles that may still be
+    /// alive (a handle can escape its region), so the slot cannot be removed —
+    /// removing it would renumber the others. A tombstone keeps the index stable
+    /// and makes any later use a clean, loud error rather than a wrong answer.
+    Closed,
     /// The realized `stdout` sink: line-oriented text captured by the runner.
     ///
     /// `write Nothing` to the console is accepted but inert: the console is the
@@ -132,6 +139,8 @@ impl StreamHandle {
                 }
             }
             StreamHandle::Sink { handler, .. } => arena.drop_ref(*handler),
+            // A tombstone owns nothing.
+            StreamHandle::Closed => {}
             StreamHandle::Stdin { pushback, .. } => {
                 for r in pushback {
                     arena.drop_ref(*r);
@@ -821,6 +830,14 @@ pub(crate) struct BuiltinInst<T: Transcendental> {
 pub(crate) struct RegionState {
     /// Ids of the `STRef`/`STArray` cells this region allocated.
     pub(crate) cells: Vec<u32>,
+    /// Stream-table slots this region created (`fromList`, `makeInputStream`,
+    /// `makeOutputStream`).
+    ///
+    /// A PROGRAM-owned stream holds arena refs — an element list, a captured
+    /// action, a captured handler — so it belongs to the region that made it and
+    /// dies with it. The realized CONSOLE (`stdout`/`stderr`/`stdin`) is not
+    /// here: it holds no arena refs and is the world's, shared by every region.
+    pub(crate) streams: Vec<u32>,
     /// Ids of the built-in instances this region created.
     ///
     /// An instance whose handle ESCAPED the region stays alive: the entry is

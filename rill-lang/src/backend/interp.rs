@@ -308,10 +308,29 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
             _ => None,
         };
         if let Some(un_io) = un_io {
+            // `IO a` IS an `ST` computation over `RealWorld`: same shape, same
+            // rules. Entering a run is entering a REGION — so everything the
+            // action allocates (cells, built-in instances, program-owned
+            // streams) is owned by that region and released when it exits.
+            //
+            // Before this, the IO driver applied `unIO` with NO region, so an
+            // IO action's allocations were never scoped to anything and only the
+            // end-of-run register/instance cleanup collected them.
+            let io_region = world.next_region;
+            world.next_region += 1;
+            world.region_ids.push(io_region);
+            world.regions.push(crate::program::RegionState::default());
             if let Some(token_ref) = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN)) {
                 let pair = apply_callable(ir, world, un_io, token_ref, &mut drops);
                 // The action only borrowed the token.
                 world.arena.drop_ref(token_ref);
+                // Close the region AFTER the whole run: the pair is the action's
+                // result, but a `do` chain's continuation lives inside that same
+                // call, and every later statement's allocations belong to this
+                // region too. Closing early freed a stream that later statements
+                // still used (measured: `fromList` … `toList` → "not an input
+                // stream").
+                let pair = pair;
                 if let Some(pair) = pair.and_then(|p| force_owned(ir, world, p, &mut drops)) {
                     // Force the action's result while its parts are still
                     // alive: leaving the run is a strict boundary, so the
@@ -342,6 +361,11 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
         world.arena.drop_ref(r);
     }
     world.drops_scratch = drops;
+
+    // The run is one IO REGION: close it now, after the whole action (and every
+    // continuation it built) has executed. Everything the action allocated —
+    // cells, built-in instances, program-owned streams — is released here.
+    finish_region(ir, world);
 
     if let Some(err) = world.value_error.take() {
         return Err(err);
@@ -6462,6 +6486,13 @@ fn alloc_stream<T: Transcendental, const BUF: usize>(
         return None;
     }
     world.streams.push(handle);
+
+    // A program-owned stream is REGION-SCOPED: it holds arena refs, so it must
+    // die with the region that created it. The console slots (0..=2) are the
+    // world's and never reach here.
+    if let Some(region) = world.regions.last_mut() {
+        region.streams.push(idx as u32);
+    }
     Some(idx)
 }
 
@@ -6964,7 +6995,9 @@ fn stream_write<T: Transcendental, const BUF: usize>(
         },
         Some(StreamHandle::Input { .. }) | Some(StreamHandle::Source { .. }) => Target::Input,
         Some(StreamHandle::Stdin { .. }) => Target::Input,
-        None => Target::Invalid,
+        // A write to a stream whose region has exited: the slot is a tombstone,
+        // so this is a clean failure, not a silent no-op.
+        Some(StreamHandle::Closed) | None => Target::Invalid,
     };
     match target {
         Target::Stdout => write_console(ir, world, item, false),
@@ -7376,6 +7409,17 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
             if let Some(cell) = slot.take() {
                 release_st_cell(ir, world, cell);
             }
+        }
+    }
+    // Program-owned streams die with the region: their arena refs (element
+    // lists, captured actions/handlers) belong to it. The console slots are the
+    // world's and are never in this list.
+    for slot in region.streams {
+        if let Some(h) = world.streams.get_mut(slot as usize) {
+            h.drop_refs(&mut world.arena);
+            // Leave a tombstone rather than shrinking the table: stream indices
+            // are embedded in `Value::Opaque` handles that may still be alive.
+            *h = crate::program::StreamHandle::Closed;
         }
     }
     for id in region.builtins {
