@@ -95,8 +95,6 @@ fn param_placeholder_max(ty: &ValueTy) -> u32 {
             args.iter().fold(0, |m, a| m.max(param_placeholder_max(a)))
         }
         ValueTy::Thunk(arg, ret) => param_placeholder_max(arg).max(param_placeholder_max(ret)),
-        // A buffer's element is a type argument position like any other.
-        ValueTy::Buffer(elem) => param_placeholder_max(elem),
         _ => 0,
     }
 }
@@ -157,9 +155,6 @@ fn is_concrete_ty(v: &ValueTy) -> bool {
         // `value_type_key`.
         ValueTy::Dict(_) => false,
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args.iter().all(is_concrete_ty),
-        // A buffer is concrete only when its element is: `FixedBuffer a` has no
-        // registry key, exactly like `App("FixedBuffer", [Var])` does not.
-        ValueTy::Buffer(elem) => is_concrete_ty(elem),
         _ => true,
     }
 }
@@ -474,7 +469,6 @@ fn subst_value_vars(t: &ValueTy, vars: &HashMap<crate::types::TypeVarId, ValueTy
         ValueTy::Thunk(a, r) => {
             ValueTy::thunk(subst_value_vars(a, vars), subst_value_vars(r, vars))
         }
-        ValueTy::Buffer(elem) => ValueTy::Buffer(Box::new(subst_value_vars(elem, vars))),
         other => other.clone(),
     }
 }
@@ -674,7 +668,6 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
             n.clone(),
             a.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
         ),
-        ValueTy::Buffer(elem) => ValueTy::Buffer(Box::new(subst_tycon_head(elem, hv, repl))),
         other => other.clone(),
     }
 }
@@ -1042,7 +1035,7 @@ impl<'a> Lowerer<'a> {
         match target {
             ValueTy::Int => crate::ir::ValueTyTag::Int,
             v if crate::types::ty::is_integer_ty(v) => crate::ir::ValueTyTag::Integer,
-            ValueTy::Buffer(_) => crate::ir::ValueTyTag::Buffer,
+            b if b.is_buffer() => crate::ir::ValueTyTag::Buffer,
             ValueTy::Double => crate::ir::ValueTyTag::Double,
             // An unresolved target is a position inference never pinned (a
             // polymorphic signature-less definition's λ-parameter). Stage 3's
@@ -1101,7 +1094,7 @@ impl<'a> Lowerer<'a> {
         // when the position was not resolved to a buffer or a `Ratio`.
         let target = match expected {
             Some(t) => match &t {
-                ValueTy::Buffer(_) => t,
+                b if b.is_buffer() => t,
                 ValueTy::Con(n, _) if n == "Ratio" => t,
                 _ => ValueTy::Double,
             },
@@ -3171,7 +3164,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let (x, ty) =
                         self.lower_value_expected(&call_args[0], Some(&self.env.buffer_vty()))?;
-                    if !matches!(ty, ValueTy::Buffer(_)) {
+                    if !ty.is_buffer() {
                         return Err(CompileError::Type {
                             msg: "smooth signal argument must be a Buffer".into(),
                             span: call_args[0].span(),
@@ -3217,7 +3210,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let (src, ty) =
                         self.lower_value_expected(&call_args[0], Some(&self.env.buffer_vty()))?;
-                    if !matches!(ty, ValueTy::Buffer(_)) {
+                    if !ty.is_buffer() {
                         return Err(CompileError::Type {
                             msg: format!("`{name}` signal argument must be a Buffer"),
                             span: call_args[0].span(),
@@ -3243,8 +3236,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let (a_reg, a_ty) = self.lower_value(&call_args[0])?;
                     let (b_reg, b_ty) = self.lower_value(&call_args[1])?;
-                    let buffer_op =
-                        matches!(a_ty, ValueTy::Buffer(_)) || matches!(b_ty, ValueTy::Buffer(_));
+                    let buffer_op = a_ty.is_buffer() || b_ty.is_buffer();
                     if buffer_op {
                         let a = self.buffer_operand(a_reg, &a_ty)?;
                         let b = self.buffer_operand(b_reg, &b_ty)?;
@@ -4342,7 +4334,7 @@ impl<'a> Lowerer<'a> {
                                         &call_args[pos],
                                         Some(&self.env.buffer_vty()),
                                     )?;
-                                    if !matches!(ty, ValueTy::Buffer(_)) {
+                                    if !ty.is_buffer() {
                                         return Err(CompileError::Type {
                                             msg: format!(
                                                 "signal argument {pos} of `{name}` must be a Buffer"
@@ -7521,7 +7513,7 @@ impl<'a> Lowerer<'a> {
                     match src_ty {
                         ValueTy::Int => ValueTy::Int,
                         v if crate::types::ty::is_integer_ty(v) => v.clone(),
-                        ValueTy::Buffer(_) => self.env.buffer_vty(),
+                        b if b.is_buffer() => self.env.buffer_vty(),
                         _ => ValueTy::Double,
                     }
                 };
@@ -10075,7 +10067,6 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Double
             | ValueTy::Prim(_)
             | ValueTy::String
-            | ValueTy::Buffer(_)
             | ValueTy::Unit
             | ValueTy::Thunk(_, _)
             | ValueTy::Var(_)
@@ -10368,7 +10359,7 @@ impl<'a> Lowerer<'a> {
     /// op: a `Buffer` value passes through; a scalar register is broadcast into
     /// a buffer constant (`i1 * 0.5` → the constant fills a buffer).
     fn buffer_operand(&mut self, reg: usize, ty: &ValueTy) -> Result<usize, CompileError> {
-        if matches!(ty, ValueTy::Buffer(_)) {
+        if ty.is_buffer() {
             return Ok(reg);
         }
         let dst = self.fresh_value_reg();

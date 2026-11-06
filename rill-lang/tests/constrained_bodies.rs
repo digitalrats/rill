@@ -43,7 +43,6 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         | ValueTy::Dict(_) => false,
         // The element is part of the buffer type, so a variable inside it is
         // mentioned by the type.
-        ValueTy::Buffer(elem) => mentions_var(elem, id),
     }
 }
 
@@ -231,7 +230,7 @@ fn dict_has_no_data_interpretation() {
         integer_con(),
         ValueTy::bool_ty(),
         ValueTy::String,
-        ValueTy::Buffer(Box::new(ValueTy::Double)),
+        ValueTy::buffer_ty(ValueTy::Double),
         ValueTy::Unit,
         ValueTy::Con("Pair".to_string(), vec![]),
         ValueTy::Newtype("Wrap".to_string(), vec![]),

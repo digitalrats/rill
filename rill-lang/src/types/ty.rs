@@ -3,10 +3,10 @@
 //!
 //! An expression's type is a single [`ValueTy`] wrapped in [`Ty`]; channel
 //! arity is gone (`ins`/`outs` vectors were removed with the block track). A
-//! signal is an ordinary value type ([`ValueTy::Buffer`], carrying its sample
-//! element), executed as
-//! `Value::Buffer` on the value track. [`ArrowTy`] is a back-compat alias for
-//! [`Ty`]; [`Block`] a back-compat alias for [`ValueTy`].
+//! signal is an ordinary constructor application — `FixedBuffer elem`, exactly
+//! like `Maybe a` — executed as `Value::Buffer` on the value track. [`ArrowTy`]
+//! is a back-compat alias for [`Ty`]; [`Block`] a back-compat alias for
+//! [`ValueTy`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,8 +27,8 @@ pub type TypeVarId = u32;
 pub(crate) const MAX_VALUE_RESOLVE_DEPTH: usize = 64;
 
 /// Type of an arena value. All data is equal — there is no signal/value split
-/// (linear lambda model); a signal buffer is the ordinary `ValueTy::Buffer`,
-/// which carries its element (`FixedBuffer elem`).
+/// (linear lambda model); a signal buffer is the ordinary constructor
+/// application `FixedBuffer elem`, built by [`ValueTy::buffer_ty`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueTy {
     /// Integer value.
@@ -41,16 +41,6 @@ pub enum ValueTy {
     // which is the defect this whole change removes.
     /// String value type.
     String,
-    /// A signal buffer over an element type (a block of `elem` samples):
-    /// `FixedBuffer elem`. An ordinary value type, like `List`/`Map`; executed
-    /// as `Value::Buffer` on the value track.
-    ///
-    /// The payload is the buffer's SAMPLE ELEMENT, and it is checked: two
-    /// buffers unify exactly when their elements unify, and the ONE legal
-    /// element today is the registry's buffer element (`Double` — see
-    /// [`TypeEnv::is_buffer_element`]). This is the only representation of a
-    /// buffer type; `App("FixedBuffer", [elem])` is not a second shape.
-    Buffer(Box<ValueTy>),
     /// The unit type `()`. Its ONLY inhabitant is the unit value (allocated by
     /// the value track's `ValueConstVoid`); `IO ()` actions carry it.
     ///
@@ -150,7 +140,6 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
         ValueTy::Var(_) | ValueTy::TyConVar(_) => true,
         ValueTy::TyConApp(_, args) => args.iter().all(is_comparable_vty),
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args.iter().all(is_comparable_vty),
-        ValueTy::Buffer(elem) => is_comparable_vty(elem),
         ValueTy::Dict(_) => false,
         _ => true,
     }
@@ -178,6 +167,35 @@ impl ValueTy {
     /// the compiler's own boolean-producing primitives (`ValueCompare`,
     /// `member`, `atEnd`, `show_bool`, `not`) do not each re-spell it — there is
     /// no `Bool` case in the type system.
+    /// The value type of a buffer over `elem`: `FixedBuffer elem`.
+    ///
+    /// A buffer is an ORDINARY constructor application, exactly like `List a`
+    /// or `Maybe a` — there is no separate buffer variant, so every function
+    /// that walks a constructor application already walks a buffer. The name is
+    /// the one the prelude declares and the one an `instance Num (FixedBuffer
+    /// Double)` head spells, which is why there is no second buffer spelling.
+    pub fn buffer_ty(elem: ValueTy) -> ValueTy {
+        ValueTy::Con("FixedBuffer".to_string(), vec![elem])
+    }
+
+    /// The buffer's SAMPLE ELEMENT when `self` is a buffer application
+    /// (`FixedBuffer elem`), or `None` for every other type.
+    ///
+    /// This is the ONLY place the buffer constructor name is recognized: a
+    /// caller asks "is this a buffer?" by asking for its element, so no list of
+    /// buffer spellings lives anywhere else.
+    pub fn buffer_element_ty(&self) -> Option<&ValueTy> {
+        match self {
+            ValueTy::Con(name, args) if name == "FixedBuffer" && args.len() == 1 => args.first(),
+            _ => None,
+        }
+    }
+
+    /// Whether `self` is a buffer application (`FixedBuffer elem`).
+    pub fn is_buffer(&self) -> bool {
+        self.buffer_element_ty().is_some()
+    }
+
     pub fn bool_ty() -> ValueTy {
         ValueTy::Con("Bool".to_string(), Vec::new())
     }
@@ -522,22 +540,6 @@ impl std::fmt::Display for Kind {
     }
 }
 
-/// The role a buffer type CONSTRUCTOR (`FixedBuffer elem`, `Tape elem`) plays
-/// in the language.
-///
-/// A buffer is an ordinary value of either role; the role only says how the FFI
-/// layer classifies a parameter that names it. Recorded next to the name in
-/// [`TypeEnv::buffer_ctors`] so the FFI classifier asks the registry instead of
-/// keeping its own list of buffer spellings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BufferRole {
-    /// A signal channel: `FixedBuffer elem`. Contributes one input arity.
-    Channel,
-    /// A shared-buffer handle: `Tape elem`. A buffer VALUE, but not a channel —
-    /// it contributes no signal arity. Its samples live outside the value.
-    Handle,
-}
-
 /// One field of a constructor: its optional record NAME, declared type and
 /// strictness.
 ///
@@ -856,12 +858,12 @@ pub struct TypeEnv {
     /// Builtin type constructors: name → value arity. `List a` has arity 1,
     /// `Map k v` arity 2. Open collections carry no capacity.
     pub ctor_kinds: HashMap<String, usize>,
-    /// The buffer type CONSTRUCTORS and the role each plays (`FixedBuffer` a
-    /// signal channel). A buffer VALUE type is
-    /// [`ValueTy::Buffer`] carrying its element; this table says which NAMES may
-    /// appear as a buffer constructor in a signature, and how the FFI classifies
-    /// them. Seeded by [`TypeEnv::with_builtins`].
-    pub buffer_ctors: HashMap<String, BufferRole>,
+    /// The buffer type CONSTRUCTORS (`FixedBuffer`, `Tape`). A buffer value type
+    /// is the ordinary application of one of these to its element; this table
+    /// says which NAMES may appear as a buffer constructor in a signature, so
+    /// the FFI classifier and the instance-key test ask the registry instead of
+    /// keeping a spelling list. Seeded by [`TypeEnv::with_builtins`].
+    pub buffer_ctors: std::collections::HashSet<String>,
     /// DECLARED types that carry type parameters: name → number of type
     /// parameters (`data Box a` → 1, `data Opt a = …` → 1). A monomorphic
     /// declaration has no entry and answers arity `0` through
@@ -2190,13 +2192,13 @@ impl TypeEnv {
         ]
         .into_iter()
         .collect();
-        // The buffer type constructors and their FFI role. `FixedBuffer elem`
-        // is a signal channel and `Tape` a shared-buffer handle; both are
-        // registered here so the FFI classifier asks the registry.
-        let buffer_ctors = HashMap::from([
-            ("FixedBuffer".to_string(), BufferRole::Channel),
-            ("Tape".to_string(), BufferRole::Handle),
-        ]);
+        // The buffer type CONSTRUCTORS: a name whose values carry the
+        // `Buffer`/`Num` instance tower. Both are ordinary constructor
+        // applications now (`FixedBuffer elem`, `Tape elem`), so the registry
+        // answers "is this a buffer type?" for the FFI classifier and the
+        // instance-key test alike.
+        let buffer_ctors =
+            std::collections::HashSet::from(["FixedBuffer".to_string(), "Tape".to_string()]);
         // NOTE: the `Var(1)`/`Var(2)` ids below are NOT unification variables —
         // they are placeholder parameter positions inside the builtin type
         // shapes (`Maybe a`, `Pair a b`, `Either a b`). They collide with the
@@ -2312,7 +2314,7 @@ impl TypeEnv {
         env.register_scalar(
             "Buffer",
             ScalarType {
-                vty: ValueTy::Buffer(Box::new(ValueTy::Double)),
+                vty: ValueTy::buffer_ty(ValueTy::Double),
                 levity: Levity::Lifted,
                 ffi_scalar: false,
                 buffer_element: false,
@@ -4074,7 +4076,7 @@ impl TypeEnv {
             // A `Con`/`Newtype`/`Buffer`/`Thunk`/`String`/`Int`/`Double`/
             // `Void` is a lifted data type. A dictionary is compiler evidence,
             // never a value in a `*` slot, so it is not a type at all here.
-            ValueTy::Con(..) | ValueTy::Newtype(..) | ValueTy::Buffer(_) => false,
+            ValueTy::Con(..) | ValueTy::Newtype(..) => false,
             // `Int#` and friends are `Prim`, so a `Con` naming one can only be
             // a stale spelling from before the registry answered levity; treat
             // it as unlifted if the registry still knows the name.
@@ -4254,9 +4256,7 @@ impl TypeEnv {
     /// marked as a buffer element (a program could not observe a buffer at all
     /// in that state).
     pub fn buffer_vty(&self) -> ValueTy {
-        ValueTy::Buffer(Box::new(
-            self.buffer_element_ty().unwrap_or(ValueTy::Double),
-        ))
+        ValueTy::buffer_ty(self.buffer_element_ty().unwrap_or(ValueTy::Double))
     }
 
     /// Build the value type a type CONSTRUCTOR application denotes.    ///
@@ -4264,19 +4264,15 @@ impl TypeEnv {
     /// type, so every converter (signatures, data fields, instance heads,
     /// builtin signatures) agrees:
     ///
-    /// * a buffer CHANNEL constructor (`FixedBuffer elem`) becomes the buffer
-    ///   value type [`ValueTy::Buffer`] — never a second `Con("FixedBuffer", …)`
-    ///   shape;
-    /// * every other application is [`ValueTy::Con`] — the ONE representation
-    ///   of "a constructor applied to arguments", whether the constructor is a
-    ///   declared `data` type (`IO a`, `ST s a`, a user `data Box a`) or a
-    ///   builtin container (`List`, `Pair`, `Array`). Whether a name denotes an
-    ///   algebraic data type is [`Self::is_declared_data`]'s question, never a
+    /// * every application is [`ValueTy::Con`] — the ONE representation of "a
+    ///   constructor applied to arguments", whether the constructor is a
+    ///   declared `data` type (`IO a`, `ST s a`, a user `data Box a`), a
+    ///   builtin container (`List`, `Pair`, `Array`) or a buffer
+    ///   (`FixedBuffer elem`, `Tape elem`). Whether a name denotes an algebraic
+    ///   data type is [`Self::is_declared_data`]'s question, and whether it
+    ///   denotes a buffer is [`Self::is_buffer_ctor`]'s — neither is a
     ///   representation choice here.
     pub fn ctor_application(&self, head: &str, args: Vec<ValueTy>) -> ValueTy {
-        if let Some(buf) = self.channel_ctor_vty(head, &args) {
-            return buf;
-        }
         ValueTy::Con(head.to_string(), args)
     }
 
@@ -4292,10 +4288,13 @@ impl TypeEnv {
         self.data_types.contains_key(name)
     }
 
-    /// The [`BufferRole`] of a buffer type constructor name (`FixedBuffer`,
-    /// or `None` when the name is not a buffer constructor.
-    pub fn buffer_role(&self, name: &str) -> Option<BufferRole> {
-        self.buffer_ctors.get(name).copied()
+    /// Whether `name` is a buffer type CONSTRUCTOR — a name whose values carry
+    /// the `Buffer`/`Num` instance tower (`FixedBuffer`, `Tape`).
+    ///
+    /// This is a registry question, not a spelling list: the set is seeded with
+    /// [`Self::buffer_ctors`] and a new buffer type is one seed entry.
+    pub fn is_buffer_ctor(&self, name: &str) -> bool {
+        self.buffer_ctors.contains(name)
     }
 
     /// Whether a CONCRETE value type may be a buffer's sample element.
@@ -4319,24 +4318,6 @@ impl TypeEnv {
             .collect()
     }
 
-    /// The value type a buffer CHANNEL constructor application denotes:
-    /// `FixedBuffer elem` → `ValueTy::Buffer(elem)`.
-    ///
-    /// `None` when `head` is not a channel constructor at all, so a caller can
-    /// fall through to its ordinary constructor-application path. Composite
-    /// elements (a buffer of buffers) are not expressible; validation rejects
-    /// them, and a concrete non-registered element is reported there. This is
-    /// the ONE translation into the buffer value type — no caller builds
-    /// `App("FixedBuffer", [elem])` as a second shape.
-    pub fn channel_ctor_vty(&self, head: &str, args: &[ValueTy]) -> Option<ValueTy> {
-        match self.buffer_role(head)? {
-            BufferRole::Channel if args.len() == 1 => {
-                Some(ValueTy::Buffer(Box::new(args[0].clone())))
-            }
-            _ => None,
-        }
-    }
-
     /// Whether an instance-registry KEY names a buffer type — either the bare
     /// constructor (`FixedBuffer`) or the full applied key the monomorphic
     /// prelude head registers (`FixedBuffer Double`).
@@ -4357,8 +4338,7 @@ impl TypeEnv {
     /// A buffer's instance head is the CONSTRUCTOR applied to its element, so
     /// the key is `FixedBuffer Double` and the head spelling is `FixedBuffer`.
     pub fn instance_key_is_buffer(&self, key: &str) -> bool {
-        self.buffer_role(key.split(' ').next().unwrap_or(key))
-            .is_some()
+        self.is_buffer_ctor(key.split(' ').next().unwrap_or(key))
     }
 
     /// Whether `name` is a WELL-FORMED type-level name: a registered type or a
@@ -4631,7 +4611,7 @@ impl TypeEnv {
                 // `FixedBuffer Int` / `FixedBuffer Bool` name an element the
                 // language does not have. The requirement is named in the error,
                 // and the rule is a registry property — not a name list.
-                if self.buffer_role(&head).is_some() && args.len() == 1 {
+                if self.is_buffer_ctor(&head) && args.len() == 1 {
                     self.validate_buffer_element(&args[0], tyvars, span)?;
                 }
                 for a in args {
@@ -4961,9 +4941,6 @@ impl TypeEnv {
             // `FixedBuffer Double`. The bare registry name `Buffer` is an
             // alias-level spelling for a buffer value, never a diagnostic that
             // hides which element was expected.
-            ValueTy::Buffer(elem) => {
-                format!("FixedBuffer {}", self.type_spelling_named(elem, names))
-            }
             ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}"))
             }
@@ -5091,7 +5068,6 @@ impl TypeEnv {
             // prelude declares `instance Num (FixedBuffer Double)`, a
             // monomorphic head whose key is the full applied type — see
             // [`value_type_key`]).
-            ValueTy::Buffer(_) => Some("FixedBuffer".to_string()),
             ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(v)
             }
@@ -5326,10 +5302,9 @@ pub(crate) fn class_var_param_pattern(
 /// matched as the constructor it names — [`unify_value`] compares variants
 /// strictly, so both sides of an instance-head match are normalized first.
 ///
-/// A buffer needs no arm here: a buffer VALUE is already
-/// `ValueTy::Buffer(elem)` and an instance head is converted to the same shape
-/// by [`TypeEnv::ctor_application`], so the two sides are comparable as they
-/// stand — there is exactly one buffer representation.
+/// A buffer needs no arm here: a buffer VALUE is already the ordinary
+/// application `FixedBuffer elem`, exactly what an instance head converts to, so
+/// the two sides are comparable as they stand — there is one representation.
 fn normalize_ctor_app(v: &ValueTy) -> ValueTy {
     match v {
         ValueTy::Con(n, args) | ValueTy::Newtype(n, args) => {
@@ -5474,7 +5449,6 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // — `FixedBuffer Double` — exactly what an `instance Num
             // (FixedBuffer Double)` head renders as. The key therefore
             // distinguishes elements: there is no `Buffer`-spelled key.
-            ValueTy::Buffer(elem) => format!("FixedBuffer {}", key(env, elem)?),
             ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 env.scalar_name_of(v)?
             }
@@ -5547,9 +5521,6 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // one).
         ValueTy::Prim(_) => 2,
         ValueTy::String => 3,
-        // A buffer ranks by its FORM (the element it carries does not give it a
-        // different rank: rank orders forms, not types).
-        ValueTy::Buffer(_) => 4,
         ValueTy::Unit => 5,
         // One constructor application, one rank. Rank 8 belonged to the retired
         // second application shape (`App`); the slot stays vacant rather than
@@ -5899,13 +5870,13 @@ mod channel_tests {
     fn buffer_is_an_ordinary_value_type() {
         // Linear lambda model: no Channel/Rate — a signal is just a buffer value
         // type, which CARRIES its element.
-        let sig = ValueTy::Buffer(Box::new(ValueTy::Double));
+        let sig = ValueTy::buffer_ty(ValueTy::Double);
         let val = ValueTy::Con("Point".into(), vec![]);
-        assert_eq!(sig, ValueTy::Buffer(Box::new(ValueTy::Double)));
+        assert_eq!(sig, ValueTy::buffer_ty(ValueTy::Double));
         assert_ne!(sig, val);
         // The element is part of the type: a different element is a different
         // type.
-        assert_ne!(sig, ValueTy::Buffer(Box::new(ValueTy::Int)));
+        assert_ne!(sig, ValueTy::buffer_ty(ValueTy::Int));
     }
 
     #[test]

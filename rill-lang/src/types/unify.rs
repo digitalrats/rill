@@ -60,7 +60,6 @@ fn value_contains_var_impl(
         ValueTy::String => false,
         // The element is part of the buffer type: an occurs-check must look
         // inside it, or `a ~ FixedBuffer a` would be accepted.
-        ValueTy::Buffer(elem) => value_contains_var_impl(subst, elem, v, seen),
         _ => false,
     }
 }
@@ -205,12 +204,6 @@ pub fn unify_value(
         // `Integer` is `Con("Integer", [])` now, so the `Con`-vs-`Con` arm
         // below unifies it; no leaf arm is needed.
         | (ValueTy::String, ValueTy::String) => Ok(()),
-        // `FixedBuffer a` unifies with `FixedBuffer b` exactly when `a` unifies
-        // with `b`: the element is part of the type, so `FixedBuffer Int` and
-        // `FixedBuffer Double` are different types. A buffer NEVER unifies with a
-        // non-buffer — this arm is the whole rule, and there is no
-        // `Con("FixedBuffer", [elem])` second shape.
-        (ValueTy::Buffer(a), ValueTy::Buffer(b)) => unify_value(a, b, subst, span),
         (ValueTy::Unit, ValueTy::Unit) => Ok(()),
         // Dictionaries unify by CLASS IDENTITY: a `Num` witness is exactly a
         // `Num` witness and never another class's. A dictionary is not a data

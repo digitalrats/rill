@@ -3,7 +3,7 @@ pub mod common;
 
 use common::*;
 use rill_lang::ffi::ForeignRegistry;
-use rill_lang::types::ty::{BufferRole, TypeEnv, ValueTy};
+use rill_lang::types::ty::{TypeEnv, ValueTy};
 
 #[test]
 fn signal_prelude_registers_fixedbuffer_and_buffer() {
@@ -14,7 +14,7 @@ fn signal_prelude_registers_fixedbuffer_and_buffer() {
     // there is no element-free `FixedBuffer` key.
     let env = TypeEnv::with_builtins();
     assert_eq!(env.type_ctor_arity("FixedBuffer"), Some(1));
-    assert_eq!(env.buffer_role("FixedBuffer"), Some(BufferRole::Channel));
+    assert!(env.is_buffer_ctor("FixedBuffer"));
     assert!(env.typeclasses.contains_key("Buffer"));
     assert!(env
         .instances
@@ -141,7 +141,7 @@ fn foreign_sig_describes_signal_and_scalar_params() {
             ValueTy::Double,
             ValueTy::Double,
             ValueTy::Double,
-            ValueTy::Buffer(Box::new(ValueTy::Double)),
+            ValueTy::buffer_ty(ValueTy::Double),
         ]
     );
     assert_eq!(

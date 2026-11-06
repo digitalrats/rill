@@ -7,7 +7,7 @@
 //! "a parameter" therefore serves both the type checker and the FFI layer.
 
 use crate::ast::TypeExpr;
-use crate::types::ty::{BufferRole, TypeEnv, ValueTy};
+use crate::types::ty::{TypeEnv, ValueTy};
 
 /// The ROLE a foreign parameter's type plays at the FFI boundary.
 ///
@@ -36,15 +36,13 @@ pub enum FfiSlot {
 /// argument.
 fn validate_result_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<()> {
     let expanded = env.expand_alias_expr(te);
-    match &expanded {
-        TypeExpr::TApp(head, args)
-            if env.buffer_role(head) == Some(BufferRole::Channel) && args.len() == 1 =>
-        {
-            buffer_element(env, &args[0])?;
-            Some(())
-        }
-        _ => None,
+    // A result must be a buffer the host can produce, which is exactly: a
+    // `FixedBuffer elem` whose element the registry marks.
+    let elem = env.vty_of_expr(&expanded)?.buffer_element_ty().cloned()?;
+    if !env.is_buffer_element_ty(&elem) {
+        return None;
     }
+    Some(())
 }
 
 /// A parsed foreign function signature.
@@ -89,7 +87,7 @@ impl FfiSig {
 ///   arguments such as a `Tape` handle — has no role, because nothing at a call
 ///   site produces one.
 pub fn role_of_vty(env: &TypeEnv, ty: &ValueTy) -> Option<FfiSlot> {
-    if matches!(ty, ValueTy::Buffer(_)) {
+    if ty.is_buffer() {
         return Some(FfiSlot::Buffer);
     }
     match ty {
@@ -328,32 +326,17 @@ fn param_vty(env: &TypeEnv, te: &TypeExpr) -> Option<ValueTy> {
     // A synonym is TRANSPARENT: `type B = FixedBuffer Double` names a buffer
     // exactly as the target does.
     let expanded = env.expand_alias_expr(te);
-    let te = &expanded;
-    if let TypeExpr::TApp(head, args) = te {
-        if env.buffer_role(head) == Some(BufferRole::Channel) && args.len() == 1 {
-            return Some(ValueTy::Buffer(Box::new(buffer_element(env, &args[0])?)));
+    // ONE conversion: the written type denotes a value type, and the boundary
+    // rules are asked of that value type. A buffer's element is checked here
+    // because the host can only materialise the registry's element; a `Tape`
+    // parameter denotes `Con("Tape", [elem])` and is rejected by having no
+    // role, not by a special case.
+    let vty = env.vty_of_expr(&expanded)?;
+    if let Some(elem) = vty.buffer_element_ty() {
+        if !env.is_buffer_element_ty(elem) {
+            return None;
         }
     }
-    let vty = env.vty_of_expr(te)?;
     role_of_vty(env, &vty)?;
     Some(vty)
-}
-
-/// The buffer ELEMENT a written element type-expression declares, checked
-/// against what the host can actually produce.
-///
-/// `Some(elem)` when `te` names an element the host materialises
-/// ([`TypeEnv::is_buffer_element_ty`] — `Double` today); `None` for anything
-/// else, which makes the enclosing signature conversion fail. The check is
-/// data-driven: it asks the registry, so a second supported element is one seed
-/// edit, not a new list here.
-fn buffer_element(env: &TypeEnv, te: &TypeExpr) -> Option<ValueTy> {
-    let TypeExpr::TName(n) = te else {
-        return None;
-    };
-    let elem = env.vty_of_name(n)?;
-    if !env.is_buffer_element_ty(&elem) {
-        return None;
-    }
-    Some(elem)
 }

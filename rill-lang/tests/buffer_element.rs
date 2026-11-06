@@ -14,7 +14,7 @@ use common::*;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::register;
 use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};
-use rill_lang::types::ty::{BufferRole, TypeEnv, ValueTy};
+use rill_lang::types::ty::{TypeEnv, ValueTy};
 
 /// Compile + run a whole-buffer program and return the run's samples.
 fn run_buffer(src: &str) -> Vec<f32> {
@@ -66,8 +66,8 @@ fn buffers_with_different_elements_are_different_types() {
 
     // The same at the `ValueTy` level, directly: the two buffer types are not
     // equal, and neither unifies with the other.
-    let int_buf = ValueTy::Buffer(Box::new(ValueTy::Int));
-    let bool_buf = ValueTy::Buffer(Box::new(ValueTy::bool_ty()));
+    let int_buf = ValueTy::buffer_ty(ValueTy::Int);
+    let bool_buf = ValueTy::buffer_ty(ValueTy::bool_ty());
     assert_ne!(int_buf, bool_buf);
     let mut subst = rill_lang::types::Subst::default();
     assert!(
@@ -84,7 +84,7 @@ fn buffers_with_different_elements_are_different_types() {
     assert!(
         rill_lang::types::unify::unify_value(
             &int_buf,
-            &ValueTy::Buffer(Box::new(ValueTy::Int)),
+            &ValueTy::buffer_ty(ValueTy::Int),
             &mut subst,
             rill_lang::error::Span::new(0, 0)
         )
@@ -93,8 +93,8 @@ fn buffers_with_different_elements_are_different_types() {
     );
     let var = ValueTy::Var(99);
     rill_lang::types::unify::unify_value(
-        &ValueTy::Buffer(Box::new(var.clone())),
-        &ValueTy::Buffer(Box::new(ValueTy::Double)),
+        &ValueTy::buffer_ty(var.clone()),
+        &ValueTy::buffer_ty(ValueTy::Double),
         &mut subst,
         rill_lang::error::Span::new(0, 0),
     )
@@ -118,7 +118,7 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
     ] {
         assert!(
             rill_lang::types::unify::unify_value(
-                &ValueTy::Buffer(Box::new(ValueTy::Double)),
+                &ValueTy::buffer_ty(ValueTy::Double),
                 &other,
                 &mut subst,
                 rill_lang::error::Span::new(0, 0)
@@ -130,7 +130,7 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
     // In particular there is no second `App("FixedBuffer", [])` shape: the
     // element-free application is NOT the buffer type.
     assert_ne!(
-        ValueTy::Buffer(Box::new(ValueTy::Double)),
+        ValueTy::buffer_ty(ValueTy::Double),
         ValueTy::Con("FixedBuffer".into(), vec![])
     );
 }
@@ -177,7 +177,7 @@ fn the_legal_element_check_is_data_driven() {
     assert_eq!(env.buffer_element_names(), vec!["Double".to_string()]);
     assert_eq!(
         env.buffer_vty(),
-        ValueTy::Buffer(Box::new(ValueTy::Double)),
+        ValueTy::buffer_ty(ValueTy::Double),
         "a buffer value's type carries the registered element"
     );
     // `Buffer` itself is registered as a type NAME for the buffer value type,
@@ -185,7 +185,7 @@ fn the_legal_element_check_is_data_driven() {
     // type IS.
     assert_eq!(
         env.vty_of_name("Buffer"),
-        Some(ValueTy::Buffer(Box::new(ValueTy::Double)))
+        Some(ValueTy::buffer_ty(ValueTy::Double))
     );
 }
 
@@ -261,7 +261,7 @@ fn ffi_distinguishes_buffer_elements() {
     let ok = sig(buf("Double")).expect("a `FixedBuffer Double` signature is valid");
     assert_eq!(
         ok.params,
-        vec![ValueTy::Buffer(Box::new(ValueTy::Double))],
+        vec![ValueTy::buffer_ty(ValueTy::Double)],
         "a buffer parameter IS its value type"
     );
     assert_eq!(ok.role_of(&env, 0), Some(FfiSlot::Buffer));
@@ -312,10 +312,12 @@ fn ffi_distinguishes_buffer_elements() {
         "a `Tape` parameter has no boundary role, so the signature is rejected"
     );
 
-    // The roles themselves are registry data, not a list in the FFI layer.
-    assert_eq!(env.buffer_role("FixedBuffer"), Some(BufferRole::Channel));
-    assert_eq!(env.buffer_role("Tape"), Some(BufferRole::Handle));
-    assert_eq!(env.buffer_role("List"), None);
+    // Which names are buffer constructors is registry data, not a list in the
+    // FFI layer. `FixedBuffer` and `Tape` both are; `List` is not. Neither is
+    // a separate type VARIANT — both denote ordinary constructor applications.
+    assert!(env.is_buffer_ctor("FixedBuffer"));
+    assert!(env.is_buffer_ctor("Tape"));
+    assert!(!env.is_buffer_ctor("List"));
 }
 
 #[test]

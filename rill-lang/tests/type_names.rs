@@ -452,7 +452,7 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
         .expect("a synonym must not hide a signal signature");
     assert_eq!(
         sig.params,
-        vec![ValueTy::Double, ValueTy::Buffer(Box::new(ValueTy::Double))],
+        vec![ValueTy::Double, ValueTy::buffer_ty(ValueTy::Double)],
         "a synonym must denote its target"
     );
     assert_eq!(

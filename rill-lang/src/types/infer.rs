@@ -775,9 +775,9 @@ fn apply_args_curried(
     // type the parameter supplies, so a failed bare inference must fall through
     // to the expected-type path instead of aborting the application.
     for (a, pt) in args.iter().zip(params.iter()) {
-        if matches!(ctx.subst.resolve_value(pt), ValueTy::Buffer(_)) {
+        if ctx.subst.resolve_value(pt).is_buffer() {
             if let Ok(at) = infer_expr(ctx, a) {
-                if at.arity_out() == 1 && matches!(at.vty, ValueTy::Buffer(_)) {
+                if at.arity_out() == 1 && at.vty.is_buffer() {
                     unify_value(&at.vty, pt, &mut ctx.subst, a.span())?;
                     continue;
                 }
@@ -1213,7 +1213,6 @@ fn max_placeholder(ty: &ValueTy) -> u32 {
             xs.iter().map(max_placeholder).max().unwrap_or(0)
         }
         ValueTy::Thunk(arg, ret) => max_placeholder(arg).max(max_placeholder(ret)),
-        ValueTy::Buffer(elem) => max_placeholder(elem),
         _ => 0,
     }
 }
@@ -1226,7 +1225,7 @@ fn max_placeholder(ty: &ValueTy) -> u32 {
 /// A free lowercase name that no declaration shadows is a TYPE VARIABLE by
 /// Haskell's lexical rules (§3.1), and becomes a placeholder variable — never a
 /// nominal type. A buffer CHANNEL constructor is the buffer value type itself
-/// (`FixedBuffer Double` → `ValueTy::Buffer(Double)`). An undeclared UPPERCASE
+/// (`FixedBuffer Double` → `Con("FixedBuffer", [Double])`). An undeclared UPPERCASE
 /// name never reaches here — registration validation rejects it first.
 ///
 /// Exposed for the category-prelude data registration (`Kleisli m a b` is
@@ -1281,12 +1280,6 @@ pub(crate) fn data_field_vty_with_free(
                 .iter()
                 .map(|a| data_field_vty_with_free(env, tyvars, a, free))
                 .collect();
-            // A buffer CHANNEL constructor is the buffer value type itself
-            // (`FixedBuffer elem` → `ValueTy::Buffer(elem)`), not a second
-            // `App("FixedBuffer", …)` shape.
-            if let Some(buf) = env.channel_ctor_vty(&head, &vargs) {
-                return buf;
-            }
             // A type PARAMETER applied as a constructor (`m b` in
             // `data K m a b`) becomes a type-constructor application whose head
             // is the parameter's var id. A concrete constructor stays `App`.
@@ -1348,9 +1341,6 @@ pub(crate) fn substitute_field_params(fty: &ValueTy, args: &[ValueTy]) -> ValueT
             ValueTy::Newtype(n, a) => {
                 ValueTy::Newtype(n.clone(), a.iter().map(|x| sub(x, args)).collect())
             }
-            // A parameterized buffer record field: the element is substituted
-            // like any other type argument.
-            ValueTy::Buffer(elem) => ValueTy::Buffer(Box::new(sub(elem, args))),
             t => t.clone(),
         }
     }
@@ -1785,11 +1775,11 @@ fn infer_method_value_vty_expected(
         });
     }
     match &t.vty {
-        // A Buffer is an ordinary value (the block track is gone): a 0→1
-        // Buffer expression is a valid value-track operand. Numeric literals
-        // stay Int/Double (their `Buffer` typing is the signal-constant
-        // compatibility), everything else resolves to `Buffer`.
-        ValueTy::Buffer(_) => match e {
+        // A Buffer is an ordinary value: a 0→1 Buffer expression is a valid
+        // value-track operand. Numeric literals stay Int/Double (their `Buffer`
+        // typing is the signal-constant compatibility), everything else resolves
+        // to the registry's buffer type.
+        b if b.is_buffer() => match e {
             Expr::IntegerLit(_, _) => Ok(ValueTy::Int),
             Expr::FractionalLit(_, _, _) => Ok(ValueTy::Double),
             _ => Ok(ctx.env.buffer_vty()),
@@ -1809,8 +1799,8 @@ fn infer_method_value_vty_expected(
 /// never stands in for a different SCALAR type (`1 == 1.0` stays an error).
 fn literal_fills_buffer(ctx: &Ctx, param: &ValueTy, actual: &ValueTy, arg: &Expr) -> bool {
     matches!(arg, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _))
-        && matches!(ctx.subst.resolve_value(param), ValueTy::Buffer(_))
-        && !matches!(ctx.subst.resolve_value(actual), ValueTy::Buffer(_))
+        && ctx.subst.resolve_value(param).is_buffer()
+        && !ctx.subst.resolve_value(actual).is_buffer()
 }
 
 /// Whether `e` is a bare reference to a nullary method of `class_name` (e.g./// `mempty` in `mappend xs mempty`) — such an argument resolves by the selector
@@ -2178,7 +2168,6 @@ pub(crate) fn first_arg_solves_class_var(env: &TypeEnv, name: &str, selector_ty:
             ValueTy::Thunk(arg, ret) => value_has_var(arg, var) || value_has_var(ret, var),
             ValueTy::TyConApp(id, args) => *id == var || args.iter().any(|t| value_has_var(t, var)),
             // The element is part of the buffer type.
-            ValueTy::Buffer(elem) => value_has_var(elem, var),
             _ => false,
         }
     }
@@ -2743,11 +2732,6 @@ fn prepend_head_args_into_class_var(
         ValueTy::Thunk(arg, ret) => {
             prepend_head_args_into_class_var(arg, ctor, ctor_arity, head_values);
             prepend_head_args_into_class_var(ret, ctor, ctor_arity, head_values);
-        }
-        // A buffer's element is walked like an argument: the container can sit
-        // under it in a higher-kinded signature.
-        ValueTy::Buffer(elem) => {
-            prepend_head_args_into_class_var(elem, ctor, ctor_arity, head_values)
         }
         _ => {}
     }
@@ -5343,7 +5327,6 @@ fn contains_unresolved(t: &ValueTy, subst: &Subst) -> bool {
             args.iter().any(|a| contains_unresolved(a, subst))
         }
         ValueTy::Thunk(a, r) => contains_unresolved(a, subst) || contains_unresolved(r, subst),
-        ValueTy::Buffer(e) => contains_unresolved(e, subst),
         _ => false,
     }
 }
@@ -5505,7 +5488,7 @@ fn arm_result_vty(bt: ArrowTy, body: &Expr, span: Span) -> Result<ValueTy, Compi
         });
     }
     match &bt.vty {
-        ValueTy::Buffer(_) => match body {
+        b if b.is_buffer() => match body {
             Expr::IntegerLit(_, _) => Ok(ValueTy::Int),
             Expr::FractionalLit(_, _, _) => Ok(ValueTy::Double),
             _ => Err(CompileError::Type {
@@ -5528,10 +5511,8 @@ fn vty_mentions_tyvar(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::TyConApp(f, args) => *f == id || args.iter().any(|a| vty_mentions_tyvar(a, id)),
         ValueTy::Thunk(a, r) => vty_mentions_tyvar(a, id) || vty_mentions_tyvar(r, id),
         ValueTy::Con(_, a) | ValueTy::Newtype(_, a) => a.iter().any(|x| vty_mentions_tyvar(x, id)),
-        // The element is part of the buffer type: a variable element is
         // mentioned by the buffer, so a region phantom / quantified element
         // cannot hide inside it.
-        ValueTy::Buffer(elem) => vty_mentions_tyvar(elem, id),
         _ => false,
     }
 }
@@ -5582,7 +5563,6 @@ fn value_free_vars_into(t: &ValueTy, subst: &Subst, acc: &mut Vec<TypeVarId>) {
             }
         }
         // A buffer's element carries free variables too.
-        ValueTy::Buffer(elem) => value_free_vars_into(elem, subst, acc),
         _ => {}
     }
 }
@@ -5617,9 +5597,6 @@ fn value_instantiate(t: &ValueTy, fresh: &HashMap<TypeVarId, TypeVarId>) -> Valu
                 _ => ValueTy::Con(name.clone(), a),
             }
         }
-        // A quantified element variable must be FRESHENED with the buffer, or
-        // two instantiations would share the element's id.
-        ValueTy::Buffer(elem) => ValueTy::Buffer(Box::new(value_instantiate(elem, fresh))),
         _ => t.clone(),
     }
 }
@@ -6399,7 +6376,7 @@ fn infer_expr_expected(
                     span: *span,
                 });
             }
-            if matches!(st.vty, ValueTy::Buffer(_)) {
+            if st.vty.is_buffer() {
                 return Err(CompileError::Type {
                     msg:
                         "match scrutinee cannot be a signal buffer; match requires a value channel"
@@ -7482,7 +7459,7 @@ fn instantiate_builtin_sig_vty_inner(
             // One representation: a declared type and a builtin constructor
             // both build the one `Con` application — through the ONE converter,
             // so a BUFFER constructor (`FixedBuffer Double`) becomes
-            // [`ValueTy::Buffer`] here exactly as it does in a source
+            // the buffer type here exactly as it does in a source
             // signature. Building `Con("FixedBuffer", …)` by hand made a
             // builtin signature spell the buffer type differently from every
             // other signature, and the two shapes refused to unify.
@@ -7814,7 +7791,6 @@ fn is_concrete_vty(t: &ValueTy) -> bool {
         }
         ValueTy::Dict(_) => false,
         ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args.iter().all(is_concrete_vty),
-        ValueTy::Buffer(elem) => is_concrete_vty(elem),
         _ => true,
     }
 }
@@ -10052,7 +10028,7 @@ fn infer_apply_impl_inner(
                                 &mut ctx.subst,
                                 args[pos].span(),
                             )?;
-                        } else if !matches!(at.vty, ValueTy::Buffer(_)) {
+                        } else if !at.vty.is_buffer() {
                             return Err(CompileError::Type {
                                 msg: format!(
                                     "signal argument {pos} of `{name}` must be a signal \
@@ -10448,7 +10424,7 @@ fn infer_apply_impl_inner(
     // is a SIGNAL constant: infer it with `Buffer` expected so the literal
     // unifies as a buffer value, not a value Double.
     let want_buffer = match ctx.subst.resolve_value(&callee.vty) {
-        ValueTy::Thunk(arg, _) => matches!(arg.as_ref(), ValueTy::Buffer(_)),
+        ValueTy::Thunk(arg, _) => arg.as_ref().is_buffer(),
         _ => false,
     };
     let at = if matches!(arg, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _)) && want_buffer
@@ -11327,7 +11303,7 @@ mod tests {
         let t = ty_of(r"foo = sine 440.0 0.5 0.0 * 0.5;").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Buffer(Box::new(ValueTy::Double))
+            ValueTy::buffer_ty(ValueTy::Double)
         );
     }
 
@@ -11337,7 +11313,7 @@ mod tests {
         let t = ty_of("foo = integrator (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Buffer(Box::new(ValueTy::Double))
+            ValueTy::buffer_ty(ValueTy::Double)
         );
     }
 
@@ -11409,7 +11385,7 @@ mod tests {
         let t = ty_with("foo = lowpass 1000.0 0.7 (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Buffer(Box::new(ValueTy::Double))
+            ValueTy::buffer_ty(ValueTy::Double)
         );
     }
 
@@ -11445,7 +11421,7 @@ mod tests {
         // A buffer-valued main is the program's single signal output.
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Buffer(Box::new(ValueTy::Double))
+            ValueTy::buffer_ty(ValueTy::Double)
         );
     }
 
@@ -11596,7 +11572,7 @@ mod tests {
         let t = ty_of(r"foo = sine 440.0 ?gain=0.5 0.0").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Buffer(Box::new(ValueTy::Double))
+            ValueTy::buffer_ty(ValueTy::Double)
         );
     }
 
