@@ -2831,6 +2831,28 @@ impl<'a> Lowerer<'a> {
                     });
                     return Ok(self.finish_stm(eff, payload));
                 }
+                // `orElse a b : STM a` — try `a`, else `b`.
+                if name == "orElse" {
+                    if call_args.len() != 2 {
+                        return Err(CompileError::Type {
+                            msg: "`orElse` expects 2 arguments".into(),
+                            span: *span,
+                        });
+                    }
+                    let (ra, ta) = self.lower_value(&call_args[0])?;
+                    let (rb, _) = self.lower_value(&call_args[1])?;
+                    let payload = match &ta {
+                        ValueTy::Con(n, args) if n == "STM" && args.len() == 1 => args[0].clone(),
+                        _ => ValueTy::Unit,
+                    };
+                    let eff = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueEffectOp {
+                        dst: eff,
+                        op: ValueEffectOp::OrElse,
+                        args: vec![ra, rb],
+                    });
+                    return Ok(self.finish_stm(eff, payload));
+                }
                 // `forkIO action : IO ()` — schedule the action as its own region.
                 if name == "forkIO" {
                     if call_args.len() != 1 {
@@ -5060,6 +5082,7 @@ impl<'a> Lowerer<'a> {
             || name == "runSTArray"
             || name == "atomically"
             || name == "forkIO"
+            || name == "orElse"
             || name == "retry"
             || name == "newTVar"
             || name == "readTVar"

@@ -2419,6 +2419,23 @@ impl TypeEnv {
                 Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
             ),
         );
+        // `orElse :: STM a -> STM a -> STM a` — try the first, else the second.
+        env.builtin_sigs.insert(
+            "orElse".to_string(),
+            crate::ast::TypeExpr::TFunc(
+                vec![
+                    crate::ast::TypeExpr::TApp(
+                        "STM".to_string(),
+                        vec![crate::ast::TypeExpr::TName("Double".into())],
+                    ),
+                    crate::ast::TypeExpr::TApp(
+                        "STM".to_string(),
+                        vec![crate::ast::TypeExpr::TName("Double".into())],
+                    ),
+                ],
+                Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
+            ),
+        );
         // `forkIO :: IO () -> IO ()` — the action runs later, in its own region.
         env.builtin_sigs.insert(
             "forkIO".to_string(),

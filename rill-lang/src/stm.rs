@@ -145,6 +145,21 @@ impl TxLog {
         self.writes.push(Write { var, value });
     }
 
+    /// How many writes are logged — a mark for [`Self::truncate_writes`].
+    pub fn write_mark(&self) -> usize {
+        self.writes.len()
+    }
+
+    /// Discard writes logged after `mark`, keeping the reads.
+    ///
+    /// This is `orElse`'s rollback: when the first branch retries, the writes IT
+    /// made must not survive into the second branch, but the variables it READ
+    /// must still be validated — a transaction that waits on a variable has to
+    /// remember it is waiting on it.
+    pub fn truncate_writes(&mut self, mark: usize) {
+        self.writes.truncate(mark);
+    }
+
     /// The value this attempt has pending for `var`, if any.
     ///
     /// A transaction must see its OWN writes: `writeTVar t 42 >> readTVar t` is

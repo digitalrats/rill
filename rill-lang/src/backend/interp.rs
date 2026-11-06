@@ -6045,15 +6045,34 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             world.forked.push(owned);
             alloc_owned(ir, world, Value::Void)
         }
+        // `orElse a b`: an STM-level choice. Run `a`'s transaction body; if it
+        // reached `retry`, run `b`'s instead — in the SAME attempt, keeping the
+        // writes `b` makes and discarding `a`'s.
+        //
+        // Both operands are `STM` values (`{ unSTM: state -> Pair state a }`),
+        // so each is applied to the very token this effect received: they are
+        // alternatives at the same point of the transaction, not nested actions.
         crate::ir::ValueEffectOp::OrElse => {
             let a = *args.first()?;
             let b = *args.get(1)?;
-            let first = apply_callable(ir, world, a, *args.get(2)?, drops);
-            if world.retry_pending {
+            let mark = world.tx.as_ref().map(|t| t.write_mark()).unwrap_or(0);
+            let first = run_stm_value(ir, world, a, state, drops);
+            if !world.retry_pending {
+                // A branch yields a VALUE; the shared tail wraps it in the
+                // `Pair(next_state, value)` every STM effect produces. Returning
+                // the branch's pair here would double-wrap it.
+                first
+            } else {
+                // `a` retried: its WRITES are discarded (as `retry` requires),
+                // but its READS are kept, so the commit still validates the
+                // variables this branch was waiting on. `b` runs from the same
+                // committed state.
                 world.retry_pending = false;
-                return apply_callable(ir, world, b, *args.get(2)?, drops);
+                if let Some(tx) = world.tx.as_mut() {
+                    tx.truncate_writes(mark);
+                }
+                run_stm_value(ir, world, b, state, drops)
             }
-            first
         }
         crate::ir::ValueEffectOp::NewStRef => {
             let init = *args.first()?;
@@ -7290,6 +7309,39 @@ fn run_forked<T: Transcendental, const BUF: usize>(
     }
 }
 
+/// Apply one `STM` value to the region token and yield its result.
+///
+/// `STM a = { unSTM: State -> Pair State a }`: field 0 is the computation, the
+/// result is the pair's `second`. Shared by `atomically` and `orElse` so both
+/// drive a transaction body the same way.
+fn run_stm_value<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    stm_value: crate::arena::ArenaRef,
+    state: crate::arena::ArenaRef,
+    drops: &mut Vec<crate::arena::ArenaRef>,
+) -> Option<crate::arena::ArenaRef> {
+    let head = force(ir, world, stm_value, drops);
+    let un_stm = match world.arena.get(head) {
+        Some(Value::Record(fields)) => fields.first().copied(),
+        _ => None,
+    };
+    // Exactly what `atomically` does with a transaction body, so a branch and a
+    // whole transaction cannot disagree about ownership.
+    let pair = un_stm
+        .and_then(|f| apply_callable(ir, world, f, state, drops))
+        .and_then(|p| force_owned(ir, world, p, drops));
+    let out = pair.and_then(|p| match world.arena.get(p) {
+        Some(Value::Record(fields)) => fields.get(1).copied(),
+        _ => None,
+    });
+    let out = out.and_then(|r| copy_owned(ir, world, r));
+    if let Some(p) = pair {
+        world.arena.drop_ref(p);
+    }
+    out
+}
+
 fn exec_atomically<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -7322,8 +7374,8 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
             None => None,
         };
         world.arena.drop_ref(state);
-        finish_region(ir, world);
         if world.retry_pending {
+            finish_region(ir, world);
             // Abandon this attempt; the region is already gone and the log is
             // dropped, so neither the algorithm state nor the writes leak into
             // the next try. A `retry` that can never be satisfied would spin, so
@@ -7337,6 +7389,19 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
             }
             continue;
         }
+        // Extract the RESULT while the region still owns it: the pair and its
+        // payload were allocated inside the region, so closing it first would
+        // free the value being read (measured: an `orElse` whose first branch
+        // succeeded lost its result — "thunk body produced no result").
+        let out = pair.and_then(|p| match world.arena.get(p) {
+            Some(Value::Record(fields)) => fields.get(1).copied(),
+            _ => None,
+        });
+        let out = out.and_then(|r| copy_owned(ir, world, r));
+        if let Some(p) = pair {
+            world.arena.drop_ref(p);
+        }
+        finish_region(ir, world);
         // Commit: validate the read set and apply the writes, atomically.
         let log = world.tx.take().unwrap_or_default();
         let store = world.stm_store();
@@ -7347,12 +7412,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
                 continue;
             }
         }
-        // The pair's `second` field is the transaction's result.
-        let out = pair.and_then(|p| match world.arena.get(p) {
-            Some(Value::Record(fields)) => fields.get(1).copied(),
-            _ => None,
-        });
-        return out.and_then(|r| copy_owned(ir, world, r));
+        return out;
     }
     latch_fault(ir, world, "atomically: retry with no observable change");
     None
