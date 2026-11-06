@@ -6955,6 +6955,11 @@ fn push_back<T: Transcendental, const BUF: usize>(
         | Some(StreamHandle::Source { pushback, .. })
         | Some(StreamHandle::Stdin { pushback, .. }) => {
             pushback.push(value);
+            // Record ownership with the REGION, not the stream: `stdin` is the
+            // world's, so nothing else would ever release this arena ref.
+            if let Some(region) = world.regions.last_mut() {
+                region.pushed_back.push((idx as u32, value));
+            }
             true
         }
         _ => false,
@@ -7413,6 +7418,18 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
     // Program-owned streams die with the region: their arena refs (element
     // lists, captured actions/handlers) belong to it. The console slots are the
     // world's and are never in this list.
+    // Elements this region pushed onto a stream it does NOT own: drop the refs
+    // and remove them from that stream's pushback.
+    for (idx, val) in region.pushed_back {
+        if let Some(slot) = world.streams.get_mut(idx as usize) {
+            if let Some(stack) = slot.pushback_mut() {
+                if let Some(at) = stack.iter().rposition(|r| *r == val) {
+                    stack.remove(at);
+                }
+            }
+        }
+        world.arena.drop_ref(val);
+    }
     for slot in region.streams {
         if let Some(h) = world.streams.get_mut(slot as usize) {
             h.drop_refs(&mut world.arena);

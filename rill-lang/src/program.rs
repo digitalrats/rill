@@ -116,6 +116,16 @@ pub(crate) enum StreamHandle {
 }
 
 impl StreamHandle {
+    /// The pushback stack, for a stream kind that has one.
+    pub(crate) fn pushback_mut(&mut self) -> Option<&mut Vec<crate::arena::ArenaRef>> {
+        match self {
+            StreamHandle::Input { pushback, .. }
+            | StreamHandle::Source { pushback, .. }
+            | StreamHandle::Stdin { pushback, .. } => Some(pushback),
+            _ => None,
+        }
+    }
+
     /// Release the arena refs this handle owns (used when a handle cannot be
     /// registered after allocation).
     pub(crate) fn drop_refs<T: rill_core::math::Transcendental>(
@@ -838,6 +848,14 @@ pub(crate) struct RegionState {
     /// dies with it. The realized CONSOLE (`stdout`/`stderr`/`stdin`) is not
     /// here: it holds no arena refs and is the world's, shared by every region.
     pub(crate) streams: Vec<u32>,
+    /// Elements this region pushed back onto a stream it does NOT own.
+    ///
+    /// `stdin` is the world's (it is created at seat and outlives every run), so
+    /// a region cannot own it. But `unread` puts an ARENA REF into that stream's
+    /// pushback, and an arena ref belongs to the region that allocated it. Without
+    /// this list the ref outlives its region: measured, `pushback` grew 1,2,3,4,5
+    /// across five runs of one world, and the arena's live count grew with it.
+    pub(crate) pushed_back: Vec<(u32, crate::arena::ArenaRef)>,
     /// Ids of the built-in instances this region created.
     ///
     /// An instance whose handle ESCAPED the region stays alive: the entry is
@@ -1151,6 +1169,17 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         }
         for r in stale {
             self.arena.drop_ref(r);
+        }
+    }
+
+    /// How many elements the program has pushed back onto `stdin` (diagnostics).
+    ///
+    /// Pushback holds arena refs, so a growing count is a leak of them.
+    pub fn stdin_pushback_len(&self) -> usize {
+        let slot = (STDIN_HANDLE & !STREAM_HANDLE_TAG) as usize;
+        match self.streams.get(slot) {
+            Some(StreamHandle::Stdin { pushback, .. }) => pushback.len(),
+            _ => 0,
         }
     }
 
