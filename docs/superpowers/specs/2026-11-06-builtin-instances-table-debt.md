@@ -1,7 +1,9 @@
 # Built-in instances: table-at-seat as architectural debt
 
-**Status:** DECOUPLING DONE (`aff533b`); remaining work is the per-thread
-region (OD-71/OD-68). **No measured behavioural defect was ever found.**
+**Status:** decoupling AND region scoping DONE (`aff533b`, `36f59f0`). The
+remaining work is only the per-THREAD region (OD-71/OD-68): the table is now
+scoped to an `ST` region, which is the shape a thread's region needs.
+**No measured behavioural defect was ever found.**
 
 This note exists because an earlier version of `DOCS-GAPS.md` called
 "built-in instances are created BEFORE the program runs" the *root defect* of
