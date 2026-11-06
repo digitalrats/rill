@@ -105,3 +105,46 @@ answer — but the declaration claims the built-in exists, so catalog and regist
 disagree. A program that never reaches the name compiles and runs (measured:
 `f = \x -> spectralgate 1.0 2.0 x; main = 1.0` runs). **Owner: the FFI catalog.
 Not touched because each needs a real implementation, not a wiring fix.**
+
+## Region isolation: measured, and what is still missing
+
+**Measured 2026-11-06 — the type system DOES isolate a region.** Five probes:
+
+| program | result |
+|---|---|
+| `runST (\s -> do { r <- newSTRef 1.0; r })` — an `STRef` escaping | **rejected**: `cannot unify STRef with ST` |
+| `runST (\s -> s)` — the region token escaping | **rejected**: `ST region result escapes the phantom type s` |
+| two sibling regions in one expression | runs |
+| a region nested in a region, depth 4 | runs |
+| A writes 42 into its cell, B allocates its own | independent |
+
+So the phantom `s` does its job: nothing outside a region can name state inside
+it. **Isolation is not a gap.**
+
+**What IS missing is CONCURRENT existence, not isolation.** The storage is
+world-level:
+
+```rust
+WorldState {
+    regions:  Vec<RegionState>,      // a LIFO stack
+    st_cells: Vec<Option<StCell>>,   // ONE global table, truncated per region
+    builtins: Vec<Option<…>>,        // likewise
+}
+```
+
+Two consequences:
+
+1. **Region ids come from `regions.len()`.** Two regions live at the same time
+   in different threads would collide. Today they cannot: sibling regions are
+   SEQUENTIAL (the first exits before the second starts), and the type system
+   forbids carrying one region's token into another (measured: a program that
+   tries it is rejected).
+2. **Release is a truncation to a base mark.** `regions.pop()` takes the
+   innermost region, so release is LIFO. Two live regions could not be released
+   independently.
+
+This is a PREREQUISITE for OD-71 (actors) and OD-68 (dictionary channel), and it
+is **not an open behavioural defect**: the language has no concurrency
+primitives at all (measured: no `forkIO`, no `spawn`, no `par` in the catalog —
+`par` appears only in a comment about deleted Faust combinators). A single-threaded
+program cannot observe the difference.
