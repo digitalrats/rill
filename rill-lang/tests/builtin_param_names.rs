@@ -115,7 +115,7 @@ fn every_declared_name_is_callable_with_its_declared_arity() {
         ("noise_brown", "noise_brown 0.5".into()),
         ("integrator", format!("integrator {input}")),
         ("leaky_integrator", format!("leaky_integrator 0.9 {input}")),
-        ("onepole", format!("onepole 1000.0 0.7 {input}")),
+        ("onepole", format!("onepole 1000.0 {input}")),
         ("moog", format!("moog 1000.0 0.7 {input}")),
         ("lowpass", format!("lowpass 1000.0 0.7 {input}")),
         ("highpass", format!("highpass 1000.0 0.7 {input}")),

@@ -31,7 +31,7 @@ fn an_ffi_builtin_returns_one_buffer() {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
     register::register_foreign_filters(&mut ffi);
-    let w = eval_ffi("", "onepole 200.0 0.7 (sine 440.0 0.5 0.0)", ffi)
+    let w = eval_ffi("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi)
         .expect("a one-in one-out filter compiles");
     assert!(w.result().is_some());
 }

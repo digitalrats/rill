@@ -28,7 +28,7 @@ fn partial_application_is_first_class() {
     // fp = onepole 200.0 0.7 : Buffer -> Buffer; mapping it over the program's
     // input list compiles and runs (a signal-arrow typing would have arity
     // 1->1 and fail the value-track map application).
-    let src = r#"fp = onepole 200.0 0.7; main = fp (square 0.0 1.0 0.0);"#;
+    let src = r#"fp = onepole 200.0; main = fp (square 0.0 1.0 0.0);"#;
     let prog = run_value(ffi(), src);
     let mut out = [0.0f32; 64];
     let r = prog.result().expect("whole-buffer result expected");
@@ -39,8 +39,8 @@ fn partial_application_is_first_class() {
 #[test]
 fn partial_application_matches_direct_call() {
     // fp i1 === onepole 200.0 0.7 i1.
-    let direct = r#"main = onepole 200.0 0.7 (square 0.0 1.0 0.0);"#;
-    let via_fp = r#"fp = onepole 200.0 0.7; main = fp (square 0.0 1.0 0.0);"#;
+    let direct = r#"main = onepole 200.0 (square 0.0 1.0 0.0);"#;
+    let via_fp = r#"fp = onepole 200.0; main = fp (square 0.0 1.0 0.0);"#;
     let run = |src: &str| -> Vec<f32> {
         let prog = run_value(ffi(), src);
         let mut out = [0.0f32; 64];
@@ -61,7 +61,7 @@ fn partial_application_matches_direct_call() {
 #[test]
 fn partial_application_keeps_scalars_folded() {
     use rill_lang::lower::lower_with_cafs;
-    let src = r#"fp = onepole 200.0 0.7; main = fp (square 0.0 1.0 0.0);"#;
+    let src = r#"fp = onepole 200.0; main = fp (square 0.0 1.0 0.0);"#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let mut typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
@@ -74,7 +74,7 @@ fn partial_application_keeps_scalars_folded() {
         .iter()
         .find(|b| b.name == "onepole")
         .expect("onepole builtin");
-    assert_eq!(bi.params, vec![200.0, 0.7], "scalars fold into the builtin");
+    assert_eq!(bi.params, vec![200.0], "scalars fold into the builtin");
     // The FFI arrow is a Callable fragment producing exactly ONE result.
     // There is no arity field to read any more: a foreign call returns one
     // value, and its argument count is the caller's list.

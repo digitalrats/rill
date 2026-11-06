@@ -32,7 +32,7 @@ fn a_generator_with_no_input_produces_one_buffer_value() {
 
 #[test]
 fn a_filter_accepts_a_buffer_operand() {
-    let w = eval_ffi("", "onepole 200.0 0.7 (sine 440.0 0.5 0.0)", ffi())
+    let w = eval_ffi("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi())
         .expect("a filter over a buffer compiles and runs");
     assert!(w.result().is_some());
 }
@@ -40,7 +40,7 @@ fn a_filter_accepts_a_buffer_operand() {
 #[test]
 fn a_filter_output_is_a_buffer_value_in_the_arena() {
     // The boundary BOXES its result: a `Value::Buffer` handle, not a raw page.
-    let w = eval_ffi("", "onepole 200.0 0.7 (sine 440.0 0.5 0.0)", ffi()).expect("runs");
+    let w = eval_ffi("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi()).expect("runs");
     let r = w.result().expect("one result");
     assert!(
         matches!(w.arena().get(r), Some(rill_lang::arena::Value::Buffer(_))),

@@ -131,7 +131,7 @@ fn colon_seq_still_composes_buffers() {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_filters(&mut ffi);
     register::register_foreign_generators(&mut ffi);
-    let (decls, expr) = "main = onepole 200.0 0.7 (square 0.0 1.0 0.0);"
+    let (decls, expr) = "main = onepole 200.0 (square 0.0 1.0 0.0);"
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');

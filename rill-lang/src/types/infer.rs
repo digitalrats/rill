@@ -11476,7 +11476,7 @@ mod tests {
 
     #[test]
     fn sample_builtin_applies_in_value_position() {
-        assert!(ty_with("main = onepole 200.0 0.5 (sine 440.0 0.5 0.0)").is_ok());
+        assert!(ty_with("main = onepole 200.0 (sine 440.0 0.5 0.0)").is_ok());
     }
 
     #[test]

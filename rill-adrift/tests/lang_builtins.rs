@@ -44,7 +44,7 @@ const DC: &str = "square 0.0 1.0 0.0";
 
 #[test]
 fn onepole_builtin_smooths() {
-    let out = run("main = onepole 200.0 0.7 (square 440.0 1.0 0.0)");
+    let out = run("main = onepole 200.0 (square 440.0 1.0 0.0)");
     let e: f32 = out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32;
     assert!(e < 0.9, "onepole did not attenuate (energy {e})");
 }

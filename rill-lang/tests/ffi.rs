@@ -208,20 +208,24 @@ fn foreign_fn_types_as_signal_arrow() {
 
 #[test]
 fn foreign_fn_wrong_arity_is_error() {
-    // `onepole` takes 2 scalars + 1 signal = 3 args; a 1-arg call is a type
-    // error (omitting a scalar is an arity error — only a TRAILING run of
-    // omitted signals may be combinator-fed).
+    // `onepole` takes 1 scalar + 1 signal = 2 args. Supplying a SECOND scalar is
+    // a type error: the declaration has no slot for it. (A trailing run of
+    // omitted SIGNALS is still a legal partial application, so omitting the
+    // signal is not the arity error — supplying an extra scalar is.)
     let src = r"
-        foreign onepole : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
-        main = onepole 200.0;
+        foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
+        main = onepole 200.0 0.7 (square 0.0 1.0 0.0);
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     match rill_lang::types::infer::infer_program(&prog, prog.mode) {
-        Err(e) => assert!(
-            e.to_string().contains("expects at least"),
-            "expected an arity error, got: {e}"
-        ),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(
+                msg.contains("expects at most 2"),
+                "expected an arity error naming the 2-argument maximum, got: {msg}"
+            );
+        }
         Ok(_) => panic!("expected a type error for wrong arity"),
     }
 }
@@ -445,8 +449,8 @@ fn signal_input_builtin_legacy_call_style_sugar() {
     // the same signal-input builtin now applies as an ordinary value function
     // over the program input. This pins the value-model typing.
     let src = r"
-        foreign onepole : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
-        main = onepole 200.0 0.7 (square 0.0 1.0 0.0);
+        foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
+        main = onepole 200.0 (square 0.0 1.0 0.0);
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -484,7 +488,7 @@ fn combinator_sugar_binds_both_seq_operands() {
     // now compose as nested `map`s over the program input. The program types
     // as a value program (arity_in 0, arity_out 1).
     let src = r#"
-        main = onepole 1000.0 0.9 (onepole 200.0 0.7 (square 0.0 1.0 0.0));
+        main = onepole 1000.0 (onepole 200.0 (square 0.0 1.0 0.0));
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -500,7 +504,7 @@ fn combinator_sugar_rewrites_where_block_defs() {
     // whole value program (FFI effect over the input), and the program types
     // as a value program.
     let src = r#"
-        main = x where { x = onepole 200.0 0.7 (square 0.0 1.0 0.0); }
+        main = x where { x = onepole 200.0 (square 0.0 1.0 0.0); }
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -517,14 +521,16 @@ fn combinator_sugar_lowers_positionally() {
     use rill_lang::lower::lower_with_cafs;
 
     let src = r#"
-        main = onepole 200.0 0.7 (square 0.0 1.0 0.0);
+        main = onepole 200.0 (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
     let bi = ir.builtins.iter().find(|b| b.name == "onepole").unwrap();
-    assert_eq!(bi.params, vec![200.0, 0.7]);
+    // A one-pole filter has ONE control (its cutoff); the `q` slot was a
+    // phantom that reached nothing and has been removed.
+    assert_eq!(bi.params, vec![200.0]);
 }
 
 #[test]

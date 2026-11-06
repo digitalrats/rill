@@ -11480,7 +11480,7 @@ mod tests {
 
     #[test]
     fn onepole_lowers_to_callblock() {
-        let ir = ir_of(r"main = onepole 200.0 0.5 (sine 440.0 1.0 0.0);");
+        let ir = ir_of(r"main = onepole 200.0 (sine 440.0 1.0 0.0);");
         assert!(
             has_instr(&ir, |i| matches!(i, ValueInstr::ValueCallForeign { .. })),
             "expected a CallBlock instruction"
@@ -11491,7 +11491,8 @@ mod tests {
             .find(|b| b.name == "onepole")
             .expect("onepole builtin");
         assert_eq!(bi.kind, BuiltinKind::Block);
-        assert_eq!(bi.params, vec![200.0, 0.5]);
+        // One scalar: `onepole`'s only control is its cutoff.
+        assert_eq!(bi.params, vec![200.0]);
     }
 
     #[test]

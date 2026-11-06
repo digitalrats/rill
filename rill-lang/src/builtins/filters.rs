@@ -107,11 +107,13 @@ impl<T: Transcendental> Algorithm<T> for OnePoleBuiltin<T> {
 
 impl<T: Transcendental> BlockBuiltin<T> for OnePoleBuiltin<T> {
     fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-        let v = pv_f32(value);
-        match index {
-            0 => Filter::set_cutoff(&mut self.inner, v),
-            1 => Filter::set_q(&mut self.inner, v),
-            _ => {}
+        // A one-pole filter has ONE control: its cutoff. It used to read a
+        // second slot as `q`, but `OnePole` never consults `params.q` — a
+        // first-order filter has no quality factor — so that slot was a
+        // PHANTOM: declared, addressable, and unable to change the output
+        // (measured: `q = 0.1` and `q = 20` gave bit-identical buffers).
+        if index == 0 {
+            Filter::set_cutoff(&mut self.inner, pv_f32(value));
         }
     }
 }

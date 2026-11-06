@@ -133,7 +133,7 @@ pub fn foreign_param_names(name: &str) -> Vec<String> {
         ("ay38910", &["clock", "regs"]),
         ("sampler", &["gate", "rate", "amp", "cubic", "source"]),
         ("leaky_integrator", &["coeff"]),
-        ("onepole", &["cutoff", "q"]),
+        ("onepole", &["cutoff"]),
         ("moog", &["cutoff", "resonance"]),
         ("lowpass", &["cutoff", "q"]),
         ("highpass", &["cutoff", "q"]),

@@ -125,3 +125,42 @@ fn a_declared_effect_scalar_is_not_a_phantom() {
     let loud = buffer("main = distortion 1.0 2.0 (square 0.0 1.0 0.0);");
     assert_ne!(quiet, loud, "`gain` must change a distortion's output");
 }
+
+/// A first-order filter has ONE control. `onepole` used to declare a second
+/// scalar, `q`, which reached `Filter::set_q` — but `OnePole` reads only
+/// `params.cutoff` and `params.filter_type`, so the slot was a PHANTOM:
+/// declared, addressable, and unable to change the output. Measured then:
+/// `onepole 1000.0 0.1` and `onepole 1000.0 20.0` produced BIT-IDENTICAL
+/// buffers, while `lowpass`/`moog` over the same pair both differed.
+///
+/// The slot was removed rather than given a meaning. The established rule is
+/// that a VARIANT is the built-in's NAME, not a parameter (`lowpass`/`highpass`
+/// are already two names), so a filter type cannot legitimately occupy a
+/// scalar slot either.
+#[test]
+fn onepole_takes_only_a_cutoff() {
+    // One scalar is the whole signature: this must compile and run.
+    let out = buffer("main = onepole 1000.0 (square 0.0 1.0 0.0);");
+    assert!(
+        out.iter().any(|s| *s != 0.0),
+        "`onepole cutoff` must produce signal"
+    );
+
+    // A second scalar must be an ARITY error, not a silently ignored value.
+    let src = "main = onepole 1000.0 0.7 (square 0.0 1.0 0.0);";
+    let (decls, expr) = src.rsplit_once("main = ").unwrap();
+    let expr = expr.trim().trim_end_matches(';');
+    assert!(
+        eval_ffi(decls, expr, ffi()).is_err(),
+        "`onepole` has one control (cutoff); a second scalar must be rejected, \
+         not accepted and discarded"
+    );
+}
+
+/// The cutoff is the only control, so it must be the thing that moves.
+#[test]
+fn the_onepole_cutoff_is_applied() {
+    let low = buffer("main = onepole 200.0 (square 0.0 1.0 0.0);");
+    let high = buffer("main = onepole 8000.0 (square 0.0 1.0 0.0);");
+    assert_ne!(low, high, "cutoff must change a one-pole filter's output");
+}

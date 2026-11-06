@@ -51,7 +51,7 @@ fn chained_blocks_runs() {
 
 #[test]
 fn block_chain_keeps_the_signal_bounded() {
-    let out = run("main = onepole 1000.0 0.7 (lowpass 500.0 0.9 (square 440.0 1.0 0.0))");
+    let out = run("main = onepole 1000.0 (lowpass 500.0 0.9 (square 440.0 1.0 0.0))");
     let e = energy(&out);
     assert!(e > 0.0, "signal completely silenced");
     assert!(e < 5.0, "unstable output (energy {e})");

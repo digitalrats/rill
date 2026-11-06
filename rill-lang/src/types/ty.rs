@@ -1827,7 +1827,7 @@ foreign sampler : Double -> Double -> Double -> Double -> Double -> FixedBuffer 
 
 foreign integrator : FixedBuffer Double -> FixedBuffer Double;
 foreign leaky_integrator : Double -> FixedBuffer Double -> FixedBuffer Double;
-foreign onepole : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
+foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign moog : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign lowpass : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign highpass : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
