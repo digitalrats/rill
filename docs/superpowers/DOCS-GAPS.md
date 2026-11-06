@@ -216,132 +216,21 @@ Two behaviours this change FIXED, both measured against GHC 9.10.3:
   variable, and the difference is observable — writing `Unit` there instead
   rejected every element-returning closure reached from `(!)` inside `ixmap`.
 
-## Built-in instances are created BEFORE the program runs (2026-11-06) — open
+## Built-in instances: table-at-seat (2026-11-06) — architectural debt, NO measured defect
 
-**Diagnosis.** Every built-in algorithm in a program is constructed during
-`WorldState::seat`, before a single instruction executes, and is addressed later
-by an INDEX into a table. That is the last structural remnant of the per-tick
-execution model: when a program was re-run every tick, its instances had to
-outlive a tick in the world, so they were built once and stored. The language is
-now full Turing-complete code that runs ONCE and creates what it needs as it
-runs (its threads, its actors, its regions) — so creating algorithms up front is
-legacy, not design.
+Moved to its own note:
+[`specs/2026-11-06-builtin-instances-table-debt.md`](specs/2026-11-06-builtin-instances-table-debt.md).
 
-### The inventory
-
-| element | what it assumes |
-|---|---|
-| `Ir::builtins: Vec<BuiltinInstance>` | an instance table computed at compile time |
-| `BuiltinInstance.params: Vec<f64>` | the parameters are known before the program runs |
-| `BuiltinInstance.name` / `.kind` | an instance is a table row, not a value |
-| `BuiltinInstance.param_bindings` | an argument↔slot pairing baked into the row |
-| `WorldState::builtins: Vec<BuiltinInst<T>>` | the same table, materialised at seat |
-| `build_builtin` called from `seat` | construction happens before execution |
-| `register_block(name, |&[f64], sr, pool| …)` | a factory reads its parameters at construction |
-| `ValueCallForeign { instance: usize }` | dispatch by TABLE INDEX, not by a value |
-
-`BuiltinInstance` therefore duplicates the closure mechanism the language
-already has: `Value::Callable { fragment, env }` + `ValueCallFunc { args }`, where
-the applied arguments live in the closure's env record and the rest arrive in the
-frame. Measured, field by field:
-
-| `BuiltinInstance` field | the mechanism that already expresses it |
-|---|---|
-| `name` | `ValueMakeClosure { fragment }` — the fragment names the body |
-| `params` | the env record (`apply_partial` stores applied args as captures) |
-| `kind` | constant: `Block` is the only variant left |
-| `param_bindings` | `ValueCallFunc { args }` — the frame |
-| the instance itself | `Value::Callable`, created BY EXECUTION |
-
-### What was already removed as a consequence
-
-`signal_ins`, `signal_outs`, `FuncSig`/`value_ins`, `ValueFunc::arity`,
-`n_buf_args`, and the `all(Signal)` predicate. The first four duplicated
-`srcs.len()`, a type's arrow count, or nothing at all; the last was an artefact
-of pre-applying scalars at construction and was measured DEAD — removing it
-changed no test outcome, because the general "unknown identifier" path already
-reports a reference the lowering cannot materialise.
-
-Constant scalar parameters now also flow through `set_param` every tick, the same
-path a `?name` driver uses, so a parameter is one concept with one delivery path
-instead of two.
-
-### The remaining shape
-
-`ValueCallForeign` must name the algorithm as a VALUE (a register holding it), not
-as an index into a pre-built table:
-
-```rust
-ValueCallForeign { dst, callee: usize, args: Vec<usize> }   // not `instance: usize`
-```
-
-Then an algorithm is created where the program creates it, lives in the region's
-arena (the isolated ST region of its thread), and its mutable state is a value
-there. **Owner: the runtime/execution model. Blocks: the actor/thread wiring
-(OD-71) and the dictionary channel (OD-68 step 3a), both of which need a
-per-thread region to put state in.**
-
-### The constructor/setter audit — DONE (2026-11-06)
-
-The prerequisite is met. Every factory that builds a built-in was compared
-against its `set_param` coverage, and every one that COULD be expressed by a
-setter now is: a factory builds its algorithm in the DEFAULT state and every
-tunable parameter arrives through `set_param`, the same path a `?name` driver
-uses.
-
-Measured after the change: of the factories that register a built-in, only
-`eq_parametric` still reads its `p` slice — every other one ignores it. (Counted
-over the registration NAMES, not the call sites: 15 names come from `for
-(name, variant)` loops and 10 from literal `register_block("…")` calls.)
-
-Three findings from the audit changed the shape of the fix:
-
-1. **A VARIANT was a parameter in three different spellings.** Oscillators and the
-   filter presets were already NAMES (`sine`/`saw`/`square`/`triangle`,
-   `lowpass`/`highpass`), while `biquad <type> …` and `noise <colour> …` took the
-   same concept as a leading number. A variant is the built-in's IDENTITY, not a
-   parameter, so the numeric forms became names: `bandpass`, `notch`, `peak`,
-   `lowshelf`, `highshelf`, and `noise_pink`, `noise_brown`. This also removed the
-   last reason a variant had to be known at construction.
-
-2. **One divergence was real and is fixed.** `BasicOscillator::set_amplitude`
-   CLAMPED to `[0, 1]` while its constructor did not, so
-   `square 0.0 (-1.0) 0.0` — a phase-inverted wave, and a legal program — produced
-   `[0,0,0,0]` through the setter and `[-1,-1,-1,-1]` through the constructor.
-   Fixed in `rill-core-dsp`: the setter stores the value as given, matching the
-   constructor. The remaining pairs were checked and their clamps are consistent
-   with what the constructors used (`distortion` drive, `limiter`
-   threshold/release, `delay` time/feedback/mix).
-
-3. **`eq_parametric` is genuinely STRUCTURAL and is the one survivor.**
-   `EqState::new(EqConfig, sr)` sizes `coeffs`/`x1`/`x2`/`y1`/`y2` from the band
-   count, and the type has NO setter that changes the band list — so the config
-   cannot be applied after construction. `delay` was suspected of the same
-   (`with_params` sets the line length) but is NOT: `set_delay_time` recomputes
-   `delay_samples` on the existing line, so it is tunable after all.
-
-Consequence: `BuiltinInstance.params` no longer holds "all scalar arguments" —
-it holds only the STRUCTURAL configuration, which today means one built-in. That
-makes the field a legitimate part of construction rather than a legacy cache, and
-it is why the field cannot be deleted until construction itself moves into
-execution (see "The remaining shape" above).
-
-### Measured, and NOT yet fixed: six declarations have no factory
-
-The catalog declares 31 `foreign` names; the registry can produce 25 of them.
-These six declarations have no factory and therefore no registerable
-implementation:
-
-`spectralgate`, `spectraldelay`, `convolver`, `lofi`, `ay38910`, `sampler`.
-
-A program that calls one of them fails at SEAT with
-`foreign built-in '<name>' is not registered`, which is a LOUD failure rather
-than a wrong answer — but the declaration claims the built-in exists, so the
-catalog and the registry disagree. **Owner: the FFI catalog. Reproduction: the
-set of names passed to `register_block` (10 literal calls plus 15 names from
-`for (name, variant)` loops) against the 31 `foreign` declarations; these six are
-the difference. Not touched here because each needs a real implementation, not a
-wiring fix.**
+**Summary:** an earlier version of this file called "built-in instances are created
+BEFORE the program runs" the root defect of the execution model. Six measurements found
+no program that behaves differently under "build at seat" than "build on first
+execution" — unreachable call sites are discarded by lowering, and a seat builds fresh
+instances so repeated runs stay independent. The claim that it produces wrong behaviour
+is withdrawn. The INDEX-based table (`Ir::builtins`, `WorldState::builtins`,
+`ValueCallForeign { instance }`) remains real decoupling work because it gives a
+per-thread region nowhere to put state (OD-71, OD-68), but it is not a bug fix. The
+parameter-addressing half (OD-80) and the phantom `q` half (OD-79) WERE real defects and
+are closed.
 
 ## Open defects found while narrowing `Thunk` (2026-11-05)
 
