@@ -258,6 +258,14 @@ pub enum ValueEffectOp {
     Atomically,
     /// `retry`: abandon the current transaction attempt.
     Retry,
+    /// `newTVar v`: allocate a transactional variable holding `v`.
+    NewTVar,
+    /// `readTVar t`: the variable's current value (recorded for validation).
+    ReadTVar,
+    /// `writeTVar t v`: log a write (nothing is stored until commit).
+    WriteTVar,
+    /// `orElse a b`: run `a`; if it retries, run `b`.
+    OrElse,
     /// `fromList xs`: allocate a memory input stream over `xs` in the World's
     /// stream table and yield its opaque handle.
     StreamFromList,

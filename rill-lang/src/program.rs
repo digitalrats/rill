@@ -176,6 +176,14 @@ pub struct WorldConfig<T: Transcendental> {
     /// passing it to the executor on every run. `None` means "no foreign
     /// builtins": a program that declares one fails at seat.
     pub ffi: Option<crate::ffi::ForeignRegistry<T>>,
+    /// The STM store this world's programs share, if they use STM.
+    ///
+    /// `Arc` because it is the ONE thing two worlds on two threads must share —
+    /// every other piece of runtime state is deliberately thread-local. A world
+    /// created without one gets a fresh store containing nothing, so a program
+    /// that declares a `TVar` still works; two worlds that are meant to talk must
+    /// be given the SAME `Arc` by their host.
+    pub stm: Option<std::sync::Arc<crate::stm::StmStore>>,
     /// The world's parameter bag (`sample_rate` + named parameters).
     ///
     /// This is the **initial state** the world is created with: the seat seeds
@@ -192,6 +200,7 @@ impl<T: Transcendental> Default for WorldConfig<T> {
         Self {
             growable: cfg!(feature = "growable-arena"),
             ffi: None,
+            stm: None,
             params: rill_core::Params::default(),
         }
     }
@@ -311,6 +320,13 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// producing instruction raises it, and the block walker stops at the end of
     /// that instruction, which is exactly "the continuation is not run".
     pub(crate) retry_pending: bool,
+    /// The transaction attempt in progress, if any.
+    ///
+    /// `atomically` installs a log before running the body and takes it back on
+    /// exit; `writeTVar` appends to it, `readTVar` records the version it saw.
+    /// A `retry` simply drops it, which is why an abandoned attempt leaves no
+    /// trace.
+    pub(crate) tx: Option<crate::stm::TxLog>,
     /// Runtime ST regions, one per `runST` currently executing. `runST` pushes
     /// a region on entry and pops it on exit (regions nest LIFO); the region
     /// token threaded through the region's `ST` computation is
@@ -398,6 +414,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             main: None,
             value_error: None,
             retry_pending: false,
+            tx: None,
             regions: Vec::new(),
             region_ids: Vec::new(),
             next_region: 0,
@@ -1131,6 +1148,22 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// output register.
     pub fn result(&self) -> Option<crate::arena::ArenaRef> {
         self.main
+    }
+
+    /// The STM store this world talks to, creating an empty one if the host
+    /// supplied none.
+    ///
+    /// A world that never touches STM pays nothing: the field stays `None` until
+    /// the first `newTVar`/`readTVar`/`writeTVar`/`atomically`.
+    pub fn stm_store(&mut self) -> std::sync::Arc<crate::stm::StmStore> {
+        match &self.config.stm {
+            Some(s) => std::sync::Arc::clone(s),
+            None => {
+                let s = std::sync::Arc::new(crate::stm::StmStore::new());
+                self.config.stm = Some(std::sync::Arc::clone(&s));
+                s
+            }
+        }
     }
 
     /// Access to the value arena, for inspecting output values (tests, tooling).

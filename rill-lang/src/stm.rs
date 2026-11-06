@@ -145,6 +145,20 @@ impl TxLog {
         self.writes.push(Write { var, value });
     }
 
+    /// The value this attempt has pending for `var`, if any.
+    ///
+    /// A transaction must see its OWN writes: `writeTVar t 42 >> readTVar t` is
+    /// 42 in GHC, because the log shadows the store for the duration of the
+    /// attempt. Reading only the store would answer with the pre-write value.
+    pub fn pending(&self, var: TVarId) -> Option<&Arc<SharedValue>> {
+        // Last write wins, so scan backwards.
+        self.writes
+            .iter()
+            .rev()
+            .find(|w| w.var == var)
+            .map(|w| &w.value)
+    }
+
     /// Whether any variable this attempt read has moved since.
     pub fn is_stale(&self, store: &StmStore) -> bool {
         store.any_changed(&self.reads)

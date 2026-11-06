@@ -5953,6 +5953,65 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let st = *args.first()?;
             exec_atomically(ir, world, st, drops)
         }
+        // `newTVar v`: allocate in the SHARED store and hand back a handle.
+        crate::ir::ValueEffectOp::NewTVar => {
+            let init_ref = *args.first()?;
+            let store = world.stm_store();
+            let init = shared_of(ir, world, init_ref, drops)?;
+            let id = store.new_var(Some(init));
+            alloc_owned(ir, world, Value::Opaque(id))
+        }
+        // `readTVar t`: project the stored value into THIS arena and record the
+        // version that was seen, for later validation.
+        crate::ir::ValueEffectOp::ReadTVar => {
+            let t = handle(ir, world, drops)? as u32;
+            // ALWAYS record the read, pending write or not: the version is what
+            // validation compares, and skipping it would let a transaction
+            // commit over a concurrent change.
+            let pending: Option<crate::shared_value::SharedValue> = world
+                .tx
+                .as_ref()
+                .and_then(|tx| tx.pending(t))
+                .map(|a| (**a).clone());
+            let store = world.stm_store();
+            let tv = store.get(t)?;
+            let (val, ver) = tv.read();
+            if let Some(tx) = world.tx.as_mut() {
+                tx.note_read(t, ver);
+            }
+            // A transaction sees its OWN pending write before the store: GHC's
+            // `writeTVar t 42 >> readTVar t` is 42, not the pre-write value.
+            let shared = pending.or_else(|| val.map(|a| (*a).clone()));
+            let Some(shared) = shared else {
+                return alloc_owned(ir, world, Value::Void);
+            };
+            rebuild_shared(ir, world, &shared)
+        }
+        // `writeTVar t v`: LOG the write. Nothing reaches the store until the
+        // transaction commits, so `retry` discards it for free.
+        crate::ir::ValueEffectOp::WriteTVar => {
+            let t = handle(ir, world, drops)? as u32;
+            let v = *args.get(1)?;
+            let shared = shared_of(ir, world, v, drops)?;
+            match world.tx.as_mut() {
+                Some(tx) => tx.write(t, std::sync::Arc::new(shared)),
+                // A write outside a transaction is a typing error (`writeTVar`
+                // is `STM`-only); fail loudly rather than silently dropping it.
+                None => latch_fault(ir, world, "`writeTVar` outside a transaction"),
+            }
+            alloc_owned(ir, world, Value::Void)
+        }
+        // `orElse a b`: run `a`; if it raised `retry`, run `b` instead.
+        crate::ir::ValueEffectOp::OrElse => {
+            let a = *args.first()?;
+            let b = *args.get(1)?;
+            let first = apply_callable(ir, world, a, *args.get(2)?, drops);
+            if world.retry_pending {
+                world.retry_pending = false;
+                return apply_callable(ir, world, b, *args.get(2)?, drops);
+            }
+            first
+        }
         crate::ir::ValueEffectOp::NewStRef => {
             let init = *args.first()?;
             // The cell owns its own ref; the operand's owner keeps its.
@@ -7075,6 +7134,49 @@ fn stream_handle_index<T: Transcendental, const BUF: usize>(
 /// frozen array, and the region's own cell claims are released by
 /// [`finish_region`] — net refcount unchanged, no element copies. Without it
 /// (`runST`) the region result is returned as a fresh owner.
+/// Project an arena value into its `Send` form, failing loudly on anything that
+/// may not cross a thread boundary.
+fn shared_of<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    r: crate::arena::ArenaRef,
+    drops: &mut Vec<crate::arena::ArenaRef>,
+) -> Option<crate::shared_value::SharedValue> {
+    let head = force(ir, world, r, drops);
+    let arena = world.arena();
+    match crate::shared_value::to_shared(arena.get(head)?, &|x| arena.get(x)) {
+        Ok(v) => Some(v),
+        Err(why) => {
+            let msg = why.reason();
+            latch_fault(ir, world, msg);
+            None
+        }
+    }
+}
+
+/// Rebuild a `Send` value in this world's arena.
+fn rebuild_shared<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    v: &crate::shared_value::SharedValue,
+) -> Option<crate::arena::ArenaRef> {
+    let mut built: Vec<crate::arena::ArenaRef> = Vec::new();
+    let out = crate::shared_value::from_shared::<T>(v, &mut |val| {
+        let r = world.arena.alloc(val).ok();
+        if let Some(r) = r {
+            built.push(r);
+        }
+        r
+    });
+    if out.is_none() {
+        for r in built {
+            world.arena.drop_ref(r);
+        }
+        latch_fault(ir, world, "STM: could not rebuild the value in this arena");
+    }
+    out
+}
+
 /// Run an STM transaction: apply its body, and if it raises `retry`, run the
 /// body AGAIN from the start.
 ///
@@ -7093,9 +7195,12 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
     st_value: crate::arena::ArenaRef,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
-    const MAX_ATTEMPTS: usize = 64;
-    for _ in 0..MAX_ATTEMPTS {
+    const MAX_ATTEMPTS: usize = 1024;
+    for attempt in 0..MAX_ATTEMPTS {
         world.retry_pending = false;
+        // A fresh log per attempt: a retried attempt's writes are discarded by
+        // dropping it, which is what makes `retry` leave no trace.
+        world.tx = Some(crate::stm::TxLog::default());
         let st_ref = force(ir, world, st_value, drops);
         // `STM a` is `{ unSTM: State -> Pair State a }`, shaped like `ST a`.
         let un_st = match world.arena.get(st_ref) {
@@ -7118,10 +7223,28 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         world.arena.drop_ref(state);
         finish_region(ir, world);
         if world.retry_pending {
-            // Abandon this attempt; the region is already gone, so its state
-            // does not leak into the next try.
+            // Abandon this attempt; the region is already gone and the log is
+            // dropped, so neither the algorithm state nor the writes leak into
+            // the next try. A `retry` that can never be satisfied would spin, so
+            // wait for a change first — and if nothing can change it, the attempt
+            // bound turns it into a loud error.
             world.retry_pending = false;
+            world.tx = None;
+            let store = world.stm_store();
+            if attempt > 0 {
+                store.wait_for_change();
+            }
             continue;
+        }
+        // Commit: validate the read set and apply the writes, atomically.
+        let log = world.tx.take().unwrap_or_default();
+        let store = world.stm_store();
+        if !log.try_commit(&store) {
+            // A variable we read moved while we ran: the attempt is stale and
+            // must be re-run, so a program sees serializable behaviour.
+            if attempt + 1 < MAX_ATTEMPTS {
+                continue;
+            }
         }
         // The pair's `second` field is the transaction's result.
         let out = pair.and_then(|p| match world.arena.get(p) {

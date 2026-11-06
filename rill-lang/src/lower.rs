@@ -2784,6 +2784,53 @@ impl<'a> Lowerer<'a> {
                     });
                     return Ok(self.finish_stm(eff, ValueTy::Unit));
                 }
+                // `newTVar`/`readTVar`/`writeTVar` — STM primitives, wrapped in
+                // the `STM` record like the ST ones are wrapped in `ST`.
+                if let Some(op) = match name {
+                    "newTVar" => Some(ValueEffectOp::NewTVar),
+                    "readTVar" => Some(ValueEffectOp::ReadTVar),
+                    "writeTVar" => Some(ValueEffectOp::WriteTVar),
+                    _ => None,
+                } {
+                    let arity = match op {
+                        ValueEffectOp::WriteTVar => 2,
+                        _ => 1,
+                    };
+                    if call_args.len() != arity {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "`{name}` expects {arity} argument(s), got {}",
+                                call_args.len()
+                            ),
+                            span: *span,
+                        });
+                    }
+                    let mut arg_regs = Vec::with_capacity(arity);
+                    let mut payload = ValueTy::Double;
+                    for (i, a) in call_args.iter().enumerate() {
+                        let (r, ty) = self.lower_value(a)?;
+                        if name == "newTVar" || (name == "readTVar" && i == 0) {
+                            payload = concrete_or_double(ty.clone());
+                        }
+                        if name == "readTVar" {
+                            payload = concrete_or_double(ty.clone());
+                        }
+                        arg_regs.push(r);
+                    }
+                    if name == "newTVar" {
+                        payload = ValueTy::Con("TVar".into(), vec![payload]);
+                    }
+                    if name == "writeTVar" {
+                        payload = ValueTy::Unit;
+                    }
+                    let eff = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueEffectOp {
+                        dst: eff,
+                        op,
+                        args: arg_regs,
+                    });
+                    return Ok(self.finish_stm(eff, payload));
+                }
                 // `atomically st : IO a` — run the transaction. The body is an
                 // `STM a` value; the effect runs it WHOLE per attempt.
                 if name == "atomically" {
@@ -4996,6 +5043,9 @@ impl<'a> Lowerer<'a> {
             || name == "runSTArray"
             || name == "atomically"
             || name == "retry"
+            || name == "newTVar"
+            || name == "readTVar"
+            || name == "writeTVar"
             // The ST cell primitives are lowered to `ValueEffectOp`s in
             // `Expr::Apply` — never captured as free variables by a lambda.
             || matches!(

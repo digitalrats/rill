@@ -1546,6 +1546,9 @@ data STArray s i e;
 -- The state-threading monad: a state token in, the advanced token AND the
 -- result out. `runST` supplies the initial token and discards the final one.
 data ST s a = { unST: STState -> Pair STState a };
+-- A transactional variable: shared between threads by design, so it carries NO
+-- phantom region parameter (GHC: `data TVar a`, no `s`).
+data TVar a;
 -- The software-transactional-memory action. Like GHC's `STM`, it carries NO
 -- phantom region parameter: `atomically` is the only way to run one, and a
 -- `TVar` is shared across threads by design, so there is nothing to isolate.
@@ -2415,6 +2418,27 @@ impl TypeEnv {
                 vec![],
                 Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
             ),
+        );
+        // STM primitives. The prototype is monomorphic in `Double` for the same
+        // reason `retry` is: the nullary/polymorphic reference path would need
+        // to look through `TForall`, which this step does not change.
+        let tv = |n: &str| crate::ast::TypeExpr::TName(n.to_string());
+        let tvty = crate::ast::TypeExpr::TApp("TVar".to_string(), vec![tv("Double")]);
+        env.builtin_sigs.insert(
+            "newTVar".to_string(),
+            crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(stm(vec![tvty.clone()]))),
+        );
+        env.builtin_sigs.insert(
+            "readTVar".to_string(),
+            crate::ast::TypeExpr::TFunc(vec![tvty.clone()], Box::new(stm(vec![tv("Double")]))),
+        );
+        // `writeTVar :: TVar a -> a -> STM ()`. Returns UNIT, not the value:
+        // GHC 9.10.3 measures `writeTVar t 42 >> readTVar t` as `42`, and the
+        // bind's result comes from the READ — a non-unit write result would make
+        // `do { writeTVar …; readTVar … }` type as the wrong payload.
+        env.builtin_sigs.insert(
+            "writeTVar".to_string(),
+            crate::ast::TypeExpr::TFunc(vec![tvty, tv("Double")], Box::new(stm(vec![tv("()")]))),
         );
         // The ST cell primitives. Their signatures are `TForall`-bound over the
         // region phantom `s` (and the element type `a`): the ordinary
