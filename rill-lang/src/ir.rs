@@ -248,6 +248,16 @@ pub enum ValueEffectOp {
     /// `STArray` result into an immutable `Array` (a refcount transfer — no
     /// element copies).
     RunSTArray,
+    /// `atomically st`: run the transaction to completion, or restart it from
+    /// the START if it reaches `retry`.
+    ///
+    /// The body is run WHOLE per attempt — there is no resumption in the middle
+    /// (that would need continuations). `retry` therefore costs a re-run, which
+    /// is exactly what GHC does: a retried transaction's writes are discarded
+    /// and its body starts again.
+    Atomically,
+    /// `retry`: abandon the current transaction attempt.
+    Retry,
     /// `fromList xs`: allocate a memory input stream over `xs` in the World's
     /// stream table and yield its opaque handle.
     StreamFromList,

@@ -250,6 +250,13 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
         let Some(b) = blocks.get(cur) else { break };
         for i in &b.instrs {
             exec_value_instr(ir, world, i, base, drops);
+            // `retry` never returns to its continuation (GHC's `retry#` never
+            // returns at all), so the walk stops here rather than running the
+            // rest of the block. This is ONE of the two places an instruction
+            // can be reached; the other is the fragment walk in `run_call`.
+            if world.retry_pending {
+                return;
+            }
         }
         cur = match b.term {
             ValueTerm::Fallthrough(n) => n,
@@ -1092,6 +1099,9 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         // algorithms is not a user-visible operation, and grouping it here
         // keeps every existing rank stable.
         Builtin { .. } => 10,
+        // The retry signal is not user-comparable either; it ranks with the
+        // callables for the same reason (no program orders it).
+        Retry => 10,
     }
 }
 
@@ -5932,6 +5942,17 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             }
         };
     let result: Option<crate::arena::ArenaRef> = match op {
+        // `retry`: raise the signal. The block walker checks it right after the
+        // instruction, so nothing after this point in the block runs — the
+        // interpreter's equivalent of GHC's `retry#` never returning.
+        crate::ir::ValueEffectOp::Retry => {
+            world.retry_pending = true;
+            alloc_owned(ir, world, Value::Retry)
+        }
+        crate::ir::ValueEffectOp::Atomically => {
+            let st = *args.first()?;
+            exec_atomically(ir, world, st, drops)
+        }
         crate::ir::ValueEffectOp::NewStRef => {
             let init = *args.first()?;
             // The cell owns its own ref; the operand's owner keeps its.
@@ -7054,6 +7075,65 @@ fn stream_handle_index<T: Transcendental, const BUF: usize>(
 /// frozen array, and the region's own cell claims are released by
 /// [`finish_region`] — net refcount unchanged, no element copies. Without it
 /// (`runST`) the region result is returned as a fresh owner.
+/// Run an STM transaction: apply its body, and if it raises `retry`, run the
+/// body AGAIN from the start.
+///
+/// This is the whole of `retry`'s semantics, and it is why continuations are not
+/// needed: `retry` never asks to resume in the middle, only to abandon the
+/// attempt. GHC discards a retried transaction's writes and re-runs the body;
+/// here the body is a call whose effects live in a region that is released and
+/// rebuilt per attempt, so the same guarantee holds by construction.
+///
+/// Blocking (waiting for a TVar to change) is NOT part of this prototype: the
+/// loop re-runs at once. `retry` without a TVar would spin, so the attempt bound
+/// below turns that into a loud error instead of a hang.
+fn exec_atomically<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    st_value: crate::arena::ArenaRef,
+    drops: &mut Vec<crate::arena::ArenaRef>,
+) -> Option<crate::arena::ArenaRef> {
+    const MAX_ATTEMPTS: usize = 64;
+    for _ in 0..MAX_ATTEMPTS {
+        world.retry_pending = false;
+        let st_ref = force(ir, world, st_value, drops);
+        // `STM a` is `{ unSTM: State -> Pair State a }`, shaped like `ST a`.
+        let un_st = match world.arena.get(st_ref) {
+            Some(Value::Record(fields)) => fields.first().copied(),
+            _ => None,
+        };
+        let region_id = world.next_region;
+        world.next_region += 1;
+        world.region_ids.push(region_id);
+        world.regions.push(crate::program::RegionState::default());
+        let Some(state) = alloc_owned(ir, world, Value::Opaque(region_id)) else {
+            finish_region(ir, world);
+            return None;
+        };
+        let pair = match un_st {
+            Some(un_st) => apply_callable(ir, world, un_st, state, drops)
+                .and_then(|p| force_owned(ir, world, p, drops)),
+            None => None,
+        };
+        world.arena.drop_ref(state);
+        finish_region(ir, world);
+        if world.retry_pending {
+            // Abandon this attempt; the region is already gone, so its state
+            // does not leak into the next try.
+            world.retry_pending = false;
+            continue;
+        }
+        // The pair's `second` field is the transaction's result.
+        let out = pair.and_then(|p| match world.arena.get(p) {
+            Some(Value::Record(fields)) => fields.get(1).copied(),
+            _ => None,
+        });
+        return out.and_then(|r| copy_owned(ir, world, r));
+    }
+    latch_fault(ir, world, "atomically: retry with no observable change");
+    None
+}
+
 fn exec_runst<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,

@@ -372,6 +372,14 @@ pub enum Value<T: rill_core::math::Transcendental> {
         /// Captured argument record (owns its field refs).
         env: ArenaRef,
     },
+    /// The `retry` signal inside an STM transaction.
+    ///
+    /// GHC's `retry` is the primitive `retry#`, which never returns to its
+    /// continuation, so `retry >> m` never runs `m` (measured on 9.10.3). An
+    /// interpreter has no such primitive; carrying the signal as a VALUE lets it
+    /// be produced like any other and detected at the one point that would
+    /// otherwise continue — the end of the instruction that produced it.
+    Retry,
     /// A live built-in algorithm instance: a handle into the world's growing
     /// instance table.
     ///
@@ -470,6 +478,7 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::Nil => ValueKind::Nil,
             Value::Opaque(_) => ValueKind::Opaque,
             Value::BuiltinCallable { .. } => ValueKind::Callable,
+            Value::Retry => ValueKind::Callable,
             Value::Builtin { .. } => ValueKind::Callable,
             Value::Dictionary { .. } => ValueKind::Dictionary,
         }

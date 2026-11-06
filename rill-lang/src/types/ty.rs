@@ -1546,6 +1546,10 @@ data STArray s i e;
 -- The state-threading monad: a state token in, the advanced token AND the
 -- result out. `runST` supplies the initial token and discards the final one.
 data ST s a = { unST: STState -> Pair STState a };
+-- The software-transactional-memory action. Like GHC's `STM`, it carries NO
+-- phantom region parameter: `atomically` is the only way to run one, and a
+-- `TVar` is shared across threads by design, so there is nothing to isolate.
+data STM a = { unSTM: STState -> Pair STState a };
 -- The state-threading IO monad: `IO a` is an action from the real-world token
 -- to the advanced token AND the result. The runner supplies `realWorld`; the
 -- `World` token itself is an opaque value only the runtime holds.
@@ -1587,6 +1591,11 @@ instance Monad List where {
 instance Monad (ST s) where {
     return x = ST { unST: \s -> Pair { first: s, second: x } };
     bind m f = ST { unST: \s -> let p = m.unST s in let q = f p.second in q.unST p.first };
+};
+
+instance Monad STM where {
+    return x = STM { unSTM: \s -> Pair { first: s, second: x } };
+    bind m f = STM { unSTM: \s -> let p = m.unSTM s in let q = f p.second in q.unSTM p.first };
 };
 
 instance Monad IO where {
@@ -2367,6 +2376,44 @@ impl TypeEnv {
                     )),
                 )],
                 Box::new(crate::ast::TypeExpr::TName("a".into())),
+            ),
+        );
+        // STM: `atomically :: STM a -> IO a` and `retry :: STM a`.
+        //
+        // Note the ABSENCE of a phantom region parameter, unlike `STRef s a`.
+        // That is not an oversight — GHC's signatures are
+        //   atomically :: STM a -> IO a
+        //   data TVar a
+        // with no `s` anywhere: a `TVar` is shared between threads by design, so
+        // there is no region to isolate it to. What keeps STM safe is that
+        // `readTVar`/`writeTVar` exist ONLY inside `STM`, and `atomically` is the
+        // only door out.
+        let forall_a = |inner: crate::ast::TypeExpr| {
+            crate::ast::TypeExpr::TForall(vec!["a".to_string()], Box::new(inner))
+        };
+        let stm =
+            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("STM".to_string(), args);
+        let io =
+            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("IO".to_string(), args);
+        env.builtin_sigs.insert(
+            "atomically".to_string(),
+            crate::ast::TypeExpr::TFunc(
+                vec![stm(vec![crate::ast::TypeExpr::TName("a".into())])],
+                Box::new(forall_a(io(vec![crate::ast::TypeExpr::TName("a".into())]))),
+            ),
+        );
+        // `retry` is a NULLARY signature: a bare reference is a zero-argument
+        // call returning the result (`STM a`), matching GHC's `retry :: STM a`
+        // written as a value.
+        env.builtin_sigs.insert(
+            "retry".to_string(),
+            // PROTOTYPE: a monomorphic `STM Unit`. The polymorphic
+            // `forall a. STM a` needs the nullary-reference path in
+            // `type_bare_ref` to look through `TForall`, which this prototype
+            // does not change; `STM Unit` is enough to exercise `retry`.
+            crate::ast::TypeExpr::TFunc(
+                vec![],
+                Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
             ),
         );
         // The ST cell primitives. Their signatures are `TForall`-bound over the

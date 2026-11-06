@@ -303,6 +303,14 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// Runtime value-track error (capacity overflow), set by a collection op
     /// and consumed at the end of the value phase. Cleared each tick.
     pub(crate) value_error: Option<ProcessError>,
+    /// A `retry` was reached inside the transaction currently running.
+    ///
+    /// `retry` cannot return normally: GHC makes it a PRIMITIVE that never
+    /// returns to its continuation (`retry#`), so `retry >> m` never runs `m`.
+    /// An interpreter has no such primitive, so the flag is the equivalent: the
+    /// producing instruction raises it, and the block walker stops at the end of
+    /// that instruction, which is exactly "the continuation is not run".
+    pub(crate) retry_pending: bool,
     /// Runtime ST regions, one per `runST` currently executing. `runST` pushes
     /// a region on entry and pops it on exit (regions nest LIFO); the region
     /// token threaded through the region's `ST` computation is
@@ -389,6 +397,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             drops_scratch: Vec::new(),
             main: None,
             value_error: None,
+            retry_pending: false,
             regions: Vec::new(),
             region_ids: Vec::new(),
             next_region: 0,

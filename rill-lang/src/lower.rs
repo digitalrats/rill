@@ -1347,6 +1347,27 @@ impl<'a> Lowerer<'a> {
         (rec, ValueTy::Con("ST".into(), vec![ValueTy::Unit, payload]))
     }
 
+    /// Wrap an STM effect in the `STM a` record (`{ unSTM: … }`), the shape
+    /// `atomically` consumes. Mirrors [`Self::finish_st_effect`].
+    fn finish_stm(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
+        let rec = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueConstructRecord {
+            dst: rec,
+            fields: vec![effect],
+        });
+        (rec, ValueTy::Con("STM".into(), vec![payload]))
+    }
+
+    /// Wrap an effect in the `IO a` record (`{ unIO: … }`).
+    fn finish_io(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
+        let rec = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueConstructRecord {
+            dst: rec,
+            fields: vec![effect],
+        });
+        (rec, ValueTy::Con("IO".into(), vec![payload]))
+    }
+
     /// Lower `runSTArray (fn s -> body)` — the freezing sibling of `runST`.
     ///
     /// Like `runST`, the phantom-`s` lambda is dropped at lowering: the body is
@@ -2744,6 +2765,46 @@ impl<'a> Lowerer<'a> {
                 // into an immutable `Array i e`.
                 if name == "runSTArray" {
                     return self.lower_runst_array(call_args, *span);
+                }
+                // `retry : STM a` — the transaction-abandon signal. It is an
+                // ordinary expression, so it is wrapped in the `STM` record the
+                // way the ST primitives are wrapped in `ST`.
+                if name == "retry" {
+                    if !call_args.is_empty() {
+                        return Err(CompileError::Type {
+                            msg: "`retry` takes no arguments".into(),
+                            span: *span,
+                        });
+                    }
+                    let eff = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueEffectOp {
+                        dst: eff,
+                        op: ValueEffectOp::Retry,
+                        args: vec![],
+                    });
+                    return Ok(self.finish_stm(eff, ValueTy::Unit));
+                }
+                // `atomically st : IO a` — run the transaction. The body is an
+                // `STM a` value; the effect runs it WHOLE per attempt.
+                if name == "atomically" {
+                    if call_args.len() != 1 {
+                        return Err(CompileError::Type {
+                            msg: "`atomically` expects 1 argument".into(),
+                            span: *span,
+                        });
+                    }
+                    let (r, ty) = self.lower_value(&call_args[0])?;
+                    let payload = match &ty {
+                        ValueTy::Con(n, args) if n == "STM" && args.len() == 1 => args[0].clone(),
+                        _ => ValueTy::Unit,
+                    };
+                    let eff = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueEffectOp {
+                        dst: eff,
+                        op: ValueEffectOp::Atomically,
+                        args: vec![r],
+                    });
+                    return Ok(self.finish_io(eff, payload));
                 }
                 // ST cell primitives (`STD_PRELUDE`): `newSTRef`/`readSTRef`/
                 // `writeSTRef`/`modifySTRef` lower to a primitive effect
@@ -4933,6 +4994,8 @@ impl<'a> Lowerer<'a> {
             || self.env.foreign_sigs.contains_key(name)
             || name == "runST"
             || name == "runSTArray"
+            || name == "atomically"
+            || name == "retry"
             // The ST cell primitives are lowered to `ValueEffectOp`s in
             // `Expr::Apply` — never captured as free variables by a lambda.
             || matches!(
@@ -7702,6 +7765,17 @@ impl<'a> Lowerer<'a> {
             let dst = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueConstOpaque { dst, handle });
             return Ok((dst, ty));
+        }
+        // `retry` is a VALUE (`retry :: STM a`), not a call, so a bare
+        // reference must produce the signal itself wrapped in the `STM` record.
+        if name == "retry" {
+            let eff = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueEffectOp {
+                dst: eff,
+                op: ValueEffectOp::Retry,
+                args: vec![],
+            });
+            return Ok(self.finish_stm(eff, ValueTy::Double));
         }
         if let Some(idx) = self.fragment_captures.iter().position(|(f, _)| f == name) {
             // A free variable of the enclosing lambda: read it from the call's
