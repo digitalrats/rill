@@ -181,18 +181,21 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
         Algorithm::init(&mut osc, sr);
         Box::new(OscBuiltin { osc })
     });
-    ffi.register_block("noise", |p: &[f64], _sr: f32, _alloc| {
-        let amp = T::from_f64(p[1]);
-        let gen = NoiseGenerator::<T>::new(
-            match p[0].round() as i32 {
-                1 => NoiseType::Pink,
-                2 => NoiseType::Brown,
-                _ => NoiseType::White,
-            },
-            amp,
-        );
-        Box::new(NoiseGenBuiltin { gen })
-    });
+    // A noise COLOUR is the identity of the generator, so each is its own name.
+    // `NoiseGenerator::new` still takes the colour (and the amplitude), so the
+    // colour is a construction argument — but the AMPLITUDE is a parameter, and
+    // `set_param(0, …)` applies it exactly as it does for every other builtin.
+    for (name, colour) in [
+        ("noise", NoiseType::White),
+        ("noise_pink", NoiseType::Pink),
+        ("noise_brown", NoiseType::Brown),
+    ] {
+        ffi.register_block(name, move |_p: &[f64], _sr: f32, _alloc| {
+            Box::new(NoiseGenBuiltin {
+                gen: NoiseGenerator::<T>::new(colour, T::ZERO),
+            })
+        });
+    }
     ffi.register_block("integrator", |_p: &[f64], _sr: f32, _alloc| {
         Box::new(IntegratorBuiltin::<T>::new())
     });
@@ -249,26 +252,28 @@ pub fn register_foreign_filters<T: Transcendental + 'static>(
         Algorithm::init(&mut b, sr);
         Box::new(BiquadBuiltin { inner: b })
     });
-    ffi.register_block("biquad", |p: &[f64], sr: f32, _alloc| {
-        let ft = match p[0] as u8 {
-            0 => FilterType::LowPass,
-            1 => FilterType::HighPass,
-            2 => FilterType::BandPass,
-            3 => FilterType::Notch,
-            4 => FilterType::Peak,
-            5 => FilterType::LowShelf,
-            6 => FilterType::HighShelf,
-            _ => FilterType::LowPass,
-        };
-        let mut b = Biquad::<T>::new(FilterParams {
-            filter_type: ft,
-            cutoff: p[1] as f32,
-            q: p[2] as f32,
-            gain_db: p[3] as f32,
+    // A filter TYPE is the identity of the filter — `lowpass`/`highpass` already
+    // were two names, so the remaining variants are names as well instead of a
+    // leading numeric argument.
+    for (name, ft) in [
+        ("biquad", FilterType::LowPass),
+        ("bandpass", FilterType::BandPass),
+        ("notch", FilterType::Notch),
+        ("peak", FilterType::Peak),
+        ("lowshelf", FilterType::LowShelf),
+        ("highshelf", FilterType::HighShelf),
+    ] {
+        ffi.register_block(name, move |_p: &[f64], sr: f32, _alloc| {
+            let mut b = Biquad::<T>::new(FilterParams {
+                filter_type: ft,
+                cutoff: 1000.0,
+                q: 0.707,
+                gain_db: 0.0,
+            });
+            Algorithm::init(&mut b, sr);
+            Box::new(GeneralBiquadBuiltin { inner: b })
         });
-        Algorithm::init(&mut b, sr);
-        Box::new(GeneralBiquadBuiltin { inner: b })
-    });
+    }
 }
 
 // ============================================================================

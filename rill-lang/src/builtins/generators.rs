@@ -63,7 +63,10 @@ impl<T: Transcendental> Algorithm<T> for NoiseGenBuiltin<T> {
 
 impl<T: Transcendental> BlockBuiltin<T> for NoiseGenBuiltin<T> {
     fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-        if index == 1 {
+        // The COLOUR is the built-in's identity (`noise`/`noise_pink`/
+        // `noise_brown`), so `amp` is the only parameter and therefore index 0.
+        // It used to be index 1 because the colour occupied slot 0.
+        if index == 0 {
             self.gen.set_amplitude(T::from_f32(pv_f32(value)));
         }
     }

@@ -1814,7 +1814,14 @@ foreign sine : Double -> Double -> Double -> FixedBuffer Double;
 foreign saw : Double -> Double -> Double -> FixedBuffer Double;
 foreign square : Double -> Double -> Double -> FixedBuffer Double;
 foreign triangle : Double -> Double -> Double -> FixedBuffer Double;
-foreign noise : Double -> Double -> FixedBuffer Double;
+--  A noise COLOUR is the identity of a generator, not a parameter — the same
+--  way `sine`/`saw`/`square`/`triangle` are four names rather than one
+--  oscillator with a waveform argument. Measured before: `noise 1.0 0.5` meant
+--  pink noise because the colour was `p[0]`, which forced the colour into the
+--  construction-time parameter list.
+foreign noise : Double -> FixedBuffer Double;
+foreign noise_pink : Double -> FixedBuffer Double;
+foreign noise_brown : Double -> FixedBuffer Double;
 foreign ay38910 : Double -> Double -> FixedBuffer Double;
 foreign sampler : Double -> Double -> Double -> Double -> Double -> FixedBuffer Double;
 
@@ -1824,7 +1831,15 @@ foreign onepole : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign moog : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign lowpass : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign highpass : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
-foreign biquad : Double -> Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
+--  A filter TYPE is the identity of the filter, exactly as `lowpass` and
+--  `highpass` already were. The seven names replace `biquad <type> cutoff q
+--  gain`, whose leading number selected the same variants.
+foreign biquad : Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
+foreign bandpass : Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
+foreign notch : Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
+foreign peak : Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
+foreign lowshelf : Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
+foreign highshelf : Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign delay : Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign distortion : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign limiter : Double -> Double -> FixedBuffer Double -> FixedBuffer Double;

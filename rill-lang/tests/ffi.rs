@@ -130,12 +130,14 @@ fn foreign_sig_describes_signal_and_scalar_params() {
     );
     let env = TypeEnv::with_builtins();
     let sig = ffi_sig_from_typeexpr(&env, "biquad", &te).expect("FFI sig");
+    // `biquad` is the LOWPASS variant by identity now, so it takes
+    // (cutoff, q, gain_db, input) — the filter type is no longer a parameter.
     assert_eq!(sig.params.len(), 4);
     assert!(matches!(sig.params[0], FfiParam::Scalar));
     assert!(matches!(sig.params[1], FfiParam::Scalar));
     assert!(matches!(sig.params[2], FfiParam::Scalar));
     assert!(matches!(sig.params[3], FfiParam::Signal(ValueTy::Double)));
-    assert_eq!(sig.param_names, vec!["type", "cutoff", "q"]);
+    assert_eq!(sig.param_names, vec!["cutoff", "q", "gain_db"]);
 }
 
 #[test]
@@ -580,18 +582,14 @@ fn ffi_sig_param_names_filled_from_catalog_table() {
         &env,
         "biquad",
         &TypeExpr::TFunc(
-            vec![
-                f("Double"),
-                f("Double"),
-                f("Double"),
-                f("Double"),
-                fb("FixedBuffer"),
-            ],
+            // (cutoff, q, gain_db, input) — the filter TYPE is the built-in's
+            // identity now, so it contributes no scalar slot.
+            vec![f("Double"), f("Double"), f("Double"), fb("FixedBuffer")],
             Box::new(out.clone()),
         ),
     )
     .expect("biquad FFI sig");
-    assert_eq!(sig.param_names, vec!["type", "cutoff", "q", "gain_db"]);
+    assert_eq!(sig.param_names, vec!["cutoff", "q", "gain_db"]);
 
     let sig = ffi_sig_from_typeexpr(
         &env,
@@ -1021,16 +1019,19 @@ fn triangle_ffi_end_to_end() {
 #[cfg(feature = "dsp")]
 #[test]
 fn noise_ffi_end_to_end() {
-    // `noise 1.0 0.5` — pink noise, amp 0.5 (deterministic fixed seed). White
+    // `noise_pink 0.5` — pink noise, amp 0.5 (deterministic fixed seed). White
     // noise is essentially never all-zero for a 64-sample block; the assertion
     // only requires non-all-zero + finite + within the ±1 amplitude bound.
+    //
+    // The COLOUR is the built-in's identity, not a parameter — the tree already
+    // spelled waveforms that way (`sine`/`saw`/`square`/`triangle`).
     use rill_lang::ffi::ForeignRegistry;
     use rill_lang::register::register_foreign_generators;
 
     let mut ffi = ForeignRegistry::<f32>::new();
     register_foreign_generators(&mut ffi);
 
-    let src = r#"main = noise 1.0 0.5;"#;
+    let src = r#"main = noise_pink 0.5;"#;
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -1123,7 +1124,7 @@ fn biquad_ffi_end_to_end() {
     register_foreign_filters(&mut ffi);
     rill_lang::register::register_foreign_generators(&mut ffi);
 
-    let src = r#"main = biquad 0.0 1000.0 0.7 0.0 (square 0.0 1.0 0.0);"#;
+    let src = r#"main = lowpass 1000.0 0.7 (square 0.0 1.0 0.0);"#;
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
