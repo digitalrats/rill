@@ -11,17 +11,17 @@
 //! the multi-channel algorithm trait's `process`. Variant selection is by
 //! factory kind, not signal arity — a `Block` factory is a whole-buffer block
 //! builtin that may serve multi-channel signal arity via the interpreter's
-//! interleaved path, so it stays a [`BlockBuiltin`] regardless of arity and is
+//! interleaved path, so it stays a [`Builtin`] regardless of arity and is
 //! never wrapped into a multichannel adapter.
 
 use std::collections::HashMap;
 
-use crate::builtin::{BlockBuiltin, BuiltinFactoryKind};
+use crate::builtin::{Builtin, BuiltinFactoryKind};
 use rill_core::math::Transcendental;
 use rill_core::memory::PagePool;
 
 type BlockFactory<T> =
-    Box<dyn Fn(&[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn BlockBuiltin<T>> + Send + Sync>;
+    Box<dyn Fn(&[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn Builtin<T>> + Send + Sync>;
 enum Factory<T: Transcendental> {
     Block(BlockFactory<T>),
 }
@@ -49,7 +49,7 @@ impl<T: Transcendental> ForeignRegistry<T> {
     pub fn register_block(
         &mut self,
         name: impl Into<String>,
-        factory: impl Fn(&[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn BlockBuiltin<T>>
+        factory: impl Fn(&[f64], f32, Option<&mut PagePool<T>>) -> Box<dyn Builtin<T>>
             + Send
             + Sync
             + 'static,
@@ -65,10 +65,21 @@ impl<T: Transcendental> ForeignRegistry<T> {
         params: &[f64],
         sample_rate: f32,
         allocator: Option<&mut PagePool<T>>,
-    ) -> Option<Box<dyn BlockBuiltin<T>>> {
+    ) -> Option<Box<dyn Builtin<T>>> {
         match self.entries.get(name)? {
             Factory::Block(f) => Some(f(params, sample_rate, allocator)),
         }
+    }
+
+    /// Build `name` in its DEFAULT state at the given sample rate.
+    ///
+    /// This is the contract a built-in's NAME carries: a factory must produce a
+    /// working instance with no parameters applied, and every control then
+    /// arrives through [`ParameterWrite::write_parameter`]. A factory that
+    /// needed values at construction would make its name depend on hidden state
+    /// — the defect class that positional `set_param` allowed to drift.
+    pub fn instantiate(&self, name: &str, sample_rate: f32) -> Option<Box<dyn Builtin<T>>> {
+        self.build_block(name, &[], sample_rate, None)
     }
 
     /// The factory kind registered for `name`, if any.

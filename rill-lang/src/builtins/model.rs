@@ -1,12 +1,11 @@
 //! Builtin wrapper for the rill-core-model WDF analog filter (feature `model`).
 
-use crate::builtin::BlockBuiltin;
 use rill_core::math::Transcendental;
-use rill_core::traits::{Algorithm, ParamValue, ProcessResult};
+use rill_core::traits::{Algorithm, ParamValue, ParameterWrite, ProcessResult};
 
 /// Block-builtin wrapper around the WDF `MoogLadder`. Moved from
 /// `rill-core-model/src/register.rs` (SP-3b Task 9): the algorithm lives in
-/// `rill-core-model` (algorithms-only), rill-lang supplies the `BlockBuiltin`
+/// `rill-core-model` (algorithms-only), rill-lang supplies the built-in
 /// adapter so the DSL can expose `analog_moog`.
 pub(crate) struct AnalogMoogBuiltin<T: Transcendental> {
     pub(crate) inner: rill_core_model::wdf::MoogLadder<T>,
@@ -27,13 +26,18 @@ impl<T: Transcendental> Algorithm<T> for AnalogMoogBuiltin<T> {
     }
 }
 
-impl<T: Transcendental> BlockBuiltin<T> for AnalogMoogBuiltin<T> {
-    fn set_param(&mut self, index: usize, value: &ParamValue) {
-        let v = T::from_f32(crate::builtins::pv_f32(value));
-        match index {
-            0 => self.inner.set_cutoff(v),
-            1 => self.inner.set_resonance(v),
-            _ => {}
+impl<T: Transcendental> ParameterWrite for AnalogMoogBuiltin<T> {
+    fn write_parameter(&mut self, name: &str, value: ParamValue) -> ProcessResult<()> {
+        let v = T::from_f32(crate::builtins::pv_f32(&value));
+        match name {
+            "cutoff" => self.inner.set_cutoff(v),
+            "resonance" => self.inner.set_resonance(v),
+            _ => {
+                return Err(rill_core::traits::ProcessError::parameter(format!(
+                    "`{name}` is not a parameter of `analog_moog`"
+                )))
+            }
         }
+        Ok(())
     }
 }

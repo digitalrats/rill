@@ -1,12 +1,12 @@
-//! Parametric EQ DSL builtin: state + `BlockBuiltin` wrapper.
+//! Parametric EQ DSL builtin: state + built-in wrapper.
 //!
 //! Moved from `rill-lang/src/builtins/eq.rs` (SP-3b Task 7) — the DSL-facing
 //! cascaded biquad EQ the rill-lang foreign decl
 //! `eq_parametric : FixedBuffer Double -> EqConfig -> FixedBuffer Double`
 //! lowers into.
 
-use crate::builtin::BlockBuiltin;
 use rill_core::math::Transcendental;
+use rill_core::traits::{ParameterWrite, ProcessResult};
 
 /// Biquad filter type for EQ bands.
 pub enum BandType {
@@ -189,7 +189,7 @@ fn compute_biquad(band: &EqBandConfig, sr: f64) -> BiquadCoeffs {
     }
 }
 
-/// The DSL-facing EQ: wraps [`EqState`] as a [`BlockBuiltin`].
+/// The DSL-facing EQ: wraps [`EqState`] as a named-write built-in.
 pub struct EqBuiltin<T: Transcendental> {
     inner: EqState<T>,
 }
@@ -216,7 +216,21 @@ impl<T: Transcendental> rill_core::traits::Algorithm<T> for EqBuiltin<T> {
     fn reset(&mut self) {}
 }
 
-impl<T: Transcendental> BlockBuiltin<T> for EqBuiltin<T> {}
+impl<T: Transcendental> ParameterWrite for EqBuiltin<T> {
+    fn write_parameter(
+        &mut self,
+        name: &str,
+        _value: rill_core::traits::ParamValue,
+    ) -> ProcessResult<()> {
+        // `eq_parametric`'s configuration is STRUCTURAL: the band list sizes
+        // `EqState`'s coefficient and history vectors, so it is applied when the
+        // instance is built and cannot be written afterwards. No name is
+        // declared for it, and none is accepted.
+        Err(rill_core::traits::ProcessError::parameter(format!(
+            "`{name}` is not a parameter of `eq_parametric`"
+        )))
+    }
+}
 
 #[cfg(test)]
 mod tests {

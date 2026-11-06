@@ -1,8 +1,7 @@
 use rill_core::math::Transcendental;
-use rill_core::traits::{Algorithm, ParamValue, ProcessResult};
+use rill_core::traits::{Algorithm, ParamValue, ParameterWrite, ProcessResult};
 use rill_core_dsp::generators::SamplePlayer;
 /// rill-lang builtins for rill-sampler.
-use rill_lang::builtin::BlockBuiltin;
 
 struct SamplerBuiltin<T: Transcendental> {
     inner: SamplePlayer<T>,
@@ -24,23 +23,15 @@ impl<T: Transcendental> Algorithm<T> for SamplerBuiltin<T> {
     }
 }
 
-impl<T: Transcendental> BlockBuiltin<T> for SamplerBuiltin<T> {
-    fn set_param(&mut self, index: usize, value: &ParamValue) {
+impl<T: Transcendental> ParameterWrite for SamplerBuiltin<T> {
+    fn write_parameter(&mut self, name: &str, value: ParamValue) -> ProcessResult<()> {
         let v = value.as_f32().unwrap_or(0.0);
-        match index {
-            0 => {
-                self.inner.set_gate(v > 0.0);
-            }
-            1 => {
-                self.inner.set_playback_rate(v as f64);
-            }
-            2 => {
-                self.amplitude = T::from_f32(v).clamp(T::ZERO, T::ONE);
-            }
-            3 => {
-                self.inner.set_cubic(v > 0.0);
-            }
-            4 => {
+        match name {
+            "gate" => self.inner.set_gate(v > 0.0),
+            "rate" => self.inner.set_playback_rate(v as f64),
+            "amp" => self.amplitude = T::from_f32(v).clamp(T::ZERO, T::ONE),
+            "cubic" => self.inner.set_cubic(v > 0.0),
+            "source" => {
                 if let ParamValue::SignalSlab(ref slab) = value {
                     if let Some(first_ch) = slab.channels.first() {
                         let buffer: Vec<T> = first_ch.iter().map(|&s| T::from_f32(s)).collect();
@@ -48,8 +39,13 @@ impl<T: Transcendental> BlockBuiltin<T> for SamplerBuiltin<T> {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                return Err(rill_core::traits::ProcessError::parameter(format!(
+                    "`{name}` is not a parameter of `sampler`"
+                )))
+            }
         }
+        Ok(())
     }
 }
 

@@ -47,18 +47,29 @@ pub(crate) fn push_builtin_params<T: Transcendental, const BUF: usize>(
     for instance in 0..n {
         // A CONSTANT scalar argument is an ordinary applied argument (partial
         // application of the declaration's arrow), so it arrives here the same
-        // way a `?name` driver does: as a VALUE pushed with `set_param`.
+        // way a `?name` driver does: as a VALUE written by NAME.
         //
         // It has to be re-pushed every tick because `seat` builds the algorithm
         // with its default state: overwriting a parameter is what keeps the
         // instance's own history (`y1`, `phase`, coefficients) while the value
         // changes — which is exactly what `rill-core-dsp` implements
         // (`set_cutoff` recomputes coefficients and leaves `y1` alone).
+        //
+        // The name comes from the catalog table for the built-in. A built-in
+        // whose configuration is STRUCTURAL (`eq_parametric`: the band list
+        // sizes the coefficient/history vectors) declares no names and is
+        // configured at construction, so there is nothing to write here.
+        let names = crate::types::ffi::foreign_param_names(&ir.builtins[instance].name);
         let constant = ir.builtins[instance].params.clone();
         for (arg_pos, v) in constant.iter().enumerate() {
+            let Some(name) = names.get(arg_pos) else {
+                continue;
+            };
             let pv = rill_core::traits::ParamValue::Float(*v as f32);
             match &mut world.builtins[instance] {
-                crate::program::BuiltinInst::Block(b) => b.set_param(arg_pos, &pv),
+                crate::program::BuiltinInst::Block(b) => {
+                    let _ = b.write_parameter(name, pv);
+                }
             }
         }
         let blen = ir.builtins[instance].param_bindings.len();
@@ -67,13 +78,18 @@ pub(crate) fn push_builtin_params<T: Transcendental, const BUF: usize>(
             if !world.params_dirty[param_idx] {
                 continue;
             }
-            // `param_bindings` stays `(arg_pos, param_idx)` (an IR shape — the
-            // positional slot of the built-in argument); the VALUE is read by
-            // the declared name from the world's bag.
+            // The binding's `arg_pos` is the built-in ARGUMENT position; the
+            // table turns it into the parameter name the algorithm answers to.
+            let Some(name) = names.get(arg_pos) else {
+                world.params_dirty[param_idx] = false;
+                continue;
+            };
             let v = world.param_value(&ir.params[param_idx].name);
             world.params_dirty[param_idx] = false;
             match &mut world.builtins[instance] {
-                crate::program::BuiltinInst::Block(b) => b.set_param(arg_pos, &v),
+                crate::program::BuiltinInst::Block(b) => {
+                    let _ = b.write_parameter(name, v);
+                }
             }
         }
     }
@@ -7505,7 +7521,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     };
 
     // Feed the algorithm. SISO is the only registered shape today
-    // (`BlockBuiltin: Algorithm`), so the fast path is the whole story; the
+    // (a built-in IS an `Algorithm`), so the fast path is the whole story; the
     // scalar broadcast means an input may be a constant.
     let input_owned;
     let input_slice: Option<&[T]> = if n_in == 0 {

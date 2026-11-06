@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use crate::builtin::{BlockBuiltin, BuiltinFactoryKind};
+use crate::builtin::{Builtin, BuiltinFactoryKind};
 use rill_core::buffer::FixedBuffer;
 use rill_core::math::Transcendental;
 use rill_core::memory::PagePool;
@@ -769,7 +769,7 @@ impl<T: Transcendental, const BUF: usize> Default for WorldState<T, BUF> {
 /// A runtime built-in instance, indexed directly by IR `instance` fields.
 pub(crate) enum BuiltinInst<T: Transcendental> {
     /// An opaque whole-buffer built-in.
-    Block(Box<dyn BlockBuiltin<T>>),
+    Block(Box<dyn Builtin<T>>),
 }
 
 /// One running `runST` region: the STRef/STArray cells it allocated.
@@ -827,7 +827,7 @@ fn build_builtin<T: Transcendental>(
         // representation to dispatch to. It is reported rather than silently
         // built as a SISO block.
         Some(BuiltinFactoryKind::Block) | None => {
-            let mut b: Box<dyn BlockBuiltin<T>> = if let Some(ffi) = foreign {
+            let mut b: Box<dyn Builtin<T>> = if let Some(ffi) = foreign {
                 ffi.build_block(&bi.name, &bi.params, sample_rate, pool)
                     .ok_or_else(|| {
                         CompileError::Unsupported(format!(

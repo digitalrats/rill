@@ -57,7 +57,7 @@ Five properties define the language:
   flat — only Wire, constants, built-ins, and combinators remain.
 - **Block-only execution.** The signal-block backend runs every instruction
   whole-buffer (SIMD-friendly); per-sample state (filters, integrators, delay
-  lines) lives exclusively inside whole-block `BlockBuiltin` implementations.
+  lines) lives exclusively inside whole-block built-in implementations.
 - **RT-safe control.** Named parameters and smoothing give control-rate
   automation without recompilation or locks.
 
@@ -651,8 +651,9 @@ during lowering. The signal port count per built-in is defined by its signature
 
 ### Block built-ins
 
-All built-ins are whole-buffer `BlockBuiltin`s: the built-in implements
-`Algorithm<T>` and processes all samples of a block at once. Per-sample state
+All built-ins are whole-buffer: a built-in implements `Algorithm<T>` (processing
+all samples of a block at once) and `ParameterWrite` (accepting parameter writes
+BY NAME, the same names its `foreign` declaration carries). Per-sample state
 (filters, oscillators, integrators) lives inside the `Algorithm` implementation;
 the engine itself is purely block-level, which keeps every step SIMD-friendly.
 
@@ -837,7 +838,8 @@ main = mixer _1 _2 _3 { buses: 2, master_vol: 1.0 };  // 3→2 (bus + master)
 main = dry_wet _ wet_signals { mix: 0.5 };          // 2→2
 ```
 
-These lower to multi-channel `MultichannelBlockBuiltin` calls. The executor that
+These lower to multi-channel built-in calls (a shape that no longer has a
+registered factory). The executor that
 ran a whole program as an N→M transform (`MultichannelAlgorithm` dispatch,
 `CompiledGraphEngine`, actor mailbox draining) is removed in this branch, so
 multi-IO signal programs are not executable here; the multichannel *built-ins*
@@ -948,7 +950,7 @@ out per tick. Every step is a whole-buffer operation:
   `rill_core::math::vector` SIMD eDSL (`ScalarVector4`). The block path computes
   directly in `T` (the runtime scalar, e.g. `f32`), letting LLVM auto-vectorize
   the hot loop.
-- **Foreign-block steps** — `BlockBuiltin` calls are opaque whole-buffer
+- **Foreign-block steps** — built-in calls are opaque whole-buffer
   `Algorithm::process` invocations. A built-in's internal per-sample recurrence
   (e.g. a filter's state) is invisible to the engine.
 

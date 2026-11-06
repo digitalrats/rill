@@ -275,7 +275,7 @@ Key types:
 | `BuiltinSig` | Type-checker-facing signature: name, params (list of `ParamType`), signal_outs, `BuiltinKind` |
 | `ParamType` | `Signal`, `Float`, `Int`, `String`, `Bool`, `Record(RecordSchema)`, `Enum(...)`, `Variadic(Box<ParamType>)` |
 | `RecordSchema` | Named fields with type and optional default |
-| `BlockBuiltin<T>` | Whole-buffer built-in extending `Algorithm<T>` |
+| `Builtin<T>` (rill-lang) | Whole-buffer built-in: `Algorithm<T>` + named `ParameterWrite` |
 | `SampleBuiltin<T>` | Per-sample built-in (feedback-legal) |
 | `SignatureSource` | `T`-independent trait for type-checker/lowering |
 
@@ -302,7 +302,7 @@ reg.register_sample(
 rill-core/
 ├── traits/   — Node, Source, Processor, Sink, ParamValue, Port, Algorithm,
 │              MultichannelAlgorithm, BridgeAlgorithm, ParameterWrite
-├── builtin/  — Registry<T>, BuiltinSig, ParamType, BlockBuiltin<T>, SampleBuiltin<T>
+├── builtin/  — Registry<T>, BuiltinSig, ParamType, SampleBuiltin<T>
 ├── math/     — Scalar, Transcendental, Vector, glam re-export (Mat2/3/4, Vec2/3/4)
 ├── buffer/   — PipeBuffer, FanOutBuffer, FanInBuffer, DelayLine, RingBuffer, TapeLoop, FixedBuffer, ResourceRegistry
 ├── queues/   — MpscQueue, SetParameter, CommandEnum, Telemetry

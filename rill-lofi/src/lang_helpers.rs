@@ -1,7 +1,6 @@
 #![cfg(feature = "lang")]
 use rill_core::traits::algorithm::Algorithm;
-use rill_core::traits::{ParamValue, ProcessResult};
-use rill_lang::builtin::BlockBuiltin;
+use rill_core::traits::{ParamValue, ParameterWrite, ProcessResult};
 
 fn pv_f32(v: &ParamValue) -> f32 {
     match v {
@@ -167,23 +166,42 @@ impl LofiProcessor {
     }
 }
 
-impl BlockBuiltin<f32> for LofiProcessor {
-    fn set_param(&mut self, index: usize, value: &ParamValue) {
+/// The parameter a positional slot addressed, in the catalog's order.
+///
+/// The DSL used to write these by INDEX and convert here; now the NAME arrives
+/// directly, so the only thing left to translate is the value's TYPE: the four
+/// boolean-ish controls are `Bool` in the catalog but reach this module as
+/// numbers, because a rill-lang scalar is a number.
+fn lofi_value(name: &str, value: &ParamValue) -> Option<ParamValue> {
+    let number = pv_f32(value);
+    Some(match name {
+        "bit_depth" => ParamValue::Int(number.round() as i32),
+        "sample_rate" => ParamValue::Float(number.clamp(8000.0, 192000.0)),
+        "dry_wet" => ParamValue::Float(number.clamp(0.0, 1.0)),
+        "output_gain" => ParamValue::Float(number.max(0.0)),
+        "enable_bitcrush" | "enable_sr_reduction" | "enable_noise" => {
+            ParamValue::Bool(pv_bool(value))
+        }
+        _ => return None,
+    })
+}
+
+impl ParameterWrite for LofiProcessor {
+    fn write_parameter(&mut self, name: &str, value: ParamValue) -> ProcessResult<()> {
         use rill_core::ParameterId;
-        let (name, pv) = match index {
-            0 => ("bit_depth", ParamValue::Int(pv_f32(value).round() as i32)),
-            1 => (
-                "sample_rate",
-                ParamValue::Float(pv_f32(value).clamp(8000.0, 192000.0)),
-            ),
-            2 => ("dry_wet", ParamValue::Float(pv_f32(value).clamp(0.0, 1.0))),
-            3 => ("output_gain", ParamValue::Float(pv_f32(value).max(0.0))),
-            4 => ("enable_bitcrush", ParamValue::Bool(pv_bool(value))),
-            5 => ("enable_sr_reduction", ParamValue::Bool(pv_bool(value))),
-            6 => ("enable_noise", ParamValue::Bool(pv_bool(value))),
-            _ => return,
+        let Some(pv) = lofi_value(name, &value) else {
+            return Err(rill_core::traits::ProcessError::parameter(format!(
+                "`{name}` is not a parameter of `lofi`"
+            )));
         };
-        let _ = self.update_param(&ParameterId::new(name).unwrap(), pv);
+        let id = ParameterId::new(name).map_err(|_| {
+            rill_core::traits::ProcessError::parameter(format!("invalid parameter name `{name}`"))
+        })?;
+        self.update_param(&id, pv).map_err(|_| {
+            rill_core::traits::ProcessError::parameter(format!(
+                "`{name}` was refused by `lofi` (value out of range?)"
+            ))
+        })
     }
 }
 
@@ -203,13 +221,22 @@ impl Algorithm<f32> for Ay38910Builtin {
     }
 }
 
-impl BlockBuiltin<f32> for Ay38910Builtin {
-    fn set_param(&mut self, index: usize, value: &ParamValue) {
-        if index == 1 {
-            if let ParamValue::Bytes(regs) = value {
-                use crate::ChipEmulator;
-                self.chip.write_registers(regs);
+impl ParameterWrite for Ay38910Builtin {
+    fn write_parameter(&mut self, name: &str, value: ParamValue) -> ProcessResult<()> {
+        match name {
+            "regs" => {
+                if let ParamValue::Bytes(regs) = value {
+                    use crate::ChipEmulator;
+                    self.chip.write_registers(&regs);
+                }
+                Ok(())
             }
+            // `clock` names the chip's register clock, which is a construction
+            // argument today: the declaration carries it but nothing applies it.
+            "clock" => Ok(()),
+            _ => Err(rill_core::traits::ProcessError::parameter(format!(
+                "`{name}` is not a parameter of `ay38910`"
+            ))),
         }
     }
 }

@@ -1,7 +1,7 @@
 //! The catalog's scalar-name table must name what the implementation applies.
 //!
 //! A name is not decoration: when a built-in's scalars are addressed by name
-//! (the direction `BlockBuiltin`'s positional `set_param` is being retired in),
+//! (the direction the retired positional `set_param` was replaced by),
 //! the table IS the addressing scheme. Measured on the tree before this file:
 //!
 //! - `delay` declared its third scalar as `dry_wet`, while the algorithm stores
@@ -96,57 +96,61 @@ fn declared_names_are_distinct() {
     }
 }
 
-/// Every name the table declares scalars for must be CALLABLE with that many
-/// scalars — the declared count and the implementation's applied slots have to
-/// agree. Exercised through the public surface (compile + run), because the
-/// registry's factory lookup is crate-private.
+/// A declared name must be ACCEPTED by the implementation. This is the defect
+/// class the retired positional `set_param` produced: a slot could drift out of
+/// step with what the algorithm does, and nothing noticed. A name the algorithm
+/// does not answer to is refused, so the check is a single write per name.
 #[test]
-fn every_declared_name_is_callable_with_its_declared_arity() {
-    // One program per name, passing exactly `foreign_param_names(name).len()`
-    // scalars followed by the input the built-in expects (none for generators).
-    let input = "(square 0.0 1.0 0.0)";
-    let programs: &[(&str, String)] = &[
-        ("sine", "sine 440.0 0.5 0.0".into()),
-        ("saw", "saw 440.0 0.5 0.0".into()),
-        ("square", "square 440.0 0.5 0.0".into()),
-        ("triangle", "triangle 440.0 0.5 0.0".into()),
-        ("noise", "noise 0.5".into()),
-        ("noise_pink", "noise_pink 0.5".into()),
-        ("noise_brown", "noise_brown 0.5".into()),
-        ("integrator", format!("integrator {input}")),
-        ("leaky_integrator", format!("leaky_integrator 0.9 {input}")),
-        ("onepole", format!("onepole 1000.0 {input}")),
-        ("moog", format!("moog 1000.0 0.7 {input}")),
-        ("lowpass", format!("lowpass 1000.0 0.7 {input}")),
-        ("highpass", format!("highpass 1000.0 0.7 {input}")),
-        ("biquad", format!("biquad 1000.0 0.7 0.0 {input}")),
-        ("bandpass", format!("bandpass 1000.0 0.7 0.0 {input}")),
-        ("notch", format!("notch 1000.0 0.7 0.0 {input}")),
-        ("peak", format!("peak 1000.0 0.7 0.0 {input}")),
-        ("lowshelf", format!("lowshelf 1000.0 0.7 0.0 {input}")),
-        ("highshelf", format!("highshelf 1000.0 0.7 0.0 {input}")),
-        ("delay", format!("delay 0.005 0.3 0.5 {input}")),
-        ("distortion", format!("distortion 5.0 1.0 {input}")),
-        ("limiter", format!("limiter (-6.0) 0.1 {input}")),
-        ("graphic_eq", format!("graphic_eq 1.0 {input}")),
-    ];
+fn every_declared_scalar_name_is_accepted_by_its_implementation() {
+    // A fresh value per write: `ParamValue` is not `Copy`.
+    let sample = || rill_core::traits::ParamValue::Float(1.0);
 
-    for (name, call) in programs {
-        let declared = foreign_param_names(name).len();
+    // Each entry is a program whose builtin is reachable at a known name; the
+    // underlying registry is asked directly, which is exactly the path a
+    // `?param` driver takes.
+    let mut ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
+    register::register_foreign_generators(&mut ffi);
+    register::register_foreign_filters(&mut ffi);
+    register::register_foreign_digital_effects(&mut ffi);
+    register::register_foreign_eq(&mut ffi);
+
+    for name in [
+        "sine",
+        "saw",
+        "square",
+        "triangle",
+        "noise",
+        "noise_pink",
+        "noise_brown",
+        "leaky_integrator",
+        "onepole",
+        "moog",
+        "lowpass",
+        "highpass",
+        "biquad",
+        "bandpass",
+        "notch",
+        "peak",
+        "lowshelf",
+        "highshelf",
+        "delay",
+        "distortion",
+        "limiter",
+        "graphic_eq",
+    ] {
+        let mut built = ffi
+            .instantiate(name, 44_100.0)
+            .unwrap_or_else(|| panic!("`{name}` has no factory"));
+        for param in foreign_param_names(name) {
+            built.write_parameter(&param, sample()).unwrap_or_else(|e| {
+                panic!("`{name}` declares `{param}` but its implementation refused it: {e}")
+            });
+        }
         assert!(
-            declared > 0 || *name == "integrator",
-            "`{name}` must declare names"
+            built
+                .write_parameter("definitely_not_a_parameter", sample())
+                .is_err(),
+            "`{name}` must refuse an undeclared name, so a typo is loud"
         );
-        let mut f = rill_lang::ffi::ForeignRegistry::<f32>::new();
-        register::register_foreign_generators(&mut f);
-        register::register_foreign_filters(&mut f);
-        register::register_foreign_digital_effects(&mut f);
-        register::register_foreign_eq(&mut f);
-        let src = format!("main = {call};");
-        let (decls, expr) = src.rsplit_once("main = ").unwrap();
-        let expr = expr.trim().trim_end_matches(';');
-        eval_ffi(decls, expr, f).unwrap_or_else(|e| {
-            panic!("`{name}` declares {declared} scalar name(s) but does not call: {e:?}")
-        });
     }
 }

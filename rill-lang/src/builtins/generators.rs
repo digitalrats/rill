@@ -2,18 +2,17 @@
 //!
 //! Moved from `rill-core-dsp/src/lang` (SP-3b Task 6): rill-core-dsp is a pure
 //! algorithms library, so these adapt its `BasicOscillator`, `NoiseGenerator`,
-//! and running-sum integrators to the DSL's `BlockBuiltin` contract here in the
+//! and running-sum integrators to the DSL's built-in contract here in the
 //! language crate.
 
 use rill_core::math::Transcendental;
 use rill_core::traits::algorithm::Algorithm;
-use rill_core::traits::ProcessResult;
+use rill_core::traits::{ParameterWrite, ProcessResult};
 use rill_core_dsp::generators::{BasicOscillator, Generator, NoiseGenerator};
 
 use super::pv_f32;
-use crate::builtin::BlockBuiltin;
 
-/// A `BlockBuiltin` wrapping a [`BasicOscillator`]: a 0-input signal generator
+/// A built-in wrapping a [`BasicOscillator`]: a 0-input signal generator
 /// for the `sine`/`saw`/`square`/`triangle` builtins.
 pub struct OscBuiltin<T: Transcendental> {
     /// The wrapped oscillator algorithm.
@@ -32,18 +31,23 @@ impl<T: Transcendental> Algorithm<T> for OscBuiltin<T> {
     }
 }
 
-impl<T: Transcendental> BlockBuiltin<T> for OscBuiltin<T> {
-    fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-        match index {
-            0 => self.osc.set_frequency(pv_f32(value)),
-            1 => self.osc.set_amplitude(T::from_f32(pv_f32(value))),
-            2 => self.osc.set_phase(T::from_f32(pv_f32(value))),
-            _ => {}
+impl<T: Transcendental> ParameterWrite for OscBuiltin<T> {
+    fn write_parameter(
+        &mut self,
+        name: &str,
+        value: rill_core::traits::ParamValue,
+    ) -> ProcessResult<()> {
+        match name {
+            "freq" => self.osc.set_frequency(pv_f32(&value)),
+            "amp" => self.osc.set_amplitude(T::from_f32(pv_f32(&value))),
+            "phase" => self.osc.set_phase(T::from_f32(pv_f32(&value))),
+            _ => return Err(unknown_param("sine", name)),
         }
+        Ok(())
     }
 }
 
-/// A `BlockBuiltin` wrapping a [`NoiseGenerator`]: the 0-input `noise` builtin.
+/// A built-in wrapping a [`NoiseGenerator`]: the 0-input `noise` builtin.
 pub struct NoiseGenBuiltin<T: Transcendental> {
     /// The wrapped noise generator algorithm.
     pub gen: NoiseGenerator<T>,
@@ -61,13 +65,20 @@ impl<T: Transcendental> Algorithm<T> for NoiseGenBuiltin<T> {
     }
 }
 
-impl<T: Transcendental> BlockBuiltin<T> for NoiseGenBuiltin<T> {
-    fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
+impl<T: Transcendental> ParameterWrite for NoiseGenBuiltin<T> {
+    fn write_parameter(
+        &mut self,
+        name: &str,
+        value: rill_core::traits::ParamValue,
+    ) -> ProcessResult<()> {
         // The COLOUR is the built-in's identity (`noise`/`noise_pink`/
-        // `noise_brown`), so `amp` is the only parameter and therefore index 0.
-        // It used to be index 1 because the colour occupied slot 0.
-        if index == 0 {
-            self.gen.set_amplitude(T::from_f32(pv_f32(value)));
+        // `noise_brown`), so `amp` is the only parameter.
+        match name {
+            "amp" => {
+                self.gen.set_amplitude(T::from_f32(pv_f32(&value)));
+                Ok(())
+            }
+            _ => Err(unknown_param("noise", name)),
         }
     }
 }
@@ -110,7 +121,16 @@ impl<T: Transcendental> Algorithm<T> for IntegratorBuiltin<T> {
     }
 }
 
-impl<T: Transcendental> BlockBuiltin<T> for IntegratorBuiltin<T> {}
+impl<T: Transcendental> ParameterWrite for IntegratorBuiltin<T> {
+    fn write_parameter(
+        &mut self,
+        name: &str,
+        _value: rill_core::traits::ParamValue,
+    ) -> ProcessResult<()> {
+        // A running sum has no controls; the catalog declares none.
+        Err(unknown_param("integrator", name))
+    }
+}
 
 /// Leaky integrator: `out[n] = x[n] + coeff * out[n-1]`.
 pub struct LeakyIntegratorBuiltin<T: Transcendental> {
@@ -148,10 +168,26 @@ impl<T: Transcendental> Algorithm<T> for LeakyIntegratorBuiltin<T> {
     }
 }
 
-impl<T: Transcendental> BlockBuiltin<T> for LeakyIntegratorBuiltin<T> {
-    fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-        if index == 0 {
-            self.coeff = T::from_f32(pv_f32(value));
+impl<T: Transcendental> ParameterWrite for LeakyIntegratorBuiltin<T> {
+    fn write_parameter(
+        &mut self,
+        name: &str,
+        value: rill_core::traits::ParamValue,
+    ) -> ProcessResult<()> {
+        match name {
+            "coeff" => {
+                self.coeff = T::from_f32(pv_f32(&value));
+                Ok(())
+            }
+            _ => Err(unknown_param("leaky_integrator", name)),
         }
     }
+}
+
+/// A refusal that names both the built-in and the parameter, so a misnamed
+/// write is loud at the boundary instead of silently doing nothing.
+fn unknown_param(builtin: &str, name: &str) -> rill_core::traits::ProcessError {
+    rill_core::traits::ProcessError::parameter(format!(
+        "`{name}` is not a parameter of `{builtin}`"
+    ))
 }

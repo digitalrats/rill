@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::*;
+use rill_core::traits::ParameterWrite;
 use rill_core::traits::{Algorithm, ProcessResult};
-use rill_lang::builtin::BlockBuiltin;
 use rill_lang::compile_eval;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
@@ -64,7 +64,25 @@ impl Algorithm<f32> for SineOsc {
     }
 }
 
-impl BlockBuiltin<f32> for SineOsc {}
+impl ParameterWrite for SineOsc {
+    fn write_parameter(
+        &mut self,
+        name: &str,
+        value: rill_core::traits::ParamValue,
+    ) -> rill_core::ProcessResult<()> {
+        // This test only needs `sine` to be a valid built-in; the frequency is
+        // read from the construction params.
+        match name {
+            "freq" | "amp" | "phase" => Ok(()),
+            _ => Err(rill_core::ProcessError::parameter(format!(
+                "`{name}` is not a parameter of `sine`"
+            ))),
+        }
+        .map(|()| {
+            let _ = value;
+        })
+    }
+}
 
 /// A `ForeignRegistry` with a real `sine` block builtin, returning the shared
 /// call counter alongside the registry.

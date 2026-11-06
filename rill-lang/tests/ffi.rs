@@ -366,7 +366,7 @@ fn foreign_fn_non_terminal_variadic_fails_inference() {
 #[test]
 fn foreign_fn_runs_end_to_end() {
     use rill_core::traits::Algorithm;
-    use rill_lang::builtin::BlockBuiltin;
+    use rill_core::traits::ParameterWrite;
     use rill_lang::ffi::ForeignRegistry;
 
     // A trivial gain builtin implemented in the test.
@@ -385,7 +385,23 @@ fn foreign_fn_runs_end_to_end() {
         }
         fn reset(&mut self) {}
     }
-    impl<T: rill_core::math::Transcendental> BlockBuiltin<T> for Gain {}
+    impl ParameterWrite for Gain {
+        fn write_parameter(
+            &mut self,
+            name: &str,
+            value: rill_core::traits::ParamValue,
+        ) -> rill_core::ProcessResult<()> {
+            match name {
+                "gain" => {
+                    self.0 = value.as_f32().map(f64::from).unwrap_or(1.0);
+                    Ok(())
+                }
+                _ => Err(rill_core::ProcessError::parameter(format!(
+                    "`{name}` is not a parameter of `gain`"
+                ))),
+            }
+        }
+    }
 
     let mut ffi = ForeignRegistry::<f32>::new();
     ffi.register_block("gain", |params: &[f64], _sr: f32, _alloc| {

@@ -1,12 +1,29 @@
 //! Self-registration for the FFI factories of the DSP crates
 //! (rill-digital-effects, rill-core-dsp).
 
-#[cfg(feature = "dsp")]
-use crate::builtin::BlockBuiltin;
 #[cfg(any(feature = "dsp", feature = "model"))]
 use rill_core::math::Transcendental;
 #[cfg(any(feature = "dsp", feature = "model"))]
-use rill_core::traits::{Algorithm, ProcessResult};
+use rill_core::traits::{Algorithm, ParameterWrite, ProcessResult};
+
+#[cfg(feature = "dsp")]
+/// Read a numeric parameter as `f32`, treating a non-numeric write as zero.
+fn pv(value: &rill_core::traits::ParamValue) -> f32 {
+    match value {
+        rill_core::traits::ParamValue::Float(f) => *f,
+        rill_core::traits::ParamValue::Int(i) => *i as f32,
+        _ => 0.0,
+    }
+}
+
+#[cfg(feature = "dsp")]
+/// A refusal that names both the built-in and the parameter, so a misnamed
+/// write is loud at the boundary instead of silently doing nothing.
+fn unknown(builtin: &str, name: &str) -> rill_core::traits::ProcessError {
+    rill_core::traits::ProcessError::parameter(format!(
+        "`{name}` is not a parameter of `{builtin}`"
+    ))
+}
 
 // ============================================================================
 // rill-digital-effects FFI factories (feature `dsp`)
@@ -15,7 +32,7 @@ use rill_core::traits::{Algorithm, ProcessResult};
 /// Register the rill-digital-effects builtins (delay/distortion/limiter) as FFI
 /// factories. The algorithms live in `rill-digital-effects` (a pure library,
 /// no rill-lang dependency); rill-lang supplies the wrapper structs
-/// implementing `BlockBuiltin`. Call this on the `ForeignRegistry` you hand to the
+/// implementing the built-in contract. Call this on the `ForeignRegistry` you hand to the
 /// world (`WorldConfig::ffi`) before seating (or at any other FFI assembly point).
 #[cfg(feature = "dsp")]
 pub fn register_foreign_digital_effects<T: Transcendental + 'static>(
@@ -35,19 +52,19 @@ pub fn register_foreign_digital_effects<T: Transcendental + 'static>(
             Algorithm::init(&mut self.0, sample_rate);
         }
     }
-    impl<T: Transcendental> BlockBuiltin<T> for DelayBuiltin<T> {
-        fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-            let v = match value {
-                rill_core::traits::ParamValue::Float(f) => *f,
-                rill_core::traits::ParamValue::Int(i) => *i as f32,
-                _ => 0.0,
-            };
-            match index {
-                0 => self.0.set_delay_time(v),
-                1 => self.0.set_feedback(v),
-                2 => self.0.set_mix(v),
-                _ => {}
+    impl<T: Transcendental> ParameterWrite for DelayBuiltin<T> {
+        fn write_parameter(
+            &mut self,
+            name: &str,
+            value: rill_core::traits::ParamValue,
+        ) -> ProcessResult<()> {
+            match name {
+                "time" => self.0.set_delay_time(pv(&value)),
+                "feedback" => self.0.set_feedback(pv(&value)),
+                "mix" => self.0.set_mix(pv(&value)),
+                _ => return Err(unknown("delay", name)),
             }
+            Ok(())
         }
     }
 
@@ -63,18 +80,18 @@ pub fn register_foreign_digital_effects<T: Transcendental + 'static>(
             Algorithm::init(&mut self.0, sample_rate);
         }
     }
-    impl<T: Transcendental> BlockBuiltin<T> for DistortionBuiltin<T> {
-        fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-            let v = match value {
-                rill_core::traits::ParamValue::Float(f) => *f,
-                rill_core::traits::ParamValue::Int(i) => *i as f32,
-                _ => 0.0,
-            };
-            match index {
-                0 => self.0.set_drive(v),
-                1 => self.0.set_output_gain(v),
-                _ => {}
+    impl<T: Transcendental> ParameterWrite for DistortionBuiltin<T> {
+        fn write_parameter(
+            &mut self,
+            name: &str,
+            value: rill_core::traits::ParamValue,
+        ) -> ProcessResult<()> {
+            match name {
+                "drive" => self.0.set_drive(pv(&value)),
+                "gain" => self.0.set_output_gain(pv(&value)),
+                _ => return Err(unknown("distortion", name)),
             }
+            Ok(())
         }
     }
 
@@ -94,18 +111,18 @@ pub fn register_foreign_digital_effects<T: Transcendental + 'static>(
             Algorithm::init(&mut self.0, sample_rate);
         }
     }
-    impl<T: Transcendental> BlockBuiltin<T> for LimiterBuiltin<T> {
-        fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-            let v = match value {
-                rill_core::traits::ParamValue::Float(f) => *f,
-                rill_core::traits::ParamValue::Int(i) => *i as f32,
-                _ => 0.0,
-            };
-            match index {
-                0 => self.0.set_threshold(v),
-                1 => self.0.set_release(v),
-                _ => {}
+    impl<T: Transcendental> ParameterWrite for LimiterBuiltin<T> {
+        fn write_parameter(
+            &mut self,
+            name: &str,
+            value: rill_core::traits::ParamValue,
+        ) -> ProcessResult<()> {
+            match name {
+                "threshold" => self.0.set_threshold(pv(&value)),
+                "release" => self.0.set_release(pv(&value)),
+                _ => return Err(unknown("limiter", name)),
             }
+            Ok(())
         }
     }
 
@@ -136,7 +153,7 @@ pub fn register_foreign_digital_effects<T: Transcendental + 'static>(
 /// Register the rill-core-dsp generators (sine/saw/square/triangle/noise) and
 /// integrators (integrator/leaky_integrator) as FFI factories. The algorithms
 /// live in `rill-core-dsp` (a pure library, no rill-lang dependency); the
-/// wrapper structs implementing `BlockBuiltin` live in
+/// wrapper structs implementing the built-in contract live in
 /// [`crate::builtins::generators`]. Call this on the `ForeignRegistry` you hand to
 /// the world (`WorldConfig::ffi`) before seating (or at any other FFI assembly
 /// point).
@@ -171,7 +188,7 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
     // A noise COLOUR is the identity of the generator, so each is its own name.
     // `NoiseGenerator::new` still takes the colour (and the amplitude), so the
     // colour is a construction argument — but the AMPLITUDE is a parameter, and
-    // `set_param(0, …)` applies it exactly as it does for every other builtin.
+    // a named write applies it exactly as it does for every other builtin.
     for (name, colour) in [
         ("noise", NoiseType::White),
         ("noise_pink", NoiseType::Pink),
@@ -193,7 +210,7 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
 
 /// Register the rill-core-dsp filters (onepole/moog/lowpass/highpass/biquad)
 /// as FFI factories. The algorithms live in `rill-core-dsp` (pure library);
-/// the wrapper structs implementing `BlockBuiltin` live in
+/// the wrapper structs implementing the built-in contract live in
 /// [`crate::builtins::filters`]. `lowpass`/`highpass` are `biquad` presets.
 #[cfg(feature = "dsp")]
 pub fn register_foreign_filters<T: Transcendental + 'static>(
@@ -271,7 +288,7 @@ pub fn register_foreign_filters<T: Transcendental + 'static>(
 
 /// Register the rill-core-model analog filter builtin (`analog_moog`) as an
 /// FFI factory. The algorithm lives in `rill-core-model` (a pure library, no
-/// rill-lang dependency); the wrapper struct implementing `BlockBuiltin` lives
+/// rill-lang dependency); the wrapper struct implementing the built-in contract lives
 /// in [`crate::builtins::model`]. Call this on the `ForeignRegistry` you hand to
 /// the world (`WorldConfig::ffi`) before seating (or at any other FFI assembly
 /// point). Mirrors the deleted
@@ -364,19 +381,27 @@ impl<T: Transcendental> Algorithm<T> for GraphicEqBuiltin<T> {
 }
 
 #[cfg(feature = "dsp")]
-impl<T: Transcendental> BlockBuiltin<T> for GraphicEqBuiltin<T> {
-    fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
-        if index == 0 {
-            if let Some(v) = value.as_f32() {
-                self.eq.set_output_gain(v.clamp(0.0, 4.0));
+impl<T: Transcendental> ParameterWrite for GraphicEqBuiltin<T> {
+    fn write_parameter(
+        &mut self,
+        name: &str,
+        value: rill_core::traits::ParamValue,
+    ) -> ProcessResult<()> {
+        match name {
+            "gain" => {
+                if let Some(v) = value.as_f32() {
+                    self.eq.set_output_gain(v.clamp(0.0, 4.0));
+                }
+                Ok(())
             }
+            _ => Err(unknown("graphic_eq", name)),
         }
     }
 }
 
 /// Register the EQ FFI factories (`graphic_eq` / `eq_parametric`). The
 /// algorithms live in `rill-core-dsp` (moved from the deleted `rill-router`);
-/// the wrappers implementing `BlockBuiltin` live in [`crate::builtins::eq`].
+/// the wrappers implementing the built-in contract live in [`crate::builtins::eq`].
 /// Call this on the `ForeignRegistry` you hand to the world (`WorldConfig::ffi`).
 #[cfg(feature = "dsp")]
 pub fn register_foreign_eq<T: Transcendental + 'static>(ffi: &mut crate::ffi::ForeignRegistry<T>) {
