@@ -41,6 +41,10 @@ pub mod reduce;
 pub mod register;
 pub mod render;
 pub mod serde_def;
+/// The `Send` boundary form of a pure value (STM / actor messages).
+pub mod shared_value;
+/// Software transactional memory: `TVar`, the transaction log, and the store.
+pub mod stm;
 pub mod types;
 
 #[cfg(feature = "debug")]

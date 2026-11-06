@@ -1138,6 +1138,20 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         &self.arena
     }
 
+    /// Access to the value arena for WRITING, for a host that rebuilds a value
+    /// that arrived from another thread (an STM/TVar read, an actor message).
+    ///
+    /// The caller owns the ref count discipline: every value it allocates here
+    /// is its own claim and must be released with [`Self::drop_arena_ref`].
+    pub fn arena_mut(&mut self) -> &mut Arena<Value<T>> {
+        &mut self.arena
+    }
+
+    /// Release one arena claim (the counterpart of [`Self::arena_mut`]).
+    pub fn drop_arena_ref(&mut self, r: crate::arena::ArenaRef) {
+        self.arena.drop_ref(r);
+    }
+
     /// Forward initialisation to all single-channel block built-in instances
     /// at the world's current
     /// [`params.sample_rate`](rill_core::Params::sample_rate).
