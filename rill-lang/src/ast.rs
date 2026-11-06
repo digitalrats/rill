@@ -513,6 +513,35 @@ impl Expr {
         }
     }
 
+    /// Flatten an application spine into `(head, arguments)`.
+    ///
+    /// The parser nests a curried application: `f a b` is
+    /// `Apply { callee: Apply { callee: Ref("f"), args: [a] }, args: [b] }`.
+    /// A pass that reasons about the CALLEE and its full ARGUMENT LIST (constant
+    /// folding, name dispatch) wants one flat pair, not a spine to walk. A node
+    /// that is not an application flattens to `(self, [])`.
+    ///
+    /// Measured need: `const_f64` matched only `callee: Ref("+")` with TWO
+    /// sibling args, so `(1000.0 * 2.0)` in a scalar-parameter position did not
+    /// fold and the call was rejected — where GHC accepts it.
+    pub fn flatten_apply(&self) -> (&Expr, Vec<&Expr>) {
+        let mut args: Vec<&Expr> = Vec::new();
+        let mut head = self;
+        while let Expr::Apply {
+            callee,
+            args: node_args,
+            ..
+        } = head
+        {
+            args.extend(node_args.iter());
+            head = callee.as_ref();
+        }
+        // The loop collected the INNERMOST argument first; a spine
+        // `((f a) b)` must read `[a, b]`.
+        args.reverse();
+        (head, args)
+    }
+
     /// Whether this node IS an integer literal — the syntactic class whose
     /// runtime representation (`Int`, `Integer` or `Double`) is decided by its
     /// expected type alone.

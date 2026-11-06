@@ -10818,8 +10818,15 @@ fn const_f64(e: &Expr) -> Option<f64> {
         Expr::Neg(inner, _) => const_f64(inner).map(|v| -v),
         // Constant arithmetic: an infix operator IS an application of the
         // method (`a + b` ≡ `(+) a b`), so folding matches the same shape.
-        Expr::Apply { callee, args, .. } => {
-            let name = callee.as_ref().callee_ref_name()?;
+        //
+        // The operator arrives CURRIED — the parser nests `(*) 1000.0` applied
+        // to `2.0` — so the two operands are not siblings of one node. Flatten
+        // the spine first and require exactly two: fewer means the expression is
+        // a partial application (not a constant), more means `f a b c`, which no
+        // numeric operator is.
+        Expr::Apply { .. } => {
+            let (callee, args) = e.flatten_apply();
+            let name = callee.callee_ref_name()?;
             let [lhs, rhs] = args.as_slice() else {
                 return None;
             };
