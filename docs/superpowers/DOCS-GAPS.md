@@ -213,6 +213,97 @@ Two behaviours this change FIXED, both measured against GHC 9.10.3:
   variable, and the difference is observable — writing `Unit` there instead
   rejected every element-returning closure reached from `(!)` inside `ixmap`.
 
+## Built-in instances are created BEFORE the program runs (2026-11-06) — open
+
+**Diagnosis.** Every built-in algorithm in a program is constructed during
+`WorldState::seat`, before a single instruction executes, and is addressed later
+by an INDEX into a table. That is the last structural remnant of the per-tick
+execution model: when a program was re-run every tick, its instances had to
+outlive a tick in the world, so they were built once and stored. The language is
+now full Turing-complete code that runs ONCE and creates what it needs as it
+runs (its threads, its actors, its regions) — so creating algorithms up front is
+legacy, not design.
+
+### The inventory
+
+| element | what it assumes |
+|---|---|
+| `Ir::builtins: Vec<BuiltinInstance>` | an instance table computed at compile time |
+| `BuiltinInstance.params: Vec<f64>` | the parameters are known before the program runs |
+| `BuiltinInstance.name` / `.kind` | an instance is a table row, not a value |
+| `BuiltinInstance.param_bindings` | an argument↔slot pairing baked into the row |
+| `WorldState::builtins: Vec<BuiltinInst<T>>` | the same table, materialised at seat |
+| `build_builtin` called from `seat` | construction happens before execution |
+| `register_block(name, |&[f64], sr, pool| …)` | a factory reads its parameters at construction |
+| `ValueCallForeign { instance: usize }` | dispatch by TABLE INDEX, not by a value |
+
+`BuiltinInstance` therefore duplicates the closure mechanism the language
+already has: `Value::Callable { fragment, env }` + `ValueCallFunc { args }`, where
+the applied arguments live in the closure's env record and the rest arrive in the
+frame. Measured, field by field:
+
+| `BuiltinInstance` field | the mechanism that already expresses it |
+|---|---|
+| `name` | `ValueMakeClosure { fragment }` — the fragment names the body |
+| `params` | the env record (`apply_partial` stores applied args as captures) |
+| `kind` | constant: `Block` is the only variant left |
+| `param_bindings` | `ValueCallFunc { args }` — the frame |
+| the instance itself | `Value::Callable`, created BY EXECUTION |
+
+### What was already removed as a consequence
+
+`signal_ins`, `signal_outs`, `FuncSig`/`value_ins`, `ValueFunc::arity`,
+`n_buf_args`, and the `all(Signal)` predicate. The first four duplicated
+`srcs.len()`, a type's arrow count, or nothing at all; the last was an artefact
+of pre-applying scalars at construction and was measured DEAD — removing it
+changed no test outcome, because the general "unknown identifier" path already
+reports a reference the lowering cannot materialise.
+
+Constant scalar parameters now also flow through `set_param` every tick, the same
+path a `?name` driver uses, so a parameter is one concept with one delivery path
+instead of two.
+
+### The remaining shape
+
+`ValueCallForeign` must name the algorithm as a VALUE (a register holding it), not
+as an index into a pre-built table:
+
+```rust
+ValueCallForeign { dst, callee: usize, args: Vec<usize> }   // not `instance: usize`
+```
+
+Then an algorithm is created where the program creates it, lives in the region's
+arena (the isolated ST region of its thread), and its mutable state is a value
+there. **Owner: the runtime/execution model. Blocks: the actor/thread wiring
+(OD-71) and the dictionary channel (OD-68 step 3a), both of which need a
+per-thread region to put state in.**
+
+### Measured prerequisite before any move
+
+The 17 `register_block` factories were compared with their `set_param` coverage.
+SEVEN read parameters in the constructor that their setter does NOT cover, so
+removing `params` today would silently default them:
+
+- `noise` reads `p[0]` (noise type), the setter handles only index 1;
+- `onepole`/`moog`/`lowpass`/`highpass`/`biquad` read `p[2]`, `p[3]` (gain,
+  filter type), setters cover 0–1 (or 0–6 for `GeneralBiquadBuiltin`);
+- `delay`, `distortion`, `limiter`, `graphic_eq` read every parameter with NO
+  setter at all.
+
+Two of these are STRUCTURAL rather than tunable: `delay`'s length determines its
+line allocation, so it cannot be applied by a setter. The distinction is
+therefore three-way, not two-way: tunable (setter), variant (a setter that maps
+an integer to an enum, e.g. `NoiseType`/`FilterType`), and structural
+(construction only).
+
+A divergence was already exposed by moving a constant onto the setter path:
+`BasicOscillator::set_amplitude` CLAMPED to `[0, 1]` while its constructor did
+not, so `square 0.0 (-1.0) 0.0` — a phase-inverted wave, and a legal program —
+produced `[0,0,0,0]` through the setter and `[-1,-1,-1,-1]` through the
+constructor. Fixed in `rill-core-dsp` (the setter no longer clamps). The other 31
+constructor/setter pairs are NOT yet audited, and that audit is the prerequisite
+for removing `params`.
+
 ## Open defects found while narrowing `Thunk` (2026-11-05)
 
 ### The FFI channel counters — CLOSED
