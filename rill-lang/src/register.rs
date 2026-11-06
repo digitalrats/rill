@@ -186,8 +186,8 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
     ffi.register_block("integrator", |_p: &[f64], _sr: f32, _alloc| {
         Box::new(IntegratorBuiltin::<T>::new())
     });
-    ffi.register_block("leaky_integrator", |p: &[f64], _sr: f32, _alloc| {
-        Box::new(LeakyIntegratorBuiltin::<T>::new(T::from_f64(p[0])))
+    ffi.register_block("leaky_integrator", |_p: &[f64], _sr: f32, _alloc| {
+        Box::new(LeakyIntegratorBuiltin::<T>::new(T::ZERO))
     });
 }
 
@@ -382,10 +382,10 @@ impl<T: Transcendental> BlockBuiltin<T> for GraphicEqBuiltin<T> {
 pub fn register_foreign_eq<T: Transcendental + 'static>(ffi: &mut crate::ffi::ForeignRegistry<T>) {
     use crate::builtins::eq::{BandType, EqBandConfig, EqBuiltin, EqConfig, EqState};
 
-    ffi.register_block("graphic_eq", |p: &[f64], sr: f32, _alloc| {
+    ffi.register_block("graphic_eq", |_p: &[f64], sr: f32, _alloc| {
         let factory = BiquadFactory;
         let mut eq = rill_core_dsp::eq::GraphicEq::new_third_octave(factory, sr);
-        eq.set_output_gain(p[0] as f32);
+        eq.set_output_gain(1.0);
         eq.init(sr);
         Box::new(GraphicEqBuiltin::<T> {
             eq,
