@@ -324,13 +324,12 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                 let pair = apply_callable(ir, world, un_io, token_ref, &mut drops);
                 // The action only borrowed the token.
                 world.arena.drop_ref(token_ref);
-                // Close the region AFTER the whole run: the pair is the action's
-                // result, but a `do` chain's continuation lives inside that same
-                // call, and every later statement's allocations belong to this
-                // region too. Closing early freed a stream that later statements
+                // The region stays open until the WHOLE run finishes: a `do`
+                // chain's continuation lives inside this same call, and later
+                // statements' allocations belong to this region too. Closing as
+                // soon as `unIO` returned freed a stream that later statements
                 // still used (measured: `fromList` … `toList` → "not an input
                 // stream").
-                let pair = pair;
                 if let Some(pair) = pair.and_then(|p| force_owned(ir, world, p, &mut drops)) {
                     // Force the action's result while its parts are still
                     // alive: leaving the run is a strict boundary, so the
