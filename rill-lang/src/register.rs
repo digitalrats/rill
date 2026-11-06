@@ -109,19 +109,21 @@ pub fn register_foreign_digital_effects<T: Transcendental + 'static>(
         }
     }
 
-    ffi.register_block("delay", |p: &[f64], sr: f32, _alloc| {
-        let mut d = Delay::<T, 64>::with_params(sr, p[0] as f32, p[1] as f32, p[2] as f32);
+    // Built in DEFAULT state; `set_param` applies time/feedback/mix,
+    // drive/gain and threshold/release. Every setter recomputes only what the
+    // parameter implies and leaves the effect's history alone.
+    ffi.register_block("delay", move |_p: &[f64], sr: f32, _alloc| {
+        let mut d = Delay::<T, 64>::new(sr);
         Algorithm::init(&mut d, sr);
         Box::new(DelayBuiltin(d))
     });
-    ffi.register_block("distortion", |p: &[f64], sr: f32, _alloc| {
-        let mut d = Distortion::<T, 64>::with_params(DistortionType::SoftClip, p[0] as f32, 1.0);
-        d.set_output_gain(p[1] as f32);
+    ffi.register_block("distortion", move |_p: &[f64], sr: f32, _alloc| {
+        let mut d = Distortion::<T, 64>::new();
         Algorithm::init(&mut d, sr);
         Box::new(DistortionBuiltin(d))
     });
-    ffi.register_block("limiter", |p: &[f64], sr: f32, _alloc| {
-        let mut l = Limiter::<T, 64>::new(sr, p[0] as f32, 1.0, p[1] as f32, 0.0);
+    ffi.register_block("limiter", move |_p: &[f64], sr: f32, _alloc| {
+        let mut l = Limiter::<T, 64>::new(sr, 0.9, 1.0, 0.05, 0.0);
         Algorithm::init(&mut l, sr);
         Box::new(LimiterBuiltin(l))
     });
@@ -149,38 +151,23 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
         BasicOscillator, Generator, NoiseGenerator, NoiseType, Waveform,
     };
 
-    ffi.register_block("sine", |p: &[f64], sr: f32, _alloc| {
-        let freq = p[0] as f32;
-        let amp = T::from_f64(p[1]);
-        let mut osc = BasicOscillator::<T>::new(Waveform::Sine, freq, amp);
-        osc.set_phase(T::from_f64(p[2]));
-        Algorithm::init(&mut osc, sr);
-        Box::new(OscBuiltin { osc })
-    });
-    ffi.register_block("saw", |p: &[f64], sr: f32, _alloc| {
-        let freq = p[0] as f32;
-        let amp = T::from_f64(p[1]);
-        let mut osc = BasicOscillator::<T>::new(Waveform::Saw, freq, amp);
-        osc.set_phase(T::from_f64(p[2]));
-        Algorithm::init(&mut osc, sr);
-        Box::new(OscBuiltin { osc })
-    });
-    ffi.register_block("square", |p: &[f64], sr: f32, _alloc| {
-        let freq = p[0] as f32;
-        let amp = T::from_f64(p[1]);
-        let mut osc = BasicOscillator::<T>::new(Waveform::Square, freq, amp);
-        osc.set_phase(T::from_f64(p[2]));
-        Algorithm::init(&mut osc, sr);
-        Box::new(OscBuiltin { osc })
-    });
-    ffi.register_block("triangle", |p: &[f64], sr: f32, _alloc| {
-        let freq = p[0] as f32;
-        let amp = T::from_f64(p[1]);
-        let mut osc = BasicOscillator::<T>::new(Waveform::Triangle, freq, amp);
-        osc.set_phase(T::from_f64(p[2]));
-        Algorithm::init(&mut osc, sr);
-        Box::new(OscBuiltin { osc })
-    });
+    // A factory builds the algorithm in its DEFAULT state; every parameter is
+    // applied later through `set_param`, which is the same path a `?name`
+    // driver takes. Building with the values here would be a second path for
+    // one concept — and it already diverged once (`set_amplitude` clamped, the
+    // constructor did not).
+    for (name, wave) in [
+        ("sine", Waveform::Sine),
+        ("saw", Waveform::Saw),
+        ("square", Waveform::Square),
+        ("triangle", Waveform::Triangle),
+    ] {
+        ffi.register_block(name, move |_p: &[f64], sr: f32, _alloc| {
+            let mut osc = BasicOscillator::<T>::new(wave, 440.0, T::ZERO);
+            Algorithm::init(&mut osc, sr);
+            Box::new(OscBuiltin { osc })
+        });
+    }
     // A noise COLOUR is the identity of the generator, so each is its own name.
     // `NoiseGenerator::new` still takes the colour (and the amplitude), so the
     // colour is a construction argument — but the AMPLITUDE is a parameter, and
@@ -217,41 +204,43 @@ pub fn register_foreign_filters<T: Transcendental + 'static>(
     };
     use rill_core_dsp::filters::{Biquad, FilterParams, FilterType, MoogLadder, OnePole};
 
-    ffi.register_block("onepole", |p: &[f64], sr: f32, _alloc| {
-        let mut inner = OnePole::<T>::new(FilterParams {
-            filter_type: FilterType::LowPass,
-            cutoff: p[0] as f32,
-            q: p[1] as f32,
-            gain_db: 0.0,
+    // Every filter is built in its DEFAULT state; `set_param` applies cutoff,
+    // q and gain. The preset names (`lowpass`/`highpass`) differ only in the
+    // constructor's filter TYPE, which is the built-in's identity.
+    let defaults = FilterParams {
+        filter_type: FilterType::LowPass,
+        cutoff: 1000.0,
+        q: 0.707,
+        gain_db: 0.0,
+    };
+    let (d_cutoff, d_q) = (defaults.cutoff, defaults.q);
+    {
+        let params = defaults.clone();
+        ffi.register_block("onepole", move |_p: &[f64], sr: f32, _alloc| {
+            let mut inner = OnePole::<T>::new(params.clone());
+            Algorithm::init(&mut inner, sr);
+            Box::new(OnePoleBuiltin { inner })
         });
-        Algorithm::init(&mut inner, sr);
-        Box::new(OnePoleBuiltin { inner })
-    });
-    ffi.register_block("moog", |p: &[f64], sr: f32, _alloc| {
-        let mut inner = MoogLadder::<T>::new(p[0] as f32, p[1] as f32);
+    }
+    ffi.register_block("moog", move |_p: &[f64], sr: f32, _alloc| {
+        let mut inner = MoogLadder::<T>::new(d_cutoff, d_q);
         Algorithm::init(&mut inner, sr);
         Box::new(MoogBuiltin { inner })
     });
-    ffi.register_block("lowpass", |p: &[f64], sr: f32, _alloc| {
-        let mut b = Biquad::<T>::new(FilterParams {
-            filter_type: FilterType::LowPass,
-            cutoff: p[0] as f32,
-            q: p[1] as f32,
-            gain_db: 0.0,
+    for (name, ft) in [
+        ("lowpass", FilterType::LowPass),
+        ("highpass", FilterType::HighPass),
+    ] {
+        let params = FilterParams {
+            filter_type: ft,
+            ..defaults.clone()
+        };
+        ffi.register_block(name, move |_p: &[f64], sr: f32, _alloc| {
+            let mut b = Biquad::<T>::new(params.clone());
+            Algorithm::init(&mut b, sr);
+            Box::new(BiquadBuiltin { inner: b })
         });
-        Algorithm::init(&mut b, sr);
-        Box::new(BiquadBuiltin { inner: b })
-    });
-    ffi.register_block("highpass", |p: &[f64], sr: f32, _alloc| {
-        let mut b = Biquad::<T>::new(FilterParams {
-            filter_type: FilterType::HighPass,
-            cutoff: p[0] as f32,
-            q: p[1] as f32,
-            gain_db: 0.0,
-        });
-        Algorithm::init(&mut b, sr);
-        Box::new(BiquadBuiltin { inner: b })
-    });
+    }
     // A filter TYPE is the identity of the filter — `lowpass`/`highpass` already
     // were two names, so the remaining variants are names as well instead of a
     // leading numeric argument.
@@ -294,12 +283,12 @@ pub fn register_foreign_model<T: Transcendental + 'static>(
     use crate::builtins::model::AnalogMoogBuiltin;
     use rill_core_model::wdf::RcPole;
 
-    ffi.register_block("analog_moog", |p: &[f64], sr: f32, _alloc| {
+    ffi.register_block("analog_moog", move |_p: &[f64], sr: f32, _alloc| {
         let pole = RcPole::new(T::ZERO);
         let mut inner = rill_core_model::wdf::MoogLadder::<T>::new(
             pole,
-            T::from_f32(p[0] as f32),
-            T::from_f32(p[1] as f32),
+            T::from_f32(1000.0),
+            T::from_f32(0.707),
             T::from_f32(sr),
         );
         Algorithm::init(&mut inner, sr);
@@ -406,6 +395,11 @@ pub fn register_foreign_eq<T: Transcendental + 'static>(ffi: &mut crate::ffi::Fo
         })
     });
 
+    // `eq_parametric` is the ONE built-in whose parameter is STRUCTURAL: the
+    // band list sizes `EqState`'s coefficient and history vectors
+    // (`coeffs`/`x1`/`x2`/`y1`/`y2`), so it cannot be applied by a setter
+    // after construction. Every other built-in is built in its default state
+    // and configured through `set_param`.
     ffi.register_block("eq_parametric", |p: &[f64], sr: f32, _alloc| {
         let mut bands = Vec::new();
         let mut i = 0usize;
