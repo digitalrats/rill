@@ -5913,7 +5913,8 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
         return None;
     };
     let token = *id;
-    let region_id = token as usize;
+    // The token IS the region id (no stack-depth arithmetic).
+    let region_id = token;
     // The captured operands, borrowed from the env record.
     let args: Vec<crate::arena::ArenaRef> = match world.arena.get(env) {
         Some(Value::Record(fields)) => fields.clone(),
@@ -5937,7 +5938,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let stored = copy_owned(ir, world, init)?;
             let id = world.st_cells.len() as u32;
             world.st_cells.push(Some(StCell::Ref(stored)));
-            let region = world.regions.get_mut(region_id)?;
+            let region = world.region_mut(region_id)?;
             region.cells.push(id);
             alloc_owned(ir, world, Value::Opaque(id))
         }
@@ -6036,7 +6037,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             }
             let id = world.st_cells.len() as u32;
             world.st_cells.push(Some(StCell::Array { bounds, elems }));
-            let region = world.regions.get_mut(region_id)?;
+            let region = world.region_mut(region_id)?;
             region.cells.push(id);
             alloc_owned(ir, world, Value::Opaque(id))
         }
@@ -6161,7 +6162,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             }
             let id = world.st_cells.len() as u32;
             world.st_cells.push(Some(StCell::Array { bounds, elems }));
-            let region = world.regions.get_mut(region_id)?;
+            let region = world.region_mut(region_id)?;
             region.cells.push(id);
             alloc_owned(ir, world, Value::Opaque(id))
         }
@@ -7072,14 +7073,13 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
         Some(Value::Record(fields)) => fields.first().copied(),
         _ => None,
     };
-    let region_id = world.regions.len() as u32;
-    let cell_base = world.st_cells.len();
-    let builtin_base = world.builtins.len();
-    world.regions.push(crate::program::RegionState {
-        cells: Vec::new(),
-        cell_base,
-        builtin_base,
-    });
+    // A region id is a HANDLE, not a stack depth: two live regions must not
+    // share one. `next_region` only ever grows, so a released id is never
+    // reused by a later region (a stale token would alias it).
+    let region_id = world.next_region;
+    world.next_region += 1;
+    world.region_ids.push(region_id);
+    world.regions.push(crate::program::RegionState::default());
     let result = match un_st {
         Some(un_st) => {
             // Allocate the region token only once there is computation to run;
@@ -7161,25 +7161,28 @@ fn freeze_starray<T: Transcendental, const BUF: usize>(
 /// outer cell is lost. The caller supplies the region's result; this only
 /// unwinds.
 fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut WorldState<T, BUF>) {
-    if let Some(region) = world.regions.pop() {
-        for id in region.cells {
-            if let Some(slot) = world.st_cells.get_mut(id as usize) {
-                if let Some(cell) = slot.take() {
-                    release_st_cell(ir, world, cell);
-                }
+    let Some(region) = world.regions.pop() else {
+        return;
+    };
+    world.region_ids.pop();
+    // Release exactly what THIS region created, by id. No base mark and no
+    // truncation: a region need not be the innermost one, so two live regions
+    // release independently.
+    for id in region.cells {
+        if let Some(slot) = world.st_cells.get_mut(id as usize) {
+            if let Some(cell) = slot.take() {
+                release_st_cell(ir, world, cell);
             }
         }
-        world.st_cells.truncate(region.cell_base);
-        // Instances created in this region are site-local. Any handle that
-        // ESCAPED kept its algorithm alive through the shared count, so the
-        // slot here is either already `None` or still referenced — and a still
-        // referenced one must not be truncated. Only slots that are FREE are
-        // removed, and truncation stops at the first live one to keep indices
-        // of outer instances stable.
-        while world.builtins.len() > region.builtin_base
-            && world.builtins.last().map(|s| s.is_none()).unwrap_or(false)
-        {
-            world.builtins.pop();
+    }
+    for id in region.builtins {
+        let Some(slot) = world.builtins.get_mut(id as usize) else {
+            continue;
+        };
+        // An instance whose handle escaped stays alive; the count decides.
+        let free = slot.as_ref().map(|i| i.refs.handles() == 0).unwrap_or(true);
+        if free {
+            *slot = None;
         }
     }
 }

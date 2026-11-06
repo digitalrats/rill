@@ -308,6 +308,11 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// token threaded through the region's `ST` computation is
     /// `Value::Opaque(region id)`.
     pub(crate) regions: Vec<RegionState>,
+    /// The id of each open region, parallel to [`Self::regions`].
+    pub(crate) region_ids: Vec<u32>,
+    /// The next region id to hand out. Only grows, so a released region's id is
+    /// never reused and a stale token cannot alias a later region.
+    pub(crate) next_region: u32,
     /// The ST cell table. An `STRef`/`STArray` handle is a `Value::Opaque`
     /// whose payload is an index into this table; a region owns the ids it
     /// allocated and releases them on exit, so the table is truncated back
@@ -385,6 +390,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             main: None,
             value_error: None,
             regions: Vec::new(),
+            region_ids: Vec::new(),
+            next_region: 0,
             st_cells: Vec::new(),
             dicts: Vec::new(),
             dict_descs: Vec::new(),
@@ -475,6 +482,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.frag_cells_base = 0;
         self.drops_scratch = Vec::with_capacity(max_drops(ir));
         self.regions.clear();
+        self.region_ids.clear();
+        self.next_region = 0;
         self.st_cells.clear();
         self.block_state = vec![FixedBuffer::new(); ir.state.block_state_slots];
         self.block_state_next = vec![FixedBuffer::new(); ir.state.block_state_slots];
@@ -775,25 +784,23 @@ pub(crate) struct BuiltinInst<T: Transcendental> {
     pub(crate) refs: crate::arena::BuiltinRefCount,
 }
 
-/// One running `runST` region: the STRef/STArray cells it allocated.
+/// One running `runST` region: everything it allocated.
+///
+/// The region OWNS what it created, by id. Release therefore visits exactly
+/// those ids instead of truncating a shared table to a mark — so a region does
+/// not have to be the innermost one for its state to be freed. That is what lets
+/// two regions be live at once (the shape a thread per region needs); with a
+/// base-mark truncation, release was LIFO by construction.
 #[derive(Debug, Default)]
 pub(crate) struct RegionState {
-    /// Global cell-table ids allocated in this region, in allocation order.
-    /// The cells themselves live in `WorldState::st_cells`
-    /// (`STRef`/`STArray` handles are plain global ids); the region releases
-    /// them on exit.
+    /// Ids of the `STRef`/`STArray` cells this region allocated.
     pub(crate) cells: Vec<u32>,
-    /// `st_cells.len()` when the region was entered. Cells are always appended,
-    /// and regions nest LIFO, so the table truncates back to this mark on exit.
-    pub(crate) cell_base: usize,
-    /// `builtins.len()` when the region was entered.
+    /// Ids of the built-in instances this region created.
     ///
-    /// A built-in instance created INSIDE the region is site-local: on exit its
-    /// slot is truncated back to this mark. That is safe only because an
-    /// instance's life is its handle count — a handle that escaped the region
-    /// keeps the algorithm alive through the shared count, and truncation only
-    /// removes the (already `None`) slots of instances nothing refers to.
-    pub(crate) builtin_base: usize,
+    /// An instance whose handle ESCAPED the region stays alive: the entry is
+    /// promoted (left in the table) because its handle count is non-zero. Only
+    /// unreferenced instances are freed, so promotion needs no special case.
+    pub(crate) builtins: Vec<u32>,
 }
 
 /// One ST cell: the mutable state behind an opaque region handle.
@@ -859,12 +866,39 @@ fn build_builtin<T: Transcendental>(
 }
 
 impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
+    /// `(next_region, open_regions)` — diagnostics for the per-region tests.
+    ///
+    /// `next_region` only grows, so a released region's id is never handed out
+    /// again; `open_regions` must be 0 after a run.
+    pub fn region_counters(&self) -> (u32, usize) {
+        (self.next_region, self.regions.len())
+    }
+
+    /// The region with this id, if it is still open.
+    ///
+    /// Lookup is by ID, not by stack depth: two regions may be live at once, so
+    /// "the innermost" is not the answer to "the region holding this token".
+    pub(crate) fn region_mut(&mut self, id: u32) -> Option<&mut RegionState> {
+        // Regions are few and shallow; a linear scan keeps the order readable
+        // and avoids a second index to keep in step.
+        self.region_ids
+            .iter()
+            .position(|&r| r == id)
+            .and_then(|i| self.regions.get_mut(i))
+    }
+
     /// Create the built-in described by `recipe` and return its table index.
     ///
     /// This is the ONE place an algorithm comes into existence. It runs when
     /// the program reaches the creation instruction, so a site the program never
     /// executes builds nothing. A re-seat clears the table, so repeated runs
     /// start from fresh instances (that is what keeps runs independent).
+    /// Create the built-in and record it in the OPEN REGION that created it.
+    ///
+    /// A region owns what it created by id, so its exit frees exactly that — no
+    /// base mark, no truncation, so a region need not be the innermost one. An
+    /// instance created outside any region is owned by the world and lives until
+    /// its last handle dies.
     pub(crate) fn create_builtin(&mut self, recipe: &BuiltinSpec) -> Result<u32, CompileError> {
         let sample_rate = self.params.sample_rate;
         let algo = build_builtin(
@@ -878,6 +912,9 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             algo,
             refs: crate::arena::BuiltinRefCount::fresh(),
         }));
+        if let Some(region) = self.regions.last_mut() {
+            region.builtins.push(id);
+        }
         Ok(id)
     }
 
