@@ -120,6 +120,13 @@ struct Parser<'a> {
     /// NEXT declaration's head, so the type parser stops at a line indented less
     /// than the declaration that owns the signature (Haskell layout).
     type_layout_col: Option<usize>,
+    /// How many bracket groups (`(`/`[`/`{`) enclose the cursor.
+    ///
+    /// Inside a group a line break is WHITESPACE (Haskell 2010 §3 governs
+    /// layout STRUCTURES, not bracketed expressions), so a juxtaposed argument
+    /// may start on the next line. Outside one, a break ends the expression: a
+    /// `do` statement must not swallow the next statement.
+    group_depth: usize,
 }
 
 /// Binding powers. Higher = binds tighter. Returns (op, left_bp, right_bp).
@@ -373,11 +380,35 @@ fn is_attached_bang(toks: &[Token], pos: usize) -> bool {
 /// ONLY when it begins a negative literal (`-1.0`); a standalone `-` is infix
 /// subtraction and must reach the operator loop instead of being consumed as a
 /// juxtaposed argument.
-fn is_juxtaposition_arg_start(toks: &[Token], pos: usize) -> bool {
-    if matches!(toks[pos].tok, Tok::Minus) {
-        return peek_is_negative_literal(toks, pos);
+fn is_juxtaposition_arg_start(toks: &[Token], pos: usize, in_group: bool) -> bool {
+    // A `Newline` may precede the argument. Haskell 2010 §3 makes the offside
+    // rule govern LAYOUT STRUCTURES (`do`/`where`/`let`/`of`); inside a bracket
+    // group a line break is whitespace, so
+    //
+    //     atomically (orElse
+    //            (return 3.0)
+    //            (return 7.0))
+    //
+    // is ONE application of three arguments — GHC 9.10.3 accepts it (measured).
+    // Looking at the raw token stopped the argument loop at the break, so rill
+    // rejected every multi-line application with "expected RParen, found …".
+    //
+    // The `Newline` tokens reach this predicate only inside a bracket group:
+    // `peek`/`bump` already skip them elsewhere, and the layout paths test
+    // `at_line_start` before calling here.
+    let mut i = pos;
+    if in_group {
+        while i < toks.len() && toks[i].tok == Tok::Newline {
+            i += 1;
+        }
     }
-    is_atom_start(&toks[pos].tok)
+    let Some(t) = toks.get(i) else {
+        return false;
+    };
+    if matches!(t.tok, Tok::Minus) {
+        return peek_is_negative_literal(toks, i);
+    }
+    is_atom_start(&t.tok)
 }
 
 /// Check if a token can begin a (sub)pattern.
@@ -484,6 +515,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             section_stop: None,
             type_layout_col: None,
+            group_depth: 0,
         }
     }
     fn peek(&self) -> &Token {
@@ -509,6 +541,15 @@ impl<'a> Parser<'a> {
         }
         let t = self.toks[i.min(self.toks.len() - 1)].clone();
         self.pos = (i + 1).min(self.toks.len() - 1);
+        // Track bracket nesting so a line break INSIDE a group is whitespace
+        // while one at statement level still ends the statement.
+        match t.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => self.group_depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                self.group_depth = self.group_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
         t
     }
     fn eat(&mut self, want: &Tok) -> Result<Token, CompileError> {
@@ -657,9 +698,9 @@ impl<'a> Parser<'a> {
             body: Box::new(body),
             span,
         };
-        if !arg_list && is_juxtaposition_arg_start(self.toks, self.pos) {
+        if !arg_list && is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
             let mut args = Vec::new();
-            while is_juxtaposition_arg_start(self.toks, self.pos) {
+            while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                 args.push(self.parse_atom(true)?);
             }
             let span = self.span_from(start);
@@ -2125,12 +2166,13 @@ impl<'a> Parser<'a> {
                 self.bump();
                 if self.peek().tok == Tok::Dot {
                     let proj = self.parse_field(Expr::Ref(name, t.span), start)?;
-                    if is_juxtaposition_arg_start(self.toks, self.pos) {
+                    if is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                         // `k.unKleisli p.first` — apply a field projection as
                         // the callee (field access binds tighter than
                         // application).
                         let mut args = Vec::new();
-                        while is_juxtaposition_arg_start(self.toks, self.pos) {
+                        while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0)
+                        {
                             args.push(self.parse_atom(true)?);
                         }
                         let span = self.span_from(start);
@@ -2142,9 +2184,9 @@ impl<'a> Parser<'a> {
                     } else {
                         Ok(proj)
                     }
-                } else if is_juxtaposition_arg_start(self.toks, self.pos) {
+                } else if is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                     let mut args = Vec::new();
-                    while is_juxtaposition_arg_start(self.toks, self.pos) {
+                    while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                         args.push(self.parse_atom(true)?);
                     }
                     // `Expr::Apply` carries at least one argument by contract (see
@@ -2461,9 +2503,12 @@ impl<'a> Parser<'a> {
                     // `(++) xs ys` applies the operator value, exactly like
                     // `(+) 1.0 2.0`. As an argument (`f (++)`), the callee is
                     // the whole atom.
-                    if !arg_list && is_juxtaposition_arg_start(self.toks, self.pos) {
+                    if !arg_list
+                        && is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0)
+                    {
                         let mut args = Vec::new();
-                        while is_juxtaposition_arg_start(self.toks, self.pos) {
+                        while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0)
+                        {
                             args.push(self.parse_atom(true)?);
                         }
                         let span = self.span_from(start);
@@ -2515,10 +2560,12 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::RParen)?;
                 if self.peek().tok == Tok::Dot {
                     self.parse_field(inner, start)
-                } else if !arg_list && is_juxtaposition_arg_start(self.toks, self.pos) {
+                } else if !arg_list
+                    && is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0)
+                {
                     // `(expr) arg1 arg2` — apply a parenthesized expression.
                     let mut args = Vec::new();
-                    while is_juxtaposition_arg_start(self.toks, self.pos) {
+                    while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                         args.push(self.parse_atom(true)?);
                     }
                     let span = self.span_from(start);
