@@ -1,8 +1,8 @@
 //! Flat, register-machine intermediate representation.
 //!
 //! The IR computes the program's single output sample from its input sample(s)
-//! using a scratch register file (`Vec<f64>`, cleared per sample) plus a
-//! persistent state vector for feedback, `@` delays, and built-in calls.
+//! using a scratch register file (cleared per run) plus `@` delay lines and
+//! built-in instances, which are the only state that survives a run.
 //! Instructions are in evaluation order; each writes exactly one register (SSA-like).
 //!
 //! The interpreter executes this per sample. The future Cranelift backend
@@ -895,20 +895,6 @@ pub enum ValueInstr {
         /// Value register to drop.
         src: usize,
     },
-    /// Read a per-tick value-state slot (for `~` / `@` on values).
-    ValueStateRead {
-        /// Destination value register.
-        dst: usize,
-        /// State slot.
-        slot: usize,
-    },
-    /// Write a per-tick value-state slot.
-    ValueStateWrite {
-        /// State slot.
-        slot: usize,
-        /// Value register.
-        src: usize,
-    },
     /// Dispatch on a sum constructor: yields the payload refs for the matched arm.
     ValueMatch {
         /// Destination value registers for the selected arm's payload.
@@ -921,24 +907,13 @@ pub enum ValueInstr {
     /// Read a named parameter slot as a Double value.
     ///
     /// The IR index selects a NAME in [`Ir::params`]; the run-time store is the
-    /// world's name-addressed [`rill_core::Params`]. `"sample_rate"` reads
-    /// [`Params::sample_rate`](rill_core::Params::sample_rate) (the field), so
-    /// `?sample_rate` never lives in the named map.
+    /// world's name-addressed [`rill_core::Params`] map. `?sample_rate` is an
+    /// ordinary entry there, like every other parameter.
     ValueReadParam {
         /// Destination value register.
         dst: usize,
         /// Index into [`Ir::params`].
         idx: usize,
-    },
-    /// Read the world's sample rate as a Double value.
-    ///
-    /// Executes to `Value::Double(world.params.sample_rate as f64)`. The
-    /// `smooth` operator uses it to compute its one-pole coefficient at run
-    /// time (the compiler never sees a sample rate); user-level `?sample_rate`
-    /// resolves to the same field through [`ValueInstr::ValueReadParam`].
-    ValueReadSampleRate {
-        /// Destination value register.
-        dst: usize,
     },
     /// The unit value `()` (`Value::Void`).
     ValueConstVoid {
@@ -1080,13 +1055,6 @@ pub enum ValueInstr {
         /// Constant value to fill the whole buffer with.
         value: f64,
     },
-    /// Read the previous tick's block-state slot into the destination buffer.
-    ValueBufferStateRead {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// State slot to read.
-        slot: usize,
-    },
     /// Unary op in place on the destination buffer.
     ValueBufferUn {
         /// Destination value register (holds `Value::Buffer(dst)`).
@@ -1119,14 +1087,6 @@ pub enum ValueInstr {
         /// Destination value register (holds `Value::Buffer(dst)`).
         dst: usize,
         /// Source scalar value register (Double).
-        src: usize,
-    },
-    /// Schedule a write of `src` buffer into a block-state slot (applied at
-    /// tick end via the double-buffer swap).
-    ValueBufferStateWrite {
-        /// State slot to write.
-        slot: usize,
-        /// Source value register (holds `Value::Buffer(src)`).
         src: usize,
     },
     /// Call a whole-buffer built-in: `srcs` operand registers → ONE result in
@@ -1164,6 +1124,22 @@ pub enum ValueInstr {
         /// Index into [`Ir::params`].
         idx: usize,
     },
+    /// One-pole scan across a block: `y[0] = a·x[0]`,
+    /// `y[i] = y[i-1] + a·(x[i] - y[i-1])`.
+    ///
+    /// The accumulator is THIS instruction's loop variable. It starts at zero,
+    /// folds sample by sample, and is forgotten on return — so a run depends
+    /// only on its input. The previous shape kept the accumulator in
+    /// `WorldState` and swapped it between runs, which made `smooth` depend on
+    /// how many times the program had been run.
+    ValueBufferScan {
+        /// Destination value register (holds `Value::Buffer(dst)`).
+        dst: usize,
+        /// Source buffer register (holds `Value::Buffer(src)`).
+        src: usize,
+        /// Buffer register holding the coefficient `a` (0..=1).
+        coef: usize,
+    },
 }
 
 /// Layout for value-track persistent storage.
@@ -1174,8 +1150,6 @@ pub struct ValueLayout {
     /// Ref-slot budget of the pre-allocated payload buffer pool (collection and
     /// record element buffers served by `Arena::take_buf`).
     pub buffer_budget: usize,
-    /// Number of per-tick value-state slots (feedback/delay of values).
-    pub value_state_slots: usize,
 }
 
 /// A compiled function body: a fragment of the value track.
@@ -1216,8 +1190,10 @@ pub struct ValueFunc {
 /// Layout describing pre-allocated persistent storage.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StateLayout {
-    /// Number of block-level feedback state slots.
-    pub block_state_slots: usize,
+    /// Reserved. Block-feedback slots are gone: `smooth` is now a single
+    /// `ValueBufferScan` whose accumulator lives in the instruction's own loop,
+    /// so the run no longer keeps per-site state between executions.
+    pub _reserved: (),
 }
 
 /// A built-in CONSTRUCTION RECIPE, not a live instance.
@@ -1421,7 +1397,7 @@ mod value_ir_tests {
     fn value_layout_is_defaultable() {
         let l = ValueLayout::default();
         assert_eq!(l.capacity, 0);
-        assert_eq!(l.value_state_slots, 0);
+        assert_eq!(l.buffer_budget, 0);
     }
 
     #[test]

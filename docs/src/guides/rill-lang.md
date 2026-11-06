@@ -735,21 +735,26 @@ and mixer gains:
 main = _ : lowpass param("cutoff", 1000.0, 20.0, 20000.0) 0.7;
 ```
 
-### `smooth(x, ms)` — zipper-free smoothing
+### `smooth(x, ms, rate)` — zipper-free smoothing
 
 When a parameter changes abruptly at a block boundary, the step creates an
-audible "zipper" click. `smooth(x, ms)` is a native one-pole low-pass (one per
-call site) that slides its input value toward its output with the specified time
-constant:
+audible "zipper" click. `smooth(x, ms, rate)` is a native one-pole low-pass (one
+per call site) that slides its input value toward its output with the specified
+time constant:
 
 ```haskell
-main = _ * smooth(param("gain", 0.5, 0.0, 1.0), 10.0);
+main = _ * smooth(param("gain", 0.5, 0.0, 1.0), 10.0, 48000.0);
 ```
 
-Here `gain` is ramped with a 10 ms time constant — the output sample moves
-smoothly even when the control thread snaps the parameter from 0 to 1.
-`smooth` bakes the sample rate at compile time; if the sample rate changes,
-the program must be recompiled for the time constant to match.
+Here `gain` is ramped with a 10 ms time constant at 48 kHz — the output sample
+moves smoothly even when the control thread snaps the parameter from 0 to 1.
+
+The sample rate is an ordinary third argument, not ambient state: the time
+constant is meaningless without one, so the caller writes it. Pass whatever rate
+the host runs at; the coefficient is computed from it at run time, so there is
+nothing to recompile when the rate changes. This is currying sugar over
+`smooth :: Buffer -> Double -> Double -> Buffer`, so `smooth x 10.0` is a
+partially applied function, exactly as `add 1` is.
 
 ### Setting parameters from Rust
 
@@ -1009,7 +1014,7 @@ control thread when its `source` parameter changes.
 | `_ * param("g", 0.5)` | ~61 ns |
 | `_ @ 4` | ~1.6 µs |
 | `+ ~ (_ * 0.5)` | ~3.4 µs |
-| `_ * smooth(param("g", 0.5), 10.0)` | ~4.5 µs |
+| `_ * smooth(param("g", 0.5), 10.0, 48000.0)` | ~4.5 µs |
 
 ### Built-ins (via `rill-adrift`)
 

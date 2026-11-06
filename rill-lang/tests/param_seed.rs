@@ -1,16 +1,16 @@
 //! Task 3: the world's parameter store is addressed **by name**.
 //!
-//! `world.params` is a [`rill_core::Params`]: `?sample_rate` IS the
-//! `Params::sample_rate` field (never a map entry, never seeded), every other
-//! `?name` lives in `Params::parameters`. Seating a world seeds the declared
-//! parameter **defaults** only where the caller has not already supplied a
-//! value, so a pre-seeded world survives the seat (initial-state injection).
+//! `world.params` is a [`rill_core::Params`] and every declared `?name` lives in
+//! `Params::parameters`. Seating a world seeds the declared parameter
+//! **defaults** only where the caller has not already supplied a value, so a
+//! pre-seeded world survives the seat (initial-state injection).
 //!
-//! `smooth` reads the world's sample rate at run time, so the coefficient is
-//! no longer baked into the IR: the parity test pins the runtime coefficient
-//! against the formula the compiler used to bake (`a = 1 - exp(-1/(τ·sr))`,
-//! computed in f64), and the zero-rate case must degenerate to identity
-//! (no NaN, no infinities).
+//! `smooth` takes its time constant AND its rate as ARGUMENTS
+//! (`smooth x ms sr`), so the coefficient is neither baked into the IR nor read
+//! from ambient world state: the parity test pins the emitted sequence against
+//! the formula (`a = 1 - exp(-1/max((ms/1000)·sr, 0))`), and a non-positive rate
+//! must degenerate to identity (no NaN, no infinities). The rate is a plain
+//! number at the call site — these tests never read it from world state.
 //!
 //! The IR is built through the public pipeline stages (`lexer` → `parser` →
 //! `types::infer` → `reduce` → `lower`) because the crate-private
@@ -27,7 +27,7 @@ use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 use rill_lang::program::WorldConfig;
 use rill_lang::register;
-use rill_lang::Ir;
+use rill_lang::{compile_eval, test_eval, Ir};
 
 /// Block size used by every test (matches the crate default).
 const BUF: usize = 256;
@@ -60,8 +60,15 @@ fn seated_world(src: &str, sample_rate: f32) -> WorldState<f32, BUF> {
 fn eval_block(expr: &str, sample_rate: f32) -> WorldState<f32, BUF> {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    eval_at("", expr, ffi, sample_rate)
-        .unwrap_or_else(|e| panic!("`{expr}` must compile and run: {e}"))
+    let ir = compile_eval::<f32, BUF>("", expr, Mode::Strict)
+        .unwrap_or_else(|e| panic!("`{expr}` must compile: {e}"));
+    let mut world = WorldState::<f32, BUF>::new(WorldConfig {
+        ffi: Some(ffi),
+        params: rill_core::Params::new(sample_rate),
+        ..Default::default()
+    });
+    test_eval(&ir, &mut world).unwrap_or_else(|e| panic!("`{expr}` must run: {e}"));
+    world
 }
 
 /// Copy the run's whole-buffer result (a `Value::Buffer`) out of the world.
@@ -148,58 +155,11 @@ fn a_declared_param_without_a_preseed_takes_its_default() {
 }
 
 // ---------------------------------------------------------------------------
-// `?sample_rate` is the world's `Params::sample_rate` field
+// A declared parameter is seeded from its default, absent-only
 // ---------------------------------------------------------------------------
 
-#[test]
-fn sample_rate_is_the_world_field_and_never_a_map_entry() {
-    let world = seated_world("main = ?sample_rate", 44_100.0);
-
-    assert_eq!(
-        world.params.sample_rate, 44_100.0,
-        "the seat seeds the sample-rate field"
-    );
-    assert_eq!(
-        world.param("sample_rate"),
-        Some(ParamValue::Float(44_100.0))
-    );
-    assert!(
-        !world.params.parameters.contains_key("sample_rate"),
-        "`sample_rate` is owned by the field, never by the named map"
-    );
-}
-
-#[test]
-fn a_run_reads_sample_rate_from_the_world_field() {
-    let prog = eval_at("", "?sample_rate", ForeignRegistry::new(), 48_000.0).expect("eval");
-
-    let r = prog.result().expect("the run must produce a result");
-    assert_eq!(
-        prog.arena().get(r),
-        Some(&Value::Double(48_000.0)),
-        "`?sample_rate` must read the world's field value"
-    );
-}
-
-#[test]
-fn set_param_sample_rate_writes_the_field() {
-    let mut world = seated_world("main = ?sample_rate", 44_100.0);
-
-    world.set_param("sample_rate", ParamValue::Float(96_000.0));
-
-    assert_eq!(world.params.sample_rate, 96_000.0);
-    assert_eq!(
-        world.param("sample_rate"),
-        Some(ParamValue::Float(96_000.0))
-    );
-    assert!(
-        !world.params.parameters.contains_key("sample_rate"),
-        "writing the rate must not create a named map entry"
-    );
-}
-
 // ---------------------------------------------------------------------------
-// `smooth` computes its coefficient from the world rate at run time
+// `smooth` takes its rate as an ARGUMENT and computes the coefficient at run time
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -208,31 +168,43 @@ fn smooth_matches_the_old_baked_coefficient_at_48k() {
     // input is a known fixed waveform.
     let input = block_of(&eval_block("square 0.0 1.0 0.0", 48_000.0));
     assert_eq!(input[0], 1.0, "the seeded square is a constant +1.0 block");
-    let got = block_of(&eval_block("smooth (square 0.0 1.0 0.0) 5.0", 48_000.0));
+    let got = block_of(&eval_block(
+        "smooth (square 0.0 1.0 0.0) 5.0 48000.0",
+        48_000.0,
+    ));
 
-    // The block-feedback slot starts at zero and is only swapped in at tick
-    // end, so one run evaluates exactly `y = 0 + a*(x - 0)` per sample: the
-    // coefficient `a` applied to the block. Replay it with the runtime
-    // coefficient (same operation order) and require exact sample equality.
+    // `smooth` is a ONE-POLE filter along the block: the accumulator starts at
+    // zero and carries from sample to sample, so
+    //
+    //     y[0] = a·x[0]
+    //     y[i] = y[i-1] + a·(x[i] - y[i-1])
+    //
+    // The accumulator lives in the instruction's loop — NOT in the world — so the
+    // run is idempotent. Replay the recurrence with the runtime coefficient (same
+    // operation order) and require exact sample equality.
     let a = runtime_coefficient(5.0, 48_000.0);
+    let mut prev = 0.0f32;
     for (i, &x) in input.iter().enumerate() {
-        let y = 0.0f32 + a * (x - 0.0f32);
+        prev = prev + a * (x - prev);
         assert_eq!(
-            got[i], y,
-            "sample {i}: the runtime coefficient path must apply \
-             `a = 1 - exp(-1/(τ·sr))` to the block (x = {x})"
+            got[i], prev,
+            "sample {i}: `smooth` must apply `y = prev + a·(x - prev)` carrying \
+             `prev` ACROSS the block (x = {x})"
         );
     }
 
-    // Parity with the OLD bake: the compiler used to evaluate the coefficient
-    // in f64 at build time and broadcast it. The two agree to within a couple
-    // of f32 ULPs (`a ≈ 4.16e-3`): the runtime path computes the same formula
-    // at the scalar type's precision.
+    // The first sample therefore sees a zero accumulator: it is the coefficient
+    // applied once, and every later sample continues from it. The constant input
+    // makes that growth visible: sample 1 is very nearly twice sample 0.
     let baked = (1.0 - (-1.0f64 / ((5.0f64 / 1000.0) * 48_000.0)).exp()) as f32;
     let measured = got[0] / input[0];
     assert!(
         (measured - baked).abs() < 1e-6,
-        "runtime coefficient {measured:e} must match the old baked {baked:e}"
+        "runtime coefficient {measured:e} must match {baked:e}"
+    );
+    assert!(
+        got[1] > got[0],
+        "a CONSTANT input must climb from a zero accumulator: {got:?}"
     );
     assert!(got.iter().all(|v| v.is_finite()));
 }
@@ -244,7 +216,7 @@ fn smooth_with_a_zero_sample_rate_is_identity() {
     // (A zero-rate square oscillator still yields a finite block, so the
     // comparison pins the OPERATOR's behavior, not the generator's.)
     let input = block_of(&eval_block("square 0.0 1.0 0.0", 0.0));
-    let got = block_of(&eval_block("smooth (square 0.0 1.0 0.0) 5.0", 0.0));
+    let got = block_of(&eval_block("smooth (square 0.0 1.0 0.0) 5.0 0.0", 0.0));
 
     assert!(got.iter().all(|v| v.is_finite()), "no NaN/inf may escape");
     assert_eq!(
@@ -261,7 +233,10 @@ fn smooth_with_a_negative_sample_rate_is_identity() {
     // would emit non-finite output. The guard is clamped in the emitted
     // sequence: `max((ms/1000)·sr, 0)`, which degenerates both cases to `a = 1`.
     let input = block_of(&eval_block("square 0.0 1.0 0.0", -48_000.0));
-    let got = block_of(&eval_block("smooth (square 0.0 1.0 0.0) 5.0", -48_000.0));
+    let got = block_of(&eval_block(
+        "smooth (square 0.0 1.0 0.0) 5.0 -48000.0",
+        -48_000.0,
+    ));
 
     assert!(got.iter().all(|v| v.is_finite()), "no NaN/inf may escape");
     assert_eq!(

@@ -45,16 +45,6 @@ pub fn eval_ffi(
     eval_mode::<256>(decls, expr, ffi, Mode::Strict)
 }
 
-/// Like [`eval`], seeded at the caller's sample rate.
-pub fn eval_at(
-    decls: &str,
-    expr: &str,
-    ffi: ForeignRegistry<f32>,
-    sample_rate: f32,
-) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode_at::<256>(decls, expr, ffi, Mode::Strict, sample_rate)
-}
-
 /// Like [`eval_ffi`], under an explicit evaluation mode and block size.
 pub fn eval_mode<const BUF: usize>(
     decls: &str,
@@ -62,22 +52,10 @@ pub fn eval_mode<const BUF: usize>(
     ffi: ForeignRegistry<f32>,
     mode: Mode,
 ) -> Result<WorldState<f32, BUF>, CompileError> {
-    eval_mode_at::<BUF>(decls, expr, ffi, mode, RATE)
-}
-
-/// The common core: compile the value entry, seat a world for it with `ffi` and
-/// `sample_rate` as its initial state, and run it once.
-fn eval_mode_at<const BUF: usize>(
-    decls: &str,
-    expr: &str,
-    ffi: ForeignRegistry<f32>,
-    mode: Mode,
-    sample_rate: f32,
-) -> Result<WorldState<f32, BUF>, CompileError> {
     let ir = compile_eval::<f32, BUF>(decls, expr, mode)?;
     let mut world = WorldState::<f32, BUF>::new(WorldConfig {
         ffi: Some(ffi),
-        params: rill_core::Params::new(sample_rate),
+        params: rill_core::Params::new(RATE),
         ..Default::default()
     });
     test_eval(&ir, &mut world)?;

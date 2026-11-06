@@ -7480,8 +7480,13 @@ fn instantiate_builtin_sig_vty_inner(
                 targs.push(instantiate_builtin_sig_vty_inner(ctx, &a, vars)?);
             }
             // One representation: a declared type and a builtin constructor
-            // both build the one `Con` application.
-            Ok(ValueTy::Con(head, targs))
+            // both build the one `Con` application — through the ONE converter,
+            // so a BUFFER constructor (`FixedBuffer Double`) becomes
+            // [`ValueTy::Buffer`] here exactly as it does in a source
+            // signature. Building `Con("FixedBuffer", …)` by hand made a
+            // builtin signature spell the buffer type differently from every
+            // other signature, and the two shapes refused to unify.
+            Ok(ctx.env.ctor_application(&head, targs))
         }
         TypeExpr::TFunc(args, ret) => {
             let mut targs = Vec::with_capacity(args.len());
@@ -8509,33 +8514,6 @@ fn infer_apply_impl_inner(
         }
         let s = ctx.fresh_vty();
         return Ok(ArrowTy::uniform(2, 1, s));
-    }
-    if name == "smooth" {
-        if args.len() != 2 {
-            return Err(CompileError::Type {
-                msg: format!("smooth expects 2 arguments, got {}", args.len()),
-                span,
-            });
-        }
-        let sig_ty = infer_expr(ctx, &args[0])?;
-        if sig_ty.arity_out() == 0 {
-            return Err(CompileError::Type {
-                msg: "smooth signal argument has no outputs".into(),
-                span: args[0].span(),
-            });
-        }
-        let st = infer_expr(ctx, &args[1])?;
-        if st.arity_in() != 0 || st.arity_out() != 1 {
-            return Err(CompileError::Type {
-                msg: "smooth time must be a constant".into(),
-                span: args[1].span(),
-            });
-        }
-        return Ok(ArrowTy::uniform(
-            sig_ty.arity_in(),
-            sig_ty.arity_out(),
-            ctx.env.buffer_vty(),
-        ));
     }
     if name == "param" {
         return infer_param(args, span);

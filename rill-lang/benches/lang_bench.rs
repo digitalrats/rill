@@ -47,7 +47,7 @@ fn bench_runtime(c: &mut Criterion) {
         ("delay", "main = _ @ 4"),
         ("split_merge", "main = _ <: (_ , _ * 0.5) :> +"),
         ("param", "main g = _ * g"),
-        ("smooth", "main g = smooth g 10.0"),
+        ("smooth", "main g = smooth g 10.0 44100.0"),
     ];
     let mut group = c.benchmark_group("runtime");
     group.throughput(criterion::Throughput::Elements(BLOCK as u64));

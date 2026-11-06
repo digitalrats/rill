@@ -459,9 +459,9 @@ fn foreign_fn_not_registered_is_compile_error() {
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
-    let err = match eval_at(src, "main", ffi, 44_100.0) {
+    let err = match eval_ffi(src, "main", ffi).map(|_| ()) {
         Err(e) => e,
-        Ok(_) => panic!("expected an error for an unregistered foreign builtin"),
+        Ok(()) => panic!("expected an error for an unregistered foreign builtin"),
     };
     assert!(
         err.to_string().contains("not registered"),

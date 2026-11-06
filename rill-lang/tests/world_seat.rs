@@ -41,11 +41,6 @@ fn seat_sizes_structural_tables_from_the_ir() {
         ir.num_value_regs + ir.max_call_regs,
         "the register store is the program's registers plus the call scratch"
     );
-    assert_eq!(
-        world.block_state_len(),
-        ir.state.block_state_slots,
-        "one block-feedback slot per IR block-state slot"
-    );
     // A buffer page is taken by the CONSTRUCTOR that builds a buffer, not at
     // seat: carving one page per REGISTER (`num_buffers == next_value_reg`) was
     // the defect that gave `1.0 + 2.0` thirteen pages. Seating therefore owns

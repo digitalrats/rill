@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 
 use crate::builtin::{Builtin, BuiltinFactoryKind};
-use rill_core::buffer::FixedBuffer;
 use rill_core::math::Transcendental;
 use rill_core::memory::PagePool;
 use rill_core::traits::{Algorithm, ParamValue, ProcessError};
@@ -24,13 +23,6 @@ use crate::ir::{BuiltinSpec, Ir, ParamDef, ValueBlock};
 ///
 /// Used for stack scratch storage in the interpreter's foreign-block path.
 pub(crate) const MAX_BUILTIN_CHANNELS: usize = 8;
-
-/// The reserved parameter name behind the `?sample_rate` read.
-///
-/// It is **not** a named entry of [`rill_core::Params::parameters`]: the
-/// dedicated [`rill_core::Params::sample_rate`] field owns the value, so a seat
-/// never seeds the name and a write goes to the field.
-pub(crate) const SAMPLE_RATE_PARAM: &str = "sample_rate";
 
 /// Tag distinguishing a stream handle from an `ST` region/cell handle in the
 /// shared `Value::Opaque(u32)` payload space. Stream handles occupy the high
@@ -166,10 +158,9 @@ impl StreamHandle {
 /// The config carries **policy and external wiring only — no storage sizes**.
 /// Every structural size is read from the compiled [`Ir`] at
 /// [`seat`](WorldState::seat) time (the register store from
-/// `ir.num_value_regs + ir.max_call_regs`, block state from
-/// `ir.state.block_state_slots`, the buffer table from `ir.num_buffers`, the
-/// arena from `ir.value_state.capacity`), so a world can never be sized by a
-/// guess that disagrees with the program it runs.
+/// `ir.num_value_regs + ir.max_call_regs`, the buffer table from
+/// `ir.num_buffers`, the arena from `ir.value_state.capacity`), so a world can
+/// never be sized by a guess that disagrees with the program it runs.
 ///
 /// [`Default`] carries the caller-independent policy: arena growth follows the
 /// `growable-arena` crate feature, no FFI registry is attached, and the
@@ -229,8 +220,8 @@ impl<T: Transcendental> Default for WorldConfig<T> {
 ///
 /// `main : IO ()` threads the opaque `World` token for ordering only; the state
 /// the effects actually mutate lives here. The world owns the memory-stream
-/// table and the captured stdio console, the signal runtime (block feedback,
-/// delay lines, the buffer table, built-in instances), the foreign factory
+/// table and the captured stdio console, the signal runtime (delay lines, the
+/// buffer table, built-in instances), the foreign factory
 /// registry, the parameter store and its metadata, and the whole value track
 /// (arena, registers, capture cells, deferred drops, ST regions). The compiled
 /// [`Ir`] is pure code and lives outside the world; every executor function
@@ -248,10 +239,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     pub stdout: Vec<String>,
     /// Lines written to `stderr`, in program order.
     pub stderr: Vec<String>,
-    /// Block-level feedback state (previous tick's whole block per slot).
-    pub(crate) block_state: Vec<FixedBuffer<T, BUF>>,
-    /// Current-tick feedback writes, swapped with `block_state` at tick end.
-    pub(crate) block_state_next: Vec<FixedBuffer<T, BUF>>,
     /// Delay lines: region-backed ring buffers, one per `@` site.
     /// Program-level signal buffer table (SP-4 big-object memory): one
     /// `RegionHandle<T>` per `Value::Buffer` index, each carved at length
@@ -302,8 +289,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// fragment dispatch and grows into the pre-allocated tail for the
     /// duration of each (possibly nested) call.
     pub(crate) value_regs_top: usize,
-    /// Per-tick value-state slots (feedback/delay of values).
-    pub(crate) value_state: Vec<Option<crate::arena::ArenaRef>>,
     /// Current runtime cell-stack frames (bindings).
     pub(crate) cell_stack: Vec<Vec<(u32, crate::arena::ArenaRef)>>,
     /// Shared capture-cell store for function fragments (see
@@ -410,8 +395,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             ],
             stdout: Vec::new(),
             stderr: Vec::new(),
-            block_state: Vec::new(),
-            block_state_next: Vec::new(),
             // Rebuilt by `seat` at the IR's buffer count; this zero-length
             // pool only serves the degenerate zero-program world.
             page_pool: rill_core::memory::PagePool::new(
@@ -432,7 +415,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             arena: Arena::with_capacity(0),
             value_regs: Vec::new(),
             value_regs_top: 0,
-            value_state: Vec::new(),
             cell_stack: Vec::new(),
             frag_cells: Vec::new(),
             frag_cells_base: 0,
@@ -463,11 +445,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.value_regs.len()
     }
 
-    /// Number of block-feedback slots (`ir.state.block_state_slots`).
-    pub fn block_state_len(&self) -> usize {
-        self.block_state.len()
-    }
-
     /// Number of program-level signal buffers (`ir.num_buffers`).
     pub fn buffer_pages(&self) -> usize {
         self.page_pool.capacity()
@@ -495,12 +472,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// console/stdout/stderr state is left untouched. Seating the same IR twice
     /// yields the same layout, but a re-seat invalidates value refs from an
     /// earlier run (`result()` returns `None` afterwards). Each seat builds a
-    /// fresh arena, buffer table, delay lines, and block-feedback state, so a
-    /// re-seat restarts the built-in instances and the signal state from the
-    /// compiled layout (repeated runs are independent). Declared parameter
-    /// **defaults** are seeded only where the world's bag has no value yet, so
-    /// a pre-seeded parameter survives; `sample_rate` is never seeded from a
-    /// declaration (the field owns it).
+    /// fresh arena, buffer table and delay lines, so a re-seat restarts the
+    /// built-in instances and the signal state from the compiled layout
+    /// (repeated runs are independent). Declared parameter **defaults** are
+    /// seeded only where the world's bag has no value yet, so a pre-seeded
+    /// parameter survives — `sample_rate` included, because it is an ordinary
+    /// parameter and `Params::new` seeds its map entry.
     pub fn seat(&mut self, ir: &Ir) -> Result<(), CompileError> {
         // The world's parameter store owns the rate: a caller pre-seeds
         // `params.sample_rate` before seating (there is no rate argument). The
@@ -529,7 +506,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.value_error = None;
         self.value_regs = vec![None; ir.num_value_regs + ir.max_call_regs];
         self.value_regs_top = ir.num_value_regs;
-        self.value_state = vec![None; ir.value_state.value_state_slots];
         self.cell_stack.clear();
         self.frag_cells = Vec::with_capacity(max_frag_cells(ir));
         self.frag_cells_base = 0;
@@ -538,8 +514,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.region_ids.clear();
         self.next_region = 0;
         self.st_cells.clear();
-        self.block_state = vec![FixedBuffer::new(); ir.state.block_state_slots];
-        self.block_state_next = vec![FixedBuffer::new(); ir.state.block_state_slots];
         self.block_len = 0;
         // Parameter declarations come from the IR; the VALUES live in the
         // world's name-addressed bag and are seeded **absent-only**, so a
@@ -553,12 +527,14 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             .map(|(idx, def)| (def.name.clone(), idx))
             .collect();
         self.params_dirty = vec![false; ir.params.len()];
+        // Every parameter seated here is an ordinary declaration: the caller
+        // pre-seeds it (the world's initial state) or it takes its declared
+        // default.
+        //
+        // NOTE: `?sample_rate` does NOT read `Params::sample_rate` today. The
+        // field is the `Algorithm::init` channel a host writes; the name is a
+        // map entry, and joining the two is the `?`/actors work, not this one.
         for (idx, def) in ir.params.iter().enumerate() {
-            if def.name == SAMPLE_RATE_PARAM {
-                // The `sample_rate` field owns the rate: it is never a named
-                // entry and never seeded from a declaration.
-                continue;
-            }
             match self.params.parameters.entry(def.name.clone()) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(ParamValue::Float(def.default as f32));
@@ -1028,14 +1004,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.builtins.iter().filter(|s| s.is_some()).count()
     }
 
-    /// Swap the double-buffered block feedback state at the end of a tick.
-    pub(crate) fn swap_block_state(&mut self) {
-        std::mem::swap(&mut self.block_state, &mut self.block_state_next);
-        for b in &mut self.block_state_next {
-            b.fill(T::ZERO);
-        }
-    }
-
     /// Release this run's per-run value registers.
     ///
     /// Value registers are per-run scratch: every occupied register holds a
@@ -1076,9 +1044,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     ///
     /// The value is clamped against the parameter's seated declaration range
     /// (`Double` and `Int` alike); an undeclared name is stored as-is.
-    /// `"sample_rate"` is the world's
-    /// [`Params::sample_rate`](rill_core::Params::sample_rate) field, not a
-    /// named map entry.
     ///
     /// **Allocation:** the only allocating case is an *undeclared* name, whose
     /// key is not in the map yet (it needs a fresh `String` and may grow the
@@ -1086,20 +1051,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// parameter path — which only ever addresses declared names — rewrites the
     /// existing entry in place.
     pub fn set_param(&mut self, name: &str, value: ParamValue) {
-        if name == SAMPLE_RATE_PARAM {
-            let rate = match &value {
-                ParamValue::Float(v) => *v as f64,
-                ParamValue::Int(v) => *v as f64,
-                _ => return,
-            };
-            self.params.sample_rate = rate as f32;
-            if let Some(&idx) = self.param_names.get(name) {
-                if let Some(dirty) = self.params_dirty.get_mut(idx) {
-                    *dirty = true;
-                }
-            }
-            return;
-        }
         let clamped = match self
             .param_names
             .get(name)
@@ -1123,25 +1074,17 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         }
     }
 
-    /// Current value of a parameter by name.
+    /// Current value of a parameter by name, from the world's named map.
     ///
-    /// `"sample_rate"` always resolves to the world's rate field; every other
-    /// name is looked up in the named map, so an undeclared name is `None`.
+    /// `sample_rate` is an ORDINARY parameter here: it is the rarest kind of
+    /// name — one the map holds like any other. An undeclared name is `None`.
     pub fn param(&self, name: &str) -> Option<ParamValue> {
-        if name == SAMPLE_RATE_PARAM {
-            return Some(ParamValue::Float(self.params.sample_rate));
-        }
         self.params.parameters.get(name).cloned()
     }
 
-    /// The runtime value of a parameter declared in the IR, resolved **by
-    /// name**: `"sample_rate"` reads [`Params::sample_rate`], everything else
-    /// the named map (an absent entry reads as `Double(0.0)`, the historical
-    /// unset-parameter default).
+    /// The runtime value of a parameter declared in the IR, resolved **by name**
+    /// from the named map (an absent entry reads as `Double(0.0)`).
     pub(crate) fn param_value(&self, name: &str) -> ParamValue {
-        if name == SAMPLE_RATE_PARAM {
-            return ParamValue::Float(self.params.sample_rate);
-        }
         self.params
             .parameters
             .get(name)
@@ -1269,10 +1212,10 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
 
     /// Reset the world to its initial state.
     ///
-    /// Clears the signal state (feedback slots, delay lines), re-initialises
-    /// every built-in instance, and releases the value-track state (value
-    /// state slots, per-tick registers, outputs, capture cells, deferred
-    /// drops) so a mid-lifetime reset cannot exhaust the fixed arena.
+    /// Clears the signal state (delay lines), re-initialises every built-in
+    /// instance, and releases the value-track state (per-tick registers,
+    /// outputs, capture cells, deferred drops) so a mid-lifetime reset cannot
+    /// exhaust the fixed arena.
     ///
     /// `num_value_regs` is [`Ir::num_value_regs`]: it is the watermark the
     /// per-tick register store returns to after the value-track state is
@@ -1283,12 +1226,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// suite); a host-facing reset would more naturally take `&Ir` and read the
     /// register count itself.
     pub fn reset(&mut self, num_value_regs: usize) {
-        for b in &mut self.block_state {
-            b.fill(T::ZERO);
-        }
-        for b in &mut self.block_state_next {
-            b.fill(T::ZERO);
-        }
         for b in self.builtins.iter_mut().flatten() {
             Algorithm::reset(b.algo.as_mut());
         }
@@ -1296,12 +1233,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // ref; dropping it (rather than just clearing the `Option`) keeps the
         // arena's fixed capacity consistent across mid-lifetime resets, so a
         // reset cannot exhaust the arena on a later tick.
-        for v in &mut self.value_state {
-            if let Some(r) = v {
-                self.arena.drop_ref(*r);
-            }
-            *v = None;
-        }
         for r in &mut self.value_regs {
             if let Some(r) = r {
                 self.arena.drop_ref(*r);
@@ -1339,7 +1270,7 @@ mod program_value_tests {
     use crate::ir::{StateLayout, ValueLayout};
 
     #[test]
-    fn new_program_has_empty_value_state() {
+    fn new_program_seats_the_arena_layout() {
         let ir = Ir {
             main_io_unit: false,
             main_is_io: true,
@@ -1357,7 +1288,6 @@ mod program_value_tests {
             value_state: ValueLayout {
                 capacity: 4,
                 buffer_budget: 0,
-                value_state_slots: 2,
             },
             num_buffers: 0,
             dicts: Vec::new(),
@@ -1366,7 +1296,6 @@ mod program_value_tests {
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).expect("seat");
         assert_eq!(world.arena.capacity(), 4);
-        assert_eq!(world.value_state.len(), 2);
     }
 
     #[test]
@@ -1399,7 +1328,6 @@ mod program_value_tests {
             value_state: ValueLayout {
                 capacity: 4,
                 buffer_budget: 0,
-                value_state_slots: 0,
             },
             num_buffers: 0,
             dicts: Vec::new(),
@@ -1457,7 +1385,6 @@ mod program_value_tests {
             value_state: ValueLayout {
                 capacity: 4,
                 buffer_budget: 0,
-                value_state_slots: 0,
             },
             num_buffers: 0,
             dicts: Vec::new(),
@@ -1511,7 +1438,6 @@ mod program_value_tests {
             value_state: ValueLayout {
                 capacity: 4,
                 buffer_budget: 0,
-                value_state_slots: 0,
             },
             num_buffers: 0,
             dicts: Vec::new(),
@@ -1559,7 +1485,6 @@ mod program_value_tests {
             value_state: ValueLayout {
                 capacity: 4,
                 buffer_budget: 0,
-                value_state_slots: 1,
             },
             num_buffers: 0,
             dicts: Vec::new(),
@@ -1567,16 +1492,14 @@ mod program_value_tests {
         };
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).expect("seat");
-        // Three counted refs to the same value: one per value-state slot,
-        // value register, and cell-stack frame.
+        // Two counted refs to the same value: one per value register and
+        // cell-stack frame. (There is no third store: per-tick value-state
+        // slots are gone with the legacy tick model.)
         let r = world.arena.alloc(crate::arena::Value::Int(1)).unwrap();
-        world.value_state[0] = Some(r);
+        world.value_regs.push(Some(r));
         let r2 = world.arena.copy(r).unwrap();
-        world.value_regs.push(Some(r2));
-        let r3 = world.arena.copy(r).unwrap();
-        world.cell_stack.push(vec![(0, r3)]);
+        world.cell_stack.push(vec![(0, r2)]);
         world.reset(ir.num_value_regs);
-        assert_eq!(world.value_state[0], None);
         assert_eq!(world.value_regs[0], None);
         assert_eq!(world.cell_stack.len(), 0);
         assert_eq!(world.arena.rc(r), 0, "all refs dropped, slot freed");

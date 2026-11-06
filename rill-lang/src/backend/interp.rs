@@ -26,8 +26,8 @@ pub(crate) fn param_to_f64(pv: &rill_core::traits::ParamValue) -> f64 {
 /// The runtime value of the parameter declared at `idx` in
 /// [`Ir::params`](crate::ir::Ir::params), resolved **by name**: the IR keeps a
 /// positional declaration table (name, default, range), but the value store is
-/// the world's name-addressed [`rill_core::Params`]. `"sample_rate"` reads the
-/// rate field; every other name reads the named map.
+/// the world's name-addressed [`rill_core::Params`] map — one lookup, no
+/// special case.
 pub(crate) fn param_at<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &WorldState<T, BUF>,
@@ -139,9 +139,6 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
         None => Ok(()),
     };
 
-    // Apply the block-level feedback shadow copy (double-buffer swap).
-    world.swap_block_state();
-
     // Capture the run's terminal into `world.main`: `value_regs[result_reg]`
     // holds the entry body's value (owned by the register slot). Copy it out
     // (a fresh owner via `copy`), force it to WHNF (a lazy terminal register
@@ -175,9 +172,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     };
 
     // Release this run's per-run value registers now that the terminal has
-    // been read (it was copied above). The value-state is NOT cleared: it is
-    // the run-to-run delay store, and `ValueStateWrite` already drops the
-    // previous ref when overwriting a slot.
+    // been read (it was copied above).
     world.clear_value_regs(ir.num_value_regs);
     // Instances whose last handle died here are unreachable now: collect them so
     // a world does not accumulate an algorithm per call site per run.
@@ -575,6 +570,22 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
                 0,
             )
         }
+    }
+}
+
+/// The element count of the buffer in `reg`, or 0 when it holds no buffer.
+fn buffer_len<T: Transcendental, const BUF: usize>(
+    _ir: &Ir,
+    world: &WorldState<T, BUF>,
+    reg: usize,
+    base: usize,
+) -> usize {
+    match world.value_regs.get(reg + base).copied().flatten() {
+        Some(r) => match world.arena.get(r) {
+            Some(Value::Buffer(h)) => h.len(),
+            _ => 0,
+        },
+        None => 0,
     }
 }
 
@@ -2677,47 +2688,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 drops.push(r);
             }
         }
-        ValueInstr::ValueStateRead { dst, slot } => {
-            match world.value_state.get(*slot) {
-                // The read result is a new owner of the stored value.
-                Some(Some(stored)) => {
-                    let sr = *stored;
-                    world.value_regs[*dst + base] = copy_owned(ir, world, sr);
-                }
-                // An empty state slot reads as 0.0 — this is DELAY semantics,
-                // not a silent coercion: a `~`/`@` feedback register's initial
-                // value is zero, like a delay line's. The leak path (a producer
-                // that failed and therefore never wrote) is closed at the WRITE
-                // below, which faults instead of leaving the slot stale.
-                _ => world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(0.0)),
-            }
-        }
-        ValueInstr::ValueStateWrite { slot, src } => {
-            if let Some(sr) = world.value_regs[*src + base] {
-                // The state slot owns its value: copy the src ref, then
-                // release the previous tick's value and store the fresh one.
-                let stored = copy_owned(ir, world, sr);
-                if let Some(old) = world.value_state[*slot].take() {
-                    world.arena.drop_ref(old);
-                }
-                world.value_state[*slot] = stored;
-            } else {
-                // The producer yielded NO value. Keeping the previous tick's
-                // value would feed a stale number into the next tick, which is a
-                // silent wrong answer; fault instead. (Reached only when an
-                // upstream operation is already absent — the rest of this task's
-                // fault channel makes that loud at the source.)
-                latch_fault(
-                    ir,
-                    world,
-                    "value-state write from an absent operand (the producer produced no value)",
-                );
-                if let Some(old) = world.value_state[*slot].take() {
-                    world.arena.drop_ref(old);
-                }
-                world.value_state[*slot] = None;
-            }
-        }
         ValueInstr::ValueMatch { dst, slot, ctor } => {
             // v1 static dispatch: the scrutinee's constructor is statically
             // known (a literal sum), so exactly one arm matches. The scrutinee
@@ -2780,10 +2750,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueReadParam { dst, idx } => {
             let v = param_at(ir, world, *idx);
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(v));
-        }
-        ValueInstr::ValueReadSampleRate { dst } => {
-            let v = world.params.sample_rate as f64;
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(v));
         }
         ValueInstr::ValueConstString { dst, value } => {
@@ -3041,12 +3007,52 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             di.with_data_mut(|b| crate::buffer_math::fill_into(&mut b[..n], T::from_f64(*value)));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
-        ValueInstr::ValueBufferStateRead { dst, slot } => {
+        ValueInstr::ValueBufferScan { dst, src, coef } => {
             let n = world.block_len;
+            // A missing operand yields a ZERO-LENGTH handle (the fault is
+            // already latched by `buffer_page`), and indexing one panics inside
+            // the slab. Stop here instead: the latched fault ends the tick.
+            // The source may arrive as an UNFORCED thunk: a `let`-bound buffer
+            // is lazy, and the register holds `Callable { cell: Some(..) }` until
+            // something forces it. Every other buffer op receives an already
+            // evaluated operand because lowering forces it; a `smooth` site does
+            // not, and reading the page of a thunk finds nothing (measured: the
+            // handle was length 0 while the coefficient was fine).
+            let src_ref = world.value_regs.get(*src + base).copied().flatten();
+            if let Some(r) = src_ref {
+                force_owned(ir, world, r, drops).inspect(|forced| {
+                    world.value_regs[*src + base] = Some(*forced);
+                });
+            }
+            if buffer_len(ir, world, *src, base) == 0 || buffer_len(ir, world, *coef, base) == 0 {
+                world.value_regs[*dst + base] = None;
+                return;
+            }
+            let si = buffer_page(ir, world, *src, base);
+            // The coefficient is a whole-block BUFFER constant (lowering builds
+            // it that way from the sample rate), so read its first sample.
+            let mut a = 0.0f64;
+            buffer_page(ir, world, *coef, base).with_data(|c| {
+                if let Some(v) = c.first() {
+                    a = v.to_f64();
+                }
+            });
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
-            di.with_data_mut(|b| b[..n].copy_from_slice(&world.block_state[*slot][..n]));
+            // The accumulator is THIS loop's local: it starts at zero, folds one
+            // sample at a time, and is forgotten when the instruction returns.
+            // That is what makes a run idempotent — nothing about it survives
+            // into the next run.
+            si.with_data(|s| {
+                di.with_data_mut(|o| {
+                    let mut prev = T::ZERO;
+                    for i in 0..n {
+                        prev += T::from_f64(a) * (s[i] - prev);
+                        o[i] = prev;
+                    }
+                });
+            });
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
         }
         ValueInstr::ValueBufferUn { dst, op, src } => {
@@ -3117,11 +3123,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             };
             di.with_data_mut(|b| b[..n].fill(T::from_f64(v)));
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
-        }
-        ValueInstr::ValueBufferStateWrite { slot, src } => {
-            let n = world.block_len;
-            let si = buffer_page(ir, world, *src, base);
-            si.with_data(|s| world.block_state_next[*slot][..n].copy_from_slice(&s[..n]));
         }
         ValueInstr::ValueCreateBuiltin { dst, recipe } => {
             let spec = &ir.builtins[*recipe];
@@ -5229,7 +5230,15 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `(0, len - 1)`. The samples are read out first (a short buffer
             // borrow) so the per-element arena allocations happen afterwards.
             let si = buffer_page(ir, world, args[0], base);
-            let n = world.block_len.min(world.page_pool.len());
+            // The copy length is bounded by the SOURCE handle as well as the
+            // block: a handle shorter than `block_len` would make the slice
+            // ranges disagree and panic inside the slab. `block_len` alone was
+            // the bound, which held only while every page was exactly `BUF`.
+            let n = world.block_len.min(world.page_pool.len()).min(si.len());
+            if n == 0 {
+                world.value_regs[dst] = None;
+                return;
+            }
             let mut scratch = [T::ZERO; BUF];
             si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
             let mut elems = match world.arena.take_buf(n) {
@@ -7280,7 +7289,10 @@ fn run_forked<T: Transcendental, const BUF: usize>(
     drops: &mut Vec<ArenaRef>,
 ) {
     loop {
-        let Some(action) = world.forked.pop() else {
+        // FIFO: the queue documents that order, and `pop` alone would be LIFO —
+        // measured, two forks that write then read a TVar saw the writer run
+        // SECOND, so the reader observed 0 instead of the written value.
+        let Some(action) = (!world.forked.is_empty()).then(|| world.forked.remove(0)) else {
             return;
         };
         // The action is a first-class `IO ()`: project `unIO` and apply it to
@@ -8065,7 +8077,6 @@ mod closure_dispatch_tests {
             value_state: ValueLayout {
                 capacity: 16,
                 buffer_budget: 0,
-                value_state_slots: 0,
             },
             num_buffers: 0,
 
@@ -8131,7 +8142,6 @@ mod closure_dispatch_tests {
             value_state: ValueLayout {
                 capacity: 16,
                 buffer_budget: 0,
-                value_state_slots: 0,
             },
             num_buffers: 0,
             dicts: Vec::new(),
@@ -8187,7 +8197,6 @@ mod value_track_tests {
         value_blocks: Vec<ValueBlock>,
         value_entry: usize,
         num_value_regs: usize,
-        value_state_slots: usize,
     ) -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
             main_io_unit: false,
@@ -8206,7 +8215,6 @@ mod value_track_tests {
             value_state: ValueLayout {
                 capacity: 16,
                 buffer_budget: 64,
-                value_state_slots,
             },
             num_buffers: 0,
 
@@ -8230,7 +8238,6 @@ mod value_track_tests {
             }],
             0,
             2,
-            0,
         );
         // Drive the value track directly (the full tick additionally clears
         // the per-tick registers at the end) so the registers and arena can be
@@ -8259,7 +8266,6 @@ mod value_track_tests {
             }],
             0,
             3,
-            0,
         );
         run_main_blocks_for_tests(&ir, &mut world).unwrap();
         let cell = world.value_regs[1].unwrap();
@@ -8287,7 +8293,6 @@ mod value_track_tests {
             }],
             0,
             2,
-            0,
         );
         let err = run_main_blocks_for_tests(&ir, &mut world)
             .expect_err("an unbound operand must latch a fault");
@@ -8296,45 +8301,6 @@ mod value_track_tests {
             "expected the effect-fault message, got: {err}"
         );
         assert_eq!(world.value_regs[1], None, "the effect must yield no value");
-    }
-
-    #[test]
-    fn value_state_persists_one_run() {
-        // Value-state is a 1-run delayed value: what run 1 writes into slot 0
-        // must be readable in run 2. The read runs before the write, so slot 1
-        // latches whatever the read saw; asserting it proves the delay.
-        let (ir, mut world) = prog_with(
-            vec![ValueBlock {
-                instrs: vec![
-                    ValueInstr::ValueStateRead { dst: 1, slot: 0 },
-                    ValueInstr::ValueConstInt { dst: 0, value: 7 },
-                    ValueInstr::ValueStateWrite { slot: 0, src: 0 },
-                    ValueInstr::ValueStateWrite { slot: 1, src: 1 },
-                ],
-                term: ValueTerm::Halt,
-            }],
-            0,
-            2,
-            2,
-        );
-        exec_entry(&ir, &mut world).unwrap();
-        // Run 1: the read saw the empty state (0.0); slot 0 was then written 7
-        // and must survive until the next run.
-        assert_eq!(
-            world.arena.get(world.value_state[0].unwrap()).unwrap(),
-            &crate::arena::Value::Int(7)
-        );
-        assert_eq!(
-            world.arena.get(world.value_state[1].unwrap()).unwrap(),
-            &crate::arena::Value::Double(0.0)
-        );
-        exec_entry(&ir, &mut world).unwrap();
-        // Run 2: the read saw run 1's 7 (the 1-run delay) and latched it
-        // into slot 1.
-        assert_eq!(
-            world.arena.get(world.value_state[1].unwrap()).unwrap(),
-            &crate::arena::Value::Int(7)
-        );
     }
 
     #[test]
@@ -8354,7 +8320,6 @@ mod value_track_tests {
             }],
             0,
             2,
-            0,
         );
         exec_entry(&ir, &mut world).unwrap();
         assert_eq!(world.value_regs[0], None);
@@ -8384,7 +8349,6 @@ mod value_track_tests {
             }],
             0,
             5,
-            0,
         );
         run_main_blocks_for_tests(&ir, &mut world).unwrap();
         let get = |r: usize| {
@@ -8405,7 +8369,7 @@ mod value_track_tests {
         // own an independent claim on its bounds ref AND on every element ref.
         // Dropping that slot must release exactly those claims — the original
         // array's own ownership is untouched.
-        let (ir, mut world) = prog_with(vec![], 0, 0, 0);
+        let (ir, mut world) = prog_with(vec![], 0, 0);
         let lo = world.arena.alloc(Value::Int(0)).unwrap();
         let hi = world.arena.alloc(Value::Int(2)).unwrap();
         let bounds = world.arena.alloc(Value::Record(vec![lo, hi])).unwrap();
@@ -8444,7 +8408,7 @@ mod value_track_tests {
         // the interpreter (a handle is a plain `Value::Opaque` id), so each must
         // LATCH a fault and keep the refcount balanced rather than quietly drop
         // the operand.
-        let (ir, mut world) = prog_with(vec![], 0, 0, 0);
+        let (ir, mut world) = prog_with(vec![], 0, 0);
         let bounds = world.arena.alloc(Value::Int(0)).unwrap();
         let e0 = world.arena.alloc(Value::Int(10)).unwrap();
         let e1 = world.arena.alloc(Value::Int(20)).unwrap();
@@ -8541,7 +8505,7 @@ mod value_track_tests {
         // a Double on the value track, so an INTEGRAL float is accepted. A
         // fractional float must be REFUSED instead of truncating `1.5` to index
         // 1 — silently addressing the wrong element.
-        let (ir, mut world) = prog_with(vec![], 0, 0, 0);
+        let (ir, mut world) = prog_with(vec![], 0, 0);
         let int = world.arena.alloc(Value::Int(3)).unwrap();
         let integral = world.arena.alloc(Value::Double(2.0)).unwrap();
         let negative = world.arena.alloc(Value::Double(-1.0)).unwrap();
@@ -8564,7 +8528,7 @@ mod value_track_tests {
     fn array_shape_size_and_offset_follow_the_prelude_ix_instances() {
         // The interpreter-side shape mirror must reproduce the prelude `Ix Int`
         // and `Ix (Pair Int Int)` bodies exactly (Sharing the shape helper).
-        let (ir, mut world) = prog_with(vec![], 0, 0, 0);
+        let (ir, mut world) = prog_with(vec![], 0, 0);
         // Dim1 (0..=2): size 3; offset of 1 is 1; out-of-range 3 is None.
         let dim1 = ArrayShape::Dim1 { lo: 0, hi: 2 };
         assert_eq!(dim1.size(), 3);
@@ -8624,7 +8588,6 @@ mod value_track_tests {
             }],
             0,
             2,
-            0,
         );
         run_main_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
@@ -8657,7 +8620,6 @@ mod value_track_tests {
             }],
             0,
             3,
-            0,
         );
         run_main_blocks_for_tests(&ir, &mut world).unwrap();
         let payload = world.value_regs[2].unwrap();
@@ -8697,7 +8659,6 @@ mod value_track_tests {
             }],
             0,
             3,
-            0,
         );
         run_main_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(world.value_regs[2], None);
@@ -8759,7 +8720,6 @@ mod value_track_tests {
             ],
             0,
             6,
-            0,
         );
         run_main_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
@@ -8837,7 +8797,6 @@ mod value_track_tests {
             ],
             0,
             5,
-            0,
         );
         run_main_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
@@ -9039,7 +8998,6 @@ mod lazy_track_tests {
             value_state: ValueLayout {
                 capacity: 64,
                 buffer_budget: 64,
-                value_state_slots: 0,
             },
             num_buffers: 0,
 
@@ -9435,7 +9393,6 @@ mod dictionary_walker_tests {
             value_state: ValueLayout {
                 capacity: 16,
                 buffer_budget: 0,
-                value_state_slots: 0,
             },
             num_buffers: 0,
             dicts: Vec::new(),

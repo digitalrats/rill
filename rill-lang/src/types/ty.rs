@@ -2436,6 +2436,30 @@ impl TypeEnv {
                 Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
             ),
         );
+        // `smooth :: FixedBuffer Double -> Double -> Double -> FixedBuffer Double`.
+        //
+        // A CURRIED signature, not a ternary opcode: three arguments is sugar
+        // over three applications, so `smooth x` and `smooth x 10.0` are
+        // ordinary partial applications that yield functions. The sample rate
+        // is the third PARAMETER — the smoother reads no ambient world state,
+        // exactly as a Haskell function sees nothing but its arguments.
+        env.builtin_sigs.insert(
+            "smooth".to_string(),
+            crate::ast::TypeExpr::TFunc(
+                vec![
+                    crate::ast::TypeExpr::TApp(
+                        "FixedBuffer".to_string(),
+                        vec![crate::ast::TypeExpr::TName("Double".into())],
+                    ),
+                    crate::ast::TypeExpr::TName("Double".into()),
+                    crate::ast::TypeExpr::TName("Double".into()),
+                ],
+                Box::new(crate::ast::TypeExpr::TApp(
+                    "FixedBuffer".to_string(),
+                    vec![crate::ast::TypeExpr::TName("Double".into())],
+                )),
+            ),
+        );
         // `forkIO :: IO () -> IO ()` — the action runs later, in its own region.
         env.builtin_sigs.insert(
             "forkIO".to_string(),

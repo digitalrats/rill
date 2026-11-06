@@ -238,14 +238,12 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueNewtype { .. }
             | ValueInstr::ValueBindCell { .. }
             | ValueInstr::ValueReadCell { .. }
-            | ValueInstr::ValueStateRead { .. }
             | ValueInstr::ValueUpdateField { .. }
             | ValueInstr::ValueMakeClosure { .. }
             | ValueInstr::ValueCallFunc { .. }
             | ValueInstr::ValueConstVoid { .. }
             | ValueInstr::ValueConstOpaque { .. }
             | ValueInstr::ValueReadParam { .. }
-            | ValueInstr::ValueReadSampleRate { .. }
             | ValueInstr::ValueConstString { .. }
             | ValueInstr::ValueListLit { .. }
             | ValueInstr::ValueMapLit { .. }
@@ -273,13 +271,15 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueEffectOp { .. }
             // Whole-buffer value ops allocate the `Value::Buffer` marker slot.
             | ValueInstr::ValueBufferConst { .. }
-            | ValueInstr::ValueBufferStateRead { .. }
             | ValueInstr::ValueBufferUn { .. }
             | ValueInstr::ValueBufferBin { .. }
             | ValueInstr::ValueBufferMove { .. }
             | ValueInstr::ValueBufferFill { .. }
             | ValueInstr::ValueCallForeign { .. }
             | ValueInstr::ValueBufferParamRead { .. }
+            // The scan allocates the `Value::Buffer` marker slot like every
+            // other buffer op.
+            | ValueInstr::ValueBufferScan { .. }
     )
 }
 
@@ -703,7 +703,6 @@ struct Lowerer<'a> {
     /// is accepted — the fingerprint only narrows the search, `PartialEq`
     /// decides.
     fragment_intern: HashMap<u64, Vec<u32>>,
-    block_state_slots: usize,
     builtins: Vec<BuiltinSpec>,
     params: Vec<ParamDef>,
     param_names: HashMap<String, usize>,
@@ -1212,72 +1211,58 @@ impl<'a> Lowerer<'a> {
     /// Emit the runtime one-pole smoother over the Buffer register `x` and
     /// return the output Buffer register.
     ///
-    /// `smooth x ms` is `y = prev + a·(x − prev)` where `prev` is the site's
-    /// block-feedback slot and `a` is computed per run (see
-    /// [`Self::emit_smooth_coef`]) — the compiler never needs a sample rate.
-    fn emit_smooth(&mut self, x: usize, ms: f64) -> usize {
-        let acoef = self.emit_smooth_coef(ms);
-        let slot = self.block_state_slots;
-        self.block_state_slots += 1;
-        let prev = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferStateRead { dst: prev, slot });
-        let diff = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferBin {
-            dst: diff,
-            op: BinArith::Sub,
-            a: x,
-            b: prev,
-        });
-        let scaled = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferBin {
-            dst: scaled,
-            op: BinArith::Mul,
-            a: acoef,
-            b: diff,
-        });
+    /// `smooth x ms sr` is `y = prev + a·(x − prev)` where `prev` is the scan's
+    /// own loop variable and `a` is computed per run (see
+    /// [`Self::emit_smooth_coef`]). Both `ms` and `sr` are ORDINARY value
+    /// arguments, lowered by the caller: the smoother has no privileged access
+    /// to a world rate, exactly as a Haskell function has no privileged access
+    /// to anything but its parameters.
+    fn emit_smooth(&mut self, x: usize, ms: usize, sr: usize) -> usize {
+        let acoef = self.emit_smooth_coef(ms, sr);
         let y = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferBin {
+        self.emit_value(ValueInstr::ValueBufferScan {
             dst: y,
-            op: BinArith::Add,
-            a: prev,
-            b: scaled,
+            src: x,
+            coef: acoef,
         });
-        self.emit_value(ValueInstr::ValueBufferStateWrite { slot, src: y });
         y
     }
 
-    /// Emit the smoother coefficient `a` as a whole-block buffer constant,
-    /// computed **at run time** from the world's sample rate:
-    /// `a = 1 − exp(−1 / max((ms/1000)·sr, 0))` — the formula the compiler used
-    /// to bake in f64 at build time.
+    /// Emit the smoother coefficient `a` as a whole-block buffer constant:
+    /// `a = 1 − exp(−1 / max((ms/1000)·sr, 0))`.
     ///
-    /// Guards: `ms <= 0` bakes `a = 1` (a static property of the call). A
-    /// non-positive rate must yield the same identity, and the rate is only
-    /// known at run time, so the *denominator* is clamped at zero in the
-    /// emitted sequence: at `sr == 0` the denominator is `0`, `-1/0 = −∞`,
-    /// `exp(−∞) = 0`, so `a = 1` exactly; at `sr < 0` the clamp turns the
-    /// negative denominator into the same `0`, instead of
-    /// `-1/den > 0 → exp(+240) → −inf → a = −inf`. No NaN or infinity escapes
-    /// into the output. The rate itself is read from the world's
-    /// `Params::sample_rate` field through [`ValueInstr::ValueReadSampleRate`],
-    /// the same field `?sample_rate` resolves to.
-    fn emit_smooth_coef(&mut self, ms: f64) -> usize {
+    /// The denominator is clamped at zero in the emitted sequence, so the
+    /// degenerate arguments all fall out of ONE formula instead of a static
+    /// special case: at `sr == 0` (or `ms == 0`, or a negative product) the
+    /// denominator is `0`, `-1/0 = −∞`, `exp(−∞) = 0`, so `a = 1` exactly —
+    /// the identity. Without the clamp a negative denominator would give
+    /// `-1/den > 0 → exp(+240) → +inf → a = −inf`, and a NaN or infinity would
+    /// escape into the output.
+    fn emit_smooth_coef(&mut self, ms: usize, sr: usize) -> usize {
         let dst = self.fresh_value_reg();
-        if ms <= 0.0 {
-            self.emit_value(ValueInstr::ValueBufferConst { dst, value: 1.0 });
-            return dst;
-        }
-        let sr = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueReadSampleRate { dst: sr });
+        let ms_buf = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueBufferFill {
+            dst: ms_buf,
+            src: ms,
+        });
         let sr_buf = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueBufferFill {
             dst: sr_buf,
             src: sr,
         });
-        let tau = self.fresh_value_reg();
+        // τ in seconds: `ms / 1000`. A division (not a `* 0.001`) so the
+        // operation order matches the formula the coefficient is defined by.
+        let thousand = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueBufferConst {
+            dst: thousand,
+            value: 1000.0,
+        });
+        let tau = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueBufferBin {
             dst: tau,
-            value: ms / 1000.0,
+            op: BinArith::Div,
+            a: ms_buf,
+            b: thousand,
         });
         let tau_sr = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueBufferBin {
@@ -1286,8 +1271,6 @@ impl<'a> Lowerer<'a> {
             a: tau,
             b: sr_buf,
         });
-        // `max((ms/1000)·sr, 0)`: a non-positive rate degenerates to the
-        // `sr == 0` identity instead of overflowing `exp`.
         let zero = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueBufferConst {
             dst: zero,
@@ -3173,11 +3156,18 @@ impl<'a> Lowerer<'a> {
                     });
                     return Ok((rec, ValueTy::Con("IO".into(), vec![payload])));
                 }
-                // `smooth sig ms` — one-pole smoothing over a Buffer.
+                // `smooth sig ms sr` — one-pole smoothing over a Buffer.
+                //
+                // Three arguments is CURRYING SUGAR, not a ternary opcode: the
+                // type is `smooth :: Buffer -> Double -> Double -> Buffer`, and
+                // this arm sees the fully applied form. Both `ms` and `sr` are
+                // lowered as ordinary `Double` values, so a program passes
+                // whatever rate it wants (`?sample_rate`, a literal, a
+                // parameter) and the smoother has no implicit world rate.
                 if name == "smooth" {
-                    if call_args.len() != 2 {
+                    if call_args.len() != 3 {
                         return Err(CompileError::Type {
-                            msg: format!("smooth expects 2 arguments, got {}", call_args.len()),
+                            msg: format!("smooth expects 3 arguments, got {}", call_args.len()),
                             span: *span,
                         });
                     }
@@ -3189,8 +3179,11 @@ impl<'a> Lowerer<'a> {
                             span: call_args[0].span(),
                         });
                     }
-                    let ms = self.caf_const(&call_args[1]).unwrap_or(0.0);
-                    let y = self.emit_smooth(x, ms);
+                    let (ms, _) =
+                        self.lower_value_expected(&call_args[1], Some(&ValueTy::Double))?;
+                    let (sr, _) =
+                        self.lower_value_expected(&call_args[2], Some(&ValueTy::Double))?;
+                    let y = self.emit_smooth(x, ms, sr);
                     return Ok((y, self.env.buffer_vty()));
                 }
                 // Unary math over a Buffer (`sin i1`, `sqrt x`). These remain
@@ -11126,7 +11119,6 @@ fn lower_program(
         decls,
         cafs,
         fragment_intern: HashMap::new(),
-        block_state_slots: 0,
         builtins: Vec::new(),
         params: Vec::new(),
         param_names: HashMap::new(),
@@ -11224,9 +11216,6 @@ fn lower_program(
     //     children and the previous tick's output tree is still fully live
     //     while the next tick allocates. The bound therefore adds the static
     //     subtree size of each output's value type (a scalar adds 1).
-    // Value-state slots (`ValueStateRead`/`ValueStateWrite`) are not emitted by
-    // lowering in v1; when a future task wires `~`/`@` over values, its slot
-    // count must join the bound the same way.
     //
     // Fragments allocate too: each fragment's own instructions allocate at most
     // one slot per alloc-producing instruction, each fragment call binds
@@ -11390,9 +11379,7 @@ fn lower_program(
     Ok(Ir {
         main_is_io,
         main_io_unit,
-        state: StateLayout {
-            block_state_slots: lw.block_state_slots,
-        },
+        state: StateLayout { _reserved: () },
         builtins: lw.builtins,
         params: lw.params,
         value_blocks: std::mem::take(&mut lw.value_blocks),
@@ -11406,7 +11393,6 @@ fn lower_program(
         value_state: ValueLayout {
             capacity: slot_capacity,
             buffer_budget,
-            value_state_slots: 0,
         },
         num_buffers: lw.next_value_reg,
         dicts,
@@ -11487,7 +11473,6 @@ mod tests {
             decls: HashMap::new(),
             cafs,
             fragment_intern: HashMap::new(),
-            block_state_slots: 0,
             builtins: Vec::new(),
             params: Vec::new(),
             param_names: HashMap::new(),
@@ -11699,25 +11684,27 @@ mod tests {
     }
 
     #[test]
-    fn smooth_allocates_state() {
-        let ir = ir_of(r"main = smooth (sine 440.0 1.0 0.0) 10.0;");
-        assert_eq!(ir.state.block_state_slots, 1);
+    fn smooth_lowers_to_one_scan() {
+        // ONE instruction, no state slot: the accumulator is the scan's own
+        // loop variable, which is what keeps a run idempotent.
+        let ir = ir_of(r"main = smooth (sine 440.0 1.0 0.0) 10.0 44100.0;");
         assert!(has_instr(&ir, |i| matches!(
             i,
-            ValueInstr::ValueBufferStateRead { .. }
-        )));
-        assert!(has_instr(&ir, |i| matches!(
-            i,
-            ValueInstr::ValueBufferStateWrite { .. }
+            ValueInstr::ValueBufferScan { .. }
         )));
     }
 
     #[test]
-    fn open_block_stays_macro() {
-        // Two independent `smooth` applications (each allocates a state slot)
-        // must produce two state slots.
-        let ir = ir_of(r"main = smooth (smooth (sine 440.0 1.0 0.0) 10.0) 20.0;");
-        assert_eq!(ir.state.block_state_slots, 2);
+    fn nested_smooths_are_two_scans() {
+        // Each `smooth` is its own scan; neither needs a world slot.
+        let ir = ir_of(r"main = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;");
+        let scans = ir
+            .value_blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .filter(|i| matches!(i, ValueInstr::ValueBufferScan { .. }))
+            .count();
+        assert_eq!(scans, 2, "one scan per smooth site");
     }
 
     #[test]
