@@ -38,7 +38,7 @@ fn unknown(builtin: &str, name: &str) -> rill_core::traits::ProcessError {
 pub fn register_foreign_digital_effects<T: Transcendental + 'static>(
     ffi: &mut crate::ffi::ForeignRegistry<T>,
 ) {
-    use rill_digital_effects::{Delay, Distortion, DistortionType, Limiter};
+    use rill_digital_effects::{Delay, Distortion, Limiter};
 
     struct DelayBuiltin<T: Transcendental>(Delay<T, 64>);
     impl<T: Transcendental> Algorithm<T> for DelayBuiltin<T> {
@@ -164,9 +164,7 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
     use crate::builtins::generators::{
         IntegratorBuiltin, LeakyIntegratorBuiltin, NoiseGenBuiltin, OscBuiltin,
     };
-    use rill_core_dsp::generators::{
-        BasicOscillator, Generator, NoiseGenerator, NoiseType, Waveform,
-    };
+    use rill_core_dsp::generators::{BasicOscillator, NoiseGenerator, NoiseType, Waveform};
 
     // A factory builds the algorithm in its DEFAULT state; every parameter is
     // applied later through `set_param`, which is the same path a `?name`
