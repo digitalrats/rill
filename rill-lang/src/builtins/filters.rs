@@ -7,8 +7,7 @@
 use rill_core::math::Transcendental;
 use rill_core::traits::algorithm::Algorithm;
 use rill_core::traits::ProcessResult;
-use rill_core_dsp::algorithm::ParameterizedAlgorithm;
-use rill_core_dsp::filters::{Biquad, Filter, FilterType, MoogLadder, OnePole};
+use rill_core_dsp::filters::{Biquad, Filter, MoogLadder, OnePole};
 
 use super::pv_f32;
 use crate::builtin::BlockBuiltin;
@@ -45,8 +44,11 @@ impl<T: Transcendental> BlockBuiltin<T> for BiquadBuiltin<T> {
     }
 }
 
-/// A `BlockBuiltin` wrapping a [`Biquad`] whose filter type is a parameter
-/// (the `biquad` builtin's `type`/`cutoff`/`q`/`gain_db`).
+/// A `BlockBuiltin` wrapping a [`Biquad`] whose filter TYPE is its identity.
+///
+/// `biquad`/`bandpass`/`notch`/`peak`/`lowshelf`/`highshelf` are six names for
+/// the same machine; the factory picks the type. The scalars a caller supplies
+/// are therefore `cutoff`, `q`, `gain_db` — the type occupies NO parameter slot.
 pub struct GeneralBiquadBuiltin<T: Transcendental> {
     /// The wrapped biquad filter.
     pub inner: Biquad<T>,
@@ -70,25 +72,16 @@ impl<T: Transcendental> Algorithm<T> for GeneralBiquadBuiltin<T> {
 impl<T: Transcendental> BlockBuiltin<T> for GeneralBiquadBuiltin<T> {
     fn set_param(&mut self, index: usize, value: &rill_core::traits::ParamValue) {
         let v = pv_f32(value);
+        // The filter TYPE is the built-in's identity (fixed by the factory), so
+        // index 0 is `cutoff`. This used to start at 1 with the type in slot 0;
+        // when the type became a name the declaration lost that slot and this
+        // match was not renumbered, so every one of the six names read the
+        // cutoff as its type and produced silence (measured: NaN for any cutoff
+        // outside 0..=6, zeros otherwise).
         match index {
-            0 => {
-                let ft = match v as u8 {
-                    0 => FilterType::LowPass,
-                    1 => FilterType::HighPass,
-                    2 => FilterType::BandPass,
-                    3 => FilterType::Notch,
-                    4 => FilterType::Peak,
-                    5 => FilterType::LowShelf,
-                    6 => FilterType::HighShelf,
-                    _ => FilterType::LowPass,
-                };
-                let mut params = self.inner.params().clone();
-                params.filter_type = ft;
-                self.inner.set_params(params);
-            }
-            1 => Filter::set_cutoff(&mut self.inner, v),
-            2 => Filter::set_q(&mut self.inner, v),
-            3 => Filter::set_gain_db(&mut self.inner, v),
+            0 => Filter::set_cutoff(&mut self.inner, v),
+            1 => Filter::set_q(&mut self.inner, v),
+            2 => Filter::set_gain_db(&mut self.inner, v),
             _ => {}
         }
     }
