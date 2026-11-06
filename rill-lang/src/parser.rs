@@ -2192,9 +2192,33 @@ impl<'a> Parser<'a> {
             } else if self.peek().tok == Tok::Eof || self.layout_closes(layout_col) {
                 break;
             }
-            if matches!(self.peek().tok, Tok::Ident(_)) {
+            // `Wire` is `_`: a legal bind TARGET (`_ <- e` binds nothing,
+            // Haskell 2010 §3.17). It is not an expression, so the branch below
+            // must accept it here rather than fall through to `parse_expr`.
+            if matches!(self.peek().tok, Tok::Ident(_) | Tok::Wire) {
                 // `x <- e` (bind) or a bare expression.
                 let save = self.pos();
+                // `_ <- e` binds NOTHING and is legal (Haskell 2010 §3.17 makes
+                // `_` a pattern, and a `do` statement's left side is a pattern —
+                // measured on GHC 9.10.3, `do { _ <- return 5; print "ok" }`
+                // runs). `_` is a reserved identifier, so `Param { name: "_" }`
+                // is the existing spelling for "binds nothing" and every
+                // consumer already skips it.
+                let wire = self.peek().tok == Tok::Wire;
+                if wire {
+                    let t = self.bump();
+                    if self.peek().tok == Tok::LArrow {
+                        self.bump();
+                        let e = self.parse_expr(0, true)?;
+                        stmts.push(DoStmt::Bind("_".to_string(), e));
+                        if braced {
+                            self.eat(&Tok::Semi)?;
+                        }
+                        continue;
+                    }
+                    self.seek(save);
+                    let _ = t;
+                }
                 if let Ok((n, _)) = self.expect_ident() {
                     if self.peek().tok == Tok::LArrow {
                         self.bump();
