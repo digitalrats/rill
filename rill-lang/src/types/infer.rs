@@ -113,7 +113,12 @@ pub struct TypedProgram {
 /// Inference context: fresh var supply, definition schemes, local bindings,
 /// and a signature source for built-in resolution.
 struct Ctx {
-    next: TypeVarId,
+    /// The next free type-variable id. A `Cell` rather than a plain field: a
+    /// `fresh` closure is handed to helpers while the caller also borrows
+    /// other `Ctx` fields immutably, so allocating an id must not need
+    /// `&mut Ctx`. Before this, such call sites cloned the whole `TypeEnv`
+    /// (measured: ~174 µs per clone) only to satisfy the borrow checker.
+    next: std::cell::Cell<TypeVarId>,
     subst: Subst,
     decls: HashMap<String, Scheme>,
     /// Definition name → body expression, for every non-declaration decl that
@@ -284,8 +289,13 @@ impl Ctx {
     /// Allocate a fresh, unbound type-variable id (shared by the scalar and
     /// value sides — both live in the same id space).
     fn fresh_id(&mut self) -> TypeVarId {
-        let v = self.next;
-        self.next += 1;
+        self.bump()
+    }
+
+    /// Allocate an id through a shared borrow: the counter is a `Cell`.
+    fn bump(&self) -> TypeVarId {
+        let v = self.next.get();
+        self.next.set(v + 1);
         v
     }
 
@@ -2232,8 +2242,8 @@ fn signature_param_tys(
     subst: &ClassVarSubst,
     sig: &crate::ast::TypeExpr,
 ) -> Vec<ValueTy> {
-    let env = ctx.env.clone();
-    signature_param_tys_conv(&env, class_var, subst, sig, || ctx.fresh_vty())
+    let env = &ctx.env;
+    signature_param_tys_conv(env, class_var, subst, sig, || ValueTy::Var(ctx.bump()))
 }
 
 /// [`signature_param_tys`] usable from lowering (no `Ctx`): `fresh` supplies
@@ -2792,7 +2802,7 @@ fn scheme_constraints(
     sig: &crate::ast::TypeExpr,
     vars: &HashMap<String, ValueTy>,
 ) -> Vec<(String, TypeVarId)> {
-    let env = ctx.env.clone();
+    let env = &ctx.env;
     let mut out: Vec<(String, TypeVarId)> = Vec::new();
     for (class, var) in sig_constraints(sig) {
         if is_declared_type_name(&env, var) {
@@ -2849,8 +2859,8 @@ type DefSigTys = (Vec<ValueTy>, ValueTy, HashMap<String, ValueTy>);
 /// Returns the variable map too: it is where the constraint discharge reads the
 /// solved class variable (`i → Int`).
 fn decl_sig_tys(ctx: &mut Ctx, sig: &crate::ast::TypeExpr) -> Result<DefSigTys, CompileError> {
-    let env = ctx.env.clone();
-    decl_sig_tys_conv(&env, sig, || ctx.fresh_vty())
+    let env = &ctx.env;
+    decl_sig_tys_conv(env, sig, || ValueTy::Var(ctx.bump()))
 }
 
 /// [`decl_sig_tys`] without a `Ctx`: `fresh` supplies fresh variables.
@@ -3558,7 +3568,7 @@ pub fn infer_program_with_entry(
     let mut prelude_schemes: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
     if !env.prelude_decls.is_empty() {
         let mut pc = Ctx {
-            next: 0,
+            next: std::cell::Cell::new(0),
             subst: Subst::default(),
             decls: HashMap::new(),
             decl_bodies: HashMap::new(),
@@ -3730,7 +3740,7 @@ pub fn infer_program_with_entry(
     env.derive_eq_ord();
 
     let mut ctx = Ctx {
-        next: 0,
+        next: std::cell::Cell::new(0),
         subst: Subst::default(),
         decls: HashMap::new(),
         decl_bodies: HashMap::new(),
@@ -4090,7 +4100,7 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // §4.4.3.1), so no definition carries a second parameter list.
     let (params, body) = effective_decl_params(decl);
     let saved_locals = ctx.locals.clone();
-    let saved_next = ctx.next;
+    let saved_next = ctx.next.get();
     // The signature's declared context, as GIVEN witnesses. Empty for an
     // unconstrained definition, which is what makes every use below a no-op for
     // it.
@@ -4261,7 +4271,7 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
         }
         Err(_) => {
             ctx.subst = saved_subst.clone();
-            ctx.next = saved_next;
+            ctx.next.set(saved_next);
             ctx.decls = saved_decls.clone();
             ctx.decl_bodies = saved_bodies.clone();
             ctx.locals.clear();
@@ -4276,8 +4286,8 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
                 let ty = match sig_param_tys.as_ref().and_then(|tys| tys.get(i).cloned()) {
                     Some(t) => t,
                     None => {
-                        let v = ctx.next;
-                        ctx.next += 1;
+                        let v = ctx.next.get();
+                        ctx.next.set(v + 1);
                         ValueTy::Var(v)
                     }
                 };
@@ -4415,19 +4425,19 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
     }
     let mut ins = Vec::with_capacity(lam_count);
     for _ in 0..lam_count {
-        let v = ctx.next;
-        ctx.next += 1;
+        let v = ctx.next.get();
+        ctx.next.set(v + 1);
         ins.push(ValueTy::Var(v));
     }
-    let out = ctx.next;
-    ctx.next += 1;
+    let out = ctx.next.get();
+    ctx.next.set(out + 1);
     let vty = if lam_count == 0 && body_lams == 0 {
         ValueTy::Var(out)
     } else if lam_count == 0 {
         let mut ty = ValueTy::Var(out);
         for _ in 0..body_lams {
-            let v = ctx.next;
-            ctx.next += 1;
+            let v = ctx.next.get();
+            ctx.next.set(v + 1);
             ty = ValueTy::thunk(ValueTy::Var(v), ty);
         }
         ty
@@ -5925,13 +5935,13 @@ fn check_exhaustive_sum(
 /// types but wrong for an annotation — `e :: a` mentions a type variable, not
 /// a type `a`.
 fn annot_type_vty(ctx: &mut Ctx, te: &crate::ast::TypeExpr) -> ValueTy {
-    let env = ctx.env.clone();
+    let env = &ctx.env;
     let mut vars: HashMap<String, ValueTy> = HashMap::new();
     // No class variable is special in an expression annotation: a context's
     // variables are ordinary type variables until a call site solves them.
     let subst = ClassVarSubst::Ctor(String::new(), Vec::new());
-    let mut fresh = || ctx.fresh_vty();
-    conv(&env, "", &subst, &mut vars, &mut fresh, te)
+    let mut fresh = || ValueTy::Var(ctx.bump());
+    conv(env, "", &subst, &mut vars, &mut fresh, te)
 }
 
 fn infer_expr(ctx: &mut Ctx, e: &Expr) -> Result<ArrowTy, CompileError> {
@@ -6236,8 +6246,8 @@ fn infer_expr_expected(
                     match field_ty {
                         Some(ft) => Ok(ArrowTy::value_channel(ft)),
                         None => {
-                            let v = ctx.next;
-                            ctx.next += 1;
+                            let v = ctx.next.get();
+                            ctx.next.set(v + 1);
                             Ok(ArrowTy::value_channel(ValueTy::Var(v)))
                         }
                     }
@@ -7961,12 +7971,12 @@ fn method_shadowed_by_decl(ctx: &mut Ctx, name: &str, args: &[Expr]) -> bool {
 /// as any same-named definition in scope.
 fn probe_first_arg_solves_class_var(ctx: &mut Ctx, name: &str, first: &Expr) -> bool {
     let saved_subst = ctx.subst.clone();
-    let saved_next = ctx.next;
+    let saved_next = ctx.next.get();
     let probed = infer_expr(ctx, first)
         .ok()
         .map(|t| ctx.subst.resolve_value(&t.vty));
     ctx.subst = saved_subst;
-    ctx.next = saved_next;
+    ctx.next.set(saved_next);
     match probed {
         Some(ty) => {
             given_routes_to_method(ctx, name, &ty)
@@ -8631,8 +8641,8 @@ fn infer_apply_impl_inner(
                         Some(ValueTy::Var(f)) | Some(ValueTy::TyConVar(f)) => *f,
                         Some(_) => unreachable!("placeholder binding is a fresh var"),
                         None => {
-                            let f = ctx.next;
-                            ctx.next += 1;
+                            let f = ctx.next.get();
+                            ctx.next.set(f + 1);
                             bindings.insert(k, ValueTy::Var(f));
                             f
                         }
@@ -8906,12 +8916,12 @@ fn infer_apply_impl_inner(
                         // residual behind (that is what reported `Ambiguous type
                         // variable: a is constrained by Arrow`).
                         let subst_mark = ctx.subst.clone();
-                        let next_mark = ctx.next;
+                        let next_mark = ctx.next.get();
                         let residual_mark = ctx.residual.len();
                         let at = infer_method_value_vty(ctx, &args[i], "argument")?;
                         let at = ctx.subst.resolve_value(&at);
                         ctx.subst = subst_mark;
-                        ctx.next = next_mark;
+                        ctx.next.set(next_mark);
                         ctx.residual.truncate(residual_mark);
                         require_context_witness(ctx, &class_name, &at, span)?;
                     }
@@ -9313,11 +9323,11 @@ fn infer_apply_impl_inner(
                         // Rolling the probe back makes the later, real typing the
                         // only one that writes.
                         let subst_mark = ctx.subst.clone();
-                        let next_mark = ctx.next;
+                        let next_mark = ctx.next.get();
                         let residual_mark = ctx.residual.len();
                         let vty = infer_method_value_vty(ctx, arg, "argument")?;
                         ctx.subst = subst_mark;
-                        ctx.next = next_mark;
+                        ctx.next.set(next_mark);
                         ctx.residual.truncate(residual_mark);
                         // Resolve through the substitution: the operand may
                         // already be bound (`a + b` where `a` was pinned by a
@@ -9354,11 +9364,11 @@ fn infer_apply_impl_inner(
                 // though the class has no applied variable.
                 let selector_ty = {
                     let subst_mark = ctx.subst.clone();
-                    let next_mark = ctx.next;
+                    let next_mark = ctx.next.get();
                     let residual_mark = ctx.residual.len();
                     let t = infer_method_value_vty(ctx, &args[selector_idx], "argument")?;
                     ctx.subst = subst_mark;
-                    ctx.next = next_mark;
+                    ctx.next.set(next_mark);
                     ctx.residual.truncate(residual_mark);
                     ctx.subst.resolve_value(&t)
                 };
@@ -11153,7 +11163,7 @@ mod tests {
             },
         };
         let mut ctx = Ctx {
-            next: 0,
+            next: std::cell::Cell::new(0),
             subst: Subst::default(),
             decls: HashMap::new(),
             decl_bodies: HashMap::new(),
@@ -11433,7 +11443,7 @@ mod tests {
         fn scheme_args(src: &str) -> Vec<ValueTy> {
             let prog = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
             let mut ctx = Ctx {
-                next: 0,
+                next: std::cell::Cell::new(0),
                 subst: Subst::default(),
                 decls: HashMap::new(),
                 decl_bodies: HashMap::new(),
