@@ -278,31 +278,67 @@ there. **Owner: the runtime/execution model. Blocks: the actor/thread wiring
 (OD-71) and the dictionary channel (OD-68 step 3a), both of which need a
 per-thread region to put state in.**
 
-### Measured prerequisite before any move
+### The constructor/setter audit — DONE (2026-11-06)
 
-The 17 `register_block` factories were compared with their `set_param` coverage.
-SEVEN read parameters in the constructor that their setter does NOT cover, so
-removing `params` today would silently default them:
+The prerequisite is met. Every factory that builds a built-in was compared
+against its `set_param` coverage, and every one that COULD be expressed by a
+setter now is: a factory builds its algorithm in the DEFAULT state and every
+tunable parameter arrives through `set_param`, the same path a `?name` driver
+uses.
 
-- `noise` reads `p[0]` (noise type), the setter handles only index 1;
-- `onepole`/`moog`/`lowpass`/`highpass`/`biquad` read `p[2]`, `p[3]` (gain,
-  filter type), setters cover 0–1 (or 0–6 for `GeneralBiquadBuiltin`);
-- `delay`, `distortion`, `limiter`, `graphic_eq` read every parameter with NO
-  setter at all.
+Measured after the change: of the factories that register a built-in, only
+`eq_parametric` still reads its `p` slice — every other one ignores it. (Counted
+over the registration NAMES, not the call sites: 15 names come from `for
+(name, variant)` loops and 10 from literal `register_block("…")` calls.)
 
-Two of these are STRUCTURAL rather than tunable: `delay`'s length determines its
-line allocation, so it cannot be applied by a setter. The distinction is
-therefore three-way, not two-way: tunable (setter), variant (a setter that maps
-an integer to an enum, e.g. `NoiseType`/`FilterType`), and structural
-(construction only).
+Three findings from the audit changed the shape of the fix:
 
-A divergence was already exposed by moving a constant onto the setter path:
-`BasicOscillator::set_amplitude` CLAMPED to `[0, 1]` while its constructor did
-not, so `square 0.0 (-1.0) 0.0` — a phase-inverted wave, and a legal program —
-produced `[0,0,0,0]` through the setter and `[-1,-1,-1,-1]` through the
-constructor. Fixed in `rill-core-dsp` (the setter no longer clamps). The other 31
-constructor/setter pairs are NOT yet audited, and that audit is the prerequisite
-for removing `params`.
+1. **A VARIANT was a parameter in three different spellings.** Oscillators and the
+   filter presets were already NAMES (`sine`/`saw`/`square`/`triangle`,
+   `lowpass`/`highpass`), while `biquad <type> …` and `noise <colour> …` took the
+   same concept as a leading number. A variant is the built-in's IDENTITY, not a
+   parameter, so the numeric forms became names: `bandpass`, `notch`, `peak`,
+   `lowshelf`, `highshelf`, and `noise_pink`, `noise_brown`. This also removed the
+   last reason a variant had to be known at construction.
+
+2. **One divergence was real and is fixed.** `BasicOscillator::set_amplitude`
+   CLAMPED to `[0, 1]` while its constructor did not, so
+   `square 0.0 (-1.0) 0.0` — a phase-inverted wave, and a legal program — produced
+   `[0,0,0,0]` through the setter and `[-1,-1,-1,-1]` through the constructor.
+   Fixed in `rill-core-dsp`: the setter stores the value as given, matching the
+   constructor. The remaining pairs were checked and their clamps are consistent
+   with what the constructors used (`distortion` drive, `limiter`
+   threshold/release, `delay` time/feedback/mix).
+
+3. **`eq_parametric` is genuinely STRUCTURAL and is the one survivor.**
+   `EqState::new(EqConfig, sr)` sizes `coeffs`/`x1`/`x2`/`y1`/`y2` from the band
+   count, and the type has NO setter that changes the band list — so the config
+   cannot be applied after construction. `delay` was suspected of the same
+   (`with_params` sets the line length) but is NOT: `set_delay_time` recomputes
+   `delay_samples` on the existing line, so it is tunable after all.
+
+Consequence: `BuiltinInstance.params` no longer holds "all scalar arguments" —
+it holds only the STRUCTURAL configuration, which today means one built-in. That
+makes the field a legitimate part of construction rather than a legacy cache, and
+it is why the field cannot be deleted until construction itself moves into
+execution (see "The remaining shape" above).
+
+### Measured, and NOT yet fixed: six declarations have no factory
+
+The catalog declares 31 `foreign` names; the registry can produce 25 of them.
+These six declarations have no factory and therefore no registerable
+implementation:
+
+`spectralgate`, `spectraldelay`, `convolver`, `lofi`, `ay38910`, `sampler`.
+
+A program that calls one of them fails at SEAT with
+`foreign built-in '<name>' is not registered`, which is a LOUD failure rather
+than a wrong answer — but the declaration claims the built-in exists, so the
+catalog and the registry disagree. **Owner: the FFI catalog. Reproduction: the
+set of names passed to `register_block` (10 literal calls plus 15 names from
+`for (name, variant)` loops) against the 31 `foreign` declarations; these six are
+the difference. Not touched here because each needs a real implementation, not a
+wiring fix.**
 
 ## Open defects found while narrowing `Thunk` (2026-11-05)
 
