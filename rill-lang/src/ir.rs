@@ -1109,18 +1109,28 @@ pub enum ValueInstr {
     /// `Algorithm::process`, and boxes the result as one arena value; a foreign
     /// call therefore has no output COUNT.
     ///
-    /// Scalar params are NOT value registers: constants are folded into
-    /// `BuiltinInstance.params` at build (currying — the arrow's scalar args
-    /// are applied at construction), live `?name`/`read_param` params flow via
-    /// `param_bindings` → `set_param` before `process`. The `Algorithm` stays a
-    /// pure function over its baked params.
+    /// The algorithm is named by a VALUE (a register holding
+    /// [`Value::Builtin`]), not by an index into a compile-time table: an
+    /// instance is created by execution, where the program creates it. Its
+    /// named parameters are written before `process`.
     ValueCallForeign {
         /// Destination value register (first output; holds `Value::Buffer(dst)`).
         dst: usize,
         /// Source Buffer value registers (the arrow's explicit Buffer args).
         srcs: Vec<usize>,
-        /// Index into [`Ir::builtins`].
-        instance: usize,
+        /// Value register holding the `Value::Builtin` handle to run.
+        callee: usize,
+    },
+    /// Create a built-in instance and store a handle in `dst`.
+    ///
+    /// This is where an algorithm comes into existence: the program executes
+    /// this instruction where it needs the built-in, so nothing is constructed
+    /// at seat and an unreached site constructs nothing.
+    ValueCreateBuiltin {
+        /// Destination value register (holds `Value::Builtin { instance }`).
+        dst: usize,
+        /// Index into [`Ir::builtins`] — the RECIPE to build.
+        recipe: usize,
     },
     /// Fill the destination buffer with a named parameter value.
     ValueBufferParamRead {
@@ -1185,14 +1195,16 @@ pub struct StateLayout {
     pub block_state_slots: usize,
 }
 
-/// A resolved built-in call site: its name, folded constant params, and kind.
-/// Runtime instances are built from these by
-/// [`WorldState::seat`](crate::program::WorldState::seat).
+/// A built-in CONSTRUCTION RECIPE, not a live instance.
+///
+/// The IR records WHAT to build where the program builds it; the instance
+/// itself is created by execution ([`ValueInstr::ValueCreateBuiltin`]), so a
+/// call site the program never reaches creates nothing.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BuiltinInstance {
+pub struct BuiltinSpec {
     /// Registered built-in name.
     pub name: String,
-    /// Folded constant params.
+    /// Folded constant params (the STRUCTURAL configuration, if any).
     pub params: Vec<f64>,
     /// Sample vs block.
     pub kind: BuiltinKind,
@@ -1303,9 +1315,8 @@ pub struct Ir {
     pub main_is_io: bool,
     /// Persistent state layout.
     pub state: StateLayout,
-    /// Built-in call-site descriptors, indexed by the `instance` field of
-    /// [`Instr::CallSample`]/[`Instr::CallBlock`].
-    pub builtins: Vec<BuiltinInstance>,
+    /// Built-in construction RECIPES, indexed by [`ValueInstr::ValueCreateBuiltin`].
+    pub builtins: Vec<BuiltinSpec>,
     /// Named parameter definitions, indexed by [`Instr::ReadParam::idx`].
     pub params: Vec<ParamDef>,
     /// Top-level value-track blocks: the program's single execution surface,

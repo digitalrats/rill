@@ -255,19 +255,45 @@ fn foreign_fn_lowers_to_callblock() {
         vec![0.5],
         "scalar param folds into the builtin at build (currying)"
     );
-    // The FFI arrow is a Callable fragment holding one ValueCallForeign with
-    // the Buffer input as its src; scalar params are folded into the builtin.
+    // The FFI arrow is a Callable fragment: it CREATES its instance (a recipe
+    // index) and then calls it with the Buffer input as its src. Scalar params
+    // are folded into the recipe, not passed as arguments.
     let gain_idx = ir
         .builtins
         .iter()
         .position(|b| b.name == "gain")
         .expect("gain builtin index");
+    // The creation lives wherever the call is materialised: on the entry track
+    // for a fully-applied call, or inside the arrow fragment for a partial one.
+    let creates = ir
+        .value_blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .chain(ir.fragments.iter().flat_map(|f| {
+            f.value_blocks.iter().flat_map(|b| &b.instrs)
+        }))
+        .any(|i| {
+            matches!(i, rill_lang::ir::ValueInstr::ValueCreateBuiltin { recipe, .. } if *recipe == gain_idx)
+        });
+    assert!(
+        creates,
+        "the program must CREATE the `gain` instance by execution"
+    );
+
+    // The APPLIED call is the arrow fragment whose `srcs` are the caller's
+    // Buffer registers; the fully-applied arrow the entry derives has zero
+    // sources (its operand comes from the frame).
     let call = ir
         .fragments
         .iter()
         .flat_map(|f| f.value_blocks.iter().flat_map(|b| &b.instrs))
-        .find(|i| matches!(i, rill_lang::ir::ValueInstr::ValueCallForeign { instance, .. } if *instance == gain_idx))
-        .expect("gain ValueCallForeign in its fragment");
+        .find(|i| {
+            matches!(
+                i,
+                rill_lang::ir::ValueInstr::ValueCallForeign { srcs, .. } if srcs.len() == 1
+            )
+        })
+        .expect("the applied call carries the Buffer input");
     let rill_lang::ir::ValueInstr::ValueCallForeign { srcs, .. } = call else {
         unreachable!()
     };

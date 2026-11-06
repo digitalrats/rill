@@ -18,7 +18,7 @@ use rill_core::traits::{Algorithm, ParamValue, ProcessError};
 
 use crate::arena::{Arena, BufferPool, Value};
 use crate::error::CompileError;
-use crate::ir::{BuiltinInstance, Ir, ParamDef, ValueBlock};
+use crate::ir::{BuiltinSpec, Ir, ParamDef, ValueBlock};
 
 /// Upper bound on built-in signal channels routed through one call site.
 ///
@@ -233,7 +233,11 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// Current tick's processing length (the external output slice length),
     /// stored so whole-buffer value ops operate on exactly `n` samples.
     pub(crate) block_len: usize,
-    /// Runtime built-in instances (indexed by `ir.builtins` indices).
+    /// Live built-in instances, GROWING as the program executes.
+    ///
+    /// A `Value::Builtin { instance }` handle indexes this table. Nothing is
+    /// built at seat: an algorithm comes into existence where the program
+    /// needs it, so an unreached call site constructs nothing.
     pub(crate) builtins: Vec<BuiltinInst<T>>,
     /// The world's parameter store: `sample_rate` (the field owns `?sample_rate`)
     /// plus the named parameter map. Addressed **by name** only —
@@ -446,19 +450,10 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // installed before the factories run because a factory may want a page
         // of its own; a failed seat then leaves an empty pool, not a broken one.
         self.page_pool = self.alloc_page_budget(ir);
-        // Build every built-in before committing anything, so a failed seat
-        // leaves the previous seat's state intact. The world's `ffi` registry is
-        // the only factory surface.
-        let mut builtins = Vec::with_capacity(ir.builtins.len());
-        for bi in &ir.builtins {
-            builtins.push(build_builtin(
-                bi,
-                self.config.ffi.as_ref(),
-                sample_rate,
-                Some(&mut self.page_pool),
-            )?);
-        }
-        self.builtins = builtins;
+        // Built-in instances are NOT built here: an instance is created by
+        // execution (`ValueCreateBuiltin`), where the program needs it. A re-seat
+        // starts from an EMPTY table so the coming run builds its own.
+        self.builtins.clear();
         self.fill_layout(ir)?;
         Ok(())
     }
@@ -814,7 +809,7 @@ pub(crate) enum StCell {
 /// factory into `build_multichannel_block`, which has no matching variant and
 /// `.expect` panics.
 fn build_builtin<T: Transcendental>(
-    bi: &BuiltinInstance,
+    bi: &BuiltinSpec,
     foreign: Option<&crate::ffi::ForeignRegistry<T>>,
     sample_rate: f32,
     pool: Option<&mut PagePool<T>>,
@@ -848,6 +843,33 @@ fn build_builtin<T: Transcendental>(
 }
 
 impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
+    /// Create the built-in described by `recipe` and return its table index.
+    ///
+    /// This is the ONE place an algorithm comes into existence. It runs when
+    /// the program reaches the creation instruction, so a site the program never
+    /// executes builds nothing. A re-seat clears the table, so repeated runs
+    /// start from fresh instances (that is what keeps runs independent).
+    pub(crate) fn create_builtin(&mut self, recipe: &BuiltinSpec) -> Result<u32, CompileError> {
+        let sample_rate = self.params.sample_rate;
+        let inst = build_builtin(
+            recipe,
+            self.config.ffi.as_ref(),
+            sample_rate,
+            Some(&mut self.page_pool),
+        )?;
+        let id = self.builtins.len() as u32;
+        self.builtins.push(inst);
+        Ok(id)
+    }
+
+    /// How many built-in instances exist right now.
+    ///
+    /// Zero after a seat: instances are created by execution, so this counts
+    /// what the program has actually built.
+    pub fn builtin_instance_count(&self) -> usize {
+        self.builtins.len()
+    }
+
     /// Swap the double-buffered block feedback state at the end of a tick.
     pub(crate) fn swap_block_state(&mut self) {
         std::mem::swap(&mut self.block_state, &mut self.block_state_next);

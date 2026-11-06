@@ -311,6 +311,19 @@ pub enum Value<T: rill_core::math::Transcendental> {
         /// Captured argument record (owns its field refs).
         env: ArenaRef,
     },
+    /// A live built-in algorithm instance: a handle into the world's growing
+    /// instance table.
+    ///
+    /// An instance is NOT a compile-time table row addressed by the IR; it is a
+    /// VALUE created by execution, so a program that never executes a call site
+    /// creates nothing. The payload is an index rather than the algorithm
+    /// itself because [`Value`] must be `Clone` and a `Box<dyn …>` is not —
+    /// the same shape [`Value::Opaque`] and [`Value::Callable`]'s `fragment`
+    /// already use.
+    Builtin {
+        /// Index into `WorldState::builtin_instances`.
+        instance: u32,
+    },
     /// A runtime class dictionary — the vtable of a type.
     ///
     /// Layout follows C++ vtables and GHC's dictionary constructors: the
@@ -386,6 +399,7 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::Nil => ValueKind::Nil,
             Value::Opaque(_) => ValueKind::Opaque,
             Value::BuiltinCallable { .. } => ValueKind::Callable,
+            Value::Builtin { .. } => ValueKind::Callable,
             Value::Dictionary { .. } => ValueKind::Dictionary,
         }
     }

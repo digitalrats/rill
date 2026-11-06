@@ -6,7 +6,7 @@ use crate::arena::KernelId;
 use crate::ast::{Decl, Expr, MatchArm, Param, Pattern, Program};
 use crate::error::{CompileError, Span};
 use crate::ir::{
-    BinArith, BuiltinInstance, CmpOp, FragmentIr, Ir, ParamDef, StateLayout, UnOp, ValueBlock,
+    BinArith, BuiltinSpec, CmpOp, FragmentIr, Ir, ParamDef, StateLayout, UnOp, ValueBlock,
     ValueBuiltinOp, ValueEffectOp, ValueInstr, ValueLayout, ValueTerm,
 };
 use crate::mode::Mode;
@@ -704,7 +704,7 @@ struct Lowerer<'a> {
     /// decides.
     fragment_intern: HashMap<u64, Vec<u32>>,
     block_state_slots: usize,
-    builtins: Vec<BuiltinInstance>,
+    builtins: Vec<BuiltinSpec>,
     params: Vec<ParamDef>,
     param_names: HashMap<String, usize>,
     /// Value-track blocks, executed once per run by
@@ -4164,7 +4164,7 @@ impl<'a> Lowerer<'a> {
                 // `Buffer -> … -> Buffer` arrow. Buffer args lower through the
                 // value track (ValueReadInput / buffer arithmetic) into `srcs`;
                 // scalar params are folded into the builtin (currying): a
-                // constant → `BuiltinInstance.params`, a `?name`/param ref →
+                // constant → `BuiltinSpec.params`, a `?name`/param ref →
                 // `param_bindings` (pushed via `set_param` before `process`).
                 // The `Algorithm` stays a pure function over its baked params.
                 if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
@@ -4288,7 +4288,7 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                         let instance = self.builtins.len();
-                        self.builtins.push(BuiltinInstance {
+                        self.builtins.push(BuiltinSpec {
                             name: name.to_string(),
                             params: param_values,
                             kind: crate::builtin::BuiltinKind::Block,
@@ -7732,7 +7732,7 @@ impl<'a> Lowerer<'a> {
                     // arrow (`Buffer -> … -> Buffer`): bake an instance with no
                     // scalars, all Buffer slots open, and return the Callable.
                     let instance = self.builtins.len();
-                    self.builtins.push(BuiltinInstance {
+                    self.builtins.push(BuiltinSpec {
                         name: name.to_string(),
                         params: Vec::new(),
                         kind: crate::builtin::BuiltinKind::Block,
@@ -8952,21 +8952,28 @@ impl<'a> Lowerer<'a> {
         let saved_locals = std::mem::take(&mut self.value_locals);
         let saved_captures = std::mem::take(&mut self.fragment_captures);
 
-        // Fragment-local registers: the operands at 0..operands, then the ONE
-        // result. An operand is an ordinary value — a Buffer, but any value the
-        // boundary can unbox — so there is no "buffer count" to honour.
-        let fst = operands;
+        // Fragment-local registers: the call's ARGUMENTS occupy 0..operands
+        // (that is the frame convention), the built-in handle from capture 0
+        // goes just after them, and the ONE result after that. An operand is an
+        // ordinary value — a Buffer, but any value the boundary can unbox — so
+        // there is no "buffer count" to honour.
+        let callee = operands;
+        self.emit_value(ValueInstr::ValueReadCell {
+            dst: callee,
+            cell: 0,
+        });
+        let fst = operands + 1;
         self.emit_value(ValueInstr::ValueCallForeign {
             dst: fst,
             srcs: (0..operands).collect(),
-            instance,
+            callee,
         });
         let frag = FragmentIr {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: fst + 1,
             output_value_regs: vec![fst],
-            num_capture_cells: 0,
+            num_capture_cells: 1,
         };
         let fid = self.intern_fragment(frag) as usize;
 
@@ -8976,11 +8983,19 @@ impl<'a> Lowerer<'a> {
         self.value_locals = saved_locals;
         self.fragment_captures = saved_captures;
 
-        // Allocate the closure on the OUTER track.
+        // Allocate the closure on the OUTER track. Its env record carries the
+        // built-in handle the fragment reads as capture 0: an instance is a
+        // VALUE created by execution, so the arrow captures it like any other
+        // free variable.
+        let builtin_reg = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueCreateBuiltin {
+            dst: builtin_reg,
+            recipe: instance,
+        });
         let env = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueConstructRecord {
             dst: env,
-            fields: vec![],
+            fields: vec![builtin_reg],
         });
         let callee_reg = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueMakeClosure {

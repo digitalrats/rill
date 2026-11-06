@@ -39,57 +39,46 @@ pub(crate) fn param_at<T: Transcendental, const BUF: usize>(
     }
 }
 
-pub(crate) fn push_builtin_params<T: Transcendental, const BUF: usize>(
+/// Write the named parameters of the instance just created from `recipe`.
+///
+/// A factory builds the algorithm in its DEFAULT state, so everything the
+/// program supplies arrives here, by NAME: a constant from the recipe, and a
+/// live `?name`/`read_param` driver read from the world's bag. The same write
+/// path serves both, so a parameter is one concept with one delivery path.
+///
+/// Called once per CREATED instance. A built-in whose configuration is
+/// STRUCTURAL (`eq_parametric`: the band list sizes the coefficient/history
+/// vectors) declares no names and was configured by its factory, so there is
+/// nothing to write.
+pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
+    instance: u32,
+    recipe: usize,
 ) {
-    let n = ir.builtins.len();
-    for instance in 0..n {
-        // A CONSTANT scalar argument is an ordinary applied argument (partial
-        // application of the declaration's arrow), so it arrives here the same
-        // way a `?name` driver does: as a VALUE written by NAME.
-        //
-        // It has to be re-pushed every tick because `seat` builds the algorithm
-        // with its default state: overwriting a parameter is what keeps the
-        // instance's own history (`y1`, `phase`, coefficients) while the value
-        // changes — which is exactly what `rill-core-dsp` implements
-        // (`set_cutoff` recomputes coefficients and leaves `y1` alone).
-        //
-        // The name comes from the catalog table for the built-in. A built-in
-        // whose configuration is STRUCTURAL (`eq_parametric`: the band list
-        // sizes the coefficient/history vectors) declares no names and is
-        // configured at construction, so there is nothing to write here.
-        let names = crate::types::ffi::foreign_param_names(&ir.builtins[instance].name);
-        let constant = ir.builtins[instance].params.clone();
-        for (arg_pos, v) in constant.iter().enumerate() {
-            let Some(name) = names.get(arg_pos) else {
-                continue;
-            };
-            let pv = rill_core::traits::ParamValue::Float(*v as f32);
-            match &mut world.builtins[instance] {
-                crate::program::BuiltinInst::Block(b) => {
-                    let _ = b.write_parameter(name, pv);
-                }
+    let spec = &ir.builtins[recipe];
+    let names = crate::types::ffi::foreign_param_names(&spec.name);
+    let idx = instance as usize;
+
+    for (arg_pos, v) in spec.params.iter().enumerate() {
+        let Some(name) = names.get(arg_pos) else {
+            continue;
+        };
+        let pv = rill_core::traits::ParamValue::Float(*v as f32);
+        match &mut world.builtins[idx] {
+            crate::program::BuiltinInst::Block(b) => {
+                let _ = b.write_parameter(name, pv);
             }
         }
-        let blen = ir.builtins[instance].param_bindings.len();
-        for k in 0..blen {
-            let (arg_pos, param_idx) = ir.builtins[instance].param_bindings[k];
-            if !world.params_dirty[param_idx] {
-                continue;
-            }
-            // The binding's `arg_pos` is the built-in ARGUMENT position; the
-            // table turns it into the parameter name the algorithm answers to.
-            let Some(name) = names.get(arg_pos) else {
-                world.params_dirty[param_idx] = false;
-                continue;
-            };
-            let v = world.param_value(&ir.params[param_idx].name);
-            world.params_dirty[param_idx] = false;
-            match &mut world.builtins[instance] {
-                crate::program::BuiltinInst::Block(b) => {
-                    let _ = b.write_parameter(name, v);
-                }
+    }
+    for &(arg_pos, param_idx) in &spec.param_bindings {
+        let Some(name) = names.get(arg_pos) else {
+            continue;
+        };
+        let v = world.param_value(&ir.params[param_idx].name);
+        match &mut world.builtins[idx] {
+            crate::program::BuiltinInst::Block(b) => {
+                let _ = b.write_parameter(name, v);
             }
         }
     }
@@ -118,7 +107,6 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), ProcessError> {
-    push_builtin_params(ir, world);
     world.block_len = BUF;
 
     // Release the previous run's captured `world.main` BEFORE this run
@@ -1093,6 +1081,10 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         Dictionary { .. } => 19,
         // `Rational` likewise appends, so every rank above keeps its meaning.
         Rational(_) => 21,
+        // A built-in handle ranks with the other callables: comparing two
+        // algorithms is not a user-visible operation, and grouping it here
+        // keeps every existing rank stable.
+        Builtin { .. } => 10,
     }
 }
 
@@ -3081,12 +3073,33 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let si = buffer_page(ir, world, *src, base);
             si.with_data(|s| world.block_state_next[*slot][..n].copy_from_slice(&s[..n]));
         }
-        ValueInstr::ValueCallForeign {
-            dst,
-            srcs,
-            instance,
-        } => {
-            exec_value_foreign(ir, world, *dst, srcs, *instance, base);
+        ValueInstr::ValueCreateBuiltin { dst, recipe } => {
+            let spec = &ir.builtins[*recipe];
+            match world.create_builtin(spec) {
+                Ok(id) => {
+                    apply_builtin_params(ir, world, id, *recipe);
+                    world.value_regs[*dst + base] =
+                        alloc_owned(ir, world, Value::Builtin { instance: id });
+                }
+                Err(e) => {
+                    world.value_regs[*dst + base] = None;
+                    latch_fault(ir, world, &format!("{e:?}"));
+                }
+            }
+        }
+        ValueInstr::ValueCallForeign { dst, srcs, callee } => {
+            // The callee is a VALUE (a `Value::Builtin` handle), not a table
+            // index: an instance exists because the program created it.
+            let handle = world.value_regs.get(*callee + base).copied().flatten();
+            let Some(instance) = handle.and_then(|r| match world.arena.get(r) {
+                Some(Value::Builtin { instance }) => Some(*instance as usize),
+                _ => None,
+            }) else {
+                world.value_regs[*dst + base] = None;
+                latch_fault(ir, world, "foreign callee is not a built-in value");
+                return;
+            };
+            exec_value_foreign(ir, world, *dst, srcs, instance, base);
         }
         ValueInstr::ValueBufferParamRead { dst, idx } => {
             let n = world.block_len;

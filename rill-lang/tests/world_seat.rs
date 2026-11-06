@@ -81,9 +81,13 @@ fn seat_sizes_the_arena_from_the_ir() {
 }
 
 #[test]
-fn unregistered_foreign_builtin_fails_at_seat() {
-    // A `foreign`-declared name that the registry does not carry must fail when
-    // the world is seated, not at some later run.
+fn unregistered_foreign_builtin_fails_when_executed() {
+    // A `foreign`-declared name that the registry does not carry must fail
+    // LOUDLY. It cannot fail at seat any more: an instance is created by
+    // EXECUTION (the program's own creation instruction), so a world with a
+    // recipe and no factory seats fine and reports the error when the program
+    // reaches the creation. Still loud, just later — and a program that never
+    // reaches the site keeps working, which is the point of the move.
     let ir = compile_ir(
         r"
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
@@ -93,19 +97,28 @@ fn unregistered_foreign_builtin_fails_at_seat() {
     );
     assert!(
         ir.builtins.iter().any(|b| b.name == "gain"),
-        "the declaration must lower to a builtin instance"
+        "the declaration must lower to a builtin RECIPE"
     );
 
+    // Seating records RECIPES; it builds nothing, so it succeeds.
     let mut world = WorldState::<f32, 256>::new(WorldConfig {
         ffi: Some(ForeignRegistry::<f32>::new()),
         ..Default::default()
     });
-    let err = world
+    world
         .seat(&ir)
-        .expect_err("an unregistered foreign built-in must fail at seat");
-
+        .expect("seat records recipes, it does not build instances");
     assert!(
-        matches!(err, rill_lang::CompileError::Unsupported(_)),
-        "seat must report the unresolvable built-in as a CompileError, got: {err:?}"
+        world.builtin_instance_count() == 0,
+        "seat must leave the instance table empty"
+    );
+
+    // EXECUTING the program reaches the creation site, which is where the
+    // missing factory is reported.
+    let err = rill_lang::test_eval::<f32, 256>(&ir, &mut world)
+        .expect_err("reaching an unregistered built-in must fail the run");
+    assert!(
+        format!("{err:?}").contains("is not registered"),
+        "the run must report the unresolvable built-in, got: {err:?}"
     );
 }
