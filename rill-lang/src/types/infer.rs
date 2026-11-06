@@ -3901,17 +3901,21 @@ pub fn infer_program_with_entry(
         }
     }
 
+    // `literal_types` reads only `subst`/`literal_vars`, so compute it BEFORE
+    // `ctx.env` is moved out: the env is the largest field `Ctx` holds, and
+    // cloning it here would copy the whole type environment once per compile.
+    let literal_tys = literal_types(&ctx);
     Ok(TypedProgram {
         program: program.clone(),
         decl_schemes: ctx.decls.clone(),
         cafs,
-        type_env: ctx.env.clone(),
+        type_env: ctx.env,
         fn_param_tys,
         shared_cell_result_tys,
         runst_payload_tys: ctx.runst_payload_tys.clone(),
         mode,
         dict_selections: ctx.dict_selections.clone(),
-        literal_tys: literal_types(&ctx),
+        literal_tys,
         literal_instances: ctx.literal_instances.clone(),
         value_tys: ctx.value_tys.clone(),
     })
