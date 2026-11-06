@@ -346,6 +346,13 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// A `retry` simply drops it, which is why an abandoned attempt leaves no
     /// trace.
     pub(crate) tx: Option<crate::stm::TxLog>,
+    /// Actions forked by `forkIO` that have not run yet.
+    ///
+    /// A fork is a REGION that runs later, not a world: the forked action is a
+    /// first-class value, and running it enters its own region in THIS world. The
+    /// queue holds its OWN claim on the action's arena ref, so the region that
+    /// forked cannot release it when it exits — the fork outlives its parent.
+    pub(crate) forked: Vec<crate::arena::ArenaRef>,
     /// Runtime ST regions, one per `runST` currently executing. `runST` pushes
     /// a region on entry and pops it on exit (regions nest LIFO); the region
     /// token threaded through the region's `ST` computation is
@@ -434,6 +441,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             value_error: None,
             retry_pending: false,
             tx: None,
+            forked: Vec::new(),
             regions: Vec::new(),
             region_ids: Vec::new(),
             next_region: 0,

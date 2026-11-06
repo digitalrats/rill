@@ -2831,6 +2831,23 @@ impl<'a> Lowerer<'a> {
                     });
                     return Ok(self.finish_stm(eff, payload));
                 }
+                // `forkIO action : IO ()` — schedule the action as its own region.
+                if name == "forkIO" {
+                    if call_args.len() != 1 {
+                        return Err(CompileError::Type {
+                            msg: "`forkIO` expects 1 argument".into(),
+                            span: *span,
+                        });
+                    }
+                    let (r, _) = self.lower_value(&call_args[0])?;
+                    let eff = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueEffectOp {
+                        dst: eff,
+                        op: ValueEffectOp::ForkIO,
+                        args: vec![r],
+                    });
+                    return Ok(self.finish_io(eff, ValueTy::Unit));
+                }
                 // `atomically st : IO a` — run the transaction. The body is an
                 // `STM a` value; the effect runs it WHOLE per attempt.
                 if name == "atomically" {
@@ -5042,6 +5059,7 @@ impl<'a> Lowerer<'a> {
             || name == "runST"
             || name == "runSTArray"
             || name == "atomically"
+            || name == "forkIO"
             || name == "retry"
             || name == "newTVar"
             || name == "readTVar"

@@ -361,6 +361,16 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     }
     world.drops_scratch = drops;
 
+    // Run whatever `forkIO` queued: each fork is its own region, and a fork may
+    // fork again. The scratch is taken out of the world for the duration so the
+    // walker can borrow it mutably (same discipline as the entry walk above).
+    let mut fork_drops = std::mem::take(&mut world.drops_scratch);
+    run_forked(ir, world, &mut fork_drops);
+    for r in fork_drops.drain(..) {
+        world.arena.drop_ref(r);
+    }
+    world.drops_scratch = fork_drops;
+
     // The run is one IO REGION: close it now, after the whole action (and every
     // continuation it built) has executed. Everything the action allocated —
     // cells, built-in instances, program-owned streams — is released here.
@@ -6025,6 +6035,16 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             alloc_owned(ir, world, Value::Void)
         }
         // `orElse a b`: run `a`; if it raised `retry`, run `b` instead.
+        // `forkIO action`: take our OWN claim on the action and queue it. The
+        // claim is what lets the fork outlive the region that made it — region
+        // exit releases the region's claim, not ours.
+        crate::ir::ValueEffectOp::ForkIO => {
+            let action = *args.first()?;
+            let action = force(ir, world, action, drops);
+            let owned = copy_owned(ir, world, action)?;
+            world.forked.push(owned);
+            alloc_owned(ir, world, Value::Void)
+        }
         crate::ir::ValueEffectOp::OrElse => {
             let a = *args.first()?;
             let b = *args.get(1)?;
@@ -7226,6 +7246,50 @@ fn rebuild_shared<T: Transcendental, const BUF: usize>(
 /// Blocking (waiting for a TVar to change) is NOT part of this prototype: the
 /// loop re-runs at once. `retry` without a TVar would spin, so the attempt bound
 /// below turns that into a loud error instead of a hang.
+/// Run every action `forkIO` queued, each in its OWN region.
+///
+/// This is where a fork actually runs: a thread here is a region, so the action
+/// enters a region in the same world, runs to completion, and that region is
+/// closed. Forks may fork again, so the queue is drained until it is empty.
+///
+/// The order is FIFO, which makes a program's output deterministic — a real
+/// scheduler would not promise that, but determinism is what makes this testable
+/// and what a single-threaded interpreter can honestly offer.
+fn run_forked<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    drops: &mut Vec<ArenaRef>,
+) {
+    loop {
+        let Some(action) = world.forked.pop() else {
+            return;
+        };
+        // The action is a first-class `IO ()`: project `unIO` and apply it to
+        // the world token, exactly as the entry driver does.
+        let head = force(ir, world, action, drops);
+        let un_io = match world.arena.get(head) {
+            Some(Value::Record(fields)) => fields.first().copied(),
+            _ => None,
+        };
+        if let Some(un_io) = un_io {
+            let region_id = world.next_region;
+            world.next_region += 1;
+            world.region_ids.push(region_id);
+            world.regions.push(crate::program::RegionState::default());
+            if let Some(token_ref) = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN)) {
+                let pair = apply_callable(ir, world, un_io, token_ref, drops);
+                world.arena.drop_ref(token_ref);
+                if let Some(pair) = pair.and_then(|p| force_owned(ir, world, p, drops)) {
+                    world.arena.drop_ref(pair);
+                }
+            }
+            finish_region(ir, world);
+        }
+        // The queue's own claim: released after the action has run.
+        world.arena.drop_ref(action);
+    }
+}
+
 fn exec_atomically<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,

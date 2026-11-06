@@ -266,6 +266,13 @@ pub enum ValueEffectOp {
     WriteTVar,
     /// `orElse a b`: run `a`; if it retries, run `b`.
     OrElse,
+    /// `forkIO action`: schedule an `IO ()` action to run later, in its own
+    /// region, and return immediately.
+    ///
+    /// GHC's `forkIO :: IO () -> IO ThreadId`; the thread id is not modelled
+    /// yet, so this yields unit. The action runs in the SAME world (a thread is
+    /// a region here), which is why no data crosses a boundary to deliver it.
+    ForkIO,
     /// `fromList xs`: allocate a memory input stream over `xs` in the World's
     /// stream table and yield its opaque handle.
     StreamFromList,

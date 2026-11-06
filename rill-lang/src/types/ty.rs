@@ -2419,6 +2419,14 @@ impl TypeEnv {
                 Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
             ),
         );
+        // `forkIO :: IO () -> IO ()` — the action runs later, in its own region.
+        env.builtin_sigs.insert(
+            "forkIO".to_string(),
+            crate::ast::TypeExpr::TFunc(
+                vec![io(vec![crate::ast::TypeExpr::TName("()".into())])],
+                Box::new(io(vec![crate::ast::TypeExpr::TName("()".into())])),
+            ),
+        );
         // STM primitives. The prototype is monomorphic in `Double` for the same
         // reason `retry` is: the nullary/polymorphic reference path would need
         // to look through `TForall`, which this step does not change.
