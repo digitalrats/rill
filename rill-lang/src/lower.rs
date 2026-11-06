@@ -11,6 +11,7 @@ use crate::ir::{
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedProgram;
+use crate::types::symbol::Symbol;
 use crate::types::ty::{concat_map_result_elem, DataInfo, Subst, TypeEnv, ValueTy};
 use crate::types::unify::unify_value;
 use num_bigint::BigInt;
@@ -1921,7 +1922,7 @@ impl<'a> Lowerer<'a> {
     fn note_container(&mut self, vty: &ValueTy) {
         if matches!(
             vty,
-            ValueTy::Con(name, _) if matches!(name.as_str(), "List" | "Map" | "Set" | "Array")
+            ValueTy::Con(name, _) if ["List", "Map", "Set", "Array"].contains(&&*name.as_str())
         ) {
             self.container_tys.push(vty.clone());
         }
@@ -2050,7 +2051,7 @@ impl<'a> Lowerer<'a> {
                             ValueTy::Var(v)
                         })
                         .collect::<Vec<_>>();
-                    Some(ValueTy::Con(rec_candidates[0].clone(), args))
+                    Some(ValueTy::Con(Symbol::intern(&rec_candidates[0]), args))
                 } else {
                     None
                 };
@@ -2068,7 +2069,7 @@ impl<'a> Lowerer<'a> {
                         let fty = self
                             .env
                             .data_types
-                            .get(rname)
+                            .get(&rname.as_str())
                             .and_then(|info| info.field_named(field))
                             .map(|(_, f)| f.ty.clone());
                         let bound = fty.and_then(|ft| {
@@ -2131,7 +2132,7 @@ impl<'a> Lowerer<'a> {
                 };
                 // A record field belongs to the type's single constructor; a
                 // sum type has no selectors, so it has no field to project.
-                let ctors = match self.env.data_types.get(&rec_name) {
+                let ctors = match self.env.data_types.get(&rec_name.as_str()) {
                     Some(DataInfo::Data(ctors)) => ctors.clone(),
                     _ => {
                         return Err(CompileError::Type {
@@ -2197,7 +2198,7 @@ impl<'a> Lowerer<'a> {
                 };
                 // A record field belongs to the type's single constructor; a
                 // sum type has no selectors, so it has no field to project.
-                let ctors = match self.env.data_types.get(&rec_name) {
+                let ctors = match self.env.data_types.get(&rec_name.as_str()) {
                     Some(DataInfo::Data(ctors)) => ctors.clone(),
                     _ => {
                         return Err(CompileError::Type {
@@ -2249,9 +2250,9 @@ impl<'a> Lowerer<'a> {
                     Some(n) if self.env.type_ctor_arity(n).is_some() => {
                         let v = self.next_tyvar;
                         self.next_tyvar += 1;
-                        Some(ValueTy::Con(n.clone(), vec![ValueTy::Var(v)]))
+                        Some(ValueTy::Con(Symbol::intern(n), vec![ValueTy::Var(v)]))
                     }
-                    Some(n) => Some(ValueTy::Con(n.clone(), vec![])),
+                    Some(n) => Some(ValueTy::Con(Symbol::intern(n), vec![])),
                     None => None,
                 };
                 let (scrutinee_reg, scrutinee_vty) = match &scrutinee_expected {
@@ -2263,7 +2264,7 @@ impl<'a> Lowerer<'a> {
                 // intersection of candidate sum types). A scalar match (only
                 // literal/wildcard/variable arms) has no sum.
                 let sum_name = match &scrutinee_vty {
-                    ValueTy::Con(n, _) => Some(n.clone()),
+                    ValueTy::Con(n, _) => Some(n.as_str()),
                     _ if arms
                         .iter()
                         .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _))) =>
@@ -3488,9 +3489,9 @@ impl<'a> Lowerer<'a> {
                             // head-arg-aware dispatch sees `Pair Int Int` rather
                             // than a bare `Pair`.
                             let ret = match rec_args {
-                                Some(a) if !a.is_empty() => ValueTy::Con(name.to_string(), a),
+                                Some(a) if !a.is_empty() => ValueTy::Con(Symbol::intern(name), a),
                                 _ => ValueTy::Con(
-                                    name.to_string(),
+                                    Symbol::intern(name),
                                     record_args_from_fields(&fields, &field_tys),
                                 ),
                             };
@@ -3558,7 +3559,7 @@ impl<'a> Lowerer<'a> {
                         ctor: ctor_idx as u32,
                         payload: payload_regs,
                     });
-                    return Ok((dst, ValueTy::Con(sum_name, vec![])));
+                    return Ok((dst, ValueTy::Con(Symbol::intern(&sum_name), vec![])));
                 }
                 // Newtype constructor: `Hz 440.0` wraps its single argument.
                 if self.env.newtypes.contains_key(name) {
@@ -4081,7 +4082,7 @@ impl<'a> Lowerer<'a> {
                                     .env
                                     .instances
                                     .get(&class_name)
-                                    .and_then(|by_ty| by_ty.get(c));
+                                    .and_then(|by_ty| by_ty.get(&c.as_str()));
                                 match inst {
                                     Some(i) => {
                                         let head_len = i.head_args.len();
@@ -4116,7 +4117,7 @@ impl<'a> Lowerer<'a> {
                         if let ValueTy::Con(c, _) = &container_vty {
                             self.bind_head_args_and_discharge(
                                 &class_name,
-                                c,
+                                &c.as_str(),
                                 &container_vty,
                                 *span,
                             )?;
@@ -4135,7 +4136,7 @@ impl<'a> Lowerer<'a> {
                         let (params, body) = match self.instantiate_method(
                             &class_name,
                             name,
-                            ctor.as_str(),
+                            &ctor.as_str(),
                         ) {
                             Some(r) => r,
                             None => {
@@ -4172,7 +4173,7 @@ impl<'a> Lowerer<'a> {
                         let mut param_tys = crate::types::infer::signature_param_tys_conv(
                             self.env,
                             &class_var,
-                            &crate::types::infer::ClassVarSubst::Ctor(ctor.clone(), Vec::new()),
+                            &crate::types::infer::ClassVarSubst::Ctor(ctor.as_str(), Vec::new()),
                             sig,
                             || {
                                 let v = self.next_tyvar;
@@ -4191,7 +4192,7 @@ impl<'a> Lowerer<'a> {
                             self.env,
                             &class_name,
                             &mut param_tys,
-                            &ctor,
+                            &ctor.as_str(),
                             &self.head_arg_bindings,
                             || {
                                 let v = self.next_tyvar;
@@ -4250,7 +4251,7 @@ impl<'a> Lowerer<'a> {
                         // calls `compose`. Genuine recursion (a body that calls
                         // its own method name) is still caught: the key is held
                         // while the body lowers.
-                        let key = (class_name.clone(), ctor.clone(), name.to_string());
+                        let key = (class_name.clone(), ctor.as_str(), name.to_string());
                         if self.method_lifting.contains(&key) {
                             return Err(CompileError::Type {
                                 msg: format!(
@@ -4408,7 +4409,7 @@ impl<'a> Lowerer<'a> {
                                     // reads its config from the flat list),
                                     // mirroring the signal path.
                                     self.flatten_record_params(
-                                        rec_ty,
+                                        &rec_ty.as_str(),
                                         &call_args[pos],
                                         name,
                                         &mut param_values,
@@ -7217,7 +7218,7 @@ impl<'a> Lowerer<'a> {
         };
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueNewtype { dst, src });
-        Ok((dst, ValueTy::Newtype(name.to_string(), vec![])))
+        Ok((dst, ValueTy::Newtype(Symbol::intern(&name), vec![])))
     }
 
     /// Rebind a primitive method's INSTANCE from the caller's expectation.
@@ -7927,7 +7928,7 @@ impl<'a> Lowerer<'a> {
                     ctor: ctor_idx as u32,
                     payload: vec![],
                 });
-                return Ok((dst, ValueTy::Con(sum_name, vec![])));
+                return Ok((dst, ValueTy::Con(Symbol::intern(&sum_name), vec![])));
             }
             // A non-nullary constructor in value position is an ordinary CURRIED
             // function (Haskell 2010 §4.2.1): `Just :: a -> Maybe a`, so `g =
@@ -10080,7 +10081,7 @@ impl<'a> Lowerer<'a> {
                     .map(|t| self.subtree_size_impl(t, visiting))
                     .sum::<usize>()
             }
-            ValueTy::Con(name, args) => match name.as_str() {
+            ValueTy::Con(name, args) => match name.with_str(|s| s.to_string()).as_str() {
                 // `Integer` is one arena slot: the sum carries a machine word or
                 // a byte container, never a nested VALUE subtree.
                 "Integer" => 1,
@@ -10146,10 +10147,10 @@ impl<'a> Lowerer<'a> {
                     // A DECLARED data type (record, sum, or opaque token)
                     // resolves its shape through `data_types` — a question about
                     // the constructor, not a second type representation.
-                    if !visiting.insert(name.clone()) {
+                    if !visiting.insert(name.as_str()) {
                         return 1;
                     }
-                    let s = match self.env.data_types.get(name) {
+                    let s = match self.env.data_types.get(&name.as_str()) {
                         // One rule for every declared type: the bound is 1 plus
                         // the LARGEST constructor's full field subtree, because
                         // which constructor runs is a runtime choice. A product
@@ -10174,22 +10175,22 @@ impl<'a> Lowerer<'a> {
                                 .sum::<usize>()
                         }
                     };
-                    visiting.remove(name);
+                    visiting.remove(&name.as_str());
                     s
                 }
             },
             ValueTy::Newtype(name, _) => {
-                if !visiting.insert(name.clone()) {
+                if !visiting.insert(name.as_str()) {
                     return 1;
                 }
                 let inner = self
                     .env
                     .newtypes
-                    .get(name)
+                    .get(&name.as_str())
                     .and_then(|n| self.env.vty_of_name(n))
                     .unwrap_or(ValueTy::Double);
                 let s = 1 + self.subtree_size_impl(&inner, visiting);
-                visiting.remove(name);
+                visiting.remove(&name.as_str());
                 s
             }
         }

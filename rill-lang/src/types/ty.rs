@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Decl, Expr, TypeExpr};
 use crate::error::{CompileError, Span};
+use crate::types::symbol::Symbol;
 
 use super::unify::unify_value;
 
@@ -57,9 +58,9 @@ pub enum ValueTy {
     /// a builtin. Whether a name denotes an algebraic data type is a question
     /// asked of the [`TypeEnv::is_declared_data`] query, never of a second type
     /// shape.
-    Con(String, Vec<ValueTy>),
+    Con(Symbol, Vec<ValueTy>),
     /// A newtype wrapping another value type.
-    Newtype(String, Vec<ValueTy>),
+    Newtype(Symbol, Vec<ValueTy>),
     /// A FUNCTION TYPE, exactly GHC's `* -> *`: one argument type and one
     /// result type. `Thunk(a, r)` is `a -> r`.
     ///
@@ -105,7 +106,7 @@ pub enum ValueTy {
     /// A `Con` arm would make `List Int#` indistinguishable from `List Int` for
     /// every consumer that only compares heads, which is exactly the defect this
     /// variant removes.
-    Prim(String),
+    Prim(Symbol),
     /// The type of a DICTIONARY parameter: the runtime witness a constrained
     /// function takes for one of its class constraints (`f :: Num a => a -> a`
     /// carries one `Dict` for `Num a`).
@@ -116,7 +117,7 @@ pub enum ValueTy {
     /// never looked up or compared at run time — it is the static evidence a
     /// `Dict` type exists to make explicit. Two `Dict`s unify exactly when
     /// their class names are equal; a `Dict` never unifies with a data type.
-    Dict(String),
+    Dict(Symbol),
 }
 
 /// Whether `v` is the `Integer` type (`Con("Integer", [])`).
@@ -125,7 +126,7 @@ pub enum ValueTy {
 /// the Integer leaf" asks this instead. ONE helper, so a later change to the
 /// declaration cannot miss a site.
 pub fn is_integer_ty(v: &ValueTy) -> bool {
-    matches!(v, ValueTy::Con(n, args) if n == "Integer" && args.is_empty())
+    matches!(v, ValueTy::Con(n, args) if n.as_str() == "Integer" && args.is_empty())
 }
 
 /// Whether a VALUE type admits a structural `Eq`/`Ord`.
@@ -175,7 +176,7 @@ impl ValueTy {
     /// the one the prelude declares and the one an `instance Num (FixedBuffer
     /// Double)` head spells, which is why there is no second buffer spelling.
     pub fn buffer_ty(elem: ValueTy) -> ValueTy {
-        ValueTy::Con("FixedBuffer".to_string(), vec![elem])
+        ValueTy::Con(Symbol::intern("FixedBuffer"), vec![elem])
     }
 
     /// The buffer's SAMPLE ELEMENT when `self` is a buffer application
@@ -186,7 +187,9 @@ impl ValueTy {
     /// buffer spellings lives anywhere else.
     pub fn buffer_element_ty(&self) -> Option<&ValueTy> {
         match self {
-            ValueTy::Con(name, args) if name == "FixedBuffer" && args.len() == 1 => args.first(),
+            ValueTy::Con(name, args) if name.as_str() == "FixedBuffer" && args.len() == 1 => {
+                args.first()
+            }
             _ => None,
         }
     }
@@ -197,7 +200,7 @@ impl ValueTy {
     }
 
     pub fn bool_ty() -> ValueTy {
-        ValueTy::Con("Bool".to_string(), Vec::new())
+        ValueTy::Con(Symbol::intern("Bool"), Vec::new())
     }
 }
 
@@ -207,7 +210,7 @@ impl ValueTy {
 pub(crate) fn concat_map_result_elem(closure_ty: &ValueTy, source_elem: ValueTy) -> ValueTy {
     match closure_ty {
         ValueTy::Thunk(_, ret) => match ret.as_ref() {
-            ValueTy::Con(name, inner) if name == "List" => {
+            ValueTy::Con(name, inner) if name.as_str() == "List" => {
                 inner.first().cloned().unwrap_or(source_elem)
             }
             _ => source_elem,
@@ -3431,14 +3434,14 @@ impl TypeEnv {
                 }
                 _ => self
                     .vty_of_name(n)
-                    .unwrap_or(ValueTy::Con(n.clone(), vec![])),
+                    .unwrap_or(ValueTy::Con(Symbol::intern(n), vec![])),
             },
             crate::ast::TypeExpr::TApp(head, args) => {
                 let resolved: Vec<ValueTy> =
                     args.iter().filter_map(|a| arg_vty(a, &bound)).collect();
                 self.ctor_application(head, resolved)
             }
-            _ => ValueTy::Con(instance.ty.clone(), vec![]),
+            _ => ValueTy::Con(Symbol::intern(&instance.ty), vec![]),
         }
     }
 
@@ -4273,7 +4276,7 @@ impl TypeEnv {
     ///   denotes a buffer is [`Self::is_buffer_ctor`]'s — neither is a
     ///   representation choice here.
     pub fn ctor_application(&self, head: &str, args: Vec<ValueTy>) -> ValueTy {
-        ValueTy::Con(head.to_string(), args)
+        ValueTy::Con(Symbol::intern(head), args)
     }
 
     /// Whether `name` is a DECLARED data type — a `data`/`data … = …`/abstract
@@ -4805,8 +4808,8 @@ impl TypeEnv {
             // A synonym never reaches here: the expression arm above answers
             // for every alias name. Kept for exhaustiveness.
             TypeEntry::Alias(target) => self.vty_of_name(&target),
-            TypeEntry::Newtype => Some(ValueTy::Newtype(name.to_string(), vec![])),
-            TypeEntry::TypeCtor { .. } => Some(ValueTy::Con(name.to_string(), vec![])),
+            TypeEntry::Newtype => Some(ValueTy::Newtype(Symbol::intern(name), vec![])),
+            TypeEntry::TypeCtor { .. } => Some(ValueTy::Con(Symbol::intern(name), vec![])),
             TypeEntry::Variable => None,
         }
     }
@@ -4946,14 +4949,15 @@ impl TypeEnv {
             }
             // An unboxed primitive is spelled by the name it is registered
             // under (`Int#`), never `Prim("Int#")`.
-            ValueTy::Prim(n) => n.clone(),
+            ValueTy::Prim(n) => n.as_str(),
             // A dictionary is not a data type, so it has no nominal name — spell
             // it as the class witness it is.
             ValueTy::Dict(class) => format!("Dict {class}"),
             ValueTy::Con(n, args) | ValueTy::Newtype(n, args) => {
                 if args.is_empty() {
-                    n.clone()
-                } else if let Some(spelling) = self.source_spelling_named(n, args, names) {
+                    n.as_str()
+                } else if let Some(spelling) = self.source_spelling_named(&n.as_str(), args, names)
+                {
                     // The built-in list/tuple CONSTRUCTORS are spelled with the
                     // syntax the user wrote (`[Int]`, `(a, b)`), not with the
                     // internal constructor name — a diagnostic must quote the
@@ -5071,8 +5075,8 @@ impl TypeEnv {
             ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(v)
             }
-            ValueTy::Con(n, _) => Some(n.clone()),
-            ValueTy::Newtype(n, _) => Some(n.clone()),
+            ValueTy::Con(n, _) => Some(n.as_str()),
+            ValueTy::Newtype(n, _) => Some(n.as_str()),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
             // registered for, so it must not select an instance.
@@ -5111,7 +5115,7 @@ impl TypeEnv {
                         return None;
                     }
                 }
-                return Some(c.clone());
+                return Some(c.as_str());
             }
         }
         None
@@ -5150,8 +5154,10 @@ impl TypeEnv {
         if let Some(info) = self.data_types.get(name) {
             for field in info.constructors().iter().flat_map(|c| c.fields.iter()) {
                 match &field.ty {
-                    ValueTy::Con(inner, _) => self.check_acyclic_name(inner, visiting)?,
-                    ValueTy::Newtype(inner, _) => self.check_acyclic_newtype(inner, visiting)?,
+                    ValueTy::Con(inner, _) => self.check_acyclic_name(&inner.as_str(), visiting)?,
+                    ValueTy::Newtype(inner, _) => {
+                        self.check_acyclic_newtype(&inner.as_str(), visiting)?
+                    }
                     _ => {}
                 }
             }
@@ -5175,9 +5181,11 @@ impl TypeEnv {
         }
         let res = match self.newtypes.get(name) {
             Some(inner) => match self.vty_of_name(inner) {
-                Some(ValueTy::Con(data_name, _)) => self.check_acyclic_name(&data_name, visiting),
+                Some(ValueTy::Con(data_name, _)) => {
+                    self.check_acyclic_name(&data_name.as_str(), visiting)
+                }
                 Some(ValueTy::Newtype(nw_name, _)) => {
-                    self.check_acyclic_newtype(&nw_name, visiting)
+                    self.check_acyclic_newtype(&nw_name.as_str(), visiting)
                 }
                 _ => Ok(()),
             },
@@ -5308,7 +5316,7 @@ pub(crate) fn class_var_param_pattern(
 fn normalize_ctor_app(v: &ValueTy) -> ValueTy {
     match v {
         ValueTy::Con(n, args) | ValueTy::Newtype(n, args) => {
-            ValueTy::Con(n.clone(), args.iter().map(normalize_ctor_app).collect())
+            ValueTy::Con(*n, args.iter().map(normalize_ctor_app).collect())
         }
         ValueTy::TyConApp(f, args) => {
             ValueTy::TyConApp(*f, args.iter().map(normalize_ctor_app).collect())
@@ -5457,9 +5465,9 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             ValueTy::Dict(_) => return None,
             ValueTy::Con(n, args) | ValueTy::Newtype(n, args) => {
                 if args.is_empty() {
-                    n.clone()
+                    n.as_str()
                 } else {
-                    let mut out = n.clone();
+                    let mut out = n.as_str();
                     for a in args {
                         out.push(' ');
                         let nested = matches!(
@@ -5595,8 +5603,8 @@ impl Subst {
                     .map(|a| self.resolve_value_depth(a, depth + 1))
                     .collect();
                 match t {
-                    ValueTy::Newtype(..) => ValueTy::Newtype(name.clone(), resolved),
-                    _ => ValueTy::Con(name.clone(), resolved),
+                    ValueTy::Newtype(..) => ValueTy::Newtype(*name, resolved),
+                    _ => ValueTy::Con(*name, resolved),
                 }
             }
             _ => t.clone(),
@@ -5680,7 +5688,7 @@ mod builtin_array_sig_tests {
             matches!(
                 &args[1],
                 crate::ast::TypeExpr::TApp(n, inner)
-                    if n == "List" && inner.len() == 1
+                    if n.as_str() == "List" && inner.len() == 1
                         && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
                             if p == "Pair" && el.len() == 2)
             ),
@@ -5706,7 +5714,7 @@ mod builtin_array_sig_tests {
                 matches!(
                     &args[assoc_idx],
                     crate::ast::TypeExpr::TApp(n, inner)
-                        if n == "List" && inner.len() == 1
+                        if n.as_str() == "List" && inner.len() == 1
                             && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
                                 if p == "Pair" && el.len() == 2
                                     && !matches!(&el[0], crate::ast::TypeExpr::TName(t)

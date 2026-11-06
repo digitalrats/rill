@@ -92,7 +92,7 @@ pub fn role_of_vty(env: &TypeEnv, ty: &ValueTy) -> Option<FfiSlot> {
     }
     match ty {
         ValueTy::Int | ValueTy::Double | ValueTy::String => Some(FfiSlot::Scalar),
-        ValueTy::Con(name, args) if args.is_empty() && env.is_declared_data(name) => {
+        ValueTy::Con(name, args) if args.is_empty() && env.is_declared_data(&name.as_str()) => {
             Some(FfiSlot::Record)
         }
         _ => None,
@@ -241,7 +241,7 @@ pub fn ffi_record_schema(env: &TypeEnv, type_name: &str) -> Option<FfiRecordSche
                 let ValueTy::Con(band_ty, _) = &args[0] else {
                     unreachable!()
                 };
-                out.push((name.clone(), FfiScalar::BandList(band_ty.clone()), default));
+                out.push((name.clone(), FfiScalar::BandList(band_ty.as_str()), default));
             }
             _ => {} // other non-scalar fields contribute no params.
         }

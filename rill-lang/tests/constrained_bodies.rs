@@ -145,13 +145,13 @@ fn a_constrained_scheme_carries_its_constraint() {
 #[test]
 fn dict_unifies_only_with_the_same_class() {
     let sp = Span::new(0, 1);
-    let num = ValueTy::Dict("Num".to_string());
-    let eq = ValueTy::Dict("Eq".to_string());
+    let num = ValueTy::Dict("Num".into());
+    let eq = ValueTy::Dict("Eq".into());
 
     // Same class: the dictionaries are the same type.
     let mut s = Subst::default();
     unify_value(&num, &num, &mut s, sp).expect("Dict(Num) ~ Dict(Num) must succeed");
-    unify_value(&num, &ValueTy::Dict("Num".to_string()), &mut s, sp)
+    unify_value(&num, &ValueTy::Dict("Num".into()), &mut s, sp)
         .expect("Dict(Num) ~ Dict(Num) must succeed across separate allocations");
 
     // Different classes: a `Num` dictionary is not an `Eq` dictionary.
@@ -167,9 +167,9 @@ fn dict_unifies_only_with_the_same_class() {
     // the class name.
     for data in [
         ValueTy::Int,
-        ValueTy::Con("Num".to_string(), vec![]),
-        ValueTy::Con("Num".to_string(), vec![ValueTy::Int]),
-        ValueTy::Newtype("Num".to_string(), vec![]),
+        ValueTy::Con("Num".into(), vec![]),
+        ValueTy::Con("Num".into(), vec![ValueTy::Int]),
+        ValueTy::Newtype("Num".into(), vec![]),
     ] {
         let mut s = Subst::default();
         assert!(
@@ -193,7 +193,7 @@ fn dict_unifies_only_with_the_same_class() {
 #[test]
 fn dict_has_no_data_interpretation() {
     let env = TypeEnv::with_builtins();
-    let dict = ValueTy::Dict("Num".to_string());
+    let dict = ValueTy::Dict("Num".into());
 
     // A dictionary is not a nominal data type: no instance can be selected by
     // its "name", even though the class name is carried as the id.
@@ -204,7 +204,7 @@ fn dict_has_no_data_interpretation() {
     );
     // ... while a real data type of that spelling does.
     assert_eq!(
-        env.type_name_of_vty(&ValueTy::Con("Num".to_string(), vec![])),
+        env.type_name_of_vty(&ValueTy::Con("Num".into(), vec![])),
         Some("Num".to_string()),
         "control: a nominal data type still names itself"
     );
@@ -232,9 +232,9 @@ fn dict_has_no_data_interpretation() {
         ValueTy::String,
         ValueTy::buffer_ty(ValueTy::Double),
         ValueTy::Unit,
-        ValueTy::Con("Pair".to_string(), vec![]),
-        ValueTy::Newtype("Wrap".to_string(), vec![]),
-        ValueTy::Con("List".to_string(), vec![]),
+        ValueTy::Con("Pair".into(), vec![]),
+        ValueTy::Newtype("Wrap".into(), vec![]),
+        ValueTy::Con("List".into(), vec![]),
         ValueTy::thunk(ValueTy::Double, ValueTy::Int),
         ValueTy::Var(0),
         ValueTy::TyConVar(0),
@@ -254,7 +254,7 @@ fn dict_has_no_data_interpretation() {
     // The rank orders type FORMS, not the dictionary's class: two different
     // class witnesses share a rank (a rank comparison can order, never equate).
     assert_eq!(
-        kind_rank(&ValueTy::Dict("Eq".to_string())),
+        kind_rank(&ValueTy::Dict("Eq".into())),
         dict_rank,
         "the rank is per type form, not per class"
     );
@@ -343,7 +343,7 @@ fn a_superclass_method_resolves_in_a_body() {
     let t = typed("f x y :: Ord a => a -> a -> Bool = (==) x y;\nmain = 0.0;");
     assert_eq!(
         selection_for(&t, "Eq"),
-        Some(ValueTy::Dict("Ord".to_string())),
+        Some(ValueTy::Dict("Ord".into())),
         "`(==)` inside `Ord a =>` records the GIVEN `Ord` witness (the dictionary \
          that arrives), not a concrete Eq instance; selections: {:?}",
         t.dict_selections
@@ -365,7 +365,7 @@ fn a_superclass_method_resolves_in_a_body() {
     let t = typed("g x y :: Ord a => a -> a -> Bool = (<) x y;\nmain = 0.0;");
     assert_eq!(
         selection_for(&t, "Ord"),
-        Some(ValueTy::Dict("Ord".to_string())),
+        Some(ValueTy::Dict("Ord".into())),
         "a DIRECT method of the given class records that class; selections: {:?}",
         t.dict_selections
     );
@@ -388,7 +388,7 @@ fn a_superclass_method_resolves_in_a_body() {
         let prefix = typed(prefix_src);
         assert_eq!(
             selection_for(&infix, class),
-            Some(ValueTy::Dict("Ord".to_string())),
+            Some(ValueTy::Dict("Ord".into())),
             "`{infix_src}` must record the GIVEN `Ord` witness for `{class}`;              selections: {:?}",
             infix.dict_selections
         );

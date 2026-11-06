@@ -4,6 +4,7 @@
 //! All binding groups (top-level, `where`, `let`) use mutual recursion:
 //! every name in the group is visible to every body.
 
+use super::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 
 use super::ty::{
@@ -423,7 +424,7 @@ impl GivenVar {
             // fall back to the NAME the signature spells.
             None => matches!(
                 t,
-                ValueTy::Con(n, _) | ValueTy::Newtype(n, _) if *n == self.name
+                ValueTy::Con(n, _) | ValueTy::Newtype(n, _) if *n == self.name.as_str()
             ),
         }
     }
@@ -437,7 +438,7 @@ impl GivenVar {
             // splices its own arguments, so `m a` becomes `TyConApp(m, [a])` and
             // unifies with `Maybe Double` by binding `m := Maybe`.
             Some(id) => ValueTy::Var(id),
-            None => ValueTy::Con(self.name.clone(), Vec::new()),
+            None => ValueTy::Con(Symbol::intern(&self.name), Vec::new()),
         }
     }
 }
@@ -896,7 +897,7 @@ fn selection_evidence(cv: &ClassVarSubst) -> ValueTy {
         // The applied form, so the evidence describes the whole type:
         // `Ctor("Kleisli", [Maybe])` is `Kleisli Maybe`, which is what a
         // constraint-parameterised instance is keyed against.
-        ClassVarSubst::Ctor(c, lead) => ValueTy::Con(c.clone(), lead.clone()),
+        ClassVarSubst::Ctor(c, lead) => ValueTy::Con(Symbol::intern(c), lead.clone()),
         ClassVarSubst::Var(id) => ValueTy::Var(*id),
     }
 }
@@ -1297,7 +1298,7 @@ pub(crate) fn data_field_vty_with_free(
             if let Some(k) = tyvars.iter().position(|t| *t == head) {
                 ValueTy::TyConApp((k + 1) as u32, vargs)
             } else {
-                ValueTy::Con(head.clone(), vargs)
+                ValueTy::Con(Symbol::intern(&head), vargs)
             }
         }
         crate::ast::TypeExpr::TFunc(args, ret) => {
@@ -1746,7 +1747,7 @@ fn class_var_pattern(ctx: &mut Ctx, sig: &crate::ast::TypeExpr, idx: usize) -> V
     match container_te {
         Some(crate::ast::TypeExpr::TApp(head, type_args)) => {
             let fresh: Vec<ValueTy> = type_args.iter().map(|_| ctx.fresh_vty()).collect();
-            ValueTy::Con(head, fresh)
+            ValueTy::Con(Symbol::intern(&head), fresh)
         }
         _ => unreachable!(
             "class_var_pattern requires a TApp at container_idx (class_var_arg_index guarantees it)"
@@ -2349,7 +2350,7 @@ fn conv(
                     // stands for the partial application (`a := Kleisli m`).
                     if env.type_ctor_arity(ctor).is_some() {
                         ValueTy::Con(
-                            ctor.to_string(),
+                            Symbol::intern(ctor),
                             lead.iter().cloned().chain(vargs).collect(),
                         )
                     } else {
@@ -2454,7 +2455,7 @@ fn conv(
 /// spelled as a value type degrades to its nominal form rather than panicking.
 fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
     env.vty_of_name(name)
-        .unwrap_or_else(|| ValueTy::Con(name.to_string(), vec![]))
+        .unwrap_or_else(|| ValueTy::Con(Symbol::intern(name), vec![]))
 }
 
 /// Prepend a partial instance head's bound args to each container-typed
@@ -3011,7 +3012,7 @@ pub(crate) fn bind_sig_type_vars(
                 // the instance registry is keyed by.
                 if let Some(c) = env.type_name_of_vty(actual) {
                     out.entry(head.clone())
-                        .or_insert_with(|| ValueTy::Con(c, vec![]));
+                        .or_insert_with(|| ValueTy::Con(Symbol::intern(&c), vec![]));
                 }
             }
             // A synonym HEAD expands first, so the pattern's arguments line up
@@ -5727,10 +5728,10 @@ fn bind_pattern(
                     if ctx
                         .env
                         .data_types
-                        .get(n.as_str())
+                        .get(&n.as_str())
                         .is_some_and(|i| !i.constructors().is_empty()) =>
                 {
-                    n.clone()
+                    n.as_str()
                 }
                 _ => fallback_sum.to_string(),
             };
@@ -6176,7 +6177,7 @@ fn infer_expr_expected(
                 // raw `Var(2)`).
                 let arity = ctx.env.type_ctor_arity(rec_name).unwrap_or(0);
                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect::<Vec<_>>();
-                Some(ValueTy::Con(rec_name.clone(), args))
+                Some(ValueTy::Con(Symbol::intern(rec_name), args))
             } else {
                 None
             };
@@ -6192,7 +6193,7 @@ fn infer_expr_expected(
                 });
             }
             match &t.vty {
-                ValueTy::Con(name, args) => match ctx.env.data_types.get(name.as_str()) {
+                ValueTy::Con(name, args) => match ctx.env.data_types.get(&name.as_str()) {
                     // An OPAQUE type is a handle: it has no fields, and saying so
                     // is a different answer from "no field `x` here".
                     Some(DataInfo::Opaque) => Err(CompileError::Type {
@@ -6235,7 +6236,7 @@ fn infer_expr_expected(
                         Some(ValueTy::Con(name, args)) => ctx
                             .env
                             .data_types
-                            .get(name.as_str())
+                            .get(&name.as_str())
                             .and_then(|info| info.field_named(field))
                             .map(|(_, ft)| {
                                 if args.is_empty() {
@@ -6277,7 +6278,7 @@ fn infer_expr_expected(
             match &rt.vty {
                 ValueTy::Con(name, args) => {
                     if matches!(
-                        ctx.env.data_types.get(name.as_str()),
+                        ctx.env.data_types.get(&name.as_str()),
                         Some(DataInfo::Opaque)
                     ) {
                         return Err(CompileError::Type {
@@ -6288,7 +6289,7 @@ fn infer_expr_expected(
                     let fty = ctx
                         .env
                         .data_types
-                        .get(name.as_str())
+                        .get(&name.as_str())
                         .and_then(|info| info.field_named(field))
                         .map(|(_, f)| substitute_field_params(&f.ty, args));
                     let fty = match fty {
@@ -6374,7 +6375,7 @@ fn infer_expr_expected(
                     while args.len() < arity {
                         args.push(ctx.fresh_vty());
                     }
-                    ValueTy::Con(n.clone(), args)
+                    ValueTy::Con(Symbol::intern(n), args)
                 })
             });
             let st = match scrutinee.as_ref() {
@@ -6409,7 +6410,7 @@ fn infer_expr_expected(
             // cannot be pattern-matched (`data W; f w = case w of { … }`).
             if let ValueTy::Con(name, _) = &resolved {
                 if matches!(
-                    ctx.env.data_types.get(name.as_str()),
+                    ctx.env.data_types.get(&name.as_str()),
                     Some(DataInfo::Opaque)
                 ) {
                     return Err(CompileError::Type {
@@ -6423,7 +6424,9 @@ fn infer_expr_expected(
             // constructors decide. That is a question about the constructor
             // (`is_declared_data`), not about the type's shape.
             let scrutinee_sum = match &resolved {
-                ValueTy::Con(name, _) if ctx.env.is_declared_data(name) => Some(name.clone()),
+                ValueTy::Con(name, _) if ctx.env.is_declared_data(&name.as_str()) => {
+                    Some(name.as_str())
+                }
                 _ => None,
             };
             if arms
@@ -6481,9 +6484,9 @@ fn infer_expr_expected(
                         while args.len() < arity {
                             args.push(ctx.fresh_vty());
                         }
-                        ValueTy::Con(sum_name.clone(), args)
+                        ValueTy::Con(Symbol::intern(&sum_name), args)
                     }
-                    None => ValueTy::Con(sum_name.clone(), vec![]),
+                    None => ValueTy::Con(Symbol::intern(&sum_name), vec![]),
                 };
                 unify_value(&scrutinee_vty, &pin_ty, &mut ctx.subst, *span)?;
                 let result =
@@ -6864,7 +6867,10 @@ fn infer_ref_expected(
                         container: Some(&exp),
                         method: name,
                         class_var: &class_var,
-                        cv_subst: ClassVarSubst::Ty(ValueTy::Con(ty_name.clone(), Vec::new())),
+                        cv_subst: ClassVarSubst::Ty(ValueTy::Con(
+                            Symbol::intern(&ty_name),
+                            Vec::new(),
+                        )),
                         sig,
                         body: &body,
                         params: &params,
@@ -8813,7 +8819,7 @@ fn infer_apply_impl_inner(
         let vt = infer_const_value_expected(ctx, &args[0], Some(&inner))?;
         unify_value(&vt, &inner, &mut ctx.subst, args[0].span())?;
         return Ok(ArrowTy::value_channel(ValueTy::Newtype(
-            name.to_string(),
+            Symbol::intern(&name),
             vec![],
         )));
     }
@@ -8881,7 +8887,12 @@ fn infer_apply_impl_inner(
                 span,
             )? {
                 let at = infer_method_under_given(ctx, &class_var, &given, sig, args, span)?;
-                record_selection(ctx, span, &class_name, &ValueTy::Dict(given.class.clone()));
+                record_selection(
+                    ctx,
+                    span,
+                    &class_name,
+                    &ValueTy::Dict(Symbol::intern(&given.class)),
+                );
                 return Ok(at);
             }
             // No GIVEN witness. If the body is under a declared context at all,
@@ -9209,7 +9220,10 @@ fn infer_apply_impl_inner(
                         container: Some(&exp),
                         method: name,
                         class_var: &class_var,
-                        cv_subst: ClassVarSubst::Ty(ValueTy::Con(ty_name.clone(), Vec::new())),
+                        cv_subst: ClassVarSubst::Ty(ValueTy::Con(
+                            Symbol::intern(&ty_name),
+                            Vec::new(),
+                        )),
                         sig,
                         body: &body,
                         params: &params,
@@ -9737,7 +9751,11 @@ fn infer_apply_impl_inner(
             let class_info_for_container = ctx.env.typeclasses.get(&class_name).cloned();
             let container_expected: Option<ValueTy> = match &expected {
                 Some(ValueTy::Con(c, args)) => {
-                    let inst = ctx.env.instances.get(&class_name).and_then(|m| m.get(c));
+                    let inst = ctx
+                        .env
+                        .instances
+                        .get(&class_name)
+                        .and_then(|m| m.get(&c.as_str()));
                     match inst {
                         Some(i) => {
                             let head_len = i.head_args.len();
@@ -9773,7 +9791,7 @@ fn infer_apply_impl_inner(
             // args and discharge the constraints, then match the class pattern
             // against the REMAINING args.
             let container_head: Option<String> = match &container_vty {
-                ValueTy::Con(c, _) => Some(c.clone()),
+                ValueTy::Con(c, _) => Some(c.as_str()),
                 _ => None,
             };
             let (head_args, _) = match &container_head {
@@ -9970,7 +9988,8 @@ fn infer_apply_impl_inner(
                     let role = (*r)?;
                     match (&role, p) {
                         (crate::types::ffi::FfiSlot::Record, ValueTy::Con(rec_ty, _)) => {
-                            let schema = crate::types::ffi::ffi_record_schema(&ctx.env, rec_ty);
+                            let schema =
+                                crate::types::ffi::ffi_record_schema(&ctx.env, &rec_ty.as_str());
                             (!schema.is_some_and(|s| s.fields.iter().all(|(_, _, d)| d.is_some())))
                                 .then_some(role)
                         }
@@ -10092,7 +10111,7 @@ fn infer_apply_impl_inner(
                         // the folded param list.
                         match &args[pos] {
                             Expr::Record(..) => {
-                                if !ctx.env.data_types.contains_key(rec_ty.as_str()) {
+                                if !ctx.env.data_types.contains_key(&rec_ty.as_str()) {
                                     return Err(CompileError::Type {
                                         msg: format!(
                                             "unknown record type `{rec_ty}` for foreign `{name}`"
