@@ -208,6 +208,52 @@ pub enum ValueBuiltinOp {
 /// closure. They read and mutate the program's
 /// [`WorldState`](crate::program::WorldState), which is the runtime
 /// realization of `realWorld`.
+/// The one place a NAME denotes an effect primitive.
+///
+/// A name that lowers to a [`ValueEffectOp`] is not a call: it is an
+/// INSTRUCTION, and its typing rule (`runST`'s rank-2 application, the ST
+/// primitives' region phantom) is its own. Before this table the mapping was
+/// re-written at 23 `match name { "x" => Some(ValueEffectOp::…) }` sites spread
+/// through `lower.rs`, so a rename silently changed semantics and a new
+/// primitive had to be added in every one.
+///
+/// The ARITY of each is its signature's (see `builtin_sigs`), so it is not
+/// repeated here.
+pub fn effect_op_of(name: &str) -> Option<ValueEffectOp> {
+    Some(match name {
+        "runST" => ValueEffectOp::RunST,
+        "runSTArray" => ValueEffectOp::RunSTArray,
+        "atomically" => ValueEffectOp::Atomically,
+        "retry" => ValueEffectOp::Retry,
+        "orElse" => ValueEffectOp::OrElse,
+        "forkIO" => ValueEffectOp::ForkIO,
+        "newTVar" => ValueEffectOp::NewTVar,
+        "readTVar" => ValueEffectOp::ReadTVar,
+        "writeTVar" => ValueEffectOp::WriteTVar,
+        "newSTRef" => ValueEffectOp::NewStRef,
+        "readSTRef" => ValueEffectOp::ReadStRef,
+        "writeSTRef" => ValueEffectOp::WriteStRef,
+        "modifySTRef" => ValueEffectOp::ModifyStRef,
+        "newArrayFlat" => ValueEffectOp::NewArrayFlat,
+        "readArrayFlat" => ValueEffectOp::ReadArrayFlat,
+        "writeArrayFlat" => ValueEffectOp::WriteArrayFlat,
+        "modifyArrayFlat" => ValueEffectOp::ModifyArrayFlat,
+        "getBounds" => ValueEffectOp::GetArrayBounds,
+        "getElems" => ValueEffectOp::GetArrayElems,
+        "newArrayFromListFlat" => ValueEffectOp::NewArrayFromListFlat,
+        "fromList" => ValueEffectOp::StreamFromList,
+        "toList" => ValueEffectOp::StreamToList,
+        "write" => ValueEffectOp::StreamWrite,
+        "read" => ValueEffectOp::StreamRead,
+        "atEnd" => ValueEffectOp::StreamAtEnd,
+        "unread" => ValueEffectOp::StreamUnread,
+        "connect" => ValueEffectOp::StreamConnect,
+        "makeInputStream" => ValueEffectOp::StreamMakeInput,
+        "makeOutputStream" => ValueEffectOp::StreamMakeOutput,
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueEffectOp {
     /// `runST st`: enter a fresh, isolated region; apply the `ST` value's

@@ -2759,12 +2759,12 @@ impl<'a> Lowerer<'a> {
                 }
                 // `newTVar`/`readTVar`/`writeTVar` — STM primitives, wrapped in
                 // the `STM` record like the ST ones are wrapped in `ST`.
-                if let Some(op) = match name {
-                    "newTVar" => Some(ValueEffectOp::NewTVar),
-                    "readTVar" => Some(ValueEffectOp::ReadTVar),
-                    "writeTVar" => Some(ValueEffectOp::WriteTVar),
-                    _ => None,
-                } {
+                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
+                    matches!(
+                        op,
+                        ValueEffectOp::NewTVar | ValueEffectOp::ReadTVar | ValueEffectOp::WriteTVar
+                    )
+                }) {
                     let arity = match op {
                         ValueEffectOp::WriteTVar => 2,
                         _ => 1,
@@ -2870,13 +2870,15 @@ impl<'a> Lowerer<'a> {
                 // closure wrapped in the `ST s a` record (the `unST` field).
                 // `runST` supplies the region's state token; `Monad (ST s)`'s
                 // `bind` threads the successor token between effects.
-                if let Some(op) = match name {
-                    "newSTRef" => Some(ValueEffectOp::NewStRef),
-                    "readSTRef" => Some(ValueEffectOp::ReadStRef),
-                    "writeSTRef" => Some(ValueEffectOp::WriteStRef),
-                    "modifySTRef" => Some(ValueEffectOp::ModifyStRef),
-                    _ => None,
-                } {
+                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
+                    matches!(
+                        op,
+                        ValueEffectOp::NewStRef
+                            | ValueEffectOp::ReadStRef
+                            | ValueEffectOp::WriteStRef
+                            | ValueEffectOp::ModifyStRef
+                    )
+                }) {
                     let arity = if matches!(op, ValueEffectOp::NewStRef | ValueEffectOp::ReadStRef)
                     {
                         1
@@ -2957,16 +2959,18 @@ impl<'a> Lowerer<'a> {
                 // so it can never be reached. The reservation is deliberately
                 // consistent across both passes — no silent disagreement about
                 // which `getBounds` a call means.
-                if let Some(op) = match name {
-                    "newArrayFlat" => Some(ValueEffectOp::NewArrayFlat),
-                    "newArrayFromListFlat" => Some(ValueEffectOp::NewArrayFromListFlat),
-                    "readArrayFlat" => Some(ValueEffectOp::ReadArrayFlat),
-                    "writeArrayFlat" => Some(ValueEffectOp::WriteArrayFlat),
-                    "modifyArrayFlat" => Some(ValueEffectOp::ModifyArrayFlat),
-                    "getBounds" => Some(ValueEffectOp::GetArrayBounds),
-                    "getElems" => Some(ValueEffectOp::GetArrayElems),
-                    _ => None,
-                } {
+                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
+                    matches!(
+                        op,
+                        ValueEffectOp::NewArrayFlat
+                            | ValueEffectOp::NewArrayFromListFlat
+                            | ValueEffectOp::ReadArrayFlat
+                            | ValueEffectOp::WriteArrayFlat
+                            | ValueEffectOp::ModifyArrayFlat
+                            | ValueEffectOp::GetArrayBounds
+                            | ValueEffectOp::GetArrayElems
+                    )
+                }) {
                     return self.lower_starray_effect(name, op, call_args, *span);
                 }
                 // io-streams primitives. Each action lowers to an `IO a`
@@ -2976,12 +2980,14 @@ impl<'a> Lowerer<'a> {
                 // (the interpreter's `exec_stream_effect`): `fromList` allocates
                 // a memory input stream, `toList` drains one, `write` pushes (or
                 // closes with `Nothing`) into an output stream such as `stdout`.
-                if let Some(op) = match name {
-                    "fromList" => Some(ValueEffectOp::StreamFromList),
-                    "toList" => Some(ValueEffectOp::StreamToList),
-                    "write" => Some(ValueEffectOp::StreamWrite),
-                    _ => None,
-                } {
+                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
+                    matches!(
+                        op,
+                        ValueEffectOp::StreamFromList
+                            | ValueEffectOp::StreamToList
+                            | ValueEffectOp::StreamWrite
+                    )
+                }) {
                     let arity = if matches!(op, ValueEffectOp::StreamWrite) {
                         2
                     } else {
@@ -3047,15 +3053,17 @@ impl<'a> Lowerer<'a> {
                 // token by the interpreter. `makeInputStream`/
                 // `makeOutputStream` additionally capture the program's closure
                 // operand in that effect closure's env; the handler applies it.
-                if let Some(op) = match name {
-                    "read" => Some(ValueEffectOp::StreamRead),
-                    "atEnd" => Some(ValueEffectOp::StreamAtEnd),
-                    "unread" => Some(ValueEffectOp::StreamUnread),
-                    "connect" => Some(ValueEffectOp::StreamConnect),
-                    "makeInputStream" => Some(ValueEffectOp::StreamMakeInput),
-                    "makeOutputStream" => Some(ValueEffectOp::StreamMakeOutput),
-                    _ => None,
-                } {
+                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
+                    matches!(
+                        op,
+                        ValueEffectOp::StreamRead
+                            | ValueEffectOp::StreamAtEnd
+                            | ValueEffectOp::StreamUnread
+                            | ValueEffectOp::StreamConnect
+                            | ValueEffectOp::StreamMakeInput
+                            | ValueEffectOp::StreamMakeOutput
+                    )
+                }) {
                     let arity = if matches!(
                         op,
                         ValueEffectOp::StreamUnread | ValueEffectOp::StreamConnect
@@ -5071,31 +5079,11 @@ impl<'a> Lowerer<'a> {
         .any(|n| name == s(n));
         collection
             || self.env.foreign_sigs.contains_key(name)
-            || name == "runST"
-            || name == "runSTArray"
-            || name == "atomically"
-            || name == "forkIO"
-            || name == "orElse"
-            || name == "retry"
-            || name == "newTVar"
-            || name == "readTVar"
-            || name == "writeTVar"
-            // The ST cell primitives are lowered to `ValueEffectOp`s in
-            // `Expr::Apply` — never captured as free variables by a lambda.
-            || matches!(
-                name,
-                "newSTRef"
-                    | "readSTRef"
-                    | "writeSTRef"
-                    | "modifySTRef"
-                    | "newArrayFlat"
-                    | "newArrayFromListFlat"
-                    | "readArrayFlat"
-                    | "writeArrayFlat"
-                    | "modifyArrayFlat"
-                    | "getBounds"
-                    | "getElems"
-            )
+            // Every EFFECT primitive comes from the ONE table: the list that
+            // used to be spelled out here had to be kept in step with
+            // `ir::effect_op_of` by hand, and a rename in one place silently
+            // changed whether a lambda captured the name.
+            || crate::ir::effect_op_of(name).is_some()
             // Value-track builtins lowered in `Expr::Apply` (one-pole
             // smoothing, buffer elementwise ops): compile-time primitives, never
             // captured as free variables by a lambda. The io-streams operations

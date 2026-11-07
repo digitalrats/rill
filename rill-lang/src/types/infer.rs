@@ -8311,17 +8311,26 @@ fn infer_apply_impl_inner(
     // `STArray s i e`, so the payload's phantom is unified with the region's
     // (rather than rejected) and the region result becomes the frozen
     // `Array i e` — which must still not mention the phantom.
-    let is_runst_array = name == "runSTArray";
-    let is_runst = (name == "runST" || is_runst_array)
-        && ctx.env.builtin_sigs.get(name).is_some_and(|sig| {
-            matches!(
-                sig,
-                crate::ast::TypeExpr::TFunc(args, _)
-                    if args
-                        .first()
-                        .is_some_and(|a| matches!(a, crate::ast::TypeExpr::TForall(_, _)))
-            )
-        });
+    // The KIND comes from the ONE effect table, not from comparing names here:
+    // `runST`/`runSTArray` are EFFECT primitives with their own typing rule
+    // (rank-2 application, the region phantom `s`, the escape check), which no
+    // generic call rule provides.
+    let is_runst_array = matches!(
+        crate::ir::effect_op_of(name),
+        Some(crate::ir::ValueEffectOp::RunSTArray)
+    );
+    let is_runst = matches!(
+        crate::ir::effect_op_of(name),
+        Some(crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray)
+    ) && ctx.env.builtin_sigs.get(name).is_some_and(|sig| {
+        matches!(
+            sig,
+            crate::ast::TypeExpr::TFunc(args, _)
+                if args
+                    .first()
+                    .is_some_and(|a| matches!(a, crate::ast::TypeExpr::TForall(_, _)))
+        )
+    });
     if is_runst {
         if args.len() != 1 {
             return Err(CompileError::Type {
