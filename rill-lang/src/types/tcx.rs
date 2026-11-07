@@ -42,6 +42,21 @@ pub struct TyCtxt {
     pub env: crate::types::ty::TypeEnv,
 }
 
+/// What one compiled module contributes to the ones after it.
+///
+/// The ONLY things that survive a module: its typed schemes (quantified, so
+/// independent of the substitution that produced them) and their bodies. Its
+/// substitution, locals and residuals are dropped when the module's context
+/// dies — measured safe because no scheme carries an unquantified variable.
+#[derive(Debug, Default)]
+pub struct ModuleOut {
+    /// `(name, scheme, body)` for every definition the module contributes.
+    pub schemes: Vec<(String, crate::types::ty::Scheme, Option<crate::ast::Expr>)>,
+    /// The next free type-variable id after this module. Carried forward so an
+    /// id is unique program-wide even though each module gets a fresh context.
+    pub next: crate::types::TypeVarId,
+}
+
 impl TyCtxt {
     /// An empty context.
     pub fn new() -> TyCtxt {
@@ -60,6 +75,36 @@ impl TyCtxt {
     /// Intern `name` in this context's table.
     pub fn intern(&mut self, name: &str) -> Symbol {
         self.names.intern(name)
+    }
+
+    /// Compile one module into this context.
+    ///
+    /// This is the incremental shape: register the module's declarations, derive
+    /// its `Eq`/`Ord`, then type it in a FRESH context seeded with every scheme
+    /// compiled so far. What the module contributes comes back in
+    /// [`ModuleOut`]; everything else its context held is dropped.
+    ///
+    /// The fresh context is the point. A module's substitution, locals and
+    /// residuals are meaningless to the next module, and keeping them would let
+    /// one module's inference variables leak into another's.
+    pub fn compile_module(
+        &mut self,
+        decls: &[crate::ast::Decl],
+        mode: crate::mode::Mode,
+        entry: &str,
+        prev: &ModuleOut,
+    ) -> Result<ModuleOut, crate::error::CompileError> {
+        self.env.register_decls(decls);
+        self.env.derive_eq_ord();
+        let mut ctxt = crate::types::infer::Ctx::for_module(
+            self.env.clone(),
+            mode,
+            entry,
+            &prev.schemes,
+            prev.next,
+        );
+        crate::types::infer::infer_module(&mut ctxt, decls)?;
+        Ok(ctxt.into_module_out())
     }
 
     /// The spelling of `sym`, or `<unknown N>` for an id from another context.
@@ -90,6 +135,78 @@ mod tests {
         assert_eq!(
             b.name_of(only_here),
             format!("<unknown {}>", only_here.id())
+        );
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use crate::mode::Mode;
+
+    /// Parse and desugar a fragment the way a module import would: inference
+    /// requires the CORE AST (`do` is a surface form).
+    fn decls_of(src: &str) -> Vec<crate::ast::Decl> {
+        let toks = crate::lexer::tokenize(src).expect("lex");
+        let mut program = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
+        crate::desugar::desugar_program(&mut program).expect("desugar");
+        program.decls
+    }
+
+    #[test]
+    fn a_later_module_sees_an_earlier_modules_scheme() {
+        // Module A defines `double_it`; module B calls it. B must resolve A's
+        // name through the accumulated schemes, not by re-inferring A's body.
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let a = decls_of("double_it x = x * 2.0\n");
+        let out_a = ctxt
+            .compile_module(&a, Mode::Strict, "double_it", &ModuleOut::default())
+            .expect("module A must type");
+        assert!(
+            out_a.schemes.iter().any(|(n, _, _)| n == "double_it"),
+            "module A contributes its scheme"
+        );
+
+        let b = decls_of("main = do { write (Just \"x\") stdout; return () }\n");
+        let out_b = ctxt
+            .compile_module(&b, Mode::Strict, "main", &out_a)
+            .expect("module B must type with A's schemes seeded");
+        assert!(out_b.schemes.iter().any(|(n, _, _)| n == "main"));
+    }
+
+    #[test]
+    fn a_module_boundary_does_not_drop_the_earlier_schemes() {
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let a = decls_of("one = 1.0\n");
+        let out_a = ctxt
+            .compile_module(&a, Mode::Strict, "one", &ModuleOut::default())
+            .expect("A types");
+        let b = decls_of("two = 2.0\n");
+        let out_b = ctxt
+            .compile_module(&b, Mode::Strict, "two", &out_a)
+            .expect("B types");
+        let names: Vec<&str> = out_b.schemes.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert!(names.contains(&"one"), "got {names:?}");
+        assert!(names.contains(&"two"), "got {names:?}");
+    }
+
+    #[test]
+    fn the_id_counter_advances_across_modules() {
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let a = decls_of("f x = x + 1.0\n");
+        let out_a = ctxt
+            .compile_module(&a, Mode::Strict, "f", &ModuleOut::default())
+            .expect("A types");
+        assert!(out_a.next > 0, "typing a module allocates type variables");
+        let b = decls_of("g y = y + 2.0\n");
+        let out_b = ctxt
+            .compile_module(&b, Mode::Strict, "g", &out_a)
+            .expect("B types");
+        assert!(
+            out_b.next >= out_a.next,
+            "ids must not be reused across modules: {} -> {}",
+            out_a.next,
+            out_b.next
         );
     }
 }

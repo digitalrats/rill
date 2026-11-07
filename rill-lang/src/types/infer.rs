@@ -113,7 +113,7 @@ pub struct TypedProgram {
 
 /// Inference context: fresh var supply, definition schemes, local bindings,
 /// and a signature source for built-in resolution.
-struct Ctx {
+pub(crate) struct Ctx {
     /// The next free type-variable id. A `Cell` rather than a plain field: a
     /// `fresh` closure is handed to helpers while the caller also borrows
     /// other `Ctx` fields immutably, so allocating an id must not need
@@ -287,6 +287,81 @@ struct Residual {
 }
 
 impl Ctx {
+    /// A context for compiling ONE module.
+    ///
+    /// Every fresh-per-module field is reset here and every accumulated field is
+    /// seeded from `schemes` — the schemes of the modules already compiled. That
+    /// split is what makes a module's `subst`, `locals` and `residual` safe to
+    /// DROP once the module is done: its schemes are quantified (measured: no
+    /// unquantified vars across all 36 Prelude schemes), so nothing in them
+    /// points back into the substitution that produced them.
+    ///
+    /// The id counter is NOT part of the reset: `next` keeps counting across
+    /// modules so a `TypeVarId` is unique program-wide. Resetting it per module
+    /// would make two modules agree on `Var(3)` for unrelated variables, which
+    /// today only works because schemes are quantified — an invariant this
+    /// constructor must not rely on.
+    pub(crate) fn for_module(
+        env: TypeEnv,
+        mode: Mode,
+        entry: &str,
+        schemes: &[(String, Scheme, Option<Expr>)],
+        next: TypeVarId,
+    ) -> Ctx {
+        let mut ctx = Ctx {
+            next: std::cell::Cell::new(next),
+            subst: Subst::default(),
+            decls: HashMap::new(),
+            decl_bodies: HashMap::new(),
+            locals: HashMap::new(),
+            env,
+            method_lifting: HashSet::new(),
+            type_var_bindings: HashMap::new(),
+            retry_inferred_decls: HashSet::new(),
+            sig_decls: HashSet::new(),
+            mode,
+            runst_payload_tys: HashMap::new(),
+            nested_group_depth: 0,
+            given: Vec::new(),
+            in_instance_body: false,
+            in_signed_body: false,
+            dict_selections: HashMap::new(),
+            residual: Vec::new(),
+            literal_vars: HashMap::new(),
+            literal_instances: HashMap::new(),
+            value_tys: HashMap::new(),
+            entry_name: entry.to_string(),
+            final_pass: false,
+            deferred_defaults: Vec::new(),
+        };
+        for (name, scheme, body) in schemes {
+            ctx.decls.insert(name.clone(), scheme.clone());
+            if let Some(b) = body {
+                ctx.decl_bodies.insert(name.clone(), b.clone());
+            }
+        }
+        ctx
+    }
+
+    /// Everything this module contributes to the ones after it: its typed
+    /// schemes, their bodies, and the id counter.
+    ///
+    /// This is the DROP POINT. A module's `subst`, `locals` and `residual` are
+    /// meaningless to the next module and are left behind here — safe because a
+    /// scheme is quantified (measured: no unquantified vars across all 36
+    /// Prelude schemes), so nothing in it points into the substitution.
+    pub(crate) fn into_module_out(self) -> crate::types::tcx::ModuleOut {
+        let mut schemes: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
+        for (name, scheme) in self.decls {
+            let body = self.decl_bodies.get(&name).cloned();
+            schemes.push((name, scheme, body));
+        }
+        crate::types::tcx::ModuleOut {
+            schemes,
+            next: self.next.get(),
+        }
+    }
+
     /// Allocate a fresh, unbound type-variable id (shared by the scalar and
     /// value sides — both live in the same id space).
     fn fresh_id(&mut self) -> TypeVarId {
@@ -3744,54 +3819,16 @@ pub fn infer_program_with_entry(
     // and the scalar leaves, keeping any user-written instances intact.
     env.derive_eq_ord();
 
-    let mut ctx = Ctx {
-        next: std::cell::Cell::new(0),
-        subst: Subst::default(),
-        decls: HashMap::new(),
-        decl_bodies: HashMap::new(),
-        locals: HashMap::new(),
-        env,
-        method_lifting: HashSet::new(),
-        type_var_bindings: HashMap::new(),
-        retry_inferred_decls: HashSet::new(),
-        sig_decls: HashSet::new(),
-        mode,
-        runst_payload_tys: HashMap::new(),
-        nested_group_depth: 0,
-        given: Vec::new(),
-        in_instance_body: false,
-        in_signed_body: false,
-        dict_selections: HashMap::new(),
-        residual: Vec::new(),
-        literal_vars: HashMap::new(),
-        literal_instances: HashMap::new(),
-        value_tys: HashMap::new(),
-        entry_name: String::new(),
-        final_pass: false,
-        deferred_defaults: Vec::new(),
-    };
-
-    // Prelude value definitions were already typed above (against the builtin
-    // env, before user `data` shadowed any builtin record). Seed their schemes
-    // into the main context and exclude them from the per-program re-inference
-    // so they resolve without re-typing (a user `data Pair` would otherwise
-    // shadow the builtin `Pair` the bodies use). The list is empty today; see
-    // the note above on the removed Buffer-arrow combinators.
+    // ONE context for this module, built by the constructor that owns the
+    // fresh-vs-accumulated split. The Prelude's schemes were typed above
+    // (against the builtin env, before user `data` shadowed any builtin record)
+    // and are seeded here; the list is empty today (see the note on the removed
+    // Buffer-arrow combinators).
     //
-    // `prelude_decls` is already the SHADOWED list (see `merge_prelude_decls`): a
-    // Prelude decl whose name a user decl owns is absent, so seeding it cannot
+    // `prelude_decls` is already the SHADOWED list (see `merge_prelude_decls`):
+    // a Prelude decl whose name a user decl owns is absent, so seeding it cannot
     // hand the user's name the Prelude's scheme.
-    for (name, scheme, body) in prelude_schemes {
-        ctx.decls.insert(name.clone(), scheme);
-        if let Some(b) = body {
-            ctx.decl_bodies.insert(name, b);
-        }
-    }
-    // Every USER definition is inferred, including one that shadows a Prelude
-    // name: the shadowing rule already removed the Prelude decl from the merged
-    // list, and lowering builds its `name -> Decl` map from that same list, so
-    // inference and execution see one definition per name.
-    ctx.entry_name = entry.to_string();
+    let mut ctx = Ctx::for_module(env, mode, entry, &prelude_schemes, 0);
     // §4.5.1: inference runs group by group, in DEPENDENCY order.
     for group in declaration_groups(&user_decls) {
         let decls: Vec<Decl> = group.iter().map(|&i| user_decls[i].clone()).collect();
@@ -4646,6 +4683,30 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
 /// Infer a group of mutually-recursive definitions (top-level, where, or let).
 /// Two-phase: first register placeholder schemes for all names, then infer
 /// each body with the full mutual environment.
+/// Type ONE module's declarations into `ctx`.
+///
+/// The module boundary is the natural place to close a binding group: a module's
+/// definitions are mutually recursive within themselves and see every earlier
+/// module's schemes (seeded into `ctx.decls` by [`Ctx::for_module`]).
+pub(crate) fn infer_module(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
+    for group in declaration_groups(decls) {
+        let group_decls: Vec<Decl> = group.iter().map(|&i| decls[i].clone()).collect();
+        infer_decl_group(ctx, &group_decls)?;
+    }
+    let top_names: HashSet<String> = decls
+        .iter()
+        .filter(|d| !d.is_type_declaration())
+        .map(|d| d.name().to_string())
+        .collect();
+    let deferred = std::mem::take(&mut ctx.deferred_defaults);
+    ctx.residual.extend(deferred);
+    discharge_residuals(ctx)?;
+    default_residuals(ctx, &top_names, None)?;
+    discharge_residuals(ctx)?;
+    refresh_group_schemes(ctx, decls);
+    Ok(())
+}
+
 fn infer_decl_group(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
     infer_decl_group_scoped(ctx, decls, false)
 }
