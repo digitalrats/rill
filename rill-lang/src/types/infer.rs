@@ -3698,91 +3698,12 @@ pub fn infer_program_with_entry(
             program.decls = all_defs;
         }
     }
-    for decl in &program.decls {
-        match decl {
-            Decl::TypeAlias { name, target, .. } => {
-                env.type_aliases.insert(name.clone(), target.clone());
-            }
-            Decl::Newtype { name, target, .. } => {
-                env.newtypes.insert(name.clone(), target.clone());
-            }
-            _ => {}
-        }
-    }
-    for decl in &program.decls {
-        match decl {
-            Decl::Data {
-                name,
-                tyvars,
-                fields,
-                ..
-            } => {
-                let mut free: Vec<String> = Vec::new();
-                let fields_ty: Vec<crate::types::ty::ConstructorField> = fields
-                    .iter()
-                    .map(|(f, t, strict)| crate::types::ty::ConstructorField {
-                        name: Some(f.clone()),
-                        ty: data_field_vty_with_free(&env, tyvars, t, &mut free),
-                        strict: *strict,
-                    })
-                    .collect();
-                env.data_types.insert(
-                    name.clone(),
-                    DataInfo::Data(vec![crate::types::ty::ConstructorInfo {
-                        name: name.clone(),
-                        fields: fields_ty,
-                    }]),
-                );
-                if !tyvars.is_empty() {
-                    env.data_arities.insert(name.clone(), tyvars.len());
-                }
-            }
-            Decl::Abstract { name, tyvars, .. } => {
-                // Opaque types register exactly like records for NAME
-                // resolution (so signatures may mention them), but carry no
-                // constructors or fields — inference rejects constructing,
-                // projecting, updating, and matching one.
-                env.data_types.insert(name.clone(), DataInfo::Opaque);
-                if !tyvars.is_empty() {
-                    env.data_arities.insert(name.clone(), tyvars.len());
-                }
-            }
-            Decl::Sum {
-                name,
-                tyvars,
-                ctors,
-                ..
-            } => {
-                let mut free: Vec<String> = Vec::new();
-                let ctors_ty: Vec<crate::types::ty::ConstructorInfo> = ctors
-                    .iter()
-                    .map(|(c, ts)| crate::types::ty::ConstructorInfo {
-                        name: c.clone(),
-                        fields: ts
-                            .iter()
-                            .map(|(t, strict)| crate::types::ty::ConstructorField {
-                                name: None,
-                                ty: data_field_vty_with_free(&env, tyvars, t, &mut free),
-                                strict: *strict,
-                            })
-                            .collect(),
-                    })
-                    .collect();
-                env.data_types
-                    .insert(name.clone(), DataInfo::Data(ctors_ty));
-                // A parameterized SUM records its arity exactly like a record:
-                // `data Opt a = …` has kind `* -> *`, which is what the kind
-                // projection must answer (Haskell 2010 §4.1.1 gives a data
-                // declaration its parameter count). The old exclusion existed
-                // only because the two constructor-application shapes could not
-                // unify; there is one `Con` shape now.
-                if !tyvars.is_empty() {
-                    env.data_arities.insert(name.clone(), tyvars.len());
-                }
-            }
-            _ => {}
-        }
-    }
+    // Synonyms, newtypes, classes, instances and foreign signatures come from
+    // `register_decls` above. DATA declarations are a separate phase: their
+    // field types resolve through the alias/newtype registry, and the Prelude was
+    // typed between the two phases so a user `data` cannot shadow a builtin
+    // record its bodies use (see `TypeEnv::register_data_decls`).
+    env.register_data_decls(&program.decls);
 
     // Reject recursive data types / newtypes: v1 guarantees acyclic value
     // graphs at compile time (the `strict` contract), keeping the arena

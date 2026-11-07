@@ -3266,6 +3266,99 @@ impl TypeEnv {
         }
     }
 
+    /// Register a fragment's DATA declarations: `data`, `sum` and `abstract`.
+    ///
+    /// A separate PHASE from [`Self::register_decls`], and deliberately so. A
+    /// data type's field types resolve through the alias/newtype registry, so
+    /// `register_decls` (which fills that registry) must have run over the same
+    /// fragment first — that is the ordering `data P = { x: Angles }; type
+    /// Angles = Double` needs.
+    ///
+    /// The split also carries an ORDER requirement ACROSS fragments: the Prelude
+    /// is typed before a user `data` is registered, so a user `data Pair` cannot
+    /// shadow the builtin record the Prelude's own bodies project. A caller must
+    /// therefore type the Prelude fragment between its `register_decls` call and
+    /// the `register_data_decls` call for user declarations — see
+    /// [`crate::types::infer::infer_program_with_entry`].
+    pub(crate) fn register_data_decls(&mut self, decls: &[Decl]) {
+        for decl in decls {
+            match decl {
+                Decl::Data {
+                    name,
+                    tyvars,
+                    fields,
+                    ..
+                } => {
+                    let mut free: Vec<String> = Vec::new();
+                    let fields_ty: Vec<ConstructorField> = fields
+                        .iter()
+                        .map(|(f, t, strict)| ConstructorField {
+                            name: Some(f.clone()),
+                            ty: crate::types::infer::data_field_vty_with_free(
+                                self, tyvars, t, &mut free,
+                            ),
+                            strict: *strict,
+                        })
+                        .collect();
+                    self.data_types.insert(
+                        name.clone(),
+                        DataInfo::Data(vec![ConstructorInfo {
+                            name: name.clone(),
+                            fields: fields_ty,
+                        }]),
+                    );
+                    if !tyvars.is_empty() {
+                        self.data_arities.insert(name.clone(), tyvars.len());
+                    }
+                }
+                Decl::Abstract { name, tyvars, .. } => {
+                    // Opaque types register exactly like records for NAME
+                    // resolution (so signatures may mention them), but carry no
+                    // constructors or fields — inference rejects constructing,
+                    // projecting, updating, and matching one.
+                    self.data_types.insert(name.clone(), DataInfo::Opaque);
+                    if !tyvars.is_empty() {
+                        self.data_arities.insert(name.clone(), tyvars.len());
+                    }
+                }
+                Decl::Sum {
+                    name,
+                    tyvars,
+                    ctors,
+                    ..
+                } => {
+                    let mut free: Vec<String> = Vec::new();
+                    let ctors_ty: Vec<ConstructorInfo> = ctors
+                        .iter()
+                        .map(|(c, ts)| ConstructorInfo {
+                            name: c.clone(),
+                            fields: ts
+                                .iter()
+                                .map(|(t, strict)| ConstructorField {
+                                    name: None,
+                                    ty: crate::types::infer::data_field_vty_with_free(
+                                        self, tyvars, t, &mut free,
+                                    ),
+                                    strict: *strict,
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    // A parameterized SUM records its arity exactly like a
+                    // record: `data Opt a = …` has kind `* -> *`, which is what
+                    // the kind projection must answer (Haskell 2010 §4.1.1
+                    // gives a data declaration its parameter count).
+                    self.data_types
+                        .insert(name.clone(), DataInfo::Data(ctors_ty));
+                    if !tyvars.is_empty() {
+                        self.data_arities.insert(name.clone(), tyvars.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Superclass auto-derivation: `instance Monad T` synthesizes
     /// `Applicative T` and `Functor T`; `instance Applicative T` synthesizes
     /// `Functor T`. Explicit instances always win. The derived bodies are the

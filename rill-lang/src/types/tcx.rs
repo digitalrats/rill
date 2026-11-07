@@ -94,7 +94,11 @@ impl TyCtxt {
         entry: &str,
         prev: &ModuleOut,
     ) -> Result<ModuleOut, crate::error::CompileError> {
+        // Two registration phases, matching the whole-program path: names and
+        // signatures first, then the DATA declarations whose field types resolve
+        // through the alias/newtype registry those names filled.
         self.env.register_decls(decls);
+        self.env.register_data_decls(decls);
         self.env.derive_eq_ord();
         let mut ctxt = crate::types::infer::Ctx::for_module(
             self.env.clone(),
@@ -188,6 +192,23 @@ mod incremental_tests {
         let names: Vec<&str> = out_b.schemes.iter().map(|(n, _, _)| n.as_str()).collect();
         assert!(names.contains(&"one"), "got {names:?}");
         assert!(names.contains(&"two"), "got {names:?}");
+    }
+
+    #[test]
+    fn a_later_module_may_use_an_earlier_modules_data_type() {
+        // Module A declares a data type and a value of it; module B names the
+        // type in a signature. B must see A's declaration, which is only true if
+        // the module boundary carries registrations forward.
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let a = decls_of("data Color = Red | Green\nred = Red\n");
+        let out_a = ctxt
+            .compile_module(&a, Mode::Strict, "red", &ModuleOut::default())
+            .expect("module A must type");
+        let b = decls_of("paint :: Color -> Color\npaint c = c\n");
+        let out_b = ctxt
+            .compile_module(&b, Mode::Strict, "paint", &out_a)
+            .expect("module B must see A's data type");
+        assert!(out_b.schemes.iter().any(|(n, _, _)| n == "paint"));
     }
 
     #[test]
