@@ -1813,6 +1813,57 @@ modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = bind
 __prelude_end = ();
 "#;
 
+/// One implicitly-imported module: a named source plus the properties that say
+/// whether and how it is registered.
+pub struct Module {
+    /// The module's name, for diagnostics.
+    pub name: &'static str,
+    /// Its source text.
+    pub source: &'static str,
+    /// Whether the tokenizer may spell `Int#`-style primitive names here.
+    pub allow_hash_names: bool,
+    /// The evaluation mode this module requires, if any: `None` is always
+    /// imported, `Some(Complete)` only into a lazily-evaluated program.
+    pub requires_mode: Option<Mode>,
+}
+
+impl Module {
+    /// Whether this module is imported into a program running `mode`.
+    pub fn is_imported_by(&self, mode: Mode) -> bool {
+        self.requires_mode.is_none_or(|required| required == mode)
+    }
+}
+
+/// The implicit import list: every module a rill program sees BEFORE its own
+/// source, in order. `primitives` comes first because the others may name what
+/// it introduces.
+pub const IMPLICIT_MODULES: &[Module] = &[
+    Module {
+        name: "primitives",
+        source: PRIMITIVES,
+        allow_hash_names: true,
+        requires_mode: None,
+    },
+    Module {
+        name: "prelude",
+        source: PRELUDE,
+        allow_hash_names: false,
+        requires_mode: None,
+    },
+    Module {
+        name: "lazy-prelude",
+        source: LAZY_PRELUDE,
+        allow_hash_names: false,
+        requires_mode: Some(Mode::Complete),
+    },
+    Module {
+        name: "foreign-catalog",
+        source: BUILTIN_FOREIGN_DECLS,
+        allow_hash_names: false,
+        requires_mode: None,
+    },
+];
+
 /// The Prelude additions that only a LAZY program may have.
 ///
 /// `from` is an infinite lazy list. Under [`Mode::Strict`] recursion is banned
@@ -2380,18 +2431,16 @@ impl TypeEnv {
         // may name what it introduces. Tokenized with hash names allowed — see
         // [`PRIMITIVES`] — because those names are the compiler's, not the
         // language's.
-        register_prelude_with(&mut env, PRIMITIVES, true);
-        register_prelude(&mut env, PRELUDE);
+        // The IMPLICIT IMPORT: each module this program's mode accepts, in
+        // order. There is no separate "prelude" path — a module is a module.
+        for module in IMPLICIT_MODULES {
+            if module.is_imported_by(mode) {
+                register_prelude_with(&mut env, module.source, module.allow_hash_names);
+            }
+        }
         // Every `Monad` instance derives its `Applicative`/`Functor`
         // superclasses; one derivation pass after the whole prelude is parsed.
         env.derive_superclass_instances();
-        // Builtin foreign catalog: the migrated legacy builtins' declarations
-        // plus the record types their params need. Parsed the same way as the
-        // preludes — a parse failure here is a compiler bug.
-        register_prelude(&mut env, BUILTIN_FOREIGN_DECLS);
-        if mode == Mode::Complete {
-            register_prelude(&mut env, LAZY_PRELUDE);
-        }
         // Builtin polymorphic functions: `runST : (forall s. ST s a) -> a` is a
         // forall-typed ordinary function (NOT a foreign decl — FFI conversion
         // hits its `other` arm on `forall`, and it is not instance-dispatched).
