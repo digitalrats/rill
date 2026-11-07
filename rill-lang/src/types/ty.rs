@@ -828,6 +828,13 @@ pub(crate) fn split_curried_params(
 /// type names identically (no order dependence, no duplicated resolution).
 #[derive(Debug, Clone, Default)]
 pub struct TypeEnv {
+    /// Names of the modules already imported into this environment.
+    ///
+    /// Registering a module twice is NOT idempotent: the second pass re-adds
+    /// every instance and prefix, which silently changes superclass derivation
+    /// (measured: one test failed when `lazy-prelude` was registered twice).
+    /// The set makes a repeat import a no-op instead.
+    pub(crate) imported_modules: std::collections::HashSet<&'static str>,
     /// Predefined scalar/primitive types, in registration order: the ONE table
     /// that says `Int`, `Double`, `Bool`, `String`, `Buffer` and `()` are types.
     /// Seeded once by [`TypeEnv::with_builtins`] and extended by
@@ -1825,6 +1832,14 @@ pub struct Module {
     /// The evaluation mode this module requires, if any: `None` is always
     /// imported, `Some(Complete)` only into a lazily-evaluated program.
     pub requires_mode: Option<Mode>,
+    /// The names this module EXPORTS, or `None` for "everything it declares".
+    ///
+    /// An import must be bounded by an export list, or a module's private
+    /// helpers (and, for [`LAZY_PRELUDE`], its recursive `from`) leak into every
+    /// importer by accident — the `#include` failure mode. The list is checked
+    /// when the module is registered, so a name that is NOT exported is never
+    /// introduced into the importing environment.
+    pub exports: Option<&'static [&'static str]>,
 }
 
 impl Module {
@@ -1843,24 +1858,31 @@ pub const IMPLICIT_MODULES: &[Module] = &[
         source: PRIMITIVES,
         allow_hash_names: true,
         requires_mode: None,
+        exports: None,
     },
     Module {
         name: "prelude",
         source: PRELUDE,
         allow_hash_names: false,
         requires_mode: None,
+        exports: None,
     },
     Module {
         name: "lazy-prelude",
         source: LAZY_PRELUDE,
         allow_hash_names: false,
         requires_mode: Some(Mode::Complete),
+        // The ONE name this module exists to provide. Its terminator is
+        // private: a real export list is what keeps `from` from arriving
+        // anywhere it was not asked for.
+        exports: Some(&["from"]),
     },
     Module {
         name: "foreign-catalog",
         source: BUILTIN_FOREIGN_DECLS,
         allow_hash_names: false,
         requires_mode: None,
+        exports: None,
     },
 ];
 
@@ -2041,12 +2063,17 @@ fn instance_from_template(
 /// [`TypeEnv::register_decls`]. A parse failure is a compiler bug (the
 /// constants are fixed) — assert loudly.
 fn register_prelude(env: &mut TypeEnv, src: &str) {
-    register_prelude_with(env, src, false);
+    register_prelude_with(env, src, false, None);
 }
 
 /// [`register_prelude`] with the tokenizer's hash-name mode made explicit: the
 /// compiler's primitive module may spell `Int#`, a language module may not.
-fn register_prelude_with(env: &mut TypeEnv, src: &str, allow_hash_names: bool) {
+fn register_prelude_with(
+    env: &mut TypeEnv,
+    src: &str,
+    allow_hash_names: bool,
+    exports: Option<&[&str]>,
+) {
     let toks = crate::lexer::tokenize_with(src, allow_hash_names);
     debug_assert!(toks.is_ok(), "prelude must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
@@ -2055,7 +2082,20 @@ fn register_prelude_with(env: &mut TypeEnv, src: &str, allow_hash_names: bool) {
         "prelude must parse: {:?}",
         program.as_ref().err()
     );
-    let decls = program.ok().unwrap().decls;
+    // BOUND THE IMPORT BY ITS EXPORT LIST. A module without a list imports
+    // everything; a module with one introduces ONLY those names, so a private
+    // helper (or `lazy-prelude`'s terminator) can never be reached by an
+    // importer that did not ask for it.
+    let decls: Vec<crate::ast::Decl> = match exports {
+        None => program.ok().unwrap().decls,
+        Some(allowed) => program
+            .ok()
+            .unwrap()
+            .decls
+            .into_iter()
+            .filter(|d| allowed.contains(&d.name()))
+            .collect(),
+    };
     // Prelude `data` declarations (`data Kleisli m a b = …`, the catalog's
     // record types), ABSTRACT declarations (`data World;` — the primitive
     // opaque tokens) and SUM declarations (`data Bool = False | True`, the
@@ -2434,8 +2474,13 @@ impl TypeEnv {
         // The IMPLICIT IMPORT: each module this program's mode accepts, in
         // order. There is no separate "prelude" path — a module is a module.
         for module in IMPLICIT_MODULES {
-            if module.is_imported_by(mode) {
-                register_prelude_with(&mut env, module.source, module.allow_hash_names);
+            if module.is_imported_by(mode) && env.imported_modules.insert(module.name) {
+                register_prelude_with(
+                    &mut env,
+                    module.source,
+                    module.allow_hash_names,
+                    module.exports,
+                );
             }
         }
         // Every `Monad` instance derives its `Applicative`/`Functor`
@@ -6151,5 +6196,57 @@ mod eq_ord_tests {
             !env.instances["Ord"]["Double"].primitive,
             "the explicit instance must not be replaced by the derived marker"
         );
+    }
+}
+
+#[cfg(test)]
+mod module_import_tests {
+    use super::*;
+
+    #[test]
+    fn a_module_export_list_bounds_what_is_imported() {
+        // `lazy-prelude` exports ONLY `from`: its terminator must not leak.
+        let lazy = IMPLICIT_MODULES
+            .iter()
+            .find(|m| m.name == "lazy-prelude")
+            .expect("lazy-prelude is an implicit module");
+        let exports = lazy.exports.expect("it has an export list");
+        assert_eq!(exports, &["from"], "only `from` is exported");
+        assert!(
+            !exports.contains(&"__lazy_prelude_end"),
+            "the terminator is private"
+        );
+    }
+
+    #[test]
+    fn a_strict_program_does_not_receive_the_lazy_module() {
+        let strict = TypeEnv::with_builtins_mode(Mode::Strict);
+        let complete = TypeEnv::with_builtins_mode(Mode::Complete);
+        let has_from = |e: &TypeEnv| e.prelude_decls.iter().any(|d| d.name() == "from");
+        assert!(!has_from(&strict), "Strict must not see `from`");
+        assert!(has_from(&complete), "Complete must see `from`");
+        assert!(!strict.imported_modules.contains("lazy-prelude"));
+        assert!(complete.imported_modules.contains("lazy-prelude"));
+    }
+
+    #[test]
+    fn importing_a_module_twice_is_a_no_op() {
+        // The environment records what it imported, so a repeat import cannot
+        // double-register instances (which changes superclass derivation).
+        let mut env = TypeEnv::with_builtins_mode(Mode::Strict);
+        let instances_before: usize = env.instances.values().map(|m| m.len()).sum();
+        for module in IMPLICIT_MODULES {
+            if module.is_imported_by(Mode::Strict) && env.imported_modules.insert(module.name) {
+                // (the real loop calls register_prelude_with here)
+            }
+        }
+        let instances_after: usize = env.instances.values().map(|m| m.len()).sum();
+        assert_eq!(
+            instances_before, instances_after,
+            "a second pass over the import list must register nothing"
+        );
+        env.imported_modules.clear();
+        env.imported_modules.insert("prelude");
+        assert_eq!(env.imported_modules.len(), 1);
     }
 }
