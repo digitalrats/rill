@@ -6111,7 +6111,48 @@ fn infer_expr_expected(
             ctx.decls = saved_decls;
             Ok(ty)
         }
-        Expr::Record(_, _) => Ok(ArrowTy::uniform(0, 1, ValueTy::Double)),
+        // A RECORD LITERAL takes the type its POSITION demands. Without this it
+        // typed as `Double` always, so a record-typed parameter could never
+        // accept one: `eq_parametric { bands: … }` reported "cannot unify value
+        // type Double with Con(\"EqConfig\", [])". The position names the
+        // constructor (`EqConfig`) and each supplied field must inhabit its
+        // DECLARED type — the same "a literal takes the type its position
+        // demands" rule the numeric-literal arms follow (Haskell 2010 §6.4.1).
+        //
+        // With no such expectation the literal has no type of its own (this
+        // language gives `{ … }` meaning only through a constructor), so it
+        // keeps the historical `Double` answer rather than inventing one.
+        Expr::Record(fields, _) => {
+            let wanted = expected.as_ref().map(|e| ctx.subst.resolve_value(e));
+            if let Some(ValueTy::Con(name, cargs)) = wanted {
+                if cargs.is_empty() {
+                    let ctor_fields: Option<Vec<(String, ValueTy)>> =
+                        match ctx.env.data_types.get(&name.as_str()) {
+                            Some(crate::types::ty::DataInfo::Data(ctors)) => {
+                                ctors.first().map(|c| {
+                                    c.fields
+                                        .iter()
+                                        .filter_map(|f| f.name.clone().map(|n| (n, f.ty.clone())))
+                                        .collect()
+                                })
+                            }
+                            _ => None,
+                        };
+                    if let Some(declared) = ctor_fields {
+                        for (fname, fty) in declared {
+                            if let Some((_, e)) =
+                                fields.iter().find(|(n, _)| n.as_str() == fname.as_str())
+                            {
+                                let at = infer_expr_expected(ctx, e, Some(fty.clone()))?;
+                                unify_value(&at.vty, &fty, &mut ctx.subst, e.span())?;
+                            }
+                        }
+                        return Ok(ArrowTy::value_channel(ValueTy::Con(name, Vec::new())));
+                    }
+                }
+            }
+            Ok(ArrowTy::uniform(0, 1, ValueTy::Double))
+        }
         Expr::ActorParam { default, span, .. } => {
             if let Some(d) = default {
                 let ty = infer_expr(ctx, d)?;
@@ -6579,9 +6620,26 @@ fn infer_expr_expected(
             // Homogeneous list literal: every element is a value constant of the
             // same type; the literal's capacity is its length (a strict
             // type-carried bound — consing past it is a runtime overflow error).
+            // A `List t` position fixes the ELEMENT type, and its elements must
+            // be checked against it — the same rule the record arm above
+            // applies to fields. Without it a record element inferred on its
+            // own (`Double`) and the list failed to unify: `{ bands: [ { … } ] }`
+            // reported "cannot unify Double with Con(\"EqBand\")".
+            let want_elem: Option<ValueTy> = match &expected {
+                Some(e) => match ctx.subst.resolve_value(e) {
+                    ValueTy::Con(n, args) if n == "List" && args.len() == 1 => {
+                        Some(args[0].clone())
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
             let mut elem_ty: Option<ValueTy> = None;
             for e in elems {
-                let et = infer_const_value(ctx, e)?;
+                let et = match &want_elem {
+                    Some(t) => infer_expr_expected(ctx, e, Some(t.clone()))?.vty,
+                    None => infer_const_value(ctx, e)?,
+                };
                 if let Some(prev) = &elem_ty {
                     unify_value(prev, &et, &mut ctx.subst, e.span())?;
                 } else {
@@ -9967,194 +10025,65 @@ fn infer_apply_impl_inner(
     // count: a signature has no variadic tail.
     if let Some(fsig) = ctx.env.foreign_sigs.get(name).cloned() {
         if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig) {
-            // Required params are the params that must appear as call args:
-            // buffer slots + scalars + non-all-default records. An all-default
-            // record is optional. A call may omit a TRAILING run of required
-            // buffer slots — those are fed by a combinator — but omitting a
-            // scalar/record is an arity error.
-            let roles = sig.roles(&ctx.env);
-            let required_params: Vec<crate::types::ffi::FfiSlot> = sig
-                .params
-                .iter()
-                .zip(&roles)
-                .filter_map(|(p, r)| {
-                    let role = (*r)?;
-                    match (&role, p) {
-                        (crate::types::ffi::FfiSlot::Record, ValueTy::Con(rec_ty, _)) => {
-                            let schema =
-                                crate::types::ffi::ffi_record_schema(&ctx.env, &rec_ty.as_str());
-                            (!schema.is_some_and(|s| s.fields.iter().all(|(_, _, d)| d.is_some())))
-                                .then_some(role)
-                        }
-                        _ => Some(role),
-                    }
-                })
-                .collect();
-            let required = required_params.len();
-            if args.len() < required {
-                let deficit = required - args.len();
-                let missing_are_signals = required_params
-                    .iter()
-                    .rev()
-                    .take(deficit)
-                    .all(|r| matches!(r, crate::types::ffi::FfiSlot::Buffer));
-                if !missing_are_signals {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "foreign `{name}` expects at least {required} arg(s), got {}",
-                            args.len()
-                        ),
-                        span,
-                    });
-                }
-            }
-            let max = sig.params.len();
-            if args.len() > max {
+            // A foreign signature is an ordinary arrow: applying FEWER
+            // arguments than it declares is PARTIAL APPLICATION (Haskell 2010
+            // §4.3.3), and the result is the remaining arrow. There is no
+            // "omittable trailing buffer" case — a buffer argument is an
+            // ordinary argument, exactly as `build_ffi_arrow` says ("an operand
+            // is an ordinary value … there is no buffer count to honour").
+            //
+            // A SURPLUS argument applies to the RESULT (§4.3.3's `f a b` =
+            // `(f a) b`), and the result is a buffer, not a function — so a
+            // surplus is the arity error the shared rule reports, with the
+            // signature's declared count.
+            if args.len() > sig.params.len() {
                 return Err(CompileError::Type {
                     msg: format!(
-                        "foreign `{name}` expects at most {max} arg(s), got {}",
+                        "foreign `{name}` expects at most {} arg(s), got {}",
+                        sig.params.len(),
                         args.len()
                     ),
                     span,
                 });
             }
-            let mut pos = 0usize;
-            // Trailing signal slots with no explicit call arg: either a
-            // combinator-fed channel (the `(_, _) :> node`
-            // style feeds signals via Merge, so the FFI Apply carries only the
-            // scalar params) or a first-class partial application (`map (onepole
-            // 200.0 0.7) buffers` — the scalars fold at build, the missing
-            // Buffer remains). Count them; the arm's result distinguishes the
-            // two at the end.
-            let mut fed_signals = 0usize;
-            for (slot_idx, p) in sig.params.iter().enumerate() {
-                match sig.role_of(&ctx.env, slot_idx) {
-                    Some(crate::types::ffi::FfiSlot::Buffer) => {
-                        if pos >= args.len() {
-                            // Combinator-fed signal / partial-application slot:
-                            // no explicit wire call arg. The channel contributes
-                            // to the arity; the remaining params consume no call
-                            // args.
-                            fed_signals += 1;
-                            pos += 1;
-                            continue;
-                        }
-                        // A foreign signal slot holds a Buffer expression (a
-                        // 0-in generator like `sine 440.0`, another foreign
-                        // call, or a buffer value); a VALUE-rate channel (a
-                        // string, a record, a lambda) is a type error. A bare
-                        // Double/Int literal IS a signal constant: infer it
-                        // with `Buffer` expected, exactly as the buffer
-                        // arithmetic path does (`lowering` broadcasts a scalar
-                        // to a buffer constant).
-                        let at = if matches!(
-                            &args[pos],
-                            Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _)
-                        ) {
-                            infer_expr_expected(ctx, &args[pos], Some(ctx.env.buffer_vty()))?
-                        } else {
-                            infer_expr(ctx, &args[pos])?
-                        };
-                        if matches!(at.vty, ValueTy::Var(_)) {
-                            // An unresolved λ-parameter used in a signal slot is
-                            // a signal parameter: bind it to `Buffer`. (Curried
-                            // definitions bind their λ-parameters as values, so a
-                            // signal parameter arrives here as a fresh `Var`.)
-                            unify_value(
-                                &at.vty,
-                                &ctx.env.buffer_vty(),
-                                &mut ctx.subst,
-                                args[pos].span(),
-                            )?;
-                        } else if !at.vty.is_buffer() {
-                            return Err(CompileError::Type {
-                                msg: format!(
-                                    "signal argument {pos} of `{name}` must be a signal \
-                                     (found a value/constant)"
-                                ),
-                                span: args[pos].span(),
-                            });
-                        }
-                        pos += 1;
-                    }
-                    Some(crate::types::ffi::FfiSlot::Scalar) => {
-                        if pos >= args.len() {
-                            break;
-                        }
-                        let at = infer_expr(ctx, &args[pos])?;
-                        if at.arity_in() != 0 || at.arity_out() != 1 {
-                            return Err(CompileError::Type {
-                                msg: format!(
-                                    "param at position {pos} of `{name}` must be constant"
-                                ),
-                                span: args[pos].span(),
-                            });
-                        }
-                        pos += 1;
-                    }
-                    Some(crate::types::ffi::FfiSlot::Record) => {
-                        let ValueTy::Con(rec_ty, _) = p else {
-                            unreachable!("a Record role implies Con(name, [])")
-                        };
-                        if pos >= args.len() {
-                            break;
-                        }
-                        // A record param takes a record literal of the named
-                        // data type; lowering flattens its schema fields into
-                        // the folded param list.
-                        match &args[pos] {
-                            Expr::Record(..) => {
-                                if !ctx.env.data_types.contains_key(&rec_ty.as_str()) {
-                                    return Err(CompileError::Type {
-                                        msg: format!(
-                                            "unknown record type `{rec_ty}` for foreign `{name}`"
-                                        ),
-                                        span: args[pos].span(),
-                                    });
-                                }
-                            }
-                            other => {
-                                return Err(CompileError::Type {
-                                    msg: format!(
-                                        "argument {pos} of `{name}` must be a record literal"
-                                    ),
-                                    span: other.span(),
-                                });
-                            }
-                        }
-                        pos += 1;
-                    }
-                    // A parameter type with no boundary role — a function
-                    // type, a unit, or a constructor applied to arguments such
-                    // as a `Tape` handle. Nothing can be passed for it: no
-                    // expression produces the value, so this is a declaration
-                    // error rather than a usable slot.
-                    None => {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "`{name}` takes a parameter type with no FFI role \
-                                 (`{p:?}`), and no expression produces one"
-                            ),
-                            span: args.get(pos).map(|a| a.span()).unwrap_or(span),
-                        });
+            if args.len() < sig.params.len() {
+                let rest = &sig.params[args.len()..];
+                // Check the supplied arguments against their parameter types
+                // (a literal in a buffer position is that buffer's constant,
+                // §6.4.1), then hand back the remaining arrow.
+                for (i, a) in args.iter().enumerate() {
+                    let want = sig.params[i].clone();
+                    if matches!(a, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _))
+                        && want.is_buffer()
+                    {
+                        infer_expr_expected(ctx, a, Some(want))?;
+                    } else {
+                        let at = infer_expr(ctx, a)?;
+                        crate::types::unify::unify_value(&at.vty, &want, &mut ctx.subst, a.span())?;
                     }
                 }
+                let mut ty = sig.ret.clone();
+                for p in rest.iter().rev() {
+                    ty = ValueTy::thunk(p.clone(), ty);
+                }
+                return Ok(ArrowTy::value_channel(ty));
             }
-            // A trailing run of omitted Signal slots (no explicit wire call
-            // args) is either a combinator-fed channel (the legacy
-            // `(_, _) :> node` style) or a first-class
-            // partial application (`map (onepole 200.0 0.7) buffers` — the
-            // scalars fold at build, the Buffer remains). After the
-            // combinator-sugar pass appends wires for direct combinator
-            // operands, only genuine partial applications reach here, so the
-            // result is a `Func` value: `Buffer -> … -> Buffer`.
-            if fed_signals > 0 {
-                let bufs = ctx.env.buffer_vty().clone();
-                return Ok(ArrowTy::value_channel(nest_thunk(
-                    &vec![bufs; fed_signals],
-                    ctx.env.buffer_vty().clone(),
-                )));
-            }
+            // The arguments are now exactly the declared ones (a shorter call
+            // was the partial application above, a longer one the arity error),
+            // so the call is an ordinary curried application: ONE rule, shared
+            // with the builtin path. `BufferConstant` reads a numeric literal in
+            // a buffer position as that buffer's constant (§6.4.1), which is
+            // the same rule the builtin catalog passes.
+            let what = format!("foreign `{name}`");
+            return apply_args_curried(
+                ctx,
+                &sig.params,
+                &sig.ret,
+                args,
+                span,
+                &what,
+                ArgUnify::BufferConstant,
+            );
             // A foreign call's result is ONE value; the value-track type is
             // that value's type, not an `(n_in → n_out)` channel shape.
             return Ok(ArrowTy::value_channel(ctx.env.buffer_vty()));

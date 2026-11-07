@@ -51,6 +51,11 @@ pub struct FfiSig {
     /// Parameter TYPES in declaration order. The role each plays at the boundary
     /// is [`Self::role_of`]'s answer, not a field here.
     pub params: Vec<ValueTy>,
+    /// The RESULT type. A foreign signature is an ordinary arrow, so partial
+    /// application must be able to rebuild the remaining arrow from its own
+    /// parameters ending in this — without the result there is nothing to
+    /// rebuild and a partial call cannot be typed at all.
+    pub ret: ValueTy,
     /// Display names of the scalar params in declaration order (host tooling
     /// addresses a built-in's scalar params by these names). Filled from the
     /// catalog-backed name table ([`foreign_param_names`]); a name absent from
@@ -284,6 +289,19 @@ pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option
                 validate_result_typeexpr(env, _other)?;
                 return Some(FfiSig {
                     param_names: param_names_for(name, &params),
+                    ret: {
+                        // The carried arrows are done; `ret` now names the
+                        // result. An unrollable shape (a bare non-arrow
+                        // signature) falls through to the entry type below.
+                        let mut r = ret;
+                        while let TypeExpr::TFunc(_, inner) = r {
+                            r = inner;
+                        }
+                        match env.vty_of_expr(r) {
+                            Some(t) => t,
+                            None => return None,
+                        }
+                    },
                     params,
                 });
             }

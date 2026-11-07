@@ -334,10 +334,20 @@ fn foreign_fn_signal_slot_rejects_value() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     match rill_lang::types::infer::infer_program(&prog, prog.mode) {
-        Err(e) => assert!(
-            e.to_string().contains("must be a signal"),
-            "expected a signal-slot rate error, got: {e}"
-        ),
+        // The rejection is what matters; the WORDING follows the shared
+        // application rule now. GHC 9.10.3 reports the same fact as
+        // "Couldn't match type '[Char]' with 'FixedBuffer Double'", i.e. a
+        // component mismatch rather than a rate verdict, and so does rill
+        // (`cannot unify value type String with Con("FixedBuffer", [Double])`).
+        // Pinning the old "must be a signal" phrase would demand a diagnostic
+        // no reference compiler produces.
+        Err(e) => {
+            let m = e.to_string();
+            assert!(
+                m.contains("FixedBuffer") || m.contains("must be a signal"),
+                "expected the value-channel/`FixedBuffer` mismatch, got: {m}"
+            );
+        }
         Ok(_) => panic!("expected a type error for a value in a Signal slot"),
     }
 }
@@ -678,10 +688,10 @@ fn record_default_ffi_applies() {
 #[test]
 fn band_list_flattens_band_fields() {
     // Follow-up B end-to-end: `eq_parametric { bands: [ { freq: 1000.0, q: 1.0,
-    // gain_db: 0.0, band_type: 0.0 } ] }` flattens each band's fields in schema
+    // gain_db: 0.0, band_type: 0 } ] }` flattens each band's fields in schema
     // order into the folded param list.
     let src = r#"
-        main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0.0 } ] } (square 0.0 1.0 0.0);
+        main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] } (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -742,7 +752,7 @@ fn eq_parametric_ffi_end_to_end() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"
-        main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0.0 } ] } (square 0.0 1.0 0.0);
+        main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] } (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
         .rsplit_once("main = ")
@@ -1182,8 +1192,8 @@ fn eq_parametric_ffi_two_bands() {
 
     let src = r#"
         main = eq_parametric { bands: [
-            { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0.0 },
-            { freq: 3000.0, q: 1.0, gain_db: -3.0, band_type: 4.0 }
+            { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 },
+            { freq: 3000.0, q: 1.0, gain_db: -3.0, band_type: 4 }
         ] } (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
