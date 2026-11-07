@@ -2445,6 +2445,52 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 None => world.value_regs[*dst + base] = None,
             }
         }
+        ValueInstr::ValueLoadDict { dst, dict } => {
+            // The table was materialised by `seat`, before execution, so this
+            // only reads it: no allocation, no lock — RT-safe.
+            world.value_regs[*dst + base] = world.dict_ref(*dict);
+        }
+        ValueInstr::ValueLoadDictSlot { dst, dict, slot } => {
+            // A slot becomes the SAME kind of first-class callable a top-level
+            // function reference does, so dispatch reuses `ValueCallFunc` and
+            // needs no call path of its own. A FRAGMENT slot is a compiled
+            // method body; a KERNEL slot has no source body and is handled by
+            // the caller's primitive path, so it loads as absent here rather
+            // than pretending to be callable.
+            let dict_ref = world.value_regs.get(*dict + base).copied().flatten();
+            let fragment = dict_ref.and_then(|d| match world.arena.get(d) {
+                Some(crate::arena::Value::Dictionary { methods, .. }) => {
+                    match methods.get(*slot).copied() {
+                        Some(crate::arena::DictSlot::Fragment { fragment }) => Some(fragment),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+            world.value_regs[*dst + base] = match fragment {
+                Some(fragment) => {
+                    // A dictionary method captures nothing: the class's type
+                    // arguments are fixed by the dictionary that selected it,
+                    // not by an environment.
+                    let env = match alloc_owned(ir, world, crate::arena::Value::Void) {
+                        Some(r) => r,
+                        None => {
+                            return;
+                        }
+                    };
+                    alloc_owned(
+                        ir,
+                        world,
+                        crate::arena::Value::Callable {
+                            fragment,
+                            env,
+                            cell: None,
+                        },
+                    )
+                }
+                None => None,
+            };
+        }
         ValueInstr::ValueCallFunc {
             dst,
             closure_slot,
@@ -8049,6 +8095,76 @@ mod closure_dispatch_tests {
             num_buffers: 0,
 
             dicts: Vec::new(),
+            dict_gaps: Vec::new(),
+            fragments: vec![std::sync::Arc::new(FragmentIr {
+                value_blocks: vec![ValueBlock {
+                    instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
+                    term: ValueTerm::Halt,
+                }],
+                entry: 0,
+                num_value_regs: 1,
+                output_value_regs: vec![0],
+                num_capture_cells: 0,
+            })],
+            array_hole_frag: None,
+        };
+        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        world.seat(&ir).unwrap();
+        exec_entry(&ir, &mut world).unwrap();
+        let v = world.result().unwrap();
+        assert_eq!(world.arena().get(v).unwrap(), &crate::arena::Value::Int(7));
+    }
+
+    #[test]
+    fn a_dictionary_slot_dispatches_to_its_fragment() {
+        // The end-to-end shape of dictionary dispatch:
+        //   1. `ValueLoadDict` reads the materialised dictionary (built by
+        //      `seat` from the descriptor list),
+        //   2. `ValueLoadDictSlot` turns slot 0 into a callable,
+        //   3. `ValueCallFunc` runs the method fragment.
+        // The fragment returns 7, so a result of 7 proves the whole chain: the
+        // table, the slot index, the callable construction, and the call.
+        let ir = Ir {
+            main_io_unit: false,
+            main_is_io: true,
+            state: Default::default(),
+            builtins: Vec::new(),
+            params: Vec::new(),
+            value_blocks: vec![ValueBlock {
+                instrs: vec![
+                    ValueInstr::ValueLoadDict { dst: 0, dict: 0 },
+                    ValueInstr::ValueLoadDictSlot {
+                        dst: 1,
+                        dict: 0,
+                        slot: 0,
+                    },
+                    ValueInstr::ValueCallFunc {
+                        dst: 2,
+                        closure_slot: 1,
+                        args: vec![],
+                    },
+                ],
+                term: ValueTerm::Halt,
+            }],
+            value_entry: 0,
+            num_value_regs: 3,
+            result_reg: 2,
+            value_funcs: Vec::new(),
+            max_call_regs: 2,
+            value_state: ValueLayout {
+                capacity: 16,
+                buffer_budget: 0,
+            },
+            num_buffers: 0,
+
+            dicts: vec![crate::ir::DictDesc {
+                class: "Probe".to_string(),
+                ty_key: "Int".to_string(),
+                is_buffer: false,
+                supers: Vec::new(),
+                methods: vec![crate::arena::DictSlot::Fragment { fragment: 0 }],
+                method_names: vec!["probe".to_string()],
+            }],
             dict_gaps: Vec::new(),
             fragments: vec![std::sync::Arc::new(FragmentIr {
                 value_blocks: vec![ValueBlock {
