@@ -12,18 +12,27 @@ use rill_lang::types::infer::infer_program;
 
 #[test]
 fn runst_region_compiles_ok() {
-    // `runST (fn s -> 1.0)` infers successfully: the phantom `s` is erased and
-    // the region types as its body (`1.0` is a signal constant today, hence
-    // `main` is `Rate::Signal`). The rank-N application must ACCEPT a result
-    // that does not mention `s`.
+    // The argument must be an `ST s a` ACTION: GHC 9.10.3 rejects
+    // `runST (1.0 :: Double)` with "Couldn't match expected type 'ST s a0'
+    // with actual type 'Double'". The former expectation here (`runST (1.0)`
+    // compiles) was a rill-extension that has been removed, so the test now
+    // pins the conformant program instead.
     let src = r"{-# MODE complete #-}
-main = runST (\s -> 1.0);";
+main = runST (do { r <- newSTRef 1.0; readSTRef r });";
     let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
     let r = infer_program(&p, Mode::Complete);
     assert!(
         r.is_ok(),
-        "runST over a non-escaping body must compile: {:?}",
+        "runST over an ST action must compile: {:?}",
         r.err(),
+    );
+    // ... and a non-`ST` body is rejected, as GHC rejects it.
+    let bad = r"{-# MODE complete #-}
+main = runST (1.0);";
+    let bp = parse(&tokenize(bad).unwrap(), bad.as_bytes()).unwrap();
+    assert!(
+        infer_program(&bp, Mode::Complete).is_err(),
+        "`runST` of a non-ST value must be a type error (GHC: Couldn't match 'ST s a0' with 'Double')"
     );
 }
 
@@ -32,7 +41,7 @@ fn runst_region_rejects_escaping_phantom() {
     // A result whose type mentions `s` must NOT escape the region:
     // check-escaping rejects it at compile time.
     let src = r"{-# MODE complete #-}
-main = runST (\s -> (s));";
+main = runST ((s));";
     let p = tokenize(src).unwrap();
     let prog = parse(&p, src.as_bytes()).unwrap();
     let r = infer_program(&prog, Mode::Complete);

@@ -37,8 +37,8 @@ fn runs(expr: &str) -> bool {
 fn sibling_regions_own_their_own_cells() {
     assert!(
         runs(
-            "(runST (\\s -> do { a <- newSTRef 42.0; readSTRef a }), \
-              runST (\\t -> do { b <- newSTRef 0.0; readSTRef b }))"
+            "(runST (do { a <- newSTRef 42.0; readSTRef a }), \
+              runST (do { b <- newSTRef 0.0; readSTRef b }))"
         ),
         "two sibling regions must run independently: if the second could reach \
          the first's cell it would read 42 instead of its own 0"
@@ -51,8 +51,8 @@ fn sibling_regions_own_their_own_cells() {
 fn nesting_still_works() {
     assert!(
         runs(
-            "runST (\\s -> do { a <- newSTRef 1.0; \
-             let i = runST (\\t -> do { b <- newSTRef 2.0; readSTRef b }); \
+            "runST (do { a <- newSTRef 1.0; \
+             let i = runST (do { b <- newSTRef 2.0; readSTRef b }); \
              readSTRef a })"
         ),
         "a region nested inside another must work"
@@ -61,10 +61,10 @@ fn nesting_still_works() {
     // Depth 4: four ids live at once, all released on the way out.
     assert!(
         runs(
-            "runST (\\s -> do { a <- newSTRef 1.0; \
-             let i1 = runST (\\u -> do { b <- newSTRef 2.0; \
-               let i2 = runST (\\v -> do { c <- newSTRef 3.0; \
-                 let i3 = runST (\\w -> do { d <- newSTRef 4.0; readSTRef d }); \
+            "runST (do { a <- newSTRef 1.0; \
+             let i1 = runST (do { b <- newSTRef 2.0; \
+               let i2 = runST (do { c <- newSTRef 3.0; \
+                 let i3 = runST (do { d <- newSTRef 4.0; readSTRef d }); \
                  readSTRef c }); \
                readSTRef b }); \
              readSTRef a })"
@@ -79,8 +79,8 @@ fn nesting_still_works() {
 fn a_nested_region_owns_its_builtin() {
     assert!(
         runs(
-            "runST (\\s -> do { a <- newSTRef 1.0; \
-             let i = runST (\\t -> do { b <- newSTRef (onepole 200.0); readSTRef b }); \
+            "runST (do { a <- newSTRef 1.0; \
+             let i = runST (do { b <- newSTRef (onepole 200.0); readSTRef b }); \
              readSTRef a })"
         ),
         "a built-in created in a nested region must be usable there and freed \
@@ -97,7 +97,7 @@ fn region_ids_are_not_reused() {
     // distinct. Either way the program must run — the assertion that matters is
     // `next_region` never decreasing, which the source guarantees by never
     // resetting it except on `seat`.
-    let region = "runST (\\s -> do { a <- newSTRef 1.0; readSTRef a })";
+    let region = "runST (do { a <- newSTRef 1.0; readSTRef a })";
     let mut src = String::from("(");
     for i in 0..200 {
         if i > 0 {
@@ -120,7 +120,7 @@ fn region_ids_are_not_reused() {
 fn ids_advance_monotonically() {
     use rill_lang::program::{WorldConfig, WorldState};
 
-    let src = "main = (runST (\\s -> do { a <- newSTRef 1.0; readSTRef a }),                 runST (\\t -> do { b <- newSTRef 2.0; readSTRef b }));";
+    let src = "main = (runST (do { a <- newSTRef 1.0; readSTRef a }),                 runST (do { b <- newSTRef 2.0; readSTRef b }));";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();

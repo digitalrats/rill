@@ -110,7 +110,7 @@ fn reference_program_runs() {
     //   code — it is not referenced by `main`. The `makeOutputStream` wrapper
     //   itself is covered by `io_streams_memory.rs`.
     let src = r#"
-ref = runST (\s -> do {
+ref = runST (do {
     r <- newSTRef 0.0;
     writeSTRef r 42.0;
     readSTRef r

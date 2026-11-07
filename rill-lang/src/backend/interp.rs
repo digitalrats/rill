@@ -2463,7 +2463,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 world.dict_ref(*dict).and_then(|r| world.arena.copy(r).ok());
         }
         ValueInstr::ValueLoadDictSlot { dst, dict, slot } => {
-            let dv = world.value_regs.get(*dict + base).copied().flatten();
             // A slot becomes the SAME kind of first-class callable a top-level
             // function reference does, so dispatch reuses `ValueCallFunc` and
             // needs no call path of its own. A FRAGMENT slot is a compiled

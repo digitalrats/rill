@@ -60,7 +60,7 @@ fn signature_less_st_accessor_reads_a_cell_in_strict() {
     // strict shape compile and read the cell. (The complete-mode variant still
     // stack-overflows in lowering — a separately-tracked latent bug.)
     let src = "readAt st i = readArray st i;\n\
-               main = runST (\\s -> do { a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 1.0; readAt a 1 });";
+               main = runST (do { a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 1.0; readAt a 1 });";
     assert_eq!(run_num(src), 1.0);
 }
 

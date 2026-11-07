@@ -29,7 +29,7 @@ fn stref_read_write_modify_roundtrip() {
     // One region: allocate a cell at 0.0, write 42.0, modify by +1.0, then read
     // it back. The whole `do` block runs through `bind` of `Monad (ST s)`.
     let v = run_value_output(
-        "{-# MODE complete #-}\nmain = runST (\\s -> do { r <- newSTRef 0.0; writeSTRef r 42.0; modifySTRef r (\\x -> x + 1.0); readSTRef r });",
+        "{-# MODE complete #-}\nmain = runST (do { r <- newSTRef 0.0; writeSTRef r 42.0; modifySTRef r (\\x -> x + 1.0); readSTRef r });",
     );
     assert_eq!(v, Value::Double(43.0));
 }
@@ -38,7 +38,7 @@ fn stref_read_write_modify_roundtrip() {
 fn two_runst_regions_are_isolated() {
     // Each `runST` allocates a FRESH region: the two cells never share state,
     // so the pair holds each region's own initial value.
-    let src = "{-# MODE complete #-}\nmain = Pair { first: runST (\\s -> do { r <- newSTRef 1.0; readSTRef r }), second: runST (\\s -> do { r <- newSTRef 2.0; readSTRef r }) };";
+    let src = "{-# MODE complete #-}\nmain = Pair { first: runST (do { r <- newSTRef 1.0; readSTRef r }), second: runST (do { r <- newSTRef 2.0; readSTRef r }) };";
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -62,7 +62,7 @@ fn stref_escaping_region_is_compile_error() {
     // `return r` makes the region result an `STRef s a`, which mentions the
     // phantom `s`: it must not escape the region.
     let err = match compile_eval::<f32, 256>(
-        "{-# MODE complete #-}\nmain = runST (\\s -> do { r <- newSTRef 0.0; return r });",
+        "{-# MODE complete #-}\nmain = runST (do { r <- newSTRef 0.0; return r });",
         "main",
         Mode::Strict,
     ) {
@@ -85,7 +85,7 @@ fn nested_region_cannot_use_an_outer_region_cell() {
     // instantiated independently for the parameter and the result, the inner
     // `writeSTRef r 99.0` would type-check against region B while mutating
     // region A's cell (the cell table is global).
-    let err = match compile_eval::<f32, 256>("{-# MODE complete #-}\nmain = runST (\\s -> do { r <- newSTRef 1.0; c <- newSTRef (runST (\\s2 -> writeSTRef r 99.0)); v <- readSTRef r; return v });", "main", Mode::Strict) {
+    let err = match compile_eval::<f32, 256>("{-# MODE complete #-}\nmain = runST (do { r <- newSTRef 1.0; c <- newSTRef (runST (writeSTRef r 99.0)); v <- readSTRef r; return v });", "main", Mode::Strict) {
         Ok(_) => panic!("a nested region must not be able to use an outer region's cell"),
         Err(err) => err,
     };
@@ -106,7 +106,7 @@ fn runst_forces_a_thunk_argument() {
     // unbound.) A top-level `let` would be inlined by `reduce` and never reach
     // this path, which is why the body lives in an instance method.
     let v = run_value_output(
-        "{-# MODE complete #-}\ntypeclass Hold a where { hold: a -> Double; }\ninstance Hold Double where { hold x = runST (\\s -> let act = ST { unST: \\t -> Pair { first: t, second: x } } in act); }\nmain = hold (5.0 :: Double);",
+        "{-# MODE complete #-}\ntypeclass Hold a where { hold: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST { unST: \\t -> Pair { first: t, second: x } } in act); }\nmain = hold (5.0 :: Double);",
     );
     assert_eq!(v, Value::Double(5.0));
 }

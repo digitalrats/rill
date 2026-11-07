@@ -8254,20 +8254,19 @@ fn infer_apply_impl_inner(
                 span,
             });
         }
-        let Expr::Lambda {
-            params,
-            body,
-            span: lspan,
-        } = &args[0]
-        else {
+        // GHC 9.10.3's signature is `(forall s. ST s a) -> a` (and
+        // `(forall s. ST s (STArray s i e)) -> Array i e`): the quantifier binds
+        // `s` INSIDE the argument, so the ACTION is passed directly. A
+        // `\s -> …` lambda is a type error in GHC (measured: "Couldn't match
+        // expected type: ST s Int with actual type: t0 -> ST s0 Int"), so it is
+        // not accepted here either.
+        let body = &args[0];
+        if let Expr::Lambda { span: lspan, .. } = body {
             return Err(CompileError::Type {
-                msg: format!("{name} expects a parenthesized lambda `fn s -> body`"),
-                span,
-            });
-        };
-        if params.len() != 1 {
-            return Err(CompileError::Type {
-                msg: format!("{name} lambda must bind exactly one phantom type parameter"),
+                msg: format!(
+                    "`{name}` takes the `ST s a` computation directly, not a lambda: its \
+                     `forall s.` binds the phantom inside the argument"
+                ),
                 span: *lspan,
             });
         }
@@ -8278,10 +8277,6 @@ fn infer_apply_impl_inner(
         let saved = ctx.locals.clone();
         let saved_lifting = ctx.method_lifting.clone();
         ctx.method_lifting.clear();
-        ctx.locals.insert(
-            params[0].name.clone(),
-            ArrowTy::value_channel(ValueTy::TyConVar(s_id)),
-        );
         // The body of a real `runST` is an `ST s a` computation, not the
         // region's result: infer it WITHOUT threading the call's expected type
         // (which is the payload type `a`, a different shape). A legacy body
@@ -8305,12 +8300,28 @@ fn infer_apply_impl_inner(
         // through the `monad` chain) to this region.
         let body_vty = bt.vty.clone();
         let resolved_body = ctx.subst.resolve_value(&body_vty);
+        // The argument MUST be `ST s a`: that is what the signature says
+        // (`(forall s. ST s a) -> a`), and GHC 9.10.3 rejects anything else
+        // ("Couldn't match expected type 'ST s a0' with actual type 'Double'").
+        // There is no legacy form — an earlier version typed the body as the
+        // region result whatever it was, which let `runST 1.0` and
+        // `runST (outer Double)` compile here and nowhere else.
         let (ret_vty, is_st) = match &resolved_body {
             ValueTy::Con(n, st_args) if n == "ST" && st_args.len() == 2 => {
                 unify_value(&st_args[0], &ValueTy::TyConVar(s_id), &mut ctx.subst, span)?;
                 (st_args[1].clone(), true)
             }
-            _ => (body_vty, false),
+            other => {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "`{name}` expects an `ST s a` computation, got {}",
+                        crate::types::ty::value_type_key(&ctx.env, other)
+                            .or_else(|| ctx.env.type_name_of_vty(other))
+                            .unwrap_or_else(|| "an unknown type".to_string())
+                    ),
+                    span,
+                });
+            }
         };
         // `runSTArray` freezes an `STArray`, so its body has no legacy erasure:
         // the region result must be an `STArray s i e` of THIS region. The

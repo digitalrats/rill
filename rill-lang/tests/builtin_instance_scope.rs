@@ -64,7 +64,7 @@ fn a_handle_held_as_a_value_keeps_its_instance_alive() {
 /// A built-in created and consumed INSIDE a `runST` region must not outlive it.
 #[test]
 fn a_region_releases_the_instances_it_created() {
-    let local = "runST (\\s -> do { r <- newSTRef 1.0; let b = onepole \
+    let local = "runST (do { r <- newSTRef 1.0; let b = onepole \
                  200.0 (square 0.0 1.0 0.0); readSTRef r })";
     assert_eq!(
         counts(&format!("main = {local};")),
@@ -74,7 +74,7 @@ fn a_region_releases_the_instances_it_created() {
     );
 
     // Control: the same region without any built-in.
-    let plain = "runST (\\s -> do { r <- newSTRef 1.0; readSTRef r })";
+    let plain = "runST (do { r <- newSTRef 1.0; readSTRef r })";
     assert_eq!(
         counts(&format!("main = {plain};")),
         (0, 0),
@@ -90,7 +90,7 @@ fn a_handle_that_escapes_keeps_its_instance_alive() {
     // The value stored in the cell is the ALGORITHM (`onepole 200.0` is a
     // partial application), not a buffer: a fully applied call returns a buffer
     // and holds no handle, so it would not test escape at all.
-    let escaped = "runST (\\s -> do { r <- newSTRef (onepole 200.0); readSTRef r })";
+    let escaped = "runST (do { r <- newSTRef (onepole 200.0); readSTRef r })";
     let (live, _) = counts(&format!("main = {escaped};"));
     assert!(
         live > 0,

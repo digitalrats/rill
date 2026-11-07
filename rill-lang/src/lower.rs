@@ -1364,12 +1364,9 @@ impl<'a> Lowerer<'a> {
                 span,
             });
         }
-        let Expr::Lambda { body: lam, .. } = &call_args[0] else {
-            return Err(CompileError::Type {
-                msg: "runSTArray expects a parenthesized lambda `fn s -> body`".into(),
-                span,
-            });
-        };
+        // The action is passed directly: `runSTArray :: (forall s. ST s
+        // (STArray s i e)) -> Array i e`, and the phantom has no runtime form.
+        let lam = &call_args[0];
         let Some(payload) = self.runst_payload_tys.get(&(span.start, span.end)).cloned() else {
             return Err(CompileError::Type {
                 msg: "runSTArray body must be an `ST s (STArray s i e)` computation".into(),
@@ -2708,12 +2705,10 @@ impl<'a> Lowerer<'a> {
                             span: *span,
                         });
                     }
-                    let Expr::Lambda { body: lam, .. } = &call_args[0] else {
-                        return Err(CompileError::Type {
-                            msg: "runST expects a parenthesized lambda `fn s -> body`".into(),
-                            span: *span,
-                        });
-                    };
+                    // The action is passed DIRECTLY (`(forall s. ST s a) -> a`);
+                    // the phantom has no runtime representation, so the region
+                    // result is that value.
+                    let lam = &call_args[0];
                     let payload = self.runst_payload_tys.get(&(span.start, span.end)).cloned();
                     // Legacy shape (`runST (fn s -> 1.0)`): no ST computation
                     // was inferred, so the lambda body IS the region result —
@@ -12184,7 +12179,7 @@ mod tests {
         // phantom `s` has no runtime representation, so `runST` consumes the
         // `ST` value and runs its region.
         let ir = ir_of(
-            "{-# MODE complete #-} main = runST (\\s -> ST { unST: \\t -> Pair { first: t, second: 1.0 } });",
+            "{-# MODE complete #-} main = runST (ST { unST: \\t -> Pair { first: t, second: 1.0 } });",
         );
         assert!(
             has_instr(&ir, |i| matches!(
@@ -12204,7 +12199,7 @@ mod tests {
         // the STRef effect ops: a `BuiltinCallable` applied to the region's
         // STState token by the `Monad (ST s)` bind chain.
         let ir = ir_of(
-            "{-# MODE complete #-} main = runST (\\s -> do { r <- newSTRef 0.0; writeSTRef r 42.0; readSTRef r });",
+            "{-# MODE complete #-} main = runST (do { r <- newSTRef 0.0; writeSTRef r 42.0; readSTRef r });",
         );
         for op in [
             ValueEffectOp::NewStRef,

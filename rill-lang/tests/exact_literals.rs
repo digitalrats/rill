@@ -141,14 +141,21 @@ fn a_fractional_pattern_carries_the_same_exact_value() {
     // parameters, so the pattern is observed AFTER the desugar pass.
     let mut program = program_of("f 0.5 = 1.0; f x = x; main = f 0.5");
     rill_lang::desugar::desugar_program(&mut program).unwrap();
-    let Expr::Match { arms, .. } = program
+    // A parameter-pattern equation becomes a λ over ONE argument whose body is
+    // the match over the equation set (Haskell 2010 §4.4.3.1: `f p = e` IS
+    // `f = \x -> case x of p -> e`), so the match is one layer in.
+    let body = program
         .decls
         .iter()
         .find(|d| d.name() == "f")
         .expect("`f` is defined")
-        .body()
-    else {
-        panic!("expected a match for the equation set");
+        .body();
+    let inner = match body {
+        Expr::Lambda { body, .. } => body.as_ref(),
+        other => other,
+    };
+    let Expr::Match { arms, .. } = inner else {
+        panic!("expected a match for the equation set, got {body:?}");
     };
     match &arms[0].pattern {
         Pattern::FractionalLit(v, text) => {

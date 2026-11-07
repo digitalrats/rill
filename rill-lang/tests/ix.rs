@@ -749,7 +749,7 @@ fn ixmap_transposes_a_two_by_three_matrix() {
 #[test]
 fn st_new_array_read_write_modify_through_ix_offsets() {
     let src = "{-# MODE complete #-}\n\
-        main = runSTArray (\\ s -> do {\n\
+        main = runSTArray (do {\n\
             a <- newArray (Pair { first: 0, second: 2 }) 1.0; \
             writeArray a 1 5.0; \
             modifyArray a 2 (\\ x -> x + 10.0); \
@@ -764,7 +764,7 @@ fn st_new_array_read_write_modify_through_ix_offsets() {
 fn st_read_array_reaches_the_written_element() {
     // `readArray` computes the offset from `getBounds` + `Ix.index`.
     let src = "{-# MODE complete #-}\n\
-        main = runST (\\ s -> do {\n\
+        main = runST (do {\n\
             a <- newArray (Pair { first: -1, second: 1 }) 0.0; \
             writeArray a 0 42.0; \
             readArray a 0 });";
@@ -774,7 +774,7 @@ fn st_read_array_reaches_the_written_element() {
 #[test]
 fn st_new_list_array_seeds_every_element() {
     let src = format!(
-        "{{-# MODE complete #-}}\nmain = runSTArray (\\ s -> newListArray {} [4.0, 5.0, 6.0]);",
+        "{{-# MODE complete #-}}\nmain = runSTArray (newListArray {} [4.0, 5.0, 6.0]);",
         bounds(0, 2)
     );
     let (prog, v) = run(&src);
@@ -788,10 +788,7 @@ fn st_new_list_array_pads_a_short_list_with_faulting_holes() {
     // rangeSize 3 — the missing position is one shared lazy hole, NOT a length
     // fault. Reads through `!` surface the padded slot unforced; only forcing
     // it faults (a fold over `arrayElems` forces every element).
-    let arr = format!(
-        "runSTArray (\\ s -> newListArray {} [1.0, 2.0])",
-        bounds(0, 2)
-    );
+    let arr = format!("runSTArray (newListArray {} [1.0, 2.0])", bounds(0, 2));
     let src = format!(
         "{{-# MODE complete #-}}\nmain = (\\a -> Pair {{ first: a ! 0, second: a ! 1 }}) ({arr});"
     );
@@ -815,7 +812,7 @@ fn st_new_list_array_truncates_a_long_list() {
     // silently keeps the first `rangeSize` and drops the extra — never a length
     // fault, never a mis-indexed cell.
     let src = format!(
-        "{{-# MODE complete #-}}\nmain = runSTArray (\\ s -> newListArray {} [1.0, 2.0, 3.0, 4.0]);",
+        "{{-# MODE complete #-}}\nmain = runSTArray (newListArray {} [1.0, 2.0, 3.0, 4.0]);",
         bounds(0, 2)
     );
     let (prog, v) = run(&src);
@@ -830,7 +827,7 @@ fn st_new_list_array_truncates_extras_past_an_empty_range() {
     // an extra and is silently dropped, yielding an empty frozen array
     // (GHC-faithful — GHC's `newArray# 0# arrEleBottom` writes nothing).
     let src = "{-# MODE complete #-}\n\
-        main = runSTArray (\\ s -> newListArray (Pair { first: 0, second: -1 }) [0.0]);";
+        main = runSTArray (newListArray (Pair { first: 0, second: -1 }) [0.0]);";
     let (prog, v) = run(src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, -1));
@@ -843,7 +840,7 @@ fn frozen_array_is_immutable_after_the_region_closes() {
     // the same element — the region's mutations cannot leak through.
     let src = "{-# MODE complete #-}\n\
         main = (\\ arr -> Pair { first: arr ! 1, second: arr ! 1 }) \
-            (runSTArray (\\ s -> do {\n\
+            (runSTArray (do {\n\
                 a <- newListArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]; \
                 writeArray a 1 99.0; \
                 return a }));";
