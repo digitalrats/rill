@@ -39,7 +39,13 @@ use std::sync::{OnceLock, RwLock};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Symbol(u32);
 
-struct Interner {
+/// The name table behind [`Symbol`].
+///
+/// Today a process-global instance backs [`Symbol::intern`]; the copyable
+/// `ValueTy` step moves it into [`crate::types::tcx::TyCtxt`]. The type is
+/// public so call sites can be written against it now.
+#[derive(Debug, Default)]
+pub struct Interner {
     names: Vec<String>,
     ids: HashMap<String, u32>,
 }
@@ -53,6 +59,34 @@ fn interner() -> &'static RwLock<Interner> {
             ids: HashMap::new(),
         })
     })
+}
+
+impl Interner {
+    /// The symbol for `name`, interning it on first use.
+    pub fn intern(&mut self, name: &str) -> Symbol {
+        if let Some(&id) = self.ids.get(name) {
+            return Symbol(id);
+        }
+        let id = self.names.len() as u32;
+        self.names.push(name.to_string());
+        self.ids.insert(name.to_string(), id);
+        Symbol(id)
+    }
+
+    /// The spelling of `sym`, or `None` when it came from another table.
+    pub fn name_of(&self, sym: Symbol) -> Option<&str> {
+        self.names.get(sym.0 as usize).map(|s| s.as_str())
+    }
+
+    /// Number of interned names.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
 }
 
 impl Symbol {
