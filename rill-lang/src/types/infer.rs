@@ -10036,38 +10036,6 @@ fn infer_apply_impl_inner(
             // `(f a) b`), and the result is a buffer, not a function — so a
             // surplus is the arity error the shared rule reports, with the
             // signature's declared count.
-            if args.len() > sig.params.len() {
-                return Err(CompileError::Type {
-                    msg: format!(
-                        "foreign `{name}` expects at most {} arg(s), got {}",
-                        sig.params.len(),
-                        args.len()
-                    ),
-                    span,
-                });
-            }
-            if args.len() < sig.params.len() {
-                let rest = &sig.params[args.len()..];
-                // Check the supplied arguments against their parameter types
-                // (a literal in a buffer position is that buffer's constant,
-                // §6.4.1), then hand back the remaining arrow.
-                for (i, a) in args.iter().enumerate() {
-                    let want = sig.params[i].clone();
-                    if matches!(a, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _))
-                        && want.is_buffer()
-                    {
-                        infer_expr_expected(ctx, a, Some(want))?;
-                    } else {
-                        let at = infer_expr(ctx, a)?;
-                        crate::types::unify::unify_value(&at.vty, &want, &mut ctx.subst, a.span())?;
-                    }
-                }
-                let mut ty = sig.ret.clone();
-                for p in rest.iter().rev() {
-                    ty = ValueTy::thunk(p.clone(), ty);
-                }
-                return Ok(ArrowTy::value_channel(ty));
-            }
             // The arguments are now exactly the declared ones (a shorter call
             // was the partial application above, a longer one the arity error),
             // so the call is an ordinary curried application: ONE rule, shared

@@ -241,10 +241,18 @@ fn foreign_fn_wrong_arity_is_error() {
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     match rill_lang::types::infer::infer_program(&prog, prog.mode) {
         Err(e) => {
+            // The SURPLUS is now reported by the shared application rule, which
+            // is the shape GHC 9.10.3 produces:
+            //   "The function 'onepole' is applied to three visible arguments,
+            //    but its type 'Double -> [Double] -> [Double]' has only two"
+            // — the surplus applies to the RESULT, and the result is not a
+            // function. Pinning the old "expects at most 2" phrase would demand
+            // a diagnostic no reference compiler produces.
             let msg = e.to_string();
             assert!(
-                msg.contains("expects at most 2"),
-                "expected an arity error naming the 2-argument maximum, got: {msg}"
+                msg.contains("more arguments than its type takes")
+                    || msg.contains("expects at most 2"),
+                "expected the over-application diagnostic, got: {msg}"
             );
         }
         Ok(_) => panic!("expected a type error for wrong arity"),
