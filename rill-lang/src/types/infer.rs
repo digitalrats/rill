@@ -3623,73 +3623,37 @@ pub fn infer_program_with_entry(
     // make every Strict-mode program fail) and the shadowing set
     // [`merge_prelude_decls`] consults.
     let user_decls: Vec<crate::ast::Decl> = program.decls.clone();
-    // Prelude function definitions are typed HERE, BEFORE the user's `data`
-    // declarations register (a user `data` would otherwise shadow a builtin
-    // record the prelude bodies use). They are pure functions, so typing them
-    // against the builtin env is sound; they then flow into `program.decls` so
-    // reduce/lower see them as ordinary top-level decls.
+    // The Prelude's VALUE definitions (`&&`, `||`, `gcd`, `++`, the array
+    // accessors, … — 36 in Strict mode, 37 in Complete) are typed HERE, in their
+    // own module context, BEFORE the user's `data` declarations register. The
+    // order is load-bearing: `register_decls` already ran over the USER fragment
+    // above, but that call does not register `data` (``TypeEnv::register_data_decls``
+    // does, below), so a user `data Pair` cannot shadow the builtin record the
+    // Prelude's bodies project.
     //
-    // This list is EMPTY at present: the Faust-style Buffer-arrow combinators
-    // (`seq`/`par`/`split`/`merge`) were removed — `seq` occupies a Haskell
-    // 2010 Prelude name with an unrelated meaning, and the other three were
-    // dead. The mechanism stays for the next prelude value definition.
-    //
-    // The Prelude is typed as a WHOLE: one of its decls may call another
-    // (`from` is recursive), and a user shadowing one name must not make a
-    // sibling's body untypeable. Only the SURVIVING definitions
+    // The Prelude is typed as a WHOLE. One of its decls may call another (`from`
+    // is recursive, `gcd` calls `mod`), and a user shadowing one name must not
+    // make a sibling's body untypeable. Only the SURVIVING definitions
     // ([`merge_prelude_decls`]) are merged into the program and exposed as
     // schemes; the rest are typed for the Prelude's own sake and discarded.
-    // ONE list: the Prelude's surviving declarations followed by the user's.
-    // The Prelude is typed FIRST (below) because typing it after the user's
-    // `data` declarations would let a user `data Pair` shadow the builtin record
-    // its bodies use — an ORDER requirement, not a separate-namespace one.
     let prelude_decls: Vec<crate::ast::Decl> =
         merge_prelude_decls(&env.prelude_decls, &user_decls, mode);
-    let mut prelude_schemes: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
-    if !env.prelude_decls.is_empty() {
-        let mut pc = Ctx {
-            next: std::cell::Cell::new(0),
-            subst: Subst::default(),
-            decls: HashMap::new(),
-            decl_bodies: HashMap::new(),
-            locals: HashMap::new(),
-            env: env.clone(),
-            method_lifting: HashSet::new(),
-            type_var_bindings: HashMap::new(),
-            retry_inferred_decls: HashSet::new(),
-            sig_decls: HashSet::new(),
-            mode,
-            runst_payload_tys: HashMap::new(),
-            nested_group_depth: 0,
-            given: Vec::new(),
-            in_instance_body: false,
-            in_signed_body: false,
-            dict_selections: HashMap::new(),
-            residual: Vec::new(),
-            literal_vars: HashMap::new(),
-            literal_instances: HashMap::new(),
-            value_tys: HashMap::new(),
-            entry_name: String::new(),
-            final_pass: false,
-            deferred_defaults: Vec::new(),
-        };
-        // The PRELUDE is compiler-owned: its signatures were validated at
-        // load (`register_prelude`), so the user-facing §4.1.3 context check
-        // must not run over its bodies.
-        // The Prelude is ordinary code: it passes the same §4.1.3 context check
+    // One module out: the Prelude is exactly a module whose declarations come
+    // from the compiler rather than the source file. It gets `Ctx::for_module`
+    // like any other, which is what keeps the fresh-vs-accumulated split in ONE
+    // place instead of in two struct literals that could drift apart.
+    let prelude_out = if !env.prelude_decls.is_empty() {
+        // The Prelude is ordinary code and passes the same §4.1.3 context check
         // as user code (measured: removing this flag changed no test). The flag
         // stays only because the Prelude is typed on its own pass, outside an
         // instance body.
+        let mut pc = Ctx::for_module(env.clone(), mode, "", &[], 0);
         pc.in_instance_body = true;
         infer_decl_group(&mut pc, &env.prelude_decls)?;
-        // Carry the TYPED Prelude forward: only the schemes and bodies are
-        // needed, because the schemes were formed against the builtin env.
-        for decl in &prelude_decls {
-            if let Some(scheme) = pc.decls.get(decl.name()).cloned() {
-                let body = pc.decl_bodies.get(decl.name()).cloned();
-                prelude_schemes.push((decl.name().to_string(), scheme, body));
-            }
-        }
+        // Carry the TYPED Prelude forward: only the schemes and bodies survive,
+        // because the schemes were formed against the builtin env and are
+        // quantified. The Prelude's substitution dies with `pc` — measured safe.
+        let out = pc.into_module_out();
         if !prelude_decls.is_empty() {
             let mut all_defs: Vec<crate::ast::Decl> =
                 Vec::with_capacity(program.decls.len() + prelude_decls.len());
@@ -3697,7 +3661,21 @@ pub fn infer_program_with_entry(
             all_defs.extend(program.decls.iter().cloned());
             program.decls = all_defs;
         }
-    }
+        Some(out)
+    } else {
+        None
+    };
+    // The Prelude contributes only the SURVIVING declarations — the shadowed
+    // subset is typed for its own sake above but must not be handed to the user.
+    let surviving: HashSet<&str> = prelude_decls.iter().map(|d| d.name()).collect();
+    let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> = prelude_out
+        .map(|out| {
+            out.schemes
+                .into_iter()
+                .filter(|(name, _, _)| surviving.contains(name.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     // Synonyms, newtypes, classes, instances and foreign signatures come from
     // `register_decls` above. DATA declarations are a separate phase: their
     // field types resolve through the alias/newtype registry, and the Prelude was
