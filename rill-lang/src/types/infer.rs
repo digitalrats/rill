@@ -3345,21 +3345,26 @@ pub fn infer_program_with(program: &Program, mode: Mode) -> Result<TypedProgram,
 pub(crate) fn merge_prelude_decls(
     prelude_decls: &[crate::ast::Decl],
     user_decls: &[crate::ast::Decl],
-    mode: Mode,
+    _mode: Mode,
 ) -> Vec<crate::ast::Decl> {
+    // ONE rule, and it is the general shadowing rule rather than a Prelude
+    // special case: a LATER declaration of the same name displaces an earlier
+    // one. The Prelude is simply the set of declarations that come first, so a
+    // user definition of `from` (or any other name) wins.
+    //
+    // There is deliberately no "unavailable" set here any more. A Strict program
+    // never RECEIVES a recursive Prelude definition in the first place
+    // (`TypeEnv::with_builtins_mode` withholds [`LAZY_PRELUDE`]), so there is
+    // nothing to filter out — and `Mode::Strict` keeps its real meaning:
+    // recursion is banned for the whole program, not just for user code.
     let user_names: HashSet<&str> = user_decls
         .iter()
         .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
         .map(|d| d.name())
         .collect();
-    let unavailable: HashSet<String> = if mode == Mode::Strict {
-        cyclic_decl_names(prelude_decls)
-    } else {
-        HashSet::new()
-    };
     prelude_decls
         .iter()
-        .filter(|d| !user_names.contains(d.name()) && !unavailable.contains(d.name()))
+        .filter(|d| !user_names.contains(d.name()))
         .cloned()
         .collect()
 }
@@ -3533,7 +3538,7 @@ pub fn infer_program_with_entry(
     // The program is cloned so the prelude-combinator typing (below) can rewrite
     // it in place; inference, reduce and lower all consume the desugared form.
     let mut program = program.clone();
-    let mut env = TypeEnv::with_builtins();
+    let mut env = TypeEnv::with_builtins_mode(program.mode);
     // Typeclass/instance declarations are registered by `register_decls` (the
     // same path the category prelude uses).
     env.register_decls(&program.decls);

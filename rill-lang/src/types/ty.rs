@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Decl, Expr, TypeExpr};
 use crate::error::{CompileError, Span};
+use crate::mode::Mode;
 use crate::types::symbol::Symbol;
 
 use super::unify::unify_value;
@@ -1805,13 +1806,29 @@ writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = bind (getBou
 
 modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = bind (getBounds arr) (\ b -> modifyArrayFlat arr (index b ix) f);
 
-from n = cons n (from (n + 1.0));
-
 --  Syntax terminator: `register_prelude` parses this text as a program, and a
 --  program needs at least one definition. The name is reserved (`__` prefix) so
 --  it can NEVER collide with, or shadow, a user program's `main` — the prelude
 --  must not participate in the entry-point contract.
 __prelude_end = ();
+"#;
+
+/// The Prelude additions that only a LAZY program may have.
+///
+/// `from` is an infinite lazy list. Under [`Mode::Strict`] recursion is banned
+/// outright (an eager recursive producer is an unbounded loop), so a Strict
+/// program must not receive the name at all — not even a definition it never
+/// calls, because the ban is a property of the whole program it compiles.
+/// [`Mode::Complete`] evaluates lazily, so it gets this module too.
+///
+/// This is why the choice is made HERE, at environment construction, rather
+/// than by excusing a prelude definition from `check_recursion`: an exemption
+/// would make `Mode::Strict` mean "recursion is banned in user code", which is
+/// not its contract.
+pub(crate) const LAZY_PRELUDE: &str = r#"
+from n = cons n (from (n + 1.0));
+
+__lazy_prelude_end = ();
 "#;
 
 /// Inline catalog of foreign builtin declarations auto-registered into
@@ -2181,6 +2198,14 @@ impl TypeEnv {
     /// this same environment ([`crate::types::infer::infer_program_with`]), so
     /// there is no second name table anywhere.
     pub fn with_builtins() -> Self {
+        Self::with_builtins_mode(Mode::Strict)
+    }
+
+    /// [`Self::with_builtins`] for an explicit evaluation mode.
+    ///
+    /// `Mode::Complete` additionally registers [`LAZY_PRELUDE`], whose recursive
+    /// `from` is meaningless (and forbidden) under Strict.
+    pub fn with_builtins_mode(mode: Mode) -> Self {
         let ctor_kinds = [
             ("List".to_string(), 1usize),
             ("Maybe".to_string(), 1usize),
@@ -2364,6 +2389,9 @@ impl TypeEnv {
         // plus the record types their params need. Parsed the same way as the
         // preludes — a parse failure here is a compiler bug.
         register_prelude(&mut env, BUILTIN_FOREIGN_DECLS);
+        if mode == Mode::Complete {
+            register_prelude(&mut env, LAZY_PRELUDE);
+        }
         // Builtin polymorphic functions: `runST : (forall s. ST s a) -> a` is a
         // forall-typed ordinary function (NOT a foreign decl — FFI conversion
         // hits its `other` arm on `forall`, and it is not instance-dispatched).
