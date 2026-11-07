@@ -29,16 +29,32 @@
 use crate::types::symbol::{Interner, Symbol};
 
 /// The tables a type is interpreted against.
-#[derive(Debug, Default)]
+///
+/// [`TypeEnv`] is a FIELD, not a sibling: the environment is one of the tables a
+/// type is read against, so the context OWNS it. Call sites take `&TyCtxt` where
+/// they took `&TypeEnv`, which is why adding a table later does not add a
+/// parameter everywhere.
+#[derive(Debug, Default, Clone)]
 pub struct TyCtxt {
     /// The name table behind every [`Symbol`].
     pub names: Interner,
+    /// The type registry: scalars, data types, classes, instances, signatures.
+    pub env: crate::types::ty::TypeEnv,
 }
 
 impl TyCtxt {
     /// An empty context.
     pub fn new() -> TyCtxt {
         TyCtxt::default()
+    }
+
+    /// A context with the compiler's registry and the implicit imports for
+    /// `mode` already loaded.
+    pub fn with_builtins_mode(mode: crate::mode::Mode) -> TyCtxt {
+        TyCtxt {
+            names: Interner::default(),
+            env: crate::types::ty::TypeEnv::with_builtins_mode(mode),
+        }
     }
 
     /// Intern `name` in this context's table.

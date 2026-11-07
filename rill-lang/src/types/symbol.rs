@@ -44,7 +44,7 @@ pub struct Symbol(u32);
 /// Today a process-global instance backs [`Symbol::intern`]; the copyable
 /// `ValueTy` step moves it into [`crate::types::tcx::TyCtxt`]. The type is
 /// public so call sites can be written against it now.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Interner {
     names: Vec<String>,
     ids: HashMap<String, u32>,
