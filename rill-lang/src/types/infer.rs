@@ -11082,6 +11082,14 @@ fn infer_collection_call(
                 ),
                 _ => (kt.clone(), ValueTy::Double),
             };
+            // Check the KEY's `Ord` BEFORE unifying it against the container's
+            // key type: a function key fails BOTH, and the `Ord` answer is the
+            // one that explains the program (GHC 9.10.3: "No instance for
+            // 'Ord (Int -> Int)' arising from a use of 'lookup'"). Reported the
+            // other way round, the user saw a bare
+            // "cannot unify value type Thunk(Var(6), Var(7)) with String",
+            // which names neither the class nor the user's function.
+            check_ord(ctx, &kt, "key")?;
             unify_value(&kt, &key_ty, &mut ctx.subst, args[0].span())?;
             check_ord(ctx, &key_ty, "key")?;
             Ok(ValueTy::Con("Maybe".into(), vec![v]))

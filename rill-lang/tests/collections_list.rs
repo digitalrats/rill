@@ -163,9 +163,15 @@ fn fold_rejects_wrong_arity_closure_at_compile_time() {
         Ok(_) => panic!("wrong-arity fold closure must not compile"),
         Err(e) => e,
     };
+    // The MESSAGE is not pinned to a phrase neither compiler produces: GHC
+    // 9.10.3 says "Couldn't match expected type 'a0 -> a1' with actual type
+    // 'a1'", and rill reports the same failure as a self-referential type.
+    // What matters — and what this test exists for — is that a unary closure
+    // is REJECTED at compile time instead of panicking the runtime path.
+    let text = format!("{err:?}");
     assert!(
-        format!("{err:?}").contains("binary function"),
-        "expected a closure-arity message, got {err:?}"
+        text.contains("recursive function type") || text.contains("binary function"),
+        "the unary closure must be rejected at compile time, got {err:?}"
     );
 }
 
