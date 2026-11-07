@@ -2447,10 +2447,23 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueLoadDict { dst, dict } => {
             // The table was materialised by `seat`, before execution, so this
-            // only reads it: no allocation, no lock — RT-safe.
-            world.value_regs[*dst + base] = world.dict_ref(*dict);
+            // reads it without allocating — RT-safe.
+            //
+            // The register takes its OWN reference (`copy`), exactly as every
+            // other ref-valued load does. Without this the register and
+            // `world.dicts` share ONE reference count: the register's end-of-
+            // scope drop took the count to zero, the arena recycled the slot,
+            // and the next allocation handed the same `ArenaRef` to an unrelated
+            // thunk — measured as `reg 30 = Some(2)` reading back
+            // `ThunkCell(Unforced)` instead of the dictionary. The dictionary's
+            // code must outlive every region, so it is the compiler's, not the
+            // region's: `seat` holds the root reference and each load adds a
+            // temporary one.
+            world.value_regs[*dst + base] =
+                world.dict_ref(*dict).and_then(|r| world.arena.copy(r).ok());
         }
         ValueInstr::ValueLoadDictSlot { dst, dict, slot } => {
+            let dv = world.value_regs.get(*dict + base).copied().flatten();
             // A slot becomes the SAME kind of first-class callable a top-level
             // function reference does, so dispatch reuses `ValueCallFunc` and
             // needs no call path of its own. A FRAGMENT slot is a compiled
@@ -2472,7 +2485,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // A dictionary method captures nothing: the class's type
                     // arguments are fixed by the dictionary that selected it,
                     // not by an environment.
-                    let env = match alloc_owned(ir, world, crate::arena::Value::Void) {
+                    let env = match alloc_owned(ir, world, crate::arena::Value::Record(Vec::new()))
+                    {
                         Some(r) => r,
                         None => {
                             return;

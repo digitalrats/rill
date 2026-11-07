@@ -113,10 +113,15 @@ fn forall_two_arg_method_compiles() {
     // A 2-arg method whose signature is universally quantified
     // (`f: forall b. a -> b -> a`) must report arity 2 — not the `_ => 1`
     // wildcard's 1 — so `f 1 2` dispatches by its arguments (Issue 1).
+    // The arguments are ANNOTATED because the call is genuinely ambiguous
+    // without them: `f 1 2` leaves BOTH `a` and `b` open, and GHC 9.10.3
+    // rejects it with "Ambiguous type variable" for exactly that reason. What
+    // this test pins is the METHOD'S ARITY (2, not the wildcard's 1), which the
+    // annotated call still exercises.
     let src = r#"
         typeclass C a where { f: forall b. a -> b -> a; }
         instance C Int where { f x y = x; }
-        main = f 1 2;
+        main = f (1 :: Int) (2 :: Integer);
     "#;
     let res = compile_eval::<f32, 256>(src, "main", Mode::Strict);
     assert!(

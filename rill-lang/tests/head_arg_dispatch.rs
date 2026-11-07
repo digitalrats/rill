@@ -54,7 +54,11 @@ const THREE_INDEX_INSTANCES: &str = r#"
 
 #[test]
 fn instance_heads_register_under_distinct_full_type_keys() {
-    let src = format!("{THREE_INDEX_INSTANCES}\n main = size (0,9);");
+    // The REGISTRY is what this test is about, so the program only has to be
+    // well formed: `size (0,9)` alone is AMBIGUOUS (measured on GHC 9.10.3:
+    // "Ambiguous type variable 'a0' arising from a use of 'size'"), and rill
+    // reports the same. Dispatch is pinned separately, on ANNOTATED calls.
+    let src = format!("{THREE_INDEX_INSTANCES}\n main = 0.0;");
     let env = env_of(&src);
     let by_ty = env.instances.get("C").expect("class C is registered");
     for key in ["Int", "Pair Int Int", "Pair Int (Pair Int Int)"] {
@@ -72,7 +76,7 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
     // The registry lookup is by the FULL type: the nested instance's body is
     // reachable even though its head constructor (`Pair`) is shared with the
     // 2-D instance.
-    let src = format!("{THREE_INDEX_INSTANCES}\n main = size (0,9);");
+    let src = format!("{THREE_INDEX_INSTANCES}\n main = 0.0;");
     let env = env_of(&src);
     let (_, _, body) = env
         .resolve_method("size", "Pair Int (Pair Int Int)")
@@ -97,17 +101,21 @@ fn dispatch_solves_class_var_from_pair_shaped_index() {
     //   (0,9)                  :: Pair Int Int                → a := Int
     //   ((0,0),(2,2))          :: Pair (Pair Int Int) (Pair Int Int)
     //                                                          → a := Pair Int Int
-    let one_d = format!("{THREE_INDEX_INSTANCES}\n main = size (0,9);");
+    // Annotations are REQUIRED here: without them the call is ambiguous in both
+    // GHC 9.10.3 and rill (two instances accept a `Pair`-shaped argument).
+    let one_d = format!("{THREE_INDEX_INSTANCES}\n main = size ((0 :: Int), (9 :: Int));");
     assert_eq!(run(&one_d), 1.0, "`C Int` must take `size (0,9)`");
 
-    let two_d = format!("{THREE_INDEX_INSTANCES}\n main = size ((0,0),(2,2));");
+    let two_d = format!(
+        "{THREE_INDEX_INSTANCES}\n main = size (((0,0) :: Pair Int Int), ((2,2) :: Pair Int Int));"
+    );
     assert_eq!(
         run(&two_d),
         2.0,
         "`C (Pair Int Int)` must take `size ((0,0),(2,2))`"
     );
 
-    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size ((0,(0,0)),(9,(9,9)));");
+    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size (((0,(0,0)) :: Pair Int (Pair Int Int)), ((9,(9,9)) :: Pair Int (Pair Int Int)));");
     assert_eq!(
         run(&three_d),
         3.0,
@@ -147,12 +155,16 @@ fn dispatch_selects_the_class_var_argument_when_it_is_not_first() {
         instance Pick (Pair Int Int) where { pick b p = 2.0; }
     "#;
     assert_eq!(
-        run(&format!("{src}\n main = pick 1.0 (0,9);")),
+        run(&format!(
+            "{src}\n main = pick 1.0 ((0 :: Int), (9 :: Int));"
+        )),
         1.0,
         "`Pair Int Int` must solve the class variable to `Int`"
     );
     assert_eq!(
-        run(&format!("{src}\n main = pick 1.0 ((0,0),(2,2));")),
+        run(&format!(
+            "{src}\n main = pick 1.0 (((0,0) :: Pair Int Int), ((2,2) :: Pair Int Int));"
+        )),
         2.0,
         "the nested index must select `Pick (Pair Int Int)`"
     );

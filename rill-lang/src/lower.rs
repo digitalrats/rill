@@ -720,6 +720,9 @@ struct Lowerer<'a> {
     /// answer: a method call that finds one uses it instead of re-deriving the
     /// instance from the coarser type.
     dict_selections: HashMap<(Span, String), ValueTy>,
+    dict_index: HashMap<(String, String), usize>,
+    pending_dicts: Vec<crate::ir::DictDesc>,
+    in_dict_slot: bool,
     /// The value type inference gave each LITERAL, keyed by its source span —
     /// stage 1 unified it, stage 2 discharged it, or stage 3 defaulted it.
     ///
@@ -3729,7 +3732,7 @@ impl<'a> Lowerer<'a> {
                                         });
                                 }
                             };
-                            let key = (class_name, ty_name.clone(), name.to_string());
+                            let key = (class_name.clone(), ty_name.clone(), name.to_string());
                             if self.method_lifting.contains(&key) {
                                 return Err(CompileError::Type {
                                     msg: format!(
@@ -4230,6 +4233,14 @@ impl<'a> Lowerer<'a> {
                                 }
                                 arg_regs.push(r);
                                 arg_vtys.push(t);
+                            }
+                        }
+                        let snap = arg_regs.clone();
+                        if surplus.is_empty() {
+                            if let Some(hit) =
+                                self.try_dict_dispatch(&class_name, name, &ctor.as_str(), &snap)
+                            {
+                                return Ok(hit);
                             }
                         }
                         let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
@@ -6897,6 +6908,94 @@ impl<'a> Lowerer<'a> {
     /// `toEnum`/`fromEnum` are kernels while `succ`/`pred` are the class's §9
     /// defaults. The kernel table is the one authority for "is there a kernel",
     /// so asking it per method keeps the declaration flag from having to decide.
+    fn try_dict_dispatch(
+        &mut self,
+        class_name: &str,
+        name: &str,
+        ty_name: &str,
+        arg_regs: &[usize],
+    ) -> Option<(usize, ValueTy)> {
+        if self.in_dict_slot {
+            return None;
+        }
+        let dict = *self
+            .dict_index
+            .get(&(class_name.to_string(), ty_name.to_string()))?;
+        let desc = self.pending_dicts.get(dict)?;
+        let slot = desc.method_names.iter().position(|m| m == name)?;
+        if !matches!(
+            desc.methods.get(slot),
+            Some(crate::arena::DictSlot::Fragment { .. })
+        ) {
+            return None;
+        }
+        let arity = self
+            .env
+            .typeclasses
+            .get(class_name)
+            .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
+            .map(|(_, s)| s.sig_arg_count())
+            .unwrap_or(arg_regs.len());
+        if arg_regs.len() != arity {
+            return None;
+        }
+        let dict_reg = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueLoadDict {
+            dst: dict_reg,
+            dict,
+        });
+        let slot_reg = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueLoadDictSlot {
+            dst: slot_reg,
+            dict: dict_reg,
+            slot,
+        });
+        let mut callee = slot_reg;
+        let mut result = callee;
+        for a in arg_regs.iter() {
+            let out = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueCallFunc {
+                dst: out,
+                closure_slot: callee,
+                args: vec![*a],
+            });
+            callee = out;
+            result = out;
+        }
+        let cv = self
+            .env
+            .typeclasses
+            .get(class_name)
+            .map(|c| c.var.clone())?;
+        let sig = self
+            .env
+            .typeclasses
+            .get(class_name)
+            .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
+            .map(|(_, s)| s.clone())?;
+        let vty = crate::types::infer::signature_param_and_result_tys_conv(
+            self.env,
+            &cv,
+            &crate::types::infer::ClassVarSubst::Ty(
+                self.env.vty_of_name(ty_name).unwrap_or(ValueTy::Double),
+            ),
+            &sig,
+            // A FRESH variable for every payload position — never `Double`.
+            // Lowering has no substitution, so defaulting an open variable here
+            // pins the method's result and contradicts the callee's declared
+            // type (measured: `writeArray`'s body became `ST Double` where its
+            // signature declares `ST () ()`).
+            || {
+                let v = self.next_tyvar;
+                self.next_tyvar += 1;
+                ValueTy::Var(v)
+            },
+        )
+        .1
+        .unwrap_or(ValueTy::Double);
+        Some((result, vty))
+    }
+
     fn method_kernel(&self, class_name: &str, name: &str) -> Option<crate::arena::KernelId> {
         crate::kernels::kernel_for_method(class_name, name)
     }
@@ -7087,7 +7186,12 @@ impl<'a> Lowerer<'a> {
                     crate::dicts::SlotKind::Kernel(kernel) => {
                         methods.push(crate::arena::DictSlot::Kernel(*kernel));
                     }
-                    crate::dicts::SlotKind::Body => match self.compile_dict_method(entry, method) {
+                    crate::dicts::SlotKind::Body => match {
+                        self.in_dict_slot = true;
+                        let r = self.compile_dict_method(entry, method);
+                        self.in_dict_slot = false;
+                        r
+                    } {
                         Ok(fragment) => {
                             methods.push(crate::arena::DictSlot::Fragment { fragment });
                         }
@@ -7100,6 +7204,13 @@ impl<'a> Lowerer<'a> {
             }
             if let Some(reason) = failure {
                 self.fragments.truncate(frag_mark);
+                // The intern index still names the dropped ids; a later intern
+                // would otherwise return an id past the end of `fragments`
+                // (measured: `index out of bounds: the len is 0`).
+                self.fragment_intern.retain(|_, ids| {
+                    ids.retain(|id| (*id as usize) < frag_mark);
+                    !ids.is_empty()
+                });
                 gaps.push(crate::ir::DictGap {
                     class: entry.class.clone(),
                     ty_key: Some(entry.ty_key.clone()),
@@ -7108,6 +7219,8 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             desc_index.insert(plan_idx, dicts.len());
+            self.dict_index
+                .insert((entry.class.clone(), entry.ty_key.clone()), dicts.len());
             dicts.push(crate::ir::DictDesc {
                 class: entry.class.clone(),
                 ty_key: entry.ty_key.clone(),
@@ -11121,6 +11234,9 @@ fn lower_program(
         next_value_reg: 0,
         next_tyvar: 0,
         dict_selections: tp.dict_selections.clone(),
+        dict_index: HashMap::new(),
+        pending_dicts: Vec::new(),
+        in_dict_slot: false,
         literal_tys: tp.literal_tys.clone(),
         literal_instances: tp.literal_instances.clone(),
         next_method_param: 0,
@@ -11176,23 +11292,20 @@ fn lower_program(
     // value by construction. The runner's `main :: IO t` requirement lives in
     // `compile` (where a `main` exists and a program is being run), not here:
     // this entry point is also the value-evaluation surface.
+    let mentioned: Vec<(String, ValueTy)> = tp
+        .dict_selections
+        .iter()
+        .map(|((_, c), ty)| (c.clone(), ty.clone()))
+        .collect();
+    let dict_plan = crate::dicts::plan(&tp.type_env, &mentioned)?;
+    let (dicts, dict_gaps) = lw.build_dict_descriptors(&dict_plan);
+    lw.pending_dicts = dicts.clone();
     let (vr, vty) = lw.lower_value(main.body())?;
     lw.value_regs_out.push(vr);
     lw.value_out_tys.push(vty);
     // The program's result is exactly this one value register. There is no
     // output-channel count to check: a program produces a VALUE, and the entry's
     // lowering either produced one or fails above.
-    // The program's dictionary table (design §3.7 step 2). Built AFTER the main
-    // body so every call site has recorded its selection; it emits no code into
-    // the value track (a slot body is compiled into its own fragment), so it
-    // cannot change the program's behaviour. Nothing reads the table yet.
-    let mentioned: Vec<(String, ValueTy)> = tp
-        .dict_selections
-        .iter()
-        .map(|((_, class), ty)| (class.clone(), ty.clone()))
-        .collect();
-    let dict_plan = crate::dicts::plan(&tp.type_env, &mentioned)?;
-    let (dicts, dict_gaps) = lw.build_dict_descriptors(&dict_plan);
     // of allocations one tick can issue (value registers are per-tick scratch,
     // dropped at tick end), so the count of alloc-producing value instructions
     // is a strict upper bound on simultaneously-live per-tick slots. On top of
@@ -11468,6 +11581,9 @@ mod tests {
             next_value_reg: 0,
             next_tyvar: 0,
             dict_selections: HashMap::new(),
+            dict_index: HashMap::new(),
+            pending_dicts: Vec::new(),
+            in_dict_slot: false,
             literal_tys: HashMap::new(),
             next_method_param: 0,
             value_regs_out: Vec::new(),
