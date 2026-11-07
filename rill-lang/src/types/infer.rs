@@ -1977,18 +1977,35 @@ fn bind_constraint_instance(
                 msg: format!("constraint `{cclass} {cv}` has an unbound type variable"),
                 span,
             })?;
-        let tname = ctx.env.type_name_of_vty(&ctx.subst.resolve_value(&bound));
-        if let Some(tname) = tname {
-            if !ctx
+        // An ARITY-0 class (`Ix i`) keys its instances by the FULL applied type
+        // (`Pair Int Int`), so asking only for the head (`Pair`) reports "no
+        // instance of Ix for type Pair" for a type that HAS one. A constructor
+        // class (`Monad m`) keys by the head. Both spellings are tried, exactly
+        // as the constraint check below does — this arm used to look at the head
+        // alone, which is why `runSTArray`'s frozen index lost its `Ix`.
+        let resolved = ctx.subst.resolve_value(&bound);
+        let arity = ctx
+            .env
+            .typeclasses
+            .get(cclass.as_str())
+            .map(|c| c.arity)
+            .unwrap_or(0);
+        let full = crate::types::ty::value_type_key(&ctx.env, &resolved);
+        let head = ctx.env.type_name_of_vty(&resolved);
+        if let Some(shown) = full.clone().or_else(|| head.clone()) {
+            let registered = ctx
                 .env
                 .instances
                 .get(cclass.as_str())
-                .map(|m| m.contains_key(tname.as_str()))
-                .unwrap_or(false)
-            {
+                .map(|m| {
+                    arity == 0 && full.as_deref().is_some_and(|f| m.contains_key(f))
+                        || head.as_deref().is_some_and(|h| m.contains_key(h))
+                })
+                .unwrap_or(false);
+            if !registered && (arity == 0 || head.is_some()) {
                 return Err(CompileError::Type {
                     msg: format!(
-                        "no instance of `{cclass}` for type `{tname}` (constraint of `{class_name}`)"
+                        "no instance of `{cclass}` for type `{shown}` (constraint of `{class_name}`)"
                     ),
                     span,
                 });
