@@ -10337,6 +10337,56 @@ impl<'a> Lowerer<'a> {
     /// order (the factory reads its config from the flat list). A `BandList`
     /// field (`bands: List EqBand`) flattens each list element in the band
     /// schema's field order. Shared by the signal and value FFI paths.
+    /// Resolve a record-typed ARGUMENT to the record literal it denotes.
+    ///
+    /// A `data` record is an ordinary value everywhere else in the language
+    /// (`c = Cfg { … }; c.freq` lowers to `ValueConstructRecord`), so an
+    /// argument that NAMES one must be accepted here too. Two shapes denote a
+    /// record literal:
+    ///
+    /// * the literal itself — `{ … }` (a bare record in a record position), and
+    /// * a reference to a definition whose body is a CONSTRUCTOR application of
+    ///   that literal — `c = EqConfig { … }` (the body is
+    ///   `Apply(Ref("EqConfig"), [Record(…)])`).
+    ///
+    /// Anything else (a computed value, a reference to a non-constructor) cannot
+    /// be folded at build time, because the FFI parameters this feeds are
+    /// compile-time constants ([`BuiltinSpec::params`]). It is reported, not
+    /// silently defaulted.
+    fn resolve_record_arg(
+        &self,
+        rec_ty: &str,
+        arg: &Expr,
+        visited: &mut HashSet<String>,
+    ) -> Option<Expr> {
+        match arg {
+            Expr::Record(..) => Some(arg.clone()),
+            // `Ctor { … }` — the constructor application whose single argument
+            // is the record literal. Only the NAMED constructor of this record
+            // type counts; a different constructor is not this record.
+            Expr::Apply { callee, args, .. } if args.len() == 1 => {
+                match (callee.as_ref(), &args[0]) {
+                    (Expr::Ref(ctor, _), rec @ Expr::Record(..)) if ctor.as_str() == rec_ty => {
+                        Some(rec.clone())
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Ref(ref_name, _) => {
+                if !visited.insert(ref_name.clone()) {
+                    return None;
+                }
+                let found = match self.decls.get(ref_name) {
+                    Some(Decl::Eval { body, .. }) => self.resolve_record_arg(rec_ty, body, visited),
+                    _ => None,
+                };
+                visited.remove(ref_name);
+                found
+            }
+            _ => None,
+        }
+    }
+
     fn flatten_record_params(
         &self,
         rec_ty: &str,
@@ -10344,11 +10394,18 @@ impl<'a> Lowerer<'a> {
         name: &str,
         param_values: &mut Vec<f64>,
     ) -> Result<(), CompileError> {
-        let Expr::Record(fields, field_span) = arg else {
-            return Err(CompileError::Type {
-                msg: format!("argument of `{name}` must be a record literal"),
+        let resolved = self
+            .resolve_record_arg(rec_ty, arg, &mut HashSet::new())
+            .ok_or_else(|| CompileError::Type {
+                msg: format!(
+                    "argument of `{name}` must be a record literal or a definition of one: \
+                     `{rec_ty}` cannot be folded at build time from this expression"
+                ),
                 span: arg.span(),
-            });
+            })?;
+        let arg = &resolved;
+        let Expr::Record(fields, field_span) = arg else {
+            unreachable!("resolve_record_arg returns only a Record")
         };
         let schema = crate::types::ffi::ffi_record_schema(self.env, rec_ty).ok_or_else(|| {
             CompileError::Type {
