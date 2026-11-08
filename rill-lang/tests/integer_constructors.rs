@@ -235,17 +235,25 @@ fn no_literal_instruction_survives_in_the_ir() {
     ];
     for (what, decls, entry) in cases {
         let text = ir_text(decls, entry);
-        // `ValueConstRational` no longer EXISTS (removed as dead: nothing emitted
-        // it once a fractional literal became `Ratio construction +
-        // fromRational`), so asserting its absence here would pass vacuously.
-        // `ValueConstInteger` is also gone. What still needs guarding is the
-        // fused DOUBLE constant: a fractional literal must reach `fromRational`,
-        // not become one `ValueConstDouble` (OD-75).
-        for gone in ["ValueConstInteger", "ValueConstDouble"] {
+        // `ValueConstRational` no longer EXISTS (removed as dead), so asserting
+        // its absence would pass vacuously; `ValueConstInteger` is gone too.
+        //
+        // A `Double`-targeted fractional literal MUST become the fused
+        // `ValueConstDouble`: GHC 9.10.3 measures `print (3.14 :: Double)` as
+        // `D# 3.14##` — one unlifted constant, no `Ratio` and no
+        // `fromRational`. This test used to assert the opposite (that a
+        // fractional literal must reach `fromRational`), which pinned the
+        // three-way confusion between a literal, its converter and a lifted
+        // constructor as if it were the contract.
+        if what == "a double" {
             assert!(
-                !text.contains(gone),
-                "`{what}` must not produce `{gone}` — a literal is a constructor \
-                 application, not a fused constant"
+                text.contains("ValueConstDouble"),
+                "`{what}` must be the fused `ValueConstDouble` (GHC: `D# 3.14##`), got: {text}"
+            );
+        } else {
+            assert!(
+                !text.contains("ValueConstDouble"),
+                "`{what}` must not produce `ValueConstDouble`"
             );
         }
     }

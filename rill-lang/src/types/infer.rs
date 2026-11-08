@@ -2924,6 +2924,38 @@ fn scheme_constraints(
     out
 }
 
+/// The class constraints an UNSIGNED definition's body DEMANDED, recovered from
+/// the residuals that mention a variable of its own scheme.
+///
+/// A signature states the context (`f :: Fractional a => …`), and
+/// [`scheme_constraints`] reads it from there. With no signature there is
+/// nothing to read, so the body's demands are the context — and dropping them
+/// was the defect this records: `f x = x * 2.0` inferred `Fractional a => a ->
+/// a`, but its scheme carried NO constraints, so applying it at `Int` never
+/// discharged `Fractional Int` and rill answered `2.0` where GHC 9.10.3 reports
+/// `No instance for 'Fractional Int'`.
+///
+/// The pairing rule is the signature path's, for the same reason: a residual
+/// whose variable is invisible in the scheme (an ambiguous `C b => Double`) has
+/// no dictionary parameter to witness it, so it is not a constraint of the
+/// scheme.
+fn inferred_scheme_constraints(ctx: &Ctx, declared: &[TypeVarId]) -> Vec<(String, TypeVarId)> {
+    let mut out: Vec<(String, TypeVarId)> = Vec::new();
+    for r in &ctx.residual {
+        let ValueTy::Var(id) = ctx.subst.resolve_value(&ValueTy::Var(r.var)) else {
+            continue;
+        };
+        if !declared.contains(&id) {
+            continue;
+        }
+        if out.iter().any(|(c, v)| c == &r.class && *v == id) {
+            continue;
+        }
+        out.push((r.class.clone(), id));
+    }
+    out
+}
+
 /// The function-shaped body of a signature: `forall` binders and a class
 /// context wrappers are transparent, so `C v => a -> b` and `forall v. a -> b`
 /// both answer their `(argument types, result type)`. A signature that is not a
@@ -4812,6 +4844,16 @@ fn infer_decl_group_inner(
         let (vty, constraints) = decl_scheme(ctx, decl, &body_ty, lam_count)?;
         let resolved = ctx.subst.apply(&ArrowTy { vty });
         let vars = quantified_vars(ctx, decl, &resolved);
+        // A constraint is a DICTIONARY PARAMETER, so it needs a variable the
+        // scheme actually carries. `decl_scheme` reads the residuals before
+        // resolution, where a literal's target may still look free; by the time
+        // the scheme is built that variable can have resolved to a concrete type
+        // (`one = 1.0` → `Double`), leaving a constraint nothing could witness.
+        // GHC 9.10.3 emits `D# 1.0##` for that CAF and builds no dictionary.
+        let constraints: Vec<(String, TypeVarId)> = constraints
+            .into_iter()
+            .filter(|(_, v)| vars.contains(v))
+            .collect();
         ctx.decls.remove(decl.name());
         ctx.decls.insert(
             decl.name().to_string(),
@@ -5470,7 +5512,21 @@ fn decl_scheme(
         let param_tys: Vec<ValueTy> = (0..lam_count).map(|_| ValueTy::Double).collect();
         curry_thunk(&param_tys, body_ty.ty.vty.clone())
     };
-    Ok((vty, Vec::new()))
+    // An UNSIGNED definition's context is what its body DEMANDED. Reading it
+    // from the residuals is what makes `f x = x * 2.0` truly `Fractional a =>
+    // a -> a`: without it the scheme carried no constraint, so a call at `Int`
+    // discharged nothing and the body's `Fractional` requirement silently
+    // vanished (measured: rill answered `2.0` where GHC rejects `Fractional
+    // Int`).
+    //
+    // The scheme's variables are the ones that SURVIVE resolution: a body whose
+    // literal defaulted already (`one = 1.0`, where `Var(2)` resolved to
+    // `Double`) has no variable for a dictionary to be a parameter of, and
+    // recording one put a `Fractional` slot in the table that nothing reads —
+    // GHC 9.10.3 emits `D# 1.0##` for that CAF and builds no dictionary.
+    let declared = free_vars_quantified(ctx, &ArrowTy { vty: vty.clone() });
+    let constraints = inferred_scheme_constraints(ctx, &declared);
+    Ok((vty, constraints))
 }
 
 /// Resolve an arm/branch body's result value type: a value channel directly,
@@ -10198,7 +10254,22 @@ fn infer_apply_impl_inner(
                 // that var across applications: the first call binds it,
                 // and a second call at another type re-unifies against the
                 // bound var and fails.
-                let inst = ctx.instantiate(&scheme);
+                //
+                // The scheme's CONTEXT travels with it: an unsigned definition's
+                // context is the constraint its body demanded
+                // (`f x = x * 2.0` is `Fractional a => a -> a`), and a call site
+                // is where it is discharged. Dropping it let `f (1 :: Int)`
+                // compile and answer `2.0` where GHC 9.10.3 reports
+                // `No instance for 'Fractional Int'` (OD-89).
+                let (inst, scheme_constraints) = ctx.instantiate_with_constraints(&scheme);
+                for (class, var) in scheme_constraints {
+                    ctx.residual.push(Residual {
+                        class,
+                        var,
+                        span,
+                        literal: false,
+                    });
+                }
                 let (arg_tys, ret_tys) = match &inst.vty {
                     ValueTy::Thunk(..) => crate::types::ty::flatten_thunk(&inst.vty),
                     _ => {
@@ -10311,7 +10382,21 @@ fn infer_apply_impl_inner(
                     }
                     _ => crate::types::ty::arrow_arity(&ref_scheme.ty.vty),
                 };
-                let ty = ctx.instantiate(&ref_scheme);
+                // The scheme's CONTEXT travels with the instantiation: an
+                // unsigned definition's context is what its body demanded
+                // (`f x = x * 2.0` is `Fractional a => a -> a`), and this call
+                // site is where it is discharged. Dropping it let `f (1 :: Int)`
+                // compile and answer `2.0` where GHC 9.10.3 reports `No
+                // instance for 'Fractional Int'` (OD-89).
+                let (ty, ref_constraints) = ctx.instantiate_with_constraints(&ref_scheme);
+                for (class, var) in ref_constraints {
+                    ctx.residual.push(Residual {
+                        class,
+                        var,
+                        span,
+                        literal: false,
+                    });
+                }
                 // A named definition applied to its full argument list: the
                 // arguments still must match the formal parameter types
                 // (Haskell 2010 §4.1.3). `ty` is this call's instantiation, so a
@@ -10377,7 +10462,20 @@ fn infer_apply_impl_inner(
                 span,
             });
         }
-        let ty = ctx.instantiate(&scheme);
+        // The scheme's CONTEXT travels with the instantiation: an unsigned
+        // definition's context is what its body demanded (`f x = x * 2.0` is
+        // `Fractional a => a -> a`), and this call site is where it is
+        // discharged. Dropping it let `f (1 :: Int)` compile and answer `2.0`
+        // where GHC 9.10.3 reports `No instance for 'Fractional Int'` (OD-89).
+        let (ty, scheme_constraints) = ctx.instantiate_with_constraints(&scheme);
+        for (class, var) in scheme_constraints {
+            ctx.residual.push(Residual {
+                class,
+                var,
+                span,
+                literal: false,
+            });
+        }
         // Check every actual argument against the definition's formal parameter
         // type (Haskell 2010 §4.1.3: application requires the argument type to
         // match the parameter type). The formal types are the scheme's leading
@@ -10501,11 +10599,17 @@ fn check_def_call_args(
                 // spelling names. Measured on GHC 9.10.3, `c (42# :: Int#)`
                 // with `c :: a -> a` is "Couldn't match a lifted type with an
                 // unlifted type", so the unification is what must run.
-                if matches!(resolved_actual, ValueTy::Prim(_)) {
-                    unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
-                } else if matches!(resolved_actual, ValueTy::Var(_)) {
-                    unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
-                }
+                //
+                // A CONCRETE argument also meets the formal. Skipping it left the
+                // parameter's class constraints unlinked from the call: `f x = x
+                // * 2.0` schemes as `Fractional a => a -> a`, but `f (1 :: Int)`
+                // never unified `a` with `Int`, so the `Fractional Int` the body
+                // demands was never discharged and rill answered `2.0` where GHC
+                // 9.10.3 reports `No instance for 'Fractional Int'` (OD-89).
+                // The deferral above is about a variable that a LATER expectation
+                // should decide; a concrete type is not such a variable.
+                unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
+                let _ = &resolved_actual;
             }
             continue;
         }

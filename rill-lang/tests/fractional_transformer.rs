@@ -97,13 +97,20 @@ fn a_zero_denominator_faults() {
 
 /// A fractional literal denotes `fromRational (num :% den)` (Haskell 2010
 /// §6.4.1), so its IR has the SAME two pieces an integer literal has: a
-/// constructor applied to an exact payload, then the transformer. It must NOT
-/// be one fused constant (OD-75).
+/// constructor applied to an exact payload. It must NOT be one fused constant
+/// (OD-75).
 ///
-/// Ibis pins the shape, not an implementation detail: it fails if the literal
-/// ever goes back to a single `ValueConstDouble`, which is what hid OD-74.
+/// MEASURED AGAINST GHC 9.10.3 AND CORRECTED: `print (1.5 :: Double)` compiles
+/// to `D# 1.5##` — ONE unlifted constant, with no `Ratio` payload and no
+/// `fromRational`. This test used to assert the opposite shape ("Ratio record,
+/// then the transformer, never a fused constant"), which pinned the conflation
+/// of three different things: a LITERAL (an unlifted constant), a CONVERTER
+/// (`fromRational`), and a LIFTED constructor (`:%`). The fused constant is
+/// right for a `Double` target; the Ratio shape is right when the target is
+/// `Rational`/`Ratio a`, where GHC really does build `:%` and convert.
 #[test]
 fn a_fractional_literal_has_the_constructor_then_the_transformer() {
+    // A `Double` target: the fused unlifted constant, exactly as GHC emits.
     let ir =
         rill_lang::compile_eval::<f32, 256>("", "(1.5 :: Double)", rill_lang::mode::Mode::Strict)
             .expect("must compile");
@@ -119,22 +126,40 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
                 .to_string()
         })
         .collect();
+    assert_eq!(
+        names,
+        vec!["ValueConstDouble".to_string()],
+        "a `Double`-targeted literal is one fused constant (GHC: `D# 1.5##`), got {names:?}"
+    );
 
-    // The payload is the exact ratio `3 :% 2`, built from `Integer` sums.
+    // A `Ratio` target: the constructed record IS the value — GHC builds
+    // `:% (IS 1#) (IS 1#)` there too, and needs no transformer because
+    // `fromRational` is the identity at `Ratio`.
+    let ir = rill_lang::compile_eval::<f32, 256>(
+        "",
+        "(1.5 :: Ratio Integer)",
+        rill_lang::mode::Mode::Strict,
+    )
+    .expect("must compile");
+    let names: Vec<String> = ir
+        .value_blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .map(|i| {
+            format!("{i:?}")
+                .split(" {")
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
     assert!(
         names.iter().any(|n| n == "ValueConstructRecord"),
-        "the literal's payload must be a constructed Ratio record, got {names:?}"
+        "a `Ratio` literal is a constructed record, got {names:?}"
     );
-    // The transformer is the LAST step, and it is the ordinary instruction.
-    assert_eq!(
-        names.last().map(String::as_str),
-        Some("ValueFromRational"),
-        "the literal must end in the `fromRational` instruction, got {names:?}"
-    );
-    // The fused spelling is gone.
     assert!(
         !names.iter().any(|n| n == "ValueConstDouble"),
-        "a fractional literal must not be one fused constant, got {names:?}"
+        "a `Ratio` literal is not a fused Double, got {names:?}"
     );
 }
 

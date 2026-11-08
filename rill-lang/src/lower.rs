@@ -1115,6 +1115,22 @@ impl<'a> Lowerer<'a> {
                 .unwrap_or(ValueTy::Con("Integer".into(), vec![])),
             _ => ValueTy::Con("Integer".into(), vec![]),
         };
+        // A `Double` target needs NO ratio at all: the literal IS `D# 1.0##`
+        // (GHC 9.10.3 measures `main = print (1.0 :: Double)` as exactly that,
+        // with no `fromRational` and no `Fractional` dictionary). Building a
+        // `Ratio Integer` and converting it at run time was three categories
+        // confused — a LITERAL (an unlifted constant), a CONVERTER
+        // (`fromRational`), and a LIFTED constructor (`:%`) — and it made every
+        // `1.0` cost 6 instructions, 6 registers and a `Fractional` dictionary
+        // entry.
+        if matches!(&target, ValueTy::Double) {
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstDouble {
+                dst,
+                value: rational_to_f64(v),
+            });
+            return Ok((dst, target));
+        }
         let payload = self.emit_ratio_constructor(v, &field);
         // `fromRational` is the IDENTITY for a `Ratio` target, so it folds and
         // the payload is the result. Returning the record directly is what makes
