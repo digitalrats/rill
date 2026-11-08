@@ -69,6 +69,53 @@ fn each_run_enters_its_own_region() {
     assert_eq!((open_first, open_second), (0, 0), "no region is left open");
 }
 
+/// NOTHING allocated inside the region survives its close — including the
+/// ELEMENTS of a collection the payload built.
+///
+/// Measured before this: `main = do { …; return (listArray … [1.0,2.0,3.0]) }`
+/// left three `Double` slots live at `rc == 1` after `run()` returned, and
+/// `open_regions == 0`. The cause was `collect_cons_chain` copying every head
+/// it read (an owned ref) while `pooled_elems_of` promises BORROWED refs — the
+/// callers then make the one claim their result needs, so the extra copy had
+/// no owner and no one released it. The same double claim made a plain
+/// `map (\x -> x) [1.0,2.0,3.0]` leave every element at `rc == 2`.
+///
+/// The check is on the arena's LIVE slot count, not on the payload: a region
+/// that closes must return the arena to the same occupancy a `()`-returning run
+/// leaves, whatever the payload built.
+#[test]
+fn no_allocation_inside_the_region_survives_its_close() {
+    fn live_after(src: &str) -> (usize, usize) {
+        let mut runner: ProgramRunner<f32, 256> =
+            rill_lang::compile(src, ForeignRegistry::new()).expect("compile");
+        runner.run().expect("run");
+        let (_, open) = runner.world().region_counters();
+        (runner.world().arena().live(), open)
+    }
+
+    // The baseline: a run whose payload allocates nothing.
+    let (baseline, baseline_open) =
+        live_after(r#"main = do { write (Just "a") stdout; return () };"#);
+    assert_eq!(baseline_open, 0, "the baseline run closes its region");
+
+    // Payloads that build collections. Each must return the arena to the
+    // baseline occupancy: the region owns what it allocated, and closing it
+    // releases everything.
+    for src in [
+        r#"main = do { write (Just "a") stdout; return (listArray (Pair {first:0, second:2}) [1.0,2.0,3.0]) };"#,
+        r#"main = do { write (Just "a") stdout; return [1.0,2.0,3.0] };"#,
+        r#"main = do { write (Just "a") stdout; return (concat_map (\x -> cons x (list)) [1.0,2.0]) };"#,
+    ] {
+        let (live, open) = live_after(src);
+        assert_eq!(open, 0, "`{src}`: the run must close its region");
+        assert_eq!(
+            live, baseline,
+            "`{src}`: {live} slots survive the region close, baseline is {baseline} \
+             — something allocated inside the region outlived it"
+        );
+    }
+}
+
 /// A stream created in one run does NOT leak into the next: the region that
 /// owned it is gone, so the next run starts clean.
 #[test]

@@ -3372,14 +3372,11 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
         match world.arena.get(node) {
             Some(Value::Cons(h, t)) => {
                 let (head, tail) = (*h, *t);
-                match world.arena.copy(head) {
-                    Ok(c) => out.push(c),
-                    Err(_) => {
-                        world.arena.put_buf(out);
-                        latch_exhaustion(ir, world, "arena ref copy");
-                        return None;
-                    }
-                }
+                // BORROWED, not owned: the source chain keeps its own claim, and
+                // every caller makes the one claim its result needs. Copying here
+                // gave a second claim that no caller released (measured: `map`
+                // over a literal list left every element at rc 2).
+                out.push(head);
                 seen += 1;
                 if seen > cap {
                     world.arena.put_buf(out);
