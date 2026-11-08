@@ -2700,14 +2700,30 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         return;
                     }
                 },
-                None => match world.arena.alloc(Value::Void) {
-                    Ok(v) => v,
-                    Err((err, _)) => {
+                None => {
+                    // An unbound env register means the construction of the
+                    // capture record produced no value — the capture it read had
+                    // been faulted upstream (`ValueConstructRecord` writes
+                    // `None` for an unbound field), and that fault is already
+                    // latched. A `Void` slot is a sound substitute ONLY when the
+                    // fragment captures nothing, because then `run_call` reads
+                    // no capture cells at all. With captures declared, a `Void`
+                    // env would hand the callee an env that cannot be split into
+                    // `[captures…, arguments…]`, so the closure has no value
+                    // here instead.
+                    if ir.fragments[*fragment].num_capture_cells != 0 {
                         world.value_regs[*dst + base] = None;
-                        let _ = err;
                         return;
                     }
-                },
+                    match world.arena.alloc(Value::Void) {
+                        Ok(v) => v,
+                        Err((err, _)) => {
+                            world.value_regs[*dst + base] = None;
+                            let _ = err;
+                            return;
+                        }
+                    }
+                }
             };
             world.value_regs[*dst + base] = alloc_owned(
                 ir,
@@ -3004,15 +3020,27 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         return;
                     }
                 },
-                None => match world.arena.alloc(Value::Void) {
-                    Ok(v) => v,
-                    Err((err, _)) => {
+                None => {
+                    // Same rule as `ValueMakeClosure`: a `Void` env is sound only
+                    // for a fragment that captures nothing. With captures
+                    // declared the env could never be split, so the thunk has no
+                    // value (the upstream fault that emptied the capture record
+                    // is the error the run reports).
+                    if ir.fragments[*fragment].num_capture_cells != 0 {
                         world.arena.drop_ref(cell);
                         world.value_regs[*dst + base] = None;
-                        let _ = err;
                         return;
                     }
-                },
+                    match world.arena.alloc(Value::Void) {
+                        Ok(v) => v,
+                        Err((err, _)) => {
+                            world.arena.drop_ref(cell);
+                            world.value_regs[*dst + base] = None;
+                            let _ = err;
+                            return;
+                        }
+                    }
+                }
             };
             world.value_regs[*dst + base] = alloc_owned(
                 ir,
