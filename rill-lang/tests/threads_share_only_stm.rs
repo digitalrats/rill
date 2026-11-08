@@ -83,7 +83,7 @@ fn two_threads_increment_one_tvar_without_losing_updates() {
         main = do {
             t <- atomically (newTVar 0.0);
             v <- atomically (do { x <- readTVar t; writeTVar t (x + 1.0); readTVar t });
-            write (Just (show_double v)) stdout;
+            write (Just (show (v :: Double))) stdout;
             return ()
         };
     "#;

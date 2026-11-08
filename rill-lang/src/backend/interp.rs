@@ -4497,6 +4497,24 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 )
             });
         }
+        ShowString => {
+            // `show_string s`: the Rust `{:?}` form — quoted, with `"`, `\` and
+            // control characters escaped. NON-ASCII stays as UTF-8 TEXT, which
+            // is a measured divergence from GHC (`show "λ"` there is `"\955"`);
+            // see the kernel's doc comment for why the payload's encoding wins.
+            let v = world
+                .value_regs
+                .get(base + args[0])
+                .copied()
+                .flatten()
+                .and_then(|r| world.arena.get(r))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                });
+            world.value_regs[dst] =
+                v.and_then(|s| alloc_owned(ir, world, Value::String(format!("{s:?}"))));
+        }
         // ---- Immutable array storage (flat, type-agnostic) ----
         ArrayFromList => {
             // arrayFromList bounds xs: store the bounds value verbatim (an

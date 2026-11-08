@@ -793,7 +793,7 @@ mod io_program_path {
     /// explicitly — the OD-9 cases need a definition literally named `f`/`m`.
     fn run_stdout_of(name: &str, body: &str) -> Vec<String> {
         let src = format!(
-            "{body}\nmain = do {{ write (Just (show_double ({name} 1.5))) stdout; return () }};\n"
+            "{body}\nmain = do {{ write (Just (show (({name} 1.5) :: Double))) stdout; return () }};\n"
         );
         run_on_stack(16 << 20, move || {
             let mut runner = compile::<f32, 256>(&src, ForeignRegistry::new())
@@ -833,7 +833,7 @@ mod io_program_path {
         assert_eq!(
             run_on_stack(16 << 20, || {
                 let src = "dbl 0.0 = 42.0; dbl x = x;\n\
-                           main = do { write (Just (show_double (dbl 0.0))) stdout; return () };";
+                           main = do { write (Just (show ((dbl 0.0) :: Double))) stdout; return () };";
                 let mut r = compile::<f32, 256>(src, ForeignRegistry::new()).unwrap();
                 r.run().unwrap();
                 r.stdout().to_vec()
@@ -846,7 +846,7 @@ mod io_program_path {
     fn a_standalone_signature_run() {
         let src = "dbl :: Double -> Double;\n\
                    dbl x = x;\n\
-                   main = do { write (Just (show_double (dbl 1.5))) stdout; return () };";
+                   main = do { write (Just (show ((dbl 1.5) :: Double))) stdout; return () };";
         assert_eq!(
             run_on_stack(16 << 20, || {
                 let mut r = compile::<f32, 256>(src, ForeignRegistry::new()).unwrap();
@@ -919,7 +919,7 @@ mod io_program_path {
         // the user's definition. `main` here is the `write` effect, because the
         // user's `return` shadows the class method for the `IO ()` tail.
         let src = "return x = x + 1.0;\n\
-                   main = write (Just (show_double (return 1.5))) stdout;\n";
+                   main = write (Just (show ((return 1.5) :: Double))) stdout;\n";
         let out = run_on_stack(16 << 20, move || {
             compile::<f32, 256>(src, ForeignRegistry::new())
                 .and_then(|mut r| r.run().map(|()| r.stdout().to_vec()))
@@ -965,7 +965,7 @@ mod capture_avoiding_instantiation {
         assert_eq!(
             stdout_of(
                 "f x = x + 1.0;\n\
-                 main = do { write (Just (show_double (f 1.0))) stdout; return () };"
+                 main = do { write (Just (show ((f 1.0) :: Double))) stdout; return () };"
             ),
             ["2.0"]
         );
@@ -981,7 +981,7 @@ mod capture_avoiding_instantiation {
         assert_eq!(
             stdout_of(
                 "m x = x + 1.0;\n\
-                 main = do { write (Just (show_double (m 1.0))) stdout; return () };"
+                 main = do { write (Just (show ((m 1.0) :: Double))) stdout; return () };"
             ),
             ["2.0"]
         );
@@ -1014,7 +1014,7 @@ mod capture_avoiding_instantiation {
             stdout_of(
                 "return x = x + 1.0;\n\
                  main = do { write (Just \"a\") stdout;\n\
-                             write (Just (show_double (return 1.0))) stdout; };"
+                             write (Just (show ((return 1.0) :: Double))) stdout; };"
             ),
             ["a", "2.0"]
         );
@@ -1030,7 +1030,7 @@ mod capture_avoiding_instantiation {
         assert_eq!(
             stdout_of(
                 "f m = m + 1.0;\n\
-                 main = do { write (Just (show_double (f 3.0))) stdout; return () };"
+                 main = do { write (Just (show ((f 3.0) :: Double))) stdout; return () };"
             ),
             ["4.0"]
         );
@@ -1039,7 +1039,7 @@ mod capture_avoiding_instantiation {
         assert_eq!(
             stdout_of(
                 "m f = f + 1.0;\n\
-                 main = do { write (Just (show_double (m 3.0))) stdout; return () };"
+                 main = do { write (Just (show ((m 3.0) :: Double))) stdout; return () };"
             ),
             ["4.0"]
         );
@@ -1050,7 +1050,7 @@ mod capture_avoiding_instantiation {
         assert_eq!(
             stdout_of(
                 "add m f = m + f;\n\
-                 main = do { write (Just (show_double (add 3.0 4.0))) stdout; return () };"
+                 main = do { write (Just (show ((add 3.0 4.0) :: Double))) stdout; return () };"
             ),
             ["7.0"]
         );
@@ -1066,7 +1066,7 @@ mod capture_avoiding_instantiation {
         assert_eq!(
             stdout_of(
                 "f x = x + 1.0;\n\
-                 main = do { let g = f; write (Just (show_double (g 1.0))) stdout; return () };"
+                 main = do { let g = f; write (Just (show ((g 1.0) :: Double))) stdout; return () };"
             ),
             ["2.0"]
         );
@@ -1075,7 +1075,7 @@ mod capture_avoiding_instantiation {
         assert_eq!(
             stdout_of(
                 "m x = x + 1.0;\n\
-                 main = do { let u = m; write (Just (show_double (u 1.0))) stdout; return () };"
+                 main = do { let u = m; write (Just (show ((u 1.0) :: Double))) stdout; return () };"
             ),
             ["2.0"]
         );
@@ -1086,9 +1086,9 @@ mod capture_avoiding_instantiation {
         // parameter) would project a different function.
         assert_eq!(
             stdout_of(
-                "main = do { write (Just (show_double (\
+                "main = do { write (Just (show ((\
                    case fmap (\\g -> g * 3.0) (Just 2.0) of { Nothing -> 0.0; Just v -> v }\
-                 ))) stdout; return () };"
+                 ) :: Double))) stdout; return () };"
             ),
             ["6.0"]
         );

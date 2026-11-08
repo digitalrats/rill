@@ -28,7 +28,7 @@ fn accepts(src: &str) -> bool {
 fn prog(sig: &str, body: &str) -> String {
     format!(
         "f :: {sig}; f x y = {body};\n\
-         main = do {{ write (Just (show_double (f 1.0 2.0))) stdout; return () }};"
+         main = do {{ write (Just (show ((f 1.0 2.0) :: Double))) stdout; return () }};"
     )
 }
 

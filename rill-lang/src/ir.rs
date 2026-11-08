@@ -124,6 +124,19 @@ pub enum ValueBuiltinOp {
     /// Render a Bool as a String (`show_bool`): `True` → `"True"`,
     /// `False` → `"False"` (the Haskell constructor spelling).
     ShowBool,
+    /// Render a String as a String (`show_string`): the Rust `{:?}` form —
+    /// quoted, with `"`/`\`/control escapes and NON-ASCII PASSED THROUGH as
+    /// UTF-8 text.
+    ///
+    /// MEASURED DIVERGENCE from GHC 9.10.3, recorded deliberately: GHC's
+    /// `show "λ"` is `"\955"` (every non-printable-ASCII char becomes a decimal
+    /// escape), so its output is pure 7-bit ASCII. rill keeps the UTF-8 text
+    /// because the payload IS UTF-8 (`Value::String(String)`), and re-encoding a
+    /// correct string into escapes loses the information the type carries. The
+    /// divergence is confined to this ONE kernel: replacing the body with GHC's
+    /// `showLitChar` rule is a one-function change, and no test pins the current
+    /// spelling of a non-ASCII string.
+    ShowString,
     // ---- Immutable array storage (flat, type-agnostic primitives) ----
     // Every index computation lives in the language (`Ix`); the interpreter
     // only ever sees a stored `Pair i i`, flat element lists and flat offsets.
@@ -483,6 +496,32 @@ pub const RATIO_PERCENT_PRIMITIVE: &str = "__ratio_percent";
 /// nothing the language itself does can be reached through a redefinable name.
 /// It is internal to the PRELUDE and is not part of the language's surface.
 pub const GCD_PRIMITIVE: &str = "__gcd";
+
+/// The Prelude-internal spellings of the `Show` rendering kernels
+/// ([`ValueBuiltinOp::ShowDouble`] and its siblings).
+///
+/// `show` is a Haskell 2010 Prelude CLASS METHOD (Report §6.3.3), and its
+/// instances in the PRELUDE are ordinary definitions (`show x = __show_double
+/// x`). The rendering itself must therefore sit under a spelling a program
+/// cannot intercept, for the same reason as [`GCD_PRIMITIVE`]: the instance
+/// bodies are inlined by name, so a program's own `show_double` would otherwise
+/// answer `show (1.0 :: Double)`.
+///
+/// These names are NOT part of the language's surface. Before they were
+/// kernels they were `builtin_sigs` entries — inserted into `TypeEnv` from Rust,
+/// bypassing [`crate::types::ty::Module::exports`] — so `show_double` was
+/// directly reachable from user code and could be redefined to answer the
+/// Prelude's own instances. A kernel bound to an AST NODE has no name for a
+/// later pass to substitute (see [`crate::ast::Expr::Kernel`]).
+pub const SHOW_DOUBLE_PRIMITIVE: &str = "__show_double";
+/// See [`SHOW_DOUBLE_PRIMITIVE`].
+pub const SHOW_INT_PRIMITIVE: &str = "__show_int";
+/// See [`SHOW_DOUBLE_PRIMITIVE`].
+pub const SHOW_INTEGER_PRIMITIVE: &str = "__show_integer";
+/// See [`SHOW_DOUBLE_PRIMITIVE`].
+pub const SHOW_BOOL_PRIMITIVE: &str = "__show_bool";
+/// See [`SHOW_DOUBLE_PRIMITIVE`].
+pub const SHOW_STRING_PRIMITIVE: &str = "__show_string";
 
 /// The literal-constructor choice (`__integer_tag n`): 0 when `n` fits `Int#`
 /// (so a literal would be `IS`), 1 when it is positive and too large (`IP`),
@@ -1497,6 +1536,7 @@ mod value_builtin_tests {
             ValueBuiltinOp::ShowInt,
             ValueBuiltinOp::ShowInteger,
             ValueBuiltinOp::ShowBool,
+            ValueBuiltinOp::ShowString,
             ValueBuiltinOp::ArrayFromList,
             ValueBuiltinOp::ArrayBounds,
             ValueBuiltinOp::ArrayElems,
@@ -1512,7 +1552,8 @@ mod value_builtin_tests {
             ValueBuiltinOp::ArraySeed,
             ValueBuiltinOp::Gcd,
             ValueBuiltinOp::RatioPercent,
+            ValueBuiltinOp::ShowString,
         ];
-        assert_eq!(ops.len(), 38);
+        assert_eq!(ops.len(), 40);
     }
 }

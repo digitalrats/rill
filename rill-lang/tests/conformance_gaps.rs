@@ -437,7 +437,9 @@ mod io_executable_path {
     #[test]
     fn length_of_a_cons_chain_prints_the_real_count() {
         assert_eq!(
-            stdout_of("main = write (Just (show_int (length (cons 1.0 (cons 2.0 list))))) stdout;"),
+            stdout_of(
+                "main = write (Just (show ((length (cons 1.0 (cons 2.0 list))) :: Int))) stdout;"
+            ),
             ["2"]
         );
     }
@@ -447,7 +449,7 @@ mod io_executable_path {
         // `fold (++) list [1.0,2.0]` is ill-typed in Haskell 2010; the program
         // must be REJECTED at compile time rather than print "0".
         let err = rill_lang::compile::<f32, 256>(
-            "main = write (Just (show_int (length (fold (++) list [1.0,2.0])))) stdout;",
+            "main = write (Just (show ((length (fold (++) list [1.0,2.0])) :: Int))) stdout;",
             ForeignRegistry::new(),
         )
         .err()
@@ -473,8 +475,8 @@ mod io_executable_path {
         assert_eq!(
             stdout_of(
                 "{-# MODE complete #-}\n\
-                 main = do { write (Just (show_double ((fold (\\a -> \\x -> a + x) 0.0 \
-                 (cons 1.0 (cons 2.0 (list)))) * 2.0))) stdout; return () };"
+                 main = do { write (Just (show (((fold (\\a -> \\x -> a + x) 0.0 \
+                 (cons 1.0 (cons 2.0 (list)))) * 2.0) :: Double))) stdout; return () };"
             ),
             ["6.0"],
             "Complete must compute the real fold ((0+1+2) * 2.0), not a coerced 0.0"
@@ -485,8 +487,8 @@ mod io_executable_path {
         // defects), so the assertion is on the printed VALUE, not the count.
         let strict_out = stdout_of(
             "{-# MODE strict #-}\n\
-             main = do { write (Just (show_double ((fold (\\a -> \\x -> a + x) 0.0 \
-             (cons 1.0 (cons 2.0 (list)))) * 2.0))) stdout; return () };",
+             main = do { write (Just (show (((fold (\\a -> \\x -> a + x) 0.0 \
+             (cons 1.0 (cons 2.0 (list)))) * 2.0) :: Double))) stdout; return () };",
         );
         assert!(
             !strict_out.is_empty() && strict_out.iter().all(|s| s == "6.0"),
@@ -503,8 +505,8 @@ mod io_executable_path {
         // `0.0`; and it is not wrapped in `length`, whose guard would hide that.
         let mut runner = rill_lang::compile::<f32, 256>(
             "{-# MODE complete #-}\n\
-             main = do { write (Just (show_double ((fold (\\a -> \\x -> a + x) 0.0 \
-             (fibs)) * 1.0))) stdout; return () };\n\
+             main = do { write (Just (show (fold (\\a -> \\x -> a + x) 0.0 \
+             (fibs)))) stdout; return () };\n\
              fibs = cons 1.0 fibs;",
             ForeignRegistry::new(),
         )

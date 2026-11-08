@@ -52,17 +52,18 @@ fn run_many(src: &str, runs: usize) -> (Vec<String>, usize, usize) {
 }
 
 /// Shared program prefix: renders a `Maybe Double` as text (`Nothing` = EOF).
-const SHOW_MAYBE: &str = r#"show_mb m = case m of { Nothing -> "eof"; Just x -> show_double x };"#;
+const SHOW_MAYBE: &str =
+    r#"show_mb m = case m of { Nothing -> "eof"; Just x -> show (x :: Double) };"#;
 
 /// Wrap a stream-producing expression in `fromList` → `toList` → `stdout`,
-/// rendering the drained list with `fold`/`concat_string`/`show_double`.
+/// rendering the drained list with `fold`/`concat_string`/`show`.
 fn render(src_body: &str) -> Vec<String> {
     let src = format!(
         r#"
 main = do {{
     xs <- {src_body};
     ys <- toList xs;
-    write (Just (fold (\acc -> \x -> concat_string acc (show_double x)) "" ys)) stdout;
+    write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return ()
 }};
 "#
@@ -93,7 +94,7 @@ main = do {
     unread 2.0 xs;
     unread 3.0 xs;
     ys <- toList xs;
-    write (Just (fold (\acc -> \x -> concat_string acc (show_double x)) "" ys)) stdout;
+    write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return ()
 };
 "#;
@@ -109,7 +110,7 @@ fn to_list_runs_the_source_action_per_element_until_eof() {
 main = do {
     xs <- makeInputStream (return Nothing);
     ys <- toList xs;
-    write (Just (show_int (length ys))) stdout;
+    write (Just (show ((length ys) :: Int))) stdout;
     return ()
 };
 "#;
@@ -147,7 +148,7 @@ fn write_nothing_closes_the_stream() {
 main = do {
     out <- makeOutputStream (\mb -> case mb of {
         Nothing -> write (Just "closed") stdout;
-        Just x -> write (Just (show_double x)) stdout
+        Just x -> write (Just (show (x :: Double))) stdout
     });
     write (Just 1.0) out;
     write Nothing out;
@@ -212,7 +213,7 @@ main = do {
     xs <- fromList [1.0, 2.0, 3.0];
     out <- makeOutputStream (\mb -> case mb of {
         Nothing -> write (Just "|") stdout;
-        Just x -> write (Just (show_double x)) stdout
+        Just x -> write (Just (show (x :: Double))) stdout
     });
     connect xs out;
     return ()
@@ -265,7 +266,7 @@ main = do {
     xs <- fromList [1.0, 2.0, 3.0, 4.0];
     out <- makeOutputStream (\mb -> case mb of {
         Nothing -> write (Just "closed") stdout;
-        Just x -> if x < 3.0 then write (Just (show_double x)) stdout else write Nothing stdout
+        Just x -> if x < 3.0 then write (Just (show (x :: Double))) stdout else write Nothing stdout
     });
     connect xs out;
     return ()

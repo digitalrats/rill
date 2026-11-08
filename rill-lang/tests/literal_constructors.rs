@@ -55,7 +55,7 @@ fn the_primitive_type_names_are_not_part_of_the_language() {
         );
     }
     // The kernel conversion IS the way in, and it names no primitive type.
-    check("g :: Int -> Int;\ng x = __box_int (__unbox_int x);\nmain = do { write (Just (show_int (g 3))) stdout; return () };")
+    check("g :: Int -> Int;\ng x = __box_int (__unbox_int x);\nmain = do { write (Just (show ((g 3) :: Int))) stdout; return () };")
         .expect("the kernel conversion types without naming a primitive");
 }
 
@@ -95,11 +95,11 @@ fn the_constructor_choice_rule_is_pinned_on_both_sides_of_the_boundary() {
     // magnitude needs 64 bits, yet it fits `Int#` as two's complement.
     let src = r#"
 main = do {
-  write (Just (show_int (integerTag 9223372036854775807))) stdout; write (Just ",") stdout;
-  write (Just (show_int (integerTag 9223372036854775808))) stdout; write (Just ",") stdout;
-  write (Just (show_int (integerTag (-9223372036854775808)))) stdout; write (Just ",") stdout;
-  write (Just (show_int (integerTag (-9223372036854775809)))) stdout; write (Just ",") stdout;
-  write (Just (show_int (integerTag 0))) stdout; return () };
+  write (Just (show ((integerTag 9223372036854775807) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((integerTag 9223372036854775808) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((integerTag (-9223372036854775808)) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((integerTag (-9223372036854775809)) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((integerTag 0) :: Int))) stdout; return () };
 "#;
     assert_eq!(run(src), "0,1,0,2,0");
 }
@@ -111,10 +111,10 @@ fn the_payload_length_is_whole_words_never_minimal_bytes() {
     // are what forbid the unpadded conversion (§2.6).
     let src = r#"
 main = do {
-  write (Just (show_int (integerMagnitudeBytes 9223372036854775808))) stdout; write (Just ",") stdout;
-  write (Just (show_int (integerMagnitudeBytes 18446744073709551616))) stdout; write (Just ",") stdout;
-  write (Just (show_int (integerMagnitudeBytes 340282366920938463463374607431768211456))) stdout; write (Just ",") stdout;
-  write (Just (show_int (integerMagnitudeBytes 123456789012345678901234567890))) stdout; return () };
+  write (Just (show ((integerMagnitudeBytes 9223372036854775808) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((integerMagnitudeBytes 18446744073709551616) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((integerMagnitudeBytes 340282366920938463463374607431768211456) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((integerMagnitudeBytes 123456789012345678901234567890) :: Int))) stdout; return () };
 "#;
     assert_eq!(run(src), "8,16,24,16");
 }
@@ -128,9 +128,9 @@ fn the_box_round_trip_is_the_identity() {
     // that is wrong for an unrelated reason.
     let src = r#"
 main = do {
-  write (Just (show_int (boxInt (unboxInt 7)))) stdout; write (Just ",") stdout;
-  write (Just (show_int (boxInt (unboxInt (-9223372036854775808))))) stdout; write (Just ",") stdout;
-  write (Just (show_double (boxDouble (unboxDouble 1.5)))) stdout; return () };
+  write (Just (show ((boxInt (unboxInt 7)) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((boxInt (unboxInt (-9223372036854775808))) :: Int))) stdout; write (Just ",") stdout;
+  write (Just (show ((boxDouble (unboxDouble 1.5)) :: Double))) stdout; return () };
 "#;
     assert_eq!(run(src), "7,-9223372036854775808,1.5");
 }
@@ -142,15 +142,15 @@ fn a_primitive_is_one_word_so_only_the_named_transforms_reach_it() {
     // than `==`, because `==` at `i64::MIN` is a separate pre-existing defect
     // (OD-62) that this step neither causes nor fixes.
     assert_eq!(
-        run("main = do { write (Just (show_int (boxInt (unboxInt 7)))) stdout; return () };"),
+        run("main = do { write (Just (show ((boxInt (unboxInt 7)) :: Int))) stdout; return () };"),
         "7"
     );
     assert_eq!(
-        run("main = do { write (Just (show_int (boxInt (unboxInt (-9223372036854775808))))) stdout; return () };"),
+        run("main = do { write (Just (show ((boxInt (unboxInt (-9223372036854775808))) :: Int))) stdout; return () };"),
         "-9223372036854775808"
     );
     assert_eq!(
-        run("main = do { write (Just (show_double (boxDouble (unboxDouble 1.5)))) stdout; return () };"),
+        run("main = do { write (Just (show ((boxDouble (unboxDouble 1.5)) :: Double))) stdout; return () };"),
         "1.5"
     );
     // A primitive value has no literal and no constructor. A numeral IS accepted
@@ -165,19 +165,19 @@ fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
     // The transformer is an ordinary method and works when the position settles
     // its type. GHC 9.10.3 agrees with the first two.
     assert_eq!(
-        run("main = do { write (Just (show_integer (fromInteger (5 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show ((fromInteger (5 :: Integer)) :: Integer))) stdout; return () };"),
         "5"
     );
     // An annotation OUTSIDE the sum works, because it reaches both operands.
     assert_eq!(
-        run("main = do { write (Just (show_integer ((fromInteger 5 :: Integer) + (fromInteger 6 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show ((fromInteger 5 :: Integer) + (fromInteger 6 :: Integer)))) stdout; return () };"),
         "11"
     );
     // The SAME sum without that annotation is REJECTED, which is the same defect
     // in its other spelling (OD-61). Pinned as a rejection, not silently avoided:
     // step 2 must turn this into `11`.
     let err = check(
-        "main = do { write (Just (show_integer (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };",
+        "main = do { write (Just (show (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };",
     )
     .unwrap_err();
     assert!(
@@ -188,7 +188,7 @@ fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
     // replaces the method-site abort with a residual (spec §1.6); this assertion
     // then flips to a successful run.
     let err = check(
-        "main = do { write (Just (show_integer (numerator ((1 :: Integer) % fromInteger (2 :: Integer))))) stdout; return () };",
+        "main = do { write (Just (show (numerator ((1 :: Integer) % fromInteger (2 :: Integer))))) stdout; return () };",
     )
     .unwrap_err();
     assert!(
@@ -201,18 +201,18 @@ fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
 fn step_one_added_primitives_and_changed_no_existing_behaviour() {
     // The exactness guarantees the spec forbids step 1 from touching (§8).
     assert_eq!(
-        run("r :: Ratio Integer;\nr = 0.1;\nmain = do { write (Just (show_integer (numerator r))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator r))) stdout; return () };"),
+        run("r :: Ratio Integer;\nr = 0.1;\nmain = do { write (Just (show ((numerator r) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator r) :: Integer))) stdout; return () };"),
         "1/10"
     );
     // A 30-digit Integer literal is still exact through the OLD path.
     assert_eq!(
-        run("main = do { write (Just (show_integer 123456789012345678901234567890)) stdout; return () };"),
+        run("main = do { write (Just (show (123456789012345678901234567890 :: Integer))) stdout; return () };"),
         "123456789012345678901234567890"
     );
     // And the new primitives agree with it about the same value's shape: it does
     // not fit Int#, and its magnitude needs 2 limbs.
     assert_eq!(
-        run("main = do { write (Just (show_int (integerTag 123456789012345678901234567890))) stdout; write (Just \",\") stdout; write (Just (show_int (integerMagnitudeBytes 123456789012345678901234567890))) stdout; return () };"),
+        run("main = do { write (Just (show ((integerTag 123456789012345678901234567890) :: Int))) stdout; write (Just \",\") stdout; write (Just (show ((integerMagnitudeBytes 123456789012345678901234567890) :: Int))) stdout; return () };"),
         "1,16"
     );
 }
@@ -228,19 +228,19 @@ fn a_repeated_operand_survives_the_primitive_conversion() {
     // prelude wrappers add a definition of their own, and its inlining re-copies
     // the value, so only the direct kernels expose the register-level rule.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show_int (__box_int (__unbox_int x))) (show_int (__box_int (__unbox_int x)));\nmain = do { write (Just (g 7)) stdout; return () };"),
+        run("g :: Int -> String;\ng x = concat_string (show ((__box_int (__unbox_int x)) :: Int)) (show ((__box_int (__unbox_int x)) :: Int));\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77"
     );
     // A value read once through the primitive and once directly.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show_int (__box_int (__unbox_int x))) (show_int x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        run("g :: Int -> String;\ng x = concat_string (show ((__box_int (__unbox_int x)) :: Int)) (show (x :: Int));\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77"
     );
     // A payload value used twice through the kernel conversions. The payload
     // type is not nameable in source (measured: `#` is a symbol), so the round
     // trip goes through `Int` on both ends.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show_int (__box_int (__unbox_int x))) (show_int (__box_int (__unbox_int x)));\nmain = do { write (Just (g 7)) stdout; return () };"),
+        run("g :: Int -> String;\ng x = concat_string (show ((__box_int (__unbox_int x)) :: Int)) (show ((__box_int (__unbox_int x)) :: Int));\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77"
     );
 }
@@ -259,7 +259,7 @@ fn a_non_integer_operand_is_a_fault_not_a_tag() {
         // error (GHC's answer), not a run-time fault. Either way it must name
         // the kernel and the operand type — never classify silently.
         let err = run_err(&format!(
-            "{decl}\nmain = do {{ write (Just (show_int (integerTag {var}))) stdout; return () }};"
+            "{decl}\nmain = do {{ write (Just (show ((integerTag {var}) :: Int))) stdout; return () }};"
         ));
         assert!(
             err.contains("integerTag") && err.contains(src_ty),
@@ -267,7 +267,7 @@ fn a_non_integer_operand_is_a_fault_not_a_tag() {
         );
     }
     // A divergent `Integer` is bottom, not tag 0.
-    let err = run_err("a :: Integer;\na = a;\nmain = do { write (Just (show_int (integerTag a))) stdout; return () };");
+    let err = run_err("a :: Integer;\na = a;\nmain = do { write (Just (show ((integerTag a) :: Int))) stdout; return () };");
     assert!(
         err.contains("integerTag"),
         "bottom must not be classified as a tag: {err}"
@@ -283,12 +283,12 @@ fn the_byte_container_round_trip_is_exact_at_every_width() {
 check :: Integer -> Integer
 check n = integerFromBytes (integerToBytes n)
 main = do {
-  write (Just (show_integer (check 0))) stdout; write (Just ",") stdout;
-  write (Just (show_integer (check 1))) stdout; write (Just ",") stdout;
-  write (Just (show_integer (check 9223372036854775807))) stdout; write (Just ",") stdout;
-  write (Just (show_integer (check 9223372036854775808))) stdout; write (Just ",") stdout;
-  write (Just (show_integer (check 18446744073709551616))) stdout; write (Just ",") stdout;
-  write (Just (show_integer (check 123456789012345678901234567890))) stdout; return () };
+  write (Just (show ((check 0) :: Integer))) stdout; write (Just ",") stdout;
+  write (Just (show ((check 1) :: Integer))) stdout; write (Just ",") stdout;
+  write (Just (show ((check 9223372036854775807) :: Integer))) stdout; write (Just ",") stdout;
+  write (Just (show ((check 9223372036854775808) :: Integer))) stdout; write (Just ",") stdout;
+  write (Just (show ((check 18446744073709551616) :: Integer))) stdout; write (Just ",") stdout;
+  write (Just (show ((check 123456789012345678901234567890) :: Integer))) stdout; return () };
 "#;
     assert_eq!(
         run(src),

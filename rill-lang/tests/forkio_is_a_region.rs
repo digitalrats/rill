@@ -79,7 +79,7 @@ fn forks_are_drained_to_exhaustion() {
 fn a_fork_keeps_what_it_captured() {
     let (out, _) = run(r#"main = do {
              let v = runST (do { a <- newSTRef 42.0; readSTRef a });
-             forkIO (write (Just (show_double v)) stdout);
+             forkIO (write (Just (show (v :: Double))) stdout);
              return ()
            };"#);
     assert_eq!(

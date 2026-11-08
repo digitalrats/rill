@@ -40,44 +40,47 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, bool, bool)> {
         (
             "annotated Double",
             "",
-            "show_double (fromInteger 5 :: Double)",
+            "show (fromInteger 5 :: Double)",
             true,
             true,
         ),
         (
             "annotated Int",
             "",
-            "show_int (fromInteger 5 :: Int)",
+            "show (fromInteger 5 :: Int)",
             true,
             true,
         ),
         (
             "annotated Integer",
             "",
-            "show_integer (fromInteger 5 :: Integer)",
+            "show (fromInteger 5 :: Integer)",
             true,
             true,
         ),
         (
             "operand of +",
             "",
-            "show_double (fromInteger 5 + 2.0)",
+            "show ((fromInteger 5 + 2.0) :: Double)",
             true,
             true,
         ),
         (
             "operand of %",
             "",
-            "show_integer (numerator ((1::Integer) % fromInteger 2))",
+            "show (numerator ((1::Integer) % fromInteger 2))",
             false,
             false,
         ),
         (
+            // `show` is polymorphic, so the mixed `fromIntegral 3 + 2.0` program
+            // now defaults like GHC 9.10.3 measures it (`5.0`) instead of being
+            // rejected by a monomorphic `show_double`'s pinned `Double`.
             "via fromIntegral",
             "",
-            "show_double (fromIntegral (3::Int) + 2.0)",
-            false,
-            false,
+            "show (fromIntegral (3::Int) + 2.0)",
+            true,
+            true,
         ),
         (
             "polymorphic at Int",
@@ -98,21 +101,21 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, bool, bool)> {
         (
             "bound Int mixed with Double",
             "x :: Int;\nx = 1;",
-            "show_double (x + 2.0)",
+            "show ((x + 2.0) :: Double)",
             false,
             false,
         ),
         (
             "bound String into Int",
             "y :: String;\ny = \"s\";",
-            "show_int ((\\z -> z) y)",
+            "show (((\\z -> z) y) :: Int)",
             false,
             false,
         ),
         (
             "Array head-keyed Eq",
             EMPTY_ARRAY,
-            "show_bool (a == a)",
+            "show (a == a)",
             true,
             true,
         ),
@@ -272,7 +275,7 @@ fn a_transformer_with_no_result_never_lands_on_the_argument_type() {
     // OD-61: the replaced code answered `Integer` — the ARGUMENT's type — for a
     // method whose parameter does not mention the class variable. Whatever the
     // verdict is now, it must not be a silently wrong `Integer` conversion.
-    let src = "main = do { write (Just (show_integer (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };";
+    let src = "main = do { write (Just (show (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };";
     match check(src) {
         Ok(()) => assert_eq!(run(src), "11"),
         Err(msg) => assert!(
@@ -287,17 +290,17 @@ fn a_declared_signature_survives_the_complete_mode_rerate() {
     // OD-65: `x :: Int` states the type; the `Complete`-mode re-registration
     // (`rerate_value`) must keep it. Measured before the fix: `(false, true)`.
     assert_eq!(
-        verdict("x :: Int;\nx = 1;", "show_int x"),
+        verdict("x :: Int;\nx = 1;", "show (x :: Int)"),
         (true, true),
         "the declared `Int` must be honoured in both modes"
     );
     assert_eq!(
-        verdict("x :: Int;\nx = 1;", "show_double (x + 2.0)"),
+        verdict("x :: Int;\nx = 1;", "show ((x + 2.0) :: Double)"),
         (false, false),
         "a declared `Int` must not satisfy a `Double` operand in either mode"
     );
     assert_eq!(
-        verdict("y :: String;\ny = \"s\";", "show_int ((\\z -> z) y)"),
+        verdict("y :: String;\ny = \"s\";", "show (((\\z -> z) y) :: Int)"),
         (false, false),
         "a declared `String` must not satisfy an `Int` parameter in either mode"
     );
@@ -315,7 +318,7 @@ fn a_prelude_signed_accessor_is_checked_in_both_modes() {
         "numerator True",
     ] {
         assert_eq!(
-            verdict("", &format!("show_integer ({bad})")),
+            verdict("", &format!("show (({bad}) :: Integer)")),
             (false, false),
             "`{bad}` must be rejected in both modes"
         );
@@ -323,7 +326,7 @@ fn a_prelude_signed_accessor_is_checked_in_both_modes() {
     assert_eq!(
         verdict(
             "r :: Ratio Integer;\nr = 0.1;",
-            "show_integer (numerator r)"
+            "show ((numerator r) :: Integer)"
         ),
         (true, true),
         "the valid use must keep working in both modes"
@@ -336,7 +339,7 @@ fn a_signed_recursive_definition_still_compiles() {
     // has concrete parameter types, which is what the re-registration provided.
     assert!(accepts(
         "countdown :: Double -> Double;\ncountdown n = if n == 0.0 then 0.0 else countdown (n - 1.0);",
-        "show_double (countdown 3.0)",
+        "show ((countdown 3.0) :: Double)",
         Mode::Complete
     ));
 }
@@ -363,7 +366,7 @@ fn an_int_argument_does_not_satisfy_a_double_parameter() {
     // A numeric LITERAL still does: its type is `fromInteger`'s, decided by the
     // parameter (GHC accepts `f 1` at `Double`).
     assert_eq!(
-        verdict("f :: Double -> Double;\nf y = y;", "show_double (f 1)"),
+        verdict("f :: Double -> Double;\nf y = y;", "show ((f 1) :: Double)"),
         (true, true),
         "a literal is polymorphic, so `f 1` at `Double` is legal"
     );
@@ -375,15 +378,15 @@ fn a_signature_less_definition_still_serves_several_numeric_types() {
     // `Num a => …` rather than defaulting to a concrete type.
     let sum2 = "sum2 p = p.first + p.second;\n";
     assert_eq!(
-        run(&format!("{sum2}main = do {{ write (Just (show_int (sum2 (Pair {{ first: 1, second: 2 }})))) stdout; return () }};")),
+        run(&format!("{sum2}main = do {{ write (Just (show ((sum2 (Pair {{ first: 1, second: 2 }})) :: Int))) stdout; return () }};")),
         "3"
     );
     assert_eq!(
-        run(&format!("{sum2}main = do {{ write (Just (show_double (sum2 (Pair {{ first: 1.5, second: 2.5 }})))) stdout; return () }};")),
+        run(&format!("{sum2}main = do {{ write (Just (show ((sum2 (Pair {{ first: 1.5, second: 2.5 }})) :: Double))) stdout; return () }};")),
         "4.0"
     );
     assert_eq!(
-        run(&format!("{sum2}main = do {{ write (Just (show_integer (sum2 (Pair {{ first: (1::Integer), second: (2::Integer) }})))) stdout; return () }};")),
+        run(&format!("{sum2}main = do {{ write (Just (show (sum2 (Pair {{ first: (1::Integer), second: (2::Integer) }})))) stdout; return () }};")),
         "3"
     );
 }

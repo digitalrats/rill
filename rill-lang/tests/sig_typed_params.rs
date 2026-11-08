@@ -66,9 +66,9 @@ fn multi_parameter_signature_types_every_parameter() {
 #[test]
 fn multi_parameter_signature_drives_the_body_too() {
     // A non-scalar parameter type proves the signature reaches the BODY's
-    // typing, not just the scheme: `show_int n` and `concat_string` only
+    // typing, not just the scheme: `show (n :: Int)` and `concat_string` only
     // type-check when `s` is bound as a `String`.
-    let src = "join3 s n :: String -> Int -> String = concat_string s (show_int n);\nmain = join3 \"x\" 7;";
+    let src = "join3 s n :: String -> Int -> String = concat_string s (show (n :: Int));\nmain = join3 \"x\" 7;";
     assert_eq!(run_value(src), Value::String("x7".into()));
 }
 

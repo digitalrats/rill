@@ -28,7 +28,7 @@ fn shown(src: &str) -> String {
 #[test]
 fn from_rational_converts_a_user_built_ratio() {
     assert_eq!(
-        shown("show_double (fromRational ((1::Integer) % 3) :: Double)"),
+        shown("show (fromRational ((1::Integer) % 3) :: Double)"),
         "0.3333333333333333",
         "GHC: fromRational (1/3) :: Double is 0.3333333333333333"
     );
@@ -38,11 +38,11 @@ fn from_rational_converts_a_user_built_ratio() {
 #[test]
 fn from_rational_converts_exactly_when_the_division_is_exact() {
     assert_eq!(
-        shown("show_double (fromRational ((1::Integer) % 2) :: Double)"),
+        shown("show (fromRational ((1::Integer) % 2) :: Double)"),
         "0.5"
     );
     assert_eq!(
-        shown("show_double (fromRational ((3::Integer) % 4) :: Double)"),
+        shown("show (fromRational ((3::Integer) % 4) :: Double)"),
         "0.75"
     );
 }
@@ -52,12 +52,12 @@ fn from_rational_converts_exactly_when_the_division_is_exact() {
 #[test]
 fn the_literal_payload_and_a_hand_built_ratio_agree() {
     assert_eq!(
-        shown("show_double (fromRational (0.5 :: Ratio Integer) :: Double)"),
+        shown("show (fromRational (0.5 :: Ratio Integer) :: Double)"),
         "0.5"
     );
     assert_eq!(
-        shown("show_double ((0.1 :: Double) + 0.0)"),
-        shown("show_double (fromRational ((1::Integer) % 10) :: Double)")
+        shown("show ((0.1 :: Double) + 0.0)"),
+        shown("show (fromRational ((1::Integer) % 10) :: Double)")
     );
 }
 
@@ -65,9 +65,9 @@ fn the_literal_payload_and_a_hand_built_ratio_agree() {
 /// and must stay that way.
 #[test]
 fn from_integer_is_reachable_by_hand() {
-    assert_eq!(shown("show_double (fromInteger 42 :: Double)"), "42.0");
-    assert_eq!(shown("show_int (fromInteger 42 :: Int)"), "42");
-    assert_eq!(shown("show_integer (fromInteger 42 :: Integer)"), "42");
+    assert_eq!(shown("show (fromInteger 42 :: Double)"), "42.0");
+    assert_eq!(shown("show (fromInteger 42 :: Int)"), "42");
+    assert_eq!(shown("show (fromInteger 42 :: Integer)"), "42");
 }
 
 /// A zero denominator is `Ratio`'s bottom (GHC: "Ratio has zero denominator"),
@@ -76,7 +76,7 @@ fn from_integer_is_reachable_by_hand() {
 fn a_zero_denominator_faults() {
     let (decls, expr) = (
         "q = (1 :: Integer) % 0;\nmain = ",
-        "show_double (fromRational q :: Double)",
+        "show (fromRational q :: Double)",
     );
     let world = eval(decls, expr);
     match world {

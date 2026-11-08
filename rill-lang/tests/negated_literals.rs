@@ -24,7 +24,7 @@ fn run(src: &str) -> String {
 #[test]
 fn a_negative_int_literal_equals_an_equal_bound_value() {
     assert_eq!(
-        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show_bool (a == (-100)))) stdout; return () };"),
+        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show (a == (-100)))) stdout; return () };"),
         "True"
     );
 }
@@ -34,7 +34,7 @@ fn a_negative_int_literal_is_not_equal_to_a_different_value() {
     // The other direction: a fix that made every comparison `True` would pass
     // the first test and fail this one.
     assert_eq!(
-        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show_bool (a == (-99)))) stdout; return () };"),
+        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show (a == (-99)))) stdout; return () };"),
         "False"
     );
 }
@@ -42,15 +42,15 @@ fn a_negative_int_literal_is_not_equal_to_a_different_value() {
 #[test]
 fn the_same_holds_for_inequality_and_for_the_other_numeric_tracks() {
     assert_eq!(
-        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show_bool (a /= (-99)))) stdout; return () };"),
+        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show (a /= (-99)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("a :: Integer;\na = 0 - 100;\nmain = do { write (Just (show_bool (a == (-100)))) stdout; return () };"),
+        run("a :: Integer;\na = 0 - 100;\nmain = do { write (Just (show (a == (-100)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("a :: Double;\na = 0.0 - 1.5;\nmain = do { write (Just (show_bool (a == (-1.5)))) stdout; return () };"),
+        run("a :: Double;\na = 0.0 - 1.5;\nmain = do { write (Just (show (a == (-1.5)))) stdout; return () };"),
         "True"
     );
 }
@@ -61,17 +61,17 @@ fn a_negative_literal_on_the_left_compares_by_value_too() {
     // type reaches it the same way, so this is a second, independent index on the
     // same defect (measured: `False` before the fix).
     assert_eq!(
-        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show_bool ((-100) == a))) stdout; return () };"),
+        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show ((-100) == a))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("main = do { write (Just (show_bool ((-100) == (-100)))) stdout; return () };"),
+        run("main = do { write (Just (show ((-100) == (-100)))) stdout; return () };"),
         "True"
     );
     // Ordering, not just equality: `-101 < -100` must hold against the bound
     // value as well (`False` before the fix).
     assert_eq!(
-        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show_bool ((-101) < a))) stdout; return () };"),
+        run("a :: Int;\na = 0 - 100;\nmain = do { write (Just (show ((-101) < a))) stdout; return () };"),
         "True"
     );
 }
@@ -83,16 +83,16 @@ fn the_literal_keeps_its_type_where_the_context_requires_another() {
     // fix pinned every negated literal to `Int`, these two would stop compiling
     // or print the wrong value.
     assert_eq!(
-        run("x :: Integer;\nx = -100;\nmain = do { write (Just (show_integer x)) stdout; return () };"),
+        run("x :: Integer;\nx = -100;\nmain = do { write (Just (show (x :: Integer))) stdout; return () };"),
         "-100"
     );
     assert_eq!(
-        run("x :: Double;\nx = -1.5;\nmain = do { write (Just (show_double x)) stdout; return () };"),
+        run("x :: Double;\nx = -1.5;\nmain = do { write (Just (show (x :: Double))) stdout; return () };"),
         "-1.5"
     );
     // And an argument position still receives the parameter's type.
     assert_eq!(
-        run("f :: Integer -> Integer;\nf y = y;\nmain = do { write (Just (show_integer (f (-100)))) stdout; return () };"),
+        run("f :: Integer -> Integer;\nf y = y;\nmain = do { write (Just (show ((f (-100)) :: Integer))) stdout; return () };"),
         "-100"
     );
 }

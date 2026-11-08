@@ -60,7 +60,7 @@ fn ratio_equality_is_a_value_comparison() {
     // answers False. GHC: True.
     assert_eq!(
         run(&format!(
-            "{HALF}{OVER_HALF}main = do {{ write (Just (show_bool (r == t))) stdout; return () }};"
+            "{HALF}{OVER_HALF}main = do {{ write (Just (show (r == t))) stdout; return () }};"
         )),
         "True"
     );
@@ -70,7 +70,7 @@ fn ratio_equality_is_a_value_comparison() {
 fn ratio_equality_control_is_false_for_unequal_values() {
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_bool (r == s))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (r == s))) stdout; return () }};"
         )),
         "False"
     );
@@ -82,7 +82,7 @@ fn ratio_ordering_is_numeric_not_structural() {
     // den 2 > 3 false — the wrong answer. GHC: 1/2 > 1/3.
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_bool (r > s))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (r > s))) stdout; return () }};"
         )),
         "True"
     );
@@ -106,13 +106,13 @@ fn ratio_inequality_is_the_value_comparison_too() {
     // `1/2 /= 2/4` is False (the values are equal); GHC agrees.
     assert_eq!(
         run(&format!(
-            "{HALF}{OVER_HALF}main = do {{ write (Just (show_bool (r /= t))) stdout; return () }};"
+            "{HALF}{OVER_HALF}main = do {{ write (Just (show (r /= t))) stdout; return () }};"
         )),
         "False"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_bool (r /= s))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (r /= s))) stdout; return () }};"
         )),
         "True"
     );
@@ -125,38 +125,38 @@ fn every_ordering_operator_is_numeric_and_agreeing() {
     // structural order would flip all four (num equal, den 2 < 3).
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_bool (r < s))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (r < s))) stdout; return () }};"
         )),
         "False"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_bool (r <= s))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (r <= s))) stdout; return () }};"
         )),
         "False"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_bool (r >= s))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (r >= s))) stdout; return () }};"
         )),
         "True"
     );
     // `compare` is the class's own method: the ORDER ENCODING is 1, -1, 0.
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_int (compare r s))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show ((compare r s) :: Int))) stdout; return () }};"
         )),
         "1"
     );
     assert_eq!(
         run(&format!(
-            "{THIRD}{HALF}main = do {{ write (Just (show_int (compare s r))) stdout; return () }};"
+            "{THIRD}{HALF}main = do {{ write (Just (show ((compare s r) :: Int))) stdout; return () }};"
         )),
         "-1"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}{OVER_HALF}main = do {{ write (Just (show_int (compare r t))) stdout; return () }};"
+            "{HALF}{OVER_HALF}main = do {{ write (Just (show ((compare r t) :: Int))) stdout; return () }};"
         )),
         "0"
     );
@@ -168,13 +168,13 @@ fn min_and_max_compare_by_value() {
     // `min` would answer by `num` then `den` and pick 1/2 for both.
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_integer ((min r s).den))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (((min r s).den) :: Integer))) stdout; return () }};"
         )),
         "3"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_integer ((max r s).den))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (((max r s).den) :: Integer))) stdout; return () }};"
         )),
         "2"
     );
@@ -188,19 +188,19 @@ fn ratio_arithmetic_combines_the_fields() {
     // `arithmetic_results_are_in_lowest_terms`).
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_integer ((r + s).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((r + s).den))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (((r + s).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((r + s).den) :: Integer))) stdout; return () }};"
         )),
         "5/6"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_integer ((r - s).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((r - s).den))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (((r - s).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((r - s).den) :: Integer))) stdout; return () }};"
         )),
         "1/6"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_integer ((r * s).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((r * s).den))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (((r * s).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((r * s).den) :: Integer))) stdout; return () }};"
         )),
         "1/6"
     );
@@ -211,13 +211,13 @@ fn ratio_division_and_recip_are_fractional() {
     // 1/2 / 1/3 = 3/2 (GHC: `3 % 2`), recip 1/2 = 2/1.
     assert_eq!(
         run(&format!(
-            "{HALF}{THIRD}main = do {{ write (Just (show_integer ((r / s).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((r / s).den))) stdout; return () }};"
+            "{HALF}{THIRD}main = do {{ write (Just (show (((r / s).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((r / s).den) :: Integer))) stdout; return () }};"
         )),
         "3/2"
     );
     assert_eq!(
         run(&format!(
-            "{HALF}main = do {{ write (Just (show_integer ((recip r).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((recip r).den))) stdout; return () }};"
+            "{HALF}main = do {{ write (Just (show (((recip r).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((recip r).den) :: Integer))) stdout; return () }};"
         )),
         "2/1"
     );
@@ -232,11 +232,11 @@ fn every_arithmetic_method_keeps_the_denominator_positive() {
     // GHC's own answers, measured: `1/2 + (-1)/2` is `0%1`;
     // `1/2 - 3/(-2)` is `2%1`; `1/2 * ((-1)/2)` is `(-1)%4`.
     assert_eq!(
-        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-1 :: Integer), den: (2 :: Integer) };\nmain = do { write (Just (show_integer ((a + b).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((a + b).den))) stdout; return () };"),
+        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-1 :: Integer), den: (2 :: Integer) };\nmain = do { write (Just (show (((a + b).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((a + b).den) :: Integer))) stdout; return () };"),
         "0/1"
     );
     assert_eq!(
-        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (-2 :: Integer) };\nmain = do { write (Just (show_integer ((a - b).den))) stdout; return () };"),
+        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (-2 :: Integer) };\nmain = do { write (Just (show (((a - b).den) :: Integer))) stdout; return () };"),
         "1"
     );
     // `1/2 * ((-1)/2)` = `(-1) % 4`: without normalisation the product's
@@ -244,7 +244,7 @@ fn every_arithmetic_method_keeps_the_denominator_positive() {
     // negative. (This case happens to be irreducible, so it pins the SIGN half
     // on its own.)
     assert_eq!(
-        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-1 :: Integer), den: (2 :: Integer) };\nq = a * b;\nzero = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nmain = do { write (Just (show_integer q.num)) stdout; write (Just \"/\") stdout; write (Just (show_integer q.den)) stdout; write (Just (show_bool (q > zero))) stdout; return () };"),
+        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-1 :: Integer), den: (2 :: Integer) };\nq = a * b;\nzero = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nmain = do { write (Just (show (q.num :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (q.den :: Integer))) stdout; write (Just (show (q > zero))) stdout; return () };"),
         "-1/4False"
     );
 }
@@ -260,19 +260,19 @@ fn ratio_negate_and_signum_use_the_instances_own_equations() {
     // kernels (those serve `Int`/`Integer`/`Double`/`Buffer`). The instance
     // spells the results with `-`, `+` and `<`, which `Integer` has.
     assert_eq!(
-        run("r = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show_integer ((negate r).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((negate r).den))) stdout; return () };"),
+        run("r = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show (((negate r).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((negate r).den) :: Integer))) stdout; return () };"),
         "-3/4"
     );
     assert_eq!(
-        run("r = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show_integer ((signum r).num))) stdout; write (Just \"/\") stdout; write (Just (show_integer ((signum r).den))) stdout; return () };"),
+        run("r = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show (((signum r).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((signum r).den) :: Integer))) stdout; return () };"),
         "-1/1"
     );
     assert_eq!(
-        run("r = Ratio { num: (0 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show_integer ((signum r).num))) stdout; return () };"),
+        run("r = Ratio { num: (0 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show (((signum r).num) :: Integer))) stdout; return () };"),
         "0"
     );
     assert_eq!(
-        run("r = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show_integer ((signum r).num))) stdout; return () };"),
+        run("r = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show (((signum r).num) :: Integer))) stdout; return () };"),
         "1"
     );
     // `negate`'s zero is built FROM THE FIELDS (`x.num - x.num`), so the method
@@ -280,7 +280,7 @@ fn ratio_negate_and_signum_use_the_instances_own_equations() {
     // A `(0 :: Integer)` literal in the body would fail this with "cannot unify
     // value type Int with Integer".
     assert_eq!(
-        run("r :: Ratio Int;\nr = Ratio { num: 3, den: 4 };\nmain = do { write (Just (show_int ((negate r).num))) stdout; return () };"),
+        run("r :: Ratio Int;\nr = Ratio { num: 3, den: 4 };\nmain = do { write (Just (show (((negate r).num) :: Int))) stdout; return () };"),
         "-3"
     );
     // `signum` builds its field through `fromInteger`, and the `let` channel
@@ -290,7 +290,7 @@ fn ratio_negate_and_signum_use_the_instances_own_equations() {
         assert_eq!(
             run(&format!(
                 "r :: Ratio Int;\nr = Ratio {{ num: {num}, den: 4 }};\nq = signum r;\n\
-                 main = do {{ write (Just (show_int q.num)) stdout; return () }};"
+                 main = do {{ write (Just (show (q.num :: Int))) stdout; return () }};"
             )),
             want,
             "`signum` of a `Ratio Int` with numerator {num}"
@@ -304,7 +304,7 @@ fn rational_is_a_synonym_for_ratio_integer() {
     // transparent: a `Rational`-annotated binding is an ordinary `Ratio Integer`
     // record and its fields project.
     assert_eq!(
-        run("a :: Rational;\na = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nmain = do { write (Just (show_integer a.num)) stdout; write (Just \"/\") stdout; write (Just (show_integer a.den)) stdout; return () };"),
+        run("a :: Rational;\na = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nmain = do { write (Just (show (a.num :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (a.den :: Integer))) stdout; return () };"),
         "1/2"
     );
 }
@@ -320,13 +320,13 @@ fn the_polymorphic_head_beats_the_derived_structural_marker() {
     // `Ratio Int` proves the head is genuinely polymorphic: the SAME instance
     // serves a field type that is not `Integer`, and still compares by value.
     assert_eq!(
-        run("r :: Ratio Int;\nr = Ratio { num: 1, den: 2 };\ns :: Ratio Int;\ns = Ratio { num: 2, den: 4 };\nmain = do { write (Just (show_bool (r == s))) stdout; return () };"),
+        run("r :: Ratio Int;\nr = Ratio { num: 1, den: 2 };\ns :: Ratio Int;\ns = Ratio { num: 2, den: 4 };\nmain = do { write (Just (show (r == s))) stdout; return () };"),
         "True"
     );
     // The structural answer really is different, so the assertion above cannot
     // pass by accident: the two records differ in BOTH fields.
     assert_eq!(
-        run("r = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\ns = Ratio { num: (2 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show_bool (r.num == s.num))) stdout; return () };"),
+        run("r = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\ns = Ratio { num: (2 :: Integer), den: (4 :: Integer) };\nmain = do { write (Just (show (r.num == s.num))) stdout; return () };"),
         "False"
     );
 }
@@ -337,11 +337,11 @@ fn division_normalises_the_sign() {
     // AND the pair is in lowest terms. Both halves come from the same
     // `ratio_percent` kernel the bodies call, so this is GHC's own answer.
     assert_eq!(
-        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show_integer q.num)) stdout; write (Just (show_integer q.den)) stdout; return () };"),
+        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show (q.num :: Integer))) stdout; write (Just (show (q.den :: Integer))) stdout; return () };"),
         "-23"
     );
     assert_eq!(
-        run("a = Ratio { num: (-1 :: Integer), den: (2 :: Integer) };\nq = recip a;\nmain = do { write (Just (show_integer q.num)) stdout; write (Just (show_integer q.den)) stdout; return () };"),
+        run("a = Ratio { num: (-1 :: Integer), den: (2 :: Integer) };\nq = recip a;\nmain = do { write (Just (show (q.num :: Integer))) stdout; write (Just (show (q.den :: Integer))) stdout; return () };"),
         "-21"
     );
     // OD-24/A6 CLOSED: `Integral` exists, so the normalisation kernel is
@@ -350,7 +350,7 @@ fn division_normalises_the_sign() {
     // assertion used to REQUIRE a loud rejection, pinned as "adding `Integral`
     // is what removes it" — which is exactly what happened.
     assert_eq!(
-        run("a :: Ratio Int;\na = Ratio { num: 1, den: 2 };\nq = recip a;\nmain = do { write (Just (show_int q.num)) stdout; write (Just \"/\") stdout; write (Just (show_int q.den)) stdout; return () };"),
+        run("a :: Ratio Int;\na = Ratio { num: 1, den: 2 };\nq = recip a;\nmain = do { write (Just (show (q.num :: Int))) stdout; write (Just \"/\") stdout; write (Just (show (q.den :: Int))) stdout; return () };"),
         "2/1"
     );
     // `Ratio Double` has no `Integral` field, so the normalisation is not
@@ -372,7 +372,7 @@ fn division_normalises_the_sign() {
     // `negate` does NOT go through the kernel (H2010's `negate` does not
     // re-normalise), so it stays payload-generic and answers at `Ratio Int`.
     assert_eq!(
-        run("a :: Ratio Int;\na = Ratio { num: 1, den: 2 };\nq = negate a;\nmain = do { write (Just (show_int q.num)) stdout; write (Just \"/\") stdout; write (Just (show_int q.den)) stdout; return () };"),
+        run("a :: Ratio Int;\na = Ratio { num: 1, den: 2 };\nq = negate a;\nmain = do { write (Just (show (q.num :: Int))) stdout; write (Just \"/\") stdout; write (Just (show (q.den :: Int))) stdout; return () };"),
         "-1/2"
     );
 }
@@ -383,7 +383,7 @@ fn ordering_is_correct_for_a_negative_denominator_input() {
     // `compare` on an unnormalised 4/-6 answers True — the silent wrong answer
     // that sign normalisation removes.
     assert_eq!(
-        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nzero = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nmain = do { write (Just (show_bool (q > zero))) stdout; return () };"),
+        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nzero = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nmain = do { write (Just (show (q > zero))) stdout; return () };"),
         "False"
     );
 }
@@ -395,14 +395,14 @@ fn a_zero_denominator_faults() {
     // is rejected is a program that RUNS, which is the old `den = 0` answer.
     // The message is asserted, not any failure: an unrelated fault would also
     // stop the program.
-    let msg = run_faults("a = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show_integer q.den)) stdout; return () };");
+    let msg = run_faults("a = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show (q.den :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "expected the zero-denominator fault, got: {msg}"
     );
     // `(/)` reaches the same fault when the divisor's numerator is zero —
     // `1/2 / 0/1` is GHC's `Ratio has zero denominator` too, not `4/0`.
-    let msg = run_faults("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = a / b;\nmain = do { write (Just (show_integer q.den)) stdout; return () };");
+    let msg = run_faults("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = a / b;\nmain = do { write (Just (show (q.den :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "expected the zero-denominator fault from `/`, got: {msg}"
@@ -420,7 +420,7 @@ fn a_user_error_definition_shadows_the_prelude_error() {
     // spelling, resolved before any definition-site arm), so shadowing `error`
     // is safe — see `a_user_error_does_not_hijack_the_ratio_fault`.
     assert_eq!(
-        run("error x = x + 1.0;\nmain = do { write (Just (show_double (error 1.0))) stdout; return () };"),
+        run("error x = x + 1.0;\nmain = do { write (Just (show ((error 1.0) :: Double))) stdout; return () };"),
         "2.0"
     );
     // A non-String message is a type error, not an ignored argument.
@@ -435,7 +435,7 @@ fn a_user_error_does_not_hijack_the_ratio_fault() {
     // inlined BY NAME and the user's binding answered it. `run_faults` accepts
     // either loud channel but rejects "the program ran", so a `7/1` answer
     // panics; the message check additionally rules out an unrelated failure.
-    let msg = run_faults("error x = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show_integer q.num)) stdout; return () };");
+    let msg = run_faults("error x = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show (q.num :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "the Ratio zero-denominator fault must survive a user `error`, got: {msg}"
@@ -451,7 +451,7 @@ fn the_internal_bottom_cannot_be_shadowed_by_a_user_binding() {
     //
     // The user binding carries a CONFLICTING signature on purpose — that is the
     // shape a lookup-based (rather than ordering-based) guard would honour.
-    let msg = run_faults("__fault :: Int -> Int;\n__fault x = x;\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show_integer q.den)) stdout; return () };");
+    let msg = run_faults("__fault :: Int -> Int;\n__fault x = x;\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show (q.den :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "a user `__fault` must not intercept the Ratio zero-denominator fault, got: {msg}"
@@ -465,7 +465,7 @@ fn a_lambda_parameter_named_error_is_captured() {
     // compiling. MEASURED before the fix: "`error` expects a String message,
     // got Double" — the special form ran before the capture set was consulted.
     assert_eq!(
-        run("f error = \\y -> error y;\ninc x = x + 1.0;\nmain = do { write (Just (show_double ((f inc) 1.0))) stdout; return () };"),
+        run("f error = \\y -> error y;\ninc x = x + 1.0;\nmain = do { write (Just (show (((f inc) 1.0) :: Double))) stdout; return () };"),
         "2.0"
     );
 }
@@ -483,15 +483,15 @@ fn gcd_is_an_arbitrary_precision_integer_gcd() {
     // (`gcd (-4) 6` is 2) — the sign is a property of the algorithm, not of
     // the inputs.
     assert_eq!(
-        run("main = do { write (Just (show_integer (gcd (12 :: Integer) (18 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show (gcd (12 :: Integer) (18 :: Integer)))) stdout; return () };"),
         "6"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (gcd ((0 :: Integer) - 4) (6 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show (gcd ((0 :: Integer) - 4) (6 :: Integer)))) stdout; return () };"),
         "2"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (gcd (0 :: Integer) (0 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show (gcd (0 :: Integer) (0 :: Integer)))) stdout; return () };"),
         "0"
     );
     // Both-negative and mixed-sign pairs are non-negative too, and the parity
@@ -499,14 +499,14 @@ fn gcd_is_an_arbitrary_precision_integer_gcd() {
     // even, common factor of two), `gcd 17 5` (both odd), `gcd 0 7` / `gcd 7 0`
     // (one zero), `gcd (-12) (-18)` (both negative).
     assert_eq!(
-        run("main = do { write (Just (show_integer (gcd (48 :: Integer) (18 :: Integer)))) stdout; write (Just (show_integer (gcd (17 :: Integer) (5 :: Integer)))) stdout; write (Just (show_integer (gcd (0 :: Integer) (7 :: Integer)))) stdout; write (Just (show_integer (gcd (7 :: Integer) (0 :: Integer)))) stdout; write (Just (show_integer (gcd ((0 :: Integer) - 12) ((0 :: Integer) - 18)))) stdout; return () };"),
+        run("main = do { write (Just (show (gcd (48 :: Integer) (18 :: Integer)))) stdout; write (Just (show (gcd (17 :: Integer) (5 :: Integer)))) stdout; write (Just (show (gcd (0 :: Integer) (7 :: Integer)))) stdout; write (Just (show (gcd (7 :: Integer) (0 :: Integer)))) stdout; write (Just (show (gcd ((0 :: Integer) - 12) ((0 :: Integer) - 18)))) stdout; return () };"),
         "61776"
     );
     // The kernel works on `BigInt`, so a gcd far outside `i64` is exact.
     // GHC: `gcd 123456789012345678901234567890 98765432109876543210987654321`
     // is `900000000090000000009`.
     assert_eq!(
-        run("main = do { write (Just (show_integer (gcd (123456789012345678901234567890 :: Integer) (98765432109876543210987654321 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show (gcd (123456789012345678901234567890 :: Integer) (98765432109876543210987654321 :: Integer)))) stdout; return () };"),
         "900000000090000000009"
     );
 }
@@ -518,11 +518,11 @@ fn gcd_is_an_ordinary_shadowable_prelude_binding() {
     // a PRELUDE DEFINITION over the reserved `__gcd` kernel, not a builtin (a
     // builtin would have reserved the spelling, which H2010 does not allow).
     assert_eq!(
-        run("gcd a b = (99 :: Integer);\nmain = do { write (Just (show_integer (gcd (4 :: Integer) (6 :: Integer)))) stdout; return () };"),
+        run("gcd a b = (99 :: Integer);\nmain = do { write (Just (show (gcd (4 :: Integer) (6 :: Integer)))) stdout; return () };"),
         "99"
     );
     assert_eq!(
-        run("gcd a b = (99 :: Integer);\nf x = gcd x (6 :: Integer);\nmain = do { write (Just (show_integer (f (4 :: Integer)))) stdout; return () };"),
+        run("gcd a b = (99 :: Integer);\nf x = gcd x (6 :: Integer);\nmain = do { write (Just (show (f (4 :: Integer)))) stdout; return () };"),
         "99"
     );
     // The kernel is NOT shadowable: it is spelled `__gcd` and resolved by
@@ -530,7 +530,7 @@ fn gcd_is_an_ordinary_shadowable_prelude_binding() {
     // own `gcd` definition still answers 2. (Without that ordering the kernel
     // was a plain name and MEASURED `gcd 4 6` answered 99.)
     assert_eq!(
-        run("__gcd a b = (99 :: Integer);\nmain = do { write (Just (show_integer (gcd (4 :: Integer) (6 :: Integer)))) stdout; return () };"),
+        run("__gcd a b = (99 :: Integer);\nmain = do { write (Just (show (gcd (4 :: Integer) (6 :: Integer)))) stdout; return () };"),
         "2"
     );
 }
@@ -539,11 +539,11 @@ fn gcd_is_an_ordinary_shadowable_prelude_binding() {
 fn percent_normalizes() {
     // GHC: numerator (3 % 6) is 1, denominator is 2.
     assert_eq!(
-        run("r = 3 % 6;\nmain = do { write (Just (show_integer (numerator r))) stdout; return () };"),
+        run("r = 3 % 6;\nmain = do { write (Just (show ((numerator r) :: Integer))) stdout; return () };"),
         "1"
     );
     assert_eq!(
-        run("r = 3 % 6;\nmain = do { write (Just (show_integer (denominator r))) stdout; return () };"),
+        run("r = 3 % 6;\nmain = do { write (Just (show ((denominator r) :: Integer))) stdout; return () };"),
         "2"
     );
 }
@@ -552,7 +552,7 @@ fn percent_normalizes() {
 fn the_sign_lives_on_the_numerator() {
     // GHC: `1 % (-2)` prints as `(-1) % 2`.
     assert_eq!(
-        run("r = (1 :: Integer) % (-2);\nmain = do { write (Just (show_integer (numerator r))) stdout; write (Just (show_integer (denominator r))) stdout; return () };"),
+        run("r = (1 :: Integer) % (-2);\nmain = do { write (Just (show ((numerator r) :: Integer))) stdout; write (Just (show ((denominator r) :: Integer))) stdout; return () };"),
         "-12"
     );
 }
@@ -564,7 +564,7 @@ fn numerator_and_denominator_are_field_projections() {
     // projections rather than a second construction mechanism, and it is why
     // the ARITHMETIC bodies must reduce for their answers to match GHC.
     assert_eq!(
-        run("r = Ratio { num: (6 :: Integer), den: (8 :: Integer) };\nmain = do { write (Just (show_integer (numerator r))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator r))) stdout; return () };"),
+        run("r = Ratio { num: (6 :: Integer), den: (8 :: Integer) };\nmain = do { write (Just (show ((numerator r) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator r) :: Integer))) stdout; return () };"),
         "6/8"
     );
 }
@@ -576,21 +576,21 @@ fn percent_is_a_fixity_table_operator() {
     // answers True. Were `%` looser, the parse would be `1 % (2 == 2) % 4` — a
     // type error, not a True.
     assert_eq!(
-        run("main = do { write (Just (show_bool ((1 :: Integer) % 2 == 2 % 4))) stdout; return () };"),
+        run("main = do { write (Just (show ((1 :: Integer) % 2 == 2 % 4))) stdout; return () };"),
         "True"
     );
     // ... and against the ADDITIVE level (6): `1 % 2 + 1 % 2` is
     // `(1%2) + (1%2)` = `1 % 1`. A looser `%` would parse
     // `1 % (2 + 1) % 2`, a type error — so the value changes with the level.
     assert_eq!(
-        run("main = do { write (Just (show_integer (numerator ((1 :: Integer) % 2 + 1 % 2)))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator ((1 :: Integer) % 2 + 1 % 2)))) stdout; return () };"),
+        run("main = do { write (Just (show (numerator ((1 :: Integer) % 2 + 1 % 2)))) stdout; write (Just \"/\") stdout; write (Just (show (denominator ((1 :: Integer) % 2 + 1 % 2)))) stdout; return () };"),
         "1/1"
     );
     // ... and it is NOT looser than `*` either: `2 * 1 % 4` is `(2*1) % 4` =
     // `2 % 4` = `1 % 2`. Under a `%` TIGHTER than `*` that would be
     // `2 * (1 % 4)`, a type error.
     assert_eq!(
-        run("main = do { write (Just (show_integer (numerator (2 * (1 :: Integer) % 4)))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator (2 * (1 :: Integer) % 4)))) stdout; return () };"),
+        run("main = do { write (Just (show (numerator (2 * (1 :: Integer) % 4)))) stdout; write (Just \"/\") stdout; write (Just (show (denominator (2 * (1 :: Integer) % 4)))) stdout; return () };"),
         "1/2"
     );
     // Associativity at `%`'s OWN level is not observable: both readings of
@@ -598,7 +598,7 @@ fn percent_is_a_fixity_table_operator() {
     // `Ratio` is not. `infixl 7` is therefore recorded in the fixity table (and
     // here) rather than pinned by a program.
     rejects_with(
-        "q :: Ratio Integer;\nq = (12 :: Integer) % 8 % 2;\nmain = do { write (Just (show_integer (numerator q))) stdout; return () };",
+        "q :: Ratio Integer;\nq = (12 :: Integer) % 8 % 2;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };",
         "cannot unify value type",
     );
 }
@@ -615,7 +615,7 @@ fn percent_is_a_fixity_table_operator() {
 fn a_bottom_payload_keeps_its_env_slot() {
     let msg = run_faults(
         "q = (1 :: Integer) % 0;\n\
-         main = do { write (Just (show_integer (numerator q))) stdout; return () };",
+         main = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };",
     );
     assert!(
         msg.contains("Ratio has zero denominator"),
@@ -628,12 +628,12 @@ fn a_zero_denominator_percent_faults() {
     // GHC: `1 % 0` is "Ratio has zero denominator". rill's own partial
     // operations spell that bottom `__fault`, which a user `error` cannot
     // hijack — so the message must survive a shadowing `error` as well.
-    let msg = run_faults("q = (1 :: Integer) % 0;\nmain = do { write (Just (show_integer (numerator q))) stdout; return () };");
+    let msg = run_faults("q = (1 :: Integer) % 0;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "expected the zero-denominator fault from `%`, got: {msg}"
     );
-    let msg = run_faults("error x = (7 :: Integer);\nq = (1 :: Integer) % 0;\nmain = do { write (Just (show_integer (numerator q))) stdout; return () };");
+    let msg = run_faults("error x = (7 :: Integer);\nq = (1 :: Integer) % 0;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "the `%` zero-denominator fault must survive a user `error`, got: {msg}"
@@ -644,27 +644,27 @@ fn a_zero_denominator_percent_faults() {
 fn arithmetic_results_are_in_lowest_terms() {
     // GHC: `(1%2) / ((-3)%4)` is `(-2) % 3`.
     assert_eq!(
-        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "-23"
     );
     // GHC: `numerator (1%2 + 1%2)` is 1, denominator 1.
     assert_eq!(
-        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nq = a + a;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("a = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nq = a + a;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "11"
     );
     // `recip` reduces too: `recip (6%8)` is `4 % 3` (GHC), not `8 % 6`.
     assert_eq!(
-        run("q = recip (Ratio { num: (6 :: Integer), den: (8 :: Integer) });\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("q = recip (Ratio { num: (6 :: Integer), den: (8 :: Integer) });\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "4/3"
     );
     // ... and so do `-` and `*`: `3/6 - 1/6` is `1 % 3` (GHC), `2/3 * 3/4` is
     // `1 % 2`.
     assert_eq!(
-        run("a = Ratio { num: (3 :: Integer), den: (6 :: Integer) };\nb = Ratio { num: (1 :: Integer), den: (6 :: Integer) };\nq = a - b;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("a = Ratio { num: (3 :: Integer), den: (6 :: Integer) };\nb = Ratio { num: (1 :: Integer), den: (6 :: Integer) };\nq = a - b;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "1/3"
     );
     assert_eq!(
-        run("a = Ratio { num: (2 :: Integer), den: (3 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nq = a * b;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("a = Ratio { num: (2 :: Integer), den: (3 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nq = a * b;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "1/2"
     );
 }
@@ -677,12 +677,12 @@ fn a_user_percent_cannot_hijack_the_arithmetic_normalisation() {
     // the bodies called `%`, a program's own definition would answer them.
     // MEASURED with the surface spelling: `a / b` answered `7/1`.
     assert_eq!(
-        run("(%) a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("(%) a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "2/3"
     );
     // ... and the zero-denominator fault still faults under that shadow, so the
     // bottom is not reachable through the operator either.
-    let msg = run_faults("(%) a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show_integer (numerator q))) stdout; return () };");
+    let msg = run_faults("(%) a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "the reduction kernel must not be reachable through a user `%`, got: {msg}"
@@ -692,18 +692,18 @@ fn a_user_percent_cannot_hijack_the_arithmetic_normalisation() {
     // arms, and MEASURED a user `__ratio_percent` answered `a / b` with `7/1`
     // when it was one). It is resolved first, like `__fault`.
     assert_eq!(
-        run("__ratio_percent a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\nf x y = __ratio_percent x y;\nj = f (1 :: Integer) (2 :: Integer);\nmain = do { write (Just (show_integer (numerator j))) stdout; return () };"),
+        run("__ratio_percent a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\nf x y = __ratio_percent x y;\nj = f (1 :: Integer) (2 :: Integer);\nmain = do { write (Just (show ((numerator j) :: Integer))) stdout; return () };"),
         "1"
     );
     assert_eq!(
-        run("__ratio_percent a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("__ratio_percent a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\na = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nb = Ratio { num: (3 :: Integer), den: (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "2/3"
     );
     // The SURFACE `%` is a shadowable Prelude binding too (H2010: `(%)` is a
     // function, not a keyword), so a program's own `(%)` DOES replace what
     // `3 % 6` means — while still not reaching the arithmetic above.
     assert_eq!(
-        run("(%) a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\nq = (3 :: Integer) % (6 :: Integer);\nmain = do { write (Just (show_integer (numerator q))) stdout; return () };"),
+        run("(%) a b = Ratio { num: (7 :: Integer), den: (1 :: Integer) };\nq = (3 :: Integer) % (6 :: Integer);\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };"),
         "7"
     );
 }
@@ -725,11 +725,11 @@ fn percent_and_gcd_reject_a_non_integer_payload() {
     // `%` is a class-constrained definition, so inference's constraint
     // discharge does.
     rejects_with(
-        "main = do { write (Just (show_integer (gcd 1.0 2.0))) stdout; return () };",
+        "main = do { write (Just (show ((gcd 1.0 2.0) :: Integer))) stdout; return () };",
         "`__gcd` is an `Integral` method: its field type must be `Int` or `Integer`",
     );
     rejects_with(
-        "main = do { write (Just (show_integer (numerator (1.0 % 2.0)))) stdout; return () };",
+        "main = do { write (Just (show ((numerator (1.0 % 2.0)) :: Integer))) stdout; return () };",
         "no instance of `Integral` for type `Double`",
     );
     // GHC accepts `Ratio Int` arithmetic (`Integral Int` holds there) and
@@ -739,7 +739,7 @@ fn percent_and_gcd_reject_a_non_integer_payload() {
     // `Ratio Int` arithmetic WORKS now: `%` and the normalisation are
     // `Integral a =>`, so an `Int` field is accepted. GHC accepts it too.
     assert_eq!(
-        run("r :: Ratio Int;\nr = 1 % 2;\nq = r + r;\nmain = do { write (Just (show_int (numerator q))) stdout; return () };"),
+        run("r :: Ratio Int;\nr = 1 % 2;\nq = r + r;\nmain = do { write (Just (show ((numerator q) :: Int))) stdout; return () };"),
         "1"
     );
 }
@@ -765,7 +765,7 @@ fn a_fractional_literal_in_a_ratio_position_is_an_exact_rational() {
         ("3.0", "3", "1"),
     ] {
         let src = format!(
-            "x :: Ratio Integer;\nx = {literal};\nmain = do {{ write (Just (show_integer (numerator x))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator x))) stdout; return () }};"
+            "x :: Ratio Integer;\nx = {literal};\nmain = do {{ write (Just (show ((numerator x) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator x) :: Integer))) stdout; return () }};"
         );
         assert_eq!(
             pair(&src),
@@ -777,7 +777,7 @@ fn a_fractional_literal_in_a_ratio_position_is_an_exact_rational() {
     // `Double`'s field: the conversion happens on the rational, not on `f64`.
     // A `Double` position is unaffected.
     let mut prog = rill_lang::compile::<f32, 256>(
-        "x :: Double;\nx = 0.1;\nmain = do { write (Just (show_double x)) stdout; return () };",
+        "x :: Double;\nx = 0.1;\nmain = do { write (Just (show (x :: Double))) stdout; return () };",
         ForeignRegistry::new(),
     )
     .expect("a `Double` literal still compiles");
@@ -793,19 +793,19 @@ fn from_integer_is_a_num_method_now() {
     // (Report §6.4.1). GHC 9.10.3 measures `fromInteger 2 :: Ratio Integer` as
     // `2 % 1`.
     assert_eq!(
-        run("y :: Ratio Integer;\ny = fromInteger 2;\nmain = do { write (Just (show_integer y.num)) stdout; return () };"),
+        run("y :: Ratio Integer;\ny = fromInteger 2;\nmain = do { write (Just (show (y.num :: Integer))) stdout; return () };"),
         "2"
     );
     // The inferred-position form reaches the same instance.
     assert_eq!(
-        run("main = do { write (Just (show_integer (fromInteger 2).num)) stdout; return () };"),
+        run("main = do { write (Just (show (((fromInteger 2).num) :: Integer))) stdout; return () };"),
         "2"
     );
     // `fromRational` at `Ratio` answers the identity: Report §6.4.1's literal IS
     // a `Rational`, so `Fractional (Ratio a)`'s `fromRational r = r` takes the
     // value as it stands and GHC measures `2 % 1` here.
     assert_eq!(
-        run("main = do { write (Just (show_integer (fromRational 2.0).num)) stdout; write (Just \"/\") stdout; write (Just (show_integer (fromRational 2.0).den)) stdout; return () };"),
+        run("main = do { write (Just (show (((fromRational 2.0).num) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (((fromRational 2.0).den) :: Integer))) stdout; return () };"),
         "2/1"
     );
 }
@@ -819,22 +819,22 @@ fn a_signed_user_kernel_spelling_cannot_change_gcd() {
     //
     // GHC has no `__gcd`; the Prelude's `gcd` answers these.
     assert_eq!(
-        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nmain = do { write (Just (show_integer (gcd (12 :: Integer) (18 :: Integer)))) stdout; return () };"),
+        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nmain = do { write (Just (show (gcd (12 :: Integer) (18 :: Integer)))) stdout; return () };"),
         "6"
     );
     assert_eq!(
-        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nmain = do { write (Just (show_integer (gcd (144 :: Integer) (60 :: Integer)))) stdout; return () };"),
+        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nmain = do { write (Just (show (gcd (144 :: Integer) (60 :: Integer)))) stdout; return () };"),
         "12"
     );
     assert_eq!(
-        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nmain = do { write (Just (show_integer (gcd (0 :: Integer) (7 :: Integer)))) stdout; return () };"),
+        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nmain = do { write (Just (show (gcd (0 :: Integer) (7 :: Integer)))) stdout; return () };"),
         "7"
     );
     // The kernel reached from INSIDE a definition body must also be the kernel,
     // not the user's function — otherwise the Prelude's own `gcd` definition
     // would compute against the user's body.
     assert_eq!(
-        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nf x y = gcd x y;\nmain = do { write (Just (show_integer (f (12 :: Integer) (18 :: Integer)))) stdout; return () };"),
+        run("__gcd :: Integer -> Integer -> Integer;\n__gcd a b = 99;\nf x y = gcd x y;\nmain = do { write (Just (show (f (12 :: Integer) (18 :: Integer)))) stdout; return () };"),
         "6"
     );
 }
@@ -846,13 +846,13 @@ fn a_signed_user_ratio_percent_spelling_cannot_change_the_normalisation() {
     // name-based guard let `7/1` through. MEASURED before the node existed:
     // this program printed 7.
     assert_eq!(
-        run("__ratio_percent :: Integer -> Integer -> Ratio Integer;\n__ratio_percent a b = Ratio { num: 7, den: 1 };\nmain = do { write (Just (show_integer (numerator ((3 :: Integer) % (6 :: Integer))))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator ((3 :: Integer) % (6 :: Integer))))) stdout; return () };"),
+        run("__ratio_percent :: Integer -> Integer -> Ratio Integer;\n__ratio_percent a b = Ratio { num: 7, den: 1 };\nmain = do { write (Just (show (numerator ((3 :: Integer) % (6 :: Integer))))) stdout; write (Just \"/\") stdout; write (Just (show (denominator ((3 :: Integer) % (6 :: Integer))))) stdout; return () };"),
         "1/2"
     );
     // ... and the ARITHMETIC bodies must not have been rewritten to the user's
     // kernel either: `1/6 + 1/6` is `1/3` in GHC.
     assert_eq!(
-        run("__ratio_percent :: Integer -> Integer -> Ratio Integer;\n__ratio_percent a b = Ratio { num: 7, den: 1 };\na = Ratio { num: (1 :: Integer), den: (6 :: Integer) };\nq = a + a;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just \"/\") stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("__ratio_percent :: Integer -> Integer -> Ratio Integer;\n__ratio_percent a b = Ratio { num: 7, den: 1 };\na = Ratio { num: (1 :: Integer), den: (6 :: Integer) };\nq = a + a;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "1/3"
     );
 }
@@ -873,7 +873,7 @@ fn a_signed_user_fault_spelling_cannot_replace_the_language_bottom() {
     //
     // MEASURED before the node existed: `recip (0/1)` compiled against the
     // user's `__fault`, whose body was β-reduced into the instance body.
-    let msg = run_faults("__fault :: String -> Integer;\n__fault x = 99;\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show_integer q.den)) stdout; return () };");
+    let msg = run_faults("__fault :: String -> Integer;\n__fault x = 99;\na = Ratio { num: (0 :: Integer), den: (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show (q.den :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "a SIGNED user `__fault` must not intercept the Ratio zero-denominator fault, got: {msg}"
@@ -883,7 +883,7 @@ fn a_signed_user_fault_spelling_cannot_replace_the_language_bottom() {
     // definition — the same rule that makes the invocation un-interceptable.
     // Pinned rather than left implicit, because "a user may shadow it" and "a
     // user may not" are the two readings the earlier rounds oscillated between.
-    let msg = run_faults("__fault :: String -> Integer;\n__fault x = 99;\nmain = do { write (Just (show_integer (__fault \"boom\"))) stdout; return () };");
+    let msg = run_faults("__fault :: String -> Integer;\n__fault x = 99;\nmain = do { write (Just (show ((__fault \"boom\") :: Integer))) stdout; return () };");
     assert!(
         msg.contains("boom"),
         "a program's own `__fault` call reaches the kernel, whose message is the argument, got: {msg}"
@@ -910,26 +910,26 @@ fn percent_sections_parse_and_apply() {
     //     > denominator ((2 %) 3)    -- 3
     // i.e. `(% 2) 3` is `3 % 2` = 3/2 and `(2 %) 3` is `2 % 3` = 2/3.
     assert_eq!(
-        run("main = do { write (Just (show_integer (numerator ((% 2) 3)))) stdout; return () };"),
+        run("main = do { write (Just (show ((numerator ((% 2) 3)) :: Integer))) stdout; return () };"),
         "3"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (denominator ((% 2) 3)))) stdout; return () };"),
+        run("main = do { write (Just (show ((denominator ((% 2) 3)) :: Integer))) stdout; return () };"),
         "2"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (numerator ((2 %) 3)))) stdout; return () };"),
+        run("main = do { write (Just (show ((numerator ((2 %) 3)) :: Integer))) stdout; return () };"),
         "2"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (denominator ((2 %) 3)))) stdout; return () };"),
+        run("main = do { write (Just (show ((denominator ((2 %) 3)) :: Integer))) stdout; return () };"),
         "3"
     );
     // The two sections are DIFFERENT functions: `(% 2) 3` is 3/2 and `(2 %) 3`
     // is 2/3, so a fix that made both sides of the section the same value would
     // fail here even though both single assertions above could pass.
     assert_eq!(
-        run("main = do { write (Just (show_integer (numerator ((% 2) 3) - numerator ((2 %) 3)))) stdout; return () };"),
+        run("main = do { write (Just (show ((numerator ((% 2) 3) - numerator ((2 %) 3)) :: Integer))) stdout; return () };"),
         "1"
     );
 }
@@ -947,11 +947,11 @@ fn every_bare_operator_name_a_section_can_name_has_an_infix_op() {
     // operator `"!="`. Whichever spelling wins must not panic, so both section
     // forms are exercised through the public compile path.
     assert_eq!(
-        run("f = (/= 2);\nmain = do { write (Just (show_bool (f 1))) stdout; return () };"),
+        run("f = (/= 2);\nmain = do { write (Just (show (f 1))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("f = (1 /=);\nmain = do { write (Just (show_bool (f 2))) stdout; return () };"),
+        run("f = (1 /=);\nmain = do { write (Just (show (f 2))) stdout; return () };"),
         "True"
     );
 }
@@ -992,7 +992,7 @@ fn a_let_bound_helper_used_only_inside_a_kernel_argument_survives() {
     // node's children thinks `g` is unreferenced and `reduce` drops the binding.
     // GHC: 6.
     assert_eq!(
-        run("main = let { g x = (12 :: Integer); } in do { write (Just (show_integer (gcd (g 0) (18 :: Integer)))) stdout; return () };"),
+        run("main = let { g x = (12 :: Integer); } in do { write (Just (show (gcd (g 0) (18 :: Integer)))) stdout; return () };"),
         "6"
     );
 }
@@ -1003,7 +1003,7 @@ fn a_where_bound_helper_used_only_inside_a_kernel_argument_survives() {
     // `e16de37`, which is why it is pinned BESIDE the `let` form: the two
     // spellings must not disagree.
     assert_eq!(
-        run("f x = gcd (g x) (18 :: Integer);\ng y = (12 :: Integer);\nmain = do { write (Just (show_integer (f 0))) stdout; return () };"),
+        run("f x = gcd (g x) (18 :: Integer);\ng y = (12 :: Integer);\nmain = do { write (Just (show ((f 0) :: Integer))) stdout; return () };"),
         "6"
     );
 }
@@ -1017,7 +1017,7 @@ fn a_class_method_demand_inside_a_kernel_argument_is_seen() {
     // applied; when it does not, the body is lowered as an ordinary value and
     // dies in the `Ix` dispatch with an opaque missing-default message.
     rejects_with(
-        "at a i = gcd (a ! i) (16 :: Integer);\ng = at;\nmain = do { write (Just (show_integer (g (listArray (Pair { first: 0, second: 2 }) [(8 :: Integer), (8 :: Integer), (3 :: Integer)]) 1))) stdout; return () };",
+        "at a i = gcd (a ! i) (16 :: Integer);\ng = at;\nmain = do { write (Just (show (g (listArray (Pair { first: 0, second: 2 }) [(8 :: Integer), (8 :: Integer), (3 :: Integer)]) 1))) stdout; return () };",
         "cannot use class-constrained definition `at` without applying it",
     );
 }

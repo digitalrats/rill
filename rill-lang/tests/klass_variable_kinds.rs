@@ -33,7 +33,7 @@ fn a_monad_constrained_definition_instantiates_at_a_concrete_monad() {
         run("f :: Monad m => Double -> m Double;\n\
              f x = return x;\n\
              g :: Maybe Double = f 3.0;\n\
-             main = case g of { Just v -> write (Just (show_double v)) stdout; \
+             main = case g of { Just v -> write (Just (show (v :: Double))) stdout; \
                                 Nothing -> write Nothing stdout; };"),
         "3.0"
     );
@@ -51,7 +51,7 @@ fn a_user_class_variable_behaves_the_same_way() {
              f :: Wrap w => Double -> w Double;\n\
              f x = wrapv x;\n\
              g :: Boxed Double = f 3.0;\n\
-             main = write (Just (show_double g.unBoxed)) stdout;"),
+             main = write (Just (show (g.unBoxed :: Double))) stdout;"),
         "3.0"
     );
 }
@@ -64,7 +64,7 @@ fn a_result_directed_method_resolves_through_a_given_constraint() {
         run("f :: Monad m => Double -> m (Double);\n\
              f x = return x;\n\
              g :: Maybe Double = f 1.5;\n\
-             main = case g of { Just v -> write (Just (show_double v)) stdout; \
+             main = case g of { Just v -> write (Just (show (v :: Double))) stdout; \
                                 Nothing -> write Nothing stdout; };"),
         "1.5"
     );

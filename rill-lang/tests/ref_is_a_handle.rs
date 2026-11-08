@@ -102,7 +102,7 @@ fn an_application_always_carries_an_argument() {
         "main = sine 440.0 0.5 0.0;",
         "f x = x; main = f 1.0;",
         "c = 42.0; main = c;",
-        "main = do { write (Just (show_double 1.0)) stdout; return () };",
+        "main = do { write (Just (show (1.0 :: Double))) stdout; return () };",
         "f = \\x -> x + h; main = f 2.5;",
         "main = case x of { Just v -> v; Nothing -> 0.0 };",
     ];

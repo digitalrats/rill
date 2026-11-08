@@ -425,6 +425,23 @@ pub enum Kernel {
     IntegerToBytes,
     /// The inverse (`__integer_from_bytes`): those bytes back to the exact value.
     IntegerFromBytes,
+    /// Render a value as the `String` its `Show` instance produces
+    /// (`__show_double`, `__show_int`, `__show_integer`, `__show_bool`,
+    /// `__show_string`).
+    ///
+    /// One variant per rendering rule, not one per class: `Show`'s instances
+    /// differ in the PAYLOAD they read (an `f64`, an `i64`, a `BigInt`, a
+    /// constructor tag, a `String`), so the kernel is chosen where the instance
+    /// body is written and the class supplies only the type-directed dispatch.
+    ShowDouble,
+    /// See [`Kernel::ShowDouble`].
+    ShowInt,
+    /// See [`Kernel::ShowDouble`].
+    ShowInteger,
+    /// See [`Kernel::ShowDouble`].
+    ShowBool,
+    /// See [`Kernel::ShowDouble`].
+    ShowString,
 }
 
 impl Kernel {
@@ -446,6 +463,11 @@ impl Kernel {
             Kernel::BoxDouble => crate::ir::BOX_DOUBLE_PRIMITIVE,
             Kernel::IntegerToBytes => crate::ir::INTEGER_TO_BYTES_PRIMITIVE,
             Kernel::IntegerFromBytes => crate::ir::INTEGER_FROM_BYTES_PRIMITIVE,
+            Kernel::ShowDouble => crate::ir::SHOW_DOUBLE_PRIMITIVE,
+            Kernel::ShowInt => crate::ir::SHOW_INT_PRIMITIVE,
+            Kernel::ShowInteger => crate::ir::SHOW_INTEGER_PRIMITIVE,
+            Kernel::ShowBool => crate::ir::SHOW_BOOL_PRIMITIVE,
+            Kernel::ShowString => crate::ir::SHOW_STRING_PRIMITIVE,
         }
     }
 
@@ -467,6 +489,11 @@ impl Kernel {
             crate::ir::BOX_DOUBLE_PRIMITIVE => Some(Kernel::BoxDouble),
             crate::ir::INTEGER_TO_BYTES_PRIMITIVE => Some(Kernel::IntegerToBytes),
             crate::ir::INTEGER_FROM_BYTES_PRIMITIVE => Some(Kernel::IntegerFromBytes),
+            crate::ir::SHOW_DOUBLE_PRIMITIVE => Some(Kernel::ShowDouble),
+            crate::ir::SHOW_INT_PRIMITIVE => Some(Kernel::ShowInt),
+            crate::ir::SHOW_INTEGER_PRIMITIVE => Some(Kernel::ShowInteger),
+            crate::ir::SHOW_BOOL_PRIMITIVE => Some(Kernel::ShowBool),
+            crate::ir::SHOW_STRING_PRIMITIVE => Some(Kernel::ShowString),
             _ => None,
         }
     }

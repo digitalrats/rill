@@ -485,21 +485,21 @@ fn an_inner_operator_sharing_the_selector_span_does_not_erase_the_selection() {
     // overwrote the outer `Eq`/`Ord` one and lowering fell back to `Int` for
     // the literal selector — silently wrong Bools.
     assert_eq!(
-        run("f :: Integer -> Bool;\nf x = 0 == (x + 0);\nmain = do { write (Just (show_bool (f (0 :: Integer)))) stdout; return () };"),
+        run("f :: Integer -> Bool;\nf x = 0 == (x + 0);\nmain = do { write (Just (show (f (0 :: Integer)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("f :: Integer -> Bool;\nf x = 0 < x + 1;\nmain = do { write (Just (show_bool (f (-1 :: Integer)))) stdout; return () };"),
+        run("f :: Integer -> Bool;\nf x = 0 < x + 1;\nmain = do { write (Just (show (f (-1 :: Integer)))) stdout; return () };"),
         "False"
     );
     assert_eq!(
-        run("f :: Integer -> Bool;\nf x = 0 == x - x;\nmain = do { write (Just (show_bool (f (5 :: Integer)))) stdout; return () };"),
+        run("f :: Integer -> Bool;\nf x = 0 == x - x;\nmain = do { write (Just (show (f (5 :: Integer)))) stdout; return () };"),
         "True"
     );
     // The control that already worked: the outer operator's other operand is a
     // bare parameter, so no span collides.
     assert_eq!(
-        run("f :: Integer -> Integer;\nf x = 1 + (x + 1);\nmain = do { write (Just (show_integer (f (0 :: Integer)))) stdout; return () };"),
+        run("f :: Integer -> Integer;\nf x = 1 + (x + 1);\nmain = do { write (Just (show (f (0 :: Integer)))) stdout; return () };"),
         "2"
     );
 }

@@ -235,23 +235,23 @@ fn if_branches_on_the_constructor_tag() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. `show_bool` keeps working and renders the CONSTRUCTOR.
+// 5. `show` keeps working and renders the CONSTRUCTOR.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn show_bool_renders_the_constructor_spelling() {
-    let world = eval("", "show_bool True").unwrap();
+fn show_renders_the_constructor_spelling() {
+    let world = eval("", "show True").unwrap();
     match out_value(&world) {
         Value::String(s) => assert_eq!(s, "True"),
         other => panic!("expected a String, got {other:?}"),
     }
-    let world = eval("", "show_bool false").unwrap();
+    let world = eval("", "show false").unwrap();
     match out_value(&world) {
         Value::String(s) => assert_eq!(s, "False"),
         other => panic!("expected a String, got {other:?}"),
     }
     // A computed boolean is still the constructor the renderer names.
-    let world = eval("", "show_bool (1.0 > 2.0)").unwrap();
+    let world = eval("", "show (1.0 > 2.0)").unwrap();
     match out_value(&world) {
         Value::String(s) => assert_eq!(s, "False"),
         other => panic!("expected a String, got {other:?}"),

@@ -26,7 +26,7 @@ fn a_fresh_variable_reads_back_its_initial_value() {
     assert_eq!(
         run(
             r#"main = do { v <- atomically (do { t <- newTVar 5.0; readTVar t });
-                          write (Just (show_double v)) stdout; return () };"#
+                          write (Just (show (v :: Double))) stdout; return () };"#
         ),
         Ok(vec!["5.0".into()])
     );
@@ -42,7 +42,7 @@ fn a_transaction_sees_its_own_write() {
     assert_eq!(
         run(
             r#"main = do { v <- atomically (do { t <- newTVar 1.0; writeTVar t 42.0; readTVar t });
-                          write (Just (show_double v)) stdout; return () };"#
+                          write (Just (show (v :: Double))) stdout; return () };"#
         ),
         Ok(vec!["42.0".into()]),
         "the read must observe the transaction's own pending write"
@@ -55,7 +55,7 @@ fn a_commit_is_visible_to_the_next_transaction() {
     assert_eq!(
         run(r#"main = do { t <- atomically (newTVar 9.0);
                           v <- atomically (readTVar t);
-                          write (Just (show_double v)) stdout; return () };"#),
+                          write (Just (show (v :: Double))) stdout; return () };"#),
         Ok(vec!["9.0".into()]),
         "a handle that escapes its transaction still names the shared variable"
     );
@@ -68,7 +68,7 @@ fn a_write_crosses_transactions_once_committed() {
         run(r#"main = do { t <- atomically (newTVar 1.0);
                           atomically (do { writeTVar t 42.0; return 0.0 });
                           v <- atomically (readTVar t);
-                          write (Just (show_double v)) stdout; return () };"#),
+                          write (Just (show (v :: Double))) stdout; return () };"#),
         Ok(vec!["42.0".into()]),
         "the commit of the first transaction is what the second observes"
     );
@@ -83,7 +83,7 @@ fn a_write_crosses_transactions_once_committed() {
 fn retry_abandons_the_attempt() {
     let out = run(
         r#"main = do { v <- atomically (do { x <- retry; return 7.0 });
-                      write (Just (show_double v)) stdout; return () };"#,
+                      write (Just (show (v :: Double))) stdout; return () };"#,
     );
     let err = out.expect_err("a never-satisfiable `retry` must fail, not hang");
     assert!(

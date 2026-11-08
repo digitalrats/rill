@@ -252,7 +252,7 @@ fn smooth_with_a_negative_sample_rate_is_identity() {
 #[test]
 fn a_seated_world_observes_param_changes_between_runs() {
     let mut runner = compile::<f32, BUF>(
-        r#"main = do { write (Just (show_double ?level)) stdout; return () };"#,
+        r#"main = do { write (Just (show ?level)) stdout; return () };"#,
         ForeignRegistry::new(),
     )
     .expect("compile");

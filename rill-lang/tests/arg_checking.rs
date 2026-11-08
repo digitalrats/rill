@@ -154,7 +154,7 @@ fn an_unresolved_argument_defers() {
     // (`if id2 true …` cannot express this — a pre-existing limitation of
     // `if`-condition typing, unrelated to argument checking.)
     assert_eq!(
-        run_value(r#"id2 x = x; main = concat_string (id2 "a") (show_double (id2 1.0));"#),
+        run_value(r#"id2 x = x; main = concat_string (id2 "a") (show ((id2 1.0) :: Double));"#),
         Value::String("a1.0".into()),
         "the same definition must instantiate at String and Double in one program"
     );
@@ -163,10 +163,10 @@ fn an_unresolved_argument_defers() {
 #[test]
 fn higher_order_argument_is_checked() {
     // A function-typed parameter is checked structurally: `g : Double -> Double`
-    // cannot be handed `\s -> show_double s` (a `Double -> String`). Both sides
+    // cannot be handed `\s -> show (s :: Double)` (a `Double -> String`). Both sides
     // of the arrow are compared, not just the fact that both are functions.
     let msg = rejection(
-        r#"f :: (Double -> Double) -> Double; f = \g -> g 1.0; main = f (\s -> show_double s);"#,
+        r#"f :: (Double -> Double) -> Double; f = \g -> g 1.0; main = f (\s -> show (s :: Double));"#,
     );
     assert!(
         msg.contains("`f`") && msg.contains("argument 1"),
@@ -204,7 +204,7 @@ fn higher_order_argument_is_checked() {
     assert_eq!(
         run_value(
             r#"f :: (Double -> String) -> String; f = \g -> g 2.0;
-               main = f (\x -> concat_string (show_double x) "!");"#
+               main = f (\x -> concat_string (show (x :: Double)) "!");"#
         ),
         Value::String("2.0!".into()),
         "a matching String-returning closure must run"

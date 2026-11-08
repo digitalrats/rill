@@ -42,17 +42,17 @@ fn err(src: &str) -> String {
 fn from_integral_bridges_two_numeric_types() {
     // GHC: `fromIntegral (1 :: Int) + (2.0 :: Double)` is `3.0`.
     assert_eq!(
-        run("main = do { write (Just (show_double (fromIntegral (1 :: Int) + (2.0 :: Double)))) stdout; return () };"),
+        run("main = do { write (Just (show (fromIntegral (1 :: Int) + (2.0 :: Double)))) stdout; return () };"),
         "3.0"
     );
     // The order does not matter: the LEFT operand may be the float.
     assert_eq!(
-        run("main = do { write (Just (show_double ((2.0 :: Double) + fromIntegral (1 :: Int)))) stdout; return () };"),
+        run("main = do { write (Just (show ((2.0 :: Double) + fromIntegral (1 :: Int)))) stdout; return () };"),
         "3.0"
     );
     // And the same with `Integer` on the integral side.
     assert_eq!(
-        run("main = do { write (Just (show_double (fromIntegral (1 :: Integer) + (2.0 :: Double)))) stdout; return () };"),
+        run("main = do { write (Just (show (fromIntegral (1 :: Integer) + (2.0 :: Double)))) stdout; return () };"),
         "3.0"
     );
 }
@@ -75,18 +75,18 @@ fn a_direct_int_and_double_sum_is_still_rejected() {
 fn from_integral_converts_between_the_integral_types() {
     // GHC: `fromIntegral (3 :: Int) :: Integer` widens exactly.
     assert_eq!(
-        run("main = do { write (Just (show_integer (fromIntegral (3 :: Int) :: Integer))) stdout; return () };"),
+        run("main = do { write (Just (show (fromIntegral (3 :: Int) :: Integer))) stdout; return () };"),
         "3"
     );
     // And narrows back, truncating like `fromInteger` (the one truncation
     // boundary).
     assert_eq!(
-        run("main = do { write (Just (show_int (fromIntegral (3 :: Integer) :: Int))) stdout; return () };"),
+        run("main = do { write (Just (show (fromIntegral (3 :: Integer) :: Int))) stdout; return () };"),
         "3"
     );
     // GHC: `fromIntegral 1 + 2` defaults to `Integer` and answers 3.
     assert_eq!(
-        run("main = do { write (Just (show_integer (fromIntegral 1 + 2))) stdout; return () };"),
+        run("main = do { write (Just (show ((fromIntegral 1 + 2) :: Integer))) stdout; return () };"),
         "3"
     );
 }
@@ -98,16 +98,16 @@ fn to_integer_is_the_integral_method() {
     // identity, which is what makes `fromIntegral = fromInteger . toInteger`
     // total over both instances.
     assert_eq!(
-        run("main = do { write (Just (show_integer (toInteger (3 :: Int)))) stdout; return () };"),
+        run("main = do { write (Just (show (toInteger (3 :: Int)))) stdout; return () };"),
         "3"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (toInteger (3 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show (toInteger (3 :: Integer)))) stdout; return () };"),
         "3"
     );
     // A negative value keeps its sign: widening is exact, not magnitude-only.
     assert_eq!(
-        run("main = do { write (Just (show_integer (toInteger (-3 :: Int)))) stdout; return () };"),
+        run("main = do { write (Just (show (toInteger (-3 :: Int)))) stdout; return () };"),
         "-3"
     );
 }

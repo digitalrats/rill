@@ -32,7 +32,7 @@ fn the_first_branch_wins_when_it_succeeds() {
     assert_eq!(
         out(
             r#"main = do { v <- atomically (orElse (return 3.0) (return 7.0));
-                          write (Just (show_double v)) stdout; return () };"#
+                          write (Just (show (v :: Double))) stdout; return () };"#
         ),
         vec!["3.0".to_string()]
     );
@@ -43,7 +43,7 @@ fn the_first_branch_wins_when_it_succeeds() {
 fn the_second_branch_runs_when_the_first_retries() {
     assert_eq!(
         out(r#"main = do { v <- atomically (orElse retry (return 7.0));
-                          write (Just (show_double v)) stdout; return () };"#),
+                          write (Just (show (v :: Double))) stdout; return () };"#),
         vec!["7.0".to_string()],
         "GHC: `orElse retry m` is `m`"
     );
@@ -60,7 +60,7 @@ fn a_retried_branch_leaves_no_write() {
                  t <- atomically (newTVar 0.0);
                  v <- atomically (orElse (do { writeTVar t 42.0; retry }) (return 1.0));
                  w <- atomically (readTVar t);
-                 write (Just (show_double w)) stdout;
+                 write (Just (show (w :: Double))) stdout;
                  return ()
                };"#),
         vec!["0.0".to_string()],
@@ -76,7 +76,7 @@ fn the_second_branch_write_commits() {
                  t <- atomically (newTVar 0.0);
                  v <- atomically (orElse (do { writeTVar t 9.0; retry }) (do { writeTVar t 5.0; return 1.0 }));
                  w <- atomically (readTVar t);
-                 write (Just (show_double w)) stdout;
+                 write (Just (show (w :: Double))) stdout;
                  return ()
                };"#),
         vec!["5.0".to_string()],

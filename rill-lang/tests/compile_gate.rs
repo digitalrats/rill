@@ -141,7 +141,7 @@ fn a_set_param_between_runs_is_observed_by_the_second_run() {
     // (declared defaults are seeded absent-only), so a `set_param` written
     // between runs is the second run's value.
     let mut runner = compile::<f32, 256>(
-        r#"main = do { write (Just (show_double ?level)) stdout; return () };"#,
+        r#"main = do { write (Just (show ?level)) stdout; return () };"#,
         ForeignRegistry::new(),
     )
     .expect("compile");

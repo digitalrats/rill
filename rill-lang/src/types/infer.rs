@@ -8190,6 +8190,39 @@ fn infer_kernel(
             })?;
             Ok(ArrowTy::value_channel(to))
         }
+        // The `Show` rendering kernels (`__show_double` etc.): one operand of
+        // the instance's own type, always a `String` result. The type is FIXED
+        // per kernel — the instance body states which one it needs, so there is
+        // nothing to infer beyond checking the operand.
+        crate::ast::Kernel::ShowDouble
+        | crate::ast::Kernel::ShowInt
+        | crate::ast::Kernel::ShowInteger
+        | crate::ast::Kernel::ShowBool
+        | crate::ast::Kernel::ShowString => {
+            let (from, what) = match kernel {
+                crate::ast::Kernel::ShowDouble => (ValueTy::Double, "`Double`"),
+                crate::ast::Kernel::ShowInt => (ValueTy::Int, "`Int`"),
+                crate::ast::Kernel::ShowInteger => {
+                    (ValueTy::Con("Integer".into(), vec![]), "`Integer`")
+                }
+                crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(), "`Bool`"),
+                _ => (ValueTy::String, "`String`"),
+            };
+            if args.len() != 1 {
+                return Err(CompileError::Type {
+                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
+                    span,
+                });
+            }
+            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
+            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
+                CompileError::Type {
+                    msg: format!("`{name}` expects a {what} argument: {e}"),
+                    span: args[0].span(),
+                }
+            })?;
+            Ok(ArrowTy::value_channel(ValueTy::String))
+        }
         crate::ast::Kernel::UnboxInt | crate::ast::Kernel::BoxInt => {
             let (from, to, what) = if kernel == crate::ast::Kernel::UnboxInt {
                 (ValueTy::Int, ValueTy::Prim("Int#".into()), "`Int`")
@@ -8614,7 +8647,7 @@ fn infer_apply_impl_inner(
     match name {
         "length" | "cons" | "head" | "tail" | "map" | "fold" | "filter" | "list" | "insert"
         | "lookup" | "member" | "empty_map" | "empty_set" | "concat_map" | "append_list"
-        | "concat_string" => {
+        | "concat_string" | "show_string" => {
             let ret = infer_collection_call(ctx, name, args, span)?;
             return Ok(ArrowTy::value_channel(ret));
         }
@@ -10941,6 +10974,14 @@ fn infer_collection_call(
             }
             let _ = arg_vty(ctx, 0)?;
             let _ = arg_vty(ctx, 1)?;
+            Ok(ValueTy::String)
+        }
+        "show_string" => {
+            if args.len() != 1 {
+                return Err(arity_err("1", args.len()));
+            }
+            let a = arg_vty(ctx, 0)?;
+            unify_value(&ValueTy::String, &a, &mut ctx.subst, args[0].span())?;
             Ok(ValueTy::String)
         }
         "list" => {

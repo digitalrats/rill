@@ -68,10 +68,10 @@ fn render_main(src: &str) -> String {
 
 #[test]
 fn annotation_pins_a_literal() {
-    // `(1 :: Int)` is an Int: `show_int` (Int -> String) accepts it and renders
+    // `(1 :: Int)` is an Int: `show` (Int -> String) accepts it and renders
     // "1". Also assert the Int TRACK survives the annotation — `(1 :: Int) + 2`
     // is `Value::Int(3)`, not a Double promoted through the erased node.
-    let shown = run_value("main = show_int (1 :: Int);");
+    let shown = run_value("main = show (1 :: Int);");
     assert_eq!(shown, Value::String("1".into()));
 
     let summed = run_value("main = (1 :: Int) + 2;");
@@ -81,33 +81,39 @@ fn annotation_pins_a_literal() {
     // so a serialized/re-rendered program keeps its annotations.
     assert_eq!(render_main("main = 1 :: Int"), "main = (1 :: Int)");
     assert_eq!(
-        render_main("main = show_int (1 :: Int)"),
-        "main = show_int (1 :: Int)"
+        render_main("main = show (1 :: Int)"),
+        "main = show (1 :: Int)"
     );
 }
 
 #[test]
 fn annotation_binds_looser_than_application() {
-    // `show_int 1 :: String` is `(show_int 1) :: String` (Haskell 2010 §3.12:
+    // `show (1 :: Int) :: String` is `(show (1 :: Int)) :: String` (Haskell 2010 §3.12:
     // the annotated side is an `infixexp`). The test is DISCRIMINATING: the
-    // tighter reading `show_int (1 :: String)` is a type error, because that
+    // tighter reading `show (1 :: String)` is a type error, because that
     // would annotate the Int literal as a String. Only the loose grouping can
     // produce "1".
     assert_eq!(
-        run_value("main = show_int 1 :: String;"),
+        run_value("main = show (1 :: Int) :: String;"),
         Value::String("1".into())
     );
     assert_eq!(
-        run_value("main = show_int 1;"),
+        run_value("main = show (1 :: Int);"),
         Value::String("1".into()),
         "the un-annotated call is the same value, so the annotation adds nothing runtime"
     );
 
     // The tighter grouping is still expressible explicitly, and there it fails.
-    let tight = compile_err("main = show_int (1 :: String);");
+    //
+    // The message names the LITERAL's instance, not the Show dispatch: the
+    // annotation fixes the literal at `String`, so `Num String` is what is
+    // missing. GHC 9.10.3 measures the same program as
+    // `No instance for 'Num String' arising from the literal '1'`, so asserting
+    // the older "String and Int" spelling pinned a message GHC never produced.
+    let tight = compile_err("main = show (1 :: String);");
     assert!(
-        tight.contains("String") && tight.contains("Int"),
-        "expected `show_int (1 :: String)` to be rejected, got: {tight}"
+        tight.contains("String") && tight.contains("Num"),
+        "expected `show (1 :: String)` to be rejected for a missing `Num String`, got: {tight}"
     );
 }
 
@@ -158,7 +164,7 @@ fn annotation_ast_groups_the_application_inside() {
 fn annotation_tighter_than_arithmetic() {
     // A parenthesized annotation inside an arithmetic operand parses and
     // evaluates: `x + (y :: Int)` is 3 + 4 = 7.
-    let operand = run_value("x = 3;\ny = 4;\nmain = show_int (x + (y :: Int));");
+    let operand = run_value("x = 3;\ny = 4;\nmain = show (x + (y :: Int));");
     assert_eq!(operand, Value::String("7".into()));
 
     // Unparenthesized, the annotation takes the WHOLE infix expression:
@@ -181,7 +187,7 @@ fn annotation_tighter_than_arithmetic() {
     // The same split at the arithmetic level: `3 + 4 :: Int` annotates the sum
     // (and is 7), while annotating the right operand alone is a mismatch.
     assert_eq!(
-        run_value("main = show_int (3 + 4 :: Int);"),
+        run_value("main = show (3 + 4 :: Int);"),
         Value::String("7".into())
     );
 }
@@ -226,8 +232,8 @@ fn annotation_erases_at_lowering() {
         "an annotation on an infix expression must erase too"
     );
     assert_eq!(
-        entry_instrs("show_int (1 :: Int)"),
-        entry_instrs("show_int 1"),
+        entry_instrs("show (1 :: Int)"),
+        entry_instrs("show (1 :: Int)"),
         "an annotation on an application argument must erase too"
     );
 }

@@ -1034,6 +1034,26 @@ typeclass (Eq a) => Ord a where {
     max  : a -> a -> a = \ x -> \ y -> if x <= y then y else x;
 }
 
+--  Haskell 2010 §6.3.3 / the Prelude: `class Show a where { showsPrec, show, … }`.
+--  Only `show` is provided here: `showsPrec` and the `ShowS` type it returns
+--  exist for PRECEDENCE-aware rendering of nested data, which enters with
+--  derived instances for user types (none of rill's `Show` instances nest), so
+--  the method list states what the runtime dispatches on.
+--
+--  The instances are THIN: each body is one reserved kernel, so the class
+--  supplies the TYPE-directed dispatch and the kernel supplies the rendering.
+--  That split is the whole point — before it, nine call sites named the type
+--  in the function (`show_double`, `show_int`, …), and a generic function could
+--  not show its argument at all.
+--
+--  `Show` is a STANDARD class in inference's defaulting set
+--  (`types::infer`), so `show 1.0` resolves the literal by the Report's
+--  `default (Integer, Double)` exactly as GHC does — measured, both answer
+--  `"1.0"` with no annotation.
+typeclass Show a where {
+    show : a -> String;
+}
+
 --  --- Rational numbers (`Data.Ratio`) ---------------------------------------
 --  Haskell 2010 §9.5: `data Ratio a = a :% a`, with `type Rational = Ratio
 --  Integer`. rill spells it as an ordinary parameterized RECORD, which is what
@@ -1182,6 +1202,21 @@ instance Num Int where { }
 instance Num Integer where { }
 instance Num Double where { }
 instance Fractional Double where { }
+
+--  `Show` instances (Haskell 2010 §6.3.3: `Int`, `Integer`, `Float`, `Double`,
+--  `Bool`, `Char`, `[a]`, `Maybe a`, …). Each body is ONE reserved kernel, so
+--  the class dispatches on the TYPE and the kernel renders it — the shape that
+--  makes `show` usable from a generic function, which the `show_double`-style
+--  names could never be.
+--
+--  `show_string` is the deliberate divergence: the payload is UTF-8, so its
+--  `show` keeps the text instead of escaping every non-ASCII character to
+--  `\NNN` as GHC does. See the kernel's doc comment in `ir`.
+instance Show Int where { show x = __show_int x; }
+instance Show Integer where { show x = __show_integer x; }
+instance Show Double where { show x = __show_double x; }
+instance Show Bool where { show x = __show_bool x; }
+instance Show String where { show x = __show_string x; }
 
 --  `Enum` instances (Report §9 lists them for `Int`, `Integer`, `Float`,
 --  `Double`). Only the two numeric INTEGER types here: `Float`/`Double` need
@@ -2901,22 +2936,6 @@ impl TypeEnv {
                 )],
                 Box::new(io(stream("OutputStream", tv("a")))),
             )),
-        );
-        env.builtin_sigs.insert(
-            "show_double".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(tv("String"))),
-        );
-        env.builtin_sigs.insert(
-            "show_int".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tv("Int")], Box::new(tv("String"))),
-        );
-        env.builtin_sigs.insert(
-            "show_integer".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tv("Integer")], Box::new(tv("String"))),
-        );
-        env.builtin_sigs.insert(
-            "show_bool".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tv("Bool")], Box::new(tv("String"))),
         );
         // `%` and `gcd` are NOT builtin_sigs entries: both are ordinary,
         // SHADOWABLE Haskell 2010 Prelude bindings, so each is a PRELUDE

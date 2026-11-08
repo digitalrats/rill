@@ -38,12 +38,12 @@ fn a_signed_nullary_binding_stays_polymorphic() {
     // GHC: `h :: forall b. Num b => b`, and BOTH instantiations work in ONE
     // program. Defaulting `h` to `Integer` would reject the second.
     assert_eq!(
-        run("h :: Num b => b;\nh = 1;\nmain = do { write (Just (show_integer (h :: Integer))) stdout; write (Just (show_double (h :: Double))) stdout; return () };"),
+        run("h :: Num b => b;\nh = 1;\nmain = do { write (Just (show (h :: Integer))) stdout; write (Just (show (h :: Double))) stdout; return () };"),
         "11.0"
     );
     // The same with an EXPLICIT `forall`: the binder spelling must not matter.
     assert_eq!(
-        run("h :: forall b. Num b => b;\nh = 1;\nmain = do { write (Just (show_double (h :: Double))) stdout; return () };"),
+        run("h :: forall b. Num b => b;\nh = 1;\nmain = do { write (Just (show (h :: Double))) stdout; return () };"),
         "1.0"
     );
 }
@@ -52,7 +52,7 @@ fn a_signed_nullary_binding_stays_polymorphic() {
 fn a_signed_function_stays_polymorphic() {
     // GHC: `f :: forall b. Num b => b -> b`; applied at two types.
     assert_eq!(
-        run("f :: Num b => b -> b;\nf x = x;\nmain = do { write (Just (show_integer (f 1))) stdout; write (Just (show_double (f 1.5))) stdout; return () };"),
+        run("f :: Num b => b -> b;\nf x = x;\nmain = do { write (Just (show ((f 1) :: Integer))) stdout; write (Just (show ((f 1.5) :: Double))) stdout; return () };"),
         "11.5"
     );
 }
@@ -62,7 +62,7 @@ fn the_restriction_still_applies_to_an_UNSIGNED_binding() {
     // GHC: `bare :: Integer` — no signature, so the constrained variable is NOT
     // generalised and stage 3's default decides it.
     assert_eq!(
-        run("bare = 1;\nmain = do { write (Just (show_integer (bare + 1))) stdout; return () };"),
+        run("bare = 1;\nmain = do { write (Just (show ((bare + 1) :: Integer))) stdout; return () };"),
         "2"
     );
     // ONE shared variable, and `Fractional` from the literal rules `Integer`
@@ -70,7 +70,7 @@ fn the_restriction_still_applies_to_an_UNSIGNED_binding() {
     // and answers `2.5`: this is not a widening, it is the restriction keeping
     // one variable the whole group agrees on.
     assert_eq!(
-        run("bare = 1;\nmain = do { write (Just (show_double (bare + 1.5))) stdout; return () };"),
+        run("bare = 1;\nmain = do { write (Just (show ((bare + 1.5) :: Double))) stdout; return () };"),
         "2.5"
     );
 }
@@ -80,7 +80,7 @@ fn a_monomorphic_signature_stays_monomorphic() {
     // GHC: `h :: Double`. The signature is not a licence to generalise: it
     // fixes the type, and the literal takes it through `fromInteger`.
     assert_eq!(
-        run("h :: Double;\nh = 1;\nmain = do { write (Just (show_double h)) stdout; return () };"),
+        run("h :: Double;\nh = 1;\nmain = do { write (Just (show (h :: Double))) stdout; return () };"),
         "1.0"
     );
 }
@@ -119,8 +119,8 @@ fn a_lambda_bound_binding_is_a_pattern_binding_and_stays_monomorphic() {
     // So ONE shared type variable, decided by the first use. The program is
     // rejected at compile time, never at run time.
     let both = "double = \\x -> x * 2.0;\n\
-                main = do { write (Just (show_double (double (1.5 :: Double)))) stdout; \
-                            write (Just (show_int (double (1 :: Integer)))) stdout; return () };";
+                main = do { write (Just (show (double (1.5 :: Double)))) stdout; \
+                            write (Just (show (double (1 :: Integer)))) stdout; return () };";
     assert!(
         compile_error(both).is_some(),
         "a pattern-bound `double = \\x -> x * 2.0` is monomorphic: two incompatible \
@@ -129,7 +129,7 @@ fn a_lambda_bound_binding_is_a_pattern_binding_and_stays_monomorphic() {
     // The same binding at ONE type is fine.
     assert_eq!(
         run("double = \\x -> x * 2.0;\n\
-             main = do { write (Just (show_double (double 1.5))) stdout; return () };"),
+             main = do { write (Just (show ((double 1.5) :: Double))) stdout; return () };"),
         "3.0"
     );
 }

@@ -1647,9 +1647,47 @@ impl<'a> Lowerer<'a> {
         Ok((dst, ValueTy::Int))
     }
 
+    /// Lower a `Show` rendering kernel (`__show_double`, `__show_int`,
+    /// `__show_integer`, `__show_bool`, `__show_string`).
+    ///
+    /// The operand type is FIXED by the kernel, so there is no class variable
+    /// and no instance to select: the PRELUDE's instance body states which
+    /// rendering it needs, and the class supplied the dispatch that got here.
+    fn lower_show_kernel(
+        &mut self,
+        kernel: crate::ast::Kernel,
+        call_args: &[Expr],
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let name = kernel.spelling();
+        if call_args.len() != 1 {
+            return Err(CompileError::Type {
+                msg: format!("`{name}` expects 1 argument, got {}", call_args.len()),
+                span,
+            });
+        }
+        let (operand_ty, op) = match kernel {
+            crate::ast::Kernel::ShowDouble => (ValueTy::Double, ValueBuiltinOp::ShowDouble),
+            crate::ast::Kernel::ShowInt => (ValueTy::Int, ValueBuiltinOp::ShowInt),
+            crate::ast::Kernel::ShowInteger => (
+                ValueTy::Con("Integer".into(), vec![]),
+                ValueBuiltinOp::ShowInteger,
+            ),
+            crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(), ValueBuiltinOp::ShowBool),
+            _ => (ValueTy::String, ValueBuiltinOp::ShowString),
+        };
+        let (src, _) = self.lower_value_expected(&call_args[0], Some(&operand_ty))?;
+        let dst = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueCallBuiltin {
+            dst,
+            op,
+            args: vec![src],
+        });
+        Ok((dst, ValueTy::String))
+    }
+
     /// Lower a primitive box/unbox conversion (`__unbox_int`, `__box_int`,
     /// `__unbox_double`, `__box_double`).
-    ///
     /// The runtime representation is shared (`Int#` and `Int` are one machine
     /// word, as in GHC), so the instruction is a move and the result type is the
     /// conversion's target. There is no class variable: the signature is exactly
@@ -2549,6 +2587,13 @@ impl<'a> Lowerer<'a> {
                 crate::ast::Kernel::IntegerToBytes | crate::ast::Kernel::IntegerFromBytes => {
                     self.lower_byte_container(*kernel, call_args, *span)
                 }
+                crate::ast::Kernel::ShowDouble
+                | crate::ast::Kernel::ShowInt
+                | crate::ast::Kernel::ShowInteger
+                | crate::ast::Kernel::ShowBool
+                | crate::ast::Kernel::ShowString => {
+                    self.lower_show_kernel(*kernel, call_args, *span)
+                }
             },
             Expr::Apply {
                 callee: callee_expr,
@@ -2630,6 +2675,13 @@ impl<'a> Lowerer<'a> {
                         crate::ast::Kernel::IntegerToBytes
                         | crate::ast::Kernel::IntegerFromBytes => {
                             self.lower_byte_container(kernel, call_args, *span)
+                        }
+                        crate::ast::Kernel::ShowDouble
+                        | crate::ast::Kernel::ShowInt
+                        | crate::ast::Kernel::ShowInteger
+                        | crate::ast::Kernel::ShowBool
+                        | crate::ast::Kernel::ShowString => {
+                            self.lower_show_kernel(kernel, call_args, *span)
                         }
                     };
                 }
@@ -3852,14 +3904,35 @@ impl<'a> Lowerer<'a> {
                                     span: *span,
                                 });
                             };
-                            let (arg_reg, arg_vty) = self.lower_value(&call_args[selector_idx])?;
                             // The instance the type checker selected at this call
                             // site, when it recorded one. It is authoritative:
                             // lowering's own static types are coarser than
                             // inference's substitution, and re-deriving the
                             // instance from them would reject a program that
                             // already type-checked.
+                            //
+                            // Read BEFORE the selector lowers: the recorded type
+                            // is the expected type of the selector argument, and
+                            // that is what lets a class-CONSTRAINED operand
+                            // (`show (g :: Int)` where `g :: Num b => b`) solve
+                            // its own class variable. Lowering the selector first
+                            // handed it no expectation, so the operand's class
+                            // variable stayed unsolved and the reference was
+                            // rejected with "cannot use class-constrained
+                            // definition" — measured, and GHC 9.10.3 accepts the
+                            // same program.
                             let dispatch = self.recorded_selection(*span, &class_name);
+                            let selector_expected: Option<ValueTy> =
+                                dispatch.as_ref().map(|(key, subst)| match subst {
+                                    crate::types::infer::ClassVarSubst::Ty(t) => t.clone(),
+                                    _ => self.env.vty_of_name(key).unwrap_or(ValueTy::Double),
+                                });
+                            let (arg_reg, arg_vty) = match selector_expected.as_ref() {
+                                Some(exp) => {
+                                    self.lower_value_expected(&call_args[selector_idx], Some(exp))?
+                                }
+                                None => self.lower_value(&call_args[selector_idx])?,
+                            };
                             let dispatch = match dispatch {
                                 Some(d) => Some(d),
                                 None => {
@@ -5065,10 +5138,6 @@ impl<'a> Lowerer<'a> {
             "concat_map",
             "append_list",
             "concat_string",
-            "show_double",
-            "show_int",
-            "show_integer",
-            "show_bool",
             "not",
             "and",
             "or",
@@ -5144,10 +5213,6 @@ impl<'a> Lowerer<'a> {
             ("concat_map", 2) => ConcatMap,
             ("append_list", 2) => AppendList,
             ("concat_string", 2) => ConcatString,
-            ("show_double", 1) => ShowDouble,
-            ("show_int", 1) => ShowInt,
-            ("show_integer", 1) => ShowInteger,
-            ("show_bool", 1) => ShowBool,
             // Immutable array storage (flat, type-agnostic). The arity is part
             // of the key: `arrayUpdate`'s assoc list is a distinct operand from
             // `arrayAccum`'s accumulator closure, so each name has exactly one
@@ -5283,10 +5348,6 @@ impl<'a> Lowerer<'a> {
                 }),
             },
             "concat_string" => Ok(ValueTy::String),
-            "show_double" => Ok(ValueTy::String),
-            "show_int" => Ok(ValueTy::String),
-            "show_integer" => Ok(ValueTy::String),
-            "show_bool" => Ok(ValueTy::String),
             "list" => Ok(ValueTy::Con("List".into(), vec![ValueTy::Double])),
             "insert" => match args.len() {
                 3 => {

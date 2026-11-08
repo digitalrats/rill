@@ -62,11 +62,11 @@ fn the_type_keeps_its_registry_key_so_instances_still_apply() {
     // `value_type_key(Con("Integer", []))` must still be `"Integer"`: otherwise
     // every `instance … Integer` in the prelude silently stops matching.
     assert_eq!(
-        run("main = do { write (Just (show_integer ((1 :: Integer) + (2 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show ((1 :: Integer) + (2 :: Integer)))) stdout; return () };"),
         "3"
     );
     assert_eq!(
-        run("r :: Ratio Integer;\nr = (1 :: Integer) % 2;\nmain = do { write (Just (show_integer (numerator r))) stdout; return () };"),
+        run("r :: Ratio Integer;\nr = (1 :: Integer) % 2;\nmain = do { write (Just (show ((numerator r) :: Integer))) stdout; return () };"),
         "1"
     );
 }
@@ -75,7 +75,7 @@ fn the_type_keeps_its_registry_key_so_instances_still_apply() {
 fn the_constructor_is_chosen_by_value_at_runtime() {
     // Same boundary as step 1's `integerTag`, now observable through the VALUE:
     // 2^63-1 fits a machine word (IS), 2^63 does not (IP), -2^63 does (IS).
-    let tag = "f :: Integer -> Int;\nf x = case x of { IS _ -> 0; IP _ -> 1; IN _ -> 2 };\nmain = do { write (Just (show_int (f 9223372036854775807))) stdout; write (Just \",\") stdout; write (Just (show_int (f 9223372036854775808))) stdout; write (Just \",\") stdout; write (Just (show_int (f (-9223372036854775808)))) stdout; write (Just \",\") stdout; write (Just (show_int (f (-9223372036854775809)))) stdout; return () };";
+    let tag = "f :: Integer -> Int;\nf x = case x of { IS _ -> 0; IP _ -> 1; IN _ -> 2 };\nmain = do { write (Just (show ((f 9223372036854775807) :: Int))) stdout; write (Just \",\") stdout; write (Just (show ((f 9223372036854775808) :: Int))) stdout; write (Just \",\") stdout; write (Just (show ((f (-9223372036854775808)) :: Int))) stdout; write (Just \",\") stdout; write (Just (show ((f (-9223372036854775809)) :: Int))) stdout; return () };";
     assert_eq!(run(tag), "0,1,0,2");
 }
 
@@ -85,20 +85,20 @@ fn integers_order_by_value_not_by_constructor_tag() {
     // says `IN` > `IP`, i.e. `-2^63-1 > 2^63`, which is backwards. GHC answers
     // these by its hand-written `instance Ord Integer`.
     assert_eq!(
-        run("main = do { write (Just (show_bool ((-9223372036854775809) < (9223372036854775808 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show ((-9223372036854775809) < (9223372036854775808 :: Integer)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("main = do { write (Just (show_bool ((9223372036854775808 :: Integer) > (1 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show ((9223372036854775808 :: Integer) > (1 :: Integer)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("main = do { write (Just (show_bool ((-9223372036854775809) == (-9223372036854775809)))) stdout; return () };"),
+        run("main = do { write (Just (show ((-9223372036854775809) == (-9223372036854775809)))) stdout; return () };"),
         "True"
     );
     // The OD-62 lesson, at this type: a negated literal compared to a bound one.
     assert_eq!(
-        run("a :: Integer;\na = 0 - 100;\nmain = do { write (Just (show_bool (a == (-100)))) stdout; return () };"),
+        run("a :: Integer;\na = 0 - 100;\nmain = do { write (Just (show (a == (-100)))) stdout; return () };"),
         "True"
     );
 }
@@ -108,11 +108,11 @@ fn a_thirty_digit_value_survives_the_round_trip_through_its_representation() {
     // A decode that truncated to `i64` (or an encode that kept only the low
     // word) shows up as a wrong VALUE here, not as a wrong tag.
     assert_eq!(
-        run("main = do { write (Just (show_integer (123456789012345678901234567890 + (0 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show (123456789012345678901234567890 + (0 :: Integer)))) stdout; return () };"),
         "123456789012345678901234567890"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (gcd (123456789012345678901234567890 :: Integer) (98765432109876543210987654321 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show (gcd (123456789012345678901234567890 :: Integer) (98765432109876543210987654321 :: Integer)))) stdout; return () };"),
         "900000000090000000009"
     );
 }
@@ -129,7 +129,7 @@ fn an_integer_literal_reaches_the_ir_as_a_constructor_application() {
     // `42` is `fromInteger (IS 42#)`: the ARGUMENT is a constructor application,
     // so the IR must contain the sum and must NOT contain the old
     // exact-`BigInt` literal instruction.
-    let small = ir_text("", "show_integer 42");
+    let small = ir_text("", "show (42 :: Integer)");
     assert!(
         small.contains("ValueConstructSum"),
         "`42` must be a constructor application"
@@ -139,7 +139,7 @@ fn an_integer_literal_reaches_the_ir_as_a_constructor_application() {
         "the literal instruction must be gone"
     );
     // A value that does not fit `IS` uses `IP`'s byte payload instead.
-    let big = ir_text("", "show_integer 9223372036854775808");
+    let big = ir_text("", "show (9223372036854775808 :: Integer)");
     assert!(big.contains("ValueConstructSum"), "`2^63` must be `IP`");
     assert!(
         big.contains("ValueConstBytes"),
@@ -147,7 +147,7 @@ fn an_integer_literal_reaches_the_ir_as_a_constructor_application() {
     );
     assert!(!big.contains("ValueConstInteger"));
     // And the negative side uses `IN`.
-    let neg = ir_text("", "show_integer (-9223372036854775809)");
+    let neg = ir_text("", "show ((-9223372036854775809) :: Integer)");
     assert!(neg.contains("ValueConstructSum") && neg.contains("ValueConstBytes"));
     assert!(!neg.contains("ValueConstInteger"));
 }
@@ -166,11 +166,11 @@ fn from_integer_is_the_identity_at_integer() {
     // §6.4.1: the argument is already an `Integer`, so the instance cannot
     // convert it — `fromInteger (n :: Integer)` must BE `n`, at every width.
     assert_eq!(
-        run("main = do { write (Just (show_integer (fromInteger (123456789012345678901234567890 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show ((fromInteger (123456789012345678901234567890 :: Integer)) :: Integer))) stdout; return () };"),
         "123456789012345678901234567890"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (fromInteger (-9223372036854775809 :: Integer)))) stdout; return () };"),
+        run("main = do { write (Just (show ((fromInteger (-9223372036854775809 :: Integer)) :: Integer))) stdout; return () };"),
         "-9223372036854775809"
     );
 }
@@ -180,13 +180,13 @@ fn the_transformer_reaches_every_num_instance_through_its_own_body() {
     let g = "g :: Num a => a;\ng = fromInteger (5 :: Integer);\n";
     assert_eq!(
         run(&format!(
-            "{g}main = do {{ write (Just (show_int (g :: Int))) stdout; return () }};"
+            "{g}main = do {{ write (Just (show (g :: Int))) stdout; return () }};"
         )),
         "5"
     );
     assert_eq!(
         run(&format!(
-            "{g}main = do {{ write (Just (show_double (g :: Double))) stdout; return () }};"
+            "{g}main = do {{ write (Just (show (g :: Double))) stdout; return () }};"
         )),
         "5.0"
     );
@@ -194,7 +194,7 @@ fn the_transformer_reaches_every_num_instance_through_its_own_body() {
     // equation. Measured on the step-2 tree this is REJECTED with
     // `no instance of Num for Ratio Integer (constraint of g)`.
     assert_eq!(
-        run(&format!("{g}main = do {{ write (Just (show_integer (numerator (g :: Ratio Integer)))) stdout; return () }};")),
+        run(&format!("{g}main = do {{ write (Just (show ((numerator (g :: Ratio Integer)) :: Integer))) stdout; return () }};")),
         "5"
     );
 }
@@ -203,9 +203,10 @@ fn the_transformer_reaches_every_num_instance_through_its_own_body() {
 fn a_transformer_argument_of_the_wrong_type_is_a_type_error() {
     // Measured: this COMPILES today and faults at run time with
     // "`fromInteger` needs an integer operand". GHC rejects it.
-    let err =
-        check("main = do { write (Just (show_integer (fromInteger 1.5))) stdout; return () };")
-            .unwrap_err();
+    let err = check(
+        "main = do { write (Just (show ((fromInteger 1.5) :: Integer))) stdout; return () };",
+    )
+    .unwrap_err();
     assert!(
         err.contains("Integer") || err.contains("Fractional") || err.contains("unify"),
         "a `Double` argument must be rejected at compile time: {err}"
@@ -218,14 +219,18 @@ fn no_literal_instruction_survives_in_the_ir() {
     // primitive constant, never its own instruction. These four programs cover
     // both numeric kinds at both target shapes.
     let cases = [
-        ("a small integer", "", "show_integer 42"),
-        ("a large integer", "", "show_integer 9223372036854775808"),
+        ("a small integer", "", "show (42 :: Integer)"),
+        (
+            "a large integer",
+            "",
+            "show (9223372036854775808 :: Integer)",
+        ),
         (
             "a negative integer",
             "",
-            "show_integer (-9223372036854775809)",
+            "show ((-9223372036854775809) :: Integer)",
         ),
-        ("a double", "", "show_double 3.14"),
+        ("a double", "", "show (3.14 :: Double)"),
         ("a ratio", "r :: Ratio Integer;\nr = 0.1;", "numerator r"),
     ];
     for (what, decls, entry) in cases {

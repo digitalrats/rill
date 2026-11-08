@@ -67,7 +67,7 @@ fn a_layout_do_statement_may_span_lines() {
 fn the_multi_line_form_evaluates_correctly() {
     assert_eq!(
         runs(
-            "main = do { v <- atomically (orElse\n  (return 3.0)\n  (return 7.0)); write (Just (show_double v)) stdout; return () };"
+            "main = do { v <- atomically (orElse\n  (return 3.0)\n  (return 7.0)); write (Just (show (v :: Double))) stdout; return () };"
         ),
         vec!["3.0".to_string()],
         "line breaks must not change which branch wins"

@@ -62,8 +62,10 @@ fn the_wildcard_is_not_a_value() {
     // `_` binds nothing, so using it as a value must be rejected — otherwise
     // the "binds nothing" rule would quietly become "binds something unnamed".
     assert!(
-        run(r#"main = do { _ <- return (); write (Just (show_double _)) stdout; return () };"#)
-            .is_err(),
+        run(
+            r#"main = do { _ <- return (); write (Just (show (_ :: Double))) stdout; return () };"#
+        )
+        .is_err(),
         "`_` is a reserved identifier and must not be readable as a value"
     );
 }

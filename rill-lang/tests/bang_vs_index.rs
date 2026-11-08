@@ -57,7 +57,7 @@ fn bang_is_the_array_accessor() {
     assert_eq!(
         run(
             "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
-             main = do { write (Just (show_double (a ! 1))) stdout; return () };"
+             main = do { write (Just (show ((a ! 1) :: Double))) stdout; return () };"
         ),
         "20.0"
     );
@@ -68,11 +68,11 @@ fn index_is_the_offset_method() {
     // GHC: `index (0,2) 1` is 1 and `index (5,9) 7` is 2 — OFFSETS, so the
     // second proves it is not an element lookup.
     assert_eq!(
-        run("main = do { write (Just (show_int (index (Pair { first: 0, second: 2 }) 1))) stdout; return () };"),
+        run("main = do { write (Just (show ((index (Pair { first: 0, second: 2 }) 1) :: Int))) stdout; return () };"),
         "1"
     );
     assert_eq!(
-        run("main = do { write (Just (show_int (index (Pair { first: 5, second: 9 }) 7))) stdout; return () };"),
+        run("main = do { write (Just (show ((index (Pair { first: 5, second: 9 }) 7) :: Int))) stdout; return () };"),
         "2"
     );
 }
@@ -84,7 +84,7 @@ fn a_literal_index_does_not_collapse_the_array_parameters() {
     // that exposed it — the element is a Double and the index a `Pair Int Int`.
     assert_eq!(
         run("a = listArray (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 1 } }) [1.0, 2.0, 3.0, 4.0];\n\
-             main = do { write (Just (show_double (a ! Pair { first: 1, second: 0 }))) stdout; return () };"),
+             main = do { write (Just (show ((a ! Pair { first: 1, second: 0 }) :: Double))) stdout; return () };"),
         "3.0"
     );
 }
@@ -111,9 +111,9 @@ fn prefix_bang_is_the_same_function_as_infix_bang() {
     // System FC: `a ! i` IS `(!) a i` — no operator node.
     for src in [
         "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
-         main = do { write (Just (show_double (a ! 1))) stdout; return () };",
+         main = do { write (Just (show ((a ! 1) :: Double))) stdout; return () };",
         "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
-         main = do { write (Just (show_double ((!) a 1))) stdout; return () };",
+         main = do { write (Just (show (((!) a 1) :: Double))) stdout; return () };",
     ] {
         assert_eq!(run(src), "20.0", "source:\n{src}");
     }
@@ -126,7 +126,7 @@ fn a_bang_section_reads_the_same_cell() {
         run(
             "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
              at1 = (! 1);\n\
-             main = do { write (Just (show_double (at1 a))) stdout; return () };"
+             main = do { write (Just (show ((at1 a) :: Double))) stdout; return () };"
         ),
         "20.0"
     );
@@ -142,7 +142,7 @@ fn a_self_solving_constrained_definition_is_usable_as_a_value() {
     // variable; taking a reference to it needs no call site. GHC: legal
     // Haskell 2010, and `length (snd (g 1.0 [2.0, 3.0]))` is `2`.
     assert_eq!(
-        run("mk p xs = Pair { first: p, second: elems (listArray (Pair { first: 0, second: 1 }) xs) };\ng = mk;\nmain = do { write (Just (show_int (length ((g 1.0 [2.0, 3.0]).second)))) stdout; return () };"),
+        run("mk p xs = Pair { first: p, second: elems (listArray (Pair { first: 0, second: 1 }) xs) };\ng = mk;\nmain = do { write (Just (show ((length ((g 1.0 [2.0, 3.0]).second)) :: Int))) stdout; return () };"),
         "2"
     );
 }
@@ -156,7 +156,7 @@ fn an_accessor_still_needs_its_call_site() {
     // refused. The expectation below was flipped from a rejection to the value
     // GHC produces.
     assert_eq!(
-        run("at a i = a ! i;\ng = at;\nmain = do { write (Just (show_double (g (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1))) stdout; return () };"),
+        run("at a i = a ! i;\ng = at;\nmain = do { write (Just (show ((g (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1) :: Double))) stdout; return () };"),
         "2.0"
     );
 }

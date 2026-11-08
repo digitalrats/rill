@@ -45,12 +45,12 @@ fn a_constructor_is_usable_as_a_value() {
     // the list LENGTH, so a broken `Just` (a nullary constructor, or an arity
     // error) cannot satisfy it.
     assert_eq!(
-        run("main = do { write (Just (show_int (length (map Just [1, 2, 3])))) stdout; return () };"),
+        run("main = do { write (Just (show ((length (map Just [1, 2, 3])) :: Int))) stdout; return () };"),
         "3"
     );
     // The same constructor bound to a name is the same curried value.
     assert_eq!(
-        run("g = Just;\nmain = do { write (Just (show_int (length (map g [1, 2, 3])))) stdout; return () };"),
+        run("g = Just;\nmain = do { write (Just (show ((length (map g [1, 2, 3])) :: Int))) stdout; return () };"),
         "3"
     );
 }
@@ -60,7 +60,7 @@ fn a_nullary_constructor_is_usable_as_a_value() {
     // GHC: `Nothing` is a value of `Maybe a`, not a function.
     assert_eq!(
         run(
-            "xs = [Nothing];\nmain = do { write (Just (show_int (length xs))) stdout; return () };"
+            "xs = [Nothing];\nmain = do { write (Just (show ((length xs) :: Int))) stdout; return () };"
         ),
         "1"
     );
@@ -73,7 +73,7 @@ fn a_user_sum_constructor_is_usable_as_a_value() {
     assert_eq!(
         run("data Opt a = Some a | None;\n\
              f = Some;\n\
-             main = do { write (Just (show_int (length (map f [1.0, 2.0])))) stdout; return () };"),
+             main = do { write (Just (show ((length (map f [1.0, 2.0])) :: Int))) stdout; return () };"),
         "2"
     );
 }
@@ -121,14 +121,14 @@ fn a_partially_applied_constructor_lowers() {
     assert_eq!(
         run("data Three = M3 Double Double;\n\
              f = M3 1.0;\n\
-             main = do { write (Just (show_int (length [f 2.5]))) stdout; return () };"),
+             main = do { write (Just (show ((length [f 2.5]) :: Int))) stdout; return () };"),
         "1"
     );
     // The same for a constructor whose payload carries a type parameter, used
     // as a higher-order argument.
     assert_eq!(
         run("data Opt a = Mk Double a;\n\
-             main = do { write (Just (show_int (length (map (Mk 1.0) [2.0, 3.0])))) stdout; return () };"),
+             main = do { write (Just (show ((length (map (Mk 1.0) [2.0, 3.0])) :: Int))) stdout; return () };"),
         "2"
     );
     // Over-application is still the arity error GHC reports.
@@ -149,7 +149,7 @@ fn a_free_payload_type_variable_does_not_alias() {
         run("data T = C a;\n\
              x = C 1.0;\n\
              y = C \"s\";\n\
-             main = do { write (Just (show_int (length [x, y]))) stdout; return () };"),
+             main = do { write (Just (show ((length [x, y]) :: Int))) stdout; return () };"),
         "2"
     );
 }

@@ -50,13 +50,13 @@ fn a_pattern_binding_is_settled_by_a_later_group() {
     // GHC: `bare :: Double` — the use in ANOTHER top-level binding unifies the
     // shared variable, so defaulting never gets to choose `Integer`.
     assert_eq!(
-        run("bare = 1;\nmain = do { write (Just (show_double (bare + 1.5))) stdout; return () };"),
+        run("bare = 1;\nmain = do { write (Just (show ((bare + 1.5) :: Double))) stdout; return () };"),
         "2.5"
     );
     // With no such use the same binding IS ambiguous and takes the default:
     // GHC 9.10.3 measures `bare :: Integer` there.
     assert_eq!(
-        run("bare = 1;\nmain = do { write (Just (show_integer (bare + 1))) stdout; return () };"),
+        run("bare = 1;\nmain = do { write (Just (show ((bare + 1) :: Integer))) stdout; return () };"),
         "2"
     );
 }
@@ -66,7 +66,7 @@ fn a_later_group_settles_a_shared_variable_through_a_third_binding() {
     // GHC: `x :: Int` — the use `x + y` with `y :: Int` unifies the shared
     // variable, so the unconstrained `3` becomes `Int` with no defaulting.
     assert_eq!(
-        run("x = 3;\ny :: Int;\ny = 4;\nmain = do { write (Just (show_int (x + y))) stdout; return () };"),
+        run("x = 3;\ny :: Int;\ny = 4;\nmain = do { write (Just (show ((x + y) :: Int))) stdout; return () };"),
         "7",
         "`x` must settle at `Int` through `x + y`, giving 3 + 4"
     );
@@ -80,7 +80,7 @@ fn a_later_group_settles_a_shared_variable_through_a_third_binding() {
 fn a_signed_polymorphic_binding_serves_every_projection() {
     // GHC: `h :: forall b. Num b => b`, and BOTH uses compile in one module.
     assert_eq!(
-        run("h :: Num b => b;\nh = 1;\nmain = do { write (Just (show_integer (h :: Integer))) stdout; write (Just (show_double (h :: Double))) stdout; return () };"),
+        run("h :: Num b => b;\nh = 1;\nmain = do { write (Just (show (h :: Integer))) stdout; write (Just (show (h :: Double))) stdout; return () };"),
         "11.0"
     );
 }
@@ -117,7 +117,7 @@ fn a_class_demand_survives_a_let_group() {
         ),
         (
             "let group with a monomorphic signature",
-            "main = do { write (Just (show_int (let g :: Int -> Int; g y = y in g 1.5))) stdout; return () };",
+            "main = do { write (Just (show (let g :: Int -> Int; g y = y in g 1.5))) stdout; return () };",
         ),
     ] {
         let e = err(src);
@@ -133,11 +133,11 @@ fn a_class_demand_survives_a_let_group() {
     for (why, src) in [
         (
             "an `Int` argument in the same let",
-            "main = do { write (Just (show_int (let g :: Int -> Int; g y = y in g 1))) stdout; return () };",
+            "main = do { write (Just (show (let g :: Int -> Int; g y = y in g 1))) stdout; return () };",
         ),
         (
             "a generalised let-bound helper stays polymorphic",
-            "main = do { write (Just (show_double (let g y = y in g 1.5))) stdout; return () };",
+            "main = do { write (Just (show ((let g y = y in g 1.5) :: Double))) stdout; return () };",
         ),
     ] {
         assert!(
@@ -174,7 +174,7 @@ fn a_user_chain_checks_the_argument_typethat_a_do_block_must_too() {
 fn mutual_recursion_shares_one_group() {
     // GHC: one group, both bindings typed, `even2 4` is `True`.
     assert_eq!(
-        run("{-# MODE complete #-}\neven2 x = if x == 0 then True else odd2 (x - 1);\nodd2 x = if x == 0 then False else even2 (x - 1);\nmain = do { write (Just (show_bool (even2 4))) stdout; return () };"),
+        run("{-# MODE complete #-}\neven2 x = if x == 0 then True else odd2 (x - 1);\nodd2 x = if x == 0 then False else even2 (x - 1);\nmain = do { write (Just (show (even2 4))) stdout; return () };"),
         "True"
     );
 }

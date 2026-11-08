@@ -45,11 +45,15 @@ fn a_sibling_argument_collects_the_constraints_on_one_variable() {
     // `Double` and answers `3.5`. See `docs/superpowers/DOCS-GAPS.md` OD-33.
     // FLIP AT TASK 10b: these two must become compile errors.
     assert_eq!(
-        run("main = do { write (Just (show_double (mappend mempty 3.5))) stdout; return () };"),
+        run(
+            "main = do { write (Just (show ((mappend mempty 3.5) :: Double))) stdout; return () };"
+        ),
         "3.5"
     );
     assert_eq!(
-        run("main = do { write (Just (show_double (mappend 3.5 mempty))) stdout; return () };"),
+        run(
+            "main = do { write (Just (show ((mappend 3.5 mempty) :: Double))) stdout; return () };"
+        ),
         "3.5"
     );
 }
@@ -60,7 +64,7 @@ fn a_collapsed_list_operand_STILL_resolves() {
     // literal fixes the element type, so `Monoid (List a)` is selected with no
     // ambiguity. GHC accepts this program.
     assert_eq!(
-        run("main = do { write (Just (show_int (length (mappend mempty [1.0, 2.0])))) stdout; return () };"),
+        run("main = do { write (Just (show ((length (mappend mempty [1.0, 2.0])) :: Int))) stdout; return () };"),
         "2"
     );
 }
@@ -72,12 +76,12 @@ fn a_later_operand_solves_a_polymorphic_result() {
     // with a floating one`) is the failure this rules out: it is a wrong
     // ANSWER, not a diagnostic.
     assert_eq!(
-        run("g :: Num b => Int -> b;\ng x = 1;\nmain = do { write (Just (show_double (g 0 + 2.5))) stdout; return () };"),
+        run("g :: Num b => Int -> b;\ng x = 1;\nmain = do { write (Just (show ((g 0 + 2.5) :: Double))) stdout; return () };"),
         "3.5"
     );
     // And with the polymorphic call on the right.
     assert_eq!(
-        run("g :: Num b => Int -> b;\ng x = 1;\nmain = do { write (Just (show_double (2.5 + g 0))) stdout; return () };"),
+        run("g :: Num b => Int -> b;\ng x = 1;\nmain = do { write (Just (show ((2.5 + g 0) :: Double))) stdout; return () };"),
         "3.5"
     );
 }
@@ -92,7 +96,7 @@ fn collection_does_not_forget_the_other_operands_constraints() {
     );
     // A list: `mempty :: [a]` covers every element type, so no ambiguity.
     assert_eq!(
-        run("main = do { write (Just (show_int (length (mappend mempty [1.0, 2.0])))) stdout; return () };"),
+        run("main = do { write (Just (show ((length (mappend mempty [1.0, 2.0])) :: Int))) stdout; return () };"),
         "2"
     );
 }

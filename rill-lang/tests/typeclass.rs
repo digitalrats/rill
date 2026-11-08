@@ -337,7 +337,7 @@ fn an_applied_primitive_method_has_its_result_type() {
     // than counted as a demonstration of it.
     assert_eq!(
         run_out(
-            "x :: Double = (+) 1.0 2.0;\nmain = do { write (Just (show_double x)) stdout; return () };"
+            "x :: Double = (+) 1.0 2.0;\nmain = do { write (Just (show (x :: Double))) stdout; return () };"
         ),
         "3.0"
     );
@@ -958,7 +958,7 @@ fn a_method_binding_works_after_the_first_do_statement() {
     // binding is not a fragment capture, i.e. a single-expression use or the
     // first `do` statement.
     assert_eq!(
-        run_out("g = fmap (+ 1.0);\nmain = do { write (Just (show_int 0)) stdout; write (Just (show_int (length (g [1.0, 2.0])))) stdout; return () };"),
+        run_out("g = fmap (+ 1.0);\nmain = do { write (Just (show (0 :: Int))) stdout; write (Just (show ((length (g [1.0, 2.0])) :: Int))) stdout; return () };"),
         "02"
     );
 }
@@ -989,22 +989,22 @@ fn a_point_free_definition_is_its_remaining_function() {
     for (why, src, want) in [
         (
             "`n = negate` runs the method",
-            "n :: Num a => a -> a;\nn = negate;\nmain = do { write (Just (show_double (n 1.5))) stdout; return () };",
+            "n :: Num a => a -> a;\nn = negate;\nmain = do { write (Just (show ((n 1.5) :: Double))) stdout; return () };",
             "-1.5",
         ),
         (
             "`n = abs` runs the method",
-            "n :: Num a => a -> a;\nn = abs;\nmain = do { write (Just (show_double (n (-3.5)))) stdout; return () };",
+            "n :: Num a => a -> a;\nn = abs;\nmain = do { write (Just (show ((n (-3.5)) :: Double))) stdout; return () };",
             "3.5",
         ),
         (
             "`g = quot` at two arguments",
-            "g :: Integral a => a -> a -> a;\ng = quot;\nmain = do { write (Just (show_int (g (-7 :: Int) 2))) stdout; return () };",
+            "g :: Integral a => a -> a -> a;\ng = quot;\nmain = do { write (Just (show (g (-7 :: Int) 2))) stdout; return () };",
             "-3",
         ),
         (
             "`g = rem` at two arguments",
-            "g :: Integral a => a -> a -> a;\ng = rem;\nmain = do { write (Just (show_int (g (-7 :: Int) 2))) stdout; return () };",
+            "g :: Integral a => a -> a -> a;\ng = rem;\nmain = do { write (Just (show (g (-7 :: Int) 2))) stdout; return () };",
             "-1",
         ),
     ] {

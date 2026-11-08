@@ -5,7 +5,7 @@
 //! Expectations are GHC 9.10.3's, measured with `runghc` unless a comment says
 //! otherwise. The buffer half needs the foreign generator registry (a `Buffer`
 //! is produced by `sine`/`square`), so it uses [`common`]'s world helpers
-//! instead of the `ProgramRunner` stdout surface — `show_double` of a `Buffer`
+//! instead of the `ProgramRunner` stdout surface — `show` of a `Buffer`
 //! is a type error and always has been, so a buffer is asserted by copying the
 //! block out and comparing samples.
 
@@ -67,31 +67,19 @@ fn run_block_with(decls: &str, expr: &str) -> Vec<f32> {
 #[test]
 fn the_six_kernels_execute() {
     assert_eq!(
-        run(&shows("show_double", "negate 3.0")),
+        run(&shows("show", "negate 3.0")),
         "-3.0",
         "`negate` at Double"
     );
     assert_eq!(
-        run(&shows("show_int", "signum (0 - 3)")),
+        run(&shows("show", "signum (0 - 3)")),
         "-1",
         "`signum` at Int"
     );
-    assert_eq!(run(&shows("show_int", "abs (0 - 3)")), "3", "`abs` at Int");
-    assert_eq!(
-        run(&shows("show_int", "compare 1 2")),
-        "-1",
-        "`compare` is LT"
-    );
-    assert_eq!(
-        run(&shows("show_double", "recip 2.0")),
-        "0.5",
-        "`recip` at Double"
-    );
-    assert_eq!(
-        run(&shows("show_double", "negate 2.5")),
-        "-2.5",
-        "`negate 2.5`"
-    );
+    assert_eq!(run(&shows("show", "abs (0 - 3)")), "3", "`abs` at Int");
+    assert_eq!(run(&shows("show", "compare 1 2")), "-1", "`compare` is LT");
+    assert_eq!(run(&shows("show", "recip 2.0")), "0.5", "`recip` at Double");
+    assert_eq!(run(&shows("show", "negate 2.5")), "-2.5", "`negate 2.5`");
 }
 
 // ---------------------------------------------------------------------------
@@ -101,30 +89,27 @@ fn the_six_kernels_execute() {
 #[test]
 fn signum_is_minus_one_zero_or_one() {
     // GHC 9.10.3: `signum (-3) = -1`, `signum 0 = 0`, `signum 3 = 1`.
-    assert_eq!(run(&shows("show_int", "signum (0 - 3)")), "-1");
-    assert_eq!(run(&shows("show_int", "signum 0")), "0");
-    assert_eq!(run(&shows("show_int", "signum 3")), "1");
-    assert_eq!(run(&shows("show_double", "signum (0.0 - 2.5)")), "-1.0");
+    assert_eq!(run(&shows("show", "signum (0 - 3)")), "-1");
+    assert_eq!(run(&shows("show", "signum 0")), "0");
+    assert_eq!(run(&shows("show", "signum 3")), "1");
+    assert_eq!(run(&shows("show", "signum (0.0 - 2.5)")), "-1.0");
     // `signum 0.0` is `0.0` in GHC — NOT `1.0`, which is what Rust's
     // `f64::signum` answers. That is exactly the trap this assertion pins.
-    assert_eq!(run(&shows("show_double", "signum 0.0")), "0.0");
-    assert_eq!(run(&shows("show_double", "signum 3.0")), "1.0");
-    assert_eq!(
-        run(&shows("show_integer", "signum (0 - (3 :: Integer))")),
-        "-1"
-    );
-    assert_eq!(run(&shows("show_integer", "signum (3 :: Integer)")), "1");
-    assert_eq!(run(&shows("show_integer", "signum (0 :: Integer)")), "0");
+    assert_eq!(run(&shows("show", "signum 0.0")), "0.0");
+    assert_eq!(run(&shows("show", "signum 3.0")), "1.0");
+    assert_eq!(run(&shows("show", "signum (0 - (3 :: Integer))")), "-1");
+    assert_eq!(run(&shows("show", "signum (3 :: Integer)")), "1");
+    assert_eq!(run(&shows("show", "signum (0 :: Integer)")), "0");
 }
 
 #[test]
 fn abs_is_the_magnitude() {
-    assert_eq!(run(&shows("show_int", "abs (0 - 3)")), "3");
-    assert_eq!(run(&shows("show_int", "abs 3")), "3");
+    assert_eq!(run(&shows("show", "abs (0 - 3)")), "3");
+    assert_eq!(run(&shows("show", "abs 3")), "3");
     // GHC: `abs (-3.5) = 3.5`.
-    assert_eq!(run(&shows("show_double", "abs (0.0 - 3.5)")), "3.5");
-    assert_eq!(run(&shows("show_double", "abs 3.5")), "3.5");
-    assert_eq!(run(&shows("show_integer", "abs (0 - (3 :: Integer))")), "3");
+    assert_eq!(run(&shows("show", "abs (0.0 - 3.5)")), "3.5");
+    assert_eq!(run(&shows("show", "abs 3.5")), "3.5");
+    assert_eq!(run(&shows("show", "abs (0 - (3 :: Integer))")), "3");
 }
 
 #[test]
@@ -134,28 +119,28 @@ fn abs_and_signum_on_integer_stay_exact() {
     // something else entirely.
     assert_eq!(
         run(&shows(
-            "show_integer",
+            "show",
             "abs (0 - (10000000000000000000000000000 :: Integer))"
         )),
         "10000000000000000000000000000"
     );
     assert_eq!(
         run(&shows(
-            "show_integer",
+            "show",
             "signum (0 - (10000000000000000000000000000 :: Integer))"
         )),
         "-1"
     );
     assert_eq!(
         run(&shows(
-            "show_integer",
+            "show",
             "signum (10000000000000000000000000000 :: Integer)"
         )),
         "1"
     );
     assert_eq!(
         run(&shows(
-            "show_integer",
+            "show",
             "negate (10000000000000000000000000000 :: Integer)"
         )),
         "-10000000000000000000000000000"
@@ -168,13 +153,13 @@ fn abs_and_signum_on_integer_stay_exact() {
 
 #[test]
 fn compare_orders_every_numeric_leaf() {
-    assert_eq!(run(&shows("show_int", "compare 1 2")), "-1");
-    assert_eq!(run(&shows("show_int", "compare 2 2")), "0");
-    assert_eq!(run(&shows("show_int", "compare 2 1")), "1");
-    assert_eq!(run(&shows("show_int", "compare 1.0 2.0")), "-1");
+    assert_eq!(run(&shows("show", "compare 1 2")), "-1");
+    assert_eq!(run(&shows("show", "compare 2 2")), "0");
+    assert_eq!(run(&shows("show", "compare 2 1")), "1");
+    assert_eq!(run(&shows("show", "compare 1.0 2.0")), "-1");
     assert_eq!(
         run(&shows(
-            "show_int",
+            "show",
             "compare (1 :: Integer) (20000000000000000000000000000 :: Integer)"
         )),
         "-1"
@@ -187,19 +172,16 @@ fn compare_agrees_with_the_ordering_predicates() {
     // total order"). A separate `partial_cmp` would let `compare a b < 0`
     // disagree with `a < b` for NaN, so the two are asserted together.
     assert_eq!(
-        run("main = do { write (Just (show_bool ((compare 1.0 2.0 < 0) == (1.0 < 2.0)))) stdout; return () };"),
+        run("main = do { write (Just (show ((compare 1.0 2.0 < 0) == (1.0 < 2.0)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("main = do { write (Just (show_bool ((compare 2.0 2.0 == 0) == (2.0 == 2.0)))) stdout; return () };"),
+        run("main = do { write (Just (show ((compare 2.0 2.0 == 0) == (2.0 == 2.0)))) stdout; return () };"),
         "True"
     );
     // A NaN key is a genuine total order: NaN ≡ NaN, so `compare nan nan` is 0.
     let nan = "(0.0 / 0.0)";
-    assert_eq!(
-        run(&shows("show_int", &format!("compare {nan} {nan}"))),
-        "0"
-    );
+    assert_eq!(run(&shows("show", &format!("compare {nan} {nan}"))), "0");
 }
 
 // ---------------------------------------------------------------------------
@@ -212,19 +194,19 @@ fn from_integer_serves_integer_and_double_targets() {
     // kernel must work for the payload it is given, so this test pins the
     // EXISTING declaration and Task 7 re-pins it at `Integer -> a`.
     assert_eq!(
-        run("f :: Double -> Double;\nf x = x + fromInteger 1;\nmain = do { write (Just (show_double (f 5.0))) stdout; return () };"),
+        run("f :: Double -> Double;\nf x = x + fromInteger 1;\nmain = do { write (Just (show ((f 5.0) :: Double))) stdout; return () };"),
         "6.0"
     );
     // The three target tracks, each through the instance's own type.
-    assert_eq!(run(&shows("show_double", "fromInteger 3")), "3.0");
-    assert_eq!(run(&shows("show_integer", "fromInteger 3")), "3");
-    assert_eq!(run(&shows("show_int", "fromInteger 3")), "3");
+    assert_eq!(run(&shows("show", "(fromInteger 3) :: Double")), "3.0");
+    assert_eq!(run(&shows("show", "(fromInteger 3) :: Integer")), "3");
+    assert_eq!(run(&shows("show", "(fromInteger 3) :: Int")), "3");
     // A `Double` target is correctly ROUNDED, not truncated. GHC 9.10.3:
     // `fromInteger 9007199254740995 :: Double` prints `9.007199254740996e15`,
     // i.e. 2^53 + 4 — the value rounds UP. A truncating conversion (which
     // `num_bigint`'s own `to_f64` performs) would give 2^53 + 2 instead.
     assert_eq!(
-        run(&shows("show_double", "fromInteger 9007199254740995")),
+        run(&shows("show", "(fromInteger 9007199254740995) :: Double")),
         "9007199254740996.0"
     );
     // The value must FIT the current `Int` parameter, because the Prelude still
@@ -243,9 +225,9 @@ fn abs_is_a_class_method_not_a_buffer_builtin() {
     // rejected both with "`abs` signal argument must be a Buffer", because
     // lowering intercepted the NAME before class dispatch. If the name branch
     // came back, these two assertions fail with that exact message.
-    assert_eq!(run(&shows("show_double", "abs (0.0 - 3.0)")), "3.0");
-    assert_eq!(run(&shows("show_int", "abs (0 - 3)")), "3");
-    assert_eq!(run(&shows("show_integer", "abs (0 - (3 :: Integer))")), "3");
+    assert_eq!(run(&shows("show", "abs (0.0 - 3.0)")), "3.0");
+    assert_eq!(run(&shows("show", "abs (0 - 3)")), "3");
+    assert_eq!(run(&shows("show", "abs (0 - (3 :: Integer))")), "3");
 }
 
 #[test]
@@ -301,7 +283,7 @@ fn buffer_compare_uses_the_same_order_as_eq() {
     register::register_foreign_generators(&mut ffi);
     // Two identical blocks compare EQ; a block against a different one does not.
     let mut prog = compile::<f32, 256>(
-        "main = do { write (Just (show_int (compare (sine 440.0 0.5 0.0) (sine 440.0 0.5 0.0)))) stdout; return () };",
+        "main = do { write (Just (show ((compare (sine 440.0 0.5 0.0) (sine 440.0 0.5 0.0)) :: Int))) stdout; return () };",
         ffi,
     )
     .unwrap_or_else(|e| panic!("{e}"));
@@ -328,7 +310,7 @@ fn compare_distinguishes_two_distinct_buffers() {
     // not a bug to patch here. This assertion is deliberately left FAILING as
     // a `#[ignore]` + tracked row rather than deleted; remove the `ignore` when
     // the ordering lands.
-    let out = run_io("main = do { write (Just (show_bool (compare (sine 440.0 0.5 0.0) (sine 220.0 0.5 0.0) == 0))) stdout; return () };");
+    let out = run_io("main = do { write (Just (show (compare (sine 440.0 0.5 0.0) (sine 220.0 0.5 0.0) == 0))) stdout; return () };");
     assert_eq!(out, "False", "two distinct buffers must not compare equal");
 }
 
@@ -338,7 +320,7 @@ fn abs_works_on_a_ratio_because_it_is_a_class_method() {
     // compile error, so the `Ratio` instance's `abs` body was dead code.
     // GHC 9.10.3: `abs ((-3) % 4)` is `3 % 4`, so the fields are 3 and 4.
     assert_eq!(
-        run("r = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = abs r;\nmain = do { write (Just (show_integer (numerator q))) stdout; write (Just (show_integer (denominator q))) stdout; return () };"),
+        run("r = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = abs r;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "34"
     );
 }
@@ -350,10 +332,10 @@ fn negate_at_int_wraps_like_ghc() {
     // two's-complement wrap, printed `-9223372036854775808`). The literal
     // 9223372036854775808 truncates to `minBound` at the `Int` boundary, so
     // that call really does negate `i64::MIN`.
-    assert_eq!(run(&shows("show_int", "negate 3")), "-3");
-    assert_eq!(run(&shows("show_int", "negate 0")), "0");
+    assert_eq!(run(&shows("show", "negate 3")), "-3");
+    assert_eq!(run(&shows("show", "negate 0")), "0");
     assert_eq!(
-        run(&shows("show_int", "negate 9223372036854775808")),
+        run(&shows("show", "negate 9223372036854775808")),
         "-9223372036854775808"
     );
 }
@@ -376,7 +358,7 @@ fn recip_is_rejected_at_int_and_integer() {
         "x :: Integer;\nx = recip 3;\nmain = 0.0;",
         "f :: Int -> Int;\nf x = recip x;\nmain = 0.0;",
         "f :: Integer -> Integer;\nf x = recip x;\nmain = 0.0;",
-        "main = do { write (Just (show_double (recip (3 :: Integer)))) stdout; return () };",
+        "main = do { write (Just (show (recip (3 :: Integer)))) stdout; return () };",
     ] {
         assert!(
             compile::<f32, 256>(src, ForeignRegistry::new()).is_err(),
@@ -386,7 +368,7 @@ fn recip_is_rejected_at_int_and_integer() {
     // The unambiguous defaulting: a bare literal defaults to `Double` and the
     // answer is `1/3`, exactly as GHC prints it.
     assert_eq!(
-        run("main = do { write (Just (show_double (recip 3))) stdout; return () };"),
+        run("main = do { write (Just (show ((recip 3) :: Double))) stdout; return () };"),
         "0.3333333333333333"
     );
 }
@@ -394,18 +376,18 @@ fn recip_is_rejected_at_int_and_integer() {
 #[test]
 fn recip_of_zero_is_infinity() {
     // GHC 9.10.3: `recip 0.0 = Infinity`, `recip (-0.0) = -Infinity`. rill's
-    // `show_double` spells these `inf`/`-inf` (a `show` rendering divergence,
+    // `show` spells these `inf`/`-inf` (a `show` rendering divergence,
     // separate from `recip`), so the VALUE is pinned by comparison with
     // `1.0 / 0.0` rather than by the text.
     assert_eq!(
-        run("main = do { write (Just (show_bool (recip 0.0 == 1.0 / 0.0))) stdout; return () };"),
+        run("main = do { write (Just (show (recip 0.0 == 1.0 / 0.0))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run("main = do { write (Just (show_bool (recip (negate 0.0) == 0.0 - (1.0 / 0.0)))) stdout; return () };"),
+        run("main = do { write (Just (show (recip (negate 0.0) == 0.0 - (1.0 / 0.0)))) stdout; return () };"),
         "True"
     );
-    assert_eq!(run(&shows("show_double", "recip 0.0")), "inf");
+    assert_eq!(run(&shows("show", "recip 0.0")), "inf");
 }
 
 #[test]
@@ -441,11 +423,11 @@ fn a_buffer_abs_reached_through_a_function_definition_is_the_same_block() {
     assert_eq!(sg_def, run_block("signum (sine 440.0 0.5 0.0)"));
     // And the equality surface the reviewer's reproduction used must not panic.
     assert_eq!(
-        run_io("g :: Buffer -> Buffer;\ng x = abs x;\nmain = do { write (Just (show_bool (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
+        run_io("g :: Buffer -> Buffer;\ng x = abs x;\nmain = do { write (Just (show (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
-        run_io("g x = abs x;\nmain = do { write (Just (show_bool (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
+        run_io("g x = abs x;\nmain = do { write (Just (show (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
         "True"
     );
 }
@@ -460,7 +442,7 @@ fn a_buffer_from_integer_reached_through_a_function_definition_fills_its_own_blo
     // if the fill produced the wrong block.
     // The DIRECT form of the same expression: `fromInteger`'s expected type is
     // known there, so no annotation is needed and the two must agree sample for
-    // sample. Comparing through a `show_bool (… == …)` would assert buffer
+    // sample. Comparing through a `show (… == …)` would assert buffer
     // equality, which is answered by identity (open defect, Task 5b).
     let got = run_block_with(
         "f :: Buffer -> Int -> Buffer;\nf b n = b + fromInteger n;\n",
@@ -498,8 +480,8 @@ fn an_int_target_of_from_integer_is_the_identity_not_a_second_truncation() {
     // truncation site is the defect regardless of the value).
     assert_eq!(
         run(&shows(
-            "show_int",
-            "fromInteger 123456789012345678901234567890"
+            "show",
+            "(fromInteger 123456789012345678901234567890) :: Int"
         )),
         "-4362896299872285998"
     );

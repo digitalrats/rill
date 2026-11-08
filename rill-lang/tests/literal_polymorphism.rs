@@ -41,7 +41,7 @@ fn err(src: &str) -> String {
 fn stage_1_unification_decides_a_concrete_type() {
     // GHC: `1 + (2 :: Int)` is Int and runs; nothing defaults.
     assert_eq!(
-        run("main = do { write (Just (show_int (1 + (2 :: Int)))) stdout; return () };"),
+        run("main = do { write (Just (show (1 + (2 :: Int)))) stdout; return () };"),
         "3"
     );
     // GHC: two CONCRETE types cannot unify — a stage-1 error.
@@ -76,18 +76,18 @@ fn stage_2_discharge_reports_a_missing_instance_not_a_unification_failure() {
 fn stage_3_defaulting_picks_integer_then_double() {
     // GHC: `1 + 2` is Integer (first in `default (Integer, Double)`).
     assert_eq!(
-        run("main = do { write (Just (show_integer (1 + 2))) stdout; return () };"),
+        run("main = do { write (Just (show ((1 + 2) :: Integer))) stdout; return () };"),
         "3"
     );
     // GHC: `1 + 1.0` is Double, because Integer has no Fractional instance.
     assert_eq!(
-        run("main = do { write (Just (show_double (1 + 1.0))) stdout; return () };"),
+        run("main = do { write (Just (show ((1 + 1.0) :: Double))) stdout; return () };"),
         "2.0"
     );
     // GHC: `1 == 1.0` is True — the row the old design could not reach, because
     // the Eq dispatch failed before any defaulting could run.
     assert_eq!(
-        run("main = do { write (Just (show_bool (1 == 1.0))) stdout; return () };"),
+        run("main = do { write (Just (show (1 == 1.0))) stdout; return () };"),
         "True"
     );
 }
@@ -109,32 +109,32 @@ fn stage_3_fires_only_where_the_variable_is_ambiguous() {
     // rill has no user `default (...)` (assumption A11), so the boundary is
     // pinned through the CONSEQUENCE instead.
     assert_eq!(
-        run("f :: Integer;\nf = 42;\nmain = do { write (Just (show_integer f)) stdout; return () };"),
+        run("f :: Integer;\nf = 42;\nmain = do { write (Just (show (f :: Integer))) stdout; return () };"),
         "42",
         "a signature fixes the variable, so defaulting plays no part"
     );
     assert_eq!(
-        run("g :: Integer -> String;\ng x = show_integer x;\nmain = do { write (Just (g 42)) stdout; return () };"),
+        run("g :: Integer -> String;\ng x = show (x :: Integer);\nmain = do { write (Just (g 42)) stdout; return () };"),
         "42",
         "a typed parameter fixes it too"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer (42 :: Integer))) stdout; return () };"),
+        run("main = do { write (Just (show (42 :: Integer))) stdout; return () };"),
         "42",
         "an annotation fixes it"
     );
-    // The ambiguous case: `show_integer 42`'s argument is fixed by the builtin,
-    // but a bare `42` in `show_integer`'s position is fixed by ITS parameter —
+    // The ambiguous case: `show (42 :: Integer)`'s argument is fixed by the builtin,
+    // but a bare `42` in `show`'s position is fixed by ITS parameter —
     // so the ambiguous form is arithmetic the body never constrains.
     assert_eq!(
-        run("main = do { write (Just (show_integer (1 + 41))) stdout; return () };"),
+        run("main = do { write (Just (show ((1 + 41) :: Integer))) stdout; return () };"),
         "42",
         "an ambiguous numeric variable takes the default (Integer)"
     );
     // A NON-numeric ambiguity gets no default: a user class the default list
     // cannot discharge must be reported, never silently defaulted.
     let e = err(
-        "typeclass K a where { k: a; }\ninstance K Int where { k = 1; }\nmain = do { write (Just (show_int (k + 0))) stdout; return () };",
+        "typeclass K a where { k: a; }\ninstance K Int where { k = 1; }\nmain = do { write (Just (show ((k + 0) :: Int))) stdout; return () };",
     );
     assert!(
         e.contains("mbiguous") || e.contains("cannot resolve") || e.contains("no instance"),
@@ -145,15 +145,15 @@ fn stage_3_fires_only_where_the_variable_is_ambiguous() {
 #[test]
 fn a_literal_takes_the_type_of_its_context() {
     assert_eq!(
-        run("main = do { write (Just (show_int 3)) stdout; return () };"),
+        run("main = do { write (Just (show (3 :: Int))) stdout; return () };"),
         "3"
     );
     assert_eq!(
-        run("main = do { write (Just (show_integer 3)) stdout; return () };"),
+        run("main = do { write (Just (show (3 :: Integer))) stdout; return () };"),
         "3"
     );
     assert_eq!(
-        run("main = do { write (Just (show_double 3)) stdout; return () };"),
+        run("main = do { write (Just (show (3 :: Double))) stdout; return () };"),
         "3.0"
     );
 }
@@ -162,11 +162,13 @@ fn a_literal_takes_the_type_of_its_context() {
 #[ignore = "needs Integral/fromIntegral or a single function shape — see Task 10a/10b"]
 fn one_body_serves_two_types() {
     assert_eq!(
-        run("f n = n + 1;\nmain = do { write (Just (show_double (f 0.0))) stdout; return () };"),
+        run("f n = n + 1;\nmain = do { write (Just (show ((f 0.0) :: Double))) stdout; return () };"),
         "1.0"
     );
     assert_eq!(
-        run("f n = n + 1;\nmain = do { write (Just (show_integer (f (2 :: Integer)))) stdout; return () };"),
+        run(
+            "f n = n + 1;\nmain = do { write (Just (show (f (2 :: Integer)))) stdout; return () };"
+        ),
         "3"
     );
 }
@@ -176,7 +178,7 @@ fn from_integer_takes_an_integer_not_an_int() {
     // `4294967296` does not fit `i32`; it fits `Integer` and would overflow an
     // `Int` parameter only past 2^63, so this value discriminates.
     assert_eq!(
-        run("f :: Integer -> Integer;\nf x = x + fromInteger 4294967296;\nmain = do { write (Just (show_integer (f (0 :: Integer)))) stdout; return () };"),
+        run("f :: Integer -> Integer;\nf x = x + fromInteger 4294967296;\nmain = do { write (Just (show (f (0 :: Integer)))) stdout; return () };"),
         "4294967296"
     );
 }
@@ -185,7 +187,7 @@ fn from_integer_takes_an_integer_not_an_int() {
 #[ignore = "needs Integral/fromIntegral or a single function shape — see Task 10a/10b"]
 fn ratio_accepts_from_integer() {
     assert_eq!(
-        run("r = fromInteger 3 :: Rational;\nmain = do { write (Just (show_integer (numerator r))) stdout; return () };"),
+        run("r = fromInteger 3 :: Rational;\nmain = do { write (Just (show ((numerator r) :: Integer))) stdout; return () };"),
         "3"
     );
 }
