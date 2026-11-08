@@ -105,7 +105,7 @@ fn compile_ir(src: &str, mode: Mode) -> rill_lang::Ir {
     let tokens = rill_lang::lexer::tokenize(src).expect("lex");
     let mut program = rill_lang::parser::parse(&tokens, src.as_bytes()).expect("parse");
     program.mode = mode;
-    let typed = rill_lang::types::infer::infer_program(&program, mode).expect("infer");
+    let typed = rill_lang::types::infer::infer_module(&program, mode).expect("infer");
     rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).expect("lower")
 }
 

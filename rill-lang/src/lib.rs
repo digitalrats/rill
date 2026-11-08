@@ -304,7 +304,7 @@ mod ir_tests {
         let tokens = lexer::tokenize("{-# MODE complete #-}\nmain = 1.0").unwrap();
         let program =
             parser::parse(&tokens, "{-# MODE complete #-}\nmain = 1.0".as_bytes()).unwrap();
-        let typed = types::infer::infer_program(&program, crate::mode::Mode::Complete).unwrap();
+        let typed = types::infer::infer_module(&program, crate::mode::Mode::Complete).unwrap();
         assert_eq!(typed.mode, crate::mode::Mode::Complete);
     }
 

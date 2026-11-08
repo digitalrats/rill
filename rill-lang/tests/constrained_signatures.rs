@@ -82,7 +82,7 @@ fn constrained_signature_survives_typing() {
     // `Decl::Eval.sig` — constrained-def dispatch reads it from there.
     let src = "f x :: Ix i => Double -> Double = x;\nmain = f 1.0;";
     let prog = program(src);
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode)
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode)
         .expect("a constrained signature must typecheck");
     let def = typed
         .program

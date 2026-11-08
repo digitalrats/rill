@@ -4,13 +4,13 @@
 
 use rill_lang::lexer::tokenize;
 use rill_lang::parser::parse;
-use rill_lang::types::infer::infer_program;
+use rill_lang::types::infer::infer_module;
 use rill_lang::types::ty::ValueTy;
 
 fn arrowty(src: &str) -> rill_lang::types::ty::ArrowTy {
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    let tp = infer_program(&prog, prog.mode).unwrap();
+    let tp = infer_module(&prog, prog.mode).unwrap();
     tp.decl_schemes["main"].ty.clone()
 }
 

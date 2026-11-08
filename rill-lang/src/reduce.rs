@@ -1183,7 +1183,7 @@ mod tests {
     use super::*;
     use crate::lexer::tokenize;
     use crate::parser;
-    use crate::types::infer::infer_program;
+    use crate::types::infer::infer_module;
 
     fn reduced_body(src: &str) -> Expr {
         let tokens = tokenize(src).unwrap();
@@ -1196,7 +1196,7 @@ mod tests {
     fn caf_names(src: &str) -> std::collections::HashSet<String> {
         let tokens = tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
-        let typed = infer_program(&program, program.mode).unwrap();
+        let typed = infer_module(&program, program.mode).unwrap();
         typed.cafs
     }
 

@@ -11624,11 +11624,11 @@ mod tests {
     use crate::lexer::tokenize;
     use crate::parser::parse;
     use crate::reduce::reduce_with_cafs;
-    use crate::types::infer::{infer_program, infer_program_with};
+    use crate::types::infer::{infer_module, infer_program_with};
 
     fn ir_of(src: &str) -> Ir {
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        let tp = infer_program(&p, p.mode).unwrap();
+        let tp = infer_module(&p, p.mode).unwrap();
         lower(&tp).unwrap()
     }
 
@@ -11989,7 +11989,7 @@ mod tests {
             "a = b; b = a; main = a".as_bytes(),
         )
         .unwrap();
-        let typed = infer_program(&p, p.mode).unwrap();
+        let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
@@ -12056,7 +12056,7 @@ mod tests {
             "a = a; main = a".as_bytes(),
         )
         .unwrap();
-        let typed = infer_program(&p, p.mode).unwrap();
+        let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
@@ -12114,7 +12114,7 @@ mod tests {
             "newtype Hz = Double; main = Hz".as_bytes(),
         )
         .unwrap();
-        assert!(infer_program(&p, p.mode).is_err());
+        assert!(infer_module(&p, p.mode).is_err());
     }
 
     #[test]
@@ -12182,7 +12182,7 @@ mod tests {
         let src = r"data Shape = Circle Double | Rect Double Double; main = case (Circle 1.5) of { Circle r | r > 0.0 -> r; Circle r -> r; Rect w h -> w; };";
         let toks = tokenize(src).unwrap();
         let p = parse(&toks, src.as_bytes()).unwrap();
-        let tp = infer_program(&p, p.mode).unwrap();
+        let tp = infer_module(&p, p.mode).unwrap();
         let ir = lower(&tp).unwrap();
         assert!(
             ir.value_blocks
@@ -12197,7 +12197,7 @@ mod tests {
         let src = r"main = case 0 of { 0 -> 1.0; _ -> 2.0; };";
         let toks = tokenize(src).unwrap();
         let p = parse(&toks, src.as_bytes()).unwrap();
-        let tp = infer_program(&p, p.mode).unwrap();
+        let tp = infer_module(&p, p.mode).unwrap();
         let ir = lower(&tp).unwrap();
         assert!(
             ir.value_blocks
@@ -12221,7 +12221,7 @@ mod tests {
                 .as_bytes(),
         )
         .unwrap();
-        let tp = infer_program(&p, p.mode).unwrap();
+        let tp = infer_module(&p, p.mode).unwrap();
         let ir = lower(&tp).unwrap();
         assert!(
             ir.value_blocks

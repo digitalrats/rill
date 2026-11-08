@@ -64,7 +64,7 @@ fn partial_application_keeps_scalars_folded() {
     let src = r#"fp = onepole 200.0; main = fp (square 0.0 1.0 0.0);"#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let mut typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let mut typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     // The compile pipeline reduces before lowering: `fp` is inlined at its use
     // site, so `main = fp (…)` is an ordinary buffer application.
     typed.program = rill_lang::reduce::reduce(&typed.program);

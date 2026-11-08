@@ -107,7 +107,7 @@ fn a_repeated_seat_does_not_accumulate_instances() {
 
     let toks = rill_lang::lexer::tokenize(&format!("{d}main = {e};")).unwrap();
     let prog = rill_lang::parser::parse(&toks, format!("{d}main = {e};").as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let reduced = rill_lang::reduce::reduce(&typed.program);
     let mut t2 = typed;
     t2.program = reduced;

@@ -107,7 +107,7 @@ impl TyCtxt {
             &prev.schemes,
             prev.next,
         );
-        crate::types::infer::infer_module(&mut ctxt, decls)?;
+        crate::types::infer::infer_module_into(&mut ctxt, decls)?;
         Ok(ctxt.into_module_out())
     }
 

@@ -76,7 +76,7 @@ fn env_of(decls: &str) -> TypeEnv {
     let src = format!("{decls}\nmain = 1.0;");
     let toks = rill_lang::lexer::tokenize(&src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    rill_lang::types::infer::infer_program(&prog, rill_lang::mode::Mode::Strict)
+    rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Strict)
         .expect("the probe program must infer")
         .type_env
 }

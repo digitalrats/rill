@@ -123,7 +123,7 @@ fn ids_advance_monotonically() {
     let src = "main = (runST (do { a <- newSTRef 1.0; readSTRef a }),                 runST (do { b <- newSTRef 2.0; readSTRef b }));";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let reduced = rill_lang::reduce::reduce(&typed.program);
     let mut t2 = typed;
     t2.program = reduced;

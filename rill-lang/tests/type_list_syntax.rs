@@ -367,7 +367,7 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
         );
         let toks = tokenize(&src).unwrap();
         let prog = parse(&toks, src.as_bytes()).unwrap();
-        let typed = rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+        let typed = rill_lang::types::infer::infer_module(&prog, Mode::Strict)
             .expect("the record declarations must typecheck");
         rill_lang::types::ffi::ffi_record_schema(&typed.type_env, "Cfg")
             .expect("the record schema must be readable")
@@ -432,7 +432,7 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
     let error_of = |text: &str| {
         let toks = tokenize(text).unwrap();
         let prog = parse(&toks, text.as_bytes()).unwrap();
-        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+        rill_lang::types::infer::infer_module(&prog, Mode::Strict)
             .err()
             .map(|e| e.to_string())
     };

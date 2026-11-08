@@ -12,14 +12,14 @@ pub mod common;
 use common::*;
 use rill_lang::ast::Expr;
 use rill_lang::mode::Mode;
-use rill_lang::types::infer::infer_program;
+use rill_lang::types::infer::infer_module;
 use rill_lang::types::ty::TypeEnv;
 
 /// Infer `src` and return its type environment (the instance registry).
 fn env_of(src: &str) -> TypeEnv {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    infer_program(&prog, Mode::Strict).unwrap().type_env
+    infer_module(&prog, Mode::Strict).unwrap().type_env
 }
 
 /// Compile and evaluate the `main` expression of `src` in a single run,

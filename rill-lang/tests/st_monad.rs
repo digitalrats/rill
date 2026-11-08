@@ -8,7 +8,7 @@
 use rill_lang::lexer::tokenize;
 use rill_lang::mode::Mode;
 use rill_lang::parser::parse;
-use rill_lang::types::infer::infer_program;
+use rill_lang::types::infer::infer_module;
 
 #[test]
 fn runst_region_compiles_ok() {
@@ -20,7 +20,7 @@ fn runst_region_compiles_ok() {
     let src = r"{-# MODE complete #-}
 main = runST (do { r <- newSTRef 1.0; readSTRef r });";
     let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-    let r = infer_program(&p, Mode::Complete);
+    let r = infer_module(&p, Mode::Complete);
     assert!(
         r.is_ok(),
         "runST over an ST action must compile: {:?}",
@@ -31,7 +31,7 @@ main = runST (do { r <- newSTRef 1.0; readSTRef r });";
 main = runST (1.0);";
     let bp = parse(&tokenize(bad).unwrap(), bad.as_bytes()).unwrap();
     assert!(
-        infer_program(&bp, Mode::Complete).is_err(),
+        infer_module(&bp, Mode::Complete).is_err(),
         "`runST` of a non-ST value must be a type error (GHC: Couldn't match 'ST s a0' with 'Double')"
     );
 }
@@ -44,6 +44,6 @@ fn runst_region_rejects_escaping_phantom() {
 main = runST ((s));";
     let p = tokenize(src).unwrap();
     let prog = parse(&p, src.as_bytes()).unwrap();
-    let r = infer_program(&prog, Mode::Complete);
+    let r = infer_module(&prog, Mode::Complete);
     assert!(r.is_err(), "ST result must not escape the runST region");
 }

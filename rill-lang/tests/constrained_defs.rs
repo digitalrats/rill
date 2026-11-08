@@ -26,7 +26,7 @@ use common::*;
 use rill_lang::ast::TypeExpr;
 use rill_lang::compile_eval;
 use rill_lang::mode::Mode;
-use rill_lang::types::infer::infer_program;
+use rill_lang::types::infer::infer_module;
 use rill_lang::types::ty::TypeEnv;
 
 /// Probe index class: `Int` (1-D) and `Pair Int Int` (2-D) instances. Each
@@ -46,7 +46,7 @@ const PROBE_DEF: &str = "mk p v :: ProbeIx i => Pair i i -> Double -> Double = p
 fn env_of(src: &str) -> TypeEnv {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    infer_program(&prog, Mode::Strict).unwrap().type_env
+    infer_module(&prog, Mode::Strict).unwrap().type_env
 }
 
 /// Compile and evaluate the `main` expression of `src` in a single run,

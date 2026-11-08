@@ -805,7 +805,7 @@ fn a_builtin_argument_is_inferred_at_its_declared_parameter_type() {
     // The assertion is that inference ACCEPTS the program at all: without the
     // declared-parameter-type threading `fromInteger 2` cannot select a `Num`
     // instance ("expected type unknown"), so the call above would fail.
-    rill_lang::types::infer::infer_program(&prog, Mode::Complete)
+    rill_lang::types::infer::infer_module(&prog, Mode::Complete)
         .unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"));
     // The control that already worked: a bare integer literal at `Int`.
     assert_eq!(

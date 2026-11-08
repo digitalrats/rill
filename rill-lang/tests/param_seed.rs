@@ -41,7 +41,7 @@ fn compile_ir(src: &str) -> Ir {
         rill_lang::types::infer::infer_program_with(&program, Mode::Strict).expect("infer");
     typed.program =
         rill_lang::reduce::reduce_with_cafs_mode(&typed.program, &typed.cafs, typed.mode);
-    rill_lang::lower::lower_with_cafs_mode(&typed, &typed.cafs, typed.mode).expect("lower")
+    rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).expect("lower")
 }
 
 /// A world seated for `src` at `sample_rate`, with no built-ins registered.

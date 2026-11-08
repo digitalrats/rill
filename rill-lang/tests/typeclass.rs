@@ -294,7 +294,7 @@ fn infer_typed(src: &str) -> rill_lang::types::infer::TypedProgram {
     let toks = rill_lang::lexer::tokenize(src).expect("lex");
     let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
     rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
-    rill_lang::types::infer::infer_program(&prog, Mode::Complete)
+    rill_lang::types::infer::infer_module(&prog, Mode::Complete)
         .unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"))
 }
 
@@ -303,7 +303,7 @@ fn infer_err(src: &str) -> Option<rill_lang::CompileError> {
     let toks = rill_lang::lexer::tokenize(src).expect("lex");
     let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
     rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
-    rill_lang::types::infer::infer_program(&prog, Mode::Complete).err()
+    rill_lang::types::infer::infer_module(&prog, Mode::Complete).err()
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn every_call_site_applies_the_same_curried_rule() {
     let ok = |src: &str| {
         let toks = tokenize(src).expect("lex");
         let prog = parse(&toks, src.as_bytes()).expect("parse");
-        rill_lang::types::infer::infer_program(&prog, Mode::Complete).is_ok()
+        rill_lang::types::infer::infer_module(&prog, Mode::Complete).is_ok()
     };
     // Under-application yields a function value; over-application is an error.
     // GHC 9.10.3: `fromInteger 1 2` is "No instance for `Num (t0 -> t1)`".
@@ -491,7 +491,7 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
         let toks = rill_lang::lexer::tokenize(src).expect("lex");
         let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
         rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
-        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+        rill_lang::types::infer::infer_module(&prog, Mode::Strict)
     };
     let run = |src: &str| {
         let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
@@ -548,7 +548,7 @@ fn from_integral_is_from_integer_of_to_integer() {
         let toks = rill_lang::lexer::tokenize(src).expect("lex");
         let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
         rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
-        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+        rill_lang::types::infer::infer_module(&prog, Mode::Strict)
     };
     let run = |src: &str| {
         let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
@@ -637,7 +637,7 @@ fn integral_division_satisfies_the_report_sign_laws() {
         let toks = rill_lang::lexer::tokenize(src).expect("lex");
         let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
         rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
-        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+        rill_lang::types::infer::infer_module(&prog, Mode::Strict)
     };
     assert!(
         infer("f :: Integral a => a -> a -> a;\nf x y = quot x y;\nmain = 0.0;").is_ok(),
@@ -701,7 +701,7 @@ fn a_signature_context_restricts_its_body() {
         let toks = rill_lang::lexer::tokenize(src).expect("lex");
         let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
         rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
-        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+        rill_lang::types::infer::infer_module(&prog, Mode::Strict)
     };
     // REJECTED: `(<)` needs `Ord`, which no context supplies.
     for (why, src) in [
@@ -976,7 +976,7 @@ fn a_point_free_definition_is_its_remaining_function() {
         let toks = rill_lang::lexer::tokenize(src).expect("lex");
         let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
         rill_lang::desugar::desugar_program(&mut prog).expect("desugar");
-        rill_lang::types::infer::infer_program(&prog, Mode::Strict)
+        rill_lang::types::infer::infer_module(&prog, Mode::Strict)
     };
     let run_out = |src: &str| {
         let mut prog = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new())

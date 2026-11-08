@@ -94,7 +94,7 @@ fn scheme_of(src: &str) -> rill_lang::types::infer::TypedProgram {
     let toks = rill_lang::lexer::tokenize(src).expect("the source must lex");
     let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("the source must parse");
     rill_lang::desugar::desugar_program(&mut prog).expect("the source must desugar");
-    rill_lang::types::infer::infer_program(&prog, prog.mode).expect("the source must infer")
+    rill_lang::types::infer::infer_module(&prog, prog.mode).expect("the source must infer")
 }
 
 /// Locate a compile error without failing on a successful compile.

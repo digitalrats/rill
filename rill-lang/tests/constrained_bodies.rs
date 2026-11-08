@@ -14,7 +14,7 @@ use rill_lang::error::Span;
 use rill_lang::lexer::tokenize;
 use rill_lang::mode::Mode;
 use rill_lang::parser::parse;
-use rill_lang::types::infer::infer_program;
+use rill_lang::types::infer::infer_module;
 use rill_lang::types::ty::{kind_rank, value_type_key, TypeEnv, TypeVarId, ValueTy};
 use rill_lang::types::unify::unify_value;
 use rill_lang::types::Subst;
@@ -53,7 +53,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     let src = "mk p :: Ix i => Pair i i -> Int = rangeSize p;\nunused = 0.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    let typed = infer_program(&prog, Mode::Strict).expect("a constrained signature must typecheck");
+    let typed = infer_module(&prog, Mode::Strict).expect("a constrained signature must typecheck");
 
     let scheme = &typed.decl_schemes["mk"];
     assert_eq!(
@@ -95,7 +95,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     let toks = tokenize(multi).unwrap();
     let prog = parse(&toks, multi.as_bytes()).unwrap();
     let typed =
-        infer_program(&prog, Mode::Strict).expect("a two-constraint signature must typecheck");
+        infer_module(&prog, Mode::Strict).expect("a two-constraint signature must typecheck");
     let scheme = &typed.decl_schemes["two"];
     assert_eq!(
         scheme
@@ -123,8 +123,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     let foralled = "mk2 p :: forall i. Ix i => Pair i i -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(foralled).unwrap();
     let prog = parse(&toks, foralled.as_bytes()).unwrap();
-    let typed =
-        infer_program(&prog, Mode::Strict).expect("a forall-wrapped context must typecheck");
+    let typed = infer_module(&prog, Mode::Strict).expect("a forall-wrapped context must typecheck");
     let scheme = &typed.decl_schemes["mk2"];
     assert_eq!(
         scheme
@@ -277,14 +276,14 @@ use common::*;
 fn typed(src: &str) -> rill_lang::types::infer::TypedProgram {
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    infer_program(&prog, Mode::Strict).unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"))
+    infer_module(&prog, Mode::Strict).unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"))
 }
 
 /// Infer `src`, expecting a rejection; return the rendered message.
 fn type_err(src: &str) -> String {
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    match infer_program(&prog, Mode::Strict) {
+    match infer_module(&prog, Mode::Strict) {
         Ok(_) => panic!("`{src}` must be rejected at load"),
         Err(e) => e.to_string(),
     }
@@ -447,7 +446,7 @@ fn an_ix_body_still_compiles() {
     let body = "x = (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) ! 1;";
     let toks = tokenize(body).unwrap();
     let prog = parse(&toks, body.as_bytes()).unwrap();
-    infer_program(&prog, Mode::Strict)
+    infer_module(&prog, Mode::Strict)
         .expect("the prelude's Ix bodies must typecheck under their given constraints");
 
     // ... and they still RUN. The value exercises `listArray` (whose body calls

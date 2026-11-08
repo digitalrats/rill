@@ -11,7 +11,7 @@ fn phantom_chain_through_higher_id_var_rejected() {
 main = (\t -> runST ([t, s])) 1.0;";
     let p = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&p, src.as_bytes()).unwrap();
-    let r = rill_lang::types::infer::infer_program(&prog, rill_lang::mode::Mode::Complete);
+    let r = rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Complete);
     assert!(
         r.is_err(),
         "phantom s must not unify with an outer variable"
@@ -40,7 +40,7 @@ s = 2.0;
 main = runST ((s));";
     let p = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&p, src.as_bytes()).unwrap();
-    let r = rill_lang::types::infer::infer_program(&prog, rill_lang::mode::Mode::Complete);
+    let r = rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Complete);
     assert!(
         r.is_err(),
         "a bare outer `s` is not an `ST s a` computation: GHC rejects it"

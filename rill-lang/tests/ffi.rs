@@ -221,7 +221,7 @@ fn foreign_fn_types_as_signal_arrow() {
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     // `decl_schemes["main"].ty` is the value type of the whole program (main).
     assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
     assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
@@ -239,7 +239,7 @@ fn foreign_fn_wrong_arity_is_error() {
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    match rill_lang::types::infer::infer_program(&prog, prog.mode) {
+    match rill_lang::types::infer::infer_module(&prog, prog.mode) {
         Err(e) => {
             // The SURPLUS is now reported by the shared application rule, which
             // is the shape GHC 9.10.3 produces:
@@ -272,7 +272,7 @@ fn foreign_fn_lowers_to_callblock() {
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
     let gain = ir
         .builtins
@@ -341,7 +341,7 @@ fn foreign_fn_signal_slot_rejects_value() {
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    match rill_lang::types::infer::infer_program(&prog, prog.mode) {
+    match rill_lang::types::infer::infer_module(&prog, prog.mode) {
         // The rejection is what matters; the WORDING follows the shared
         // application rule now. GHC 9.10.3 reports the same fact as
         // "Couldn't match type '[Char]' with 'FixedBuffer Double'", i.e. a
@@ -451,7 +451,7 @@ fn builtin_catalog_is_auto_registered() {
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
     assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
@@ -467,7 +467,7 @@ fn signal_input_builtin_legacy_call_style_sugar() {
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
     assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
@@ -503,7 +503,7 @@ fn combinator_sugar_binds_both_seq_operands() {
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
     assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
@@ -519,7 +519,7 @@ fn combinator_sugar_rewrites_where_block_defs() {
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     assert_eq!(typed.decl_schemes["main"].ty.arity_in(), 0);
     assert_eq!(typed.decl_schemes["main"].ty.arity_out(), 1);
 }
@@ -536,7 +536,7 @@ fn combinator_sugar_lowers_positionally() {
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
     let bi = ir.builtins.iter().find(|b| b.name == "onepole").unwrap();
     // A one-pole filter has ONE control (its cutoff); the `q` slot was a
@@ -683,7 +683,7 @@ fn record_default_ffi_applies() {
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).unwrap();
     let bi = ir
         .builtins
@@ -703,7 +703,7 @@ fn band_list_flattens_band_fields() {
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&prog, prog.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).unwrap();
     let bi = ir
         .builtins

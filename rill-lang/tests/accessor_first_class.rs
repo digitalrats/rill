@@ -193,7 +193,7 @@ fn render_accessor_def_is_idempotent() {
                main = at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1;";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let program = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    let typed = rill_lang::types::infer::infer_program(&program, program.mode).unwrap();
+    let typed = rill_lang::types::infer::infer_module(&program, program.mode).unwrap();
     // The structural pin: after inference the accessor def still carries no
     // `sig` — the per-call-site specialization must not fall back to writing
     // an annotation into the AST.

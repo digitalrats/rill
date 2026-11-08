@@ -3400,8 +3400,19 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
     Ok(())
 }
 
-/// Back-compat: infer with no built-ins and `main` as the entry name.
-pub fn infer_program(program: &Program, mode: Mode) -> Result<TypedProgram, CompileError> {
+/// Type a MODULE: a set of declarations, with no program entry.
+///
+/// `main` is NOT special here, and that is a fact about Haskell 2010, not a
+/// shortcut. §5.1 makes `main` the entry of `module Main`; in any other module
+/// it is an ordinary binding. GHC 9.10.3 measures both halves:
+///
+///   module Main where main = 1.0  →  No instance for 'Fractional (IO t0)'
+///   module Foo  where main = 1.0  →  compiles to a `Double` CAF
+///
+/// This function types DECLARATIONS — the `module Foo` case — so a `main`
+/// binding of a bare value is legal through it. The entry contract belongs to
+/// whoever RUNS a program, and lives in [`crate::compile`].
+pub fn infer_module(program: &Program, mode: Mode) -> Result<TypedProgram, CompileError> {
     infer_program_with(program, mode)
 }
 
@@ -3777,33 +3788,12 @@ pub fn infer_program_with_entry(
     // a Prelude decl whose name a user decl owns is absent, so seeding it cannot
     // hand the user's name the Prelude's scheme.
     let mut ctx = Ctx::for_module(env, mode, entry, &prelude_schemes, 0);
-    // §4.5.1: inference runs group by group, in DEPENDENCY order.
-    for group in declaration_groups(&user_decls) {
-        let decls: Vec<Decl> = group.iter().map(|&i| user_decls[i].clone()).collect();
-        infer_decl_group(&mut ctx, &decls)?;
-    }
-    // The top-level group closed, so stage 2 and stage 3 ran over it. Anything
-    // still residual belongs to the top level's own body inference (a nested
-    // group ran its own pair), so spend it here too: a residual that outlives
-    // every group would otherwise reach lowering unresolved.
-    let top_names: HashSet<String> = user_decls
-        .iter()
-        .filter(|d| !d.is_type_declaration())
-        .map(|d| d.name().to_string())
-        .collect();
-    // Every top-level group is typed, so the module is complete: this is where
-    // §4.5.5 Rule 2's defaulting belongs. The deferred demands rejoin the store
-    // first, so a variable pinned by a LATER group is discharged (not defaulted)
-    // exactly as if there had been one group.
-    let deferred = std::mem::take(&mut ctx.deferred_defaults);
-    ctx.residual.extend(deferred);
-    discharge_residuals(&mut ctx)?;
-    default_residuals(&mut ctx, &top_names, None)?;
-    discharge_residuals(&mut ctx)?;
-    // Defaulting happened AFTER every group built its schemes, so the stored
-    // types still carry the variables it has now solved. Re-resolve them all —
-    // the per-group refresh cannot, because this pass runs later.
-    refresh_group_schemes(&mut ctx, &user_decls);
+    // §4.5.1: run the module's declaration groups in DEPENDENCY order, then
+    // close the module — discharge the constraints unification left, default the
+    // rest (§4.5.5 Rule 2, at module completion), and re-resolve the schemes over
+    // that answer. That whole sequence IS `infer_module_into`; it was open-coded
+    // here as a second copy, and the two could drift. One implementation.
+    infer_module_into(&mut ctx, &user_decls)?;
 
     // Validate instance method bodies even when the instance is never called:
     // each body must infer to a single value channel with its parameter bound
@@ -4636,7 +4626,7 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
 /// The module boundary is the natural place to close a binding group: a module's
 /// definitions are mutually recursive within themselves and see every earlier
 /// module's schemes (seeded into `ctx.decls` by [`Ctx::for_module`]).
-pub(crate) fn infer_module(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
+pub(crate) fn infer_module_into(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
     for group in declaration_groups(decls) {
         let group_decls: Vec<Decl> = group.iter().map(|&i| decls[i].clone()).collect();
         infer_decl_group(ctx, &group_decls)?;
@@ -11228,7 +11218,7 @@ mod tests {
     use crate::parser::parse;
 
     fn ty_of(src: &str) -> Result<TypedProgram, CompileError> {
-        infer_program(
+        infer_module(
             &parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap(),
             Mode::default(),
         )
@@ -11577,7 +11567,7 @@ mod tests {
         let scheme_ty = |src: &str| {
             let toks = crate::lexer::tokenize(src).unwrap();
             let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-            let tp = infer_program(&prog, prog.mode).unwrap();
+            let tp = infer_module(&prog, prog.mode).unwrap();
             match &tp.decl_schemes["f"].ty.vty {
                 ValueTy::Thunk(arg, ret) => (arg.as_ref().clone(), ret.as_ref().clone()),
                 other => panic!("expected a function scheme, got {other:?}"),

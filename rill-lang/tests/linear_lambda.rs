@@ -5,12 +5,12 @@
 
 use rill_lang::lexer::tokenize;
 use rill_lang::parser::parse;
-use rill_lang::types::infer::infer_program;
+use rill_lang::types::infer::infer_module;
 use rill_lang::types::ty::ValueTy;
 
 fn arrowty(src: &str) -> rill_lang::types::ty::ArrowTy {
     let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-    infer_program(&p, rill_lang::mode::Mode::default())
+    infer_module(&p, rill_lang::mode::Mode::default())
         .unwrap()
         .decl_schemes["foo"]
         .ty
