@@ -13,7 +13,7 @@ fn run1(register: fn(&mut ForeignRegistry<f32>), src: &str) -> [f32; 4] {
     let expr = expr.trim().trim_end_matches(';');
     let mut ffi = ForeignRegistry::<f32>::new();
     register(&mut ffi);
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let mut out = [0.0f32; 4];
     let r = prog.result().expect("whole-buffer result expected");
     assert!(prog.copy_buffer(r, &mut out));

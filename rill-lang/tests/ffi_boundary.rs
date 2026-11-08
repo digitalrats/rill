@@ -26,13 +26,13 @@ fn ffi() -> ForeignRegistry<f32> {
 
 #[test]
 fn a_generator_with_no_input_produces_one_buffer_value() {
-    let w = eval_ffi("", "sine 440.0 0.5 0.0", ffi()).expect("a generator compiles and runs");
+    let w = eval_with("", "sine 440.0 0.5 0.0", ffi()).expect("a generator compiles and runs");
     assert!(w.result().is_some(), "the generator produced one value");
 }
 
 #[test]
 fn a_filter_accepts_a_buffer_operand() {
-    let w = eval_ffi("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi())
+    let w = eval_with("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi())
         .expect("a filter over a buffer compiles and runs");
     assert!(w.result().is_some());
 }
@@ -40,7 +40,7 @@ fn a_filter_accepts_a_buffer_operand() {
 #[test]
 fn a_filter_output_is_a_buffer_value_in_the_arena() {
     // The boundary BOXES its result: a `Value::Buffer` handle, not a raw page.
-    let w = eval_ffi("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi()).expect("runs");
+    let w = eval_with("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi()).expect("runs");
     let r = w.result().expect("one result");
     assert!(
         matches!(w.arena().get(r), Some(rill_lang::arena::Value::Buffer(_))),
@@ -55,8 +55,8 @@ fn two_buffers_can_be_combined_as_one_pair_result() {
     // TYPE, never a channel count.
     let src = "split :: FixedBuffer Double -> Pair (FixedBuffer Double) (FixedBuffer Double);\n\
                split x = Pair { first: x, second: x };";
-    let w =
-        eval_ffi(src, "split (sine 440.0 0.5 0.0)", ffi()).expect("a pair of buffers is one value");
+    let w = eval_with(src, "split (sine 440.0 0.5 0.0)", ffi())
+        .expect("a pair of buffers is one value");
     let r = w.result().expect("one result");
     assert!(matches!(
         w.arena().get(r),

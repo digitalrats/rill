@@ -7,7 +7,7 @@ use rill_lang::ffi::ForeignRegistry;
 #[test]
 fn not_negates_bool() {
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi("", "not true", ffi).unwrap();
+    let prog = eval_with("", "not true", ffi).unwrap();
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -24,7 +24,7 @@ fn not_rejects_non_bool_at_compile_time() {
 #[test]
 fn comparisons_and_logic() {
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi("", "1.0 < 2.0 && 3.0 > 1.0", ffi).unwrap();
+    let prog = eval_with("", "1.0 < 2.0 && 3.0 > 1.0", ffi).unwrap();
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -35,7 +35,7 @@ fn comparisons_and_logic() {
 #[test]
 fn not_combines_with_member() {
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi("s = insert 5 (empty_set);", "not (member 9 s)", ffi).unwrap();
+    let prog = eval_with("s = insert 5 (empty_set);", "not (member 9 s)", ffi).unwrap();
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),

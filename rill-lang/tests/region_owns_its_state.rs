@@ -28,7 +28,7 @@ fn ffi() -> ForeignRegistry<f32> {
 /// Run a bare EXPRESSION as the program's `main`.
 fn runs(expr: &str) -> bool {
     let expr = expr.trim().trim_end_matches(';');
-    eval_ffi("", expr, ffi()).is_ok()
+    eval_with("", expr, ffi()).is_ok()
 }
 
 /// Sibling regions run sequentially and each owns its cell: the second must not

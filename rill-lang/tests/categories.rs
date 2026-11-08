@@ -13,7 +13,7 @@ fn run(src: &str) -> WorldState<f32, 256> {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    eval_ffi(decls, expr, ffi).unwrap()
+    eval_with(decls, expr, ffi).unwrap()
 }
 
 /// The compile error `src` produces, panicking when it compiles.
@@ -22,7 +22,7 @@ fn compile_err(src: &str) -> String {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    match eval_ffi(decls, expr, ForeignRegistry::<f32>::new()) {
+    match eval_with(decls, expr, ForeignRegistry::<f32>::new()) {
         Ok(_) => panic!("must be a compile error:\n{src}"),
         Err(e) => e.to_string(),
     }

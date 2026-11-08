@@ -31,7 +31,7 @@ fn ffi() -> ForeignRegistry<f32> {
 fn buffer(src: &str) -> Vec<f32> {
     let (decls, expr) = src.rsplit_once("main = ").expect("main binding");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi()).expect("the program must compile");
+    let prog = eval_with(decls, expr, ffi()).expect("the program must compile");
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 256];
     assert!(prog.copy_buffer(r, &mut out));
@@ -86,7 +86,7 @@ fn a_partial_operator_application_is_not_a_constant() {
     let (decls, expr) = src.rsplit_once("main = ").unwrap();
     let expr = expr.trim().trim_end_matches(';');
     assert!(
-        eval_ffi(decls, expr, ffi()).is_err(),
+        eval_with(decls, expr, ffi()).is_err(),
         "`(1000.0 *)` is a partially applied operator, not a number — it must \
          not silently fold to anything"
     );

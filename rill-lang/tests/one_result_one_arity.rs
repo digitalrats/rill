@@ -31,7 +31,7 @@ fn an_ffi_builtin_returns_one_buffer() {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
     register::register_foreign_filters(&mut ffi);
-    let w = eval_ffi("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi)
+    let w = eval_with("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi)
         .expect("a one-in one-out filter compiles");
     assert!(w.result().is_some());
 }
@@ -45,6 +45,6 @@ fn a_pair_of_buffers_is_one_value_and_lowers_through_the_pair_type() {
     register::register_foreign_generators(&mut ffi);
     let src = "f :: FixedBuffer Double -> Pair (FixedBuffer Double) (FixedBuffer Double);\n\
                f x = Pair { first: x, second: x };";
-    let w = eval_ffi(src, "f (sine 440.0 0.5 0.0)", ffi).expect("a pair of buffers is one value");
+    let w = eval_with(src, "f (sine 440.0 0.5 0.0)", ffi).expect("a pair of buffers is one value");
     assert!(w.result().is_some());
 }

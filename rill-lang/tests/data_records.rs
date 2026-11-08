@@ -22,7 +22,7 @@ fn record_flow_through_process() {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(
         prog.arena().get(v).unwrap(),

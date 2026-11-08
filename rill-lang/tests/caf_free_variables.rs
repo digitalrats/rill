@@ -112,7 +112,7 @@ fn sine_registry() -> (ForeignRegistry<f32>, Arc<AtomicUsize>) {
 #[test]
 fn shared_oscillator_runs_one_instance_per_tick() {
     let (ffi, calls) = sine_registry();
-    let prog = eval_ffi("osc = sine 440.0 0.5 0.0;", "osc", ffi)
+    let prog = eval_with("osc = sine 440.0 0.5 0.0;", "osc", ffi)
         .expect("program with a shared CAF compiles");
 
     // Value model: a program has ONE value output — the single generator.
@@ -147,7 +147,7 @@ fn user_function_captures_shared_free_variable() {
     // `gain` is a SCALAR, so it reaches the buffer through the explicit
     // constructor: a buffer is an ordinary value and nothing coerces into it
     // (OD-69).
-    let prog = eval_ffi(
+    let prog = eval_with(
         "osc = sine 440.0 0.5 0.0; voice gain = osc * bufferFromDouble gain;",
         "voice 0.5",
         ffi,

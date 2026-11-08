@@ -41,7 +41,7 @@ fn a_filter_variant_is_a_name() {
         let (decls, expr) = src.rsplit_once("main = ").unwrap();
         let expr = expr.trim().trim_end_matches(';');
         assert!(
-            eval_ffi(decls, expr, ffi()).is_ok(),
+            eval_with(decls, expr, ffi()).is_ok(),
             "`{name}` must be a built-in name"
         );
     }
@@ -54,7 +54,7 @@ fn a_noise_colour_is_a_name() {
         let (decls, expr) = src.rsplit_once("main = ").unwrap();
         let expr = expr.trim().trim_end_matches(';');
         assert!(
-            eval_ffi(decls, expr, ffi()).is_ok(),
+            eval_with(decls, expr, ffi()).is_ok(),
             "`{name}` must be a built-in name"
         );
     }
@@ -74,7 +74,7 @@ fn the_old_numeric_variant_meaning_is_gone() {
     let (decls, expr) = src.rsplit_once("main = ").unwrap();
     let expr = expr.trim().trim_end_matches(';');
     assert!(
-        eval_ffi(decls, expr, ffi()).is_err(),
+        eval_with(decls, expr, ffi()).is_err(),
         "the old four-scalar shape must not type"
     );
 }
@@ -87,7 +87,7 @@ fn the_oscillator_naming_is_unchanged() {
         let (decls, expr) = src.rsplit_once("main = ").unwrap();
         let expr = expr.trim().trim_end_matches(';');
         assert!(
-            eval_ffi(decls, expr, ffi()).is_ok(),
+            eval_with(decls, expr, ffi()).is_ok(),
             "`{name}` must still work"
         );
     }

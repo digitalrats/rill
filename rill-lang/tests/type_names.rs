@@ -27,7 +27,7 @@ fn compile(src: &str) -> Result<String, String> {
         .rsplit_once("main = ")
         .expect("the source must bind `main`");
     let expr = expr.trim().trim_end_matches(';');
-    match eval_ffi(decls, expr, ForeignRegistry::<f32>::new()) {
+    match eval_with(decls, expr, ForeignRegistry::<f32>::new()) {
         Ok(world) => {
             let v = world.result().expect("the run must produce a result");
             // An `Integer` is a SUM now, so its readable form is its VALUE —

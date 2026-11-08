@@ -23,7 +23,7 @@ fn actor_param_defaults_to_zero() {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     assert_eq!(value_output(&prog), rill_lang::arena::Value32::Double(0.0));
 }
 

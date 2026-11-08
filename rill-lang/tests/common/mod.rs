@@ -1,5 +1,12 @@
 //! Shared world/eval helpers for the rill-lang integration tests.
 //!
+//! **This module is TEST INFRASTRUCTURE, not part of the crate's API.** Every
+//! item here exists so a suite can write one line instead of the three-step
+//! public sequence (`compile_eval` → build a `WorldState` → `test_eval`), and
+//! the third step's configuration (a 44.1 kHz rate, a caller-supplied factory
+//! registry) is what these helpers add. A consumer outside the test suite calls
+//! the three public functions directly.
+//!
 //! Each helper compiles a value expression with
 //! [`compile_eval`](rill_lang::compile_eval), seats a fresh world for the
 //! resulting IR (the foreign factory registry is owned by the world), and runs
@@ -36,8 +43,14 @@ pub fn eval(decls: &str, expr: &str) -> Result<WorldState<f32, 256>, CompileErro
     eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Strict)
 }
 
-/// Like [`eval`], with the caller's foreign registry (moved into the world).
-pub fn eval_ffi(
+/// [`eval`] for an expression that CALLS registered builtins: the registry is
+/// moved into the fresh world, because a built-in instance is created by
+/// execution against the world's own factory table.
+///
+/// The name says what the CALL does (evaluate, with a registry), not which
+/// subsystem the expression happens to use: an expression that calls nothing
+/// passes `ForeignRegistry::new()` and is otherwise identical to [`eval`].
+pub fn eval_with(
     decls: &str,
     expr: &str,
     ffi: ForeignRegistry<f32>,
@@ -45,7 +58,7 @@ pub fn eval_ffi(
     eval_mode::<256>(decls, expr, ffi, Mode::Strict)
 }
 
-/// Like [`eval_ffi`], under an explicit evaluation mode and block size.
+/// Like [`eval_with`], under an explicit evaluation mode and block size.
 pub fn eval_mode<const BUF: usize>(
     decls: &str,
     expr: &str,

@@ -21,14 +21,14 @@ fn ffi() -> ForeignRegistry<f32> {
 /// A program that builds one buffer owns one live page.
 #[test]
 fn one_constructed_buffer_holds_one_live_page() {
-    let world = eval_ffi("", "bufferFromDouble 1.0", ffi()).expect("must run");
+    let world = eval_with("", "bufferFromDouble 1.0", ffi()).expect("must run");
     assert_eq!(world.buffer_pages(), 1, "one constructor, one live page");
 }
 
 /// A scalar program owns NO pages: the constructor is what takes one.
 #[test]
 fn a_scalar_program_owns_no_pages() {
-    let world = eval_ffi("", "1.0 + 2.0", ffi()).expect("must run");
+    let world = eval_with("", "1.0 + 2.0", ffi()).expect("must run");
     assert_eq!(world.buffer_pages(), 0);
 }
 
@@ -36,7 +36,7 @@ fn a_scalar_program_owns_no_pages() {
 #[test]
 fn two_constructors_own_two_pages() {
     let world =
-        eval_ffi("", "(\\a -> (\\b -> b) a) (bufferFromDouble 1.0)", ffi()).expect("must run");
+        eval_with("", "(\\a -> (\\b -> b) a) (bufferFromDouble 1.0)", ffi()).expect("must run");
     assert!(
         world.buffer_pages() >= 1,
         "at least the constructed page lives"
@@ -46,7 +46,7 @@ fn two_constructors_own_two_pages() {
 /// The page carries the samples the constructor wrote, through the pool.
 #[test]
 fn a_page_carries_the_constructed_samples() {
-    let world = eval_ffi("", "bufferFromDouble 7.0", ffi()).expect("must run");
+    let world = eval_with("", "bufferFromDouble 7.0", ffi()).expect("must run");
     let mut out = [0.0f32; 8];
     assert!(world.copy_buffer(world.result().unwrap(), &mut out));
     assert!(out.iter().all(|&v| v == 7.0), "got {out:?}");
@@ -57,7 +57,7 @@ fn a_page_carries_the_constructed_samples() {
 /// frame's registers).
 #[test]
 fn a_frame_result_survives_the_frame() {
-    let world = eval_ffi(
+    let world = eval_with(
         "",
         "(\\b -> b * bufferFromDouble 4.0) (bufferFromDouble 1.0)",
         ffi(),

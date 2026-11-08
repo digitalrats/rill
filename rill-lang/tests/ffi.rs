@@ -44,7 +44,7 @@ fn buffer_typeclass_registers_from_signal_prelude() {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     assert_eq!(
         prog.arena().get(prog.result().unwrap()).unwrap(),
         &rill_lang::arena::Value::Double(1.0)
@@ -414,7 +414,7 @@ fn foreign_fn_runs_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -430,7 +430,7 @@ fn foreign_fn_not_registered_is_compile_error() {
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
-    let err = match eval_ffi(src, "main", ffi).map(|_| ()) {
+    let err = match eval_with(src, "main", ffi).map(|_| ()) {
         Err(e) => e,
         Ok(()) => panic!("expected an error for an unregistered foreign builtin"),
     };
@@ -733,7 +733,7 @@ fn analog_moog_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -766,7 +766,7 @@ fn eq_parametric_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -840,7 +840,7 @@ fn digital_effects_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -869,7 +869,7 @@ fn digital_effects_distortion_runs() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -906,7 +906,7 @@ fn digital_effects_limiter_runs() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -933,7 +933,7 @@ fn generators_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -966,7 +966,7 @@ fn saw_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -994,7 +994,7 @@ fn square_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1021,7 +1021,7 @@ fn triangle_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1053,7 +1053,7 @@ fn noise_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1080,7 +1080,7 @@ fn leaky_integrator_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1114,7 +1114,7 @@ fn lowpass_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1146,7 +1146,7 @@ fn biquad_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1177,7 +1177,7 @@ fn integrator_ffi_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));
@@ -1208,7 +1208,7 @@ fn eq_parametric_ffi_two_bands() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));

@@ -21,7 +21,7 @@ fn run_buffer(src: &str) -> Vec<f32> {
     let (decls, expr) = split_main(src);
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let prog = eval_ffi(decls, expr, ffi)
+    let prog = eval_with(decls, expr, ffi)
         .unwrap_or_else(|e| panic!("program must compile and run: {e}\nsource:\n{src}"));
     let mut out = [0.0f32; 256];
     assert!(
@@ -44,7 +44,7 @@ fn split_main(src: &str) -> (&str, &str) {
 fn compile_err(src: &str) -> String {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    match eval_ffi(split_main(src).0, split_main(src).1, ffi) {
+    match eval_with(split_main(src).0, split_main(src).1, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("expected a compile error, got a successful run:\n{src}"),
     }

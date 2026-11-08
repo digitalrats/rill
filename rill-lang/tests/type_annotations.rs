@@ -26,7 +26,7 @@ fn run_value(src: &str) -> Value {
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
     let prog =
-        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+        eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
     prog.arena().get(v).expect("the result ref is live").clone()
 }
@@ -37,7 +37,7 @@ fn compile_err(src: &str) -> String {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    match eval_ffi(decls, expr, ForeignRegistry::<f32>::new()) {
+    match eval_with(decls, expr, ForeignRegistry::<f32>::new()) {
         Ok(_) => panic!("expected the program to be rejected\nsrc:\n{src}"),
         Err(e) => format!("{e}"),
     }

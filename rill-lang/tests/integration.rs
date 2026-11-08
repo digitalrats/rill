@@ -20,7 +20,7 @@ fn run_values(src: &str) -> Vec<f64> {
     };
     let ffi = ForeignRegistry::<f32>::new();
     let prog =
-        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+        eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap() {
         _ => list_elems(&prog, v)
@@ -53,7 +53,7 @@ fn math_builtin_abs() {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let prog =
-        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+        eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 4];
     assert!(prog.copy_buffer(r, &mut out));

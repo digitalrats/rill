@@ -184,7 +184,7 @@ fn a_list_signature_runs_end_to_end() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ForeignRegistry::<f32>::new())
+    let prog = eval_with(decls, expr, ForeignRegistry::<f32>::new())
         .unwrap_or_else(|e| panic!("a list-typed program must compile and run: {e}"));
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(

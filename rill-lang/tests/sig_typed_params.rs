@@ -21,7 +21,7 @@ fn run_value(src: &str) -> Value {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     prog.arena().get(v).unwrap().clone()
 }
@@ -41,7 +41,7 @@ fn run_num(src: &str) -> f64 {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap() {
         Value::Double(x) => *x,
@@ -104,7 +104,7 @@ fn signature_less_accessor_call_names_the_missing_annotation() {
     // suggest annotating the parameter's type.
     let (decls, expr) = ("at a i = a ! i;", "at (0, 9) 9");
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(decls, expr, ffi) {
+    let msg = match eval_with(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("the signature-less accessor call must fail to compile"),
     };

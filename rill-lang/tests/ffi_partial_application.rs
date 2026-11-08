@@ -20,7 +20,7 @@ fn run_value(ffi: ForeignRegistry<f32>, src: &str) -> WorldState<f32, 256> {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    eval_ffi(decls, expr, ffi).unwrap()
+    eval_with(decls, expr, ffi).unwrap()
 }
 
 #[test]

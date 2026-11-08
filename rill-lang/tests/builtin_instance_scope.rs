@@ -34,7 +34,7 @@ fn ffi() -> ForeignRegistry<f32> {
 fn counts(src: &str) -> (usize, usize) {
     let (decls, expr) = src.rsplit_once("main = ").expect("a `main` binding");
     let expr = expr.trim().trim_end_matches(';');
-    let p = eval_ffi(decls, expr, ffi()).expect("the program must compile");
+    let p = eval_with(decls, expr, ffi()).expect("the program must compile");
     (p.live_builtin_count(), p.builtin_instance_count())
 }
 

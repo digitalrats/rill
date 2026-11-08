@@ -33,7 +33,7 @@ fn run(src: &str) -> (WorldState<f32, 256>, Value) {
     let (decls, expr) = split_main(src);
     let ffi = ForeignRegistry::<f32>::new();
     let prog =
-        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+        eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = output(&prog);
     (prog, v)
 }
@@ -81,7 +81,7 @@ fn buffer_program(src: &str) -> (WorldState<f32, 256>, Value) {
     let mut ffi = ForeignRegistry::<f32>::new();
     rill_lang::register::register_foreign_generators(&mut ffi);
     let prog =
-        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+        eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = output(&prog);
     (prog, v)
 }
@@ -95,7 +95,7 @@ fn buffer_program(src: &str) -> (WorldState<f32, 256>, Value) {
 fn fault(src: &str) -> String {
     let (decls, expr) = split_main(src);
     let ffi = ForeignRegistry::<f32>::new();
-    match eval_ffi(decls, expr, ffi) {
+    match eval_with(decls, expr, ffi) {
         Ok(_) => panic!("expected a fault, but the program ran\nsrc:\n{src}"),
         Err(rill_lang::CompileError::Unsupported(msg)) => msg,
         Err(other) => panic!("expected a latched processing fault, got {other:?}\nsrc:\n{src}"),
@@ -361,7 +361,7 @@ fn index_is_the_ix_offset_method_only() {
     // An ARRAY is not an `Ix` index type: `index` applied to one is a type
     // error. The two roles are separate names now, so nothing guesses.
     let arr = "listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]";
-    let msg = match eval_ffi("", &format!("index ({arr}) 1"), ForeignRegistry::new()) {
+    let msg = match eval_with("", &format!("index ({arr}) 1"), ForeignRegistry::new()) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("`index` over an Array must be a type error, not a read"),
     };

@@ -26,7 +26,7 @@ fn atan2_over_buffers_is_elementwise() {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ffi();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 64];
     assert!(prog.copy_buffer(r, &mut out));

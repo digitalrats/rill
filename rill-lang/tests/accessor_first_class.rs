@@ -26,7 +26,7 @@ fn run_value(src: &str) -> Value {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     prog.arena().get(v).unwrap().clone()
 }
@@ -119,7 +119,7 @@ fn mismatching_call_still_names_the_annotation() {
     // names `at` and points at the missing parameter annotation.
     let (decls, expr) = ("at a i = a ! i;", "at (0, 9) 9");
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(decls, expr, ffi) {
+    let msg = match eval_with(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("the mismatching call must fail to compile"),
     };
@@ -169,7 +169,7 @@ fn bare_ref_to_a_signature_less_accessor_is_a_compile_error() {
     // and surfacing a misleading `no instance of `Ix` for type `Pair``.
     let (decls, expr) = ("at a i = a ! i;\ng = at;", "g");
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(decls, expr, ffi) {
+    let msg = match eval_with(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("a bare reference to the accessor must fail to compile"),
     };
@@ -266,7 +266,7 @@ fn recursive_signature_less_accessor_is_a_compile_error() {
         "at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1",
     );
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(decls, expr, ffi) {
+    let msg = match eval_with(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("a recursive accessor must fail to compile"),
     };

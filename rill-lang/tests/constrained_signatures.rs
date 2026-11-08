@@ -56,7 +56,7 @@ fn constrained_signature_does_not_break_typechecking() {
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
     let prog =
-        eval_ffi(decls, expr, ffi).expect("a constrained signature must not break compilation");
+        eval_with(decls, expr, ffi).expect("a constrained signature must not break compilation");
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -121,7 +121,7 @@ main = ixmap (Pair { first: 0, second: 2 }) f (listArray (Pair { first: 0, secon
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_ffi(decls, expr, ffi) {
+    let msg = match eval_with(decls, expr, ffi) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("the bare named-function argument must fail to compile"),
     };
@@ -142,6 +142,6 @@ main = ixmap (Pair { first: 0, second: 2 }) (\x -> x) (listArray (Pair { first: 
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let ok_expr = ok_expr.trim().trim_end_matches(';');
-    eval_ffi(ok_defs, ok_expr, ForeignRegistry::<f32>::new())
+    eval_with(ok_defs, ok_expr, ForeignRegistry::<f32>::new())
         .expect("a lambda literal must keep the constrained call typechecking");
 }

@@ -36,7 +36,7 @@ fn buffer(src: &str) -> Vec<f32> {
         .rsplit_once("main = ")
         .expect("the source must bind `main`");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi()).expect("the program must compile");
+    let prog = eval_with(decls, expr, ffi()).expect("the program must compile");
     let r = prog.result().expect("whole-buffer result expected");
     let mut out = [0.0f32; 256];
     assert!(prog.copy_buffer(r, &mut out), "the result must be a buffer");
@@ -151,7 +151,7 @@ fn onepole_takes_only_a_cutoff() {
     let (decls, expr) = src.rsplit_once("main = ").unwrap();
     let expr = expr.trim().trim_end_matches(';');
     assert!(
-        eval_ffi(decls, expr, ffi()).is_err(),
+        eval_with(decls, expr, ffi()).is_err(),
         "`onepole` has one control (cutoff); a second scalar must be rejected, \
          not accepted and discarded"
     );

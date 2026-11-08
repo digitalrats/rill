@@ -14,13 +14,13 @@ fn ffi() -> ForeignRegistry<f32> {
 
 #[test]
 fn compiles_simple_graph() {
-    let result = eval_ffi("", "sine 440.0 0.5 0.0", ffi());
+    let result = eval_with("", "sine 440.0 0.5 0.0", ffi());
     assert!(result.is_ok(), "should compile and run the simple graph");
 }
 
 #[test]
 fn single_algorithm_works() {
-    let result = eval_ffi("", "sine 440.0 0.5 0.0", ffi());
+    let result = eval_with("", "sine 440.0 0.5 0.0", ffi());
     assert!(result.is_ok(), "single algorithm should compile and run");
 }
 
@@ -32,7 +32,7 @@ fn engine_executes_and_produces_output() {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ffi();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
 
     let r = prog.result().expect("whole-buffer result expected");
     let mut output = [0.0f32; 8];
@@ -59,7 +59,7 @@ fn engine_with_param_compiles_and_processes() {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ffi();
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
 
     let r = prog.result().expect("whole-buffer result expected");
     let mut output = [0.0f32; 8];

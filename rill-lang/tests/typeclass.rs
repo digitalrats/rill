@@ -32,7 +32,7 @@ fn run(src: &str) -> WorldState<f32, 256> {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    eval_ffi(decls, expr, ffi).unwrap()
+    eval_with(decls, expr, ffi).unwrap()
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn typeclass_selects_instance_by_argument_type() {
     let (decls, expr) = ambiguous
         .rsplit_once("main = ")
         .expect("the source must bind `main`");
-    match eval_ffi(
+    match eval_with(
         decls,
         expr.trim().trim_end_matches(';'),
         ForeignRegistry::<f32>::new(),
@@ -495,7 +495,7 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     };
     let run = |src: &str| {
         let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
-        let world = eval_ffi(
+        let world = eval_with(
             decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
@@ -518,7 +518,7 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     }
     // With NO position the binding is still defaulted to `Integer`, so the value
     // is exact — decoded from the sum, which is the representation now.
-    let world = eval_ffi("", "let a = 1 in a + 2", ForeignRegistry::<f32>::new())
+    let world = eval_with("", "let a = 1 in a + 2", ForeignRegistry::<f32>::new())
         .expect("the defaulted binding must compile");
     assert_eq!(
         common::integer_value(&world, world.arena().get(world.result().unwrap()).unwrap()),
@@ -552,7 +552,7 @@ fn from_integral_is_from_integer_of_to_integer() {
     };
     let run = |src: &str| {
         let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
-        let world = eval_ffi(
+        let world = eval_with(
             decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
@@ -564,7 +564,7 @@ fn from_integral_is_from_integer_of_to_integer() {
         run("x :: Double;\nx = fromIntegral (3 :: Int);\nmain = x;"),
         rill_lang::arena::Value::Double(3.0)
     );
-    let world = eval_ffi(
+    let world = eval_with(
         "x :: Integer;\nx = fromIntegral (3 :: Int);",
         "x",
         ForeignRegistry::<f32>::new(),
@@ -596,7 +596,7 @@ fn integral_division_satisfies_the_report_sign_laws() {
     //   (3, 1, 3, 1, -3, -1, -4, 1)
     let run_num = |src: &str| {
         let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
-        let world = eval_ffi(
+        let world = eval_with(
             decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
@@ -679,7 +679,7 @@ fn integral_division_satisfies_the_report_sign_laws() {
     // `toInteger` widens exactly.
     let to_int = |src: &str| {
         let (decls, expr) = src.rsplit_once("main = ").expect("the source binds `main`");
-        let world = eval_ffi(
+        let world = eval_with(
             decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
@@ -772,7 +772,7 @@ fn an_open_expectation_defers_instead_of_failing() {
         let (decls, expr) = src
             .rsplit_once("main = ")
             .expect("the source must bind `main`");
-        let world = eval_ffi(
+        let world = eval_with(
             decls,
             expr.trim().trim_end_matches(';'),
             ForeignRegistry::<f32>::new(),
@@ -805,7 +805,7 @@ fn an_open_expectation_defers_instead_of_failing() {
     let user =
         "typeclass Z a where { z: a; }\ninstance Z Double where { z = 1.5; }\nmain = z + 0.5;";
     let (decls, expr) = user.rsplit_once("main = ").unwrap();
-    let err = match eval_ffi(
+    let err = match eval_with(
         decls,
         expr.trim().trim_end_matches(';'),
         ForeignRegistry::<f32>::new(),

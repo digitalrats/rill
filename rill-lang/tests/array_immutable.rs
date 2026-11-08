@@ -34,7 +34,7 @@ fn run(src: &str) -> (WorldState<f32, 256>, Value) {
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
     let prog =
-        eval_ffi(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+        eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = output(&prog);
     (prog, v)
 }
@@ -54,7 +54,7 @@ fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value)
                     .expect("the source must bind `main` to the evaluated expression");
                 let expr = expr.trim().trim_end_matches(';');
                 let ffi = ForeignRegistry::<f32>::new();
-                let prog = eval_ffi(decls, expr, ffi)
+                let prog = eval_with(decls, expr, ffi)
                     .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
                 let v = output(&prog);
                 f(&prog, &v)
@@ -94,7 +94,7 @@ fn fault(src: &str) -> String {
                     .expect("the source must bind `main` to the evaluated expression");
                 let expr = expr.trim().trim_end_matches(';');
                 let ffi = ForeignRegistry::<f32>::new();
-                match eval_ffi(decls, expr, ffi) {
+                match eval_with(decls, expr, ffi) {
                     Ok(_) => panic!("expected a fault, but the program ran\nsrc:\n{src}"),
                     Err(rill_lang::CompileError::Unsupported(msg)) => msg,
                     Err(other) => {

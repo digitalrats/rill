@@ -52,7 +52,7 @@ fn run_block(expr: &str) -> Vec<f32> {
 fn run_block_with(decls: &str, expr: &str) -> Vec<f32> {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let world = eval_ffi(decls, expr, ffi)
+    let world = eval_with(decls, expr, ffi)
         .unwrap_or_else(|e| panic!("run failed for:\n{decls}\n{expr}\n{e}"));
     let r = world.result().expect("a whole-buffer result was expected");
     let mut got = [0.0f32; 256];

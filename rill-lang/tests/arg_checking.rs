@@ -18,14 +18,14 @@ use rill_lang::error::CompileError;
 /// Evaluate the `main` expression of `src` and return its value.
 ///
 /// `src` must bind `main` to the expression under test; the definitions before
-/// it are handed to [`eval_ffi`] as the definition group.
+/// it are handed to [`eval_with`] as the definition group.
 fn run_value(src: &str) -> Value {
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    let prog = eval_ffi(decls, expr, ffi).expect("the program must compile and run");
+    let prog = eval_with(decls, expr, ffi).expect("the program must compile and run");
     let v = prog.result().expect("the run must produce a single result");
     prog.arena().get(v).unwrap().clone()
 }
@@ -38,7 +38,7 @@ fn rejection(src: &str) -> String {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
-    match eval_ffi(decls, expr, ffi) {
+    match eval_with(decls, expr, ffi) {
         Err(e) => match e {
             CompileError::Type { msg, .. } => msg,
             other => panic!("expected a type error, got {other:?}"),

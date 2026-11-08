@@ -457,7 +457,7 @@ fn an_ix_body_still_compiles() {
         "",
         "(listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) ! 1",
     );
-    let world = eval_ffi(decls, expr, rill_lang::ffi::ForeignRegistry::<f32>::new())
+    let world = eval_with(decls, expr, rill_lang::ffi::ForeignRegistry::<f32>::new())
         .expect("the array helpers must keep working end to end");
     let v = world
         .result()

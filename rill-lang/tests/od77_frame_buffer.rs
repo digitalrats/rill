@@ -27,7 +27,7 @@ fn ffi() -> ForeignRegistry<f32> {
 /// yields the multiplied samples.
 #[test]
 fn a_buffer_built_inside_a_frame_does_not_panic() {
-    let world = eval_ffi(
+    let world = eval_with(
         "",
         "(\\b -> b * bufferFromDouble 2.0) (bufferFromDouble 1.0)",
         ffi(),
@@ -49,7 +49,7 @@ fn a_buffer_built_inside_a_frame_does_not_panic() {
 /// and not a coincidence.
 #[test]
 fn the_frame_buffer_holds_the_multiplied_samples() {
-    let world = eval_ffi(
+    let world = eval_with(
         "",
         "(\\b -> b * bufferFromDouble 3.0) (bufferFromDouble 1.0)",
         ffi(),
@@ -63,8 +63,8 @@ fn the_frame_buffer_holds_the_multiplied_samples() {
 /// Each constructor call gets its OWN page, so two buffers cannot alias.
 #[test]
 fn two_constructed_buffers_do_not_share_a_page() {
-    let a = eval_ffi("", "bufferFromDouble 1.0", ffi()).expect("must run");
-    let b = eval_ffi("", "bufferFromDouble 5.0", ffi()).expect("must run");
+    let a = eval_with("", "bufferFromDouble 1.0", ffi()).expect("must run");
+    let b = eval_with("", "bufferFromDouble 5.0", ffi()).expect("must run");
     let mut oa = [0.0f32; 8];
     let mut ob = [0.0f32; 8];
     assert!(a.copy_buffer(a.result().unwrap(), &mut oa));
@@ -77,7 +77,7 @@ fn two_constructed_buffers_do_not_share_a_page() {
 /// A scalar program must not carve buffer pages at all.
 #[test]
 fn a_scalar_program_does_not_carve_buffer_pages() {
-    let world = eval_ffi("", "1.0 + 2.0", ffi()).expect("must run");
+    let world = eval_with("", "1.0 + 2.0", ffi()).expect("must run");
     assert_eq!(
         world.buffer_pages(),
         0,

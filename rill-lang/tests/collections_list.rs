@@ -14,7 +14,7 @@ fn run(src: &str) -> WorldState<f32, 256> {
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    eval_ffi(decls, expr, ffi).unwrap()
+    eval_with(decls, expr, ffi).unwrap()
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn colon_seq_still_composes_buffers() {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let prog = eval_ffi(decls, expr, ffi).unwrap();
+    let prog = eval_with(decls, expr, ffi).unwrap();
     let mut out = [0.0f32; 64];
     let r = prog.result().unwrap();
     assert!(prog.copy_buffer(r, &mut out));
