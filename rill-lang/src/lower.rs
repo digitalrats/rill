@@ -3540,9 +3540,17 @@ impl<'a> Lowerer<'a> {
                                 field_tys.push(ft);
                             }
                             let dst = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueConstructRecord {
+                            // A PRODUCT is constructor 0 of its type, exactly as
+                            // GHC represents `data P = MkP …` — the same
+                            // `Sum(tag, payload)` shape a sum uses. `ValueMatch`
+                            // and `BranchCtor` read a constructor TAG, so a
+                            // product built as a tagless `Record` could be
+                            // constructed but never pattern-matched (measured:
+                            // `case P { x } of { P r -> r }` returned no value).
+                            self.emit_value(ValueInstr::ValueConstructSum {
                                 dst,
-                                fields: field_regs,
+                                ctor: 0,
+                                payload: field_regs,
                             });
                             // Propagate the record's concrete type args when the
                             // outer expected carries them, so a projection /
@@ -12306,11 +12314,18 @@ mod tests {
 
     #[test]
     fn record_construct_lowers_to_value_track() {
+        // A product is constructor 0 of its type — the SAME instruction a sum
+        // uses, so `ValueMatch`/`BranchCtor` can read its tag. Building it as a
+        // tagless `Record` made a product constructible but unmatchable.
         let ir = ir_of("data Point = { x: Double, y: Double }; main = Point { x: 1.0, y: 2.0 }");
-        assert!(ir.value_blocks[0]
-            .instrs
-            .iter()
-            .any(|i| matches!(i, ValueInstr::ValueConstructRecord { .. })));
+        assert!(
+            ir.value_blocks[0]
+                .instrs
+                .iter()
+                .any(|i| matches!(i, ValueInstr::ValueConstructSum { ctor: 0, .. })),
+            "a product must lower to `ValueConstructSum` with constructor 0, got: {:?}",
+            ir.value_blocks[0].instrs
+        );
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn value_tuple_is_pair() {
     // `(1.0, 2.0)` in value position is a `Pair { first, second }`.
     let prog = run("main = (1.0, 2.0);");
     match prog.arena().get(prog.result().unwrap()).unwrap() {
-        rill_lang::arena::Value::Record(fields) => {
+        rill_lang::arena::Value::Record(fields) | rill_lang::arena::Value::Sum(_, fields) => {
             assert_eq!(fields.len(), 2);
             assert_eq!(
                 prog.arena().get(fields[0]).unwrap(),

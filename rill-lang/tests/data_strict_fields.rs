@@ -33,7 +33,7 @@ fn strict_record_field_divergence_is_bottom() {
         Mode::Complete,
     );
     let fields = match prog.arena().get(v).unwrap() {
-        Value::Record(fs) => fs.clone(),
+        Value::Record(fs) | Value::Sum(_, fs) => fs.clone(),
         other => panic!("expected a Record, got {other:?}"),
     };
     match prog.arena().get(fields[0]).unwrap() {
@@ -58,7 +58,7 @@ fn lazy_record_field_stores_divergence_unforced() {
         Mode::Complete,
     );
     let fields = match prog.arena().get(v).unwrap() {
-        Value::Record(fs) => fs.clone(),
+        Value::Record(fs) | Value::Sum(_, fs) => fs.clone(),
         other => panic!("expected a Record, got {other:?}"),
     };
     match prog.arena().get(fields[0]).unwrap() {

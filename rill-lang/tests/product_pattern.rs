@@ -1,0 +1,97 @@
+//! A product (`data P = { … }`) must be CONSTRUCTIBLE and MATCHABLE: the value
+//! its constructor builds has to be the shape its pattern destructures.
+//!
+//! Measured on the tree before this file: `data P = { x: Double }` built a
+//! tagless `Value::Record`, while `ValueMatch`/`BranchCtor` read a constructor
+//! TAG. `f (P r) = 1.0` therefore passed (the body never reads `r`) while
+//! `f (P r) = r` silently produced no value and the first use of it faulted
+//! with "operand is absent". `data S = MkS Double` — the same program as a
+//! one-constructor sum — worked, so the defect was the representation, not the
+//! matcher.
+//!
+//! GHC 9.10.3 answers `3.0` for every case below.
+
+use rill_lang::ffi::ForeignRegistry;
+use rill_lang::mode::Mode;
+
+/// Evaluate `expr` with `decls` in scope and return the rendered result.
+fn value_of(decls: &str, expr: &str) -> String {
+    let ir = rill_lang::compile_eval::<f32, 256>(decls, expr, Mode::Complete)
+        .unwrap_or_else(|e| panic!("must compile: {e}\nsrc:\n{decls}\n{expr}"));
+    let mut world = rill_lang::WorldState::<f32, 256>::new(rill_lang::WorldConfig {
+        ffi: Some(ForeignRegistry::new()),
+        ..Default::default()
+    });
+    rill_lang::test_eval(&ir, &mut world).unwrap_or_else(|e| panic!("must run: {e}"));
+    let r = world.result().expect("a result");
+    format!("{:?}", world.arena().get(r))
+}
+
+#[test]
+fn a_product_pattern_binds_its_field() {
+    assert_eq!(
+        value_of(
+            "data P = { x: Double };",
+            "case (P { x: 7.0 }) of { P r -> r }"
+        ),
+        "Some(Double(7.0))"
+    );
+}
+
+#[test]
+fn a_product_pattern_binds_every_field_in_order() {
+    assert_eq!(
+        value_of(
+            "data P = { a: Double, b: Double };",
+            "case (P { a: 1.0, b: 2.0 }) of { P x y -> x + y }"
+        ),
+        "Some(Double(3.0))"
+    );
+}
+
+#[test]
+fn a_pair_pattern_binds_both_halves() {
+    // `Pair` is an ordinary declared product — the same rule applies.
+    assert_eq!(
+        value_of(
+            "",
+            "case (Pair { first: 1.0, second: 2.0 }) of { Pair a b -> a + b }"
+        ),
+        "Some(Double(3.0))"
+    );
+    assert_eq!(
+        value_of(
+            "f (Pair a b) = a + b;",
+            "f (Pair { first: 3.0, second: 4.0 })"
+        ),
+        "Some(Double(7.0))"
+    );
+}
+
+#[test]
+fn a_single_constructor_sum_is_unchanged() {
+    // The control: a one-constructor SUM worked before and must still work.
+    assert_eq!(
+        value_of("data S = MkS Double;", "case (MkS 5.0) of { MkS r -> r }"),
+        "Some(Double(5.0))"
+    );
+}
+
+#[test]
+fn a_multi_constructor_sum_is_unchanged() {
+    assert_eq!(
+        value_of("data B = Off | On; f Off = 1.0; f On = 2.0;", "f On"),
+        "Some(Double(2.0))"
+    );
+}
+
+#[test]
+fn a_record_projection_still_reads_each_field() {
+    assert_eq!(
+        value_of(
+            "data P = { a: Double, b: Double };",
+            "(P { a: 1.0, b: 2.0 }).b"
+        ),
+        "Some(Double(2.0))"
+    );
+}

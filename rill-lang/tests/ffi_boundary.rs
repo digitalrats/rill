@@ -60,6 +60,6 @@ fn two_buffers_can_be_combined_as_one_pair_result() {
     let r = w.result().expect("one result");
     assert!(matches!(
         w.arena().get(r),
-        Some(rill_lang::arena::Value::Record(_))
+        Some(rill_lang::arena::Value::Record(_)) | Some(rill_lang::arena::Value::Sum(..))
     ));
 }

@@ -105,7 +105,7 @@ fn fault(src: &str) -> String {
 /// The two field VALUES of a `Pair` record output, resolved through the arena.
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
-        Value::Record(fields) if fields.len() == 2 => fields,
+        Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
         other => panic!("expected a Pair record, got {other:?}"),
     };
     (
@@ -123,7 +123,9 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 /// field as a LIST must take the ref rather than the clone.
 fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
     match v {
-        Value::Record(fields) if fields.len() == 2 => (fields[0], fields[1]),
+        Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => {
+            (fields[0], fields[1])
+        }
         other => panic!("expected a Pair record, got {other:?}"),
     }
 }
@@ -360,14 +362,20 @@ fn index_is_the_ix_offset_method_only() {
     );
     // An ARRAY is not an `Ix` index type: `index` applied to one is a type
     // error. The two roles are separate names now, so nothing guesses.
+    //
+    // The wording is the one GHC 9.10.3 produces for the same program — a
+    // unification failure between the index PAIR and the array, not a missing
+    // `Ix` instance:
+    //   Couldn't match expected type: (a0, a0)
+    //            with actual type: Array i0 Int
     let arr = "listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]";
     let msg = match eval_with("", &format!("index ({arr}) 1"), ForeignRegistry::new()) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("`index` over an Array must be a type error, not a read"),
     };
     assert!(
-        msg.contains("Ix"),
-        "the type error must be the missing `Ix` instance for `Array`, got: {msg}"
+        msg.contains("Array"),
+        "the type error must mention the array/pair mismatch, got: {msg}"
     );
 }
 

@@ -298,7 +298,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
         let action = force(ir, world, action, &mut drops);
         // `IO a = { unIO: World -> Pair World a }`: field 0 is the computation.
         let un_io = match world.arena.get(action) {
-            Some(Value::Record(fields)) => fields.first().copied(),
+            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
             _ => None,
         };
         if let Some(un_io) = un_io {
@@ -330,7 +330,9 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                     // final effect must be materialized before the pair (and
                     // the closure environment it pins) is released.
                     let payload = match world.arena.get(pair) {
-                        Some(Value::Record(fields)) => fields.get(1).copied(),
+                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
+                            fields.get(1).copied()
+                        }
                         _ => None,
                     };
                     applied = payload.is_some();
@@ -496,6 +498,10 @@ fn value_reg_ctor<T: Transcendental, const BUF: usize>(
         .and_then(|r| world.arena.get(r))
     {
         Some(Value::Sum(c, _)) => Some(*c),
+        // A tagless product is constructor 0, so a `BranchCtor` test against 0
+        // must succeed for it — the tag it never carried is implied by the
+        // shape.
+        Some(Value::Record(_)) => Some(0),
         _ => None,
     }
 }
@@ -1260,7 +1266,7 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
         // faulted with "`fromRational` needs a Rational operand". The literal
         // path hid it: a literal used to emit one fused constant, so this
         // instruction was never reached with a record (OD-74).
-        Some(Value::Record(fields)) if fields.len() == 2 => {
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) if fields.len() == 2 => {
             match (
                 integer_of(&world.arena, fields[0]),
                 integer_of(&world.arena, fields[1]),
@@ -2355,7 +2361,9 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                             write_bottom(ir, world, *dst + base, drops);
                             return;
                         }
-                        Some(Value::Record(fields)) => fields.get(*field).cloned(),
+                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
+                            fields.get(*field).cloned()
+                        }
                         _ => None,
                     };
                     // A project result is a new owner: share the field ref.
@@ -2386,13 +2394,15 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // before touching the record, so the field write below is
                     // a clean replacement.
                     let old_field: Option<ArenaRef> = match world.arena.get(new_rec) {
-                        Some(Value::Record(fields)) => fields.get(*field).cloned(),
+                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
+                            fields.get(*field).cloned()
+                        }
                         _ => None,
                     };
                     let new_field = copy_owned(ir, world, sr);
                     let wrote = match new_field {
                         Some(nf) => match world.arena.get_mut(new_rec) {
-                            Some(Value::Record(fields)) => {
+                            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
                                 fields[*field] = nf;
                                 true
                             }
@@ -2785,6 +2795,9 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let payload: Option<Vec<ArenaRef>> = match scrutinee {
                 Some(sr) => match world.arena.get(sr) {
                     Some(Value::Sum(c, fields)) if *c == *ctor => Some(fields.clone()),
+                    // A PRODUCT is constructor 0 with no tag of its own: the
+                    // `Record` shape it may still carry IS payload of tag 0.
+                    Some(Value::Record(fields)) if *ctor == 0 => Some(fields.clone()),
                     _ => None,
                 },
                 None => None,
@@ -3501,7 +3514,7 @@ fn indexed_assoc<T: Transcendental, const BUF: usize>(
     pair: ArenaRef,
 ) -> Result<(ArenaRef, ArenaRef), &'static str> {
     let fields = match world.arena.get(pair) {
-        Some(Value::Record(fields)) if fields.len() == 2 => fields,
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) if fields.len() == 2 => fields,
         _ => return Err("association is not a Pair"),
     };
     Ok((fields[0], fields[1]))
@@ -3539,7 +3552,9 @@ fn array_shape<T: Transcendental, const BUF: usize>(
     // Copy the two bound field refs out of the borrow before any `&mut world`
     // call below.
     let (b0, b1) = match world.arena.get(bounds) {
-        Some(Value::Record(fields)) if fields.len() == 2 => (fields[0], fields[1]),
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) if fields.len() == 2 => {
+            (fields[0], fields[1])
+        }
         _ => return Err("unsupported index type"),
     };
     let f0 = force(ir, world, b0, drops);
@@ -3553,18 +3568,23 @@ fn array_shape<T: Transcendental, const BUF: usize>(
     // what GHC 9.10.3 answers), so the standard `Ix Integer` /
     // `Ix (Pair Integer Integer)` instances reach here. Both tracks denote the
     // same number for any bounds an arena can hold.
-    let integral = |v: &Value<T>| matches!(v, Value::Int(_) | Value::Sum(..));
+    //
+    // Deciding by the value's SHAPE is not enough: a product (`Pair`) is
+    // `Sum(0, …)` just like an `Integer` is `Sum(tag, …)`, so "is a Sum" cannot
+    // mean "is a number". The DECISIVE question is whether the field reads as
+    // an integer at all, which is what `forced_i64` answers.
+    if let (Some(lo), Some(hi)) = (
+        forced_i64(ir, world, f0, drops),
+        forced_i64(ir, world, f1, drops),
+    ) {
+        return Ok(ArrayShape::Dim1 { lo, hi });
+    }
     match (world.arena.get(f0), world.arena.get(f1)) {
-        (Some(a), Some(b)) if integral(a) && integral(b) => {
-            let (Some(lo), Some(hi)) = (
-                forced_i64(ir, world, f0, drops),
-                forced_i64(ir, world, f1, drops),
-            ) else {
-                return Err("unsupported index type");
-            };
-            Ok(ArrayShape::Dim1 { lo, hi })
-        }
-        (Some(Value::Record(lf)), Some(Value::Record(hf))) if lf.len() == 2 && hf.len() == 2 => {
+        (Some(Value::Sum(_, lf)), Some(Value::Sum(_, hf)))
+        | (Some(Value::Record(lf)), Some(Value::Sum(_, hf)))
+        | (Some(Value::Sum(_, lf)), Some(Value::Record(hf)))
+            if lf.len() == 2 && hf.len() == 2 =>
+        {
             // Copy the four nested field refs out of the borrow, then resolve.
             let (lf0, lf1, hf0, hf1) = (lf[0], lf[1], hf[0], hf[1]);
             let l1 = forced_i64(ir, world, lf0, drops);
@@ -3623,7 +3643,7 @@ impl ArrayShape {
             // caller reports an out-of-range / unsupported fault).
             (ArrayShape::Dim2 { lo1, lo2, hi1, hi2 }, _) => {
                 let (x0, x1) = match world.arena.get(index) {
-                    Some(Value::Record(f)) if f.len() == 2 => (f[0], f[1]),
+                    Some(Value::Record(f)) | Some(Value::Sum(_, f)) if f.len() == 2 => (f[0], f[1]),
                     _ => return None,
                 };
                 let i1 = forced_i64(ir, world, x0, drops);
@@ -3666,7 +3686,7 @@ impl ArrayShape {
             }
             ArrayShape::Dim2 { .. } => {
                 let fields = match world.arena.get(index) {
-                    Some(Value::Record(f)) if f.len() == 2 => [f[0], f[1]],
+                    Some(Value::Record(f)) | Some(Value::Sum(_, f)) if f.len() == 2 => [f[0], f[1]],
                     _ => return "association index is not a Pair of Ints",
                 };
                 if forced_i64(ir, world, fields[0], drops).is_some()
@@ -4749,7 +4769,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut aborted = false;
             for pair in &assocs {
                 let fields = match world.arena.get(*pair) {
-                    Some(Value::Record(fields)) if fields.len() == 2 => [fields[0], fields[1]],
+                    Some(Value::Record(fields)) | Some(Value::Sum(_, fields))
+                        if fields.len() == 2 =>
+                    {
+                        [fields[0], fields[1]]
+                    }
                     _ => {
                         fault = Some(String::from("arrayFromAssocs: association is not a Pair"));
                         aborted = true;
@@ -4961,10 +4985,15 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `(0, -1)`, which therefore yields no elements). The size is
             // bounded by the arena's free slots up front, so an absurd computed
             // range is a clean fault rather than a long futile allocation.
-            let Some(Value::Record(fields)) = world.value_regs[base + args[0]]
+            let bounds_fields: Option<Vec<ArenaRef>> = world.value_regs[base + args[0]]
                 .and_then(|r| world.arena.get(r))
-                .cloned()
-            else {
+                .map(|v| match v {
+                    // A `Pair` is a product — constructor 0 of its type — so it
+                    // may arrive as a tagless `Record` or a `Sum(0, …)`.
+                    Value::Record(fields) | Value::Sum(_, fields) => fields.clone(),
+                    _ => Vec::new(),
+                });
+            let Some(fields) = bounds_fields else {
                 latch_fault(ir, world, "listRange: bounds operand is not a Pair");
                 world.value_regs[dst] = None;
                 return;
@@ -7244,7 +7273,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
     // record) before projecting `unIO`.
     let action = force(ir, world, action, drops);
     let un_io = match world.arena.get(action) {
-        Some(Value::Record(fields)) => fields.first().copied(),
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
         _ => None,
     };
     let Some(un_io) = un_io else {
@@ -7261,7 +7290,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
     };
     let pair = force_owned(ir, world, pair, drops)?;
     let payload = match world.arena.get(pair) {
-        Some(Value::Record(fields)) => fields.get(1).copied(),
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     };
     let out = payload.and_then(|p| {
@@ -7382,7 +7411,7 @@ fn run_forked<T: Transcendental, const BUF: usize>(
         // the world token, exactly as the entry driver does.
         let head = force(ir, world, action, drops);
         let un_io = match world.arena.get(head) {
-            Some(Value::Record(fields)) => fields.first().copied(),
+            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
             _ => None,
         };
         if let Some(un_io) = un_io {
@@ -7418,7 +7447,7 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
 ) -> Option<crate::arena::ArenaRef> {
     let head = force(ir, world, stm_value, drops);
     let un_stm = match world.arena.get(head) {
-        Some(Value::Record(fields)) => fields.first().copied(),
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
         _ => None,
     };
     // Exactly what `atomically` does with a transaction body, so a branch and a
@@ -7427,7 +7456,7 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
         .and_then(|f| apply_callable(ir, world, f, state, drops))
         .and_then(|p| force_owned(ir, world, p, drops));
     let out = pair.and_then(|p| match world.arena.get(p) {
-        Some(Value::Record(fields)) => fields.get(1).copied(),
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     });
     let out = out.and_then(|r| copy_owned(ir, world, r));
@@ -7452,7 +7481,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         let st_ref = force(ir, world, st_value, drops);
         // `STM a` is `{ unSTM: State -> Pair State a }`, shaped like `ST a`.
         let un_st = match world.arena.get(st_ref) {
-            Some(Value::Record(fields)) => fields.first().copied(),
+            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
             _ => None,
         };
         let region_id = world.next_region;
@@ -7489,7 +7518,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         // free the value being read (measured: an `orElse` whose first branch
         // succeeded lost its result — "thunk body produced no result").
         let out = pair.and_then(|p| match world.arena.get(p) {
-            Some(Value::Record(fields)) => fields.get(1).copied(),
+            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.get(1).copied(),
             _ => None,
         });
         let out = out.and_then(|r| copy_owned(ir, world, r));
@@ -7529,7 +7558,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
     // `ST s a` is `{ unST: STState -> Pair STState a }`: field 0 is the region
     // computation.
     let un_st = match world.arena.get(st_ref) {
-        Some(Value::Record(fields)) => fields.first().copied(),
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
         _ => None,
     };
     // A region id is a HANDLE, not a stack depth: two live regions must not
@@ -7561,7 +7590,9 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
                     // boundary, so the payload must be materialized while its
                     // cells are still alive.
                     let forced = match world.arena.get(pair) {
-                        Some(Value::Record(fields)) => fields.get(1).copied(),
+                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
+                            fields.get(1).copied()
+                        }
                         _ => None,
                     };
                     let forced = forced.map(|r| force(ir, world, r, drops));
