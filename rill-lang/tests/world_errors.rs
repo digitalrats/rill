@@ -96,7 +96,14 @@ fn a_faulted_io_payload_reports_the_latch_instead_of_aborting_the_run() {
     // `compile`/`run` entry. `run_main_io` forces the payload; before the fix
     // that force hit the env-split assertion and panicked in debug builds.
     let src = "main = do { write (Just \"a\") stdout; return (sine 440.0 0.5 0.0) };";
-    let mut runner = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new()).expect("compile");
+    let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("compile");
     let err = runner
         .run()
         .expect_err("an unregistered built-in must be a run error, not a panic");

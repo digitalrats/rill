@@ -2,7 +2,6 @@
 //! (backslash lambdas, `--` line comments, layout/offside `do`, curried
 //! application, nested `map`s) compiles and runs through the runner.
 
-use rill_lang::compile;
 use rill_lang::ffi::ForeignRegistry;
 
 #[test]
@@ -22,8 +21,14 @@ fn haskell2010_syntax_end_to_end() {
             write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" zs)) stdout
             return ()
     "#;
-    let mut runner = compile::<f32, 256>(src, ForeignRegistry::new())
-        .expect("the Haskell 2010 program must compile");
+    let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("the Haskell 2010 program must compile");
     runner.run().expect("the compiled program must run");
     assert_eq!(runner.stdout(), ["1.52.5"]);
 }

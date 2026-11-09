@@ -18,8 +18,14 @@ use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 
 fn run(src: &str) -> Result<Vec<String>, String> {
-    let mut runner: ProgramRunner<f32, 256> =
-        rill_lang::compile(src, ForeignRegistry::new()).map_err(|e| format!("{e:?}"))?;
+    let mut runner: ProgramRunner<f32, 256> = ProgramRunner::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
     runner.run().map_err(|e| format!("{e:?}"))?;
     Ok(runner.stdout().to_vec())
 }

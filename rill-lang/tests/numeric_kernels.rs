@@ -17,8 +17,14 @@ use rill_lang::ffi::ForeignRegistry;
 use rill_lang::register;
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -34,8 +40,14 @@ fn shows(show: &str, expr: &str) -> String {
 fn run_io(src: &str) -> String {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let mut prog =
-        compile::<f32, 256>(src, ffi).unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ffi),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -282,9 +294,12 @@ fn buffer_compare_uses_the_same_order_as_eq() {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
     // Two identical blocks compare EQ; a block against a different one does not.
-    let mut prog = compile::<f32, 256>(
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
         "main = do { write (Just (show ((compare (sine 440.0 0.5 0.0) (sine 440.0 0.5 0.0)) :: Int))) stdout; return () };",
-        ffi,
+        rill_lang::WorldConfig {
+            ffi: Some(ffi),
+            ..Default::default()
+        },
     )
     .unwrap_or_else(|e| panic!("{e}"));
     prog.run().unwrap_or_else(|e| panic!("{e}"));
@@ -361,7 +376,7 @@ fn recip_is_rejected_at_int_and_integer() {
         "main = do { write (Just (show (recip (3 :: Integer)))) stdout; return () };",
     ] {
         assert!(
-            compile::<f32, 256>(src, ForeignRegistry::new()).is_err(),
+            compile(src, rill_lang::mode::Mode::Complete,).is_err(),
             "`recip` must be rejected at an integer type: {src}"
         );
     }

@@ -18,8 +18,14 @@ fn integer_ty() -> ValueTy {
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run_out(src: &str) -> String {
-    let mut prog =
-        rill_lang::compile::<f32, 256>(src, ForeignRegistry::new()).expect("compile failed");
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("compile failed");
     prog.run().expect("run failed");
     prog.stdout().concat()
 }
@@ -979,8 +985,14 @@ fn a_point_free_definition_is_its_remaining_function() {
         rill_lang::types::infer::infer_module(&prog, Mode::Strict)
     };
     let run_out = |src: &str| {
-        let mut prog = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new())
-            .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+        let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+            src,
+            rill_lang::WorldConfig {
+                ffi: Some(ForeignRegistry::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
         prog.run()
             .unwrap_or_else(|e| panic!("`{src}` must run: {e:?}"));
         prog.stdout().concat()

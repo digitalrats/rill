@@ -25,7 +25,14 @@ use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 
 fn compile(src: &str) -> ProgramRunner<f32, 256> {
-    rill_lang::compile(src, ForeignRegistry::new()).expect("compile")
+    ProgramRunner::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("compile")
 }
 
 /// Repeated runs of a push-without-read program must not accumulate anything.

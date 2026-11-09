@@ -8131,10 +8131,8 @@ mod closure_dispatch_tests {
         // fragment computes const int 7; CallFunc copies the result to the
         // output register.
         let ir = Ir {
-            main_io_unit: false,
             decls: Vec::new(),
             exports: Vec::new(),
-            main_is_io: true,
             state: Default::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -8196,10 +8194,8 @@ mod closure_dispatch_tests {
         // The fragment returns 7, so a result of 7 proves the whole chain: the
         // table, the slot index, the callable construction, and the call.
         let ir = Ir {
-            main_io_unit: false,
             decls: Vec::new(),
             exports: Vec::new(),
-            main_is_io: true,
             state: Default::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -8266,10 +8262,8 @@ mod closure_dispatch_tests {
         // returns an EAGER closure over fragment 1, which echoes its argument;
         // register 3 is that argument (9).
         let ir = Ir {
-            main_io_unit: false,
             decls: Vec::new(),
             exports: Vec::new(),
-            main_is_io: true,
             state: Default::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -8358,10 +8352,8 @@ mod value_track_tests {
         num_value_regs: usize,
     ) -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
-            main_io_unit: false,
             decls: Vec::new(),
             exports: Vec::new(),
-            main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -9143,10 +9135,8 @@ mod lazy_track_tests {
         fragments: Vec<Arc<FragmentIr>>,
     ) -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
-            main_io_unit: false,
             decls: Vec::new(),
             exports: Vec::new(),
-            main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -9540,10 +9530,8 @@ mod dictionary_walker_tests {
     /// real world (not a bare arena) is what they run against.
     fn world() -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
-            main_io_unit: false,
             decls: Vec::new(),
             exports: Vec::new(),
-            main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),

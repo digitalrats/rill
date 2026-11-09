@@ -75,53 +75,40 @@ use rill_core::math::Transcendental;
 
 use crate::mode::Mode;
 
-/// Compile `main : IO ()` source into a runnable [`ProgramRunner`] for scalar
-/// type `T`.
+/// Compile a `module Main` source into an [`Ir`] — pure code, no world.
 ///
-/// Compilation is in `Complete` (lazy) mode unless the source carries its own
-/// `{-# MODE … #-}` pragma: the runner executes a Turing-complete program,
-/// including recursive stream helpers that `Strict` mode rejects. Compiling
-/// does not execute the program; [`ProgramRunner::run`] does.
+/// `mode` is the API default; a `{-# MODE … #-}` pragma in the source wins.
+/// Nothing about a world is decided here: the foreign factory registry, the
+/// sample rate and the arena policy all belong to whoever BUILDS a world
+/// ([`ProgramRunner::new`](crate::ProgramRunner::new) and friends), so this
+/// function needs none of them.
 ///
-/// The registry is **owned by the world** the runner holds: `ffi` resolves
-/// every `foreign`-declared built-in at seat time. The block size `BUF` bounds
-/// the buffer table; it does not affect the program's value semantics.
+/// The IR carries the module's declarations and its EXPORTS (Haskell 2010 §5.1:
+/// `module Main` exports its `main`). Nothing is checked about `main` here — a
+/// source with no `main` is a valid MODULE, and only a runner decides that it
+/// cannot be run. The entry contract lives in
+/// [`ProgramRunner::new`](crate::ProgramRunner::new), which is where a program
+/// is actually executed; [`ProgramRunner::from_source`](crate::ProgramRunner::from_source)
+/// is the one call that does both.
 ///
-/// `main` is a pure `IO ()` value, not a function: a source whose entry does
-/// not type as `IO ()` is rejected here, before any world exists.
+/// Compiling does not execute the program. To run one:
 ///
 /// ```
-/// use rill_lang::{compile, ffi::ForeignRegistry};
+/// use rill_lang::{ffi::ForeignRegistry, ProgramRunner, WorldConfig};
 ///
-/// let mut runner = compile::<f32, 256>(
+/// let mut runner = ProgramRunner::<f32, 256>::from_source(
 ///     r#"main = do { write (Just "hi") stdout; return () };"#,
-///     ForeignRegistry::new(),
+///     WorldConfig {
+///         ffi: Some(ForeignRegistry::new()),
+///         ..Default::default()
+///     },
 /// )
 /// .unwrap();
 /// runner.run().unwrap();
 /// assert_eq!(runner.stdout(), ["hi"]);
 /// ```
-pub fn compile<T: Transcendental, const BUF: usize>(
-    src: &str,
-    ffi: crate::ffi::ForeignRegistry<T>,
-) -> Result<ProgramRunner<T, BUF>, CompileError> {
-    let ir = compile_to_ir(src, Mode::Complete)?;
-    // The entry must be an `IO t` ACTION. `t` is free and its payload is
-    // discarded at run time, so requiring `IO ()` (as this crate used to)
-    // rejected programs Haskell accepts: GHC 9.10.3 runs `main = return 42`
-    // (`main :: IO Integer`) and `main = do { print 1; return 42 }`, discarding
-    // the result. A source whose entry is not an `IO` action at all — a bare
-    // `Double`, say — is still rejected, because there is no action to run.
-    if !ir.main_is_io {
-        return Err(CompileError::Unsupported(
-            "`main` must have type `IO t`".to_string(),
-        ));
-    }
-    let world = WorldState::<T, BUF>::new(WorldConfig {
-        ffi: Some(ffi),
-        ..Default::default()
-    });
-    ProgramRunner::new(ir, world)
+pub fn compile(src: &str, mode: Mode) -> Result<Ir, CompileError> {
+    compile_to_ir(src, mode)
 }
 
 /// Compile a value expression against a set of definitions into an [`Ir`].

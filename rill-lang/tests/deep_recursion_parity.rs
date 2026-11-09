@@ -2,7 +2,6 @@
 // `run_blocks` extraction (Task 1). This asserts the SAME result after the
 // unified block-walker refactor — it is a parity check, not a stack-safety
 // test (the trampoline is a deferred, separate step).
-use rill_lang::compile;
 use rill_lang::ffi::ForeignRegistry;
 
 #[test]
@@ -15,7 +14,14 @@ main = do { xs <- fromList (take 3.0 (from 10.0));
     write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return () };
 "#;
-    let mut r = compile::<f32, 256>(src, ForeignRegistry::new()).unwrap();
+    let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     r.run().unwrap();
     assert_eq!(r.stdout(), ["10.011.012.0"]);
 }

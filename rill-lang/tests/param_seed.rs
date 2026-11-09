@@ -22,7 +22,6 @@ pub mod common;
 use common::*;
 use rill_core::traits::ParamValue;
 use rill_lang::arena::Value32 as Value;
-use rill_lang::compile;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 use rill_lang::program::WorldConfig;
@@ -251,9 +250,12 @@ fn smooth_with_a_negative_sample_rate_is_identity() {
 
 #[test]
 fn a_seated_world_observes_param_changes_between_runs() {
-    let mut runner = compile::<f32, BUF>(
+    let mut runner = rill_lang::ProgramRunner::<f32, BUF>::from_source(
         r#"main = do { write (Just (show ?level)) stdout; return () };"#,
-        ForeignRegistry::new(),
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
     )
     .expect("compile");
 

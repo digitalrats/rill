@@ -309,35 +309,6 @@ fn concrete_or_double(t: ValueTy) -> ValueTy {
     }
 }
 
-/// Whether `main`'s lowered type is `IO ()` — the
-/// [`ProgramRunner`](crate::program_runner::ProgramRunner) contract.
-///
-/// The runtime payload of `()` is erased to `Double(0.0)` when it travels
-/// through a closure cell, so the static type recorded here is the only way
-/// the runner can accept the erased unit without also accepting an `IO Double`
-/// that returns `0.0`.
-/// Whether the entry has the language's SHAPE for a program entry: an `IO t`
-/// action, for ANY `t`.
-///
-/// Haskell 2010 §5.1 declares `main :: IO t` — the payload is a VARIABLE, and
-/// GHC 9.10.3 measures it as usable for every `t`:
-///
-/// | program | GHC | runs |
-/// |---|---|---|
-/// | `main = return ()` | `IO ()` | yes |
-/// | `main = return 42` | `IO Integer` | yes (result discarded) |
-/// | `main = do { print 1; return 42 }` | `IO Integer` | yes, prints `1` |
-///
-/// So the entry's RESULT is discarded, not required to be `()`. Requiring
-/// `IO ()` rejects programs Haskell accepts; that was this crate's own
-/// restriction, not the Report's.
-fn main_is_io_action(t: &ValueTy) -> bool {
-    match t {
-        ValueTy::Con(name, args) => name == "IO" && args.len() == 1,
-        _ => false,
-    }
-}
-
 /// The type arguments of a `List` value type (`[elem]`), if `t` is one.
 fn list_type_args(t: &ValueTy) -> Option<&Vec<ValueTy>> {
     match t {
@@ -11468,25 +11439,28 @@ fn lower_module(
         array_hole_frag: None,
     };
 
-    // `main :: IO ()` takes NO arguments: a program's input arrives through the
-    // IO monad (`read stdin`, `makeInputStream`), never as a pre-materialized
+    // The entry takes NO arguments: a program's input arrives through the IO
+    // monad (`read stdin`, `makeInputStream`), never as a pre-materialized
     // buffer. There is no channel parameter and no input table to fill.
     //
-    // An IO program is just a value program: `main`'s value is the `IO ()`
+    // An IO program is just a value program: `main`'s value is the `IO t`
     // action the runner applies to the realized `World`. Its value register is
     // the program's single value output (no special-casing here).
+    //
     // The FIRST export supplies the legacy single-track fields below; every
-    // declaration is lowered regardless.
+    // declaration is lowered regardless. A module with no exports (no `main`)
+    // is legal here — `first_export` is then `""` and gets no scheme.
     let first_export = exports.first().map(String::as_str).unwrap_or("");
-    let entry_scheme = tp.decl_schemes.get(first_export).ok_or_else(|| {
+    tp.decl_schemes.get(first_export).ok_or_else(|| {
         CompileError::Unsupported(format!("no inferred scheme for `{first_export}`"))
     })?;
     // Every entry lowers on the VALUE track. `Buffer` is an ordinary value type
     // — the same kind of thing as `Maybe` — so a body whose result is a Buffer
     // is just a value expression, and `compile_eval`'s `__rill_eval` entry is a
-    // value by construction. The runner's `main :: IO t` requirement lives in
-    // `compile` (where a `main` exists and a program is being run), not here:
-    // this entry point is also the value-evaluation surface.
+    // value by construction. The entry contract (`main :: IO t`) is NOT here:
+    // it lives in `ProgramRunner::new`, which is where a program is executed;
+    // this entry point is also the value-evaluation surface, where no entry
+    // `main` need exist at all.
     let mentioned: Vec<(String, ValueTy)> = tp
         .dict_selections
         .iter()
@@ -11753,22 +11727,6 @@ fn lower_module(
     // Terminate the program's value track: the entry block's fallthrough chain
     // ends here. Every existing program is a single block ending in `Halt`.
     lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
-    // The runner contract: `main : IO ()`. The static type is the
-    // only place the unit payload survives — the value track represents `()`
-    // as `Double(0.0)` once it travels through a closure cell (see
-    // `Ir::main_io_unit`).
-    // The gate: `main` must be an `IO t` ACTION. `t` is free — the payload is
-    // discarded at run time, exactly as GHC does.
-    let main_is_io = main_is_io_action(&entry_scheme.ty.vty);
-    // Whether the payload is statically `()`. This is NOT the gate; it only
-    // resolves the value track's erasure ambiguity (`()` and `0.0` share the
-    // `Double(0.0)` encoding inside a closure cell), so a `0.0` payload is
-    // treated as unit only when the type says `IO ()`.
-    let main_io_unit = main_is_io
-        && match &entry_scheme.ty.vty {
-            ValueTy::Con(_, args) => matches!(args.first(), Some(ValueTy::Unit)),
-            _ => false,
-        };
     // The program's single result register: where the entry body's value
     // landed. `lw.value_regs_out[0]` — architecturally there are no signal
     // programs (no output channels), so the result is exactly one register
@@ -11792,8 +11750,6 @@ fn lower_module(
     Ok(Ir {
         decls: decl_irs,
         exports,
-        main_is_io,
-        main_io_unit,
         state: StateLayout { _reserved: () },
         builtins: lw.builtins,
         params: lw.params,

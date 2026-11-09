@@ -10,12 +10,18 @@
 //!
 //! Measured against GHC 9.10.3: each row below is `True` there.
 
-use rill_lang::{compile, ffi::ForeignRegistry};
+use rill_lang::ffi::ForeignRegistry;
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()

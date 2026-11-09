@@ -2,14 +2,19 @@
 //! `atEnd`, `unread`, `connect`, and the `makeInputStream`/`makeOutputStream`
 //! wrappers — faithful to Haskell io-streams (`Nothing` = EOF / close).
 
-use rill_lang::compile;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 use rill_lang::run_on_stack;
 
 fn runner(src: &str) -> ProgramRunner<f32, 256> {
-    compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"))
+    ProgramRunner::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"))
 }
 
 /// Compile and run a whole program, returning its captured `stdout`.

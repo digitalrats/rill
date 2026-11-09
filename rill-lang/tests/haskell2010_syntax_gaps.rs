@@ -776,7 +776,6 @@ mod equation_order {
 /// [`capture_avoiding_instantiation`].
 mod io_program_path {
     use super::*;
-    use rill_lang::compile;
     use rill_lang::ffi::ForeignRegistry;
     use rill_lang::run_on_stack;
 
@@ -796,8 +795,14 @@ mod io_program_path {
             "{body}\nmain = do {{ write (Just (show (({name} 1.5) :: Double))) stdout; return () }};\n"
         );
         run_on_stack(16 << 20, move || {
-            let mut runner = compile::<f32, 256>(&src, ForeignRegistry::new())
-                .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"));
+            let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
+                &src,
+                rill_lang::WorldConfig {
+                    ffi: Some(ForeignRegistry::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"));
             runner
                 .run()
                 .unwrap_or_else(|e| panic!("run must succeed: {e}\nsource:\n{src}"));
@@ -834,7 +839,14 @@ mod io_program_path {
             run_on_stack(16 << 20, || {
                 let src = "dbl 0.0 = 42.0; dbl x = x;\n\
                            main = do { write (Just (show ((dbl 0.0) :: Double))) stdout; return () };";
-                let mut r = compile::<f32, 256>(src, ForeignRegistry::new()).unwrap();
+                let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+                    src,
+                    rill_lang::WorldConfig {
+                        ffi: Some(ForeignRegistry::new()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
                 r.run().unwrap();
                 r.stdout().to_vec()
             }),
@@ -849,7 +861,14 @@ mod io_program_path {
                    main = do { write (Just (show ((dbl 1.5) :: Double))) stdout; return () };";
         assert_eq!(
             run_on_stack(16 << 20, || {
-                let mut r = compile::<f32, 256>(src, ForeignRegistry::new()).unwrap();
+                let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+                    src,
+                    rill_lang::WorldConfig {
+                        ffi: Some(ForeignRegistry::new()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
                 r.run().unwrap();
                 r.stdout().to_vec()
             }),
@@ -921,9 +940,15 @@ mod io_program_path {
         let src = "return x = x + 1.0;\n\
                    main = write (Just (show ((return 1.5) :: Double))) stdout;\n";
         let out = run_on_stack(16 << 20, move || {
-            compile::<f32, 256>(src, ForeignRegistry::new())
-                .and_then(|mut r| r.run().map(|()| r.stdout().to_vec()))
-                .map_err(|e| e.to_string())
+            rill_lang::ProgramRunner::<f32, 256>::from_source(
+                src,
+                rill_lang::WorldConfig {
+                    ffi: Some(ForeignRegistry::new()),
+                    ..Default::default()
+                },
+            )
+            .and_then(|mut r| r.run().map(|()| r.stdout().to_vec()))
+            .map_err(|e| e.to_string())
         });
         assert_eq!(out.expect("a user `return` definition must work"), ["2.5"]);
     }
@@ -941,7 +966,6 @@ mod io_program_path {
 /// (the expression surface) and `compile()` + `run()` (the `main : IO ()`
 /// surface, where the `do`/`bind` desugaring is what triggers the collision).
 mod capture_avoiding_instantiation {
-    use rill_lang::compile;
     use rill_lang::ffi::ForeignRegistry;
 
     /// The `stdout` of a `main : IO ()` program, run on a grown stack (the lazy
@@ -949,8 +973,14 @@ mod capture_avoiding_instantiation {
     fn stdout_of(src: &str) -> Vec<String> {
         let src = src.to_string();
         rill_lang::run_on_stack(16 << 20, move || {
-            let mut runner = compile::<f32, 256>(&src, ForeignRegistry::new())
-                .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"));
+            let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
+                &src,
+                rill_lang::WorldConfig {
+                    ffi: Some(ForeignRegistry::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"));
             runner
                 .run()
                 .unwrap_or_else(|e| panic!("run must succeed: {e}\nsource:\n{src}"));

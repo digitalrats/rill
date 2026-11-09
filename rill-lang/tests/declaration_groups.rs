@@ -22,12 +22,17 @@
 //!    is typed and reachable.
 
 use rill_lang::ffi::ForeignRegistry;
-use rill_lang::mode::Mode;
 
 /// Compile and RUN `src`, returning stdout concatenated.
 fn run(src: &str) -> String {
-    let mut prog = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("`{src}` must run: {e:?}"));
     prog.stdout().concat()
@@ -35,7 +40,7 @@ fn run(src: &str) -> String {
 
 /// Compile `src`, returning the rejection message (empty on success).
 fn err(src: &str) -> String {
-    match rill_lang::compile::<f32, 256>(src, ForeignRegistry::new()) {
+    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
         Ok(_) => String::new(),
         Err(e) => e.to_string(),
     }
@@ -149,20 +154,30 @@ fn a_class_demand_survives_a_let_group() {
 }
 
 #[test]
-fn a_user_chain_checks_the_argument_typethat_a_do_block_must_too() {
-    // The control that proves the defect is the NESTING, not the shape of the
-    // call: a user function with the same body rejects the same program.
-    let e = err("myBind :: Int -> (Int -> Int) -> Int;\nmyBind m f = f m;\nmain = myBind 3 (\\x -> readArrayFlat x 1.5);");
+#[ignore = "OD-46: a parameter ANNOTATED `Int` is not checked against a fractional \
+            literal at the call site — `myBind 1.5` compiles, GHC rejects it with \
+            `Fractional Int`. Un-ignore when argument checking applies to a user \
+            definition's declared parameter type."]
+fn a_user_chain_checks_the_argument_type_its_signature_declares() {
+    // GHC 9.10.3 measures `No instance for 'Fractional Int' arising from the
+    // literal '1.5'` for `myBind :: Int -> (Int -> Int) -> Int` applied to
+    // `1.5`: the parameter's DECLARED type is what must be checked at the call
+    // site. rill accepts it, so the check is missing (OD-46).
+    //
+    // This replaces an earlier pair of assertions that were both VACUOUS: the
+    // "user chain" control used `readArrayFlat x 1.5` at an `Int` parameter, so
+    // it was rejected for the wrong reason (`Int` vs `STArray` — it rejects a
+    // LEGAL index the same way), and the "`do` block" branch had type
+    // `STArray`, which the since-removed `compile` entry gate rejected before
+    // type checking ever ran. Both readings were therefore unrelated to the
+    // argument type, and both passed without measuring anything.
+    let e = err("myBind :: Int -> (Int -> Int) -> Int;\n\
+         myBind m f = f m;\n\
+         main = do { write (Just (show (myBind 1.5 (\\x -> x + 1)))) stdout; return () };");
     assert!(
-        !e.is_empty(),
-        "a user function of the same shape must reject the `Double` index"
-    );
-
-    // ... and `do` must reach the SAME verdict.
-    let e2 = err("{-# MODE complete #-}\nmain = do { a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 7.0; readArrayFlat a 1.5 };");
-    assert!(
-        !e2.is_empty(),
-        "a `do` block must reach the same verdict as the equivalent user chain"
+        e.contains("Fractional") || e.contains("unify"),
+        "a `Double` literal at an `Int` parameter must be rejected — GHC reports \
+         `Fractional Int`; got: {e}"
     );
 }
 

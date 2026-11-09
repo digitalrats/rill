@@ -20,8 +20,14 @@ use rill_lang::program_runner::ProgramRunner;
 
 /// Run `src` and report `(stdout, (next_region, open_regions))`.
 fn run(src: &str) -> (Vec<String>, (u32, usize)) {
-    let mut runner: ProgramRunner<f32, 256> =
-        rill_lang::compile(src, ForeignRegistry::new()).expect("compile");
+    let mut runner: ProgramRunner<f32, 256> = ProgramRunner::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("compile");
     runner.run().expect("run");
     (runner.stdout().to_vec(), runner.world().region_counters())
 }
@@ -55,9 +61,12 @@ fn a_stream_lives_for_the_whole_io_region() {
 /// Two runs of one world each enter their own region.
 #[test]
 fn each_run_enters_its_own_region() {
-    let mut runner: ProgramRunner<f32, 256> = rill_lang::compile(
+    let mut runner: ProgramRunner<f32, 256> = ProgramRunner::from_source(
         r#"main = do { write (Just "x") stdout; return () };"#,
-        ForeignRegistry::new(),
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
     )
     .expect("compile");
     runner.run().expect("first run");
@@ -139,8 +148,14 @@ fn only_the_returned_result_crosses_the_region_boundary() {
     }
 
     fn live_after(src: &str) -> (usize, usize, usize) {
-        let mut runner: ProgramRunner<f32, 256> =
-            rill_lang::compile(src, ForeignRegistry::new()).expect("compile");
+        let mut runner: ProgramRunner<f32, 256> = ProgramRunner::from_source(
+            src,
+            rill_lang::WorldConfig {
+                ffi: Some(ForeignRegistry::new()),
+                ..Default::default()
+            },
+        )
+        .expect("compile");
         runner.run().expect("run");
         let world = runner.world();
         let (_, open) = world.region_counters();
@@ -186,9 +201,12 @@ fn only_the_returned_result_crosses_the_region_boundary() {
 #[test]
 fn a_stream_does_not_survive_its_run() {
     let mut runner: ProgramRunner<f32, 256> =
-        rill_lang::compile(
+        ProgramRunner::from_source(
             r#"main = do { x <- fromList (cons "a" (list)); l <- toList x; write (Just "ok") stdout; return () };"#,
-            ForeignRegistry::new(),
+            rill_lang::WorldConfig {
+                ffi: Some(ForeignRegistry::new()),
+                ..Default::default()
+            },
         )
         .expect("compile");
     runner.run().expect("first run");

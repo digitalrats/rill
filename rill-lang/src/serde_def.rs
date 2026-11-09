@@ -34,7 +34,13 @@ impl RillLangDef {
 pub fn compile_def<T: Transcendental>(
     def: &RillLangDef,
 ) -> Result<ProgramRunner<T, 256>, CompileError> {
-    crate::compile::<T, 256>(&def.source, ForeignRegistry::new())
+    ProgramRunner::from_source(
+        &def.source,
+        crate::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]

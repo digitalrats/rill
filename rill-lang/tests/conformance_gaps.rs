@@ -428,8 +428,14 @@ mod io_executable_path {
 
     /// Run a `main : IO ()` program and return what it wrote to stdout.
     fn stdout_of(src: &str) -> Vec<String> {
-        let mut runner = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new())
-            .expect("the program must compile");
+        let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
+            src,
+            rill_lang::WorldConfig {
+                ffi: Some(ForeignRegistry::new()),
+                ..Default::default()
+            },
+        )
+        .expect("the program must compile");
         runner.run().expect("the program must run without a fault");
         runner.stdout().to_vec()
     }
@@ -448,9 +454,9 @@ mod io_executable_path {
     fn a_failed_list_operation_never_prints_zero() {
         // `fold (++) list [1.0,2.0]` is ill-typed in Haskell 2010; the program
         // must be REJECTED at compile time rather than print "0".
-        let err = rill_lang::compile::<f32, 256>(
+        let err = rill_lang::compile(
             "main = write (Just (show ((length (fold (++) list [1.0,2.0])) :: Int))) stdout;",
-            ForeignRegistry::new(),
+            rill_lang::mode::Mode::Complete,
         )
         .err()
         .expect("an ill-typed append must be rejected, not printed as 0");
@@ -503,12 +509,15 @@ mod io_executable_path {
         // surface — never a `0` on stdout. Note the operand goes straight into
         // arithmetic, so the old `arithmetic_operand` fallback would have printed
         // `0.0`; and it is not wrapped in `length`, whose guard would hide that.
-        let mut runner = rill_lang::compile::<f32, 256>(
+        let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
             "{-# MODE complete #-}\n\
              main = do { write (Just (show (fold (\\a -> \\x -> a + x) 0.0 \
              (fibs)))) stdout; return () };\n\
              fibs = cons 1.0 fibs;",
-            ForeignRegistry::new(),
+            rill_lang::WorldConfig {
+                ffi: Some(ForeignRegistry::new()),
+                ..Default::default()
+            },
         )
         .expect("the program itself type-checks");
         let err = runner

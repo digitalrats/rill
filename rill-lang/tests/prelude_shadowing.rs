@@ -17,7 +17,7 @@ fn strict_mode_still_rejects_user_recursion() {
     // must be pinned explicitly — otherwise this assertion could never fail.
     let src = r#"{-# MODE strict #-}
 loop n = loop n; main = do { write (Just "x") stdout; return () };"#;
-    assert!(compile::<f32, 256>(src, ForeignRegistry::new()).is_err());
+    assert!(compile(src, rill_lang::mode::Mode::Complete,).is_err());
 }
 
 #[test]
@@ -28,7 +28,7 @@ fn user_recursion_is_rejected_even_when_it_shadows_a_prelude_name() {
     let src = r#"{-# MODE strict #-}
 from n = cons n (from (n + 1.0));
 main = do { write (Just "x") stdout; return () };"#;
-    let err = compile::<f32, 256>(src, ForeignRegistry::new())
+    let err = compile(src, rill_lang::mode::Mode::Complete)
         .err()
         .expect("user recursion must be rejected in Strict mode");
     assert!(
@@ -46,8 +46,14 @@ fn recursive_prelude_def_does_not_fail_strict_mode() {
     // `from`; the check that rejected it lived in the merge, not in the
     // program.
     let src = r#"main = do { write (Just "x") stdout; return () };"#;
-    let mut r =
-        compile::<f32, 256>(src, ForeignRegistry::new()).expect("strict program must compile");
+    let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("strict program must compile");
     r.run().expect("run must succeed");
     assert_eq!(r.stdout(), ["x"]);
 }
@@ -61,8 +67,14 @@ fn user_definition_shadows_a_prelude_definition() {
     // the user's ARITY and body both win.
     let src = r#"from a b = a + b;
 main = do { write (Just (show ((from 1.0 2.0) :: Double))) stdout; return () };"#;
-    let mut r = compile::<f32, 256>(src, ForeignRegistry::new())
-        .expect("user definition must shadow the Prelude one");
+    let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("user definition must shadow the Prelude one");
     r.run().expect("run must succeed");
     assert_eq!(r.stdout(), ["3.0"]);
 }
@@ -81,7 +93,14 @@ main = do { xs <- fromList (first_two (from 10.0));
     write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return () };
 "#;
-    let mut r = compile::<f32, 256>(src, ForeignRegistry::new()).expect("program must compile");
+    let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("program must compile");
     r.run().expect("run must succeed");
     assert_eq!(r.stdout(), ["110.0111.0"]);
 }
@@ -95,7 +114,7 @@ fn strict_mode_does_not_expose_recursive_prelude_definitions() {
     // when the def was merged in unconditionally).
     let src = r#"{-# MODE strict #-}
 main = case head (from 1.0) of { Nothing -> 0.0; Just x -> x };"#;
-    let err = compile::<f32, 256>(src, ForeignRegistry::new())
+    let err = compile(src, rill_lang::mode::Mode::Complete)
         .err()
         .expect("strict mode must not expose the recursive Prelude `from`");
     assert!(
@@ -111,8 +130,14 @@ fn complete_mode_still_exposes_the_recursive_prelude_from() {
     // first element of an infinite list.
     let src = r#"{-# MODE complete #-}
 main = do { write (Just (show ((case head (from 1.0) of { Nothing -> 0.0; Just x -> x }) :: Double))) stdout; return () };"#;
-    let mut r =
-        compile::<f32, 256>(src, ForeignRegistry::new()).expect("complete program must compile");
+    let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("complete program must compile");
     r.run().expect("run must succeed");
     assert_eq!(r.stdout(), ["1.0"]);
 }
@@ -196,7 +221,14 @@ main = do { xs <- fromList (take 64.0 (from 1.0)); ys <- toList xs;
     write (Just (show ((fold (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout;
     return () };
 "#;
-    let mut r = compile::<f32, 256>(src, ForeignRegistry::new()).expect("program must compile");
+    let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("program must compile");
     r.run().expect("n = 64 must fit the arena budget");
     assert_eq!(r.stdout(), ["2080.0"], "1 + .. + 64");
 }

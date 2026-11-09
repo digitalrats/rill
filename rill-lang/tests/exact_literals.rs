@@ -19,9 +19,9 @@
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use rill_lang::ast::{Expr, Pattern, Program};
+use rill_lang::ffi::ForeignRegistry;
 use rill_lang::lexer::tokenize;
 use rill_lang::parser::parse;
-use rill_lang::{compile, ffi::ForeignRegistry};
 
 /// `n/d` as an exact rational, reduced the way `Data.Ratio`'s `%` reduces.
 fn ratio(n: i64, d: i64) -> BigRational {
@@ -79,8 +79,14 @@ fn same_payload(a: &str, b: &str) -> bool {
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()

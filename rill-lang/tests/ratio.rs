@@ -5,8 +5,14 @@ use rill_lang::{compile, ffi::ForeignRegistry};
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -21,7 +27,13 @@ fn run(src: &str) -> String {
 /// `error`/bottom). What is NOT accepted is a program that runs to completion:
 /// that is the silent `den = 0` wrong value this helper exists to catch.
 fn run_faults(src: &str) -> String {
-    let mut prog = match compile::<f32, 256>(src, ForeignRegistry::new()) {
+    let mut prog = match rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    ) {
         Ok(p) => p,
         Err(e) => return e.to_string(),
     };
@@ -40,7 +52,7 @@ fn run_faults(src: &str) -> String {
 /// reason is what pins WHY the program is rejected — the omitted `fromInteger`
 /// must fail at the call site, not through a stale name.
 fn rejects_with(src: &str, reason: &str) {
-    match compile::<f32, 256>(src, ForeignRegistry::new()) {
+    match compile(src, rill_lang::mode::Mode::Complete) {
         Ok(_) => panic!("must be a compile error:\n{src}"),
         Err(e) => assert!(
             e.to_string().contains(reason),
@@ -752,8 +764,14 @@ fn a_fractional_literal_in_a_ratio_position_is_an_exact_rational() {
     // den` in lowest terms. Every pair below is GHC 9.10.3's, measured with
     // `numerator`/`denominator`.
     let pair = |src: &str| {
-        let mut prog = rill_lang::compile::<f32, 256>(src, ForeignRegistry::new())
-            .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+        let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+            src,
+            rill_lang::WorldConfig {
+                ffi: Some(ForeignRegistry::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
         prog.run()
             .unwrap_or_else(|e| panic!("`{src}` must run: {e:?}"));
         (prog.stdout()[0].clone(), prog.stdout()[2].clone())
@@ -776,9 +794,12 @@ fn a_fractional_literal_in_a_ratio_position_is_an_exact_rational() {
     // The exact payload is what makes `0.1` reach `1/10` rather than a rounded
     // `Double`'s field: the conversion happens on the rational, not on `f64`.
     // A `Double` position is unaffected.
-    let mut prog = rill_lang::compile::<f32, 256>(
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
         "x :: Double;\nx = 0.1;\nmain = do { write (Just (show (x :: Double))) stdout; return () };",
-        ForeignRegistry::new(),
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
     )
     .expect("a `Double` literal still compiles");
     prog.run().expect("a `Double` literal still runs");

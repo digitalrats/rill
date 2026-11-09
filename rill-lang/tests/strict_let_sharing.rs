@@ -13,13 +13,18 @@
 //! inlined the definition at every use site. The IO prelude's `bind` reads its
 //! intermediate state twice, so every `write` inside a `do` block ran twice and
 //! the program printed each line twice (`["a","a","b","b"]`).
-use rill_lang::compile;
 use rill_lang::ffi::ForeignRegistry;
 
 /// Run `src` and return what it wrote to stdout.
 fn stdout_of(src: &str) -> Vec<String> {
-    let mut runner = compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"));
+    let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"));
     runner
         .run()
         .unwrap_or_else(|e| panic!("program must run: {e}\nsource:\n{src}"));

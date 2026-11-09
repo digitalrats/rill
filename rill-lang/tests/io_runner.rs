@@ -1,13 +1,18 @@
 //! Task 2: the new `ProgramRunner` executor — `main : IO ()` runs to
 //! completion against the realized `World`, with captured `stdout`.
 
-use rill_lang::compile;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 
 fn runner(src: &str) -> ProgramRunner<f32, 256> {
-    compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"))
+    ProgramRunner::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"))
 }
 
 #[test]

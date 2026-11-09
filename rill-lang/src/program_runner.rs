@@ -46,6 +46,7 @@ use rill_core::math::Transcendental;
 
 use crate::error::CompileError;
 use crate::ir::Ir;
+use crate::program::WorldConfig;
 use crate::program::WorldState;
 
 /// The executor of a compiled rill-lang program.
@@ -69,9 +70,51 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
     /// Seating is the allocation step (arena slots, payload pool, buffer
     /// allocator), so it happens here and never in [`Self::run`]: a caller that
     /// runs the program many times pays for the memory once.
+    ///
+    /// This is also the ONE place the ENTRY CONTRACT is enforced, because it is
+    /// the one place a program is about to be run: `module Main` must export
+    /// `main` (Haskell 2010 §5.1), and that `main` must be an `IO t` ACTION.
+    /// `t` is free — GHC 9.10.3 runs `main = return 42` (`IO Integer`) and
+    /// discards the payload, so requiring `IO ()` would reject a program the
+    /// Report accepts; a source whose entry is not an `IO` action at all is
+    /// still rejected, because there is no action to run. The compiler itself
+    /// decides none of this: [`crate::compile`] returns a MODULE, and a module
+    /// with no `main` is a perfectly good module.
     pub fn new(ir: Ir, mut world: WorldState<T, BUF>) -> Result<Self, CompileError> {
+        let main = ir.decl("main").ok_or_else(|| {
+            CompileError::Unsupported("`main` is not defined in this module".to_string())
+        })?;
+        if !ir.is_exported("main") {
+            return Err(CompileError::Unsupported(
+                "`main` must be exported by `module Main`".to_string(),
+            ));
+        }
+        let is_io = matches!(&main.ty, crate::types::ty::ValueTy::Con(name, args)
+            if name.as_str() == "IO" && args.len() == 1);
+        if !is_io {
+            return Err(CompileError::Unsupported(
+                "`main` must have type `IO t`".to_string(),
+            ));
+        }
         world.seat(&ir)?;
         Ok(Self { ir, world })
+    }
+
+    /// Compile `src` and build the runner that owns its world.
+    ///
+    /// The compiler returns a MODULE ([`crate::compile`]); this is what turns it
+    /// into a runnable program: it applies the entry contract (see
+    /// [`Self::new`]) and builds the world from `config`, so a caller never has
+    /// to know the arena's shape. `config.ffi` is the factory registry the
+    /// program's `foreign` declarations resolve against; everything else in
+    /// `WorldConfig` is the world's own policy.
+    ///
+    /// The evaluation mode is the source's `{-# MODE … #-}` pragma when present,
+    /// and `Mode::Complete` otherwise — a runner executes a Turing-complete
+    /// program, including recursive stream helpers that `Strict` rejects.
+    pub fn from_source(src: &str, config: WorldConfig<T>) -> Result<Self, CompileError> {
+        let ir = crate::compile(src, crate::mode::Mode::Complete)?;
+        Self::new(ir, WorldState::<T, BUF>::new(config))
     }
 
     /// Inject the console input lines that `read stdin` yields.
@@ -165,12 +208,15 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
 /// the thread; the whole compile-then-run sequence must happen **inside** `f`:
 ///
 /// ```
-/// use rill_lang::{compile, ffi::ForeignRegistry, run_on_stack};
+/// use rill_lang::{ffi::ForeignRegistry, run_on_stack, ProgramRunner, WorldConfig};
 ///
 /// let (stdout, ()) = run_on_stack(16 << 20, || {
-///     let mut r = compile::<f32, 256>(
+///     let mut r = ProgramRunner::<f32, 256>::from_source(
 ///         r#"main = do { write (Just "hi") stdout; return () };"#,
-///         ForeignRegistry::new(),
+///         WorldConfig {
+///             ffi: Some(ForeignRegistry::new()),
+///             ..Default::default()
+///         },
 ///     )
 ///     .unwrap();
 ///     r.run().unwrap();

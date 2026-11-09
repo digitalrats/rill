@@ -236,8 +236,14 @@ fn a_class_with_several_instances_selects_by_argument() {
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = rill_lang::compile::<f32, 256>(src, rill_lang::ffi::ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(rill_lang::ffi::ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -245,7 +251,7 @@ fn run(src: &str) -> String {
 
 /// Compile `src` expecting a FAILURE.
 fn check(src: &str) -> Result<(), String> {
-    rill_lang::compile::<f32, 256>(src, rill_lang::ffi::ForeignRegistry::new())
+    rill_lang::compile(src, rill_lang::mode::Mode::Complete)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }

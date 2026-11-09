@@ -1444,20 +1444,6 @@ pub struct DeclTrack {
 /// A complete lowered program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ir {
-    /// Whether `main`'s statically inferred result type is `IO ()` (the
-    /// [`ProgramRunner`](crate::program_runner::ProgramRunner) contract).
-    ///
-    /// The value track's closure-cell encoding represents `()` as
-    /// `Double(0.0)` (a cell's un-set state is `Value::Void`, so a stored unit
-    /// reads back as `0.0`). That makes the runner's runtime payload check
-    /// ambiguous: `return ()` and `return 0.0` both arrive as `Double(0.0)`.
-    /// This static flag resolves the ambiguity — the erased unit encoding is
-    /// accepted only when `main` is typed `IO ()`.
-    pub main_io_unit: bool,
-    /// Whether the entry is an `IO t` action, for ANY `t` (Haskell 2010 §5.1:
-    /// `main :: IO t`). The payload is DISCARDED at run time, so `t` is free.
-    /// A source whose entry is not an `IO` action at all is still rejected.
-    pub main_is_io: bool,
     /// Persistent state layout.
     pub state: StateLayout,
     /// Built-in construction RECIPES, indexed by [`ValueInstr::ValueCreateBuiltin`].

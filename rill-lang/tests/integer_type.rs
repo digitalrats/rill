@@ -5,8 +5,14 @@ use rill_lang::{compile, ffi::ForeignRegistry};
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -20,8 +26,14 @@ fn run(src: &str) -> String {
 /// prints `["a","b"]` in BOTH modes, so an expectation is never doubled.
 fn run_strict(src: &str) -> String {
     let src = format!("{{-# MODE strict #-}}\n{src}");
-    let mut prog = compile::<f32, 256>(&src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("strict compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        &src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("strict compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("strict run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -53,7 +65,7 @@ fn rejects(src: &str) {
 
 /// Assert `src` is rejected and that the error text names `reason`.
 fn rejects_with(src: &str, reason: &str) {
-    match compile::<f32, 256>(src, ForeignRegistry::new()) {
+    match compile(src, rill_lang::mode::Mode::Complete) {
         Ok(_) => panic!("must be a type error:\n{src}"),
         Err(e) => assert!(
             e.to_string().contains(reason),

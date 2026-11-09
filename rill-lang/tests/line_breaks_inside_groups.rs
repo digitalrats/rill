@@ -30,8 +30,14 @@ fn parses(src: &str) -> bool {
 }
 
 fn runs(src: &str) -> Vec<String> {
-    let mut runner: ProgramRunner<f32, 256> =
-        rill_lang::compile(src, ForeignRegistry::new()).expect("compile");
+    let mut runner: ProgramRunner<f32, 256> = ProgramRunner::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("compile");
     runner.run().expect("run");
     runner.stdout().to_vec()
 }

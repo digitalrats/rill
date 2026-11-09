@@ -20,8 +20,14 @@
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = rill_lang::compile::<f32, 256>(src, rill_lang::ffi::ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(rill_lang::ffi::ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -29,7 +35,7 @@ fn run(src: &str) -> String {
 
 /// The compile error `src` produces, panicking when it compiles.
 fn err(src: &str) -> String {
-    match rill_lang::compile::<f32, 256>(src, rill_lang::ffi::ForeignRegistry::new()) {
+    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
         Ok(_) => panic!("must be a compile error:\n{src}"),
         Err(e) => e.to_string(),
     }

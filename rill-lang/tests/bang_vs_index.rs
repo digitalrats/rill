@@ -28,8 +28,14 @@ use rill_lang::{compile, run_on_stack};
 fn run(src: &str) -> String {
     let src = src.to_string();
     run_on_stack(16 << 20, move || {
-        let mut r = compile::<f32, 256>(&src, ForeignRegistry::new())
-            .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+        let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
+            &src,
+            rill_lang::WorldConfig {
+                ffi: Some(ForeignRegistry::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
         r.run()
             .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
         r.stdout().concat()
@@ -40,7 +46,7 @@ fn run(src: &str) -> String {
 fn compile_err(src: &str) -> String {
     let src = src.to_string();
     run_on_stack(16 << 20, move || {
-        match compile::<f32, 256>(&src, ForeignRegistry::new()) {
+        match compile(&src, rill_lang::mode::Mode::Complete) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("expected a compile error, got a successful compile:\n{src}"),
         }

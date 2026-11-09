@@ -22,8 +22,14 @@ use rill_lang::register;
 fn run(src: &str) -> String {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let mut prog =
-        rill_lang::compile::<f32, 256>(src, ffi).unwrap_or_else(|e| panic!("compile failed: {e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ffi),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed: {e}"));
     prog.run().unwrap_or_else(|e| panic!("run failed: {e}"));
     prog.stdout().concat()
 }
@@ -33,7 +39,7 @@ fn run(src: &str) -> String {
 fn compile_err(src: &str) -> String {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    match rill_lang::compile::<f32, 256>(src, ffi) {
+    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
         Ok(_) => panic!("the program must be rejected: {src}"),
         Err(e) => format!("{e}"),
     }

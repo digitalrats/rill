@@ -7,8 +7,14 @@ use rill_lang::{compile, ffi::ForeignRegistry};
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
-    let mut prog = compile::<f32, 256>(src, ForeignRegistry::new())
-        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
@@ -16,7 +22,13 @@ fn run(src: &str) -> String {
 
 /// Compile and RUN `src` expecting a FAILURE, returning its detail.
 fn run_err(src: &str) -> String {
-    match compile::<f32, 256>(src, ForeignRegistry::new()) {
+    match rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    ) {
         Ok(mut prog) => match prog.run() {
             Ok(()) => panic!(
                 "must fault, not run to completion:\n{src}\n{}",
@@ -30,7 +42,7 @@ fn run_err(src: &str) -> String {
 
 /// Compile `src` expecting a FAILURE, returning its detail.
 fn check(src: &str) -> Result<(), String> {
-    compile::<f32, 256>(src, ForeignRegistry::new())
+    compile(src, rill_lang::mode::Mode::Complete)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }

@@ -22,7 +22,7 @@ mod common;
 use common::*;
 
 fn accepts(src: &str) -> bool {
-    rill_lang::compile::<f32, 256>(src, rill_lang::ffi::ForeignRegistry::new()).is_ok()
+    rill_lang::compile(src, rill_lang::mode::Mode::Complete).is_ok()
 }
 
 fn prog(sig: &str, body: &str) -> String {

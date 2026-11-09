@@ -9,7 +9,7 @@
 //! streams — and the console it captures (`stdout`/`stderr`) is printed here
 //! after the run.
 
-use rill_lang::compile;
+use rill_lang::{ProgramRunner, WorldConfig};
 
 const DEMO: &str = r#"
 main = do {
@@ -33,10 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "lofi"))]
     let ffi = rill_adrift::lang_builtins::full_ffi::<f32>();
 
-    let mut runner = compile::<f32, 256>(&source, ffi)?;
-    // The world owns the sample rate: pre-seed it before `run()` seats the
-    // world for the program.
-    runner.world_mut().params.sample_rate = 44_100.0;
+    // The world owns the sample rate, so it is part of the CONFIG the world is
+    // built from rather than something written into an already-seated runner.
+    let mut runner = ProgramRunner::<f32, 256>::from_source(
+        &source,
+        WorldConfig {
+            ffi: Some(ffi),
+            params: rill_core::Params::new(44_100.0),
+            ..Default::default()
+        },
+    )?;
     runner.run()?;
 
     // The runner never echoes to the process console: drain its captured

@@ -177,20 +177,26 @@ impl<const BUF: usize> ModularSystem<BUF> {
                     #[cfg(not(feature = "lofi"))]
                     let ffi = crate::lang_builtins::full_ffi::<f32>();
 
-                    let mut runner = match rill_lang::compile::<f32, BUF>(&program, ffi) {
-                        Ok(mut runner) => {
-                            // The world owns the sample rate: pre-seed it before
-                            // `run()` seats the world for the program.
-                            runner.world_mut().params.sample_rate = sample_rate;
-                            let _ = ready_tx.send(Ok(()));
-                            runner
-                        }
-                        Err(e) => {
-                            log::error!("rill-adrift: rack '{}' compile: {e}", rack_name);
-                            let _ = ready_tx.send(Err(e.to_string()));
-                            return;
-                        }
+                    // The world owns the sample rate, so it is part of the
+                    // CONFIG the world is built from rather than something
+                    // written into an already-seated runner.
+                    let config = rill_lang::WorldConfig {
+                        ffi: Some(ffi),
+                        params: rill_core::Params::new(sample_rate),
+                        ..Default::default()
                     };
+                    let mut runner =
+                        match rill_lang::ProgramRunner::<f32, BUF>::from_source(&program, config) {
+                            Ok(runner) => {
+                                let _ = ready_tx.send(Ok(()));
+                                runner
+                            }
+                            Err(e) => {
+                                log::error!("rill-adrift: rack '{}' compile: {e}", rack_name);
+                                let _ = ready_tx.send(Err(e.to_string()));
+                                return;
+                            }
+                        };
                     log::info!("rill-adrift: rack '{}' program compiled", rack_name);
 
                     // Wait for the launch's go-ahead. The sender is dropped on
