@@ -5751,6 +5751,31 @@ fn bind_pattern(
         }
         Pattern::Wild => Ok(()),
         Pattern::Ctor(name, args) => {
+            // A NEWTYPE constructor is not a sum constructor: `newtype N = P`
+            // has exactly one constructor, so matching it is an unconditional
+            // UNWRAP, not a tag comparison. Resolving it through
+            // `sum_types_with_ctor` (which scans `data_types` only) made
+            // `case w of { N q -> … }` report `unknown constructor`, while the
+            // SAME constructor worked in expression position (`N x`), where the
+            // resolver consults `newtypes`. One constructor, one question — ask
+            // `newtypes` here too.
+            if ctx.env.newtypes.contains_key(name) {
+                if args.len() != 1 {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "newtype constructor `{name}` expects 1 pattern, got {}",
+                            args.len()
+                        ),
+                        span: arm_span,
+                    });
+                }
+                // The payload's type is the wrapper's declared TARGET, resolved
+                // through the environment exactly as the expression form does.
+                let target = ctx.env.newtypes.get(name).cloned().unwrap_or_default();
+                let inner = resolve_type_name(&ctx.env, &target);
+                bind_pattern(ctx, &args[0], &inner, &target, arm_span)?;
+                return Ok(());
+            }
             // The sum this constructor belongs to: the type being matched when
             // it is itself a sum, else the caller's fallback (top-level wire
             // scrutinees whose type is still a fresh var).
@@ -6421,6 +6446,17 @@ fn infer_expr_expected(
             // (`apply (compose (arr f) (arr g)) 3.0` matched by `Just v` → `m :=
             // Maybe`) before the chain's arguments infer, so the instance bodies'
             // `return`/`bind` resolve against the concrete monad.
+            // A NEWTYPE arm has no SUM to derive (`sum_types_with_ctor` scans
+            // `data_types` only), so the pre-expected type is the wrapper. This
+            // is what lets an unsigned `f (Hz q) = …` infer its scrutinee
+            // instead of failing before the Newtype arm can run.
+            let pre_newtype: Option<ValueTy> =
+                arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                    Pattern::Ctor(name, _) if ctx.env.newtypes.contains_key(name) => {
+                        Some(ValueTy::Newtype(Symbol::intern(name), vec![]))
+                    }
+                    _ => None,
+                });
             let pre_sum: Option<String> = if arms
                 .iter()
                 .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
@@ -6429,6 +6465,11 @@ fn infer_expr_expected(
                 let mut ok = true;
                 for a in arms {
                     if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
+                        // A newtype constructor is not a sum constructor; it
+                        // must not disqualify the sum candidate set.
+                        if ctx.env.newtypes.contains_key(name) {
+                            continue;
+                        }
                         let per_ctor = sum_types_with_ctor(ctx, name);
                         if per_ctor.is_empty() {
                             ok = false;
@@ -6447,13 +6488,15 @@ fn infer_expr_expected(
             } else {
                 None
             };
-            let pre_expected: Option<ValueTy> = pre_sum.as_ref().and_then(|n| {
-                ctx.env.type_ctor_arity(n).map(|arity| {
-                    let mut args: Vec<ValueTy> = Vec::new();
-                    while args.len() < arity {
-                        args.push(ctx.fresh_vty());
-                    }
-                    ValueTy::Con(Symbol::intern(n), args)
+            let pre_expected: Option<ValueTy> = pre_newtype.or_else(|| {
+                pre_sum.as_ref().and_then(|n| {
+                    ctx.env.type_ctor_arity(n).map(|arity| {
+                        let mut args: Vec<ValueTy> = Vec::new();
+                        while args.len() < arity {
+                            args.push(ctx.fresh_vty());
+                        }
+                        ValueTy::Con(Symbol::intern(n), args)
+                    })
                 })
             });
             let st = match scrutinee.as_ref() {
@@ -6507,9 +6550,59 @@ fn infer_expr_expected(
                 }
                 _ => None,
             };
-            if arms
-                .iter()
-                .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
+            // A NEWTYPE scrutinee has exactly ONE constructor, so its match is
+            // an unwrap, not a dispatch: no sum name to derive, no
+            // exhaustiveness set to enumerate. Bind the arms against the
+            // wrapper and skip the sum machinery entirely.
+            // A NEWTYPE constructor in an arm pins an UNRESOLVED scrutinee to
+            // the wrapper, exactly as a sum constructor pins it to its sum. The
+            // scrutinee is a fresh variable whenever the pattern itself is what
+            // gives it a type (an unsigned `f (Hz q) = …`), which is why the
+            // Newtype arm below cannot be reached by the type alone.
+            let newtype_scrutinee: Option<ValueTy> = match &scrutinee_vty {
+                ValueTy::Newtype(nw, _) => Some(ValueTy::Newtype(*nw, vec![])),
+                ValueTy::Var(_) => {
+                    let mut found: Option<ValueTy> = None;
+                    for a in arms {
+                        if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
+                            if ctx.env.newtypes.contains_key(name) {
+                                found = Some(ValueTy::Newtype(Symbol::intern(name), vec![]));
+                                break;
+                            }
+                        }
+                    }
+                    found
+                }
+                _ => None,
+            };
+            if let Some(ty) = newtype_scrutinee {
+                let nw_name = match &ty {
+                    ValueTy::Newtype(nw, _) => nw.as_str(),
+                    _ => String::new(),
+                };
+                unify_value(&scrutinee_vty, &ty, &mut ctx.subst, *span)?;
+                let mut result: Option<ValueTy> = None;
+                for a in arms {
+                    let saved = ctx.locals.clone();
+                    bind_pattern(ctx, &a.pattern, &ty, &nw_name, a.span)?;
+                    infer_guarded_arm_body(ctx, a, &mut result, expected.clone())?;
+                    ctx.locals = saved;
+                }
+                return Ok(ArrowTy::value_channel(result.unwrap_or(ValueTy::Double)));
+            }
+            // A SUM pattern set is only meaningful when every constructor in it
+            // belongs to a sum type. If any arm names a NEWTYPE constructor the
+            // newtype path above has already handled the match, so reaching
+            // here with a newtype arm means the scrutinee was not pinned — do
+            // not fall through to the sum resolver, whose `data_types` scan
+            // cannot see a newtype and would report it as unknown.
+            let has_newtype_arm = arms.iter().any(|a| {
+                matches!(a.pattern.strip_bang(), Pattern::Ctor(n, _) if ctx.env.newtypes.contains_key(n))
+            });
+            if !has_newtype_arm
+                && arms
+                    .iter()
+                    .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
             {
                 // A constructor pattern requires a sum scrutinee. Derive the
                 // sum name from the scrutinee, else from the constructor

@@ -2263,15 +2263,27 @@ impl<'a> Lowerer<'a> {
                 // monad from that concrete pin type before the method bodies are
                 // lowered. A scrutinee whose own static type already pins the sum
                 // is unaffected — the expected is only a hint.
-                let pre_sum: Option<String> = if arms
-                    .iter()
-                    .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
+                // A NEWTYPE arm pins the scrutinee to the wrapper, not to a
+                // sum: `sum_types_with_ctor` scans `data_types` only, where a
+                // newtype is absent, so asking it would report the constructor
+                // as unknown. Same precedence as inference's `pre_expected`.
+                let pre_newtype: Option<ValueTy> =
+                    arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                        Pattern::Ctor(name, _) if self.env.newtypes.contains_key(name) => {
+                            Some(ValueTy::Newtype(Symbol::intern(name), vec![]))
+                        }
+                        _ => None,
+                    });
+                let pre_sum: Option<String> = if pre_newtype.is_none()
+                    && arms
+                        .iter()
+                        .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
                 {
                     self.resolve_match_sum(arms, *span).ok()
                 } else {
                     None
                 };
-                let scrutinee_expected: Option<ValueTy> = match &pre_sum {
+                let scrutinee_expected: Option<ValueTy> = pre_newtype.or(match &pre_sum {
                     Some(n) if self.env.type_ctor_arity(n).is_some() => {
                         let v = self.next_tyvar;
                         self.next_tyvar += 1;
@@ -2279,7 +2291,7 @@ impl<'a> Lowerer<'a> {
                     }
                     Some(n) => Some(ValueTy::Con(Symbol::intern(n), vec![])),
                     None => None,
-                };
+                });
                 let (scrutinee_reg, scrutinee_vty) = match &scrutinee_expected {
                     Some(se) => self.lower_value_expected(scrutinee, Some(se))?,
                     None => self.lower_value(scrutinee)?,
@@ -2290,9 +2302,16 @@ impl<'a> Lowerer<'a> {
                 // literal/wildcard/variable arms) has no sum.
                 let sum_name = match &scrutinee_vty {
                     ValueTy::Con(n, _) => Some(n.as_str()),
+                    // A NEWTYPE scrutinee has no sum name; the `Newtype` arm of
+                    // `lower_pattern_test` handles every arm as an unwrap.
+                    ValueTy::Newtype(..) => None,
                     _ if arms
                         .iter()
-                        .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _))) =>
+                        .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
+                        && !arms.iter().any(|a| {
+                            matches!(a.pattern.strip_bang(),
+                                     Pattern::Ctor(n, _) if self.env.newtypes.contains_key(n))
+                        }) =>
                     {
                         Some(self.resolve_match_sum(arms, *span)?)
                     }
@@ -9723,7 +9742,9 @@ impl<'a> Lowerer<'a> {
         let mut candidates: Option<Vec<String>> = None;
         for arm in arms {
             let ctor = match arm.pattern.strip_bang() {
-                Pattern::Ctor(c, _) => c,
+                // A newtype constructor belongs to no sum: it must not enter the
+                // candidate intersection (and must not be reported as unknown).
+                Pattern::Ctor(c, _) if !self.env.newtypes.contains_key(c) => c,
                 _ => continue,
             };
             let per_ctor: Vec<String> = self
@@ -9946,6 +9967,35 @@ impl<'a> Lowerer<'a> {
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
             Pattern::Ctor(name, args) => {
+                // A NEWTYPE constructor pattern is an unconditional UNWRAP: the
+                // wrapper has one constructor, so there is no tag to compare and
+                // no failure branch. `ValueUnwrap` is the same instruction the
+                // expression side uses, so the two paths cannot disagree.
+                if self.env.newtypes.contains_key(name) {
+                    if args.len() != 1 {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "newtype constructor `{name}` expects 1 pattern, got {}",
+                                args.len()
+                            ),
+                            span,
+                        });
+                    }
+                    let inner_reg = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueUnwrap {
+                        dst: inner_reg,
+                        src: scrutinee_reg,
+                    });
+                    let target = self.env.newtypes.get(name).cloned().unwrap_or_default();
+                    let inner_ty = self.env.vty_of_name(&target).unwrap_or(ValueTy::Double);
+                    let sub_args: Vec<ValueTy> = match &inner_ty {
+                        ValueTy::Con(_, a) => a.clone(),
+                        _ => Vec::new(),
+                    };
+                    return self.lower_pattern_test(
+                        &args[0], inner_reg, &inner_ty, &sub_args, else_t, span,
+                    );
+                }
                 let (ctor_sum, ctor_idx, payload) =
                     self.sum_ctor(name).ok_or_else(|| CompileError::Type {
                         msg: format!("unknown constructor `{name}`"),
