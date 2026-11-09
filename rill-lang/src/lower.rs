@@ -11255,20 +11255,24 @@ pub fn lower_with_cafs_mode(
     cafs: &HashSet<String>,
     mode: Mode,
 ) -> Result<Ir, CompileError> {
-    lower_with_cafs_mode_entry(tp, cafs, mode, "main")
+    lower_with_cafs_mode_exports(tp, cafs, mode, &["main".to_string()])
 }
 
-/// Like [`lower_with_cafs_mode`], with an explicit entry name. The entry
-/// definition supplies the program's single value result; upstream,
-/// [`infer_program_with_entry`](crate::types::infer::infer_program_with_entry)
-/// recorded the entry's scheme in `tp.decl_schemes`, which this function reads.
-pub(crate) fn lower_with_cafs_mode_entry(
+/// Like [`lower_with_cafs_mode`], naming the module's EXPORTS.
+///
+/// An export is a name the module hands out. For `module Main` that is `main`
+/// and nothing else (Haskell 2010 §5.1), so the caller passes `["main"]`; the
+/// value-evaluation surface passes the probe it appended. There is no separate
+/// "entry" concept: an entry IS an export, and lowering merely requires that
+/// every exported name has a standalone track (reporting its REAL error when it
+/// does not, rather than a generic "no track").
+pub(crate) fn lower_with_cafs_mode_exports(
     tp: &TypedProgram,
     cafs: &HashSet<String>,
     mode: Mode,
-    entry: &str,
+    exports: &[String],
 ) -> Result<Ir, CompileError> {
-    lower_program(tp, cafs, mode, entry)
+    lower_module(tp, cafs, mode, exports)
 }
 
 /// Whether a declaration's body lowers WITHOUT a call site.
@@ -11334,19 +11338,24 @@ fn free_value_vars(t: &ValueTy) -> Vec<crate::types::TypeVarId> {
     out
 }
 
-/// The program lowering body: one entry definition, one value result.
+/// Lower one MODULE: every top-level declaration gets its own value track, and
+/// the EXPORTED ones are the entries a caller may run.
 ///
-/// There is no channel parameter. `main :: IO ()` takes no arguments — a
+/// `exports` is the module's surface — `["main"]` for `module Main` (Haskell
+/// 2010 §5.1 makes `main` its only export), the appended probe for the
+/// value-evaluation surface. A non-exported declaration still gets NO track:
+/// it is a definition that inlines at its uses, so an executable copy would be
+/// dead weight. An exported declaration that cannot lower alone reports its REAL
+/// error (a type error, a recursion ban), never a generic "no track".
+///
+/// There is no channel parameter. `main :: IO t` takes no arguments — a
 /// program's input arrives through the IO monad (`read stdin`,
-/// `makeInputStream`), not as pre-materialized buffers — and the program's
-/// single value result is `result_reg`. The former `input_channels` and
-/// `output_channels` parameters sized an input table and an output count that
-/// no call site ever set: measured, every lowering passed `0` and `None`.
-fn lower_program(
+/// `makeInputStream`), not as pre-materialized buffers.
+fn lower_module(
     tp: &TypedProgram,
     cafs: &HashSet<String>,
     mode: Mode,
-    entry: &str,
+    exports: &[String],
 ) -> Result<Ir, CompileError> {
     let program: &Program = &tp.program;
     // The two policy decisions this whole lowering is parameterised by. Read
@@ -11354,13 +11363,17 @@ fn lower_program(
     let policy = mode.policy();
     let lazy_calls = policy.lazy_calls;
     let allow_cycles = policy.allow_cycles;
-    let main = program
-        .decls
-        .iter()
-        .find(|d| d.name() == entry)
-        .ok_or_else(|| {
-            CompileError::Unsupported(format!("program must have a `{entry}` definition"))
-        })?;
+    // Every exported name must be a declaration of this module. For `Main`
+    // that is `main` (Haskell 2010 §5.1); for the value surface it is the probe
+    // the caller appended. The check names the export, so a caller that asked
+    // for something absent learns which name is missing.
+    for export in exports {
+        if !program.decls.iter().any(|d| d.name() == export) {
+            return Err(CompileError::Unsupported(format!(
+                "exported name `{export}` is not a declaration of this module"
+            )));
+        }
+    }
 
     // Definition lookup for the whole body walk. `program.decls` is the MERGED
     // top-level list inference settled on: Prelude definitions first, the user's
@@ -11462,10 +11475,12 @@ fn lower_program(
     // An IO program is just a value program: `main`'s value is the `IO ()`
     // action the runner applies to the realized `World`. Its value register is
     // the program's single value output (no special-casing here).
-    let entry_scheme = tp
-        .decl_schemes
-        .get(entry)
-        .ok_or_else(|| CompileError::Unsupported(format!("no inferred scheme for `{entry}`")))?;
+    // The FIRST export supplies the legacy single-track fields below; every
+    // declaration is lowered regardless.
+    let first_export = exports.first().map(String::as_str).unwrap_or("");
+    let entry_scheme = tp.decl_schemes.get(first_export).ok_or_else(|| {
+        CompileError::Unsupported(format!("no inferred scheme for `{first_export}`"))
+    })?;
     // Every entry lowers on the VALUE track. `Buffer` is an ordinary value type
     // — the same kind of thing as `Maybe` — so a body whose result is a Buffer
     // is just a value expression, and `compile_eval`'s `__rill_eval` entry is a
@@ -11495,11 +11510,7 @@ fn lower_program(
     // from a clean scratch. Every other declaration is visited afterwards and
     // may fail speculatively without affecting it. Measured: `at a i = a ! i;
     // g = at; main = … g …` lowers `main` only when visited before `g`.
-    let mut ordered: Vec<&crate::ast::Decl> = Vec::with_capacity(tp.main_decls.len());
-    if let Some(pos) = tp.main_decls.iter().position(|d| d.name() == entry) {
-        ordered.push(&tp.main_decls[pos]);
-    }
-    ordered.extend(tp.main_decls.iter().filter(|d| d.name() != entry));
+    let ordered: Vec<&crate::ast::Decl> = tp.main_decls.iter().collect();
     for decl in ordered {
         let crate::ast::Decl::Eval { name, body, .. } = decl else {
             continue;
@@ -11518,7 +11529,7 @@ fn lower_program(
         // and, if the attempt fails, keep the declaration LISTED with no track —
         // the body still exists for inlining wherever it is used, which is what
         // the single-entry lowering always did.
-        let track = if name == entry {
+        let track = if exports.iter().any(|x| x == name) {
             // Fresh track: one declaration's temps must not alias another's.
             lw.value_blocks = vec![ValueBlock::default()];
             lw.cur_value_block = 0;
@@ -11542,7 +11553,7 @@ fn lower_program(
                 // given. Reporting "no standalone lowering" instead would
                 // replace a precise diagnostic (a type error, a recursion ban)
                 // with a claim about context that is not the problem.
-                Err(e) if name == entry => return Err(e),
+                Err(e) if exports.iter().any(|x| x == name) => return Err(e),
                 Err(_) => {
                     // No track: the body needs a call site's context. Record no
                     // error — the declaration is still present in `decls`, and
@@ -11568,12 +11579,16 @@ fn lower_program(
     }
     // The legacy single-track fields describe the SELECTED entry, so a caller
     // that has not moved to `Ir::decls` yet keeps working unchanged.
-    let selected = decl_irs.iter().find(|d| d.name == entry).ok_or_else(|| {
-        CompileError::Unsupported(format!("program must have a `{entry}` definition"))
-    })?;
+    let first_export = exports.first().map(String::as_str).unwrap_or("");
+    let selected = decl_irs
+        .iter()
+        .find(|d| d.name == first_export)
+        .ok_or_else(|| {
+            CompileError::Unsupported(format!("program must have a `{first_export}` definition"))
+        })?;
     let entry_track = selected.track.clone().ok_or_else(|| {
         CompileError::Unsupported(format!(
-            "`{entry}` has no standalone lowering: its type is solved per call site"
+            "`{first_export}` has no standalone lowering: its type is solved per call site"
         ))
     })?;
     lw.value_blocks = entry_track.value_blocks.clone();
@@ -11622,16 +11637,24 @@ fn lower_program(
         .iter()
         .map(|t| lw.subtree_size(t))
         .sum::<usize>();
-    let value_capacity = lw
-        .value_blocks
+    // Capacity is the WHOLE module's need, not the last-visited declaration's:
+    // every declaration has its own track and any of them may be the one a
+    // runner executes. Using `lw.value_blocks` here would size the arena from
+    // whichever declaration the loop happened to end on.
+    let decl_instr_capacity: usize = decl_irs
         .iter()
+        .filter_map(|d| d.track.as_ref())
+        .flat_map(|t| t.value_blocks.iter())
         .flat_map(|b| &b.instrs)
         .filter(|i| is_alloc_producing(i))
+        .count();
+    let decl_output_capacity: usize = decl_irs
+        .iter()
+        .filter_map(|d| d.track.as_ref())
         .count()
-        + lw.value_out_tys
-            .iter()
-            .map(|t| lw.subtree_size(t))
-            .sum::<usize>()
+        .max(1);
+    let value_capacity = decl_instr_capacity
+        + decl_output_capacity
         + container_capacity
         + fragment_capacity
         // The dictionaries are ONE arena slot each, held for the world's whole

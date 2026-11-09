@@ -218,6 +218,11 @@ fn compile_to_ir(src: &str, mode: Mode) -> Result<Ir, CompileError> {
 /// `main` is used for the executable path; the marker evaluates a plain value
 /// expression as an ordinary binding.
 fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, CompileError> {
+    // The requested name IS the module's export: `main` for a program (its only
+    // export, Haskell 2010 §5.1), the appended probe for the value surface.
+    // Inference still needs it (it records the entry's scheme), and lowering
+    // receives it as `exports`.
+    let exports = [entry.to_string()];
     let tokens = lexer::tokenize(src)?;
     let program = parser::parse(&tokens, src.as_bytes())?;
     let mut program = program;
@@ -251,7 +256,7 @@ fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, Compile
                 .cloned()
         })
         .collect();
-    lower::lower_with_cafs_mode_entry(&typed, &typed.cafs, typed.mode, entry)
+    lower::lower_with_cafs_mode_exports(&typed, &typed.cafs, typed.mode, &exports)
 }
 
 #[cfg(test)]
