@@ -12681,3 +12681,57 @@ mod tests {
         assert_eq!(rational_to_f64(&huge), f64::INFINITY);
     }
 }
+
+#[cfg(test)]
+mod gap_od64_double_is_a_constructor {
+    use super::*;
+
+    /// OD-64: GHC lowers a FIXED-target `Double` literal to `D# 1.5##` — a
+    /// constructor over an unboxed payload — not to a bare machine constant.
+    /// Measured on GHC 9.10.3 (`-ddump-ds`): `a :: Double; a = 1.5` → `D# 1.5##`,
+    /// and `a :: Integer; a = 42` → `IS 42#`.
+    ///
+    /// The model this row names is already IR-shaped for `Integer`
+    /// (`ValueConstructSum`), so the same statement is made here for `Double`:
+    /// its literal must be WRAPPED, so that "a value of type `Double`" and
+    /// "a machine `f64`" are not the same thing (the wrapper is load-bearing:
+    /// `D# ⊥ ≠ ⊥`, and an unlifted primitive cannot be a type variable).
+    fn ir_of(src: &str) -> crate::ir::Ir {
+        let tokens = crate::lexer::tokenize(src).unwrap();
+        let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
+        let mut typed = crate::types::infer::infer_program_with(&program, Mode::Complete).unwrap();
+        typed.program = crate::reduce::reduce(&typed.program);
+        lower_with_cafs(&typed, &typed.cafs).unwrap()
+    }
+
+    fn instrs(ir: &crate::ir::Ir) -> Vec<String> {
+        ir.value_blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .map(|i| format!("{i:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_double_literal_is_a_constructor_over_an_unboxed_payload() {
+        let got = instrs(&ir_of("main = 1.5;"));
+        assert!(
+            got.iter().any(|i| i.contains("ValueConstructSum"))
+                || got.iter().any(|i| i.contains("ValueNewtype")),
+            "OD-64: a `Double` literal must be WRAPPED (GHC: `D# 1.5##`), so the type's value and \
+             the machine primitive are not one thing; got: {got:?}"
+        );
+    }
+
+    /// The control that proves the criterion is not vacuous: `Integer` — the
+    /// case this row calls fixed — already wraps its literal, so the assertion
+    /// above is measuring the same property, not a coincidence.
+    #[test]
+    fn an_integer_literal_is_already_wrapped() {
+        let got = instrs(&ir_of("main = (1 :: Integer);"));
+        assert!(
+            got.iter().any(|i| i.contains("ValueConstructSum")),
+            "the `IS` wrapper this row names as the model must be present; got: {got:?}"
+        );
+    }
+}
