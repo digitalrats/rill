@@ -1301,6 +1301,8 @@ mod program_value_tests {
     fn new_program_seats_the_arena_layout() {
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -1336,6 +1338,8 @@ mod program_value_tests {
         // its constructed default.
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -1393,6 +1397,8 @@ mod program_value_tests {
     fn set_param_clamps_to_the_declared_range() {
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -1446,6 +1452,8 @@ mod program_value_tests {
         // untouched; an out-of-range one is pulled into the declared range.
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -1498,6 +1506,8 @@ mod program_value_tests {
     fn reset_drops_value_track_refs() {
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),

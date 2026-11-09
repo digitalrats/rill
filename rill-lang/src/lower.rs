@@ -11271,6 +11271,69 @@ pub(crate) fn lower_with_cafs_mode_entry(
     lower_program(tp, cafs, mode, entry)
 }
 
+/// Whether a declaration's body lowers WITHOUT a call site.
+///
+/// A declaration stands alone when every free variable in its type is quantified
+/// by its own scheme AND it carries no class context: the body is then
+/// parameterised by nothing a caller supplies. A MONOMORPHISED class variable
+/// (`g :: Num a => a; g = fromInteger 5`) and a signature-less body whose
+/// parameter shapes are recovered from a call (`at1 = (! 1)`) both fail — each
+/// raises a lowering error when lowered alone — while `f x = x * 2.0`,
+/// `g = 1.5` and a SIGNED `f :: Num b => b -> b` all succeed (all measured).
+fn is_standalone_decl(scheme: &crate::types::ty::Scheme) -> bool {
+    let quantified: std::collections::HashSet<crate::types::TypeVarId> =
+        scheme.vars.iter().copied().collect();
+    // Every free variable of the type must be one the scheme QUANTIFIES, and
+    // every class constraint must ride such a variable. A constraint on a
+    // quantified variable is fine — it becomes a dictionary parameter the
+    // declaration carries itself, so `f :: Num b => b -> b` lowers alone. A
+    // constraint on a variable the scheme does NOT quantify is the
+    // monomorphism restriction's monomorphic variable, solved only at a call
+    // site (`g :: Num a => a; g = fromInteger 5`).
+    free_value_vars(&scheme.ty.vty)
+        .into_iter()
+        .all(|v| quantified.contains(&v))
+        && scheme
+            .constraints
+            .iter()
+            .all(|(_, v)| quantified.contains(v))
+}
+
+/// Every free VALUE type variable in `t`, with no substitution applied (a
+/// scheme's type is already resolved, so there is nothing left to substitute).
+fn free_value_vars(t: &ValueTy) -> Vec<crate::types::TypeVarId> {
+    let mut out = Vec::new();
+    fn go(t: &ValueTy, out: &mut Vec<crate::types::TypeVarId>) {
+        match t {
+            ValueTy::Var(v) | ValueTy::TyConVar(v) => {
+                if !out.contains(v) {
+                    out.push(*v);
+                }
+            }
+            ValueTy::TyConApp(f, args) => {
+                if !out.contains(f) {
+                    out.push(*f);
+                }
+                for a in args {
+                    go(a, out);
+                }
+            }
+            ValueTy::Thunk(a, r) => {
+                go(a, out);
+                go(r, out);
+            }
+            ValueTy::Con(_, xs) | ValueTy::Newtype(_, xs) => {
+                for x in xs {
+                    go(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    go(t, &mut out);
+    out
+}
+
 /// The program lowering body: one entry definition, one value result.
 ///
 /// There is no channel parameter. `main :: IO ()` takes no arguments — a
@@ -11417,9 +11480,106 @@ fn lower_program(
     let dict_plan = crate::dicts::plan(&tp.type_env, &mentioned)?;
     let (dicts, dict_gaps) = lw.build_dict_descriptors(&dict_plan);
     lw.pending_dicts = dicts.clone();
-    let (vr, vty) = lw.lower_value(main.body())?;
-    lw.value_regs_out.push(vr);
-    lw.value_out_tys.push(vty);
+
+    // Emit ONE value track per top-level declaration of `module Main`, so a
+    // runner selects what it needs instead of the compiler deciding in advance.
+    // Only `Decl::Eval` declares a value; the other kinds (data, instance,
+    // foreign) have no body to lower.
+    //
+    // Per declaration the register space and block list are FRESH: each track is
+    // walked on its own at base 0, so one declaration's temps cannot alias
+    // another's. Fragments and built-ins stay shared — an interned function is
+    // one function whoever calls it.
+    let mut decl_irs: Vec<crate::ir::DeclIr> = Vec::new();
+    // The ENTRY goes FIRST: its body inlines what it uses, so it must start
+    // from a clean scratch. Every other declaration is visited afterwards and
+    // may fail speculatively without affecting it. Measured: `at a i = a ! i;
+    // g = at; main = … g …` lowers `main` only when visited before `g`.
+    let mut ordered: Vec<&crate::ast::Decl> = Vec::with_capacity(tp.main_decls.len());
+    if let Some(pos) = tp.main_decls.iter().position(|d| d.name() == entry) {
+        ordered.push(&tp.main_decls[pos]);
+    }
+    ordered.extend(tp.main_decls.iter().filter(|d| d.name() != entry));
+    for decl in ordered {
+        let crate::ast::Decl::Eval { name, body, .. } = decl else {
+            continue;
+        };
+        let Some(scheme) = tp.decl_schemes.get(name) else {
+            continue;
+        };
+        // A declaration may be listed WITHOUT a track: its body only lowers
+        // with a caller's context (see `DeclIr::track`). Skip that body rather
+        // than failing the whole module — the declarations that CAN stand alone
+        // are exactly what a runner selects from.
+        // Whether the body has a standalone lowering is a fact to MEASURE, not
+        // to predict from the scheme's shape: `g :: Num a => a; g = fromInteger
+        // 5` and `g = 1.5` both scheme as a non-thunk with no quantified
+        // variables, yet only the second lowers alone (measured). So attempt it
+        // and, if the attempt fails, keep the declaration LISTED with no track —
+        // the body still exists for inlining wherever it is used, which is what
+        // the single-entry lowering always did.
+        let track = if name == entry {
+            // Fresh track: one declaration's temps must not alias another's.
+            lw.value_blocks = vec![ValueBlock::default()];
+            lw.cur_value_block = 0;
+            lw.value_entry = 0;
+            lw.next_value_reg = 0;
+            lw.value_regs_out.clear();
+            lw.value_out_tys.clear();
+            match lw.lower_value(body) {
+                Ok((vr, _vty)) => {
+                    lw.value_regs_out.push(vr);
+                    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
+                    Some(crate::ir::DeclTrack {
+                        value_blocks: std::mem::take(&mut lw.value_blocks),
+                        value_entry: lw.value_entry,
+                        num_value_regs: lw.next_value_reg,
+                        result_reg: lw.value_regs_out.first().copied().unwrap_or(0),
+                    })
+                }
+                // The requested entry is not speculative: whatever fails in
+                // ITS body is the reason the caller asked for it and cannot be
+                // given. Reporting "no standalone lowering" instead would
+                // replace a precise diagnostic (a type error, a recursion ban)
+                // with a claim about context that is not the problem.
+                Err(e) if name == entry => return Err(e),
+                Err(_) => {
+                    // No track: the body needs a call site's context. Record no
+                    // error — the declaration is still present in `decls`, and
+                    // whichever declaration USES it lowers it inlined. Reset the
+                    // scratch so the attempt leaves nothing behind.
+                    lw.value_blocks = vec![ValueBlock::default()];
+                    lw.cur_value_block = 0;
+                    lw.value_entry = 0;
+                    lw.next_value_reg = 0;
+                    lw.value_regs_out.clear();
+                    lw.value_out_tys.clear();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        decl_irs.push(crate::ir::DeclIr {
+            name: name.clone(),
+            ty: scheme.ty.vty.clone(),
+            track,
+        });
+    }
+    // The legacy single-track fields describe the SELECTED entry, so a caller
+    // that has not moved to `Ir::decls` yet keeps working unchanged.
+    let selected = decl_irs.iter().find(|d| d.name == entry).ok_or_else(|| {
+        CompileError::Unsupported(format!("program must have a `{entry}` definition"))
+    })?;
+    let entry_track = selected.track.clone().ok_or_else(|| {
+        CompileError::Unsupported(format!(
+            "`{entry}` has no standalone lowering: its type is solved per call site"
+        ))
+    })?;
+    lw.value_blocks = entry_track.value_blocks.clone();
+    lw.value_entry = entry_track.value_entry;
+    lw.next_value_reg = entry_track.num_value_regs;
+    lw.value_regs_out = vec![entry_track.result_reg];
     // The program's result is exactly this one value register. There is no
     // output-channel count to check: a program produces a VALUE, and the entry's
     // lowering either produced one or fails above.
@@ -11592,7 +11752,23 @@ fn lower_program(
     // (buffer results are `Value::Buffer(idx)` arena values). The 7815 check
     // guarantees at least one output exists.
     let result_reg = lw.value_regs_out.first().copied().unwrap_or(0);
+    // `module Main`'s export list: its `main`, per Haskell 2010 §5.1. A source
+    // file with no module header IS `module Main where`, and Main's exports are
+    // exactly the entry — GHC 9.10.3 measures `module Main (foo) where … main =
+    // …` as "The IO action 'main' is not exported by module 'Main'", so a module
+    // that declares `main` exports it and nothing else. A module with no `main`
+    // (the value-evaluation probe) exports nothing; a caller that wants the
+    // probe reads it from `decls` deliberately, as test infrastructure does.
+    let exports: Vec<String> = tp
+        .main_decls
+        .iter()
+        .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
+        .map(|d| d.name().to_string())
+        .filter(|n| n == "main")
+        .collect();
     Ok(Ir {
+        decls: decl_irs,
+        exports,
         main_is_io,
         main_io_unit,
         state: StateLayout { _reserved: () },
@@ -11641,6 +11817,7 @@ mod tests {
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
+            main_decls: typed.main_decls.clone(),
             decl_schemes: typed.decl_schemes.clone(),
             cafs,
             type_env: typed.type_env.clone(),
@@ -11963,6 +12140,7 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -11993,6 +12171,7 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -12024,6 +12203,7 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -12060,6 +12240,7 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,

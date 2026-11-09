@@ -23,7 +23,27 @@ use crate::reduce::pattern_vars;
 pub struct TypedProgram {
     /// The program, desugared (foreign-fn combinator operands bound to signal
     /// wires) but otherwise unchanged; the caller's source is untouched.
+    ///
+    /// This is the MERGED list — the Prelude's surviving declarations first,
+    /// then the user's. Use [`main_decls`](Self::main_decls) for the source
+    /// module's own top-level declarations.
     pub program: Program,
+    /// `module Main`'s own top-level declarations, before the Prelude is merged
+    /// in.
+    ///
+    /// Haskell 2010 §5.1: a source file with NO module header IS `module Main
+    /// where`. Measured on GHC 9.10.3 — the interface file it produces says
+    /// `interface Main`, and its `exports:` section is EMPTY: `Main` is the
+    /// program's entry, so it exports nothing, and its `main :: IO t` is the
+    /// only thing a runner looks for. That is the whole module system rill
+    /// needs today: the user's file is `Main`, and lowering emits one value
+    /// track per declaration THIS list holds, so a runner picks what it needs
+    /// (`main` for a program, a probe for an expression).
+    ///
+    /// The Prelude is excluded on purpose: its definitions are library code that
+    /// inlines at its uses, and emitting all 36 of them would multiply the IR to
+    /// serve names nothing selects.
+    pub main_decls: Vec<crate::ast::Decl>,
     /// Resolved type schemes of every top-level definition, keyed by name.
     /// The entry definition's scheme (`decl_schemes[entry]`) replaces the old
     /// `process_ty`: lowering reads the entry's resolved type from here.
@@ -3888,6 +3908,7 @@ pub fn infer_program_with_entry(
     let literal_tys = literal_types(&ctx);
     Ok(TypedProgram {
         program: program.clone(),
+        main_decls: user_decls,
         decl_schemes: ctx.decls.clone(),
         cafs,
         type_env: ctx.env,

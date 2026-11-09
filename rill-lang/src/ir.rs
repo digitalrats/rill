@@ -1392,6 +1392,55 @@ pub struct DictGap {
     pub reason: String,
 }
 
+/// ONE top-level declaration's value track: its body's instructions and the
+/// register its result lands in.
+///
+/// A program is a SET of these — every declaration in `module Main` gets one —
+/// so a runner picks the declaration it wants by name instead of the compiler
+/// deciding in advance. `main` is not special here: it is the declaration a
+/// [`ProgramRunner`](crate::program_runner::ProgramRunner) selects, and its
+/// `ty` is what tells that runner whether the entry is an `IO t` action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclIr {
+    /// The declaration's source name.
+    pub name: String,
+    /// The declaration's inferred value type (the scheme's resolved type).
+    ///
+    /// The entry contract is expressed HERE, not in a purpose-built flag: a
+    /// `ProgramRunner` accepts a declaration whose type is `IO t` (Haskell 2010
+    /// §5.1 — `t` is free, and the payload is the region's result).
+    pub ty: crate::types::ty::ValueTy,
+    /// This declaration's own value track, when it HAS one.
+    ///
+    /// `Some` for a declaration that stands on its own: every free variable in
+    /// its type is quantified by its own scheme, so its body lowers without a
+    /// call site. `None` for one whose body exists only under a caller's
+    /// context — a monomorphised class variable (`g :: Num a => a; g =
+    /// fromInteger 5`) or recovered parameter shapes (`at1 = (! 1)`), which the
+    /// type checker specializes per use site. Measured: both of those fail to
+    /// lower alone ("cannot use class-constrained definition without applying
+    /// it", "if branches must have the same type") while `f x = x * 2.0`,
+    /// `g = 1.5` and a SIGNED `f :: Num b => b -> b` all succeed.
+    ///
+    /// A declaration without a track is still LISTED: the module's shape is
+    /// `Ir::decls`, complete, and the caller can see that the name exists and
+    /// what its type is. It simply is not an entry a runner may select.
+    pub track: Option<DeclTrack>,
+}
+
+/// The executable half of a [`DeclIr`]: its body's blocks and result register.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclTrack {
+    /// This declaration's value-track blocks, walked once per run at base 0.
+    pub value_blocks: Vec<ValueBlock>,
+    /// Entry block of this declaration's value track.
+    pub value_entry: usize,
+    /// Value registers this declaration's body needs.
+    pub num_value_regs: usize,
+    /// The register where this declaration's value landed.
+    pub result_reg: usize,
+}
+
 /// A complete lowered program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ir {
@@ -1415,6 +1464,21 @@ pub struct Ir {
     pub builtins: Vec<BuiltinSpec>,
     /// Named parameter definitions, indexed by [`Instr::ReadParam::idx`].
     pub params: Vec<ParamDef>,
+    /// Every top-level declaration of `module Main`.
+    ///
+    /// Complete: a declaration whose body needs a call site's context is
+    /// present with `track: None` (see [`DeclIr::track`]). A runner SELECTS
+    /// from this list; nothing here is privileged.
+    pub decls: Vec<DeclIr>,
+    /// The names `module Main` exports, in declaration order.
+    ///
+    /// Haskell 2010 §5.1: `Main`'s export list is its `main` — the entry — and
+    /// a header that omits it is an error (GHC 9.10.3 measure: `module Main
+    /// (foo) where … main = …` is `The IO action 'main' is not exported by
+    /// module 'Main'`). So this holds `main` when the module declares one, and
+    /// the `ProgramRunner` is the reader that turns "is `main` exported?" into
+    /// "is this program runnable?".
+    pub exports: Vec<String>,
     /// Top-level value-track blocks: the program's single execution surface,
     /// executed once per run by
     /// [`exec_entry`](crate::backend::interp::exec_entry) directly (an ordinary
@@ -1482,6 +1546,29 @@ pub struct Ir {
     /// Pairs the program mentions whose dictionary this stage cannot
     /// describe. Empty for the programs stage 2 supports; see [`DictGap`].
     pub dict_gaps: Vec<DictGap>,
+}
+
+impl Ir {
+    /// The declaration named `name`, if `module Main` declares one.
+    ///
+    /// This is how a runner chooses its entry: the compiler no longer does.
+    /// Nothing is special about `main` here — a `ProgramRunner` asks for it and
+    /// a value evaluator asks for whatever probe the caller built.
+    pub fn decl(&self, name: &str) -> Option<&DeclIr> {
+        self.decls.iter().find(|d| d.name == name)
+    }
+
+    /// The declaration `name`, when it has a TRACK (`Some`). A declaration
+    /// whose body needs a call site's context is declared but not runnable.
+    pub fn runnable(&self, name: &str) -> Option<(&DeclIr, &DeclTrack)> {
+        let d = self.decl(name)?;
+        d.track.as_ref().map(|t| (d, t))
+    }
+
+    /// Whether `name` appears in [`Self::exports`].
+    pub fn is_exported(&self, name: &str) -> bool {
+        self.exports.iter().any(|e| e == name)
+    }
 }
 
 #[cfg(test)]

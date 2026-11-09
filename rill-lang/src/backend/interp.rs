@@ -187,26 +187,22 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// Test-visible top-level-track driver: run the program's own value blocks at
-/// base 0 WITHOUT `exec_entry`'s run-end behavior (no register clear, no
-/// `world.main` capture).
+/// Drive ONE declaration's value track at base 0 and leave everything as it
+/// lands: registers, arena and the latched error.
 ///
-/// The interpreter's internal tests drive the program's own registers directly
-/// (seeding `world.value_regs`, asserting on `arena.get(0)`-style absolute
-/// slots), so they need the raw top-level block walk previously provided by
-/// the deleted `run_value_track`. The IR is borrowed immutably (the world
-/// mutably), so the walk reads `ir.value_blocks` in place; drain drops and
-/// surface the latched value error. Only the tests use this — the production
-/// path is [`exec_entry`].
+/// This is the interpreter's own test driver, and it is deliberately NOT a
+/// second execution path — it calls [`run_blocks`](fn@run_blocks), the same core
+/// [`exec_entry`] does. The only thing it omits is `exec_entry`'s run-end
+/// cleanup (capturing the terminal, clearing the per-run registers), which the
+/// interpreter's tests inspect.
 #[cfg(test)]
-pub(crate) fn run_main_blocks_for_tests<T: Transcendental, const BUF: usize>(
+fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), ProcessError> {
     let mut drops = std::mem::take(&mut world.drops_scratch);
     let mark = drops.len();
-    let entry = ir.value_entry;
-    run_blocks(ir, world, &ir.value_blocks, entry, 0, &mut drops);
+    run_blocks(ir, world, &ir.value_blocks, ir.value_entry, 0, &mut drops);
     for r in drops.drain(mark..) {
         world.arena.drop_ref(r);
     }
@@ -8136,6 +8132,8 @@ mod closure_dispatch_tests {
         // output register.
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: Default::default(),
             builtins: Vec::new(),
@@ -8199,6 +8197,8 @@ mod closure_dispatch_tests {
         // table, the slot index, the callable construction, and the call.
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: Default::default(),
             builtins: Vec::new(),
@@ -8267,6 +8267,8 @@ mod closure_dispatch_tests {
         // register 3 is that argument (9).
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: Default::default(),
             builtins: Vec::new(),
@@ -8357,6 +8359,8 @@ mod value_track_tests {
     ) -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -8399,7 +8403,7 @@ mod value_track_tests {
         // Drive the value track directly (the full tick additionally clears
         // the per-tick registers at the end) so the registers and arena can be
         // inspected mid-tick.
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(world.value_regs[0], Some(0));
         let slot0 = world.arena.get(0).unwrap().clone();
         assert_eq!(slot0, crate::arena::Value::Int(42));
@@ -8424,7 +8428,7 @@ mod value_track_tests {
             0,
             3,
         );
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         let cell = world.value_regs[1].unwrap();
         let val = world.arena.get(cell).unwrap();
         assert_eq!(val, &crate::arena::Value::Int(7));
@@ -8451,7 +8455,7 @@ mod value_track_tests {
             0,
             2,
         );
-        let err = run_main_blocks_for_tests(&ir, &mut world)
+        let err = run_entry_blocks_for_tests(&ir, &mut world)
             .expect_err("an unbound operand must latch a fault");
         assert!(
             format!("{err}").contains("unbound operand"),
@@ -8507,7 +8511,7 @@ mod value_track_tests {
             0,
             5,
         );
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         let get = |r: usize| {
             world
                 .arena
@@ -8746,7 +8750,7 @@ mod value_track_tests {
             0,
             2,
         );
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
             world.arena.get(world.value_regs[0].unwrap()).unwrap(),
             &crate::arena::Value::Double(84.0)
@@ -8778,7 +8782,7 @@ mod value_track_tests {
             0,
             3,
         );
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         let payload = world.value_regs[2].unwrap();
         assert_eq!(
             world.arena.get(payload).unwrap(),
@@ -8817,7 +8821,7 @@ mod value_track_tests {
             0,
             3,
         );
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(world.value_regs[2], None);
     }
 
@@ -8878,7 +8882,7 @@ mod value_track_tests {
             0,
             6,
         );
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
             world.value_regs[1], None,
             "ValueMove cleared the source reg"
@@ -8955,7 +8959,7 @@ mod value_track_tests {
             0,
             5,
         );
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
             world.arena.get(world.value_regs[3].unwrap()).unwrap(),
             &crate::arena::Value::Double(0.0),
@@ -9140,6 +9144,8 @@ mod lazy_track_tests {
     ) -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),
@@ -9267,7 +9273,7 @@ mod lazy_track_tests {
         );
         let bottom = world.arena.alloc(Value::Bottom).unwrap();
         world.value_regs[1] = Some(bottom);
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         let res = world.value_regs[2].unwrap();
         assert_eq!(
             world.arena.get(res).unwrap(),
@@ -9299,7 +9305,7 @@ mod lazy_track_tests {
         );
         let env = empty_env(&ir, &mut world);
         world.value_regs[0] = Some(env);
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         let res = world.value_regs[3].unwrap();
         assert_eq!(
             world.arena.get(res).unwrap(),
@@ -9327,7 +9333,7 @@ mod lazy_track_tests {
         );
         let bottom = world.arena.alloc(Value::Bottom).unwrap();
         world.value_regs[0] = Some(bottom);
-        run_main_blocks_for_tests(&ir, &mut world).unwrap();
+        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
             world.arena.get(world.value_regs[1].unwrap()).unwrap(),
             &Value::Bottom
@@ -9535,6 +9541,8 @@ mod dictionary_walker_tests {
     fn world() -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
             main_io_unit: false,
+            decls: Vec::new(),
+            exports: Vec::new(),
             main_is_io: true,
             state: StateLayout::default(),
             builtins: Vec::new(),

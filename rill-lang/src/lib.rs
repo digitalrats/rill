@@ -232,6 +232,25 @@ fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, Compile
     desugar::desugar_program(&mut program)?;
     let mut typed = types::infer::infer_program_with_entry(&program, program.mode, entry)?;
     typed.program = reduce::reduce_with_cafs_mode(&typed.program, &typed.cafs, typed.mode);
+    // The reducer rewrites the MERGED list, so the module's own declarations
+    // must be taken from the reduced program or lowering would see the
+    // pre-reduction bodies (a different, partially-applied shape). Measured:
+    // `at a i = a ! i; g = at; main = … g …` lowers only from the reduced form
+    // and raised "`main` has no standalone lowering" from the stale one.
+    typed.main_decls = typed
+        .main_decls
+        .iter()
+        .filter_map(|d| {
+            typed
+                .program
+                .decls
+                .iter()
+                .find(|p| {
+                    p.name() == d.name() && std::mem::discriminant(*p) == std::mem::discriminant(d)
+                })
+                .cloned()
+        })
+        .collect();
     lower::lower_with_cafs_mode_entry(&typed, &typed.cafs, typed.mode, entry)
 }
 
