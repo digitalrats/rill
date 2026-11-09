@@ -112,6 +112,13 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     if let Some(r) = world.main.take() {
         world.arena.drop_ref(r);
     }
+    // The previous run's retained PAYLOAD is this run's to replace, so release
+    // it first for the same reason: it pins its whole subtree, and holding it
+    // across runs would grow the live set without bound (the capacity bound
+    // assumes at most one run's retained values).
+    if let Some(r) = world.io_result.take() {
+        world.arena.drop_ref(r);
+    }
 
     // Value-track phase (this run): walk the program's own top-level blocks at
     // base 0 — no env record, no call frame, no per-call unwind. The entry is
@@ -340,7 +347,17 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                         // boundary (the final effect materializes before the
                         // pair and its environment are released) without
                         // imposing a `()` requirement the Report does not.
-                        let _ = force(ir, world, payload, &mut drops);
+                        // `IO` IS `ST RealWorld`, so the region returns its
+                        // RESULT exactly as `runST :: (forall s. ST s a) -> a`
+                        // does: `main :: IO t` yields `t`. Take ownership of it
+                        // WHILE it is alive (it holds rc >= 1 through the pair);
+                        // copying after `finish_region` would read a recycled
+                        // slot, because `Arena::drop_ref` returns a slot to the
+                        // freelist without clearing it.
+                        let res = force(ir, world, payload, &mut drops);
+                        if let Ok(owned) = world.arena.copy(res) {
+                            world.io_result = Some(owned);
+                        }
                     }
                     world.arena.drop_ref(pair);
                 }

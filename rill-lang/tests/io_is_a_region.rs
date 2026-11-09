@@ -69,49 +69,114 @@ fn each_run_enters_its_own_region() {
     assert_eq!((open_first, open_second), (0, 0), "no region is left open");
 }
 
-/// NOTHING allocated inside the region survives its close — including the
-/// ELEMENTS of a collection the payload built.
+/// `IO` IS `ST RealWorld`, so a run obeys ST's isolation rule exactly:
+/// **nothing crosses the region boundary except the explicitly returned
+/// result.** `runST :: (forall s. ST s a) -> a` returns `a`; `main :: IO t`
+/// returns `t`. Everything else the region allocated dies with it.
 ///
-/// Measured before this: `main = do { …; return (listArray … [1.0,2.0,3.0]) }`
-/// left three `Double` slots live at `rc == 1` after `run()` returned, and
-/// `open_regions == 0`. The cause was `collect_cons_chain` copying every head
-/// it read (an owned ref) while `pooled_elems_of` promises BORROWED refs — the
-/// callers then make the one claim their result needs, so the extra copy had
-/// no owner and no one released it. The same double claim made a plain
-/// `map (\x -> x) [1.0,2.0,3.0]` leave every element at `rc == 2`.
+/// This test pins BOTH halves, because either one alone is a defect:
 ///
-/// The check is on the arena's LIVE slot count, not on the payload: a region
-/// that closes must return the arena to the same occupancy a `()`-returning run
-/// leaves, whatever the payload built.
+///   * the returned payload (and its whole subtree) MUST survive — that is what
+///     `ST` returns, and discarding it is what `run_main_io` used to do (it
+///     `force`d the payload and dropped it, so a host could never see
+///     `main = do { …; return samples }`'s `samples`);
+///   * NOTHING ELSE may survive — a value the region allocated and nobody
+///     returned must be reclaimed when the region closes.
+///
+/// Measured shapes (arena live after `run()`, `open_regions == 0`):
+///
+///   payload `()`                     → 15   (14 world slots + 1 unit)
+///   payload `Double`                 → 15   (14 world slots + 1 scalar)
+///   payload `Array Int Double` (3)   → 23   (14 world slots + 9 payload subtree)
+///
+/// The constant 14 is the world itself: three dictionaries, the console
+/// `String`, the `write` callable and its environment, and the terminal
+/// `unIO` record. It is identical for every program, so subtracting it leaves
+/// exactly the returned result.
+///
+/// A previous version of this test asserted `live == baseline` for every
+/// payload, which encoded the OLD defect (the payload was thrown away) as if it
+/// were the contract.
 #[test]
-fn no_allocation_inside_the_region_survives_its_close() {
-    fn live_after(src: &str) -> (usize, usize) {
+fn only_the_returned_result_crosses_the_region_boundary() {
+    /// Reachable-slot count of the retained result: the returned value and
+    /// everything it owns.
+    fn result_subtree(world: &rill_lang::program::WorldState<f32, 256>) -> usize {
+        use rill_lang::arena::Value32 as Value;
+        let Some(root) = world.io_result() else {
+            return 0;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![root];
+        while let Some(r) = stack.pop() {
+            if !seen.insert(r) {
+                continue;
+            }
+            match world.arena().get(r) {
+                Some(Value::Record(fs)) | Some(Value::Set { elems: fs }) => {
+                    stack.extend(fs.iter().copied());
+                }
+                Some(Value::Sum(_, ps)) => stack.extend(ps.iter().copied()),
+                Some(Value::Array { bounds, elems }) => {
+                    stack.push(*bounds);
+                    stack.extend(elems.iter().copied());
+                }
+                Some(Value::Cons(h, t)) => {
+                    stack.push(*h);
+                    stack.push(*t);
+                }
+                Some(Value::Callable { env, .. }) => stack.push(*env),
+                Some(Value::Map { pairs }) => {
+                    for (k, v) in pairs.clone() {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        seen.len()
+    }
+
+    fn live_after(src: &str) -> (usize, usize, usize) {
         let mut runner: ProgramRunner<f32, 256> =
             rill_lang::compile(src, ForeignRegistry::new()).expect("compile");
         runner.run().expect("run");
-        let (_, open) = runner.world().region_counters();
-        (runner.world().arena().live(), open)
+        let world = runner.world();
+        let (_, open) = world.region_counters();
+        let subtree = result_subtree(world);
+        (world.arena().live(), open, subtree)
     }
 
-    // The baseline: a run whose payload allocates nothing.
-    let (baseline, baseline_open) =
+    // The world's own occupancy, measured on a payload that owns one slot.
+    let (baseline, baseline_open, baseline_subtree) =
         live_after(r#"main = do { write (Just "a") stdout; return () };"#);
     assert_eq!(baseline_open, 0, "the baseline run closes its region");
+    assert_eq!(baseline_subtree, 1, "the unit payload is one slot");
+    let world_slots = baseline - baseline_subtree;
 
-    // Payloads that build collections. Each must return the arena to the
-    // baseline occupancy: the region owns what it allocated, and closing it
-    // releases everything.
     for src in [
+        r#"main = do { write (Just "a") stdout; return (42.5 :: Double) };"#,
         r#"main = do { write (Just "a") stdout; return (listArray (Pair {first:0, second:2}) [1.0,2.0,3.0]) };"#,
         r#"main = do { write (Just "a") stdout; return [1.0,2.0,3.0] };"#,
         r#"main = do { write (Just "a") stdout; return (concat_map (\x -> cons x (list)) [1.0,2.0]) };"#,
     ] {
-        let (live, open) = live_after(src);
+        let (live, open, subtree) = live_after(src);
         assert_eq!(open, 0, "`{src}`: the run must close its region");
+        // HALF 1: the returned result crossed the boundary, with its whole
+        // subtree — it is what the region RETURNS.
+        assert!(
+            subtree >= 1,
+            "`{src}`: the returned payload must survive the region close, \
+             got {subtree} reachable slot(s)"
+        );
+        // HALF 2: nothing BEYOND the result and the world survived.
         assert_eq!(
-            live, baseline,
-            "`{src}`: {live} slots survive the region close, baseline is {baseline} \
-             — something allocated inside the region outlived it"
+            live,
+            world_slots + subtree,
+            "`{src}`: {live} slots are live but only {world_slots} (world) + \
+             {subtree} (returned result) are accounted for — something \
+             allocated inside the region came out that was never returned"
         );
     }
 }

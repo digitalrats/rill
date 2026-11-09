@@ -314,6 +314,11 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// [`result`](Self::result)); released at the start of the next run and by
     /// [`reset`](Self::reset).
     pub(crate) main: Option<crate::arena::ArenaRef>,
+    /// The `IO` action's PAYLOAD, owned past the run (Haskell 2010 §5.1
+    /// discards it; an embedded host may want it). Taken while the payload was
+    /// alive inside the IO region, so it is a real owner and not a recycled
+    /// slot.
+    pub(crate) io_result: Option<crate::arena::ArenaRef>,
     /// Runtime value-track error (capacity overflow), set by a collection op
     /// and consumed at the end of the value phase. Cleared each tick.
     pub(crate) value_error: Option<ProcessError>,
@@ -421,6 +426,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             frag_cells_base: 0,
             drops_scratch: Vec::new(),
             main: None,
+            io_result: None,
             value_error: None,
             retry_pending: false,
             tx: None,
@@ -1147,6 +1153,25 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.main
     }
 
+    /// The last run's `IO` result: what `main :: IO t` returned.
+    ///
+    /// `IO` is `ST RealWorld`, and a region's rule is that **nothing crosses its
+    /// boundary except the explicitly returned result** — `runST :: (forall s.
+    /// ST s a) -> a` returns `a`, so `main :: IO t` returns `t`. That value is
+    /// what this holds, and it is the ONLY thing a run leaves behind: everything
+    /// else the IO region allocated is released when the region closes.
+    ///
+    /// It differs from [`result`](Self::result), which is the ENTRY's value — the
+    /// `IO t` ACTION itself, captured before it is applied. A host that wants
+    /// what the program computed reads this; a host that only wants to know the
+    /// run finished reads `result`.
+    ///
+    /// `None` when the run produced no payload, or the payload could not be
+    /// retained (arena exhaustion, already latched as the run's error).
+    pub fn io_result(&self) -> Option<crate::arena::ArenaRef> {
+        self.io_result
+    }
+
     /// The STM store this world talks to, creating an empty one if the host
     /// supplied none.
     ///
@@ -1240,6 +1265,9 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             *r = None;
         }
         if let Some(r) = self.main.take() {
+            self.arena.drop_ref(r);
+        }
+        if let Some(r) = self.io_result.take() {
             self.arena.drop_ref(r);
         }
         for frame in &mut self.cell_stack {
