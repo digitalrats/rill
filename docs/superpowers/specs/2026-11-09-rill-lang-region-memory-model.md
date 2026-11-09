@@ -118,44 +118,97 @@ stToIO         :: ST RealWorld a -> IO a
 unsafeIOToST   :: IO a -> ST s a
 ```
 
-Both `ST` and `IO` are ONE `State#`-shaped newtype; `IO` is `ST RealWorld`.
-There is no `RunM` class in base — `runST` is an ordinary language function,
-`main` is the host's, and the only bridge is the one-way `stToIO` (plus the
-explicitly `unsafe` reverse). GHC's `RealWorld` is a concrete type, not a
-phantom, so GHC does not need an escape check for `IO` either — it needs the
-opposite: it must prevent `IO` from being run at all outside the host.
+### `IO` is a NEWTYPE, not a synonym — and that is load-bearing
+
+Measured, because the two are easy to confuse and mean different things:
+
+| check | result |
+|---|---|
+| `f :: ST RealWorld () -> IO ()` where `f = id` | **REJECTED**: `Couldn't match type: ST RealWorld ()` with `IO ()` |
+| `toIO (ST f) = IO f` | **ACCEPTED** |
+| `fromIO (IO f) = ST f` | **ACCEPTED** |
+
+So `ST RealWorld a` and `IO a` are **distinct nominal types** (a synonym would
+make `id` typecheck), while their **constructors are mutually coercible** (both
+are one `State#`-shaped newtype). If `IO` were `type IO a = ST RealWorld a`, the
+first check would pass — GHC deliberately does not allow it.
+
+That distinction is exactly what rill lacks, and it is TWO separate gaps:
+
+1. **No parameterised declarations**, so `newtype IO a = IO (…)` cannot even be
+   parsed (see the table above).
+2. **The payload form `newtype N = N T` does not parse either**, so a newtype
+   cannot be declared with a CONSTRUCTOR at all — only `newtype N = T`, which
+   is the parameterless, constructor-less spelling rill supports.
+
+Measured on this tree:
+
+| source | result |
+|---|---|
+| `newtype N = Double` | ACCEPTED |
+| `newtype N = N P` (payload form) | `parse error: expected Eq, found Semi` |
+| `newtype N a = Pair Int a` | `parse error: expected Eq, found Ident("a")` |
+| `z = Hz 1.0` (constructor in an expression) | ACCEPTED |
+| `f (Hz q) = q` (constructor in a pattern) | ACCEPTED |
+| `z.x` where `z :: N`, `newtype N = P` | rejected — `field projection requires a record value (got Newtype("N", []))` |
+
+Note the asymmetry that already exists: the newtype CONSTRUCTOR works in both
+expression and pattern position (the pattern half was fixed recently), while the
+DECLARATION cannot give it a payload. So `newtype Hz = Double; Hz 1.0` builds a
+wrapper around a `Double`, but `newtype N = N P` cannot be declared.
+
+## Conclusion for `IO`
+
+The GHC shape — `IO` and `ST` as two mutually-coercible newtypes over one
+`State#` — is not reachable in rill today, and the blocker is the **newtype
+declaration**, not the interpreter:
+
+1. `newtype N = N T` (a payload with a constructor) does not parse; only the
+   constructor-less, parameterless `newtype N = T` does.
+2. `newtype IO a = …` would additionally need a parameter list, which no
+   declaration form has.
+
+A synonym is NOT an acceptable substitute: `type IO a = ST World a` is exactly
+what the `id` measurement above rules out, since it would make `ST RealWorld a`
+and `IO a` the same type.
+
+So the order of work is: **newtype declaration first**, then `IO`. Until then
+the four region paths stay separate for a mechanical reason.
+
+Note also that a newtype declaration is not the only gap on the path — the
+constructor does not project: `z.x` where `z :: N`, `newtype N = P` is rejected
+with `field projection requires a record value (got Newtype("N", []))`. GHC
+rejects that too (a newtype does not get its target's fields), so this is
+**correct** as measured, not a defect. But it means the `unIO`-style projection
+a coerced `IO` would need must come from an ordinary record field, not from the
+newtype itself.
 
 ## What this implies for unifying the paths
 
 Two claims are worth separating, because they have different costs:
 
-1. **The executors are near-duplicates.** `exec_runst`, `run_main_io` and
-   `exec_atomically` perform the same operation sequence; only the token value
-   and the `on_result` callback differ. This can be collapsed into one
-   `run_region` helper with no change to observable behaviour — EXCEPT for the
-   region lifetime noted above, which `run_main_io` deliberately lengthens.
+1. **The executors are near-duplicates — this is available now.**
+   `exec_runst`, `run_main_io` and `exec_atomically` perform the same operation
+   sequence; only the token value and the `on_result` callback differ. They can
+   be collapsed into one `run_region` helper with no change to observable
+   behaviour — EXCEPT for the region lifetime noted above, which `run_main_io`
+   deliberately lengthens. The safe shape is therefore a helper that applies the
+   action and returns the pair, with the CALLER owning region open/close:
 
-2. **Modelling `IO a = ST RealWorld a` would remove the lifetime difference,
-   and therefore the reason for separate paths.** It is a Prelude/type-level
-   change, not an interpreter one, and it does not work today for a mechanical
-   reason: `World` and `STState` are two different nullary types, so
-   `IO a = { unIO: World -> … }` and `ST s a = { unST: STState -> … }` cannot be
-   the same thing without a type-level alias — and the alias form that would be
-   needed is not expressible. Measured:
+   ```
+   run_region(action, token)  →  (pair.second forced, copied)   caller closes
+   ```
 
-   | source | result |
-   |---|---|
-   | `type IO = ST World` | ACCEPTED (unsaturated, no parameter) |
-   | `type IO a = ST World a` | `parse error: expected Eq, found Ident("a")` |
-   | `type MyId a = a` | same parse error |
-   | `newtype MyIO a = Pair World a` | same parse error (a newtype target is a bare name, `Decl::Newtype { target: TypeName }`) |
+   `exec_runst` closes immediately after; `run_main_io` closes after the fork
+   queue has drained.
 
-   So `Decl::TypeAlias` has no parameter list and `Decl::Newtype`'s target is a
-   single name: **parameterised type declarations are the missing piece**, not
-   the kind system (which already distinguishes lifted from unlifted).
+2. **Modelling `IO` as GHC does would remove the lifetime difference, and
+   therefore the reason for separate paths.** That is Claim 2 above — it is a
+   language change (newtype payload + parameters), not an interpreter one, and
+   should be planned as one.
 
-Claim 1 is a refactor. Claim 2 is a language change and should be planned as
-one.
+Claim 1 is a refactor that can land on its own. Claim 2 is blocked on newtype
+declarations.
 
 ## Open measurement gaps
 
