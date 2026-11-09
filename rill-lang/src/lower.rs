@@ -12734,4 +12734,34 @@ mod gap_od64_double_is_a_constructor {
             "the `IS` wrapper this row names as the model must be present; got: {got:?}"
         );
     }
+
+    /// The asymmetry in one place, measured: an `Integer` literal needs TWO
+    /// instructions (the `Int#` payload, then the `IS` box) so the type and the
+    /// representation are distinguishable in the IR; a `Double` literal needs
+    /// ONE, which is `D# 1.5##` already collapsed.
+    ///
+    /// This is why `ValueConstDouble` does not show that a box exists — it is
+    /// the box fused away. If `D#` were added the way `IS` was, the `Double`
+    /// literal would likewise become payload + constructor.
+    #[test]
+    fn integer_takes_two_instructions_and_double_takes_one() {
+        let integer = instrs(&ir_of("main = (1 :: Integer);"));
+        let double = instrs(&ir_of("main = 1.5;"));
+        assert_eq!(
+            integer
+                .iter()
+                .filter(|i| i.contains("ValueConstInt") || i.contains("ValueConstructSum"))
+                .count(),
+            2,
+            "an `Integer` literal is a payload PLUS an `IS` box; got: {integer:?}"
+        );
+        assert_eq!(
+            double
+                .iter()
+                .filter(|i| i.contains("ValueConstDouble") || i.contains("ValueConstructSum"))
+                .count(),
+            1,
+            "a `Double` literal is ONE fused constant — the box is not an instruction, so OD-64 is open; got: {double:?}"
+        );
+    }
 }
