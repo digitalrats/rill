@@ -11451,9 +11451,14 @@ fn lower_module(
     // declaration is lowered regardless. A module with no exports (no `main`)
     // is legal here — `first_export` is then `""` and gets no scheme.
     let first_export = exports.first().map(String::as_str).unwrap_or("");
-    tp.decl_schemes.get(first_export).ok_or_else(|| {
-        CompileError::Unsupported(format!("no inferred scheme for `{first_export}`"))
-    })?;
+    // No export at all is a legal MODULE (GHC 9.10.3 compiles `module Foo where
+    // x = 1.0`), so there is no scheme to look up and no entry to select. Only
+    // a named export that has no scheme is an error.
+    if !first_export.is_empty() {
+        tp.decl_schemes.get(first_export).ok_or_else(|| {
+            CompileError::Unsupported(format!("no inferred scheme for `{first_export}`"))
+        })?;
+    }
     // Every entry lowers on the VALUE track. `Buffer` is an ordinary value type
     // — the same kind of thing as `Maybe` — so a body whose result is a Buffer
     // is just a value expression, and `compile_eval`'s `__rill_eval` entry is a
@@ -11553,22 +11558,32 @@ fn lower_module(
     }
     // The legacy single-track fields describe the SELECTED entry, so a caller
     // that has not moved to `Ir::decls` yet keeps working unchanged.
+    //
+    // A module with NO exports selects nothing: that is a legal module (GHC
+    // 9.10.3 compiles `module Foo where x = 1.0`), and running it is the
+    // runner's error to report (`ProgramRunner::new` finds no `main`), not the
+    // compiler's. The fields then stay at their empty defaults, which describe
+    // a value track that executes nothing.
     let first_export = exports.first().map(String::as_str).unwrap_or("");
-    let selected = decl_irs
-        .iter()
-        .find(|d| d.name == first_export)
-        .ok_or_else(|| {
-            CompileError::Unsupported(format!("program must have a `{first_export}` definition"))
+    if !first_export.is_empty() {
+        let selected = decl_irs
+            .iter()
+            .find(|d| d.name == first_export)
+            .ok_or_else(|| {
+                CompileError::Unsupported(format!(
+                    "program must have a `{first_export}` definition"
+                ))
+            })?;
+        let entry_track = selected.track.clone().ok_or_else(|| {
+            CompileError::Unsupported(format!(
+                "`{first_export}` has no standalone lowering: its type is solved per call site"
+            ))
         })?;
-    let entry_track = selected.track.clone().ok_or_else(|| {
-        CompileError::Unsupported(format!(
-            "`{first_export}` has no standalone lowering: its type is solved per call site"
-        ))
-    })?;
-    lw.value_blocks = entry_track.value_blocks.clone();
-    lw.value_entry = entry_track.value_entry;
-    lw.next_value_reg = entry_track.num_value_regs;
-    lw.value_regs_out = vec![entry_track.result_reg];
+        lw.value_blocks = entry_track.value_blocks.clone();
+        lw.value_entry = entry_track.value_entry;
+        lw.next_value_reg = entry_track.num_value_regs;
+        lw.value_regs_out = vec![entry_track.result_reg];
+    }
     // The program's result is exactly this one value register. There is no
     // output-channel count to check: a program produces a VALUE, and the entry's
     // lowering either produced one or fails above.
@@ -11733,23 +11748,25 @@ fn lower_module(
     // (buffer results are `Value::Buffer(idx)` arena values). The 7815 check
     // guarantees at least one output exists.
     let result_reg = lw.value_regs_out.first().copied().unwrap_or(0);
-    // `module Main`'s export list: its `main`, per Haskell 2010 §5.1. A source
-    // file with no module header IS `module Main where`, and Main's exports are
-    // exactly the entry — GHC 9.10.3 measures `module Main (foo) where … main =
-    // …` as "The IO action 'main' is not exported by module 'Main'", so a module
-    // that declares `main` exports it and nothing else. A module with no `main`
-    // (the value-evaluation probe) exports nothing; a caller that wants the
-    // probe reads it from `decls` deliberately, as test infrastructure does.
-    let exports: Vec<String> = tp
-        .main_decls
+    // The module's export list is the CALLER's statement of its surface, not
+    // something lowering infers. `module Main` exports its `main` (Haskell 2010
+    // §5.1 — GHC 9.10.3 measures `module Main (foo) where … main = …` as "The
+    // IO action 'main' is not exported by module 'Main'"), and the value
+    // surface exports the probe it appended. Carrying ONE list through means
+    // the `track` decision, the entry check and `Ir::exports` can never
+    // disagree about which declarations a runner may select.
+    //
+    // It must be built from the DECLARATIONS, not copied from the argument
+    // verbatim: a caller passes a name to EXPORT, and an absent name is already
+    // an error above, so every export here is known to exist.
+    let export_names: Vec<String> = decl_irs
         .iter()
-        .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
-        .map(|d| d.name().to_string())
-        .filter(|n| n == "main")
+        .filter(|d| exports.iter().any(|e| e == &d.name))
+        .map(|d| d.name.clone())
         .collect();
     Ok(Ir {
         decls: decl_irs,
-        exports,
+        exports: export_names,
         state: StateLayout { _reserved: () },
         builtins: lw.builtins,
         params: lw.params,

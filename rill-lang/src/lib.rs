@@ -205,11 +205,15 @@ fn compile_to_ir(src: &str, mode: Mode) -> Result<Ir, CompileError> {
 /// `main` is used for the executable path; the marker evaluates a plain value
 /// expression as an ordinary binding.
 fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, CompileError> {
-    // The requested name IS the module's export: `main` for a program (its only
-    // export, Haskell 2010 §5.1), the appended probe for the value surface.
-    // Inference still needs it (it records the entry's scheme), and lowering
-    // receives it as `exports`.
-    let exports = [entry.to_string()];
+    // The requested name IS the module's export — `main` for a program (its
+    // only export, Haskell 2010 §5.1), the appended probe for the value
+    // surface. A module that does NOT declare it is still a legal module (GHC
+    // 9.10.3: `module Foo where x = 1.0` compiles), so the name is exported
+    // only when the module actually declares it. Demanding its presence here
+    // would be the COMPILER enforcing an execution requirement: "this module
+    // cannot be run" belongs to the runner
+    // ([`ProgramRunner::new`](crate::ProgramRunner::new)), exactly like the
+    // `main :: IO t` type rule next to it.
     let tokens = lexer::tokenize(src)?;
     let program = parser::parse(&tokens, src.as_bytes())?;
     let mut program = program;
@@ -242,6 +246,13 @@ fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, Compile
                 })
                 .cloned()
         })
+        .collect();
+    let exports: Vec<String> = typed
+        .program
+        .decls
+        .iter()
+        .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }) && d.name() == entry)
+        .map(|d| d.name().to_string())
         .collect();
     lower::lower_with_cafs_mode_exports(&typed, &typed.cafs, typed.mode, &exports)
 }
