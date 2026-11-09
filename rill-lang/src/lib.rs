@@ -222,7 +222,7 @@ fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, Compile
     // forms — System FC makes `case` the only branching form, so the type
     // checker needs no knowledge of them.
     desugar::desugar_program(&mut program)?;
-    let mut typed = types::infer::infer_program_with_entry(&program, program.mode, entry)?;
+    let mut typed = types::infer::infer_program_with_entry(&program, program.mode)?;
     typed.program = reduce::reduce_with_cafs_mode(&typed.program, &typed.cafs, typed.mode);
     // The reducer rewrites the MERGED list, so the module's own declarations
     // must be taken from the reduced program or lowering would see the

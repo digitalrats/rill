@@ -91,7 +91,6 @@ impl TyCtxt {
         &mut self,
         decls: &[crate::ast::Decl],
         mode: crate::mode::Mode,
-        entry: &str,
         prev: &ModuleOut,
     ) -> Result<ModuleOut, crate::error::CompileError> {
         // Two registration phases, matching the whole-program path: names and
@@ -100,13 +99,8 @@ impl TyCtxt {
         self.env.register_decls(decls);
         self.env.register_data_decls(decls);
         self.env.derive_eq_ord();
-        let mut ctxt = crate::types::infer::Ctx::for_module(
-            self.env.clone(),
-            mode,
-            entry,
-            &prev.schemes,
-            prev.next,
-        );
+        let mut ctxt =
+            crate::types::infer::Ctx::for_module(self.env.clone(), mode, &prev.schemes, prev.next);
         crate::types::infer::infer_module_into(&mut ctxt, decls)?;
         Ok(ctxt.into_module_out())
     }
@@ -164,7 +158,7 @@ mod incremental_tests {
         let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
         let a = decls_of("double_it x = x * 2.0\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, "double_it", &ModuleOut::default())
+            .compile_module(&a, Mode::Strict, &ModuleOut::default())
             .expect("module A must type");
         assert!(
             out_a.schemes.iter().any(|(n, _, _)| n == "double_it"),
@@ -173,7 +167,7 @@ mod incremental_tests {
 
         let b = decls_of("main = do { write (Just \"x\") stdout; return () }\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, "main", &out_a)
+            .compile_module(&b, Mode::Strict, &out_a)
             .expect("module B must type with A's schemes seeded");
         assert!(out_b.schemes.iter().any(|(n, _, _)| n == "main"));
     }
@@ -183,11 +177,11 @@ mod incremental_tests {
         let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
         let a = decls_of("one = 1.0\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, "one", &ModuleOut::default())
+            .compile_module(&a, Mode::Strict, &ModuleOut::default())
             .expect("A types");
         let b = decls_of("two = 2.0\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, "two", &out_a)
+            .compile_module(&b, Mode::Strict, &out_a)
             .expect("B types");
         let names: Vec<&str> = out_b.schemes.iter().map(|(n, _, _)| n.as_str()).collect();
         assert!(names.contains(&"one"), "got {names:?}");
@@ -202,11 +196,11 @@ mod incremental_tests {
         let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
         let a = decls_of("data Color = Red | Green\nred = Red\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, "red", &ModuleOut::default())
+            .compile_module(&a, Mode::Strict, &ModuleOut::default())
             .expect("module A must type");
         let b = decls_of("paint :: Color -> Color\npaint c = c\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, "paint", &out_a)
+            .compile_module(&b, Mode::Strict, &out_a)
             .expect("module B must see A's data type");
         assert!(out_b.schemes.iter().any(|(n, _, _)| n == "paint"));
     }
@@ -216,12 +210,12 @@ mod incremental_tests {
         let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
         let a = decls_of("f x = x + 1.0\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, "f", &ModuleOut::default())
+            .compile_module(&a, Mode::Strict, &ModuleOut::default())
             .expect("A types");
         assert!(out_a.next > 0, "typing a module allocates type variables");
         let b = decls_of("g y = y + 2.0\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, "g", &out_a)
+            .compile_module(&b, Mode::Strict, &out_a)
             .expect("B types");
         assert!(
             out_b.next >= out_a.next,

@@ -265,7 +265,6 @@ pub(crate) struct Ctx {
     /// NAME would give that value an `IO t` type it never asked for.
     ///
     /// [`compile_eval`]: crate::compile_eval
-    entry_name: String,
     /// Whether inference is in a definition group's FINAL pass.
     ///
     /// [`infer_decl_group_inner`] types every body twice — first with placeholder
@@ -324,7 +323,6 @@ impl Ctx {
     pub(crate) fn for_module(
         env: TypeEnv,
         mode: Mode,
-        entry: &str,
         schemes: &[(String, Scheme, Option<Expr>)],
         next: TypeVarId,
     ) -> Ctx {
@@ -350,7 +348,6 @@ impl Ctx {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
-            entry_name: entry.to_string(),
             final_pass: false,
             deferred_defaults: Vec::new(),
         };
@@ -3444,7 +3441,7 @@ pub fn infer_module(program: &Program, mode: Mode) -> Result<TypedProgram, Compi
 /// to all bodies. `mode` is carried onto the returned [`TypedProgram`]; the
 /// strict/complete distinction gates later pipeline stages (reduce, lower).
 pub fn infer_program_with(program: &Program, mode: Mode) -> Result<TypedProgram, CompileError> {
-    infer_program_with_entry(program, mode, "main")
+    infer_program_with_entry(program, mode)
 }
 
 /// The single Prelude-vs-user SHADOWING rule, applied identically in both
@@ -3605,14 +3602,6 @@ fn cyclic_in_call_graph(nodes: &HashSet<String>, edges: &[(String, String)]) -> 
     cyclic
 }
 
-/// Infer a program with an explicit entry name.
-///
-/// Inference is blind to the entry name: every top-level definition is typed
-/// symmetrically and `decl_schemes` carries all their schemes. The entry name
-/// is accepted for call-compatibility (the compile pipeline threads it to
-/// lowering, which reads the entry's scheme from `decl_schemes`), but it does
-/// not influence inference. All other behaviour is identical to
-/// [`infer_program_with`].
 /// Whether `program` still carries a SURFACE form that inference cannot see.
 ///
 /// Only `do` today: it is a first-class AST node that the desugaring pass
@@ -3673,7 +3662,6 @@ fn program_has_surface_sugar(program: &Program) -> bool {
 pub fn infer_program_with_entry(
     program: &Program,
     mode: Mode,
-    entry: &str,
 ) -> Result<TypedProgram, CompileError> {
     // Inference requires the CORE AST: `do` is a surface form the desugaring
     // pass eliminates. A caller that hands over a raw parse would otherwise have
@@ -3682,7 +3670,7 @@ pub fn infer_program_with_entry(
     if program_has_surface_sugar(program) {
         let mut lowered = program.clone();
         crate::desugar::desugar_program(&mut lowered)?;
-        return infer_program_with_entry(&lowered, mode, entry);
+        return infer_program_with_entry(&lowered, mode);
     }
     // Build the type environment in two phases so declaration ORDER does not
     // matter. Phase 1 registers the pure name-mapping declarations (synonyms,
@@ -3727,7 +3715,7 @@ pub fn infer_program_with_entry(
         // as user code (measured: removing this flag changed no test). The flag
         // stays only because the Prelude is typed on its own pass, outside an
         // instance body.
-        let mut pc = Ctx::for_module(env.clone(), mode, "", &[], 0);
+        let mut pc = Ctx::for_module(env.clone(), mode, &[], 0);
         pc.in_instance_body = true;
         infer_decl_group(&mut pc, &env.prelude_decls)?;
         // Carry the TYPED Prelude forward: only the schemes and bodies survive,
@@ -3807,7 +3795,7 @@ pub fn infer_program_with_entry(
     // `prelude_decls` is already the SHADOWED list (see `merge_prelude_decls`):
     // a Prelude decl whose name a user decl owns is absent, so seeding it cannot
     // hand the user's name the Prelude's scheme.
-    let mut ctx = Ctx::for_module(env, mode, entry, &prelude_schemes, 0);
+    let mut ctx = Ctx::for_module(env, mode, &prelude_schemes, 0);
     // §4.5.1: run the module's declaration groups in DEPENDENCY order, then
     // close the module — discharge the constraints unification left, default the
     // rest (§4.5.5 Rule 2, at module completion), and re-resolve the schemes over
@@ -11282,7 +11270,6 @@ mod tests {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
-            entry_name: String::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
         };
@@ -11562,7 +11549,6 @@ mod tests {
                 literal_vars: HashMap::new(),
                 literal_instances: HashMap::new(),
                 value_tys: HashMap::new(),
-                entry_name: String::new(),
                 final_pass: false,
                 deferred_defaults: Vec::new(),
             };
