@@ -4117,7 +4117,14 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // A non-empty context means the body is typed ONCE under assumptions, so the
     // residual store is saved and restored around it and only the demands that
     // are NOT on a given variable travel out.
-    let saved_residual = (!given.is_empty()).then(|| std::mem::take(&mut ctx.residual));
+    // A SIGNED declaration's demands are judged against its own context — and a
+    // signature with NO context (`x :: a`) has to be judged too, because every
+    // demand it makes is then unsupplied. Saving only when `given` was non-empty
+    // let such a declaration's demands travel out, where stage 3 defaulted
+    // their variable and the signature was silently contradicted.
+    let saved_residual = decl_sig
+        .is_some()
+        .then(|| std::mem::take(&mut ctx.residual));
     let saved_given = ctx.given.clone();
     // Restore the decls/decl_bodies too: a failed first attempt may leave stale
     // nested placeholder schemes in `ctx.decls`, so the retry's re-inference
@@ -4351,18 +4358,51 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // body — nothing outside it can supply the dictionary. Every OTHER demand is
     // a real obligation of this definition and travels to the enclosing group.
     let given_ids: Vec<TypeVarId> = ctx.given.iter().filter_map(|g| g.id).collect();
+    // Judge each demand against THIS declaration's context WHILE it is
+    // installed: the filter below used to drop every demand on a given variable
+    // without asking which class the given supplied, so the demand vanished and
+    // stage 3 defaulted the variable to `Double` — binding the caller's
+    // variable inside the body. Measured on GHC 9.10.3: `x :: a; x = 1.0` →
+    // `No instance for 'Fractional a'`; `q :: Num a => a; q = 5` → accepted
+    // (a given `Num` witnesses the integer literal); `i :: Num a => a; i =
+    // 42.0` → `Could not deduce 'Fractional a'`.
+    //
+    // `entails` walks the superclass tower, so `Fractional a` supplies `Num a`
+    // (`typeclass Num a => Fractional a`) and `h :: Fractional a => a; h = 5`
+    // stays accepted.
+    let mut unsupplied: Option<(String, Span)> = None;
+    let mut carried: Vec<Residual> = Vec::new();
+    if let Some(saved) = saved_residual {
+        let body_residual: Vec<Residual> = std::mem::replace(&mut ctx.residual, saved);
+        for r in body_residual {
+            if given_ids.contains(&r.var) {
+                let witnessed = ctx
+                    .given
+                    .iter()
+                    .any(|g| g.id == Some(r.var) && ctx.env.entails(&g.class, &r.class));
+                if !witnessed && unsupplied.is_none() {
+                    unsupplied = Some((r.class.clone(), r.span));
+                }
+            }
+            // Every demand still travels out: the module boundary discharges
+            // the ones the group's context supplies and reports the rest.
+            carried.push(r);
+        }
+    }
     ctx.locals = saved_locals;
     ctx.given = saved_given;
     ctx.subst.rigid_name = saved_rigid;
     ctx.in_signed_body = saved_signed;
-    if let Some(saved) = saved_residual {
-        let body_residual = std::mem::replace(&mut ctx.residual, saved);
-        ctx.residual.extend(
-            body_residual
-                .into_iter()
-                .filter(|r| !given_ids.contains(&r.var)),
-        );
+    if let Some((class, span)) = unsupplied {
+        return Err(CompileError::Type {
+            msg: format!(
+                "the body needs `{class}` at the signature's type variable, but the declared \
+                 context does not supply it"
+            ),
+            span,
+        });
     }
+    ctx.residual.extend(carried);
     result.map(|ty| DefBodyTy {
         ty,
         sig_params: sig_param_tys.cloned().unwrap_or_default(),
@@ -4849,10 +4889,71 @@ fn infer_decl_group_inner(
         // the scheme is built that variable can have resolved to a concrete type
         // (`one = 1.0` → `Double`), leaving a constraint nothing could witness.
         // GHC 9.10.3 emits `D# 1.0##` for that CAF and builds no dictionary.
-        let constraints: Vec<(String, TypeVarId)> = constraints
+        let mut constraints: Vec<(String, TypeVarId)> = constraints
             .into_iter()
             .filter(|(_, v)| vars.contains(v))
             .collect();
+        // A SIGNED declaration's scheme may only require classes its declared
+        // CONTEXT supplies — a demand the context never offers is a dictionary
+        // the caller could not hand over. Measured on GHC 9.10.3, where the
+        // three cases differ exactly this way:
+        //
+        //   `x :: a;            x = 1.0` → `No instance for 'Fractional a'`
+        //   `q :: Num a => a;   q = 5`   → accepted (Num witnesses the literal)
+        //   `h :: Fractional a => a; h = 5` → accepted (Fractional entails Num)
+        //
+        // Without this the constraint was RECORDED and the scheme looked
+        // identical to a legitimate `Fractional a => a`, so nothing later could
+        // tell the two apart.
+        if let Some(sig) = decl.sig() {
+            let declared: Vec<String> = sig_constraints(sig)
+                .iter()
+                .map(|(c, _)| c.clone())
+                .collect();
+            if let Some((class, _)) = constraints
+                .iter()
+                .find(|(c, _)| !declared.iter().any(|d| ctx.env.entails(d, c)))
+            {
+                let class = class.clone();
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "the body needs `{class}` at the signature's type variable, but the \
+                         declared context does not supply it"
+                    ),
+                    span: decl.body().span(),
+                });
+            }
+            // Keep only what the context declares: the rest is what a CALLER
+            // supplies, and that is the declared list, not this inferred one.
+            constraints.retain(|(c, _)| declared.iter().any(|d| d == c));
+            // A body that produces a CONCRETE type at a variable-bearing
+            // signature has already committed the caller's variable, which the
+            // context cannot undo: `i :: Num a => a; i = 42.0` made `a` a
+            // `Double` through the literal's `Fractional` demand (dropped by the
+            // retain above), yet the scheme still claims `Num a => a`. GHC
+            // rejects it with `Could not deduce 'Fractional a'`; `i = True` is
+            // `Couldn't match 'a' with 'Bool'`. Both reach here the same way, so
+            // the test is the RESOLVED body type against the declared one.
+            if let Some(declared_ret) = body_ty.sig_ret.as_ref() {
+                if matches!(declared_ret, ValueTy::Var(_) | ValueTy::TyConVar(_))
+                    && !matches!(
+                        resolved.vty,
+                        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::Thunk(..)
+                    )
+                {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "body of `{}` has type `{}`, but its signature declares `{}`: the \
+                             declared variable is the caller's to choose",
+                            decl.name(),
+                            ctx.env.type_spelling(&resolved.vty),
+                            ctx.env.type_spelling(declared_ret)
+                        ),
+                        span: decl.body().span(),
+                    });
+                }
+            }
+        }
         ctx.decls.remove(decl.name());
         ctx.decls.insert(
             decl.name().to_string(),
@@ -5478,12 +5579,98 @@ fn decl_scheme(
             // about a definition it could not convert), so convert it once.
             None => decl_sig_tys(ctx, sig)?,
         };
+        let is_rigid_result = matches!(sig_ret, ValueTy::Var(_) | ValueTy::TyConVar(_));
         let vty = if sig_params.is_empty() {
-            sig_ret
+            sig_ret.clone()
         } else {
-            nest_thunk(&sig_params, sig_ret)
+            nest_thunk(&sig_params, sig_ret.clone())
         };
         let constraints = scheme_constraints(ctx, sig, &vars);
+        // The scheme comes from the SIGNATURE, so the body was never compared
+        // with it. A body whose type is a CONCRETE one at a variable-bearing
+        // signature has already made the caller's choice: measured on GHC
+        // 9.10.3, `i :: Num a => a; i = True` is `Couldn't match 'a' with
+        // 'Bool'` and `i = 42.0` is `Could not deduce 'Fractional a'` — the
+        // literal's class is not in the declared context, and `Num` does not
+        // entail `Fractional`.
+        if is_rigid_result {
+            let concrete = ctx.subst.resolve_value(&body_ty.ty.vty);
+            let is_var = matches!(
+                concrete,
+                ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) | ValueTy::Thunk(..)
+            );
+            // A literal body resolves to the DEFAULTED representation
+            // (`Integer`/`Double`); its demand is the class that produced it,
+            // checked against the declared context through `entails` so
+            // `Fractional a` witnesses `Num a`.
+            // The literal's demand may still be a RESIDUAL rather than a
+            // concrete type: `i :: Num a => a; i = 42.0` types the body as `a`
+            // and records `Fractional a` in the store, because the signature's
+            // `Num a` does not supply it. GHC: `Could not deduce
+            // 'Fractional a'`. So look at the live residual for a demand on a
+            // variable this signature DECLARED.
+            let own_vars: Vec<TypeVarId> = body_ty
+                .sig_vars
+                .values()
+                .filter_map(|t| match t {
+                    ValueTy::Var(v) | ValueTy::TyConVar(v) => Some(*v),
+                    _ => None,
+                })
+                .collect();
+            let residual_demand: Option<String> = ctx
+                .residual
+                .iter()
+                .find(|r| {
+                    let v = match ctx.subst.resolve_value(&ValueTy::Var(r.var)) {
+                        ValueTy::Var(v) | ValueTy::TyConVar(v) => v,
+                        _ => r.var,
+                    };
+                    own_vars.contains(&v)
+                        && !sig_constraints(sig)
+                            .iter()
+                            .any(|(c, _)| ctx.env.entails(c, &r.class))
+                })
+                .map(|r| r.class.clone());
+            if let Some(class) = residual_demand {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "the body needs `{class}` at the signature's type variable, but the \
+                         declared context does not supply it"
+                    ),
+                    span: decl.body().span(),
+                });
+            }
+            let demanded: Option<&str> = match &concrete {
+                ValueTy::Con(n, _) if n.as_str() == "Integer" => Some("Num"),
+                ValueTy::Double => Some("Fractional"),
+                _ => None,
+            };
+            if let Some(class) = demanded {
+                let supplied = sig_constraints(sig)
+                    .iter()
+                    .any(|(c, _)| ctx.env.entails(c, class));
+                if !supplied {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "the body needs `{class}` at the signature's type variable, but the \
+                             declared context does not supply it"
+                        ),
+                        span: decl.body().span(),
+                    });
+                }
+            } else if !is_var {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "body of `{}` has type `{}`, but its signature declares `{}`: the \
+                         declared variable is the caller's to choose",
+                        decl.name(),
+                        ctx.env.type_spelling(&concrete),
+                        ctx.env.type_spelling(&sig_ret)
+                    ),
+                    span: decl.body().span(),
+                });
+            }
+        }
         return Ok((vty, constraints));
     }
     let vty = if lam_count == 0 {
