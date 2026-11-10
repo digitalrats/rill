@@ -335,7 +335,7 @@ fn abs_works_on_a_ratio_because_it_is_a_class_method() {
     // compile error, so the `Ratio` instance's `abs` body was dead code.
     // GHC 9.10.3: `abs ((-3) % 4)` is `3 % 4`, so the fields are 3 and 4.
     assert_eq!(
-        run("r = Ratio { num: (-3 :: Integer), den: (4 :: Integer) };\nq = abs r;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
+        run("r = Ratio { __ratioNum: (-3 :: Integer), __ratioDen: (4 :: Integer) };\nq = abs r;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "34"
     );
 }

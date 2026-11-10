@@ -3690,12 +3690,27 @@ pub fn infer_program_with_entry(
     // is recursive, `gcd` calls `mod`), so it is one module and every one of its
     // schemes is exposed; a user declaration of the same name coexists with it
     // and the ambiguity is reported at the use.
-    // The Prelude is a MODULE, not a special case: every one of its declarations
-    // is kept. GHC 9.10.3 leaves a user declaration that collides with an
-    // implicit import alone and reports `Ambiguous occurrence` at the USE, so
-    // filtering the Prelude's copy here would implement a rule the standard does
-    // not have — and would make the collision unreportable.
-    let prelude_decls: Vec<crate::ast::Decl> = env.prelude_decls.clone();
+    // The Prelude's declarations, EXCEPT a VALUE definition whose name the user
+    // also defines. Two things are being kept apart here:
+    //
+    //  * the BINDINGS (the name table) keep BOTH — that is what makes the name
+    //    ambiguous, and GHC reports `Ambiguous occurrence` at the USE;
+    //  * the DECLARATION LIST gets ONE body per value name, because lowering
+    //    picks a body to run and two bodies for one name is a contradiction it
+    //    asserts against. Which body survives is unobservable: no use of an
+    //    ambiguous name can reach either.
+    let user_value_names: HashSet<&str> = program
+        .decls
+        .iter()
+        .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
+        .map(|d| d.name())
+        .collect();
+    let prelude_decls: Vec<crate::ast::Decl> = env
+        .prelude_decls
+        .iter()
+        .filter(|d| !user_value_names.contains(d.name()))
+        .cloned()
+        .collect();
     // One module out: the Prelude is exactly a module whose declarations come
     // from the compiler rather than the source file. It gets `Ctx::for_module`
     // like any other, which is what keeps the fresh-vs-accumulated split in ONE
@@ -9085,29 +9100,46 @@ fn infer_apply_impl_inner(
     // keyed by `R` (Haskell 2010 §4.1.2). Falling back to `data_types.get(name)`
     // alone made a differently-named constructor unresolvable, and the record
     // literal typed as a function.
-    let data_name: Option<String> = if ctx.env.data_types.contains_key(name) {
-        Some(name.to_string())
-    } else {
-        // Only a RECORD constructor resolves this way. A sum constructor
-        // (`Just`, `Rect`, `IP`) is handled by the sum path below, which reads
-        // its POSITIONAL payload; routing it here made `Just x` demand a record
-        // literal.
-        ctx.env
-            .type_of_ctor(name)
-            .filter(|t| ctx.env.is_record_shape(t))
-    };
+    let data_name: Option<String> =
+        if ctx.env.data_types.contains_key(name) && ctx.env.ctor_is_record(name, name) {
+            // `data R = R { … }`: the constructor shares the type's name.
+            Some(name.to_string())
+        } else {
+            // Only a RECORD constructor resolves this way. A positional sum
+            // constructor (`Just`, `A`, `IP`) is handled by the sum path below,
+            // which reads its POSITIONAL payload; routing it here made `Just x`
+            // demand a record literal. The question is per CONSTRUCTOR: a sum's
+            // siblings differ (`data R = A Int | B { y }`).
+            ctx.env
+                .type_of_ctor(name)
+                .filter(|t| ctx.env.ctor_is_record(t, name))
+        };
     if let Some(info) = data_name
         .as_deref()
         .and_then(|t| ctx.env.data_types.get(t))
         .cloned()
     {
         match info {
-            DataInfo::Data(fields) => {
+            DataInfo::Data(ctors_all) => {
+                // Whether the constructor the program SPELLS is a record. A sum's
+                // constructors each carry their own field list (Haskell 2010
+                // §4.1.2), so `data R = S | R { num }` must not treat `S` as a
+                // record with one argument.
+                let is_record_ctor = ctors_all
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .is_some_and(|c| c.fields.iter().any(|f| f.name.is_some()));
                 // A product constructor's fields, in declaration order. The
                 // record literal path below matches them by NAME; a positional
                 // call path takes them by POSITION.
-                let fields: Vec<(String, ValueTy, bool)> = fields
-                    .first()
+                // The constructor being APPLIED names its own field list — a
+                // sum's constructors each carry one (Haskell 2010 §4.1.2), so
+                // taking the FIRST constructor made `S | R { num }` answer with
+                // `S`'s empty field list.
+                let fields: Vec<(String, ValueTy, bool)> = ctors_all
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .or_else(|| ctors_all.first())
                     .map(|c| {
                         c.fields
                             .iter()
@@ -9115,222 +9147,234 @@ fn infer_apply_impl_inner(
                             .collect()
                     })
                     .unwrap_or_default();
-                // Record constructor: `Point { x: 1.0, y: 2.0 }`. The single
-                // argument must be a record literal matched by field name.
-                if args.len() != 1 {
-                    return Err(CompileError::Type {
+                // Record constructor: `Point { x: 1.0, y: 2.0 }`. Only a
+                // constructor the program ACTUALLY spells with `{ … }` reaches
+                // this path; a nullary or positional sibling (`S`, `A 3`) of the
+                // same type is handled by the sum path below, so `f S` must not
+                // be mistaken for a record literal with one argument.
+                if is_record_ctor {
+                    if args.len() != 1 {
+                        return Err(CompileError::Type {
                         msg: format!(
                             "record constructor `{name}` expects one record literal, got {} arguments",
                             args.len()
                         ),
                         span,
                     });
-                }
-                // The single argument may be a record literal matched by field
-                // name or — for a single-field record — the field VALUE
-                // directly, newtype-style: `Box (fn x -> x * 2.0)` ≡
-                // `Box { f: fn x -> x * 2.0 }`. Synthesize the field literal so
-                // both shapes flow through the unification below unchanged.
-                let fields_expr: Vec<(String, Expr)> = match &args[0] {
-                    Expr::Record(f, _) => f.iter().map(|(n, e)| (n.clone(), e.clone())).collect(),
-                    _ if fields.len() == 1 => vec![(fields[0].0.clone(), args[0].clone())],
-                    _ => {
-                        return Err(CompileError::Type {
+                    }
+                    // The single argument may be a record literal matched by field
+                    // name or — for a single-field record — the field VALUE
+                    // directly, newtype-style: `Box (fn x -> x * 2.0)` ≡
+                    // `Box { f: fn x -> x * 2.0 }`. Synthesize the field literal so
+                    // both shapes flow through the unification below unchanged.
+                    let fields_expr: Vec<(String, Expr)> = match &args[0] {
+                        Expr::Record(f, _) => {
+                            f.iter().map(|(n, e)| (n.clone(), e.clone())).collect()
+                        }
+                        _ if fields.len() == 1 => vec![(fields[0].0.clone(), args[0].clone())],
+                        _ => {
+                            return Err(CompileError::Type {
                             msg: format!(
                                 "record constructor `{name}` expects a record literal, e.g. `{name} {{ ... }}`"
                             ),
                             span,
                         });
-                    }
-                };
-                // Every declared field exactly once, no duplicates.
-                let mut seen: Vec<&String> = Vec::new();
-                for (f, _) in &fields_expr {
-                    if seen.contains(&f) {
-                        return Err(CompileError::Type {
-                            msg: format!("duplicate field `{f}` in `{name}` constructor"),
-                            span,
-                        });
-                    }
-                    seen.push(f);
-                }
-                for (fname, _, _) in &fields {
-                    if !seen.iter().any(|s| s.as_str() == fname.as_str()) {
-                        return Err(CompileError::Type {
-                            msg: format!("missing field `{fname}` in `{name}` constructor"),
-                            span,
-                        });
-                    }
-                }
-                // A parameterized record — a builtin shape (`Pair a b`) or a
-                // declared `data Kleisli m a b` alike — carries PLACEHOLDER
-                // type parameters (`Var(1)`, `Var(2)`) that are NOT live
-                // unification vars. Freshen each placeholder to a fresh
-                // live var BEFORE unifying the fields: unifying the raw
-                // ids would bind them in the live subst, colliding with
-                // subsequently freshened ids (`Pair { first: 1.0,
-                // second: 2 }` failed on the second field).
-                // Track which placeholder a freshened field replaced
-                // (`Var(k)` / `TyConVar(k)` / `TyConApp(k, ..)` head →
-                // fresh var), so parameterized user data can resolve
-                // each type parameter from the subst after the fields
-                // unify. EVERY placeholder id is freshened — not just
-                // bare `Var(k)` fields — because the raw ids live in the
-                // SAME counter space as live inference vars: with a small
-                // `ctx.next`, a field VALUE's own fresh vars (a lambda's
-                // parameter `fn x -> Just x`) would otherwise collide
-                // with the record's placeholder ids (`data Kleisli m a b`
-                // uses ids 1..3), corrupting the parameter bindings.
-                let mut placeholder_bindings: HashMap<u32, ValueTy> = HashMap::new();
-                fn fresh_placeholder_id(
-                    k: u32,
-                    bindings: &mut HashMap<u32, ValueTy>,
-                    ctx: &mut Ctx,
-                ) -> u32 {
-                    match bindings.get(&k) {
-                        Some(ValueTy::Var(f)) | Some(ValueTy::TyConVar(f)) => *f,
-                        Some(_) => unreachable!("placeholder binding is a fresh var"),
-                        None => {
-                            let f = ctx.next.get();
-                            ctx.next.set(f + 1);
-                            bindings.insert(k, ValueTy::Var(f));
-                            f
                         }
-                    }
-                }
-                fn freshen_placeholder(
-                    fty: &ValueTy,
-                    bindings: &mut HashMap<u32, ValueTy>,
-                    ctx: &mut Ctx,
-                ) -> ValueTy {
-                    match fty {
-                        ValueTy::Var(k) => ValueTy::Var(fresh_placeholder_id(*k, bindings, ctx)),
-                        ValueTy::TyConVar(k) => {
-                            ValueTy::TyConVar(fresh_placeholder_id(*k, bindings, ctx))
-                        }
-                        ValueTy::TyConApp(f, xs) => ValueTy::TyConApp(
-                            fresh_placeholder_id(*f, bindings, ctx),
-                            xs.iter()
-                                .map(|x| freshen_placeholder(x, bindings, ctx))
-                                .collect(),
-                        ),
-                        ValueTy::Thunk(a, r) => ValueTy::thunk(
-                            freshen_placeholder(a, bindings, ctx),
-                            freshen_placeholder(r, bindings, ctx),
-                        ),
-                        ValueTy::Con(n, a) => ValueTy::Con(
-                            n.clone(),
-                            a.iter()
-                                .map(|x| freshen_placeholder(x, bindings, ctx))
-                                .collect(),
-                        ),
-                        ValueTy::Newtype(n, a) => ValueTy::Newtype(
-                            n.clone(),
-                            a.iter()
-                                .map(|x| freshen_placeholder(x, bindings, ctx))
-                                .collect(),
-                        ),
-                        t => t.clone(),
-                    }
-                }
-                let field_tys: Vec<(String, ValueTy)> = fields
-                    .iter()
-                    .map(|(fname, fty, _)| {
-                        (
-                            fname.to_string(),
-                            freshen_placeholder(fty, &mut placeholder_bindings, ctx),
-                        )
-                    })
-                    .collect();
-                // Seed the type-parameter placeholders from the record's own
-                // expected type when the heads match: `Kleisli m a b` built
-                // under an expected `Kleisli Maybe Double Double` pins `m :=
-                // Maybe`, so a result-directed method inside a field value
-                // (`arr f = Kleisli (\ x -> return (f x))` inlined under a
-                // concrete container) resolves its instance. Each expected arg
-                // is unified against the placeholder's fresh var so the field
-                // types below resolve through the substitution.
-                if let Some(exp) = &expected {
-                    let eargs = match ctx.subst.resolve_value(exp) {
-                        ValueTy::Con(n, a) if n == *name => Some(a.clone()),
-                        _ => None,
                     };
-                    if let Some(eargs) = eargs {
-                        for (k, t) in eargs.into_iter().enumerate() {
-                            let pid = (k + 1) as u32;
-                            let f = fresh_placeholder_id(pid, &mut placeholder_bindings, ctx);
-                            unify_value(&ValueTy::Var(f), &t, &mut ctx.subst, span)?;
-                        }
-                    }
-                }
-                for (f, e) in &fields_expr {
-                    let fty = field_tys
-                        .iter()
-                        .find(|(fname, _)| fname == f)
-                        .map(|(_, t)| t.clone());
-                    let fty = match fty {
-                        Some(t) => t,
-                        None => {
+                    // Every declared field exactly once, no duplicates.
+                    let mut seen: Vec<&String> = Vec::new();
+                    for (f, _) in &fields_expr {
+                        if seen.contains(&f) {
                             return Err(CompileError::Type {
-                                msg: format!("no field `{f}` in `{name}`"),
-                                span: e.span(),
+                                msg: format!("duplicate field `{f}` in `{name}` constructor"),
+                                span,
                             });
                         }
-                    };
-                    // Resolve the field type through the substitution so a
-                    // container pinned by the expected type (or by an earlier
-                    // field, `unKleisli: a -> m b` with `m := Maybe` from
-                    // `unKleisli: \x -> Just x`) is visible to the field value
-                    // as it infers.
-                    let fty_resolved = ctx.subst.resolve_value(&fty);
-                    let vt = infer_const_value_expected(ctx, e, Some(&fty_resolved))?;
-                    unify_value(&vt, &fty, &mut ctx.subst, e.span())?;
-                }
-                // A PARAMETERIZED record (a builtin shape `Pair a b`, a
-                // declared `data Kleisli m a b`, `data ST s a`): resolve each
-                // type parameter from the substitution built by unifying the
-                // fields. `Var(k+1)` and the `TyConApp` head share one id
-                // space, so resolving `Var(k+1)` yields the concrete type
-                // (m → Maybe, a → Double, b → Double).
-                let ty_for_arity = data_name.as_deref().unwrap_or(name);
-                match ctx.env.type_ctor_arity(ty_for_arity) {
-                    Some(arity) if arity > 0 => {
-                        let arg_tys: Vec<ValueTy> = (0..arity)
-                            .map(|k| {
-                                let pid = (k + 1) as u32;
-                                match placeholder_bindings.get(&pid) {
-                                    // A field mentioned this parameter, so its
-                                    // placeholder was freshened to a LIVE var.
-                                    // Return it as-is — even while still
-                                    // unbound — so the constructor's type
-                                    // argument stays LINKED to the field
-                                    // values (`return r` must keep the
-                                    // payload chained to `r`'s type).
-                                    Some(fresh) => ctx.subst.resolve_value(fresh),
-                                    // No field mentions it: the raw placeholder
-                                    // id shares the live counter space, so
-                                    // freshen an unbound one instead of
-                                    // handing out a colliding id.
-                                    None => match ctx.subst.resolve_value(&ValueTy::Var(pid)) {
-                                        ValueTy::Var(_) => ctx.fresh_vty(),
-                                        t => t,
-                                    },
-                                }
-                            })
-                            .collect();
-                        // The RESULT is the TYPE the constructor belongs to,
-                        // not the constructor's own spelling.
-                        let ty_name = data_name.as_deref().unwrap_or(name);
-                        return Ok(ArrowTy::value_channel(ValueTy::Con(
-                            ty_name.into(),
-                            arg_tys,
-                        )));
+                        seen.push(f);
                     }
-                    // A MONOMORPHIC record: it carries no type arguments. The
-                    // freshly resolved field types are not its type args.
-                    _ => {
-                        let ty_name = data_name.as_deref().unwrap_or(name);
-                        return Ok(ArrowTy::value_channel(ValueTy::Con(ty_name.into(), vec![])));
+                    for (fname, _, _) in &fields {
+                        if !seen.iter().any(|s| s.as_str() == fname.as_str()) {
+                            return Err(CompileError::Type {
+                                msg: format!("missing field `{fname}` in `{name}` constructor"),
+                                span,
+                            });
+                        }
+                    }
+                    // A parameterized record — a builtin shape (`Pair a b`) or a
+                    // declared `data Kleisli m a b` alike — carries PLACEHOLDER
+                    // type parameters (`Var(1)`, `Var(2)`) that are NOT live
+                    // unification vars. Freshen each placeholder to a fresh
+                    // live var BEFORE unifying the fields: unifying the raw
+                    // ids would bind them in the live subst, colliding with
+                    // subsequently freshened ids (`Pair { first: 1.0,
+                    // second: 2 }` failed on the second field).
+                    // Track which placeholder a freshened field replaced
+                    // (`Var(k)` / `TyConVar(k)` / `TyConApp(k, ..)` head →
+                    // fresh var), so parameterized user data can resolve
+                    // each type parameter from the subst after the fields
+                    // unify. EVERY placeholder id is freshened — not just
+                    // bare `Var(k)` fields — because the raw ids live in the
+                    // SAME counter space as live inference vars: with a small
+                    // `ctx.next`, a field VALUE's own fresh vars (a lambda's
+                    // parameter `fn x -> Just x`) would otherwise collide
+                    // with the record's placeholder ids (`data Kleisli m a b`
+                    // uses ids 1..3), corrupting the parameter bindings.
+                    let mut placeholder_bindings: HashMap<u32, ValueTy> = HashMap::new();
+                    fn fresh_placeholder_id(
+                        k: u32,
+                        bindings: &mut HashMap<u32, ValueTy>,
+                        ctx: &mut Ctx,
+                    ) -> u32 {
+                        match bindings.get(&k) {
+                            Some(ValueTy::Var(f)) | Some(ValueTy::TyConVar(f)) => *f,
+                            Some(_) => unreachable!("placeholder binding is a fresh var"),
+                            None => {
+                                let f = ctx.next.get();
+                                ctx.next.set(f + 1);
+                                bindings.insert(k, ValueTy::Var(f));
+                                f
+                            }
+                        }
+                    }
+                    fn freshen_placeholder(
+                        fty: &ValueTy,
+                        bindings: &mut HashMap<u32, ValueTy>,
+                        ctx: &mut Ctx,
+                    ) -> ValueTy {
+                        match fty {
+                            ValueTy::Var(k) => {
+                                ValueTy::Var(fresh_placeholder_id(*k, bindings, ctx))
+                            }
+                            ValueTy::TyConVar(k) => {
+                                ValueTy::TyConVar(fresh_placeholder_id(*k, bindings, ctx))
+                            }
+                            ValueTy::TyConApp(f, xs) => ValueTy::TyConApp(
+                                fresh_placeholder_id(*f, bindings, ctx),
+                                xs.iter()
+                                    .map(|x| freshen_placeholder(x, bindings, ctx))
+                                    .collect(),
+                            ),
+                            ValueTy::Thunk(a, r) => ValueTy::thunk(
+                                freshen_placeholder(a, bindings, ctx),
+                                freshen_placeholder(r, bindings, ctx),
+                            ),
+                            ValueTy::Con(n, a) => ValueTy::Con(
+                                n.clone(),
+                                a.iter()
+                                    .map(|x| freshen_placeholder(x, bindings, ctx))
+                                    .collect(),
+                            ),
+                            ValueTy::Newtype(n, a) => ValueTy::Newtype(
+                                n.clone(),
+                                a.iter()
+                                    .map(|x| freshen_placeholder(x, bindings, ctx))
+                                    .collect(),
+                            ),
+                            t => t.clone(),
+                        }
+                    }
+                    let field_tys: Vec<(String, ValueTy)> = fields
+                        .iter()
+                        .map(|(fname, fty, _)| {
+                            (
+                                fname.to_string(),
+                                freshen_placeholder(fty, &mut placeholder_bindings, ctx),
+                            )
+                        })
+                        .collect();
+                    // Seed the type-parameter placeholders from the record's own
+                    // expected type when the heads match: `Kleisli m a b` built
+                    // under an expected `Kleisli Maybe Double Double` pins `m :=
+                    // Maybe`, so a result-directed method inside a field value
+                    // (`arr f = Kleisli (\ x -> return (f x))` inlined under a
+                    // concrete container) resolves its instance. Each expected arg
+                    // is unified against the placeholder's fresh var so the field
+                    // types below resolve through the substitution.
+                    if let Some(exp) = &expected {
+                        let eargs = match ctx.subst.resolve_value(exp) {
+                            ValueTy::Con(n, a) if n == *name => Some(a.clone()),
+                            _ => None,
+                        };
+                        if let Some(eargs) = eargs {
+                            for (k, t) in eargs.into_iter().enumerate() {
+                                let pid = (k + 1) as u32;
+                                let f = fresh_placeholder_id(pid, &mut placeholder_bindings, ctx);
+                                unify_value(&ValueTy::Var(f), &t, &mut ctx.subst, span)?;
+                            }
+                        }
+                    }
+                    for (f, e) in &fields_expr {
+                        let fty = field_tys
+                            .iter()
+                            .find(|(fname, _)| fname == f)
+                            .map(|(_, t)| t.clone());
+                        let fty = match fty {
+                            Some(t) => t,
+                            None => {
+                                return Err(CompileError::Type {
+                                    msg: format!("no field `{f}` in `{name}`"),
+                                    span: e.span(),
+                                });
+                            }
+                        };
+                        // Resolve the field type through the substitution so a
+                        // container pinned by the expected type (or by an earlier
+                        // field, `unKleisli: a -> m b` with `m := Maybe` from
+                        // `unKleisli: \x -> Just x`) is visible to the field value
+                        // as it infers.
+                        let fty_resolved = ctx.subst.resolve_value(&fty);
+                        let vt = infer_const_value_expected(ctx, e, Some(&fty_resolved))?;
+                        unify_value(&vt, &fty, &mut ctx.subst, e.span())?;
+                    }
+                    // A PARAMETERIZED record (a builtin shape `Pair a b`, a
+                    // declared `data Kleisli m a b`, `data ST s a`): resolve each
+                    // type parameter from the substitution built by unifying the
+                    // fields. `Var(k+1)` and the `TyConApp` head share one id
+                    // space, so resolving `Var(k+1)` yields the concrete type
+                    // (m → Maybe, a → Double, b → Double).
+                    let ty_for_arity = data_name.as_deref().unwrap_or(name);
+                    match ctx.env.type_ctor_arity(ty_for_arity) {
+                        Some(arity) if arity > 0 => {
+                            let arg_tys: Vec<ValueTy> = (0..arity)
+                                .map(|k| {
+                                    let pid = (k + 1) as u32;
+                                    match placeholder_bindings.get(&pid) {
+                                        // A field mentioned this parameter, so its
+                                        // placeholder was freshened to a LIVE var.
+                                        // Return it as-is — even while still
+                                        // unbound — so the constructor's type
+                                        // argument stays LINKED to the field
+                                        // values (`return r` must keep the
+                                        // payload chained to `r`'s type).
+                                        Some(fresh) => ctx.subst.resolve_value(fresh),
+                                        // No field mentions it: the raw placeholder
+                                        // id shares the live counter space, so
+                                        // freshen an unbound one instead of
+                                        // handing out a colliding id.
+                                        None => match ctx.subst.resolve_value(&ValueTy::Var(pid)) {
+                                            ValueTy::Var(_) => ctx.fresh_vty(),
+                                            t => t,
+                                        },
+                                    }
+                                })
+                                .collect();
+                            // The RESULT is the TYPE the constructor belongs to,
+                            // not the constructor's own spelling.
+                            let ty_name = data_name.as_deref().unwrap_or(name);
+                            return Ok(ArrowTy::value_channel(ValueTy::Con(
+                                ty_name.into(),
+                                arg_tys,
+                            )));
+                        }
+                        // A MONOMORPHIC record: it carries no type arguments. The
+                        // freshly resolved field types are not its type args.
+                        _ => {
+                            let ty_name = data_name.as_deref().unwrap_or(name);
+                            return Ok(ArrowTy::value_channel(ValueTy::Con(
+                                ty_name.into(),
+                                vec![],
+                            )));
+                        }
                     }
                 }
             }

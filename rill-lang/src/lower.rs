@@ -2210,9 +2210,13 @@ impl<'a> Lowerer<'a> {
                         });
                     }
                 };
+                // A field belongs to the ONE constructor that names it — a
+                // sum's constructors each carry their own field list (Haskell
+                // 2010 §4.1.2), so searching only the FIRST one made a record
+                // declared after its sibling unresolvable.
                 let field_index = ctors
-                    .first()
-                    .and_then(|c| {
+                    .iter()
+                    .find_map(|c| {
                         c.fields
                             .iter()
                             .position(|f| f.name.as_deref() == Some(field.as_str()))
@@ -2276,9 +2280,13 @@ impl<'a> Lowerer<'a> {
                         });
                     }
                 };
+                // A field belongs to the ONE constructor that names it — a
+                // sum's constructors each carry their own field list (Haskell
+                // 2010 §4.1.2), so searching only the FIRST one made a record
+                // declared after its sibling unresolvable.
                 let field_index = ctors
-                    .first()
-                    .and_then(|c| {
+                    .iter()
+                    .find_map(|c| {
                         c.fields
                             .iter()
                             .position(|f| f.name.as_deref() == Some(field.as_str()))
@@ -3529,12 +3537,15 @@ impl<'a> Lowerer<'a> {
                 // while the registry is keyed by `R` (Haskell 2010 §4.1.2), so
                 // asking `data_types` for the constructor name alone left the
                 // record literal unlowered inside a `do` block.
-                let record_ty: Option<String> = if self.env.data_types.contains_key(name) {
+                let record_ty: Option<String> = if self.env.data_types.contains_key(name)
+                    && self.env.ctor_is_record(name, name)
+                {
+                    // `data R = R { … }`: the constructor shares the type's name.
                     Some(name.to_string())
                 } else {
                     self.env
                         .type_of_ctor(name)
-                        .filter(|t| self.env.is_record_shape(t))
+                        .filter(|t| self.env.ctor_is_record(t, name))
                 };
                 if let Some(info) = record_ty
                     .as_deref()
@@ -3544,7 +3555,9 @@ impl<'a> Lowerer<'a> {
                     match info {
                         DataInfo::Data(ctors) => {
                             let fields: Vec<(String, ValueTy, bool)> = ctors
-                                .first()
+                                .iter()
+                                .find(|c| c.name == *name)
+                                .or_else(|| ctors.first())
                                 .map(|c| {
                                     c.fields
                                         .iter()
@@ -8210,7 +8223,10 @@ impl<'a> Lowerer<'a> {
             self.emit_value(ValueInstr::ValueReadParam { dst, idx });
             return Ok((dst, ValueTy::Double));
         }
-        if self.env.data_types.contains_key(name) {
+        // A CONSTRUCTOR that shares its type's name (`data R = R { … }`) is a
+        // value: the constructor arm below builds it. Only a name that is a
+        // type and NOT a constructor is "a data type, not a value".
+        if self.env.data_types.contains_key(name) && self.env.type_of_ctor(name).is_none() {
             return Err(CompileError::Type {
                 msg: format!("`{name}` is a data type, not a value"),
                 span,

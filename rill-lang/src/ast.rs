@@ -690,6 +690,24 @@ pub struct Equation {
     pub span: Span,
 }
 
+/// One constructor of a `data` declaration.
+///
+/// `fields` is the whole shape: an empty list is a nullary constructor
+/// (`data B = Off | On`), and a field's `name` says whether the constructor is
+/// a RECORD or POSITIONAL. The two may mix across a declaration's constructors
+/// (`data R = R { num: Int } | S`), which is why this is per-constructor.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Constructor {
+    /// Constructor name.
+    pub name: String,
+    /// Fields in declaration order: `(field name, type, strictness)`.
+    pub fields: Vec<(Option<String>, TypeExpr, bool)>,
+    /// Whether the constructor was written with `{ … }` (a record). A record
+    /// constructor's fields all have names; a positional one's do not.
+    pub is_record: bool,
+}
+
 /// A definition — top-level, `where`-block, or `let`-block.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -784,30 +802,10 @@ pub enum Decl {
         name: String,
         /// Type parameters (e.g. `a` in `data Box a`).
         tyvars: Vec<String>,
-        /// Constructor name (`Box` in `data Box a = Box { … }`).
-        ///
-        /// Haskell 2010 §4.1.2 gives every data declaration a constructor; the
-        /// constructor-less record spelling rill used to accept
-        /// (`data Box a = { x: a }`) does not exist, and GHC 9.10.3 rejects it
-        /// (`Cannot parse data constructor in a data/newtype declaration`).
-        ctor: String,
-        /// Fields: (field name, type expression, strictness flag). A strict
-        /// field (`{ x: !Double }`) forces its argument to WHNF at construction
-        /// (Haskell 2010 strictness flag).
-        fields: Vec<(String, TypeExpr, bool)>,
-        /// Span.
-        span: Span,
-    },
-    /// `data Name tv = C1 T1 | C2 T2 T3` — sum type with constructors.
-    Sum {
-        /// Type name.
-        name: String,
-        /// Type parameters (e.g. `a` in `data Box a`).
-        tyvars: Vec<String>,
-        /// Constructors: (ctor name, payload (type expression, strictness
-        /// flag)). A strict payload type (`C !Int`) forces its argument to
-        /// WHNF at construction (Haskell 2010 strictness flag).
-        ctors: Vec<(String, Vec<(TypeExpr, bool)>)>,
+        /// Constructors in declaration order — ONE entry for a product, several
+        /// for a sum. Each carries its own field list, so a record constructor
+        /// and a positional one may share a declaration (Haskell 2010 §4.1.2).
+        ctors: Vec<Constructor>,
         /// Span.
         span: Span,
     },
@@ -930,7 +928,6 @@ impl Decl {
             Decl::Equations { name, .. } => name,
             Decl::Signature { name, .. } => name,
             Decl::Data { name, .. } => name,
-            Decl::Sum { name, .. } => name,
             Decl::Abstract { name, .. } => name,
             Decl::TypeAlias { name, .. } => name,
             Decl::Newtype { name, .. } => name,
@@ -1026,7 +1023,6 @@ impl Decl {
         matches!(
             self,
             Decl::Data { .. }
-                | Decl::Sum { .. }
                 | Decl::Abstract { .. }
                 | Decl::TypeAlias { .. }
                 | Decl::Newtype { .. }
@@ -1168,16 +1164,32 @@ mod type_expr_tests {
         let d = Decl::Data {
             name: "P".into(),
             tyvars: vec![],
-            fields: vec![
-                ("x".to_string(), TypeExpr::TName("Double".into()), true),
-                ("y".to_string(), TypeExpr::TName("Double".into()), false),
-            ],
+            ctors: vec![Constructor {
+                name: "P".into(),
+                fields: vec![
+                    (
+                        Some("x".to_string()),
+                        TypeExpr::TName("Double".into()),
+                        true,
+                    ),
+                    (
+                        Some("y".to_string()),
+                        TypeExpr::TName("Double".into()),
+                        false,
+                    ),
+                ],
+                is_record: true,
+            }],
             span: Span::new(0, 10),
         };
-        let s = Decl::Sum {
+        let s = Decl::Data {
             name: "T".into(),
             tyvars: vec![],
-            ctors: vec![("C".to_string(), vec![(TypeExpr::TName("Int".into()), true)])],
+            ctors: vec![Constructor {
+                name: "C".into(),
+                fields: vec![(None, TypeExpr::TName("Int".into()), true)],
+                is_record: false,
+            }],
             span: Span::new(0, 10),
         };
         for decl in [d, s] {

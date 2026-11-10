@@ -100,33 +100,6 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
         Decl::Data {
             name,
             tyvars,
-            ctor,
-            fields,
-            ..
-        } => {
-            write!(buf, "{pad}data {name}").ok();
-            for tv in tyvars {
-                write!(buf, " {tv}").ok();
-            }
-            // The constructor is part of the declaration (Haskell 2010 §4.1.2);
-            // rendering without it produced source the parser no longer accepts.
-            write!(buf, " = {ctor} {{ ").ok();
-            for (i, (fname, tname, strict)) in fields.iter().enumerate() {
-                if i > 0 {
-                    write!(buf, ", ").ok();
-                }
-                write!(buf, "{fname}: ").ok();
-                if *strict {
-                    write!(buf, "!").ok();
-                }
-                render_type_expr(tname, buf);
-            }
-            write!(buf, " }}").ok();
-            Ok(())
-        }
-        Decl::Sum {
-            name,
-            tyvars,
             ctors,
             ..
         } => {
@@ -134,18 +107,40 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             for tv in tyvars {
                 write!(buf, " {tv}").ok();
             }
+            // Every constructor is rendered, with NAMED fields when it is a
+            // record and positional payload otherwise — a declaration may mix
+            // the two (Haskell 2010 §4.1.2), which is why this is per
+            // constructor rather than per declaration.
             write!(buf, " = ").ok();
-            for (i, (cname, payload)) in ctors.iter().enumerate() {
+            for (i, c) in ctors.iter().enumerate() {
                 if i > 0 {
                     write!(buf, " | ").ok();
                 }
-                write!(buf, "{cname}").ok();
-                for (t, strict) in payload {
-                    write!(buf, " ").ok();
-                    if *strict {
-                        write!(buf, "!").ok();
+                write!(buf, "{}", c.name).ok();
+                if c.is_record {
+                    write!(buf, " {{ ").ok();
+                    for (j, (fname, tname, strict)) in c.fields.iter().enumerate() {
+                        if j > 0 {
+                            write!(buf, ", ").ok();
+                        }
+                        match fname {
+                            Some(f) => write!(buf, "{f}: ").ok(),
+                            None => Some(()),
+                        };
+                        if *strict {
+                            write!(buf, "!").ok();
+                        }
+                        render_type_expr(tname, buf);
                     }
-                    render_type_expr(t, buf);
+                    write!(buf, " }}").ok();
+                } else {
+                    for (_, t, strict) in &c.fields {
+                        write!(buf, " ").ok();
+                        if *strict {
+                            write!(buf, "!").ok();
+                        }
+                        render_type_expr(t, buf);
+                    }
                 }
             }
             Ok(())

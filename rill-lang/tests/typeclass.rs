@@ -539,7 +539,7 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     // The `Ratio` case that motivated the channel: `signum` spells its field
     // through `fromInteger`, so it needs the field's type at `Ratio Int`.
     assert_eq!(
-        run("r :: Ratio Int;\nr = Ratio { num: 3, den: 4 };\nq = signum r;\nmain = q.num;"),
+        run("r :: Ratio Int;\nr = Ratio { __ratioNum: 3, __ratioDen: 4 };\nq = signum r;\nmain = q.__ratioNum;"),
         rill_lang::arena::Value::Int(1)
     );
 }

@@ -1003,20 +1003,14 @@ impl TypeEnv {
     /// the name is AMBIGUOUS (declared by two modules).
     pub fn type_of_ctor(&self, ctor: &str) -> Option<String> {
         let mut found: Option<String> = None;
-        for info in self.data_types.values() {
-            for c in info.constructors() {
-                if c.name == ctor {
-                    if found.is_some() {
-                        return None;
-                    }
-                    // The type is the key whose shape holds this constructor.
-                    found = self
-                        .data_types
-                        .iter()
-                        .find(|(_, i)| i.constructors().iter().any(|k| k.name == ctor))
-                        .map(|(n, _)| n.clone());
-                }
+        for (tname, info) in &self.data_types {
+            if !info.constructors().iter().any(|c| c.name == ctor) {
+                continue;
             }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(tname.clone());
         }
         found
     }
@@ -1024,6 +1018,16 @@ impl TypeEnv {
     /// Whether a declared type is a RECORD: its single constructor names its
     /// fields (`data R = Mk { x: Int }`), as opposed to a positional payload
     /// (`data R = Mk Int`) or a sum.
+    /// Whether the CONSTRUCTOR `ctor` of type `ty` is a record (its fields have
+    /// names). A sum's constructors differ (`data R = S | R { num }`), so the
+    /// question is per constructor, never per type.
+    pub fn ctor_is_record(&self, ty: &str, ctor: &str) -> bool {
+        self.data_types
+            .get(ty)
+            .and_then(|i| i.constructors().iter().find(|c| c.name == ctor))
+            .is_some_and(|c| c.fields.iter().any(|f| f.name.is_some()))
+    }
+
     pub fn is_record_shape(&self, ty: &str) -> bool {
         match self.data_types.get(ty) {
             Some(info) => info
@@ -1453,7 +1457,7 @@ typeclass Show a where {
 --  Rational -> a` (Haskell 2010 §6.4.1) names the type: a signature may only
 --  mention names the environment has already registered, and the prelude's own
 --  kind check enforces that.
-data Ratio a = Ratio { num: a, den: a };
+data Ratio a = Ratio { __ratioNum: a, __ratioDen: a };
 type Rational = Ratio Integer;
 
 --  Numeric tower (Report §9, verbatim).
@@ -1676,8 +1680,8 @@ instance Real Integer where { }
 --  SELF-CONTAINED: no instance body dispatches a sibling method of its own
 --  class, the same reason `Ix (Pair Int Int)` inlines its arithmetic.
 instance Eq (Ratio a) where {
-    (==) x y = x.num * y.den == y.num * x.den;
-    (/=) x y = if x.num * y.den == y.num * x.den then False else True;
+    (==) x y = x.__ratioNum * y.__ratioDen == y.__ratioNum * x.__ratioDen;
+    (/=) x y = if x.__ratioNum * y.__ratioDen == y.__ratioNum * x.__ratioDen then False else True;
 }
 
 --  REDUCTION AND SIGN NORMALISATION. H2010's `Ratio` invariant is "lowest
@@ -1699,7 +1703,7 @@ instance Eq (Ratio a) where {
 --
 --  The kernel is spelled `__ratio_percent`, NOT `%`, and that distinction is
 --  load-bearing: an instance body is inlined BY NAME, so calling the surface
---  `%` would let a program's own `(%) a b = Ratio { num: 7, den: 1 }` answer
+--  `%` would let a program's own `(%) a b = Ratio { __ratioNum: 7, __ratioDen: 1 }` answer
 --  `a / b`. That is the same defect class Task 3 closed for the zero-
 --  denominator fault (a built-in guarantee must not be reachable through a
 --  name a program can redefine). `__ratio_percent` is a RESERVED SPELLING
@@ -1742,16 +1746,16 @@ instance Eq (Ratio a) where {
 --  monomorphic user record as well, so it is the default mechanism, not the
 --  polymorphic head.
 instance Ord (Ratio a) where {
-    compare x y = if x.num * y.den < y.num * x.den then -1 else if x.num * y.den > y.num * x.den then 1 else 0;
-    (<) x y = x.num * y.den < y.num * x.den;
-    (<=) x y = x.num * y.den <= y.num * x.den;
-    (>) x y = x.num * y.den > y.num * x.den;
-    (>=) x y = x.num * y.den >= y.num * x.den;
-    min x y = if x.num * y.den <= y.num * x.den then x else y;
-    max x y = if x.num * y.den <= y.num * x.den then y else x;
+    compare x y = if x.__ratioNum * y.__ratioDen < y.__ratioNum * x.__ratioDen then -1 else if x.__ratioNum * y.__ratioDen > y.__ratioNum * x.__ratioDen then 1 else 0;
+    (<) x y = x.__ratioNum * y.__ratioDen < y.__ratioNum * x.__ratioDen;
+    (<=) x y = x.__ratioNum * y.__ratioDen <= y.__ratioNum * x.__ratioDen;
+    (>) x y = x.__ratioNum * y.__ratioDen > y.__ratioNum * x.__ratioDen;
+    (>=) x y = x.__ratioNum * y.__ratioDen >= y.__ratioNum * x.__ratioDen;
+    min x y = if x.__ratioNum * y.__ratioDen <= y.__ratioNum * x.__ratioDen then x else y;
+    max x y = if x.__ratioNum * y.__ratioDen <= y.__ratioNum * x.__ratioDen then y else x;
 }
 
---  The zero `negate`/`abs` need is built FROM THE FIELDS (`x.num - x.num`),
+--  The zero `negate`/`abs` need is built FROM THE FIELDS (`x.__ratioNum - x.__ratioNum`),
 --  not written as a literal: an unannotated `0` is an `Int` today, and an
 --  annotated `(0 :: Integer)` would type the whole method at `Integer` only. A
 --  field-typed zero keeps `negate` usable at every field type: MEASURED,
@@ -1783,7 +1787,7 @@ instance Ord (Ratio a) where {
 --  which pinned the whole method to `Integer` fields and left `Ratio Int`
 --  unreachable.)
 --
---  `fromInteger n = Ratio { num: n, den: 1 }` and `fromRational r = r` are
+--  `fromInteger n = Ratio { __ratioNum: n, __ratioDen: 1 }` and `fromRational r = r` are
 --  Haskell 2010 §6.4.1's two literal conversions at `Ratio`: an integer
 --  literal at a `Ratio` type builds the ratio `n/1` (the `1` again from
 --  `fromInteger`, so it is the field's own type), and a fractional literal is
@@ -1794,13 +1798,13 @@ instance Ord (Ratio a) where {
 --  exactly this and rejects `Ratio Double` arithmetic with
 --  `No instance for Integral Double` (measured).
 instance (Integral a) => Num (Ratio a) where {
-    (+) x y = __ratio_percent (x.num * y.den + y.num * x.den) (x.den * y.den);
-    (-) x y = __ratio_percent (x.num * y.den - y.num * x.den) (x.den * y.den);
-    (*) x y = __ratio_percent (x.num * y.num) (x.den * y.den);
-    negate x = let z = x.num - x.num in Ratio { num: z - x.num, den: x.den };
-    abs x = Ratio { num: let z = x.num - x.num in if x.num < z then z - x.num else x.num, den: let z = x.den - x.den in if x.den < z then z - x.den else x.den };
-    signum x = Ratio { num: let z = x.num - x.num in let one = z + fromInteger 1 in if x.num < z then z - one else if x.num > z then one else z, den: fromInteger 1 };
-    fromInteger n = Ratio { num: n, den: fromInteger 1 };
+    (+) x y = __ratio_percent (x.__ratioNum * y.__ratioDen + y.__ratioNum * x.__ratioDen) (x.__ratioDen * y.__ratioDen);
+    (-) x y = __ratio_percent (x.__ratioNum * y.__ratioDen - y.__ratioNum * x.__ratioDen) (x.__ratioDen * y.__ratioDen);
+    (*) x y = __ratio_percent (x.__ratioNum * y.__ratioNum) (x.__ratioDen * y.__ratioDen);
+    negate x = let z = x.__ratioNum - x.__ratioNum in Ratio { __ratioNum: z - x.__ratioNum, __ratioDen: x.__ratioDen };
+    abs x = Ratio { __ratioNum: let z = x.__ratioNum - x.__ratioNum in if x.__ratioNum < z then z - x.__ratioNum else x.__ratioNum, __ratioDen: let z = x.__ratioDen - x.__ratioDen in if x.__ratioDen < z then z - x.__ratioDen else x.__ratioDen };
+    signum x = Ratio { __ratioNum: let z = x.__ratioNum - x.__ratioNum in let one = z + fromInteger 1 in if x.__ratioNum < z then z - one else if x.__ratioNum > z then one else z, __ratioDen: fromInteger 1 };
+    fromInteger n = Ratio { __ratioNum: n, __ratioDen: fromInteger 1 };
 }
 
 --  `(/)` multiplies by the reciprocal: `(n1/d1) / (n2/d2) = (n1*d2)/(d1*n2)`.
@@ -1811,7 +1815,7 @@ instance (Integral a) => Num (Ratio a) where {
 --
 --  The fault is spelled `__fault`, NOT `error`. `error` is Prelude §9.1's
 --  ordinary, SHADOWABLE binding, and an instance body is inlined BY NAME, so
---  a program's own `error x = Ratio { num: 7, den: 1 }` would answer this
+--  a program's own `error x = Ratio { __ratioNum: 7, __ratioDen: 1 }` would answer this
 --  branch and turn `recip (0/1)` into `7/1`. Programs still write `error`;
 --  only the language's own partial operations use `__fault`. (The zero-
 --  denominator fault now occurs inside `__ratio_percent`, which is uncitable
@@ -1837,23 +1841,23 @@ instance (Integral a) => Num (Ratio a) where {
 --  for Fractional (Ratio Double)`, because `Double` is not `Integral`. The
 --  context is what makes the instance conditional on its field type.
 instance (Integral a) => Fractional (Ratio a) where {
-    (/) x y = __ratio_percent (x.num * y.den) (x.den * y.num);
-    recip x = __ratio_percent x.den x.num;
+    (/) x y = __ratio_percent (x.__ratioNum * y.__ratioDen) (x.__ratioDen * y.__ratioNum);
+    recip x = __ratio_percent x.__ratioDen x.__ratioNum;
     fromRational r = r;
 }
 
 --  `Data.Ratio`'s field projections. These are ORDINARY DEFINITIONS, not
---  builtins: `r.num` already reads the field, so a builtin beside it would be
+--  builtins: `r.__ratioNum` already reads the field, so a builtin beside it would be
 --  two mechanisms for one thing (design §7). They also normalise NOTHING — a
 --  projection reports what the value holds (a hand-written
---  `Ratio { num: 6, den: 8 }` answers `6/8`), which is exactly why the
+--  `Ratio { __ratioNum: 6, __ratioDen: 8 }` answers `6/8`), which is exactly why the
 --  ARITHMETIC bodies above must reduce for their answers to match GHC.
 --
 --  A bare signature is enough: the body is a single field projection, so the
 --  inferred type is already `Ratio a -> a` and the signature only documents
 --  it in the Report's spelling.
-numerator r :: Ratio a -> a = r.num;
-denominator r :: Ratio a -> a = r.den;
+numerator r :: Ratio a -> a = r.__ratioNum;
+denominator r :: Ratio a -> a = r.__ratioDen;
 
 --  `gcd :: Integral a => a -> a -> a` (Haskell 2010 Prelude §6.4.2) — an
 --  ORDINARY prelude definition over the reserved `__gcd` kernel, so a program
@@ -2531,43 +2535,6 @@ fn register_prelude_with(
         if let Decl::Data {
             name,
             tyvars,
-            fields,
-            ..
-        } = decl
-        {
-            let mut free: Vec<String> = Vec::new();
-            let fields_ty: Vec<ConstructorField> = fields
-                .iter()
-                .map(|(f, t, strict)| ConstructorField {
-                    name: Some(f.clone()),
-                    ty: crate::types::infer::data_field_vty_with_free(env, tyvars, t, &mut free),
-                    strict: *strict,
-                })
-                .collect();
-            let ctor_name = match decl {
-                Decl::Data { ctor, .. } => ctor.clone(),
-                _ => name.clone(),
-            };
-            let info = DataInfo::Data(vec![ConstructorInfo {
-                name: ctor_name.clone(),
-                fields: fields_ty,
-            }]);
-            if let Err(e) = env.bind(name, NameKind::Record(info.clone())) {
-                panic!("compiler-owned prelude declares `{name}` twice: {e}");
-            }
-            if ctor_name != *name {
-                if let Err(e) = env.bind(&ctor_name, NameKind::Record(info.clone())) {
-                    panic!("compiler-owned prelude declares `{ctor_name}` twice: {e}");
-                }
-            }
-            env.data_types.insert(name.clone(), info);
-            if !tyvars.is_empty() {
-                env.data_arities.insert(name.clone(), tyvars.len());
-            }
-        }
-        if let Decl::Sum {
-            name,
-            tyvars,
             ctors,
             ..
         } = decl
@@ -2575,12 +2542,13 @@ fn register_prelude_with(
             let mut free: Vec<String> = Vec::new();
             let ctors_ty: Vec<ConstructorInfo> = ctors
                 .iter()
-                .map(|(c, ts)| ConstructorInfo {
-                    name: c.clone(),
-                    fields: ts
+                .map(|c| ConstructorInfo {
+                    name: c.name.clone(),
+                    fields: c
+                        .fields
                         .iter()
-                        .map(|(t, strict)| ConstructorField {
-                            name: None,
+                        .map(|(fname, t, strict)| ConstructorField {
+                            name: fname.clone(),
                             ty: crate::types::infer::data_field_vty_with_free(
                                 env, tyvars, t, &mut free,
                             ),
@@ -2589,16 +2557,20 @@ fn register_prelude_with(
                         .collect(),
                 })
                 .collect();
-            if let Err(e) = env.bind(name, NameKind::Sum(DataInfo::Data(ctors_ty.clone()))) {
+            let info = DataInfo::Data(ctors_ty);
+            if let Err(e) = env.bind(name, NameKind::Record(info.clone())) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
             }
-            for (ctor, _) in ctors {
-                if let Err(e) = env.bind(ctor, NameKind::Sum(DataInfo::Data(ctors_ty.clone()))) {
-                    panic!("compiler-owned prelude declares `{ctor}` twice: {e}");
+            // Every CONSTRUCTOR is a name of its own (`data R = Mk { … }`).
+            for c in ctors {
+                if c.name == *name {
+                    continue;
+                }
+                if let Err(e) = env.bind(&c.name, NameKind::Record(info.clone())) {
+                    panic!("compiler-owned prelude declares `{}` twice: {e}", c.name);
                 }
             }
-            env.data_types
-                .insert(name.clone(), DataInfo::Data(ctors_ty));
+            env.data_types.insert(name.clone(), info);
             if !tyvars.is_empty() {
                 env.data_arities.insert(name.clone(), tyvars.len());
             }
@@ -3741,34 +3713,54 @@ impl TypeEnv {
                 Decl::Data {
                     name,
                     tyvars,
-                    ctor,
-                    fields,
+                    ctors,
                     ..
                 } => {
                     let mut free: Vec<String> = Vec::new();
-                    let fields_ty: Vec<ConstructorField> = fields
+                    let ctors_ty: Vec<ConstructorInfo> = ctors
                         .iter()
-                        .map(|(f, t, strict)| ConstructorField {
-                            name: Some(f.clone()),
-                            ty: crate::types::infer::data_field_vty_with_free(
-                                self, tyvars, t, &mut free,
-                            ),
-                            strict: *strict,
+                        .map(|c| ConstructorInfo {
+                            name: c.name.clone(),
+                            fields: c
+                                .fields
+                                .iter()
+                                .map(|(fname, t, strict)| ConstructorField {
+                                    name: fname.clone(),
+                                    ty: crate::types::infer::data_field_vty_with_free(
+                                        self, tyvars, t, &mut free,
+                                    ),
+                                    strict: *strict,
+                                })
+                                .collect(),
                         })
                         .collect();
-                    let info = DataInfo::Data(vec![ConstructorInfo {
-                        name: ctor.clone(),
-                        fields: fields_ty,
-                    }]);
-                    self.bind(name, NameKind::Record(info.clone()))?;
-                    // The CONSTRUCTOR is a name of its own too: `Box a = Box { … }`
-                    // makes `Box` usable in expressions and patterns, and two
+                    // A one-constructor declaration is a RECORD when its fields
+                    // are named; several constructors make a SUM. The KIND only
+                    // describes the shape — every consumer reads `DataInfo`,
+                    // which carries both.
+                    let kind = if ctors.len() == 1 && ctors[0].is_record {
+                        NameKind::Record(DataInfo::Data(ctors_ty.clone()))
+                    } else {
+                        NameKind::Sum(DataInfo::Data(ctors_ty.clone()))
+                    };
+                    self.bind(name, kind)?;
+                    // Every CONSTRUCTOR is a name of its own: `data R = Mk { … }`
+                    // makes `Mk` usable in expressions and patterns, and two
                     // declarations using one constructor name collide
                     // (`Multiple declarations of 'Mk'`, measured on GHC).
-                    if ctor != name {
-                        self.bind(ctor, NameKind::Record(info.clone()))?;
+                    for c in ctors {
+                        if c.name == *name {
+                            continue;
+                        }
+                        let k = if c.is_record {
+                            NameKind::Record(DataInfo::Data(ctors_ty.clone()))
+                        } else {
+                            NameKind::Sum(DataInfo::Data(ctors_ty.clone()))
+                        };
+                        self.bind(&c.name, k)?;
                     }
-                    self.data_types.insert(name.clone(), info);
+                    self.data_types
+                        .insert(name.clone(), DataInfo::Data(ctors_ty));
                     if !tyvars.is_empty() {
                         self.data_arities.insert(name.clone(), tyvars.len());
                     }
@@ -3780,43 +3772,6 @@ impl TypeEnv {
                     // projecting, updating, and matching one.
                     self.bind(name, NameKind::Abstract)?;
                     self.data_types.insert(name.clone(), DataInfo::Opaque);
-                    if !tyvars.is_empty() {
-                        self.data_arities.insert(name.clone(), tyvars.len());
-                    }
-                }
-                Decl::Sum {
-                    name,
-                    tyvars,
-                    ctors,
-                    ..
-                } => {
-                    let mut free: Vec<String> = Vec::new();
-                    let ctors_ty: Vec<ConstructorInfo> = ctors
-                        .iter()
-                        .map(|(c, ts)| ConstructorInfo {
-                            name: c.clone(),
-                            fields: ts
-                                .iter()
-                                .map(|(t, strict)| ConstructorField {
-                                    name: None,
-                                    ty: crate::types::infer::data_field_vty_with_free(
-                                        self, tyvars, t, &mut free,
-                                    ),
-                                    strict: *strict,
-                                })
-                                .collect(),
-                        })
-                        .collect();
-                    // A parameterized SUM records its arity exactly like a
-                    // record: `data Opt a = …` has kind `* -> *`, which is what
-                    // the kind projection must answer (Haskell 2010 §4.1.1
-                    // gives a data declaration its parameter count).
-                    self.bind(name, NameKind::Sum(DataInfo::Data(ctors_ty.clone())))?;
-                    for (ctor, _) in ctors {
-                        self.bind(ctor, NameKind::Sum(DataInfo::Data(ctors_ty.clone())))?;
-                    }
-                    self.data_types
-                        .insert(name.clone(), DataInfo::Data(ctors_ty));
                     if !tyvars.is_empty() {
                         self.data_arities.insert(name.clone(), tyvars.len());
                     }
@@ -5164,22 +5119,12 @@ impl TypeEnv {
         match decl {
             Decl::Data {
                 tyvars,
-                fields,
-                span,
-                ..
-            } => {
-                for (_, t, _) in fields {
-                    self.validate_type_expr(t, tyvars, *span)?;
-                }
-            }
-            Decl::Sum {
-                tyvars,
                 ctors,
                 span,
                 ..
             } => {
-                for (_, payload) in ctors {
-                    for (t, _) in payload {
+                for c in ctors {
+                    for (_, t, _) in &c.fields {
                         self.validate_type_expr(t, tyvars, *span)?;
                     }
                 }
