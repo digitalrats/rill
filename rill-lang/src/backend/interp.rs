@@ -1818,15 +1818,27 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
         // (`literal_to_i64`'s arithmetic) applied to the literal's EXACT
         // payload, so `123456789012345678901234567890 :: Int` keeps GHC's low-
         // 64-bit answer.
+        // `Int` as the TARGET is reached from `fromEnum :: a -> Int` and from a
+        // FIXED `Int` position: both narrow a lifted `Integer` to a machine word
+        // and then lift it with `I#` (see `ValueConstructData`).
+        //
+        // The DOMAIN is an `Integer` only. Measured on GHC 9.10.3 in plain
+        // Haskell 2010: `fromInteger :: Integer -> a` is
+        // `Couldn't match expected type 'Integer' with actual type 'Int'` when
+        // handed an `Int`, and `Integer`'s constructors are exactly
+        // `IS`/`IP`/`IN` — nothing else MAY arrive here. An `Int` operand is a
+        // LOWERING BUG, not a value: `toInteger` (the opposite direction) is
+        // `ValueTyTag::Integer`'s `Int` arm below, and there the input really is
+        // an `Int`.
         crate::ir::ValueTyTag::Int => {
             let out = match v {
-                ArithmeticOperand::Int(i) => i,
                 ArithmeticOperand::Integer(ref i) => crate::lower::literal_to_i64(i),
                 _ => {
                     latch_fault(
                         ir,
                         world,
-                        "`fromInteger` needs an integer operand (an Int or an Integer)",
+                        "`fromInteger` takes an `Integer` (its domain is `IS`/`IP`/`IN`); \
+                         an `Int` operand is a lowering bug",
                     );
                     world.value_regs[dst + base] = None;
                     return;

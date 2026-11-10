@@ -291,3 +291,26 @@ fn from_integer_takes_only_an_integer_and_lifts_its_result() {
         "`fromRational` takes a `Rational`; a `Double` argument must be rejected"
     );
 }
+
+#[test]
+fn to_integer_and_from_integer_have_opposite_domains() {
+    // The two directions are NOT symmetric, and the arena must not treat them as
+    // if they were:
+    //
+    //   toInteger  :: Int -> Integer     -- takes a lifted Int,  builds IS
+    //   fromInteger :: Integer -> a      -- takes IS/IP/IN only, builds a
+    //
+    // Measured on GHC 9.10.3 in plain Haskell 2010.
+    assert!(
+        err("main = (toInteger (1 :: Int));").is_empty(),
+        "`toInteger` takes an `Int`"
+    );
+    assert!(
+        err("main = (fromInteger (1 :: Integer) :: Int);").is_empty(),
+        "`fromInteger` takes an `Integer` and may produce an `Int`"
+    );
+    assert!(
+        !err("main = (fromInteger (1 :: Int) :: Int);").is_empty(),
+        "`fromInteger`'s DOMAIN is `Integer`; an `Int` argument must be rejected"
+    );
+}
