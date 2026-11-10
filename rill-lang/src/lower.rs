@@ -7990,11 +7990,20 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 let src = arg_regs[0];
-                let dst = self.fresh_value_reg();
+                // `fromEnum` RETURNS a lifted `Int`, so the result must be built
+                // by `I#` — the narrowing itself is the unlifted `#` operation
+                // (`fromInteger :: Integer -> Int`'s truncation).
+                let payload = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueFromInteger {
-                    dst,
+                    dst: payload,
                     src,
                     target: crate::ir::ValueTyTag::Int,
+                });
+                let dst = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstructData {
+                    dst,
+                    src: payload,
+                    ty: crate::ir::ValueTyTag::Int,
                 });
                 Ok((dst, ValueTy::Int))
             }
@@ -8081,6 +8090,24 @@ impl<'a> Lowerer<'a> {
                     crate::ir::ValueTyTag::Double => ValueTy::Double,
                 };
                 self.emit_value(ValueInstr::ValueFromInteger { dst, src, target });
+                // The transformer's `Int`/`Double` result is an UNLIFTED word;
+                // the value the call RETURNS has a lifted type, and GHC builds it
+                // with the target's constructor — `explicit = fromInteger
+                // $fNumInt (IS 7#)` gives an `Int`, and the instance body's `I#`
+                // is what produced it. Emitting the raw word here left exactly
+                // one path where a lifted value had no constructor.
+                let (dst, ret) = match target {
+                    crate::ir::ValueTyTag::Int | crate::ir::ValueTyTag::Double => {
+                        let lifted = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueConstructData {
+                            dst: lifted,
+                            src: dst,
+                            ty: target,
+                        });
+                        (lifted, ret)
+                    }
+                    _ => (dst, ret),
+                };
                 Ok((dst, ret))
             }
             // `fromRational r`: the exact `Rational` operand converted to the
@@ -8107,6 +8134,21 @@ impl<'a> Lowerer<'a> {
                     _ => ValueTy::Double,
                 };
                 self.emit_value(ValueInstr::ValueFromRational { dst, src, target });
+                // `Double` is a LIFTED type, so its value is built by `D#` — the
+                // same rule `fromInteger` follows above. A `Buffer` result is a
+                // whole-block constant and needs no boxing.
+                let (dst, ret) = match target {
+                    crate::ir::ValueTyTag::Double => {
+                        let lifted = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueConstructData {
+                            dst: lifted,
+                            src: dst,
+                            ty: target,
+                        });
+                        (lifted, ret)
+                    }
+                    _ => (dst, ret),
+                };
                 Ok((dst, ret))
             } // No catch-all arm: this match is EXHAUSTIVE over `KernelId`, so a
               // future kernel variant fails to COMPILE here (non-exhaustive

@@ -213,3 +213,81 @@ fn a_negative_fixed_int_literal_is_also_built_by_i_hash() {
         "the sign folds into the payload, so there is no conversion; got:\n{joined}"
     );
 }
+
+#[test]
+fn from_integer_builds_its_result_with_the_targets_constructor() {
+    // `fromInteger :: Integer -> a` — the ARGUMENT is a lifted `Integer` (GHC:
+    // `fromInteger $fNumInt (IS 1#)`), and the RESULT for a fixed `Int` is
+    // `I# j`. GHC 9.10.3's `fromInteger` body for `Int`:
+    //   fi = \ds -> case ds of { IS j -> I# j; __DEFAULT -> error … }
+    // So the transformer's `Int`/`Double` output must go through the target's
+    // constructor, exactly like a literal — otherwise this is the last path
+    // where a lifted value is born without one.
+    let got = ir_instrs("main = (fromInteger 1 :: Int);");
+    let joined = got.join("\n");
+    assert!(
+        got.iter().any(|i| i.contains("ValueConstructData")),
+        "`fromInteger … :: Int` must end in `I#`, got:\n{joined}"
+    );
+    let gotd = ir_instrs("main = (fromInteger 1 :: Double);");
+    let joinedd = gotd.join("\n");
+    assert!(
+        gotd.iter().any(|i| i.contains("ValueConstructData")),
+        "`fromInteger … :: Double` must end in `D#`, got:\n{joinedd}"
+    );
+}
+
+#[test]
+fn from_enum_builds_an_int_like_every_other_int() {
+    // `fromEnum :: a -> Int` puts `Int` in its SIGNATURE, so its result is a
+    // lifted `Int` and needs `I#` for the same reason every other `Int` does.
+    //
+    // Measured on GHC 9.10.3: `data C = A | B; e = fromEnum B` is `No instance
+    // for 'Enum C'`, so this test must use a type that HAS the instance — the
+    // domain, not the result, was my first mistake here.
+    let ok = ir_instrs("main = (fromEnum (1 :: Int) :: Int);");
+    let joined = ok.join("\n");
+    assert!(
+        ok.iter().any(|i| i.contains("ValueConstructData")),
+        "`fromEnum` returns an `Int`, so it must build it with `I#`, got:\n{joined}"
+    );
+    // The control: a type with no `Enum` instance is rejected, as in GHC.
+    assert!(
+        !err("data C = A | B;\nmain = (fromEnum B :: Int);").is_empty(),
+        "`Enum C` does not exist, so `fromEnum B` must be rejected"
+    );
+}
+
+#[test]
+fn from_integer_takes_only_an_integer_and_lifts_its_result() {
+    // Two facts, both measured on GHC 9.10.3 in PLAIN Haskell 2010 (no
+    // extensions):
+    //
+    // 1. `fromInteger :: Integer -> a` takes ONLY a lifted `Integer` — the
+    //    three constructors `IS`/`IP`/`IN` are its whole domain, and
+    //    `fromInteger (1 :: Int)` is `Couldn't match expected type 'Integer'
+    //    with actual type 'Int'`.
+    // 2. Its result is built by the TARGET's constructor:
+    //      litInt  = I# 7#                                   (fixed Int)
+    //      explicit = fromInteger $fNumInt (IS 7#)             (the method)
+    //    so `fromInteger … :: Int` must END in `I#`, never in a bare
+    //    `ValueFromInteger` that writes the word directly.
+    for (target, want) in [("Int", "I#"), ("Double", "D#")] {
+        let src = format!("main = (fromInteger (1 :: Integer) :: {target});");
+        let got = ir_instrs(&src);
+        let joined = got.join("\n");
+        assert!(
+            got.iter().any(|i| i.contains("ValueConstructData")),
+            "`fromInteger … :: {target}` must be lifted by `{want}`, got:\n{joined}"
+        );
+    }
+    // and the domain: an `Int` argument is not an `Integer`.
+    assert!(
+        !err("main = (fromInteger (1 :: Int) :: Int);").is_empty(),
+        "`fromInteger` takes an `Integer`; an `Int` argument must be rejected"
+    );
+    assert!(
+        !err("main = (fromRational (1.5 :: Double) :: Double);").is_empty(),
+        "`fromRational` takes a `Rational`; a `Double` argument must be rejected"
+    );
+}
