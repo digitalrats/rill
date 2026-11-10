@@ -128,8 +128,15 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
         .collect();
     assert_eq!(
         names,
-        vec!["ValueConstDouble".to_string()],
-        "a `Double`-targeted literal is one fused constant (GHC: `D# 1.5##`), got {names:?}"
+        vec![
+            "ValueConstDouble".to_string(),
+            "ValueConstructData".to_string()
+        ],
+        "a `Double`-targeted literal is the payload PLUS its constructor — GHC \
+         9.10.3 measures `a :: Double; a = 1.5` as `D# 1.5##`, TWO things: the \
+         unlifted constant `1.5##` and the constructor `D#` that lifts it. This \
+         assertion used to demand ONE fused constant, which contradicted the \
+         GHC spelling its own doc comment quoted. got {names:?}"
     );
 
     // A `Ratio` target: the constructed record IS the value — GHC builds
@@ -182,8 +189,13 @@ fn an_integer_literal_has_the_same_two_piece_shape() {
         })
         .collect();
     assert_eq!(
-        names.last().map(String::as_str),
-        Some("ValueFromInteger"),
-        "an integer literal must end in the `fromInteger` instruction, got {names:?}"
+        names,
+        vec![
+            "ValueConstInt".to_string(),
+            "ValueConstructData".to_string()
+        ],
+        "a fixed `Int` literal is `I# 42#` (GHC 9.10.3, measured): the payload \
+         plus its constructor, NOT an `Integer` followed by `fromInteger`. A \
+         fixed target never reaches the class transformer; got {names:?}"
     );
 }

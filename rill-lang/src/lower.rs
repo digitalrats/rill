@@ -922,10 +922,35 @@ impl<'a> Lowerer<'a> {
         v: &BigInt,
         expected: Option<ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
+        let target = expected.unwrap_or(ValueTy::Con("Integer".into(), vec![]));
+        // A FIXED `Int` target is `I# 7#` — the constructor over the payload, with
+        // no `Integer` and no conversion. Measured on GHC 9.10.3 (`-ddump-ds`):
+        // `b :: Int; b = 7` is `I# 7#`, while only a POLYMORPHIC or `Integer`
+        // target goes through `IS`. Building `IS` and then converting (the old
+        // path) made the literal an `Integer` that merely LOOKED like an `Int`,
+        // and it is the shape OD-64 names: a lifted value with no constructor.
+        //
+        // The payload is `Value::Int` — the SAME word GHC stores: `I#` has no
+        // runtime cost (measured: a register move, no allocation), so the
+        // constructor exists for the TYPE, and `Value::Int(7)` is at once `7#`
+        // and `I# 7#`.
+        if matches!(&target, ValueTy::Int) {
+            let payload = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstInt {
+                dst: payload,
+                value: literal_to_i64(v),
+            });
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstructData {
+                dst,
+                src: payload,
+                ty: crate::ir::ValueTyTag::Int,
+            });
+            return Ok((dst, target));
+        }
         // `fromInteger (IS 42#)`: the argument is an `Integer` — a constructor
         // application — and the RESULT is whatever the target type is.
         let exact = self.emit_integer_constructor(v);
-        let target = expected.unwrap_or(ValueTy::Con("Integer".into(), vec![]));
         if crate::types::ty::is_integer_ty(&target) {
             return Ok((exact, target));
         }
@@ -1095,10 +1120,21 @@ impl<'a> Lowerer<'a> {
         // `1.0` cost 6 instructions, 6 registers and a `Fractional` dictionary
         // entry.
         if matches!(&target, ValueTy::Double) {
-            let dst = self.fresh_value_reg();
+            // GHC 9.10.3: `a :: Double; a = 1.5` is `D# 1.5##` — the constructor
+            // over the unboxed payload. `D#` carries no runtime cost either
+            // (measured: a register move, no allocation), so `Value::Double(1.5)`
+            // is at once `1.5##` and `D# 1.5##`; the instruction exists for the
+            // levity change the type system needs, not for the representation.
+            let payload = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueConstDouble {
-                dst,
+                dst: payload,
                 value: rational_to_f64(v),
+            });
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstructData {
+                dst,
+                src: payload,
+                ty: crate::ir::ValueTyTag::Double,
             });
             return Ok((dst, target));
         }
@@ -12972,7 +13008,8 @@ mod gap_od64_double_is_a_constructor {
         let got = instrs(&ir_of("main = 1.5;"));
         assert!(
             got.iter().any(|i| i.contains("ValueConstructSum"))
-                || got.iter().any(|i| i.contains("ValueNewtype")),
+                || got.iter().any(|i| i.contains("ValueNewtype"))
+                || got.iter().any(|i| i.contains("ValueConstructData")),
             "OD-64: a `Double` literal must be WRAPPED (GHC: `D# 1.5##`), so the type's value and \
              the machine primitive are not one thing; got: {got:?}"
         );

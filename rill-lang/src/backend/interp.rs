@@ -2352,6 +2352,27 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     None
                 };
         }
+        // `I# payload` / `D# payload`: the LIFTING constructor. Measured on GHC
+        // 9.10.3, it has NO runtime cost — `h n = I# (unbox n)` is a register
+        // move, while a real `data Pair` allocates — so the payload IS the
+        // representation and this COPIES it, exactly like
+        // `ValuePrimitiveConvert`. The copy (not a move) matters: `src` may be a
+        // `Ref`'s own register that a second use still needs.
+        //
+        // A `Bottom` payload stays bottom: `I# ⊥` is ⊥ in GHC too.
+        ValueInstr::ValueConstructData { dst, src, ty: _ } => {
+            if *dst != *src {
+                if let Some(old) = world.value_regs[*dst + base].take() {
+                    drops.push(old);
+                }
+                world.value_regs[*dst + base] = world
+                    .value_regs
+                    .get(*src + base)
+                    .copied()
+                    .flatten()
+                    .and_then(|r| copy_owned(ir, world, r));
+            }
+        }
         ValueInstr::ValueProject { dst, slot, field } => {
             match forced_operand(ir, world, *slot + base, drops) {
                 Some(rec) => {

@@ -899,6 +899,35 @@ pub enum ValueInstr {
         /// Payload value registers.
         payload: Vec<usize>,
     },
+    /// Apply a LIFTING constructor over an unboxed payload: `I#` for `Int`,
+    /// `D#` for `Double` (GHC's `data Int = I# Int#`, `data Double = D# Double#`).
+    ///
+    /// This is the ONE instruction whose whole purpose is the levity change.
+    /// Measured on GHC 9.10.3:
+    ///
+    /// * `instance Num Int#` → `Expected a lifted type, but 'Int#' is an IntRep
+    ///   type`, and `g :: Int#; g = 42#` → `Top-level bindings for unlifted
+    ///   types aren't allowed` — an unlifted type can hold no class instance and
+    ///   no binding;
+    /// * `b :: Int; b = 7` → `I# 7#`, so a literal reaches `Num`/`Show`/`Ord`
+    ///   only AFTER the constructor has produced a lifted value;
+    /// * `I#` has NO runtime cost: `h :: Int -> Int; h n = I# (unbox n)`
+    ///   compiles to a register move with no heap allocation, while a real
+    ///   `data Pair = Pair Int Int` allocates (`addq $24` + heap check).
+    ///
+    /// So the payload IS the representation and this instruction COPIES it into
+    /// `dst`: `Value::Int(7)` is simultaneously `7#` and `I# 7#`, exactly as in
+    /// GHC. The instruction exists so the IR shows the constructor that the type
+    /// system requires, and so a reader cannot mistake "a machine word" for "a
+    /// value of a lifted type".
+    ValueConstructData {
+        /// Destination value register.
+        dst: usize,
+        /// Source payload register (the unboxed word).
+        src: usize,
+        /// The payload's value type (`Int`, `Double`) — what was lifted.
+        ty: ValueTyTag,
+    },
     /// Project a field: read `field` of the record in `slot`.
     ValueProject {
         /// Destination value register.

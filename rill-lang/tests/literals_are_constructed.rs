@@ -151,3 +151,48 @@ fn a_bare_constructor_reference_does_not_recurse_at_lowering() {
         "ok"
     );
 }
+
+/// The IR of `src`, one instruction per line.
+fn ir_instrs(src: &str) -> Vec<String> {
+    let ir = rill_lang::compile(src, rill_lang::mode::Mode::Complete)
+        .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    ir.value_blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .map(|i| format!("{i:?}"))
+        .collect()
+}
+
+#[test]
+fn a_fixed_int_literal_is_built_by_i_hash_not_through_integer() {
+    // GHC 9.10.3 (`-ddump-ds`): `b :: Int; b = 7` desugars to `I# 7#` — the
+    // constructor over the payload, with NO `Integer` and NO conversion.
+    // rill instead builds `IS 1#` and then converts with `ValueFromInteger`,
+    // which is the "a lifted value exists with no constructor" path OD-64 names.
+    let got = ir_instrs("main = (7 :: Int);");
+    let joined = got.join("\n");
+    assert!(
+        got.iter().any(|i| i.contains("ValueConstructData")),
+        "a fixed `Int` literal must be built by its constructor `I#`; got:\n{joined}"
+    );
+    assert!(
+        !got.iter().any(|i| i.contains("ValueFromInteger")),
+        "GHC's `I# 7#` has no conversion — the payload IS the representation; \
+         got:\n{joined}"
+    );
+    assert!(
+        !got.iter().any(|i| i.contains("ValueConstructSum")),
+        "an `Int` literal must not be built as an `Integer` sum first; got:\n{joined}"
+    );
+}
+
+#[test]
+fn a_fixed_double_literal_is_built_by_d_hash() {
+    // GHC: `a :: Double; a = 1.5` → `D# 1.5##`.
+    let got = ir_instrs("main = (1.5 :: Double);");
+    let joined = got.join("\n");
+    assert!(
+        got.iter().any(|i| i.contains("ValueConstructData")),
+        "a fixed `Double` literal must be built by `D#`; got:\n{joined}"
+    );
+}
