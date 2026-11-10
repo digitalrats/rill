@@ -1,0 +1,120 @@
+//! Module-scoped names (OD-107). A name declared twice in ONE module is an
+//! error; a name declared in two different modules is ambiguous at its USE.
+//!
+//! Every rule and every expected message was measured on GHC 9.10.3. GHC's
+//! own wording is `Multiple declarations of 'P'` and `Ambiguous occurrence
+//! 'Maybe'`; rill spells the same two facts in its own backticks, which is a
+//! diagnostic style difference, not a behavioural one.
+
+use rill_lang::types::ty::TypeEnv;
+
+/// The rejection message, or an empty string when the program compiled.
+fn err(src: &str) -> String {
+    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
+        Ok(_) => String::new(),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The `TypeEnv` the compiler builds for `decls` — the object every consumer
+/// reads, so an assertion here is about the compiler, not a test-local copy.
+/// Same shape as `tests/type_names.rs::env_of`.
+fn env_of(decls: &str) -> TypeEnv {
+    let src = format!("{decls}\nmain = 1.0;");
+    let toks = rill_lang::lexer::tokenize(&src).unwrap();
+    let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+    rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Complete)
+        .expect("the probe program must infer")
+        .type_env
+}
+
+// ---------------------------------------------------------------------------
+// Task 1: every declaration kind reaches ONE table.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_declaration_kind_reaches_the_one_table() {
+    // The registry question, not a compile question: after registration each
+    // declared name has exactly one binding, whatever kind it is.
+    let env = env_of(
+        "data R = { x: Double };\ndata S = A | B;\ndata O;\nnewtype N = N Double;\n\
+         type Al = Double;\ntypeclass C a where { m: a; };",
+    );
+    for name in ["R", "S", "O", "N", "Al", "C", "A", "B"] {
+        assert_eq!(
+            env.binding_count(name),
+            1,
+            "`{name}` must have exactly one binding, got {}",
+            env.binding_count(name)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 2: a duplicate inside ONE module is an error.
+// ---------------------------------------------------------------------------
+
+fn assert_duplicate(src: &str, what: &str) {
+    let e = err(src);
+    assert!(
+        e.contains("Multiple declarations"),
+        "{what}: expected a duplicate-declaration error, got: {e:?}"
+    );
+}
+
+#[test]
+fn two_data_declarations_of_one_name_collide() {
+    assert_duplicate(
+        "data P = { x: Double };\ndata P = { y: Double };\nmain = 1.0;",
+        "data then data",
+    );
+}
+
+#[test]
+fn a_data_then_a_newtype_of_one_name_collide() {
+    assert_duplicate(
+        "data P = P Double;\nnewtype P = P Double;\nmain = 1.0;",
+        "data then newtype",
+    );
+}
+
+#[test]
+fn two_type_synonyms_of_one_name_collide() {
+    assert_duplicate(
+        "type P = Double;\ntype P = Int;\nmain = 1.0;",
+        "type then type",
+    );
+}
+
+#[test]
+fn a_synonym_and_a_data_declaration_collide_both_ways() {
+    assert_duplicate(
+        "type P = Double;\ndata P = P Double;\nmain = 1.0;",
+        "type then data",
+    );
+    assert_duplicate(
+        "data P = P Double;\ntype P = Double;\nmain = 1.0;",
+        "data then type",
+    );
+}
+
+#[test]
+fn one_constructor_name_in_two_types_collides() {
+    assert_duplicate(
+        "data A = Mk Double;\ndata B = Mk Double;\nmain = 1.0;",
+        "constructor in two types",
+    );
+}
+
+#[test]
+fn a_type_and_a_value_may_share_a_name() {
+    assert!(
+        err("data P = { x: Double };\nP = 1.0;\nmain = 1.0;").is_empty(),
+        "Haskell 2010 §1.4 keeps types and values in separate spaces"
+    );
+}
+
+#[test]
+fn distinct_names_are_unaffected() {
+    assert!(err("data A = { x: Double };\ndata B = { y: Double };\nmain = 1.0;").is_empty());
+}

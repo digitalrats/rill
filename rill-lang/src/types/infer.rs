@@ -3734,7 +3734,7 @@ pub fn infer_program_with_entry(
     let mut env = TypeEnv::with_builtins_mode(program.mode);
     // Typeclass/instance declarations are registered by `register_decls` (the
     // same path the category prelude uses).
-    env.register_decls(&program.decls);
+    env.register_decls(&program.decls)?;
     // The USER's own definitions, captured BEFORE the Prelude merge below. This
     // is the list Strict mode's recursion check inspects (the Prelude is
     // trusted library code — a recursive prelude decl such as `from` must not
@@ -3799,7 +3799,7 @@ pub fn infer_program_with_entry(
     // field types resolve through the alias/newtype registry, and the Prelude was
     // typed between the two phases so a user `data` cannot shadow a builtin
     // record its bodies use (see `TypeEnv::register_data_decls`).
-    env.register_data_decls(&program.decls);
+    env.register_data_decls(&program.decls)?;
 
     // Reject recursive data types / newtypes: v1 guarantees acyclic value
     // graphs at compile time (the `strict` contract), keeping the arena
@@ -12069,7 +12069,8 @@ mod tests {
             span: Span::new(0, 0),
         };
         let mut env = TypeEnv::with_builtins();
-        env.register_decls(std::slice::from_ref(&decl));
+        env.register_decls(std::slice::from_ref(&decl))
+            .expect("the probe declaration must register");
         let sig = env
             .constrained_sigs
             .get("mk")

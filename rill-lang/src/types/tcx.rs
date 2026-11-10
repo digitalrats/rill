@@ -96,8 +96,8 @@ impl TyCtxt {
         // Two registration phases, matching the whole-program path: names and
         // signatures first, then the DATA declarations whose field types resolve
         // through the alias/newtype registry those names filled.
-        self.env.register_decls(decls);
-        self.env.register_data_decls(decls);
+        self.env.register_decls(decls)?;
+        self.env.register_data_decls(decls)?;
         self.env.derive_eq_ord();
         let mut ctxt =
             crate::types::infer::Ctx::for_module(self.env.clone(), mode, &prev.schemes, prev.next);

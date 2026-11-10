@@ -438,6 +438,71 @@ impl TypeEntry {
     }
 }
 
+/// Identifies the module a declaration came from.
+///
+/// GHC gives every module one scope, and TWO modules may each declare the same
+/// name — the collision is then reported at the USE, not the declaration
+/// (measured: `Ambiguous occurrence 'Maybe'`). A binding therefore records its
+/// module, and the module id is what tells "declared twice here" (an error,
+/// `Multiple declarations`) from "declared once here, once there" (ambiguity).
+pub type ModuleId = u32;
+
+/// The two name spaces Haskell keeps apart (Haskell 2010 §1.4).
+///
+/// A type and a constructor share one space (`data P = P` declares both `P`s as
+/// types); values are the other, so `data P = P` plus a binding `P` is legal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSpace {
+    /// A type, synonym, class, or data constructor.
+    Type,
+    /// A bound value: a definition, an FFI name, a class method.
+    Value,
+}
+
+/// What a name was declared AS.
+#[derive(Debug, Clone)]
+pub enum NameKind {
+    /// `data N = { … }` — a product with named fields.
+    Record(DataInfo),
+    /// `data N = A | B` — a sum (a one-constructor sum is also this).
+    Sum(DataInfo),
+    /// `data N;` — an opaque handle, nameable but not constructible.
+    Abstract,
+    /// `newtype N = C T` — one constructor wrapping one field.
+    Newtype(NewtypeInfo),
+    /// `type N = T` — a transparent synonym.
+    Alias(TypeExpr),
+    /// `typeclass C a where { … }`.
+    Class(TypeclassInfo),
+    /// A compiler-supplied constructor (`List`, `Pair`, `Maybe`, …). Its arity
+    /// stays in [`TypeEnv::ctor_kinds`], which is seeded by
+    /// [`TypeEnv::with_builtins`] — a capability table, not a declaration.
+    BuiltinCtor,
+}
+
+impl NameKind {
+    /// The space this declaration occupies.
+    ///
+    /// Types, synonyms, classes and constructors share one space; values are the
+    /// other (Haskell 2010 §1.4). This model stores only type-space declarations
+    /// today — a value binding lives in the inference `Ctx`, which is where its
+    /// scheme is built.
+    pub fn space(&self) -> NameSpace {
+        NameSpace::Type
+    }
+}
+
+/// ONE module's declaration of ONE name.
+#[derive(Debug, Clone)]
+pub struct NameBinding {
+    /// Which module declared it.
+    pub module: ModuleId,
+    /// Which space it lives in.
+    pub space: NameSpace,
+    /// What kind of declaration it was.
+    pub kind: NameKind,
+}
+
 /// The kind of a type-level name or expression: how many type arguments it
 /// still expects before it is a type (`*`).
 ///
@@ -1087,6 +1152,22 @@ fn substitute_tyvars(
 /// type names identically (no order dependence, no duplicated resolution).
 #[derive(Debug, Clone, Default)]
 pub struct TypeEnv {
+    /// Every TYPE-space name, with ONE entry per module that declares it.
+    ///
+    /// This is the single table a type name resolves through. Two entries with
+    /// the same `module` are a duplicate declaration (an error); two entries
+    /// from different modules are a collision, which is reported at the USE
+    /// (measured on GHC 9.10.3: the declaration is legal, `Ambiguous occurrence`
+    /// comes when the name is used).
+    ///
+    /// The per-kind tables below (`data_types`, `newtypes`, `type_aliases`, …)
+    /// are DERIVED views kept for the queries that read them; each is written
+    /// only by [`TypeEnv::bind`], so they cannot disagree with this table.
+    pub bindings: HashMap<String, Vec<NameBinding>>,
+    /// The module currently being registered. Advanced by
+    /// [`TypeEnv::begin_module`], which the registration paths call once per
+    /// module so a binding records where it came from.
+    pub current_module: ModuleId,
     /// Names of the modules already imported into this environment.
     ///
     /// Registering a module twice is NOT idempotent: the second pass re-adds
@@ -2421,13 +2502,14 @@ fn register_prelude_with(
                     strict: *strict,
                 })
                 .collect();
-            env.data_types.insert(
-                name.clone(),
-                DataInfo::Data(vec![ConstructorInfo {
-                    name: name.clone(),
-                    fields: fields_ty,
-                }]),
-            );
+            let info = DataInfo::Data(vec![ConstructorInfo {
+                name: name.clone(),
+                fields: fields_ty,
+            }]);
+            if let Err(e) = env.bind(name, NameKind::Record(info.clone())) {
+                panic!("compiler-owned prelude declares `{name}` twice: {e}");
+            }
+            env.data_types.insert(name.clone(), info);
             if !tyvars.is_empty() {
                 env.data_arities.insert(name.clone(), tyvars.len());
             }
@@ -2456,6 +2538,14 @@ fn register_prelude_with(
                         .collect(),
                 })
                 .collect();
+            if let Err(e) = env.bind(name, NameKind::Sum(DataInfo::Data(ctors_ty.clone()))) {
+                panic!("compiler-owned prelude declares `{name}` twice: {e}");
+            }
+            for (ctor, _) in ctors {
+                if let Err(e) = env.bind(ctor, NameKind::Sum(DataInfo::Data(ctors_ty.clone()))) {
+                    panic!("compiler-owned prelude declares `{ctor}` twice: {e}");
+                }
+            }
             env.data_types
                 .insert(name.clone(), DataInfo::Data(ctors_ty));
             if !tyvars.is_empty() {
@@ -2499,7 +2589,13 @@ fn register_prelude_with(
     }) {
         panic!("compiler-owned prelude/catalog is ill-kinded: {e}");
     }
-    env.register_decls(&decls);
+    env.begin_module();
+    // The compiler-owned prelude is a MODULE like any other: registering it as
+    // one is what lets a later module collide with it and be reported as
+    // ambiguous at the use, instead of silently replacing it.
+    if let Err(e) = env.register_decls(&decls) {
+        panic!("compiler-owned prelude declares a name twice: {e}");
+    }
     // Mark the instances this fragment declares as trusted compiler machinery;
     // their bodies are not re-validated against the user's (possibly
     // shadowing) data declarations — see [`InstanceInfo::from_prelude`]. The
@@ -3414,7 +3510,7 @@ impl TypeEnv {
     /// env. Extracted from inference phase 1 so the category prelude (parsed in
     /// [`Self::with_builtins`]) and user declarations share one registration
     /// path.
-    pub fn register_decls(&mut self, decls: &[Decl]) {
+    pub fn register_decls(&mut self, decls: &[Decl]) -> Result<(), CompileError> {
         // A user definition SHADOWS a compiler-owned one of the same name, and
         // the shadowing must reach THIS registry, not only the decl list. A
         // Prelude constrained definition (`gcd :: Integral a => …`) leaves its
@@ -3433,6 +3529,7 @@ impl TypeEnv {
         for decl in decls {
             match decl {
                 Decl::TypeAlias { name, target, .. } => {
+                    self.bind(name, NameKind::Alias(target.clone()))?;
                     self.type_aliases.insert(name.clone(), target.clone());
                 }
                 Decl::Newtype {
@@ -3443,15 +3540,14 @@ impl TypeEnv {
                     target,
                     ..
                 } => {
-                    self.newtypes.insert(
-                        name.clone(),
-                        NewtypeInfo {
-                            tyvars: tyvars.clone(),
-                            ctor: ctor.clone(),
-                            target: target.clone(),
-                            field: field.clone(),
-                        },
-                    );
+                    let info = NewtypeInfo {
+                        tyvars: tyvars.clone(),
+                        ctor: ctor.clone(),
+                        target: target.clone(),
+                        field: field.clone(),
+                    };
+                    self.bind(name, NameKind::Newtype(info.clone()))?;
+                    self.newtypes.insert(name.clone(), info);
                     // The constructor is a name in its own right, so record the
                     // reverse lookup every constructor resolver needs.
                     self.newtype_ctors.insert(ctor.clone(), name.clone());
@@ -3474,29 +3570,28 @@ impl TypeEnv {
                     defaults,
                     ..
                 } => {
-                    self.typeclasses.insert(
-                        name.clone(),
-                        TypeclassInfo {
-                            var: var.clone(),
-                            arity: methods
-                                .iter()
-                                .map(|(_, sig)| Self::class_var_arity(var, sig))
-                                .max()
-                                .unwrap_or(0),
-                            // Direct superclasses, in declaration order.
-                            superclasses: supers.clone(),
-                            methods: methods.clone(),
-                            defaults: defaults
-                                .iter()
-                                .map(|(m, ps, b)| {
-                                    (
-                                        m.clone(),
-                                        (ps.iter().map(|p| p.name.clone()).collect(), b.clone()),
-                                    )
-                                })
-                                .collect(),
-                        },
-                    );
+                    let info = TypeclassInfo {
+                        var: var.clone(),
+                        arity: methods
+                            .iter()
+                            .map(|(_, sig)| Self::class_var_arity(var, sig))
+                            .max()
+                            .unwrap_or(0),
+                        // Direct superclasses, in declaration order.
+                        superclasses: supers.clone(),
+                        methods: methods.clone(),
+                        defaults: defaults
+                            .iter()
+                            .map(|(m, ps, b)| {
+                                (
+                                    m.clone(),
+                                    (ps.iter().map(|p| p.name.clone()).collect(), b.clone()),
+                                )
+                            })
+                            .collect(),
+                    };
+                    self.bind(name, NameKind::Class(info.clone()))?;
+                    self.typeclasses.insert(name.clone(), info);
                 }
                 Decl::Instance {
                     class,
@@ -3572,6 +3667,7 @@ impl TypeEnv {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Register a fragment's DATA declarations: `data`, `sum` and `abstract`.
@@ -3588,7 +3684,7 @@ impl TypeEnv {
     /// therefore type the Prelude fragment between its `register_decls` call and
     /// the `register_data_decls` call for user declarations — see
     /// [`crate::types::infer::infer_program_with_entry`].
-    pub(crate) fn register_data_decls(&mut self, decls: &[Decl]) {
+    pub(crate) fn register_data_decls(&mut self, decls: &[Decl]) -> Result<(), CompileError> {
         for decl in decls {
             match decl {
                 Decl::Data {
@@ -3608,13 +3704,12 @@ impl TypeEnv {
                             strict: *strict,
                         })
                         .collect();
-                    self.data_types.insert(
-                        name.clone(),
-                        DataInfo::Data(vec![ConstructorInfo {
-                            name: name.clone(),
-                            fields: fields_ty,
-                        }]),
-                    );
+                    let info = DataInfo::Data(vec![ConstructorInfo {
+                        name: name.clone(),
+                        fields: fields_ty,
+                    }]);
+                    self.bind(name, NameKind::Record(info.clone()))?;
+                    self.data_types.insert(name.clone(), info);
                     if !tyvars.is_empty() {
                         self.data_arities.insert(name.clone(), tyvars.len());
                     }
@@ -3624,6 +3719,7 @@ impl TypeEnv {
                     // resolution (so signatures may mention them), but carry no
                     // constructors or fields — inference rejects constructing,
                     // projecting, updating, and matching one.
+                    self.bind(name, NameKind::Abstract)?;
                     self.data_types.insert(name.clone(), DataInfo::Opaque);
                     if !tyvars.is_empty() {
                         self.data_arities.insert(name.clone(), tyvars.len());
@@ -3656,6 +3752,10 @@ impl TypeEnv {
                     // record: `data Opt a = …` has kind `* -> *`, which is what
                     // the kind projection must answer (Haskell 2010 §4.1.1
                     // gives a data declaration its parameter count).
+                    self.bind(name, NameKind::Sum(DataInfo::Data(ctors_ty.clone())))?;
+                    for (ctor, _) in ctors {
+                        self.bind(ctor, NameKind::Sum(DataInfo::Data(ctors_ty.clone())))?;
+                    }
                     self.data_types
                         .insert(name.clone(), DataInfo::Data(ctors_ty));
                     if !tyvars.is_empty() {
@@ -3665,6 +3765,7 @@ impl TypeEnv {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Superclass auto-derivation: `instance Monad T` synthesizes
@@ -4140,6 +4241,92 @@ impl TypeEnv {
     /// its source spelling (`type IntBox = Box Int` → `Alias("Box Int")`).
     /// The VALUE type it denotes is [`Self::vty_of_name`]'s answer, which
     /// expands the expression.
+    /// Begin registering a new module.
+    ///
+    /// Every declaration registered after this call records this module as its
+    /// origin, which is what distinguishes "declared twice here" (an error) from
+    /// "declared once here, once in an imported module" (ambiguity).
+    pub fn begin_module(&mut self) -> ModuleId {
+        self.current_module = self.current_module.wrapping_add(1);
+        self.current_module
+    }
+
+    /// Record one module's declaration of `name`.
+    ///
+    /// This is the ONLY writer of [`Self::bindings`], and the only place that
+    /// decides a name is a duplicate: GHC 9.10.3 answers `Multiple declarations
+    /// of 'P'` when one module declares a name twice, and accepts the
+    /// declaration when two DIFFERENT modules each declare it (reporting the
+    /// ambiguity only at the use). Both facts read off this one comparison.
+    pub fn bind(&mut self, name: &str, kind: NameKind) -> Result<(), CompileError> {
+        let space = kind.space();
+        let module = self.current_module;
+        let entries = self.bindings.entry(name.to_string()).or_default();
+        if entries
+            .iter()
+            .any(|b| b.module == module && b.space == space)
+        {
+            return Err(CompileError::Type {
+                msg: format!("Multiple declarations of `{name}`"),
+                span: Span::new(0, 0),
+            });
+        }
+        entries.push(NameBinding {
+            module,
+            space,
+            kind,
+        });
+        Ok(())
+    }
+
+    /// How many modules declare `name`.
+    ///
+    /// 0 is unknown, 1 is an ordinary name, 2 or more is a collision (see
+    /// [`Self::type_is_ambiguous`]).
+    pub fn binding_count(&self, name: &str) -> usize {
+        self.bindings.get(name).map_or(0, |v| v.len())
+    }
+
+    /// Whether more than one module declares the TYPE `name`.
+    ///
+    /// GHC reports the collision at every USE (`Ambiguous occurrence`), never at
+    /// the declaration, so this is asked by the resolvers rather than by the
+    /// registration path.
+    pub fn type_is_ambiguous(&self, name: &str) -> bool {
+        self.type_bindings(name)
+            .filter(|b| b.space == NameSpace::Type)
+            .count()
+            > 1
+    }
+
+    /// Every TYPE-space binding of `name`, in registration order.
+    pub fn type_bindings<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a NameBinding> + 'a {
+        self.bindings
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|b| b.space == NameSpace::Type)
+    }
+
+    /// The kind a type name resolves to, or `None` when the name is unknown or
+    /// AMBIGUOUS.
+    ///
+    /// An ambiguous name is deliberately not resolved: picking one of two
+    /// modules' declarations would be a guess, and GHC's answer is an error at
+    /// the use.
+    pub fn resolve_type(&self, name: &str) -> Option<&NameKind> {
+        let entries: &[NameBinding] = self.bindings.get(name)?;
+        let mut type_entries = entries.iter().filter(|b| b.space == NameSpace::Type);
+        let first = type_entries.next()?;
+        if type_entries.next().is_some() {
+            return None;
+        }
+        Some(&first.kind)
+    }
+
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
         if let Some((_, scalar)) = self.scalars.iter().find(|(n, _)| n == name) {
             return Some(TypeEntry::Scalar(scalar.clone()));
