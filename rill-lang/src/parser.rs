@@ -127,6 +127,16 @@ struct Parser<'a> {
     /// may start on the next line. Outside one, a break ends the expression: a
     /// `do` statement must not swallow the next statement.
     group_depth: usize,
+    /// Whether a `{ … }` RECORD literal may start here without an explicit
+    /// constructor on its left.
+    ///
+    /// True only inside a construct that already supplied the type: a record
+    /// FIELD's value (`mixer { ch: { vol: 0.8 } }`) and a LIST literal's
+    /// element (`[ { freq: 0.0 } ]`). Everywhere else a brace literal is a
+    /// SUFFIX of a constructor application (Haskell 2010 §3.15), so
+    /// `z = { x: 1.0 }` is a parse error — which is what GHC 9.10.3 answers
+    /// for that program with or without a signature (OD-110).
+    brace_value_ok: bool,
 }
 
 /// Binding powers. Higher = binds tighter. Returns (op, left_bp, right_bp).
@@ -516,6 +526,7 @@ impl<'a> Parser<'a> {
             section_stop: None,
             type_layout_col: None,
             group_depth: 0,
+            brace_value_ok: false,
         }
     }
     fn peek(&self) -> &Token {
@@ -2445,8 +2456,13 @@ impl<'a> Parser<'a> {
             } else {
                 let (key, _) = self.expect_ident()?;
                 self.eat(&Tok::Colon)?;
-                let val = self.parse_expr(0, true)?;
-                fields.push((key, val));
+                // A field's value carries the field's type, so a nested record
+                // literal needs no constructor of its own (`ch: { vol: 0.8 }`).
+                let was = self.brace_value_ok;
+                self.brace_value_ok = true;
+                let val = self.parse_expr(0, true);
+                self.brace_value_ok = was;
+                fields.push((key, val?));
             }
             if self.peek().tok == Tok::Comma {
                 self.bump();
@@ -2643,6 +2659,24 @@ impl<'a> Parser<'a> {
                 }
             }
             Tok::LBrace => {
+                // `{ … }` is a SUFFIX, never an expression (Haskell 2010 §3.15:
+                // a brace literal is part of a `constr { … }` construction).
+                // GHC 9.10.3 answers `parse error on input '{'` for `z = { x =
+                // 1.0 }`, with or without a signature; the same holds for
+                // `z = { }`. A record literal is admitted only where the type
+                // is already supplied — as a record FIELD's value or a LIST
+                // literal's element (`mixer { ch: { vol: 0.8 } }`,
+                // `{ bands: [ { q: 1.0 } ] }`) — and as the argument that
+                // follows its constructor (`mixer { … }`, the APPLY loop).
+                //
+                // The map spelling stays an expression everywhere: its first
+                // key is a STRING, which a record field name never is.
+                let is_map = matches!(self.peek().tok, Tok::Str(_));
+                if !is_map && !arg_list && !self.brace_value_ok {
+                    return Err(self.error(
+                        "a brace literal needs a constructor on its left, e.g. `R { x: 1.0 }`",
+                    ));
+                }
                 // rewind — parse_record_or_map handles the opening brace
                 self.pos -= 1;
                 self.parse_record_or_map()
@@ -2655,7 +2689,14 @@ impl<'a> Parser<'a> {
                 }
                 let mut elems = Vec::new();
                 loop {
-                    elems.push(self.parse_expr(0, true)?);
+                    // A list element's type comes from the list's element type
+                    // (`[ { q: 1.0 } ]` is a list of records), so a nested
+                    // record literal needs no constructor of its own.
+                    let was = self.brace_value_ok;
+                    self.brace_value_ok = true;
+                    let elem = self.parse_expr(0, true);
+                    self.brace_value_ok = was;
+                    elems.push(elem?);
                     if self.peek().tok == Tok::Comma {
                         self.bump();
                         if self.peek().tok == Tok::RBracket {
