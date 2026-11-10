@@ -7478,12 +7478,22 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // `Circle` must be applied to its payload.
     if let Some(info) = ctx.env.data_types.get(name) {
         match info {
-            // A PRODUCT's type name doubles as its constructor, so it is a
-            // value — but only when that ONE constructor actually exists:
-            // `data World;` registers `Data([])`, and an empty constructor list
-            // is an OPAQUE handle, not a nullary constructor.
+            // A PRODUCT's type name doubles as its constructor ONLY when the
+            // declaration actually names its constructor after the type
+            // (`data R = R { x }`). When it does not (`data R = MkR { x }`),
+            // the bare name is a TYPE CONSTRUCTOR in term position, which
+            // Haskell 2010 §1.4 makes illegal — GHC 9.10.3 answers `Illegal
+            // term-level use of the type constructor 'R'`. `data World;`
+            // registers `Data([])`, and an empty constructor list is an
+            // OPAQUE handle, not a nullary constructor.
             DataInfo::Data(ctors) if ctors.len() == 1 => {
-                return Ok(ArrowTy::value_channel(ValueTy::Con(name.into(), vec![])))
+                if ctors[0].name != name {
+                    return Err(CompileError::Type {
+                        msg: format!("illegal term-level use of the type constructor `{name}`"),
+                        span,
+                    });
+                }
+                return Ok(ArrowTy::value_channel(ValueTy::Con(name.into(), vec![])));
             }
             DataInfo::Data(ctors) if ctors.is_empty() => {
                 return Err(CompileError::Type {
