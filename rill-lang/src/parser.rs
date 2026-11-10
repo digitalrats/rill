@@ -127,16 +127,20 @@ struct Parser<'a> {
     /// may start on the next line. Outside one, a break ends the expression: a
     /// `do` statement must not swallow the next statement.
     group_depth: usize,
-    /// Whether a `{ … }` RECORD literal may start here without an explicit
-    /// constructor on its left.
-    ///
     /// True only inside a construct that already supplied the type: a record
     /// FIELD's value (`mixer { ch: { vol: 0.8 } }`) and a LIST literal's
     /// element (`[ { freq: 0.0 } ]`). Everywhere else a brace literal is a
     /// SUFFIX of a constructor application (Haskell 2010 §3.15), so
     /// `z = { x: 1.0 }` is a parse error — which is what GHC 9.10.3 answers
     /// for that program with or without a signature (OD-110).
+    ///
+    /// A licence is good for ONE atom: [`Self::parse_expr`] converts it into
+    /// [`Self::brace_atom_licensed`] and clears it, so `R { x: { y: 1.0 } }`
+    /// (a nested constructorless record) stays a parse error, as in GHC.
     brace_value_ok: bool,
+    /// A one-shot licence handed to the NEXT atom by [`Self::parse_expr`].
+    /// Cleared as soon as it is consumed, so it never reaches a nested expr.
+    brace_atom_licensed: bool,
 }
 
 /// Binding powers. Higher = binds tighter. Returns (op, left_bp, right_bp).
@@ -527,6 +531,7 @@ impl<'a> Parser<'a> {
             type_layout_col: None,
             group_depth: 0,
             brace_value_ok: false,
+            brace_atom_licensed: false,
         }
     }
     fn peek(&self) -> &Token {
@@ -1996,6 +2001,18 @@ impl<'a> Parser<'a> {
     /// an application's argument list where `,` is a separator. Grouping parens
     /// reset this so `,` means `Par` again.
     fn parse_expr(&mut self, min_bp: u8, no_comma: bool) -> Result<Expr, CompileError> {
+        // A brace-literal licence is good for exactly ONE atom: the outermost
+        // prefix of this expression. `brace_value_ok` says "this POSITION
+        // supplies a type"; it is converted here into a one-shot licence for the
+        // atom and cleared, so any construct that descends into a further
+        // expression before reaching an atom (`let … in`, `case`, a λ body, an
+        // operator operand) starts its own `parse_expr` with no licence. Measured
+        // on GHC 9.10.3: `R { x = { y = 1.0 } }`, `[ { y = 8.0 } ]` and
+        // `R { x = let q = 1.0 in { y = 2.0 } }` are ALL `parse error on input
+        // '{'`. Without the one-shot rule the licence leaked through the whole
+        // subtree and every one of them was accepted.
+        let licensed = std::mem::take(&mut self.brace_value_ok);
+        self.brace_atom_licensed = licensed;
         let mut lhs = self.parse_prefix(no_comma)?;
         while let Some((op, l_bp, r_bp)) = infix_binding_power(&self.peek().tok) {
             if no_comma && op == InfixOp::Par {
@@ -2672,7 +2689,8 @@ impl<'a> Parser<'a> {
                 // The map spelling stays an expression everywhere: its first
                 // key is a STRING, which a record field name never is.
                 let is_map = matches!(self.peek().tok, Tok::Str(_));
-                if !is_map && !arg_list && !self.brace_value_ok {
+                let atom_licensed = std::mem::take(&mut self.brace_atom_licensed);
+                if !is_map && !arg_list && !atom_licensed {
                     return Err(self.error(
                         "a brace literal needs a constructor on its left, e.g. `R { x: 1.0 }`",
                     ));

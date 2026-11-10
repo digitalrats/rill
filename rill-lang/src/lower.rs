@@ -8754,7 +8754,21 @@ impl<'a> Lowerer<'a> {
         if self.env.constrained_sigs.contains_key(name) {
             return;
         }
-        if self.decls.contains_key(name) {
+        // A DECLARATION that carries no expression body (`data`, `newtype`,
+        // `type`, `typeclass`, `instance`, `foreign`, a bare signature) is not a
+        // runtime value, so it is NEVER a capture — even in complete mode,
+        // where a genuine value definition is captured as a shared self-cell for
+        // recursion. `decls` holds every declaration kind, so asking
+        // `contains_key` alone made `data R = R { x }` look like a definition
+        // named `R` and captured the constructor as a free variable: lowering
+        // that capture re-entered the constructor arm, which rebuilt the same
+        // lambda, which captured `R` again (measured: 82 levels of recursion,
+        // then a stack overflow).
+        let is_value_decl = self
+            .decls
+            .get(name)
+            .is_some_and(|d| !d.is_type_declaration());
+        if is_value_decl {
             if self.policy.allow_cycles {
                 out.push(name.to_string());
             }

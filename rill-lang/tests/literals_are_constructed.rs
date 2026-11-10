@@ -108,3 +108,23 @@ fn no_lifted_value_exists_without_its_constructor() {
         "`IS` is `Integer`'s constructor"
     );
 }
+
+#[test]
+fn a_bare_constructor_reference_does_not_recurse_at_lowering() {
+    // Measured defect found in review: inference correctly types `R` as
+    // `Double -> R`, but lowering captured `R` as a free variable of the
+    // synthetic constructor lambda (because `decls` holds EVERY declaration
+    // kind, so `data R = R { … }` looked like a definition named `R`), then
+    // re-entered the constructor arm to rebuild that same lambda. 82 levels,
+    // then a Rust stack overflow — in the default `Complete` mode, on a program
+    // GHC accepts.
+    assert_eq!(
+        run("data R = R { x: Double };\nh = R;\nmain = do { write (Just (show ((h 1.0).x))) stdout; return () };"),
+        "1.0"
+    );
+    // A nullary non-record constructor keeps working through the same path.
+    assert_eq!(
+        run("data U = U;\nmain = do { write (Just \"ok\") stdout; return () };"),
+        "ok"
+    );
+}
