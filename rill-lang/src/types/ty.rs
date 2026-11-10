@@ -849,6 +849,15 @@ impl NewtypeInfo {
         self.tyvars.len()
     }
 
+    /// The declared field type as a value type, with each parameter left at its
+    /// `Var(k)` placeholder — the shape a selector's type substitutes into.
+    pub fn field_type(&self, env: &TypeEnv) -> ValueTy {
+        let placeholders: Vec<ValueTy> = (0..self.arity())
+            .map(|i| ValueTy::Var((i + 1) as u32))
+            .collect();
+        substitute_tyvars(&self.target, &self.tyvars, &placeholders, env)
+    }
+
     /// The field's source spelling, used where a NAME-shaped answer is required
     /// (a pattern's fallback label). Not a resolved type: resolving one needs
     /// the whole [`TypeEnv`].
@@ -900,8 +909,71 @@ impl TypeEnv {
             .collect()
     }
 
-    /// The wrapper a newtype CONSTRUCTOR builds, if `name` is one.
+    /// The record type that DECLARES a field-selector name, and that field's
+    /// declared value type.
     ///
+    /// A selector is an ordinary function of its record (Haskell 2010 §4.2.1),
+    /// so `data P = { x :: Double }` introduces `x :: P -> Double`. This is the
+    /// ONE query that answers "which record does this name project", over BOTH
+    /// declaration forms — a `data` record (including the builtin shapes like
+    /// `Pair`) and a `newtype` record (`newtype Age = Age { unAge :: Int }`).
+    ///
+    /// The field type keeps the record's own parameters at their `Var(k)`
+    /// placeholder, which is exactly what a selector's signature needs: the
+    /// caller substitutes its concrete arguments through
+    /// [`super::infer::substitute_field_params`].
+    ///
+    /// `None` when no declared record has that field. A name declared by TWO
+    /// records is an error GHC reports at the declaration (measured: 9.10.3
+    /// says `Multiple declarations of 'x'`), so it is not silently resolved
+    /// here — see [`Self::field_is_ambiguous`].
+    pub fn record_of_field(&self, field: &str) -> Option<(String, usize, ValueTy)> {
+        // `data` records first: a declared type's fields are positional, and the
+        // index is what the projection instruction reads.
+        for (name, info) in &self.data_types {
+            for ctor in info.constructors() {
+                if let Some(idx) = ctor
+                    .fields
+                    .iter()
+                    .position(|f| f.name.as_deref() == Some(field))
+                {
+                    return Some((name.clone(), idx, ctor.fields[idx].ty.clone()));
+                }
+            }
+        }
+        // A record-style newtype has exactly one field, so its index is 0.
+        for (name, info) in &self.newtypes {
+            if info.field.as_deref() == Some(field) {
+                return Some((name.clone(), 0, info.field_type(self)));
+            }
+        }
+        None
+    }
+
+    /// Whether MORE THAN ONE declared record uses `field` as a selector name.
+    ///
+    /// GHC 9.10.3 rejects the declaration itself (`Multiple declarations of
+    /// 'x'`), so a program cannot reach this state through the standard; the
+    /// query exists so the selector path can refuse to guess rather than pick
+    /// one of them.
+    pub fn field_is_ambiguous(&self, field: &str) -> bool {
+        let mut hits = 0usize;
+        for info in self.data_types.values() {
+            hits += info
+                .constructors()
+                .iter()
+                .filter(|c| c.fields.iter().any(|f| f.name.as_deref() == Some(field)))
+                .count();
+        }
+        hits += self
+            .newtypes
+            .values()
+            .filter(|i| i.field.as_deref() == Some(field))
+            .count();
+        hits > 1
+    }
+
+    /// The wrapper a newtype CONSTRUCTOR builds, if `name` is one.
     /// A `data` constructor is found by scanning `data_types`; a newtype's
     /// constructor is its own name (`newtype N a = MkN a`), so this is the one
     /// query every constructor resolver asks instead of assuming the

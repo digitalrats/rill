@@ -7734,10 +7734,52 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     if let Some(vty) = ctx.type_var_bindings.get(name) {
         return Ok(ArrowTy::value_channel(vty.clone()));
     }
+    // A RECORD FIELD SELECTOR is an ordinary function of its record (Haskell
+    // 2010 §4.2.1): `data P = { x :: Double }` introduces `x :: P -> Double`,
+    // and `newtype Age = Age { unAge :: Int }` does the same. The record's own
+    // parameters stay as fresh variables, so one selector serves every
+    // instantiation (`data Box a = { unBox :: a }` gives `unBox :: Box t -> t`).
+    if let Some(selector) = field_selector_scheme(ctx, name) {
+        return Ok(selector);
+    }
     Err(CompileError::Type {
         msg: format!("unknown identifier `{name}`"),
         span,
     })
+}
+
+/// The type of a record field SELECTOR used as a value, or `None` when `name` is
+/// not a declared field of exactly one record.
+///
+/// `data P = { x :: Double }` yields `P -> Double`. A parameterised record
+/// (`data Box a = { unBox :: a }`) yields `Box t -> t` with `t` fresh, and its
+/// field type's `Var(k)` placeholders are substituted with those fresh
+/// variables — the same substitution a projection performs, so the selector and
+/// `p.unBox` cannot disagree.
+///
+/// A name used by MORE THAN ONE record is not resolved: GHC 9.10.3 rejects the
+/// declaration itself (`Multiple declarations of 'x'`), so guessing here would
+/// hide a declaration error rather than express the standard.
+fn field_selector_scheme(ctx: &mut Ctx, name: &str) -> Option<ArrowTy> {
+    if ctx.env.field_is_ambiguous(name) {
+        return None;
+    }
+    let (record, _idx, field_ty) = ctx.env.record_of_field(name)?;
+    let arity = ctx.env.type_ctor_arity(&record).unwrap_or(0);
+    // The record's type arguments: fresh variables, ONE per parameter, so the
+    // result type and the argument type share them.
+    let args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
+    let arg_ty = if ctx.env.newtypes.contains_key(&record) {
+        ValueTy::Newtype(Symbol::intern(&record), args.clone())
+    } else {
+        ValueTy::Con(Symbol::intern(&record), args.clone())
+    };
+    let result_ty = if args.is_empty() {
+        field_ty
+    } else {
+        super::infer::substitute_field_params(&field_ty, &args)
+    };
+    Some(ArrowTy::value_channel(ValueTy::thunk(arg_ty, result_ty)))
 }
 
 /// Resolve the definition a func value dispatches to.

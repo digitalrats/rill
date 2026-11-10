@@ -2156,6 +2156,23 @@ impl<'a> Lowerer<'a> {
                         .unwrap_or(ValueTy::Double);
                     return Ok((dst, ret_ty));
                 }
+                // A lambda-bound record parameter has NO resolved record type
+                // yet (`Var`), so the field NAME is the only identification
+                // available — and it is enough: a selector is precisely the
+                // function that projects a named field. The selector inserted as
+                // `\r -> r.x` therefore reaches this arm with an unresolved
+                // record, where the projection must still resolve.
+                if matches!(&rec_vty, ValueTy::Var(_)) {
+                    if let Some((_rec, idx, fty)) = self.env.record_of_field(field) {
+                        let dst = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueProject {
+                            dst,
+                            slot: rec_reg,
+                            field: idx,
+                        });
+                        return Ok((dst, fty));
+                    }
+                }
                 let rec_name = match &rec_vty {
                     // Every constructor application is the one `Con` shape: a
                     // builtin record (`Pair a b`) names its type the same way a
@@ -2658,6 +2675,47 @@ impl<'a> Lowerer<'a> {
                         }
                     },
                 };
+                // A RECORD FIELD SELECTOR applied to its argument is a
+                // PROJECTION: `x p` is `p.x`, exactly as the field access is.
+                // Lowering it directly (rather than building a λ and relying on
+                // β-reduction) keeps the argument's static type intact, so a
+                // field of a parameterised record resolves through the ordinary
+                // projection path.
+                if call_args.len() == 1
+                    && !self.decls.contains_key(&name)
+                    && !self.env.newtypes.contains_key(&name)
+                    && !self.env.data_types.contains_key(&name)
+                    && !self.env.field_is_ambiguous(&name)
+                {
+                    if let Some((_rec, idx, fty)) = self.env.record_of_field(&name) {
+                        let (arg_reg, arg_vty) = self.lower_value(&call_args[0])?;
+                        let dst = self.fresh_value_reg();
+                        // A record-style NEWTYPE has one field and no slot:
+                        // projecting it is an UNWRAP, exactly as `a.unAge` is.
+                        // A `data` record projects by field INDEX.
+                        let is_newtype = self.env.newtypes.contains_key(&_rec)
+                            || matches!(&arg_vty, ValueTy::Newtype(..));
+                        if is_newtype {
+                            self.emit_value(ValueInstr::ValueUnwrap { dst, src: arg_reg });
+                        } else {
+                            self.emit_value(ValueInstr::ValueProject {
+                                dst,
+                                slot: arg_reg,
+                                field: idx,
+                            });
+                        }
+                        let ret_ty = match &arg_vty {
+                            ValueTy::Con(_, args) if !args.is_empty() => {
+                                crate::types::infer::substitute_field_params(&fty, args)
+                            }
+                            ValueTy::Newtype(_, args) if !args.is_empty() => {
+                                crate::types::infer::substitute_field_params(&fty, args)
+                            }
+                            _ => fty,
+                        };
+                        return Ok((dst, ret_ty));
+                    }
+                }
                 // A METHOD is applied to its DECLARED arguments, and a SURPLUS
                 // applies to the RESULT: `(unwrap k) 3.0` is `(unwrap k)` then
                 // `3.0`. Haskell 2010 §4.3.3's `f a b` = `(f a) b` says exactly
@@ -8183,6 +8241,69 @@ impl<'a> Lowerer<'a> {
                 };
             }
             return self.lower_value(&lam);
+        }
+        // A RECORD FIELD SELECTOR used as a value is the same λ a projection
+        // would be: `x` is `\r -> r.x`. The lambda's PARAMETER type comes from
+        // the declared record (never from the shape), so a `newtype` record
+        // selector unwraps and a `data` one projects — the projection arm then
+        // sees a concrete record type in both cases.
+        //
+        // Only reached when no local, no definition and no builtin owns the
+        // name, so an ordinary binding still shadows it.
+        if !self.decls.contains_key(name)
+            && !self.env.newtypes.contains_key(name)
+            && !self.env.data_types.contains_key(name)
+            && !self.env.field_is_ambiguous(name)
+        {
+            if let Some((rec_name, _idx, _fty)) = self.env.record_of_field(name) {
+                let arity = self.env.type_ctor_arity(&rec_name).unwrap_or(0);
+                let arg: ValueTy = if arity == 0 {
+                    if self.env.newtypes.contains_key(&rec_name) {
+                        ValueTy::Newtype(Symbol::intern(&rec_name), vec![])
+                    } else {
+                        ValueTy::Con(Symbol::intern(&rec_name), vec![])
+                    }
+                } else {
+                    // The record's parameters are not fixed by the selector
+                    // alone, so a fresh variable stands for each: `unBox` has
+                    // type `Box t -> t` for every `t`.
+                    let args: Vec<ValueTy> = (0..arity)
+                        .map(|_| {
+                            let v = self.next_tyvar;
+                            self.next_tyvar += 1;
+                            ValueTy::Var(v)
+                        })
+                        .collect();
+                    if self.env.newtypes.contains_key(&rec_name) {
+                        ValueTy::Newtype(Symbol::intern(&rec_name), args)
+                    } else {
+                        ValueTy::Con(Symbol::intern(&rec_name), args)
+                    }
+                };
+                let param = format!("$selector_{name}_arg");
+                let lam = Expr::Lambda {
+                    params: vec![Param {
+                        name: param.clone(),
+                        span,
+                        bang: false,
+                    }],
+                    body: Box::new(Expr::FieldProject {
+                        record: Box::new(Expr::Ref(param, span)),
+                        field: name.to_string(),
+                        span,
+                    }),
+                    span,
+                };
+                // Thread the record type as the lambda's parameter type so the
+                // body's projection resolves against a CONCRETE record.
+                let ret = {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                };
+                let sig = ValueTy::thunk(arg, ret);
+                return self.lower_value_expected(&lam, Some(&sig));
+            }
         }
         let decl = self
             .decls
