@@ -26,9 +26,25 @@ fn an_opaque_type_name_is_not_a_value() {
 }
 
 #[test]
-fn a_constructor_sharing_the_type_name_is_not_reported_as_a_type_name() {
-    let e = err("data R = R { x: Double };\nz = R;\nmain = 1.0;");
-    assert!(!e.contains("is a data type"), "got: {e}");
+fn a_constructor_sharing_the_type_name_is_a_function_of_its_payload() {
+    // MEASURED, not asserted by absence: `R` must have the constructor's TYPE.
+    // Returning the bare `Con("R")` instead made the value's type indistinguishable
+    // from the type itself, so a projection on it recursed (see
+    // `a_bare_constructor_is_a_function_not_the_type_itself`). Asserting only
+    // "no `is a data type` message" could not tell that apart from an unrelated
+    // error, or from `""`, so it now states the type the reference must have.
+    let e = err("data R = R { x: Double };\nz :: Double -> R;\nz = R;\nmain = 1.0;");
+    assert!(
+        e.is_empty(),
+        "`R` is `Double -> R` (GHC: `:t R`), so the signature must be accepted, got: {e}"
+    );
+    // and the NEGATIVE half: the type itself is not that function type
+    let e2 = err("data R = R { x: Double };\nz :: R;\nz = R;\nmain = 1.0;");
+    assert!(
+        !e2.is_empty(),
+        "`R` is a function, not an `R`, so this must be rejected (GHC: \
+         `Couldn't match expected type 'R' with actual type 'Double -> R'`)"
+    );
 }
 
 /// Compile and RUN `src`, returning stdout, with the real FFI registry.
@@ -49,12 +65,19 @@ fn run(src: &str) -> String {
 
 #[test]
 fn a_constructor_name_is_not_reported_as_a_bare_type() {
-    // GHC: `data R = R { x :: Double }`; `:t R` → `Double -> R`. The name is
-    // the CONSTRUCTOR's, so it is a value — never "a data type, not a value".
-    let e = err("data R = R { x: Double };\nz = R;\nmain = 1.0;");
+    // Distinct from the test above: that one pins the TYPE `R` gets, this one
+    // pins that the DIAGNOSTIC for a same-named constructor is absent. A type
+    // name whose constructor differs must say so (`MkR`), while the same-name
+    // case must never produce that message.
+    let same = err("data R = R { x: Double };\nz = R;\nmain = 1.0;");
     assert!(
-        e.is_empty() || !e.contains("is a data type"),
-        "the constructor name must not be reported as a bare type, got: {e}"
+        !same.contains("illegal term-level use") && !same.contains("is a data type"),
+        "the constructor name is a VALUE, got: {same}"
+    );
+    let differs = err("data R = MkR { x: Double };\nz = R;\nmain = 1.0;");
+    assert!(
+        differs.contains("illegal term-level use"),
+        "a type name whose constructor differs IS the type in term position, got: {differs}"
     );
 }
 
