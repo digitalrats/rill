@@ -7493,7 +7493,15 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                         span,
                     });
                 }
-                return Ok(ArrowTy::value_channel(ValueTy::Con(name.into(), vec![])));
+                // The name IS the constructor (`data R = R { x }`), so it is an
+                // ordinary curried function of its payload — GHC 9.10.3: `:t R`
+                // is `Double -> R`. Returning the bare `Con(R)` made `z = R`
+                // type-check as the TYPE and then recurse without bound when the
+                // value was forced (measured: stack overflow on `main = z`),
+                // because the reference resolved back to itself.
+                let (params, ret) = sum_ctor_scheme(ctx, name, name);
+                let what = format!("constructor `{name}`");
+                return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
             }
             DataInfo::Data(ctors) if ctors.is_empty() => {
                 return Err(CompileError::Type {

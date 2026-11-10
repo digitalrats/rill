@@ -30,3 +30,51 @@ fn a_constructor_sharing_the_type_name_is_not_reported_as_a_type_name() {
     let e = err("data R = R { x: Double };\nz = R;\nmain = 1.0;");
     assert!(!e.contains("is a data type"), "got: {e}");
 }
+
+/// Compile and RUN `src`, returning stdout, with the real FFI registry.
+fn run(src: &str) -> String {
+    use rill_lang::ffi::ForeignRegistry;
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    prog.run()
+        .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
+    prog.stdout().concat()
+}
+
+#[test]
+fn a_constructor_name_is_not_reported_as_a_bare_type() {
+    // GHC: `data R = R { x :: Double }`; `:t R` → `Double -> R`. The name is
+    // the CONSTRUCTOR's, so it is a value — never "a data type, not a value".
+    let e = err("data R = R { x: Double };\nz = R;\nmain = 1.0;");
+    assert!(
+        e.is_empty() || !e.contains("is a data type"),
+        "the constructor name must not be reported as a bare type, got: {e}"
+    );
+}
+
+#[test]
+fn a_bare_constructor_is_a_function_not_the_type_itself() {
+    // `z = R` used to type as `R` and then recurse without bound when forced
+    // (measured: stack overflow). `R` is `Double -> R`, so projecting a field
+    // from it is a TYPE ERROR in GHC too, and the program must not hang.
+    let e = err("data R = R { x: Double };\nz = R;\nmain = do { write (Just (show (z.x))) stdout; return () };");
+    assert!(
+        e.contains("field projection requires a record value"),
+        "`R` must type as the function `Double -> R`, so a projection on it is an \
+         error rather than a loop, got: {e}"
+    );
+}
+
+#[test]
+fn a_constructor_applied_to_its_payload_is_a_value() {
+    assert_eq!(
+        run("data R = R { x: Double };\nz = R 1.0;\nmain = do { write (Just (show (z.x))) stdout; return () };"),
+        "1.0"
+    );
+}
