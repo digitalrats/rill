@@ -3657,7 +3657,12 @@ pub fn infer_program_with_entry(
     let mut env = TypeEnv::with_builtins_mode(program.mode);
     // Typeclass/instance declarations are registered by `register_decls` (the
     // same path the category prelude uses).
-    env.register_decls(&program.decls)?;
+    // The USER's declarations are registered AFTER the Prelude is typed: a user
+    // name that collides with a Prelude one makes the name ambiguous for the
+    // PROGRAM, but the Prelude's own bodies must type against the Prelude's own
+    // declarations, not against a name the user happens to reuse (GHC: a module
+    // sees its imports plus itself, never a later module's names).
+    //
     // The USER's own definitions, captured BEFORE the Prelude merge below. This
     // is the list Strict mode's recursion check inspects: the Prelude is
     // trusted library code, so a recursive prelude decl such as `from` must not
@@ -3708,6 +3713,11 @@ pub fn infer_program_with_entry(
     } else {
         None
     };
+    // The user's own declarations join the registry now, AFTER the Prelude was
+    // typed. A name the Prelude already declares gains a SECOND binding here,
+    // which is exactly the ambiguity the resolver reports at the use.
+    env.begin_module();
+    env.register_decls(&program.decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the
     // ambiguity when the name is used (rule 2).

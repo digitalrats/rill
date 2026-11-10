@@ -5320,15 +5320,36 @@ impl TypeEnv {
         use crate::ast::TypeExpr;
         match te {
             TypeExpr::TName(n) => {
-                if tyvars.iter().any(|v| v == n) || self.is_known_type_name(n) {
+                // A name that TWO modules declare is not "known" — GHC reports
+                // `Ambiguous occurrence` at the use, which is exactly here.
+                if tyvars.iter().any(|v| v == n) {
+                    return Ok(());
+                }
+                if self.type_is_ambiguous(n) {
+                    return Err(CompileError::Type {
+                        msg: format!("Ambiguous occurrence `{n}`"),
+                        span,
+                    });
+                }
+                if self.is_known_type_name(n) {
                     Ok(())
                 } else {
                     Err(unknown_type_error(n, span))
                 }
             }
             TypeExpr::TApp(head, args) => {
-                if !tyvars.iter().any(|v| v == head) && !self.is_known_type_name(head) {
-                    return Err(unknown_type_error(head, span));
+                // A colliding head is ambiguous, exactly like a bare name:
+                // GHC reports `Ambiguous occurrence` for `Ratio Double` too.
+                if !tyvars.iter().any(|v| v == head) {
+                    if self.type_is_ambiguous(head) {
+                        return Err(CompileError::Type {
+                            msg: format!("Ambiguous occurrence `{head}`"),
+                            span,
+                        });
+                    }
+                    if !self.is_known_type_name(head) {
+                        return Err(unknown_type_error(head, span));
+                    }
                 }
                 // A synonym HEAD names its target, so the SHAPE tests below
                 // (`FixedBuffer elem`) must see the expansion: `type FB =

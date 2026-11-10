@@ -148,3 +148,50 @@ fn a_prelude_name_surviving_a_user_declaration_is_still_visible() {
         "the Prelude's `Ratio` and the user's must BOTH be registered"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 4: a cross-module collision is ambiguous at its USE.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_user_type_colliding_with_a_prelude_type_is_ambiguous() {
+    // GHC 9.10.3 accepts the declaration and reports the USE.
+    let e = err("data Ratio a = R a;\nf :: Ratio Double -> Double;\nf x = 1.0;\nmain = 1.0;");
+    assert!(
+        e.contains("Ambiguous"),
+        "expected `Ambiguous occurrence` at the type's use, got: {e:?}"
+    );
+}
+
+#[test]
+fn a_colliding_newtype_does_not_merge_with_the_old_data_shape() {
+    // Measured before this work: a `newtype ST` left the Prelude's `data ST`
+    // entry behind, so the name answered from a shape its declaration no longer
+    // had — the program then failed INSIDE the Prelude's `Monad (ST s)` with an
+    // error whose span pointed at prelude text.
+    //
+    // GHC accepts the DECLARATION (measured) and reports the use, so the USE is
+    // what this pins: a signature that mentions `ST` must say ambiguous.
+    let decl = "newtype ST s a = ST (STState -> Pair STState a);\n";
+    assert!(
+        err(decl).is_empty(),
+        "declaring a colliding newtype is legal on its own (GHC accepts it)"
+    );
+    let e = err(&format!(
+        "{decl}f :: ST Double Double -> Double;\nf x = 1.0;\nmain = 1.0;"
+    ));
+    assert!(
+        e.contains("Ambiguous"),
+        "using a colliding newtype must be ambiguous, not resolved through the \
+         stale `data` shape. Got: {e:?}"
+    );
+}
+
+#[test]
+fn an_unused_colliding_declaration_is_legal() {
+    let e = err("data Ratio a = R a;");
+    assert!(
+        e.is_empty(),
+        "declaring a colliding name is legal; got: {e:?}"
+    );
+}
