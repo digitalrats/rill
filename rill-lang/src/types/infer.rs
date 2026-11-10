@@ -3494,83 +3494,6 @@ pub fn infer_program_with(program: &Program, mode: Mode) -> Result<TypedProgram,
     infer_program_with_entry(program, mode)
 }
 
-/// The single Prelude-vs-user SHADOWING rule, applied identically in both
-/// phases of the pipeline.
-///
-/// A Prelude definition supplies a name only while the program does not: a
-/// user definition of the same name SHADOWS it, and the Prelude definition is
-/// dropped entirely. The returned list is therefore the exact merged top-level
-/// definition list both inference and lowering must consume — Prelude decls
-/// first, then the user's.
-///
-/// Dropping rather than relying on "last one wins" is what makes the rule
-/// explicit at both call sites. Before this rule existed, inference filtered
-/// user decls OUT by Prelude name (so the name was typed with the Prelude's
-/// scheme) while lowering's `name -> Decl` map overwrote last-wins (so the
-/// name RAN the user's body): a user decl shadowing a Prelude value definition
-/// was silently typed with the Prelude's arity and then failed to unify, or
-/// worse, ran a body of the wrong shape.
-///
-/// Definitions that cannot own a value name (data/typeclass/instance/foreign
-/// declarations) never shadow anything: only [`Decl::Eval`] decls enter the
-/// name space here, so a Prelude `data`/`instance` is always kept.
-///
-/// **Strict mode also drops recursive Prelude definitions.** Strict's contract
-/// is an acyclic call graph, so it cannot execute one, and this compiler
-/// rejects that at the name level: a Strict program that calls a recursive
-/// Prelude helper must get a compile error, not an unbounded lowering
-/// recursion. Keeping the definition out of the merged list makes every
-/// reference to it a plain "unknown identifier", which is total (a call, a
-/// bare reference, a first-class passing all fail the same way). Complete mode
-/// keeps them — recursion is its normal evaluation strategy.
-///
-/// # User-visible consequence: recursive Prelude helpers are not exposed in
-/// Strict mode
-///
-/// A `{-# MODE strict #-}` program does NOT see the Prelude's recursive
-/// helpers — today `from`, and any recursive helper the Prelude gains later
-/// (the planned `take`). Referencing one is a compile error:
-///
-/// ```text
-/// type error: unknown identifier `from`
-/// ```
-///
-/// This is deliberate, not an oversight. Exposing one to a Strict program makes
-/// LOWERING recurse without bound and overflow the compiler's stack: Strict mode
-/// has no runtime recursion to break the dispatch cycle, so the definition is
-/// withheld rather than half-supported. The rule is total — a call, a bare
-/// reference, and passing the name as a first-class value all report the same
-/// unknown-identifier error.
-///
-/// `{-# MODE complete #-}` — the default for [`compile`](crate::compile) —
-/// keeps recursive Prelude helpers and is the mode to use for them.
-pub(crate) fn merge_prelude_decls(
-    prelude_decls: &[crate::ast::Decl],
-    user_decls: &[crate::ast::Decl],
-    _mode: Mode,
-) -> Vec<crate::ast::Decl> {
-    // ONE rule, and it is the general shadowing rule rather than a Prelude
-    // special case: a LATER declaration of the same name displaces an earlier
-    // one. The Prelude is simply the set of declarations that come first, so a
-    // user definition of `from` (or any other name) wins.
-    //
-    // There is deliberately no "unavailable" set here any more. A Strict program
-    // never RECEIVES a recursive Prelude definition in the first place
-    // (`TypeEnv::with_builtins_mode` withholds [`LAZY_PRELUDE`]), so there is
-    // nothing to filter out — and `Mode::Strict` keeps its real meaning:
-    // recursion is banned for the whole program, not just for user code.
-    let user_names: HashSet<&str> = user_decls
-        .iter()
-        .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
-        .map(|d| d.name())
-        .collect();
-    prelude_decls
-        .iter()
-        .filter(|d| !user_names.contains(d.name()))
-        .cloned()
-        .collect()
-}
-
 /// Names of definitions that take part in a static call cycle, direct or
 /// mutual (`from n = cons n (from (n + 1.0))` → `{from}`).
 ///
@@ -3736,10 +3659,9 @@ pub fn infer_program_with_entry(
     // same path the category prelude uses).
     env.register_decls(&program.decls)?;
     // The USER's own definitions, captured BEFORE the Prelude merge below. This
-    // is the list Strict mode's recursion check inspects (the Prelude is
-    // trusted library code — a recursive prelude decl such as `from` must not
-    // make every Strict-mode program fail) and the shadowing set
-    // [`merge_prelude_decls`] consults.
+    // is the list Strict mode's recursion check inspects: the Prelude is
+    // trusted library code, so a recursive prelude decl such as `from` must not
+    // make every Strict-mode program fail.
     let user_decls: Vec<crate::ast::Decl> = program.decls.clone();
     // The Prelude's VALUE definitions (`&&`, `||`, `gcd`, `++`, the array
     // accessors, … — 36 in Strict mode, 37 in Complete) are typed HERE, in their
@@ -3750,12 +3672,15 @@ pub fn infer_program_with_entry(
     // Prelude's bodies project.
     //
     // The Prelude is typed as a WHOLE. One of its decls may call another (`from`
-    // is recursive, `gcd` calls `mod`), and a user shadowing one name must not
-    // make a sibling's body untypeable. Only the SURVIVING definitions
-    // ([`merge_prelude_decls`]) are merged into the program and exposed as
-    // schemes; the rest are typed for the Prelude's own sake and discarded.
-    let prelude_decls: Vec<crate::ast::Decl> =
-        merge_prelude_decls(&env.prelude_decls, &user_decls, mode);
+    // is recursive, `gcd` calls `mod`), so it is one module and every one of its
+    // schemes is exposed; a user declaration of the same name coexists with it
+    // and the ambiguity is reported at the use.
+    // The Prelude is a MODULE, not a special case: every one of its declarations
+    // is kept. GHC 9.10.3 leaves a user declaration that collides with an
+    // implicit import alone and reports `Ambiguous occurrence` at the USE, so
+    // filtering the Prelude's copy here would implement a rule the standard does
+    // not have — and would make the collision unreportable.
+    let prelude_decls: Vec<crate::ast::Decl> = env.prelude_decls.clone();
     // One module out: the Prelude is exactly a module whose declarations come
     // from the compiler rather than the source file. It gets `Ctx::for_module`
     // like any other, which is what keeps the fresh-vs-accumulated split in ONE
@@ -3783,17 +3708,11 @@ pub fn infer_program_with_entry(
     } else {
         None
     };
-    // The Prelude contributes only the SURVIVING declarations — the shadowed
-    // subset is typed for its own sake above but must not be handed to the user.
-    let surviving: HashSet<&str> = prelude_decls.iter().map(|d| d.name()).collect();
-    let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> = prelude_out
-        .map(|out| {
-            out.schemes
-                .into_iter()
-                .filter(|(name, _, _)| surviving.contains(name.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
+    // EVERY Prelude scheme is exposed. A user declaration of the same name does
+    // not displace it: both bindings exist, and the resolver reports the
+    // ambiguity when the name is used (rule 2).
+    let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> =
+        prelude_out.map(|out| out.schemes).unwrap_or_default();
     // Synonyms, newtypes, classes, instances and foreign signatures come from
     // `register_decls` above. DATA declarations are a separate phase: their
     // field types resolve through the alias/newtype registry, and the Prelude was
@@ -3842,9 +3761,9 @@ pub fn infer_program_with_entry(
     // and are seeded here; the list is empty today (see the note on the removed
     // Buffer-arrow combinators).
     //
-    // `prelude_decls` is already the SHADOWED list (see `merge_prelude_decls`):
-    // a Prelude decl whose name a user decl owns is absent, so seeding it cannot
-    // hand the user's name the Prelude's scheme.
+    // Every Prelude scheme is seeded. A user declaration of one of these names
+    // keeps its own binding too; the two coexist, and the ambiguity is reported
+    // when the name is used.
     let mut ctx = Ctx::for_module(env, mode, &prelude_schemes, 0);
     // §4.5.1: run the module's declaration groups in DEPENDENCY order, then
     // close the module — discharge the constraints unification left, default the

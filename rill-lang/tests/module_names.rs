@@ -118,3 +118,33 @@ fn a_type_and_a_value_may_share_a_name() {
 fn distinct_names_are_unaffected() {
     assert!(err("data A = { x: Double };\ndata B = { y: Double };\nmain = 1.0;").is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Task 3: the Prelude is a module, not a special case.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_declaration_colliding_with_the_prelude_is_legal_on_its_own() {
+    // GHC accepts the DECLARATION and reports the USE (rule 2).
+    let e = err("data Maybe a = Nope | Yep a;");
+    assert!(
+        e.is_empty(),
+        "declaring a colliding name is legal; got: {e:?}"
+    );
+}
+
+#[test]
+fn a_prelude_name_surviving_a_user_declaration_is_still_visible() {
+    // merge_prelude_decls used to DROP the Prelude decl when a user name
+    // matched it. GHC keeps both; both must be registered.
+    //
+    // `Ratio` is a real PRELUDE declaration (`data Ratio a = { num, den }`),
+    // unlike `Maybe`, which is a seeded builtin shape and not a module
+    // declaration at all.
+    let env = env_of("data Ratio a = R a;");
+    assert_eq!(
+        env.binding_count("Ratio"),
+        2,
+        "the Prelude's `Ratio` and the user's must BOTH be registered"
+    );
+}
