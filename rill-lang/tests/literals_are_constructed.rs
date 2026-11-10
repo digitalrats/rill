@@ -78,3 +78,33 @@ fn a_constructor_applied_to_its_payload_is_a_value() {
         "1.0"
     );
 }
+
+#[test]
+fn no_lifted_value_exists_without_its_constructor() {
+    // The two forms this plan closed. GHC 9.10.3 rejects both.
+    for (name, src) in [
+        (
+            "brace without ctor",
+            "data R = R { x: Double };\nz = { x: 1.0 };\nmain = 1.0;",
+        ),
+        (
+            "bare type name",
+            "data R = MkR { x: Double };\nz = R;\nmain = 1.0;",
+        ),
+    ] {
+        assert!(!err(src).is_empty(), "{name} must be rejected");
+    }
+    // The positive side: the one type already built the GHC way stays that way,
+    // and its constructor is the model the `Int`/`Double` work must copy (OD-64).
+    let env = rill_lang::types::ty::TypeEnv::with_builtins_mode(rill_lang::mode::Mode::Complete);
+    assert_eq!(
+        env.vty_of_name("Integer"),
+        Some(rill_lang::types::ty::ValueTy::Con("Integer".into(), vec![])),
+        "`Integer` is a declared data type"
+    );
+    assert_eq!(
+        env.type_of_ctor("IS"),
+        Some("Integer".to_string()),
+        "`IS` is `Integer`'s constructor"
+    );
+}
