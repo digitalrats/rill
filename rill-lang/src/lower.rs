@@ -4910,6 +4910,26 @@ impl<'a> Lowerer<'a> {
                         .cloned()
                         .or_else(|| self.literal_instance(inner.span()))
                         .unwrap_or(ValueTy::Con("Integer".into(), vec![]));
+                    // A FIXED `Int` target is `I# (-n)` — the same constructor a
+                    // positive literal gets, with the sign folded into the
+                    // payload (GHC: `-7 :: Int` is `I# -7#`, not an `Integer`
+                    // converted). Routing the negative through `IS` +
+                    // `ValueFromInteger` left ONE path where a lifted `Int` value
+                    // had no `I#`, which is the defect this change removes.
+                    if matches!(&target, ValueTy::Int) {
+                        let payload = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueConstInt {
+                            dst: payload,
+                            value: literal_to_i64(&-v),
+                        });
+                        let dst = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueConstructData {
+                            dst,
+                            src: payload,
+                            ty: crate::ir::ValueTyTag::Int,
+                        });
+                        return Ok((dst, target));
+                    }
                     // A negated literal is `fromInteger (IS <negated>)` too: the
                     // argument is a constructor application, never a raw literal.
                     let exact = self.emit_integer_constructor(&-v);

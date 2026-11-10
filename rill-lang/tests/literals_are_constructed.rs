@@ -196,3 +196,20 @@ fn a_fixed_double_literal_is_built_by_d_hash() {
         "a fixed `Double` literal must be built by `D#`; got:\n{joined}"
     );
 }
+
+#[test]
+fn a_negative_fixed_int_literal_is_also_built_by_i_hash() {
+    // GHC 9.10.3: `-7 :: Int` is `I# -7#` — the sign is folded into the payload,
+    // not an `Integer` converted afterwards. This path was the last one where a
+    // lifted `Int` value existed with no constructor.
+    let got = ir_instrs("main = (-7 :: Int);");
+    let joined = got.join("\n");
+    assert!(
+        got.iter().any(|i| i.contains("ValueConstructData")),
+        "a negated `Int` literal must be built by `I#`; got:\n{joined}"
+    );
+    assert!(
+        !got.iter().any(|i| i.contains("ValueFromInteger")),
+        "the sign folds into the payload, so there is no conversion; got:\n{joined}"
+    );
+}
