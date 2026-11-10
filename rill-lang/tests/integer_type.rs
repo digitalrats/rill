@@ -615,27 +615,27 @@ fn a_user_record_field_literal_takes_the_declared_field_type_in_both_modes() {
     // rows. Every expected value was measured with GHC 9.10.3
     // (`Data.Map.insert`/`member` on a `deriving (Eq, Ord)` newtype).
     assert_both_modes(
-        "newtype Hz = Double;\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 9.223372036854776e18) m))) stdout; return () };",
+        "newtype Hz = Hz Double;\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 9.223372036854776e18) m))) stdout; return () };",
         "True",
         "True",
     );
     // The sign-flipped twin: the truncation WOULD match this key, so `False`
     // here is the falsifiable direction (the defect printed `True`).
     assert_both_modes(
-        "newtype Hz = Double;\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz (-9.223372036854776e18)) m))) stdout; return () };",
+        "newtype Hz = Hz Double;\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz (-9.223372036854776e18)) m))) stdout; return () };",
         "False",
         "False",
     );
     // The 30-digit literal through the same target: the correct
     // `1.2345678901234568e29` matches.
     assert_both_modes(
-        "newtype Hz = Double;\nm = insert (Hz 123456789012345678901234567890) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 1.2345678901234568e29) m))) stdout; return () };",
+        "newtype Hz = Hz Double;\nm = insert (Hz 123456789012345678901234567890) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 1.2345678901234568e29) m))) stdout; return () };",
         "True",
         "True",
     );
     // Control: an in-range literal is unchanged.
     assert_both_modes(
-        "newtype Hz = Double;\nm = insert (Hz 2) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 2.0) m))) stdout; return () };",
+        "newtype Hz = Hz Double;\nm = insert (Hz 2) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 2.0) m))) stdout; return () };",
         "True",
         "True",
     );

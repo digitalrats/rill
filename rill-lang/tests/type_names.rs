@@ -225,7 +225,7 @@ fn a_declared_data_type_is_accepted() {
     // The same for the other declaration forms: `newtype`, `type` synonym, and
     // an abstract type.
     let env = env_of(
-        "newtype Hz = Double; type Angles = Double; type HzAlias = Hz; data Opaque; \
+        "newtype Hz = Hz Double; type Angles = Double; type HzAlias = Hz; data Opaque; \
          data Box a = { unBox: a };",
     );
     assert_eq!(env.type_entry("Hz"), Some(TypeEntry::Newtype));

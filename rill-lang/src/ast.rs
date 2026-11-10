@@ -829,12 +829,25 @@ pub enum Decl {
         /// Span.
         span: Span,
     },
-    /// `newtype Name = T` — distinct wrapper.
+    /// `newtype Name tv… = Ctor T` — distinct wrapper (Haskell 2010 §4.2.3).
+    ///
+    /// A newtype declares ONE constructor with EXACTLY ONE field (GHC-23517
+    /// rejects a two-field constructor), and the declaration may bind type
+    /// parameters (`newtype Box a = Box a`). The payload is a full type
+    /// expression, so `Fn (Double -> Double)` and `P a b = MkP (Pair a b)` are
+    /// spellable.
     Newtype {
         /// Wrapper name.
         name: String,
-        /// Inner type name.
-        target: TypeName,
+        /// Type parameters (e.g. `a` in `newtype Box a`).
+        tyvars: Vec<String>,
+        /// Constructor name (`Box` in `newtype Box a = Box a`).
+        ctor: String,
+        /// The constructor's single field type.
+        target: TypeExpr,
+        /// The field's name for a record declaration
+        /// (`newtype Age = Age { unAge :: Int }`), `None` for a positional one.
+        field: Option<String>,
         /// Span.
         span: Span,
     },

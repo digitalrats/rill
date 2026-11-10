@@ -30,7 +30,7 @@ fn run(src: &str) -> String {
 #[test]
 fn a_newtype_constructor_matches_in_a_case() {
     assert_eq!(
-        run("newtype Hz = Double;\n\
+        run("newtype Hz = Hz Double;\n\
              f :: Hz -> Double;\n\
              f w = case w of { Hz q -> q };\n\
              main = do { write (Just (show (f (Hz 2.0)))) stdout; return () };"),
@@ -43,7 +43,7 @@ fn a_newtype_constructor_matches_in_a_case() {
 #[test]
 fn a_newtype_constructor_matches_in_a_function_equation() {
     assert_eq!(
-        run("newtype Hz = Double;\n\
+        run("newtype Hz = Hz Double;\n\
              f (Hz q) = q;\n\
              main = do { write (Just (show (f (Hz 2.0)))) stdout; return () };"),
         "2.0"
@@ -56,7 +56,7 @@ fn a_newtype_constructor_matches_in_a_function_equation() {
 fn a_newtype_pattern_binds_the_declared_target_type() {
     assert_eq!(
         run("data P = { x: Double };\n\
-             newtype N = P;\n\
+             newtype N = N P;\n\
              f (N q) = q.x;\n\
              main = do { write (Just (show (f (N (P { x: 1.0 }))))) stdout; return () };"),
         "1.0"
@@ -67,7 +67,7 @@ fn a_newtype_pattern_binds_the_declared_target_type() {
 #[test]
 fn a_newtype_pattern_takes_exactly_one_sub_pattern() {
     let err = rill_lang::compile(
-        "newtype Hz = Double;\nf (Hz p q) = 1.0;\nmain = do { write (Just \"h\") stdout; return () };",
+        "newtype Hz = Hz Double;\nf (Hz p q) = 1.0;\nmain = do { write (Just \"h\") stdout; return () };",
         rill_lang::mode::Mode::Complete,
     )
     .err()

@@ -821,6 +821,193 @@ pub(crate) fn split_curried_params(
     (params, body)
 }
 
+/// One `newtype` declaration: its parameters, constructor name and the single
+/// field that constructor wraps.
+///
+/// The payload stays a SOURCE expression (`TypeExpr`) rather than a resolved
+/// `ValueTy`, exactly like a `type` synonym's target: a declaration may name a
+/// type declared later, and resolving one needs the whole [`TypeEnv`]
+/// ([`TypeEnv::vty_of_expr`]). Its own parameters are `Var(k)` placeholders in
+/// the same 1-based scheme a `data` declaration's fields use, so one resolver
+/// serves both.
+#[derive(Debug, Clone)]
+pub struct NewtypeInfo {
+    /// Type parameters, in declaration order (`newtype Box a` → `["a"]`).
+    pub tyvars: Vec<String>,
+    /// Constructor name (`Box` in `newtype Box a = Box a`).
+    pub ctor: String,
+    /// The constructor's single field type.
+    pub target: TypeExpr,
+    /// The field's name for a record declaration
+    /// (`newtype Age = Age { unAge :: Int }`); `None` when positional.
+    pub field: Option<String>,
+}
+
+impl NewtypeInfo {
+    /// The number of type arguments the wrapper takes (`newtype Box a` → 1).
+    pub fn arity(&self) -> usize {
+        self.tyvars.len()
+    }
+
+    /// The field's source spelling, used where a NAME-shaped answer is required
+    /// (a pattern's fallback label). Not a resolved type: resolving one needs
+    /// the whole [`TypeEnv`].
+    pub fn target_spelling(&self) -> String {
+        match &self.target {
+            TypeExpr::TName(n) => n.clone(),
+            TypeExpr::TApp(head, _) => head.clone(),
+            TypeExpr::TFunc(..) => "->".into(),
+            TypeExpr::TForall(_, inner) | TypeExpr::TConstrained(_, inner) => match &**inner {
+                TypeExpr::TName(n) => n.clone(),
+                TypeExpr::TApp(head, _) => head.clone(),
+                _ => String::new(),
+            },
+        }
+    }
+}
+
+impl TypeEnv {
+    /// The value type a `newtype` constructor's field denotes, with the
+    /// wrapper's own parameters bound to `args`.
+    ///
+    /// `args` are the type arguments the WRAPPER was applied to
+    /// (`Box Double` → `[Double]`); a short or empty list leaves the missing
+    /// parameters as fresh-style `Var(k)` placeholders — the same 1-based
+    /// scheme [`super::infer::data_field_vty_with_free`] uses, so a bare
+    /// `Box` and a `Box Double` resolve through one path.
+    /// The wrapper's type arguments, recovered from a field type its
+    /// constructor application produced.
+    ///
+    /// `newtype Box a = Box a` applied to a `Double` yields `[Double]` — the
+    /// field IS the parameter. A parameter the field does not mention
+    /// (`newtype N a = MkN Int`) keeps its `Var(k)` placeholder, so the position
+    /// stays free and unifies with any use. The probe distinguishes each
+    /// parameter from every other type variable, so the position is read out of
+    /// the DECLARATION rather than guessed from the argument order.
+    pub fn newtype_args_from_field(&self, name: &str, field: &ValueTy) -> Vec<ValueTy> {
+        let Some(info) = self.newtypes.get(name) else {
+            return Vec::new();
+        };
+        let probes: Vec<ValueTy> = (0..info.arity())
+            .map(|k| ValueTy::Var(u32::MAX - k as u32))
+            .collect();
+        let probed = substitute_tyvars(&info.target, &info.tyvars, &probes, self);
+        (0..info.arity())
+            .map(|i| {
+                probe_slot(&probed, field, u32::MAX - i as u32)
+                    .unwrap_or(ValueTy::Var((i + 1) as u32))
+            })
+            .collect()
+    }
+
+    /// The wrapper a newtype CONSTRUCTOR builds, if `name` is one.
+    ///
+    /// A `data` constructor is found by scanning `data_types`; a newtype's
+    /// constructor is its own name (`newtype N a = MkN a`), so this is the one
+    /// query every constructor resolver asks instead of assuming the
+    /// constructor is spelled like the type.
+    pub fn newtype_of_ctor(&self, name: &str) -> Option<&str> {
+        self.newtype_ctors.get(name).map(|s| s.as_str())
+    }
+
+    pub fn newtype_field_vty(&self, name: &str, args: &[ValueTy]) -> Option<ValueTy> {
+        self.newtype_field_vty_with(name, args)
+    }
+
+    /// [`Self::newtype_field_vty`] with an explicit binding for every declared
+    /// parameter. `args` shorter than the parameter list fills the rest from the
+    /// `Var(k)` placeholder scheme.
+    pub fn newtype_field_vty_with(&self, name: &str, args: &[ValueTy]) -> Option<ValueTy> {
+        let info = self.newtypes.get(name)?;
+        // Bind each declared parameter to the caller's argument, defaulting to
+        // its placeholder position.
+        let mut bound: Vec<ValueTy> = Vec::with_capacity(info.tyvars.len());
+        for (i, _) in info.tyvars.iter().enumerate() {
+            bound.push(args.get(i).cloned().unwrap_or(ValueTy::Var((i + 1) as u32)));
+        }
+        Some(substitute_tyvars(&info.target, &info.tyvars, &bound, self))
+    }
+}
+
+/// The sub-type standing where `probe` sits in `probed`, taken from the SAME
+/// position in `concrete`. `None` when the probe does not occur there (a phantom
+/// parameter) or the shapes disagree.
+fn probe_slot(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
+    match (probed, concrete) {
+        (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
+        (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
+        | (ValueTy::Newtype(_, pa), ValueTy::Newtype(_, ca))
+            if pa.len() == ca.len() =>
+        {
+            pa.iter()
+                .zip(ca.iter())
+                .find_map(|(p, c)| probe_slot(p, c, probe))
+        }
+        (ValueTy::Thunk(pa, pr), ValueTy::Thunk(ca, cr)) => {
+            probe_slot(pa, ca, probe).or_else(|| probe_slot(pr, cr, probe))
+        }
+        _ => None,
+    }
+}
+
+/// Substitute a declaration's type parameters into a source type expression and
+/// resolve it against `env`.
+///
+/// A name that is one of `tyvars` becomes the corresponding `bound` type; a name
+/// outside the list resolves through the environment exactly as a signature
+/// would. This is the one place a parameterised DECLARATION's field becomes a
+/// value type, so a `data` field and a `newtype` field agree by construction.
+fn substitute_tyvars(
+    te: &TypeExpr,
+    tyvars: &[String],
+    bound: &[ValueTy],
+    env: &TypeEnv,
+) -> ValueTy {
+    match te {
+        TypeExpr::TName(n) => match tyvars.iter().position(|t| t == n) {
+            Some(k) => bound
+                .get(k)
+                .cloned()
+                .unwrap_or(ValueTy::Var((k + 1) as u32)),
+            None => env
+                .vty_of_name(n)
+                .unwrap_or_else(|| ValueTy::Con(Symbol::intern(n), Vec::new())),
+        },
+        TypeExpr::TApp(head, args) => {
+            let head_is_param = tyvars.iter().position(|t| t == head);
+            let head_ty = match head_is_param {
+                Some(k) => bound
+                    .get(k)
+                    .cloned()
+                    .unwrap_or(ValueTy::Var((k + 1) as u32)),
+                None => ValueTy::Con(Symbol::intern(head), Vec::new()),
+            };
+            let arg_tys: Vec<ValueTy> = args
+                .iter()
+                .map(|a| substitute_tyvars(a, tyvars, bound, env))
+                .collect();
+            match head_ty {
+                // A parameter used as a head (`m a`) keeps its arguments.
+                ValueTy::Con(h, existing) if existing.is_empty() => ValueTy::Con(h, arg_tys),
+                ValueTy::Newtype(n, existing) if existing.is_empty() => {
+                    ValueTy::Newtype(n, arg_tys)
+                }
+                other => other,
+            }
+        }
+        TypeExpr::TFunc(args, ret) => {
+            let mut ty = substitute_tyvars(ret, tyvars, bound, env);
+            for a in args.iter().rev() {
+                ty = ValueTy::thunk(substitute_tyvars(a, tyvars, bound, env), ty);
+            }
+            ty
+        }
+        TypeExpr::TForall(_, inner) | TypeExpr::TConstrained(_, inner) => {
+            substitute_tyvars(inner, tyvars, bound, env)
+        }
+    }
+}
+
 /// The compile-time type environment: aliases, newtypes, data-type shapes, and
 /// the typeclass/instance dictionary.
 ///
@@ -853,8 +1040,15 @@ pub struct TypeEnv {
     /// §4.1.2 allows any type on the right, so the target is a full expression
     /// — `type Rational = Ratio Integer` is a constructor application.
     pub type_aliases: HashMap<String, TypeExpr>,
-    /// Newtype wrappers (wrapper name → inner type name).
-    pub newtypes: HashMap<String, String>,
+    /// Newtype wrappers (wrapper name → its parameters, constructor and field).
+    pub newtypes: HashMap<String, NewtypeInfo>,
+    /// Constructor name → wrapper name, for `newtype` declarations.
+    ///
+    /// A `data` constructor is found by scanning `data_types`; a newtype's
+    /// constructor is now a SEPARATE name (`newtype Box a = Box a`, or even
+    /// `newtype N a = MkN a`), so the lookup needs its own index rather than
+    /// assuming the constructor is spelled like the type.
+    pub newtype_ctors: HashMap<String, String>,
     /// Data type declarations: name → shape.
     pub data_types: HashMap<String, DataInfo>,
     /// Typeclass declarations: class name → method dictionary.
@@ -3169,8 +3363,31 @@ impl TypeEnv {
                 Decl::TypeAlias { name, target, .. } => {
                     self.type_aliases.insert(name.clone(), target.clone());
                 }
-                Decl::Newtype { name, target, .. } => {
-                    self.newtypes.insert(name.clone(), target.clone());
+                Decl::Newtype {
+                    name,
+                    tyvars,
+                    ctor,
+                    field,
+                    target,
+                    ..
+                } => {
+                    self.newtypes.insert(
+                        name.clone(),
+                        NewtypeInfo {
+                            tyvars: tyvars.clone(),
+                            ctor: ctor.clone(),
+                            target: target.clone(),
+                            field: field.clone(),
+                        },
+                    );
+                    // The constructor is a name in its own right, so record the
+                    // reverse lookup every constructor resolver needs.
+                    self.newtype_ctors.insert(ctor.clone(), name.clone());
+                    // The wrapper takes type arguments, so it has a kind: the
+                    // same ONE arity answer every other constructor uses.
+                    if !tyvars.is_empty() {
+                        self.data_arities.insert(name.clone(), tyvars.len());
+                    }
                 }
                 _ => {}
             }
@@ -4139,6 +4356,11 @@ impl TypeEnv {
         if let Some(a) = self.data_arities.get(name) {
             return Some(*a);
         }
+        // A newtype's arity is its parameter list, and a monomorphic one takes
+        // none — the same 0 default a `data` declaration gets.
+        if let Some(info) = self.newtypes.get(name) {
+            return Some(info.arity());
+        }
         // A monomorphic declaration (`data Point`, `data World`) has arity 0.
         self.data_types.get(name).map(|_| 0)
     }
@@ -4179,7 +4401,9 @@ impl TypeEnv {
             // `TYPE IntRep`. This is the ONE place the registry's levity answer
             // becomes a kind, so no consumer can disagree with it.
             TypeEntry::Scalar(s) => Some(Kind::of_levity(s.levity)),
-            TypeEntry::Newtype => Some(Kind::TYPE),
+            TypeEntry::Newtype => Some(Kind::of_arity(
+                self.newtypes.get(name).map_or(0, |i| i.arity()),
+            )),
             TypeEntry::Alias(target) => self.kind_of(&target),
             TypeEntry::TypeCtor { arity } => Some(Kind::of_arity(arity)),
             TypeEntry::Variable => None,
@@ -4509,7 +4733,16 @@ impl TypeEnv {
     ///   data type is [`Self::is_declared_data`]'s question, and whether it
     ///   denotes a buffer is [`Self::is_buffer_ctor`]'s — neither is a
     ///   representation choice here.
+    ///
+    /// The ONE exception is a `newtype` wrapper, which is a distinct nominal
+    /// type (`ValueTy::Newtype`): the unifier keeps `Newtype("Box")` apart from
+    /// `Con("Box")`, so an applied wrapper must carry its arguments in the
+    /// `Newtype` shape or a signature's `Box Double` would never meet the value
+    /// its constructor built.
     pub fn ctor_application(&self, head: &str, args: Vec<ValueTy>) -> ValueTy {
+        if self.newtypes.contains_key(head) {
+            return ValueTy::Newtype(Symbol::intern(head), args);
+        }
         ValueTy::Con(Symbol::intern(head), args)
     }
 
@@ -4680,17 +4913,17 @@ impl TypeEnv {
                 // without the `*` requirement a type POSITION imposes.
                 self.type_expr_kind(target, *span)?;
             }
-            Decl::Newtype { target, span, .. } => {
-                if !self.is_known_type_name(target) || !self.is_type_name(target) {
-                    return Err(unknown_type_error(target, *span));
-                }
-                // The wrapper's inner type is used as a TYPE, so it must have
-                // kind `*` — BOTH axes: `newtype A = List` is `newtype A = []`
-                // (arity), and `newtype N = N Int#` is "Newtype has non-*
-                // return kind" (levity), both measured on GHC 9.10.3.
-                let inner = crate::ast::TypeExpr::TName(target.clone());
-                self.check_type_kind(&inner, *span)?;
-                self.require_lifted_type(&inner, *span)?;
+            Decl::Newtype {
+                tyvars,
+                target,
+                span,
+                ..
+            } => {
+                // The constructor's single field is validated exactly like a
+                // `data` field: its own parameters are bound on the declaration
+                // head (Haskell 2010 §4.2.3), and every other name must denote a
+                // type of the right kind and arity.
+                self.validate_type_expr(target, tyvars, *span)?;
             }
             Decl::Abstract { .. } => {}
             Decl::Typeclass {
@@ -5042,7 +5275,16 @@ impl TypeEnv {
             // A synonym never reaches here: the expression arm above answers
             // for every alias name. Kept for exhaustiveness.
             TypeEntry::Alias(target) => self.vty_of_name(&target),
-            TypeEntry::Newtype => Some(ValueTy::Newtype(Symbol::intern(name), vec![])),
+            TypeEntry::Newtype => {
+                // A BARE wrapper name means "for every parameter": its KIND
+                // says so, exactly as it does for a bare `List` or a bare
+                // `data Box a`. A wrapper with no parameters is monomorphic.
+                let args: Vec<ValueTy> = match self.type_ctor_arity(name) {
+                    Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
+                    _ => Vec::new(),
+                };
+                Some(ValueTy::Newtype(Symbol::intern(name), args))
+            }
             TypeEntry::TypeCtor { .. } => Some(ValueTy::Con(Symbol::intern(name), vec![])),
             TypeEntry::Variable => None,
         }
@@ -5413,12 +5655,12 @@ impl TypeEnv {
                 span: Span::new(0, 0),
             });
         }
-        let res = match self.newtypes.get(name) {
-            Some(inner) => match self.vty_of_name(inner) {
-                Some(ValueTy::Con(data_name, _)) => {
+        let res = match self.newtype_field_vty(name, &[]) {
+            Some(inner) => match inner {
+                ValueTy::Con(data_name, _) => {
                     self.check_acyclic_name(&data_name.as_str(), visiting)
                 }
-                Some(ValueTy::Newtype(nw_name, _)) => {
+                ValueTy::Newtype(nw_name, _) => {
                     self.check_acyclic_newtype(&nw_name.as_str(), visiting)
                 }
                 _ => Ok(()),

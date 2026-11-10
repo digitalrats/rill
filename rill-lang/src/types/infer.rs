@@ -2567,6 +2567,56 @@ fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
         .unwrap_or_else(|| ValueTy::Con(Symbol::intern(name), vec![]))
 }
 
+/// The wrapper's type arguments, recovered from the field type its constructor
+/// application determined.
+///
+/// `newtype Box a = Box a` applied to a `Double` yields `Newtype("Box", [Double])`
+/// — the field IS the parameter. A wrapper whose field does not mention a
+/// parameter (`newtype N a = MkN Int`) leaves that parameter as its placeholder
+/// variable, so the position stays polymorphic and unifies with any use.
+fn wrapper_args_from_field(env: &TypeEnv, name: &str, field: &ValueTy) -> Vec<ValueTy> {
+    let Some(info) = env.newtypes.get(name) else {
+        return Vec::new();
+    };
+    // Rebuild the field with each parameter as a distinguishable probe, then
+    // read each probe's position back out of the resolved type.
+    let probes: Vec<ValueTy> = (0..info.tyvars.len())
+        .map(|i| ValueTy::Var(u32::MAX - i as u32))
+        .collect();
+    let probed = env
+        .newtype_field_vty_with(name, &probes)
+        .unwrap_or_else(|| field.clone());
+    let mut out: Vec<ValueTy> = Vec::with_capacity(info.tyvars.len());
+    for (i, _) in info.tyvars.iter().enumerate() {
+        let probe = u32::MAX - i as u32;
+        out.push(
+            field_at_var(&probed, field, probe).unwrap_or_else(|| ValueTy::Var((i + 1) as u32)),
+        );
+    }
+    out
+}
+
+/// Read the sub-type standing where `probe` sits in `probed`, taking the same
+/// position from `concrete`. `None` when the probe does not occur (the
+/// parameter is phantom) or the shapes disagree.
+fn field_at_var(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
+    match (probed, concrete) {
+        (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
+        (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
+        | (ValueTy::Newtype(_, pa), ValueTy::Newtype(_, ca))
+            if pa.len() == ca.len() =>
+        {
+            pa.iter()
+                .zip(ca.iter())
+                .find_map(|(p, c)| field_at_var(p, c, probe))
+        }
+        (ValueTy::Thunk(pa, pr), ValueTy::Thunk(ca, cr)) => {
+            field_at_var(pa, ca, probe).or_else(|| field_at_var(pr, cr, probe))
+        }
+        _ => None,
+    }
+}
+
 /// Prepend a partial instance head's bound args to each container-typed
 /// signature param type. `instance (Monad m) => Arrow (Kleisli m)` resolves
 /// `a b c` to `Con("Kleisli", [b, c])` (the head `m` is dropped by the
@@ -5946,7 +5996,9 @@ fn bind_pattern(
             // SAME constructor worked in expression position (`N x`), where the
             // resolver consults `newtypes`. One constructor, one question — ask
             // `newtypes` here too.
-            if ctx.env.newtypes.contains_key(name) {
+            if let Some(wrapper) = ctx.env.newtype_of_ctor(name) {
+                let wrapper = wrapper.to_string();
+                let name = &wrapper;
                 if args.len() != 1 {
                     return Err(CompileError::Type {
                         msg: format!(
@@ -5956,11 +6008,22 @@ fn bind_pattern(
                         span: arm_span,
                     });
                 }
-                // The payload's type is the wrapper's declared TARGET, resolved
-                // through the environment exactly as the expression form does.
-                let target = ctx.env.newtypes.get(name).cloned().unwrap_or_default();
-                let inner = resolve_type_name(&ctx.env, &target);
-                bind_pattern(ctx, &args[0], &inner, &target, arm_span)?;
+                // The payload's type is the wrapper's declared FIELD, with the
+                // wrapper's parameters bound to the scrutinee's arguments —
+                // resolved through the environment exactly as the expression
+                // form does. The field's NAME is the pattern's fallback label.
+                let field_ty = ctx
+                    .env
+                    .newtype_field_vty(name, &[])
+                    .unwrap_or(ValueTy::Double);
+                let field_name = ctx
+                    .env
+                    .newtypes
+                    .get(name)
+                    .map(|i| i.target_spelling())
+                    .unwrap_or_default();
+                let inner = field_ty;
+                bind_pattern(ctx, &args[0], &inner, &field_name, arm_span)?;
                 return Ok(());
             }
             // The sum this constructor belongs to: the type being matched when
@@ -6512,6 +6575,35 @@ fn infer_expr_expected(
                         span: *span,
                     }),
                 },
+                ValueTy::Newtype(name, args) => {
+                    // A record-style newtype projects its single field, exactly
+                    // like a record: `newtype Age = Age { unAge :: Int }` makes
+                    // `a.unAge` the wrapped value, with the wrapper's parameters
+                    // bound to `args`.
+                    let info = ctx
+                        .env
+                        .newtypes
+                        .get(&name.as_str())
+                        .cloned()
+                        .ok_or_else(|| CompileError::Type {
+                            msg: format!("unknown newtype `{name}`"),
+                            span: *span,
+                        })?;
+                    if info.field.as_deref() != Some(field) {
+                        return Err(CompileError::Type {
+                            msg: format!("no field `{field}` in `{name}`"),
+                            span: *span,
+                        });
+                    }
+                    let ft = ctx
+                        .env
+                        .newtype_field_vty(&name.as_str(), args)
+                        .ok_or_else(|| CompileError::Type {
+                            msg: format!("newtype `{name}` has no field type"),
+                            span: *span,
+                        })?;
+                    Ok(ArrowTy::value_channel(ft))
+                }
                 ValueTy::Var(_) => {
                     // Deferred record: the record type is not resolved here (a
                     // value function's λ-parameter). When the field uniquely
@@ -6639,8 +6731,14 @@ fn infer_expr_expected(
             // instead of failing before the Newtype arm can run.
             let pre_newtype: Option<ValueTy> =
                 arms.iter().find_map(|a| match a.pattern.strip_bang() {
-                    Pattern::Ctor(name, _) if ctx.env.newtypes.contains_key(name) => {
-                        Some(ValueTy::Newtype(Symbol::intern(name), vec![]))
+                    Pattern::Ctor(name, _) if ctx.env.newtype_of_ctor(name).is_some() => {
+                        // The wrapper applied to FRESH variables: a parameterised
+                        // newtype (`Box a`) must unify with any payload, not only
+                        // with the monomorphic `Box`.
+                        let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
+                        let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
+                        let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
+                        Some(ValueTy::Newtype(Symbol::intern(&wrapper), args))
                     }
                     _ => None,
                 });
@@ -6654,7 +6752,7 @@ fn infer_expr_expected(
                     if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
                         // A newtype constructor is not a sum constructor; it
                         // must not disqualify the sum candidate set.
-                        if ctx.env.newtypes.contains_key(name) {
+                        if ctx.env.newtype_of_ctor(name).is_some() {
                             continue;
                         }
                         let per_ctor = sum_types_with_ctor(ctx, name);
@@ -6747,13 +6845,20 @@ fn infer_expr_expected(
             // gives it a type (an unsigned `f (Hz q) = …`), which is why the
             // Newtype arm below cannot be reached by the type alone.
             let newtype_scrutinee: Option<ValueTy> = match &scrutinee_vty {
-                ValueTy::Newtype(nw, _) => Some(ValueTy::Newtype(*nw, vec![])),
+                // Keep the wrapper's ARGUMENTS: `Box Double` is not `Box`, and
+                // dropping them made an applied wrapper fail to meet its own
+                // pattern (`case b of { Box x -> x }`).
+                ValueTy::Newtype(nw, args) => Some(ValueTy::Newtype(*nw, args.clone())),
                 ValueTy::Var(_) => {
                     let mut found: Option<ValueTy> = None;
                     for a in arms {
                         if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
-                            if ctx.env.newtypes.contains_key(name) {
-                                found = Some(ValueTy::Newtype(Symbol::intern(name), vec![]));
+                            if let Some(wrapper) =
+                                ctx.env.newtype_of_ctor(name).map(|w| w.to_string())
+                            {
+                                let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
+                                let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
+                                found = Some(ValueTy::Newtype(Symbol::intern(&wrapper), args));
                                 break;
                             }
                         }
@@ -6784,7 +6889,7 @@ fn infer_expr_expected(
             // not fall through to the sum resolver, whose `data_types` scan
             // cannot see a newtype and would report it as unknown.
             let has_newtype_arm = arms.iter().any(|a| {
-                matches!(a.pattern.strip_bang(), Pattern::Ctor(n, _) if ctx.env.newtypes.contains_key(n))
+                matches!(a.pattern.strip_bang(), Pattern::Ctor(n, _) if ctx.env.newtype_of_ctor(n).is_some())
             });
             if !has_newtype_arm
                 && arms
@@ -7436,7 +7541,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
             }
         }
     }
-    if ctx.env.newtypes.contains_key(name) {
+    if ctx.env.newtype_of_ctor(name).is_some() {
         return Err(CompileError::Type {
             msg: format!("newtype constructor `{name}` requires one argument"),
             span,
@@ -9226,7 +9331,9 @@ fn infer_apply_impl_inner(
         }
     }
     // Newtype constructor: `Hz 440.0` wraps its single argument in the wrapper.
-    if let Some(inner_name) = ctx.env.newtypes.get(name).cloned() {
+    if ctx.env.newtype_of_ctor(name).is_some() {
+        let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
+        let name = wrapper;
         if args.len() != 1 {
             return Err(CompileError::Type {
                 msg: format!(
@@ -9236,19 +9343,27 @@ fn infer_apply_impl_inner(
                 span,
             });
         }
-        // The newtype's declared TARGET type is the single argument's expected
+        // The newtype's declared FIELD type is the single argument's expected
         // type — the same rule a formal parameter follows, and a DECLARATION
         // rather than a guess. Without it `Hz 9223372036854775808` inferred the
         // literal on the `Int` track and then failed to unify against the
         // declared `Double` (an error where GHC accepts the program, since a
-        // literal is `fromInteger`-polymorphic). A target that names no
-        // concrete type supplies no expectation.
-        let inner = resolve_type_name(&ctx.env, &inner_name);
+        // literal is `fromInteger`-polymorphic). A field that names no concrete
+        // type supplies no expectation.
+        let inner = ctx
+            .env
+            .newtype_field_vty(&name, &[])
+            .unwrap_or(ValueTy::Double);
         let vt = infer_const_value_expected(ctx, &args[0], Some(&inner))?;
         unify_value(&vt, &inner, &mut ctx.subst, args[0].span())?;
+        // The constructor's RESULT is the wrapper applied to the argument types
+        // its field determined: `Box 3.5` is `Box Double`, and a wrapper whose
+        // field does not mention a parameter (`newtype N a = MkN Int`) leaves
+        // that parameter free.
+        let result_args = wrapper_args_from_field(&ctx.env, &name, &inner);
         return Ok(ArrowTy::value_channel(ValueTy::Newtype(
             Symbol::intern(&name),
-            vec![],
+            result_args,
         )));
     }
     let ctor_sums = sum_types_with_ctor(ctx, name);
@@ -12171,7 +12286,8 @@ mod tests {
         // The newtype is declared AFTER the data type that uses it. The field
         // must resolve to `Newtype("Hz")` (not `Data("Hz")`), so constructing
         // it requires the explicit `Hz 440.0` wrapper.
-        let t = ty_of("data P = { f: Hz }; newtype Hz = Double; foo = P { f: Hz 440.0 }").unwrap();
+        let t =
+            ty_of("data P = { f: Hz }; newtype Hz = Hz Double; foo = P { f: Hz 440.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("P".into(), vec![])
@@ -12179,7 +12295,7 @@ mod tests {
         // Newtypes are distinct wrappers: a bare Double does not satisfy a Hz
         // field (no automatic wrapping) — this is what the ordering fix buys
         // (a pre-fix `Data("Hz")` field would accept nothing, not even `Hz 440.0`).
-        assert!(ty_of("data P = { f: Hz }; newtype Hz = Double; foo = P { f: 440.0 }").is_err());
+        assert!(ty_of("data P = { f: Hz }; newtype Hz = Hz Double; foo = P { f: 440.0 }").is_err());
     }
 
     #[test]
@@ -12203,7 +12319,7 @@ mod tests {
 
     #[test]
     fn recursive_newtype_is_compile_error() {
-        assert!(ty_of("newtype A = B; newtype B = A; foo = A 1.0").is_err());
+        assert!(ty_of("newtype A = A B; newtype B = B A; foo = A 1.0").is_err());
     }
 
     #[test]

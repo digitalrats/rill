@@ -21,7 +21,7 @@ fn run(src: &str) -> WorldState<f32, 256> {
 fn newtype_construct_runs() {
     // `h = Hz 440.0` is a newtype constructor; the value output holds a
     // `Newtype` wrapping the inner `Double(440.0)`.
-    let prog = run("newtype Hz = Double; h = Hz 440.0; main = h");
+    let prog = run("newtype Hz = Hz Double; h = Hz 440.0; main = h");
     let v = prog.result().unwrap();
     let val = prog.arena().get(v).unwrap();
     let inner = match val {

@@ -2129,6 +2129,33 @@ impl<'a> Lowerer<'a> {
                     Some(e) => self.lower_value_expected(record, Some(e))?,
                     None => self.lower_value(record)?,
                 };
+                // A record-style NEWTYPE projects its single field, which is
+                // exactly an UNWRAP: `newtype Age = Age { unAge :: Int }` makes
+                // `a.unAge` the wrapped value, not a field slot.
+                if let ValueTy::Newtype(nw, args) = &rec_vty {
+                    let info = self
+                        .env
+                        .newtypes
+                        .get(&nw.as_str())
+                        .cloned()
+                        .ok_or_else(|| CompileError::Type {
+                            msg: format!("unknown newtype `{nw}`"),
+                            span: *span,
+                        })?;
+                    if info.field.as_deref() != Some(field.as_str()) {
+                        return Err(CompileError::Type {
+                            msg: format!("no field `{field}` in `{nw}`"),
+                            span: *span,
+                        });
+                    }
+                    let dst = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueUnwrap { dst, src: rec_reg });
+                    let ret_ty = self
+                        .env
+                        .newtype_field_vty(&nw.as_str(), args)
+                        .unwrap_or(ValueTy::Double);
+                    return Ok((dst, ret_ty));
+                }
                 let rec_name = match &rec_vty {
                     // Every constructor application is the one `Con` shape: a
                     // builtin record (`Pair a b`) names its type the same way a
@@ -2269,8 +2296,13 @@ impl<'a> Lowerer<'a> {
                 // as unknown. Same precedence as inference's `pre_expected`.
                 let pre_newtype: Option<ValueTy> =
                     arms.iter().find_map(|a| match a.pattern.strip_bang() {
-                        Pattern::Ctor(name, _) if self.env.newtypes.contains_key(name) => {
-                            Some(ValueTy::Newtype(Symbol::intern(name), vec![]))
+                        Pattern::Ctor(name, _) if self.env.newtype_of_ctor(name).is_some() => {
+                            let wrapper = self.env.newtype_of_ctor(name).unwrap().to_string();
+                            let arity = self.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
+                            let v = self.next_tyvar;
+                            self.next_tyvar += arity as u32;
+                            let args = (0..arity).map(|k| ValueTy::Var(v + k as u32)).collect();
+                            Some(ValueTy::Newtype(Symbol::intern(&wrapper), args))
                         }
                         _ => None,
                     });
@@ -2310,7 +2342,7 @@ impl<'a> Lowerer<'a> {
                         .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
                         && !arms.iter().any(|a| {
                             matches!(a.pattern.strip_bang(),
-                                     Pattern::Ctor(n, _) if self.env.newtypes.contains_key(n))
+                                     Pattern::Ctor(n, _) if self.env.newtype_of_ctor(n).is_some())
                         }) =>
                     {
                         Some(self.resolve_match_sum(arms, *span)?)
@@ -3634,7 +3666,7 @@ impl<'a> Lowerer<'a> {
                     return Ok((dst, ValueTy::Con(Symbol::intern(&sum_name), vec![])));
                 }
                 // Newtype constructor: `Hz 440.0` wraps its single argument.
-                if self.env.newtypes.contains_key(name) {
+                if self.env.newtype_of_ctor(name).is_some() {
                     return self.lower_newtype_constructor(name, call_args, *span);
                 }
                 // Typeclass method call: the argument's static type selects the
@@ -7381,15 +7413,34 @@ impl<'a> Lowerer<'a> {
                 span,
             });
         }
-        let target = self.env.newtypes.get(name).cloned().unwrap_or_default();
-        let expected_arg = self.env.vty_of_name(&target).filter(is_concrete_ty);
-        let (src, _) = match &expected_arg {
+        // `name` is the CONSTRUCTOR; the wrapper it builds is its own name
+        // (`newtype N a = MkN a`), so resolve the pair before asking for the
+        // field type.
+        let wrapper = self
+            .env
+            .newtype_of_ctor(name)
+            .map(|w| w.to_string())
+            .ok_or_else(|| CompileError::Type {
+                msg: format!("`{name}` is not a newtype constructor"),
+                span,
+            })?;
+        // The field's type is the argument's EXPECTED type, with the wrapper's
+        // own parameters bound to the arguments this application supplies. A
+        // field that names no concrete type supplies no expectation.
+        let expected_arg = self
+            .env
+            .newtype_field_vty(&wrapper, &[])
+            .filter(is_concrete_ty);
+        let (src, ft) = match &expected_arg {
             Some(exp) => self.lower_value_expected(&call_args[0], Some(exp))?,
             None => self.lower_value(&call_args[0])?,
         };
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueNewtype { dst, src });
-        Ok((dst, ValueTy::Newtype(Symbol::intern(&name), vec![])))
+        // The result carries the wrapper APPLIED to the argument types its
+        // field determined, so a signature's `Box Double` meets it.
+        let args = self.env.newtype_args_from_field(&wrapper, &ft);
+        Ok((dst, ValueTy::Newtype(Symbol::intern(&wrapper), args)))
     }
 
     /// Rebind a primitive method's INSTANCE from the caller's expectation.
@@ -8084,8 +8135,14 @@ impl<'a> Lowerer<'a> {
             });
         }
         if self.env.newtypes.contains_key(name) {
+            let ctor = self
+                .env
+                .newtypes
+                .get(name)
+                .map(|i| i.ctor.clone())
+                .unwrap_or_default();
             return Err(CompileError::Type {
-                msg: format!("`{name}` is a newtype; use its constructor `{name} <value>`"),
+                msg: format!("`{name}` is a newtype; use its constructor `{ctor} <value>`"),
                 span,
             });
         }
@@ -8484,6 +8541,7 @@ impl<'a> Lowerer<'a> {
             || name == crate::ir::GCD_PRIMITIVE
             || self.env.data_types.contains_key(name)
             || self.env.newtypes.contains_key(name)
+            || self.env.newtype_of_ctor(name).is_some()
             || self.sum_ctor(name).is_some()
             || self.env.class_of_method(name).is_some()
             || self.env.builtin_sigs.contains_key(name)
@@ -9752,7 +9810,7 @@ impl<'a> Lowerer<'a> {
             let ctor = match arm.pattern.strip_bang() {
                 // A newtype constructor belongs to no sum: it must not enter the
                 // candidate intersection (and must not be reported as unknown).
-                Pattern::Ctor(c, _) if !self.env.newtypes.contains_key(c) => c,
+                Pattern::Ctor(c, _) if self.env.newtype_of_ctor(c).is_none() => c,
                 _ => continue,
             };
             let per_ctor: Vec<String> = self
@@ -9979,7 +10037,9 @@ impl<'a> Lowerer<'a> {
                 // wrapper has one constructor, so there is no tag to compare and
                 // no failure branch. `ValueUnwrap` is the same instruction the
                 // expression side uses, so the two paths cannot disagree.
-                if self.env.newtypes.contains_key(name) {
+                if let Some(wrapper) = self.env.newtype_of_ctor(name) {
+                    let wrapper = wrapper.to_string();
+                    let name = &wrapper;
                     if args.len() != 1 {
                         return Err(CompileError::Type {
                             msg: format!(
@@ -9994,8 +10054,10 @@ impl<'a> Lowerer<'a> {
                         dst: inner_reg,
                         src: scrutinee_reg,
                     });
-                    let target = self.env.newtypes.get(name).cloned().unwrap_or_default();
-                    let inner_ty = self.env.vty_of_name(&target).unwrap_or(ValueTy::Double);
+                    let inner_ty = self
+                        .env
+                        .newtype_field_vty(name, &[])
+                        .unwrap_or(ValueTy::Double);
                     let sub_args: Vec<ValueTy> = match &inner_ty {
                         ValueTy::Con(_, a) => a.clone(),
                         _ => Vec::new(),
@@ -10387,9 +10449,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let inner = self
                     .env
-                    .newtypes
-                    .get(&name.as_str())
-                    .and_then(|n| self.env.vty_of_name(n))
+                    .newtype_field_vty(&name.as_str(), &[])
                     .unwrap_or(ValueTy::Double);
                 let s = 1 + self.subtree_size_impl(&inner, visiting);
                 visiting.remove(&name.as_str());
@@ -12341,7 +12401,7 @@ mod tests {
 
     #[test]
     fn newtype_construct_lowers_to_value_newtype() {
-        let ir = ir_of("newtype Hz = Double; main = Hz 440.0");
+        let ir = ir_of("newtype Hz = Hz Double; main = Hz 440.0");
         assert!(ir.value_blocks[0]
             .instrs
             .iter()
@@ -12352,8 +12412,8 @@ mod tests {
     fn newtype_bare_ref_is_compile_error() {
         // `Hz` alone is not a value — the constructor requires its argument.
         let p = parse(
-            &tokenize("newtype Hz = Double; main = Hz").unwrap(),
-            "newtype Hz = Double; main = Hz".as_bytes(),
+            &tokenize("newtype Hz = Hz Double; main = Hz").unwrap(),
+            "newtype Hz = Hz Double; main = Hz".as_bytes(),
         )
         .unwrap();
         assert!(infer_module(&p, p.mode).is_err());

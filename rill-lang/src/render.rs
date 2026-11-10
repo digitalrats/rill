@@ -160,8 +160,19 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             render_type_expr(target, buf);
             Ok(())
         }
-        Decl::Newtype { name, target, .. } => {
-            write!(buf, "{pad}newtype {name} = {target}").ok();
+        Decl::Newtype {
+            name,
+            tyvars,
+            ctor,
+            target,
+            ..
+        } => {
+            write!(buf, "{pad}newtype {name}").ok();
+            for tv in tyvars {
+                write!(buf, " {tv}").ok();
+            }
+            write!(buf, " = {ctor} ").ok();
+            render_type_expr(target, buf);
             Ok(())
         }
         Decl::Typeclass {

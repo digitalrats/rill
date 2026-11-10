@@ -1689,14 +1689,59 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `newtype Name = T` — distinct wrapper.
+    /// `newtype Name tv… = Ctor T` — distinct wrapper (Haskell 2010 §4.2.3).
+    ///
+    /// The constructor is MANDATORY: `newtype N = T` is not Haskell, and GHC
+    /// 9.10.3 rejects it (`A newtype constructor must have exactly one field /
+    /// but 'Double' has none`). The field is exactly one type — a parenthesised
+    /// arrow (`Fn (Double -> Double)`) and a record form
+    /// (`Age { unAge :: Int }`) are both legal. A second positional field is
+    /// rejected here, at the declaration.
     fn parse_newtype_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         let (name, _) = self.expect_ident()?;
+        // Type parameters, exactly as `data` reads them.
+        let mut tyvars = Vec::new();
+        while matches!(self.peek().tok, Tok::Ident(_)) {
+            let (tv, _) = self.expect_ident()?;
+            tyvars.push(tv);
+        }
         self.eat(&Tok::Eq)?;
-        let (target, _) = self.expect_ident()?;
+        let (ctor, _) = self.expect_ident()?;
+        // Record form: `Age { unAge :: Int }` — the constructor has one named
+        // field, and its type is the payload.
+        let mut field_name: Option<String> = None;
+        let target = if self.peek().tok == Tok::LBrace {
+            self.bump();
+            let (fname, _) = self.expect_ident()?;
+            field_name = Some(fname);
+            // The record form may spell the field with `::` (Haskell 2010
+            // §4.1.2) — the same token a `data` field uses.
+            if self.peek().tok == Tok::DoubleColon {
+                self.bump();
+            } else {
+                self.eat(&Tok::Colon)?;
+            }
+            if self.peek().tok == Tok::Bang {
+                // Haskell 2010: a newtype cannot declare a strict field.
+                return Err(self.error("a newtype field cannot be strict"));
+            }
+            let t = self.parse_type_expr()?;
+            self.eat(&Tok::RBrace)?;
+            t
+        } else {
+            self.parse_type_single()?
+        };
+        // A second positional field is not a newtype: the report gives every
+        // newtype exactly one field.
+        if matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket) {
+            return Err(self.error("a newtype constructor must have exactly one field"));
+        }
         Ok(Decl::Newtype {
             name,
+            tyvars,
+            ctor,
+            field: field_name,
             target,
             span: self.span_from(start),
         })
@@ -3742,7 +3787,7 @@ mod tests {
 
     #[test]
     fn parses_type_and_newtype() {
-        let p = prog("type Angles = Double; newtype Hz = Double; main = Hz 440.0");
+        let p = prog("type Angles = Double; newtype Hz = Hz Double; main = Hz 440.0");
         assert!(p.decls.iter().any(|d| matches!(d, Decl::TypeAlias { .. })));
         assert!(p.decls.iter().any(|d| matches!(d, Decl::Newtype { .. })));
     }
