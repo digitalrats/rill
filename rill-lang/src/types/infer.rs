@@ -7479,10 +7479,17 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     if let Some(info) = ctx.env.data_types.get(name) {
         match info {
             // A PRODUCT's type name doubles as its constructor, so it is a
-            // value. A SUM's name is not a constructor: the program must apply
-            // one of them.
+            // value — but only when that ONE constructor actually exists:
+            // `data World;` registers `Data([])`, and an empty constructor list
+            // is an OPAQUE handle, not a nullary constructor.
             DataInfo::Data(ctors) if ctors.len() == 1 => {
                 return Ok(ArrowTy::value_channel(ValueTy::Con(name.into(), vec![])))
+            }
+            DataInfo::Data(ctors) if ctors.is_empty() => {
+                return Err(CompileError::Type {
+                    msg: format!("opaque type `{name}` cannot be used as a value"),
+                    span,
+                });
             }
             DataInfo::Data(_) => {
                 return Err(CompileError::Type {
@@ -9100,20 +9107,21 @@ fn infer_apply_impl_inner(
     // keyed by `R` (Haskell 2010 §4.1.2). Falling back to `data_types.get(name)`
     // alone made a differently-named constructor unresolvable, and the record
     // literal typed as a function.
-    let data_name: Option<String> =
-        if ctx.env.data_types.contains_key(name) && ctx.env.ctor_is_record(name, name) {
-            // `data R = R { … }`: the constructor shares the type's name.
-            Some(name.to_string())
-        } else {
-            // Only a RECORD constructor resolves this way. A positional sum
-            // constructor (`Just`, `A`, `IP`) is handled by the sum path below,
-            // which reads its POSITIONAL payload; routing it here made `Just x`
-            // demand a record literal. The question is per CONSTRUCTOR: a sum's
-            // siblings differ (`data R = A Int | B { y }`).
-            ctx.env
-                .type_of_ctor(name)
-                .filter(|t| ctx.env.ctor_is_record(t, name))
-        };
+    let data_name: Option<String> = if ctx.env.data_types.contains_key(name) {
+        // Any name the registry knows as a DATA type reaches its own arm
+        // below, which distinguishes a product from a sum from an OPAQUE
+        // handle (`data World;`) and gives each its own wording.
+        Some(name.to_string())
+    } else {
+        // Only a RECORD constructor resolves this way. A positional sum
+        // constructor (`Just`, `A`, `IP`) is handled by the sum path below,
+        // which reads its POSITIONAL payload; routing it here made `Just x`
+        // demand a record literal. The question is per CONSTRUCTOR: a sum's
+        // siblings differ (`data R = A Int | B { y }`).
+        ctx.env
+            .type_of_ctor(name)
+            .filter(|t| ctx.env.ctor_is_record(t, name))
+    };
     if let Some(info) = data_name
         .as_deref()
         .and_then(|t| ctx.env.data_types.get(t))

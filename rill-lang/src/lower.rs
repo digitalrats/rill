@@ -3554,6 +3554,9 @@ impl<'a> Lowerer<'a> {
                 {
                     match info {
                         DataInfo::Data(ctors) => {
+                            // The constructor's DECLARED position is its tag.
+                            let ctor_index =
+                                ctors.iter().position(|c| c.name == *name).unwrap_or(0) as u32;
                             let fields: Vec<(String, ValueTy, bool)> = ctors
                                 .iter()
                                 .find(|c| c.name == *name)
@@ -3658,16 +3661,17 @@ impl<'a> Lowerer<'a> {
                                 field_tys.push(ft);
                             }
                             let dst = self.fresh_value_reg();
-                            // A PRODUCT is constructor 0 of its type, exactly as
-                            // GHC represents `data P = MkP …` — the same
-                            // `Sum(tag, payload)` shape a sum uses. `ValueMatch`
-                            // and `BranchCtor` read a constructor TAG, so a
-                            // product built as a tagless `Record` could be
-                            // constructed but never pattern-matched (measured:
-                            // `case P { x } of { P r -> r }` returned no value).
+                            // A record is constructor N of its type, exactly as
+                            // GHC represents it — the same `Sum(tag, payload)`
+                            // shape a positional constructor uses. `ValueMatch`
+                            // and `BranchCtor` read a constructor TAG, so the
+                            // tag must be this constructor's DECLARED position
+                            // (a record may be any sibling: `data R = A Int | B
+                            // { y }` makes `B` tag 1, and a hard-coded 0 built a
+                            // value no arm could match).
                             self.emit_value(ValueInstr::ValueConstructSum {
                                 dst,
-                                ctor: 0,
+                                ctor: ctor_index,
                                 payload: field_regs,
                             });
                             // Propagate the record's concrete type args when the
