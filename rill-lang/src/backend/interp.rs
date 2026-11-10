@@ -1259,7 +1259,7 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
         },
         Some(Value::Rational(r)) => ArithmeticOperand::Rational((**r).clone()),
         Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
-        // A `Ratio a` is an ordinary RECORD (`data Ratio a = { num: a, den: a }`),
+        // A `Ratio a` is an ordinary RECORD (`data Ratio a = Ratio { num: a, den: a }`),
         // not the `Value::Rational` payload a fractional LITERAL carries. Without
         // this arm `fromRational` called as a FUNCTION — `fromRational (1%3) ::
         // Double`, which GHC answers `0.333…` — read the record as `Absent` and

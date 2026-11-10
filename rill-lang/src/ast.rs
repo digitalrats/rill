@@ -778,12 +778,19 @@ pub enum Decl {
         /// Span of the declaration.
         span: Span,
     },
-    /// `data Name tv1 tv2 = { f1: T1, f2: T2 }` — product type.
+    /// `data Name tv1 tv2 = Ctor { f1: T1, f2: T2 }` — product type.
     Data {
         /// Type name.
         name: String,
         /// Type parameters (e.g. `a` in `data Box a`).
         tyvars: Vec<String>,
+        /// Constructor name (`Box` in `data Box a = Box { … }`).
+        ///
+        /// Haskell 2010 §4.1.2 gives every data declaration a constructor; the
+        /// constructor-less record spelling rill used to accept
+        /// (`data Box a = { x: a }`) does not exist, and GHC 9.10.3 rejects it
+        /// (`Cannot parse data constructor in a data/newtype declaration`).
+        ctor: String,
         /// Fields: (field name, type expression, strictness flag). A strict
         /// field (`{ x: !Double }`) forces its argument to WHNF at construction
         /// (Haskell 2010 strictness flag).

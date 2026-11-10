@@ -3,7 +3,7 @@
 
 #[test]
 fn a_record_pattern_arm_may_return_its_bound_field() {
-    let src = "data Box = { v: Double };\n\
+    let src = "data Box = Box { v: Double };\n\
                f b = case b of { Box r -> r };\n\
                main = do { write (Just (show (f (Box { v: 3.0 })))) stdout; return () };";
     let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(

@@ -200,7 +200,7 @@ fn a_lowercase_name_is_a_type_variable() {
 
     // A user-declared parameterized type's own variable behaves the same way.
     compile(
-        "data Box a = { unBox: a }; h :: Box b -> b; h x = x.unBox; main = h (Box { unBox: 3 });",
+        "data Box a = Box { unBox: a }; h :: Box b -> b; h x = x.unBox; main = h (Box { unBox: 3 });",
     )
     .expect("must compile");
 }
@@ -209,7 +209,7 @@ fn a_lowercase_name_is_a_type_variable() {
 fn a_declared_data_type_is_accepted() {
     // A user `data` declaration IS a type, so a signature may mention it. The
     // registry must report a constructor entry with its arity.
-    let env = env_of("data P = { x: Int }; data Pair3 a b c = { a1: a }");
+    let env = env_of("data P = P { x: Int }; data Pair3 a b c = Pair3 { a1: a }");
     assert_eq!(env.type_entry("P"), Some(TypeEntry::TypeCtor { arity: 0 }));
     assert_eq!(
         env.type_entry("Pair3"),
@@ -218,7 +218,7 @@ fn a_declared_data_type_is_accepted() {
     assert!(env.is_type_name("P"));
     assert_eq!(env.vty_of_name("P"), Some(ValueTy::Con("P".into(), vec![])));
 
-    let out = compile("data P = { x: Int }; f :: P -> Int; f p = p.x; main = f (P { x: 7 });")
+    let out = compile("data P = P { x: Int }; f :: P -> Int; f p = p.x; main = f (P { x: 7 });")
         .expect("a declared data type must be accepted");
     assert!(out.contains("Int(7)"), "got {out}");
 
@@ -226,7 +226,7 @@ fn a_declared_data_type_is_accepted() {
     // an abstract type.
     let env = env_of(
         "newtype Hz = Hz Double; type Angles = Double; type HzAlias = Hz; data Opaque; \
-         data Box a = { unBox: a };",
+         data Box a = Box { unBox: a };",
     );
     assert_eq!(env.type_entry("Hz"), Some(TypeEntry::Newtype));
     assert_eq!(
@@ -257,7 +257,7 @@ fn a_declared_data_type_is_accepted() {
 
     // An unknown type in a `data` FIELD is rejected too (the same rule, at the
     // declaration site rather than a signature).
-    let err = compile_err("data Bad = { n: Nope }; main = 1;");
+    let err = compile_err("data Bad = Bad { n: Nope }; main = 1;");
     assert!(err.contains("unknown type name `Nope`"), "got {err}");
 }
 
@@ -287,7 +287,7 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     // `Ratio` is registered later (the numeric-literal stage); the syntax is
     // proved here through a user type, which is the same `TypeExpr::TApp`.
     let out = compile(
-        "data Box a = { v: a };\ntype IntBox = Box Int;\nf :: IntBox -> Int;\nf b = b.v;\n\
+        "data Box a = Box { v: a };\ntype IntBox = Box Int;\nf :: IntBox -> Int;\nf b = b.v;\n\
          main = f (Box { v: 3 });",
     )
     .expect("a synonym may name a parameterized type");
@@ -296,7 +296,7 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     // The registry resolves the alias to the applied type, not to a name.
     // `Int` resolves to its LEAF value type, so the payload of `Box` is
     // `ValueTy::Int` — the same type a `Box Int` signature parameter has.
-    let env = env_of("data Box a = { v: a }; type IntBox = Box Int;");
+    let env = env_of("data Box a = Box { v: a }; type IntBox = Box Int;");
     assert_eq!(
         env.vty_of_name("IntBox"),
         Some(ValueTy::Con("Box".into(), vec![ValueTy::Int]))
@@ -309,7 +309,7 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     // A synonym may name ANOTHER synonym of a parameterized type, and the
     // target may nest applications.
     let env = env_of(
-        "data Box a = { v: a }; type IntBox = Box Int; type IntBox2 = IntBox; \
+        "data Box a = Box { v: a }; type IntBox = Box Int; type IntBox2 = IntBox; \
          type PairBox = Box (Box Int);",
     );
     assert_eq!(
@@ -377,7 +377,7 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
         ))
     );
     let out = compile(
-        "data Box a b = { fst_: a, snd_: b };\ntype H = Box Int;\n\
+        "data Box a b = Box { fst_: a, snd_: b };\ntype H = Box Int;\n\
          f :: H Bool -> Bool;\nf x = x.snd_;\nmain = f (Box { fst_: 1, snd_: True })",
     )
     .expect("a partially applied synonym may be applied further");
@@ -485,7 +485,7 @@ fn a_cyclic_type_synonym_is_a_clean_error() {
     // rejected.
     for src in [
         "type A = B; type B = A; main = 1.0;",
-        "data Box a = { v: a }; type A = Box A; main = 1.0;",
+        "data Box a = Box { v: a }; type A = Box A; main = 1.0;",
     ] {
         let err = compile_err(src);
         assert!(
@@ -668,7 +668,7 @@ fn a_synonym_target_is_still_a_type_position() {
     );
     let err = compile_err("type A = Nope; main = 1.0;");
     assert!(err.contains("unknown type name `Nope`"), "got {err}");
-    let err = compile_err("data Box a = { v: a }; type A = Box Int Int; main = 1.0;");
+    let err = compile_err("data Box a = Box { v: a }; type A = Box Int Int; main = 1.0;");
     assert!(err.contains("too many arguments"), "got {err}");
     // Over-applying a synonym is the same error: `type L = List` is `* -> *`,
     // so `L Int Int` supplies one argument too many.
@@ -700,7 +700,7 @@ fn an_expansion_cycle_through_nesting_is_a_clean_error() {
     for src in [
         "type A = Int -> A; main = 1.0;",
         "type A = Pair Int A; main = 1.0;",
-        "type A = B; type B = C; type C = Box A; data Box a = { v: a }; main = 1.0;",
+        "type A = B; type B = C; type C = Box A; data Box a = Box { v: a }; main = 1.0;",
     ] {
         let err = compile_err(src);
         assert!(
@@ -729,11 +729,11 @@ fn a_synonym_target_ends_at_the_next_declaration() {
     // would read `Box Int f` and fail with an unrelated message.
     for src in [
         // Semicolon-separated, one line.
-        "data Box a = { v: a }; type IntBox = Box Int; f :: IntBox -> Int; f b = b.v; main = f (Box { v: 4 })",
+        "data Box a = Box { v: a }; type IntBox = Box Int; f :: IntBox -> Int; f b = b.v; main = f (Box { v: 4 })",
         // Newline-separated without semicolons.
-        "data Box a = { v: a }\ntype IntBox = Box Int\nf :: IntBox -> Int\nf b = b.v\nmain = f (Box { v: 4 })",
+        "data Box a = Box { v: a }\ntype IntBox = Box Int\nf :: IntBox -> Int\nf b = b.v\nmain = f (Box { v: 4 })",
         // The target continuing onto the next line is still one application.
-        "data Box a = { v: a }\ntype IntBox =\n    Box Int\nf :: IntBox -> Int\nf b = b.v\nmain = f (Box { v: 4 })",
+        "data Box a = Box { v: a }\ntype IntBox =\n    Box Int\nf :: IntBox -> Int\nf b = b.v\nmain = f (Box { v: 4 })",
     ] {
         let out = compile(src).unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
         assert!(out.contains("Int(4)"), "got {out} for:\n{src}");

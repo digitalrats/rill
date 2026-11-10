@@ -1325,80 +1325,112 @@ impl<'a> Parser<'a> {
             });
         }
         self.eat(&Tok::Eq)?;
-        if self.peek().tok == Tok::LBrace {
-            // product: { f1: T1, f2: T2 }
-            self.bump();
-            let mut fields = Vec::new();
-            while self.peek().tok != Tok::RBrace {
-                let (fname, _) = self.expect_ident()?;
-                self.eat(&Tok::Colon)?;
+        // Haskell 2010 §4.1.2: EVERY data declaration names its constructor.
+        // A record is that constructor plus `{ … }` fields, not a separate form
+        // — GHC 9.10.3 rejects the constructor-less spelling
+        // (`data Box a = Box { x: a }` → `Cannot parse data constructor`).
+        let mut ctors: Vec<(String, Vec<(TypeExpr, bool)>)> = Vec::new();
+        let mut record_fields: Option<Vec<(String, TypeExpr, bool)>> = None;
+        loop {
+            let (cname, _) = self.expect_ident()?;
+            if self.peek().tok == Tok::LBrace {
+                // A RECORD constructor: `Ctor { f1: T1, f2: T2 }`. In a SUM it is
+                // one constructor among several (`data R = R { x: Int } | S`),
+                // which GHC 9.10.3 accepts; the record FIELDS are only
+                // spellable when it is the sole constructor, because
+                // `Decl::Data` is the one-record shape.
+                let fields = self.parse_record_fields()?;
+                if self.peek().tok == Tok::Pipe {
+                    return Err(self.error(
+                        "a record constructor cannot share a `data` declaration with \
+                         another constructor: spell its fields positionally",
+                    ));
+                }
+                record_fields = Some(fields);
+                ctors.push((cname, Vec::new()));
+                break;
+            }
+            let mut payload = Vec::new();
+            // A payload type stops at a newline boundary: `peek` skips layout
+            // newlines, so without this check the NEXT definition's name (e.g.
+            // `main` on the following line) would be swallowed as one more
+            // payload type. The renderer's decl separator is the bare newline —
+            // the same boundary a definition would hit.
+            //
+            // Every token that can START a type is accepted here, not only a
+            // name: a payload may be a parenthesized tuple (`Mk (Int, Double)`)
+            // or a list (`Mk [Int]`), which are ordinary type atoms
+            // (Haskell 2010 §4.1.2).
+            while !self.at_line_start()
+                && matches!(
+                    self.peek().tok,
+                    Tok::Ident(_) | Tok::Int(_) | Tok::Bang | Tok::LParen | Tok::LBracket
+                )
+            {
                 let strict = if self.peek().tok == Tok::Bang {
                     self.bump();
                     true
                 } else {
                     false
                 };
-                let t = self.parse_type_expr()?;
-                fields.push((fname, t, strict));
-                if self.peek().tok == Tok::Comma {
-                    self.bump();
-                }
+                let t = self.parse_type_single()?;
+                payload.push((t, strict));
             }
-            self.eat(&Tok::RBrace)?;
-            Ok(Decl::Data {
+            ctors.push((cname, payload));
+            // A sum declaration ends when no further constructor follows (`|`):
+            // a bare newline (the renderer's decl separator) or `;` terminates
+            // it exactly like a definition boundary would.
+            if self.peek().tok == Tok::Pipe {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        // A RECORD is a one-constructor product: its shape is `Decl::Data`, the
+        // form every field projection already reads.
+        match record_fields {
+            Some(fields) => Ok(Decl::Data {
                 name,
                 tyvars,
+                ctor: ctors.into_iter().next().map(|(c, _)| c).unwrap_or_default(),
                 fields,
                 span: self.span_from(start),
-            })
-        } else {
-            // sum: C1 T1 | C2 T2 T3
-            let mut ctors = Vec::new();
-            loop {
-                let (cname, _) = self.expect_ident()?;
-                let mut payload = Vec::new();
-                // A payload type stops at a newline boundary: `peek` skips
-                // layout newlines, so without this check the NEXT definition's
-                // name (e.g. `main` on the following line) would be swallowed
-                // as one more payload type. The renderer's decl separator is the
-                // bare newline — the same boundary a definition would hit.
-                //
-                // Every token that can START a type is accepted here, not only a
-                // name: a payload may be a parenthesized tuple (`Mk (Int,
-                // Double)`) or a list (`Mk [Int]`), which are ordinary type
-                // atoms (Haskell 2010 §4.1.2).
-                while !self.at_line_start()
-                    && matches!(
-                        self.peek().tok,
-                        Tok::Ident(_) | Tok::Int(_) | Tok::Bang | Tok::LParen | Tok::LBracket
-                    )
-                {
-                    let strict = if self.peek().tok == Tok::Bang {
-                        self.bump();
-                        true
-                    } else {
-                        false
-                    };
-                    let t = self.parse_type_single()?;
-                    payload.push((t, strict));
-                }
-                ctors.push((cname, payload));
-                // A sum declaration ends when no further constructor follows
-                // (`|`): a bare newline (the renderer's decl separator) or `;`
-                // terminates it exactly like a definition boundary would.
-                if self.peek().tok == Tok::Pipe {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            Ok(Decl::Sum {
+            }),
+            None => Ok(Decl::Sum {
                 name,
                 tyvars,
                 ctors,
                 span: self.span_from(start),
-            })
+            }),
         }
+    }
+
+    /// Parse `{ f1: T1, f2: T2 }` — a record constructor's fields. The opening
+    /// `LBrace` must already be peeked; this eats it and the closing one.
+    fn parse_record_fields(&mut self) -> Result<Vec<(String, TypeExpr, bool)>, CompileError> {
+        self.eat(&Tok::LBrace)?;
+        let mut fields = Vec::new();
+        while self.peek().tok != Tok::RBrace {
+            let (fname, _) = self.expect_ident()?;
+            if self.peek().tok == Tok::DoubleColon {
+                self.bump();
+            } else {
+                self.eat(&Tok::Colon)?;
+            }
+            let strict = if self.peek().tok == Tok::Bang {
+                self.bump();
+                true
+            } else {
+                false
+            };
+            let t = self.parse_type_expr()?;
+            fields.push((fname, t, strict));
+            if self.peek().tok == Tok::Comma {
+                self.bump();
+            }
+        }
+        self.eat(&Tok::RBrace)?;
+        Ok(fields)
     }
 
     /// Parse the inside of a `(…)` type grouping: a single grouped type
@@ -3731,7 +3763,8 @@ mod tests {
 
     #[test]
     fn parses_data_record_declaration() {
-        let p = prog("data Point = { x: Double, y: Double }; main = Point { x: 1.0, y: 2.0 }");
+        let p =
+            prog("data Point = Point { x: Double, y: Double }; main = Point { x: 1.0, y: 2.0 }");
         assert!(p.decls.iter().any(|d| matches!(d, Decl::Data { .. })));
     }
 
@@ -3743,7 +3776,7 @@ mod tests {
 
     #[test]
     fn parse_strict_product_field() {
-        let p = prog("data P = { x: !Double, y: Double }; main = P { x: 1.0, y: 2.0 }");
+        let p = prog("data P = P { x: !Double, y: Double }; main = P { x: 1.0, y: 2.0 }");
         match &p.decls[0] {
             Decl::Data { fields, .. } => {
                 assert_eq!(
@@ -3800,7 +3833,7 @@ mod tests {
 
     #[test]
     fn parses_parameterized_data_and_typeclass() {
-        let p = prog("data Box a = { value: a }; typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }; main = 1.0");
+        let p = prog("data Box a = Box { value: a }; typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }; main = 1.0");
         match &p.decls[0] {
             Decl::Data {
                 name,
@@ -4006,7 +4039,7 @@ mod tests {
 
     #[test]
     fn parses_type_application() {
-        let p = prog("data V = { xs: List Double }; main = 1.0");
+        let p = prog("data V = V { xs: List Double }; main = 1.0");
         match &p.decls[0] {
             Decl::Data { fields, .. } => {
                 assert_eq!(

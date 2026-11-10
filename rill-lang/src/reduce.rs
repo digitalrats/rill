@@ -1320,10 +1320,10 @@ mod tests {
     fn decl_ref_does_not_panic() {
         // A bare reference to a type declaration must not be inlined as a
         // signal body (declarations have no body to inline) — it stays a Ref.
-        let tokens = tokenize("data Point = { x: Double }; main = Point").unwrap();
+        let tokens = tokenize("data Point = Point { x: Double }; main = Point").unwrap();
         let program = parser::parse(
             &tokens,
-            "data Point = { x: Double }; main = Point".as_bytes(),
+            "data Point = Point { x: Double }; main = Point".as_bytes(),
         )
         .unwrap();
         let reduced = reduce(&program);

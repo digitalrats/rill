@@ -118,7 +118,7 @@ fn foldable_over_list() {
 #[test]
 fn fmap_over_user_parameterized_data() {
     let src = r"
-        data Box a = { value: a };
+        data Box a = Box { value: a };
         typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
         instance Functor Box where { fmap g b = Box { value: g b.value }; }
         main = (fmap (\x -> x * 10.0) (Box { value: 3.0 })).value;

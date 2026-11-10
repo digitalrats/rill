@@ -7,7 +7,7 @@ use rill_lang::ffi::ForeignRegistry;
 
 #[test]
 fn a_field_projection_works_in_an_instance_body_with_an_applied_head() {
-    let src = "data S a b = { unS: a };\n\
+    let src = "data S a b = S { unS: a };\n\
                typeclass R m where { r: m Double -> Double; }\n\
                instance R (S Double) where { r x = x.unS; }\n\
                main = do { write (Just (show (r (S { unS: 7.0 })))) stdout; return () };";

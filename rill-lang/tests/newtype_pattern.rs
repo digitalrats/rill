@@ -55,7 +55,7 @@ fn a_newtype_constructor_matches_in_a_function_equation() {
 #[test]
 fn a_newtype_pattern_binds_the_declared_target_type() {
     assert_eq!(
-        run("data P = { x: Double };\n\
+        run("data P = P { x: Double };\n\
              newtype N = N P;\n\
              f (N q) = q.x;\n\
              main = do { write (Just (show (f (N (P { x: 1.0 }))))) stdout; return () };"),

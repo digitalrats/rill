@@ -131,7 +131,7 @@ fn a_newtype_constructor_takes_exactly_one_field() {
 #[test]
 fn a_parameterised_data_product_is_unaffected() {
     assert_eq!(
-        run("data Box a = { unBox: a };\n\
+        run("data Box a = Box { unBox: a };\n\
              f :: Box Double -> Double;\n\
              f b = b.unBox;\n\
              main = do { write (Just (show (f (Box { unBox: 6.0 })))) stdout; return () };"),

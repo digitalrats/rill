@@ -46,7 +46,7 @@ fn function_reference_calls_value_definition() {
     // λ-parameter) called through `f` yields a VALUE output Double(5.0) — the
     // value-track form of a named function-reference call.
     let prog = run(
-        "data Point = { x: Double, y: Double }; first p = p.x; f = first; main = f (Point { x: 5.0, y: 1.0 })",
+        "data Point = Point { x: Double, y: Double }; first p = p.x; f = first; main = f (Point { x: 5.0, y: 1.0 })",
     );
     let v = prog.result().unwrap();
     assert_eq!(

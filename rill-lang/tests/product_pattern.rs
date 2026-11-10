@@ -1,7 +1,7 @@
-//! A product (`data P = { … }`) must be CONSTRUCTIBLE and MATCHABLE: the value
+//! A product (`data P = P { … }`) must be CONSTRUCTIBLE and MATCHABLE: the value
 //! its constructor builds has to be the shape its pattern destructures.
 //!
-//! Measured on the tree before this file: `data P = { x: Double }` built a
+//! Measured on the tree before this file: `data P = P { x: Double }` built a
 //! tagless `Value::Record`, while `ValueMatch`/`BranchCtor` read a constructor
 //! TAG. `f (P r) = 1.0` therefore passed (the body never reads `r`) while
 //! `f (P r) = r` silently produced no value and the first use of it faulted
@@ -31,7 +31,7 @@ fn value_of(decls: &str, expr: &str) -> String {
 fn a_product_pattern_binds_its_field() {
     assert_eq!(
         value_of(
-            "data P = { x: Double };",
+            "data P = P { x: Double };",
             "case (P { x: 7.0 }) of { P r -> r }"
         ),
         "Some(Double(7.0))"
@@ -42,7 +42,7 @@ fn a_product_pattern_binds_its_field() {
 fn a_product_pattern_binds_every_field_in_order() {
     assert_eq!(
         value_of(
-            "data P = { a: Double, b: Double };",
+            "data P = P { a: Double, b: Double };",
             "case (P { a: 1.0, b: 2.0 }) of { P x y -> x + y }"
         ),
         "Some(Double(3.0))"
@@ -89,7 +89,7 @@ fn a_multi_constructor_sum_is_unchanged() {
 fn a_record_projection_still_reads_each_field() {
     assert_eq!(
         value_of(
-            "data P = { a: Double, b: Double };",
+            "data P = P { a: Double, b: Double };",
             "(P { a: 1.0, b: 2.0 }).b"
         ),
         "Some(Double(2.0))"

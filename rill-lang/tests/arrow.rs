@@ -107,11 +107,14 @@ fn constraint_instance_container_arg_discharges() {
     // the container args AFTER the bound head (`[Double, Double]`).
     let src = r"
         typeclass Unwrap a where { unwrap: a b c -> c; }
-        data Kleisli m a b = { unKleisli: a -> m b };
-        instance (Monad m) => Unwrap (Kleisli m) where {
-            unwrap k = k.unKleisli;
+        -- `Kleisli` is a PRELUDE type, so a program that re-declares it is
+        -- `Ambiguous occurrence` at every use (GHC 9.10.3). This test needs its
+        -- OWN constructor class, so it uses a private name.
+        data MyKleisli m a b = MyKleisli { unMyKleisli: a -> m b };
+        instance (Monad m) => Unwrap (MyKleisli m) where {
+            unwrap k = k.unMyKleisli;
         }
-        main = case ((unwrap (Kleisli { unKleisli: \x -> Just x })) 3.0)
+        main = case ((unwrap (MyKleisli { unMyKleisli: \x -> Just x })) 3.0)
                 of { Just v -> v; Nothing -> 0.0; };
     ";
     let prog = run(src);
@@ -122,7 +125,7 @@ fn constraint_instance_container_arg_discharges() {
 fn field_projection_applies_as_function() {
     // `(b.f) 3.0` applies the projected closure.
     let src = r"
-        data Box = { f: Double -> Double };
+        data Box = Box { f: Double -> Double };
         b = Box { f: \x -> x * 2.0 };
         main = (b.f) 3.0;
     ";
@@ -135,7 +138,7 @@ fn let_bound_projected_closure_applies() {
     // `let u = b.f in u x`: a nullary func-value def whose body is a field
     // projection (not a `Ref`) must not drop the application during reduce.
     let src = r"
-        data Box = { f: Double -> Double };
+        data Box = Box { f: Double -> Double };
         b = Box { f: \x -> x * 2.0 };
         apply x = let u = b.f in u x;
         main = apply 3.0;
@@ -149,7 +152,7 @@ fn bare_field_projection_applies_as_function() {
     // `b.f 3.0` — a bare field projection applied as the callee (the shape
     // Task 9's Arrow instance body writes: `bind (k.unKleisli p.first) …`).
     let src = r"
-        data Box = { f: Double -> Double };
+        data Box = Box { f: Double -> Double };
         b = Box { f: \x -> x * 2.0 };
         main = b.f 3.0;
     ";
@@ -159,7 +162,7 @@ fn bare_field_projection_applies_as_function() {
 
 #[test]
 fn hkt_data_field_applies_type_parameter() {
-    // `m b` in `data K m a b = { f: a -> m b }`: the type parameter m is
+    // `m b` in `data K m a b = K { f: a -> m b }`: the type parameter m is
     // applied as a constructor. Unify m := Maybe, a := Double, b := Double.
     //
     // The field projection `k.f` is passed to a first-class closure (`apply_f
@@ -170,7 +173,7 @@ fn hkt_data_field_applies_type_parameter() {
     // TyConApp: without it, constructing `K { f: fn x -> Just x }` fails to
     // unify `m b` with `Maybe Double`.
     let src = r"
-        data K m a b = { f: a -> m b };
+        data K m a b = K { f: a -> m b };
         k = K { f: \x -> Just x };
         apply_f = \f -> \x -> f x;
         main = case (apply_f k.f 3.0) of { Just v -> v; Nothing -> 0.0; };
@@ -217,7 +220,10 @@ fn constraint_instance_resolves() {
     // (a def-call inside a match scrutinee is not β-reduced).
     let src = r"
         typeclass Arrow a where { arr: (b -> c) -> a b c; }
-        data Kleisli m a b = { unKleisli: a -> m b };
+        -- `Kleisli` is a PRELUDE type, so a program that re-declares it is
+        -- `Ambiguous occurrence` at every use (GHC 9.10.3). This test needs its
+        -- OWN constructor class, so it uses a private name.
+        data MyKleisli m a b = MyKleisli { unMyKleisli: a -> m b };
         instance (Monad m) => Arrow (Kleisli m) where {
             arr f = Kleisli { unKleisli: \x -> Just (f x) };
         }
@@ -234,7 +240,7 @@ fn single_field_record_newtype_style() {
     // `Box (fn x -> x * 2.0)` constructs a single-field record from the field
     // VALUE — newtype-style, equivalent to `Box { f: fn x -> x * 2.0 }`.
     let src = r"
-        data Box = { f: Double -> Double };
+        data Box = Box { f: Double -> Double };
         b = Box (\x -> x * 2.0);
         main = b.f 21.0;
     ";

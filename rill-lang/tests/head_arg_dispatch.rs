@@ -136,7 +136,7 @@ fn dispatch_nullary_method_ref_with_applied_head() {
     let src = r#"
         typeclass C a where { empty: a; }
         instance C (Pair Int Int) where { empty = (0,9); }
-        data Holder = { h: Pair Int Int };
+        data Holder = Holder { h: Pair Int Int };
         sum2 p = p.first + p.second;
         main = sum2 (Holder { h: empty }).h;
     "#;

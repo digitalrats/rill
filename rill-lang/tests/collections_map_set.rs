@@ -178,7 +178,7 @@ fn map_literal_value_type_is_actual_entry_type() {
     // The map literal's value type must be the ACTUAL entry type (a record),
     // not a pinned Double: projecting the looked-up record's field works.
     let prog = run(
-        r#"data P = { x: Double, y: Double }; main = case (lookup "a" { "a": P { x: 1.0, y: 2.0 } }) of { Nothing -> 0.0; Just p -> p.x; };"#,
+        r#"data P = P { x: Double, y: Double }; main = case (lookup "a" { "a": P { x: 1.0, y: 2.0 } }) of { Nothing -> 0.0; Just p -> p.x; };"#,
     );
     let v = prog.result().unwrap();
     assert_eq!(

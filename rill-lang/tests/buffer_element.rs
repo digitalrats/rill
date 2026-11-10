@@ -348,7 +348,7 @@ fn the_prelude_instances_name_the_legal_element() {
 fn a_wrong_element_is_rejected_in_data_fields_and_annotations() {
     // The element is checked EVERYWHERE a type expression can appear, not only in
     // a definition signature.
-    let err = compile_err("data B = { f: FixedBuffer Int };\nmain = 1.0;");
+    let err = compile_err("data B = B { f: FixedBuffer Int };\nmain = 1.0;");
     assert!(
         err.contains("buffer element") && err.contains("Double"),
         "a data field with a wrong element must be rejected, got: {err}"

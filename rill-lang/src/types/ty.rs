@@ -82,7 +82,7 @@ pub enum ValueTy {
     /// typeclass class variable.
     TyConVar(TypeVarId),
     /// Application of a type-constructor *variable* to arguments: `m b` in a
-    /// data-field type (`data K m a b = { f: a -> m b }`). The head is the id of
+    /// data-field type (`data K m a b = K { f: a -> m b }`). The head is the id of
     /// the data-type's type parameter (same id space as `Var`/`TyConVar`); when it
     /// resolves to a concrete constructor the application becomes `App(c, args)`.
     TyConApp(TypeVarId, Vec<ValueTy>),
@@ -462,7 +462,7 @@ pub enum NameSpace {
 /// What a name was declared AS.
 #[derive(Debug, Clone)]
 pub enum NameKind {
-    /// `data N = { … }` — a product with named fields.
+    /// `data N = N { … }` — a product with named fields.
     Record(DataInfo),
     /// `data N = A | B` — a sum (a one-constructor sum is also this).
     Sum(DataInfo),
@@ -978,7 +978,7 @@ impl TypeEnv {
     /// declared value type.
     ///
     /// A selector is an ordinary function of its record (Haskell 2010 §4.2.1),
-    /// so `data P = { x :: Double }` introduces `x :: P -> Double`. This is the
+    /// so `data P = P { x :: Double }` introduces `x :: P -> Double`. This is the
     /// ONE query that answers "which record does this name project", over BOTH
     /// declaration forms — a `data` record (including the builtin shapes like
     /// `Pair`) and a `newtype` record (`newtype Age = Age { unAge :: Int }`).
@@ -992,6 +992,48 @@ impl TypeEnv {
     /// records is an error GHC reports at the declaration (measured: 9.10.3
     /// says `Multiple declarations of 'x'`), so it is not silently resolved
     /// here — see [`Self::field_is_ambiguous`].
+    /// The TYPE a constructor name belongs to.
+    ///
+    /// A constructor is its own name (Haskell 2010 §4.1.2): `data R = Mk { x }`
+    /// declares type `R` and constructor `Mk`. Resolving `Mk` to `R` is what
+    /// lets a constructor APPLICATION type as `R` — without it the constructor
+    /// name was used as the type name and the result unified with nothing.
+    ///
+    /// Returns `None` when no declared constructor has that name, and also when
+    /// the name is AMBIGUOUS (declared by two modules).
+    pub fn type_of_ctor(&self, ctor: &str) -> Option<String> {
+        let mut found: Option<String> = None;
+        for info in self.data_types.values() {
+            for c in info.constructors() {
+                if c.name == ctor {
+                    if found.is_some() {
+                        return None;
+                    }
+                    // The type is the key whose shape holds this constructor.
+                    found = self
+                        .data_types
+                        .iter()
+                        .find(|(_, i)| i.constructors().iter().any(|k| k.name == ctor))
+                        .map(|(n, _)| n.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether a declared type is a RECORD: its single constructor names its
+    /// fields (`data R = Mk { x: Int }`), as opposed to a positional payload
+    /// (`data R = Mk Int`) or a sum.
+    pub fn is_record_shape(&self, ty: &str) -> bool {
+        match self.data_types.get(ty) {
+            Some(info) => info
+                .constructors()
+                .first()
+                .is_some_and(|c| c.fields.iter().any(|f| f.name.is_some())),
+            None => false,
+        }
+    }
+
     pub fn record_of_field(&self, field: &str) -> Option<(String, usize, ValueTy)> {
         // `data` records first: a declared type's fields are positional, and the
         // index is what the projection instruction reads.
@@ -1411,7 +1453,7 @@ typeclass Show a where {
 --  Rational -> a` (Haskell 2010 §6.4.1) names the type: a signature may only
 --  mention names the environment has already registered, and the prelude's own
 --  kind check enforces that.
-data Ratio a = { num: a, den: a };
+data Ratio a = Ratio { num: a, den: a };
 type Rational = Ratio Integer;
 
 --  Numeric tower (Report §9, verbatim).
@@ -1517,7 +1559,7 @@ typeclass Ix i where {
     rangeSize: Pair i i -> Int;
 }
 
-data Kleisli m a b = { unKleisli: a -> m b };
+data Kleisli m a b = Kleisli { unKleisli: a -> m b };
 
 typeclass Arrow a where {
     arr: (b -> c) -> a b c;
@@ -1850,7 +1892,7 @@ typeclass (Num b) => Buffer b where { }
 --  uses the same `Buffer`/`Num` tower as `FixedBuffer` because it is an
 --  ordinary buffer value in the language; what differs is where the samples
 --  come from, not what operations are available.
-data Tape a = { };
+data Tape a = Tape { };
 --  `Buffer` is a marker subclass of `Num`; the arithmetic comes from the
 --  `Num` instance. Today the prelude declares the marker instances only — the
 --  whole-buffer `Num` bodies are emitted by the compiler for these types (the
@@ -1940,18 +1982,18 @@ data STRef s a;
 data STArray s i e;
 -- The state-threading monad: a state token in, the advanced token AND the
 -- result out. `runST` supplies the initial token and discards the final one.
-data ST s a = { unST: STState -> Pair STState a };
+data ST s a = ST { unST: STState -> Pair STState a };
 -- A transactional variable: shared between threads by design, so it carries NO
 -- phantom region parameter (GHC: `data TVar a`, no `s`).
 data TVar a;
 -- The software-transactional-memory action. Like GHC's `STM`, it carries NO
 -- phantom region parameter: `atomically` is the only way to run one, and a
 -- `TVar` is shared across threads by design, so there is nothing to isolate.
-data STM a = { unSTM: STState -> Pair STState a };
+data STM a = STM { unSTM: STState -> Pair STState a };
 -- The state-threading IO monad: `IO a` is an action from the real-world token
 -- to the advanced token AND the result. The runner supplies `realWorld`; the
 -- `World` token itself is an opaque value only the runtime holds.
-data IO a = { unIO: World -> Pair World a };
+data IO a = IO { unIO: World -> Pair World a };
 -- Opaque stream handles: only runtime effects create them, so no program text
 -- can construct, project, or match one (`fromList`/`stdout` are values/effects
 -- that yield a handle).
@@ -2340,8 +2382,8 @@ foreign lofi : Double -> Double -> Double -> Double -> Double -> Double -> Doubl
 foreign eq_parametric : EqConfig -> FixedBuffer Double -> FixedBuffer Double;
 
 
-data EqBand = { freq: Double, q: Double, gain_db: Double, band_type: Int };
-data EqConfig = { bands: List EqBand };
+data EqBand = EqBand { freq: Double, q: Double, gain_db: Double, band_type: Int };
+data EqConfig = EqConfig { bands: List EqBand };
 
 main = ();
 "#;
@@ -2502,12 +2544,21 @@ fn register_prelude_with(
                     strict: *strict,
                 })
                 .collect();
+            let ctor_name = match decl {
+                Decl::Data { ctor, .. } => ctor.clone(),
+                _ => name.clone(),
+            };
             let info = DataInfo::Data(vec![ConstructorInfo {
-                name: name.clone(),
+                name: ctor_name.clone(),
                 fields: fields_ty,
             }]);
             if let Err(e) = env.bind(name, NameKind::Record(info.clone())) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
+            }
+            if ctor_name != *name {
+                if let Err(e) = env.bind(&ctor_name, NameKind::Record(info.clone())) {
+                    panic!("compiler-owned prelude declares `{ctor_name}` twice: {e}");
+                }
             }
             env.data_types.insert(name.clone(), info);
             if !tyvars.is_empty() {
@@ -3675,7 +3726,7 @@ impl TypeEnv {
     /// A separate PHASE from [`Self::register_decls`], and deliberately so. A
     /// data type's field types resolve through the alias/newtype registry, so
     /// `register_decls` (which fills that registry) must have run over the same
-    /// fragment first — that is the ordering `data P = { x: Angles }; type
+    /// fragment first — that is the ordering `data P = P { x: Angles }; type
     /// Angles = Double` needs.
     ///
     /// The split also carries an ORDER requirement ACROSS fragments: the Prelude
@@ -3690,6 +3741,7 @@ impl TypeEnv {
                 Decl::Data {
                     name,
                     tyvars,
+                    ctor,
                     fields,
                     ..
                 } => {
@@ -3705,10 +3757,17 @@ impl TypeEnv {
                         })
                         .collect();
                     let info = DataInfo::Data(vec![ConstructorInfo {
-                        name: name.clone(),
+                        name: ctor.clone(),
                         fields: fields_ty,
                     }]);
                     self.bind(name, NameKind::Record(info.clone()))?;
+                    // The CONSTRUCTOR is a name of its own too: `Box a = Box { … }`
+                    // makes `Box` usable in expressions and patterns, and two
+                    // declarations using one constructor name collide
+                    // (`Multiple declarations of 'Mk'`, measured on GHC).
+                    if ctor != name {
+                        self.bind(ctor, NameKind::Record(info.clone()))?;
+                    }
                     self.data_types.insert(name.clone(), info);
                     if !tyvars.is_empty() {
                         self.data_arities.insert(name.clone(), tyvars.len());

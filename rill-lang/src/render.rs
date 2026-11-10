@@ -100,6 +100,7 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
         Decl::Data {
             name,
             tyvars,
+            ctor,
             fields,
             ..
         } => {
@@ -107,7 +108,9 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             for tv in tyvars {
                 write!(buf, " {tv}").ok();
             }
-            write!(buf, " = {{ ").ok();
+            // The constructor is part of the declaration (Haskell 2010 §4.1.2);
+            // rendering without it produced source the parser no longer accepts.
+            write!(buf, " = {ctor} {{ ").ok();
             for (i, (fname, tname, strict)) in fields.iter().enumerate() {
                 if i > 0 {
                     write!(buf, ", ").ok();
@@ -1081,7 +1084,7 @@ mod tests {
     #[test]
     fn render_roundtrip_strict_product_data() {
         let dsl = render_roundtrip_program(
-            "data P = { x: !Double, y: Double }; main = P { x: 1.0, y: 2.0 }",
+            "data P = P { x: !Double, y: Double }; main = P { x: 1.0, y: 2.0 }",
         );
         assert!(
             dsl.contains("!Double"),

@@ -50,7 +50,7 @@ fn roundtrips_data_declaration() {
 
 #[test]
 fn roundtrips_strict_data_declaration() {
-    roundtrip("data P = { x: !Double, y: Double }; data T = C !Int | D Double; main = C 1");
+    roundtrip("data P = P { x: !Double, y: Double }; data T = C !Int | D Double; main = C 1");
 }
 
 #[test]
@@ -118,9 +118,9 @@ fn roundtrips_a_type_synonym_with_a_compound_target() {
     // serialized AST must carry the application rather than a bare name:
     // `type IntBox = Box Int`, `type Op = Int -> Int`, and a nested
     // application all round-trip.
-    roundtrip("data Box a = { v: a }; type IntBox = Box Int; main = ()");
+    roundtrip("data Box a = Box { v: a }; type IntBox = Box Int; main = ()");
     roundtrip("type Op = Int -> Int; main = ()");
-    roundtrip("data Box a = { v: a }; type PairBox = Box (Box Int); main = ()");
+    roundtrip("data Box a = Box { v: a }; type PairBox = Box (Box Int); main = ()");
     roundtrip("type Angles = Double; main = ()");
 }
 
@@ -131,7 +131,7 @@ fn renders_a_type_synonym_with_a_compound_target() {
     // fixed point asserted here is the rendered TEXT.
     use rill_lang::render::render;
     for src in [
-        "data Box a = { v: a }; type IntBox = Box Int; main = ()",
+        "data Box a = Box { v: a }; type IntBox = Box Int; main = ()",
         "type Op = Int -> Int; main = ()",
         "type IntList = List Int; type L = IntList; main = ()",
     ] {

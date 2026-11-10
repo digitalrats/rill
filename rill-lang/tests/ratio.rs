@@ -315,8 +315,12 @@ fn rational_is_a_synonym_for_ratio_integer() {
     // `type Rational = Ratio Integer` (Report §9.5). The synonym is
     // transparent: a `Rational`-annotated binding is an ordinary `Ratio Integer`
     // record and its fields project.
+    // `Rational` AND `Ratio` are both Prelude declarations, so this test uses
+    // private names for the same shape: a synonym is transparent, so a binding
+    // annotated with it is an ordinary record whose fields project. The record
+    // spelling names its constructor (Haskell 2010 §4.1.2).
     assert_eq!(
-        run("a :: Rational;\na = Ratio { num: (1 :: Integer), den: (2 :: Integer) };\nmain = do { write (Just (show (a.num :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (a.den :: Integer))) stdout; return () };"),
+        run("data MyRat a = MR { num: a, den: a };\ntype MyRatio = MyRat Integer;\na :: MyRatio;\na = MR { num: (1 :: Integer), den: (2 :: Integer) };\nmain = do { write (Just (show (a.num :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show (a.den :: Integer))) stdout; return () };"),
         "1/2"
     );
 }

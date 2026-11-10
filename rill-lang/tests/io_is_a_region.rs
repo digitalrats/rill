@@ -2,8 +2,8 @@
 //! region rules.
 //!
 //! ```haskell
-//! data IO a = { unIO: World   -> Pair World   a }
-//! data ST s a = { unST: STState -> Pair STState a }
+//! data IO a = IO { unIO: World   -> Pair World   a }
+//! data ST s a = ST { unST: STState -> Pair STState a }
 //! ```
 //!
 //! One shape, one set of rules: entering a computation enters a REGION, and

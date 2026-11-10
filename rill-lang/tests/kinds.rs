@@ -110,7 +110,7 @@ fn a_bare_binary_constructor_reports_two_missing_arguments() {
 fn a_data_field_type_is_kind_checked() {
     // A field type is a type position, not only a signature.
     assert_kind_error(
-        "data H = { h: List }; main = 1.0;",
+        "data H = H { h: List }; main = 1.0;",
         "* -> *",
         "1 more argument",
     );

@@ -3524,8 +3524,23 @@ impl<'a> Lowerer<'a> {
                     });
                     return Ok((dst, ret));
                 }
-                // Record constructor: `Point { x: 1.0 }`.
-                if let Some(info) = self.env.data_types.get(name).cloned() {
+                // Record constructor: `Point { x: 1.0 }`. The lookup is by
+                // CONSTRUCTOR: `data R = Mk { x }` spells its constructor `Mk`
+                // while the registry is keyed by `R` (Haskell 2010 §4.1.2), so
+                // asking `data_types` for the constructor name alone left the
+                // record literal unlowered inside a `do` block.
+                let record_ty: Option<String> = if self.env.data_types.contains_key(name) {
+                    Some(name.to_string())
+                } else {
+                    self.env
+                        .type_of_ctor(name)
+                        .filter(|t| self.env.is_record_shape(t))
+                };
+                if let Some(info) = record_ty
+                    .as_deref()
+                    .and_then(|t| self.env.data_types.get(t))
+                    .cloned()
+                {
                     match info {
                         DataInfo::Data(ctors) => {
                             let fields: Vec<(String, ValueTy, bool)> = ctors
@@ -3650,10 +3665,19 @@ impl<'a> Lowerer<'a> {
                             // expected type, derive them from the fields so a
                             // head-arg-aware dispatch sees `Pair Int Int` rather
                             // than a bare `Pair`.
+                            // The result type is the TYPE the constructor
+                            // belongs to, not the constructor's own name:
+                            // `data R = Mk { x }` makes `Mk { x: 1 }` an `R`.
+                            let type_name = self
+                                .env
+                                .type_of_ctor(&name)
+                                .unwrap_or_else(|| name.to_string());
                             let ret = match rec_args {
-                                Some(a) if !a.is_empty() => ValueTy::Con(Symbol::intern(name), a),
+                                Some(a) if !a.is_empty() => {
+                                    ValueTy::Con(Symbol::intern(&type_name), a)
+                                }
                                 _ => ValueTy::Con(
-                                    Symbol::intern(name),
+                                    Symbol::intern(&type_name),
                                     record_args_from_fields(&fields, &field_tys),
                                 ),
                             };
@@ -12498,7 +12522,8 @@ mod tests {
         // A product is constructor 0 of its type — the SAME instruction a sum
         // uses, so `ValueMatch`/`BranchCtor` can read its tag. Building it as a
         // tagless `Record` made a product constructible but unmatchable.
-        let ir = ir_of("data Point = { x: Double, y: Double }; main = Point { x: 1.0, y: 2.0 }");
+        let ir =
+            ir_of("data Point = Point { x: Double, y: Double }; main = Point { x: 1.0, y: 2.0 }");
         assert!(
             ir.value_blocks[0]
                 .instrs
@@ -12512,7 +12537,7 @@ mod tests {
     #[test]
     fn field_project_lowers_to_value_project() {
         let ir = ir_of(
-            "data Point = { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; main = p.x",
+            "data Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; main = p.x",
         );
         assert!(ir.value_blocks[0]
             .instrs

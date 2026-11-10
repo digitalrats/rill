@@ -142,6 +142,14 @@ pub(crate) struct Ctx {
     next: std::cell::Cell<TypeVarId>,
     subst: Subst,
     decls: HashMap<String, Scheme>,
+    /// Names that came from an already-compiled MODULE (the schemes seeded by
+    /// [`Ctx::for_module`]), not from the module being typed.
+    ///
+    /// A PRELUDE definition and a user definition may share a name — GHC reports
+    /// `Ambiguous occurrence` at the USE rather than refusing the declaration —
+    /// so the placeholder pass must not treat a seeded name as a duplicate of
+    /// the one the user is about to declare.
+    imported_names: HashSet<String>,
     /// Definition name → body expression, for every non-declaration decl that
     /// has been registered. Used to resolve a func value's transitively
     /// referenced definition at application time (see [`func_target`]).
@@ -330,6 +338,7 @@ impl Ctx {
             next: std::cell::Cell::new(next),
             subst: Subst::default(),
             decls: HashMap::new(),
+            imported_names: HashSet::new(),
             decl_bodies: HashMap::new(),
             locals: HashMap::new(),
             env,
@@ -353,6 +362,7 @@ impl Ctx {
         };
         for (name, scheme, body) in schemes {
             ctx.decls.insert(name.clone(), scheme.clone());
+            ctx.imported_names.insert(name.clone());
             if let Some(b) = body {
                 ctx.decl_bodies.insert(name.clone(), b.clone());
             }
@@ -1411,7 +1421,7 @@ pub(crate) fn data_field_vty_with_free(
 }
 
 /// Substitute a parameterized record's type params into a field type
-/// (`data Kleisli m a b = { unKleisli: a -> m b }` → projecting `unKleisli` off
+/// (`data Kleisli m a b = Kleisli { unKleisli: a -> m b }` → projecting `unKleisli` off
 /// `Kleisli Maybe Double Double` yields `Double -> Maybe Double`). The env's field
 /// types carry PLACEHOLDER ids (`Var(k)` for the k-th param, `TyConApp` heads in
 /// the same id space); the record's concrete args fill them in positionally.
@@ -3364,7 +3374,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             .check_instance_head(&class, &info.head, Span::new(0, 0))?;
         // A prelude-DECLARED instance's BODY is trusted compiler machinery;
         // validating it here would type it against the USER's data environment,
-        // where a legal shadowing declaration (`data Pair = { x, y }`) can make
+        // where a legal shadowing declaration (`data Pair = Pair { x, y }`) can make
         // a prelude body's field names unresolvable. Its body is still typed at
         // every call site (do-notation binds through `Monad IO`).
         //
@@ -3650,7 +3660,7 @@ pub fn infer_program_with_entry(
     // newtypes, typeclasses, instances); phase 2 resolves data-type
     // field/payload types against the COMPLETE alias/newtype environment. A
     // single-pass registration would wrongly reject
-    // `data P = { x: Angles }; type Angles = Double; ...`.
+    // `data P = P { x: Angles }; type Angles = Double; ...`.
     // The program is cloned so the prelude-combinator typing (below) can rewrite
     // it in place; inference, reduce and lower all consume the desugared form.
     let mut program = program.clone();
@@ -4729,7 +4739,10 @@ fn infer_decl_group_inner(
         if decl.is_type_declaration() {
             continue;
         }
-        if ctx.decls.contains_key(decl.name()) {
+        // A name the PRELUDE (or any imported module) already provides is not a
+        // duplicate: both bindings exist and the USE is what reports the
+        // ambiguity. Only two declarations in THIS module collide here.
+        if ctx.decls.contains_key(decl.name()) && !ctx.imported_names.contains(decl.name()) {
             return Err(CompileError::Type {
                 msg: format!("duplicate definition `{}`", decl.name()),
                 span: decl.body().span(),
@@ -6485,8 +6498,8 @@ fn infer_expr_expected(
                     Some(info) => {
                         let fty = info.field_named(field).map(|(_, f)| f.ty.clone());
                         match fty {
-                            // Parameterized user data (`data Box a = { value: a }`,
-                            // `data Kleisli m a b = { unKleisli: a -> m b }`):
+                            // Parameterized user data (`data Box a = Box { value: a }`,
+                            // `data Kleisli m a b = Kleisli { unKleisli: a -> m b }`):
                             // substitute the record's concrete type args for the
                             // field type's placeholder positions.
                             Some(ft) if !args.is_empty() => {
@@ -7664,10 +7677,10 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
         return Ok(ArrowTy::value_channel(vty.clone()));
     }
     // A RECORD FIELD SELECTOR is an ordinary function of its record (Haskell
-    // 2010 §4.2.1): `data P = { x :: Double }` introduces `x :: P -> Double`,
+    // 2010 §4.2.1): `data P = P { x :: Double }` introduces `x :: P -> Double`,
     // and `newtype Age = Age { unAge :: Int }` does the same. The record's own
     // parameters stay as fresh variables, so one selector serves every
-    // instantiation (`data Box a = { unBox :: a }` gives `unBox :: Box t -> t`).
+    // instantiation (`data Box a = Box { unBox :: a }` gives `unBox :: Box t -> t`).
     if let Some(selector) = field_selector_scheme(ctx, name) {
         return Ok(selector);
     }
@@ -7680,8 +7693,8 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
 /// The type of a record field SELECTOR used as a value, or `None` when `name` is
 /// not a declared field of exactly one record.
 ///
-/// `data P = { x :: Double }` yields `P -> Double`. A parameterised record
-/// (`data Box a = { unBox :: a }`) yields `Box t -> t` with `t` fresh, and its
+/// `data P = P { x :: Double }` yields `P -> Double`. A parameterised record
+/// (`data Box a = Box { unBox :: a }`) yields `Box t -> t` with `t` fresh, and its
 /// field type's `Var(k)` placeholders are substituted with those fresh
 /// variables — the same substitution a projection performs, so the selector and
 /// `p.unBox` cannot disagree.
@@ -8820,7 +8833,7 @@ fn infer_apply_impl_inner(
                 span,
             });
         }
-        // Real ST (`data ST s a = { unST: STState -> Pair STState a }`): the
+        // Real ST (`data ST s a = ST { unST: STState -> Pair STState a }`): the
         // body's type is `ST s a`, so its state parameter must be THIS region's
         // phantom and the region's result is the payload `a`. Unifying the
         // parameter with `TyConVar(s_id)` links every `STRef` the body created
@@ -9066,7 +9079,28 @@ fn infer_apply_impl_inner(
     }
     // Data-type constructors take priority over builtins and user definitions:
     // ctor names (`Circle`, `Point`) are never builtins.
-    if let Some(info) = ctx.env.data_types.get(name).cloned() {
+    //
+    // The lookup is by CONSTRUCTOR first: `data R = Mk { x }` declares type `R`
+    // and constructor `Mk`, so a program spells `Mk { … }` while the registry is
+    // keyed by `R` (Haskell 2010 §4.1.2). Falling back to `data_types.get(name)`
+    // alone made a differently-named constructor unresolvable, and the record
+    // literal typed as a function.
+    let data_name: Option<String> = if ctx.env.data_types.contains_key(name) {
+        Some(name.to_string())
+    } else {
+        // Only a RECORD constructor resolves this way. A sum constructor
+        // (`Just`, `Rect`, `IP`) is handled by the sum path below, which reads
+        // its POSITIONAL payload; routing it here made `Just x` demand a record
+        // literal.
+        ctx.env
+            .type_of_ctor(name)
+            .filter(|t| ctx.env.is_record_shape(t))
+    };
+    if let Some(info) = data_name
+        .as_deref()
+        .and_then(|t| ctx.env.data_types.get(t))
+        .cloned()
+    {
         match info {
             DataInfo::Data(fields) => {
                 // A product constructor's fields, in declaration order. The
@@ -9258,7 +9292,8 @@ fn infer_apply_impl_inner(
                 // fields. `Var(k+1)` and the `TyConApp` head share one id
                 // space, so resolving `Var(k+1)` yields the concrete type
                 // (m → Maybe, a → Double, b → Double).
-                match ctx.env.type_ctor_arity(name) {
+                let ty_for_arity = data_name.as_deref().unwrap_or(name);
+                match ctx.env.type_ctor_arity(ty_for_arity) {
                     Some(arity) if arity > 0 => {
                         let arg_tys: Vec<ValueTy> = (0..arity)
                             .map(|k| {
@@ -9283,12 +9318,19 @@ fn infer_apply_impl_inner(
                                 }
                             })
                             .collect();
-                        return Ok(ArrowTy::value_channel(ValueTy::Con(name.into(), arg_tys)));
+                        // The RESULT is the TYPE the constructor belongs to,
+                        // not the constructor's own spelling.
+                        let ty_name = data_name.as_deref().unwrap_or(name);
+                        return Ok(ArrowTy::value_channel(ValueTy::Con(
+                            ty_name.into(),
+                            arg_tys,
+                        )));
                     }
                     // A MONOMORPHIC record: it carries no type arguments. The
                     // freshly resolved field types are not its type args.
                     _ => {
-                        return Ok(ArrowTy::value_channel(ValueTy::Con(name.into(), vec![])));
+                        let ty_name = data_name.as_deref().unwrap_or(name);
+                        return Ok(ArrowTy::value_channel(ValueTy::Con(ty_name.into(), vec![])));
                     }
                 }
             }
@@ -11618,6 +11660,7 @@ mod tests {
             next: std::cell::Cell::new(0),
             subst: Subst::default(),
             decls: HashMap::new(),
+            imported_names: HashSet::new(),
             decl_bodies: HashMap::new(),
             locals: HashMap::new(),
             env: TypeEnv::with_builtins(),
@@ -11728,7 +11771,7 @@ mod tests {
         // reach the type environment, because ctor lowering reads `DataInfo`
         // (never the AST) when deciding where to force.
         let t = ty_of(
-            "data T = C !Double; data P = { x: !Double, y: Double }; foo = P { x: 1.0, y: 2.0 }",
+            "data T = C !Double; data P = P { x: !Double, y: Double }; foo = P { x: 1.0, y: 2.0 }",
         )
         .unwrap();
         // Both declarations are the ONE data shape; only one has named fields.
@@ -11897,6 +11940,7 @@ mod tests {
                 next: std::cell::Cell::new(0),
                 subst: Subst::default(),
                 decls: HashMap::new(),
+                imported_names: HashSet::new(),
                 decl_bodies: HashMap::new(),
                 locals: HashMap::new(),
                 env: TypeEnv::with_builtins(),
@@ -12017,7 +12061,7 @@ mod tests {
     #[test]
     fn int_float_mismatch_errors() {
         // A `Double` field does not unify with an `Int` field type.
-        assert!(ty_of("data P = { f: Int }; foo = P { f: 1.0 }").is_err());
+        assert!(ty_of("data P = P { f: Int }; foo = P { f: 1.0 }").is_err());
     }
 
     #[test]
@@ -12069,7 +12113,8 @@ mod tests {
     #[test]
     fn data_record_constructor_infers_value_channel() {
         let t =
-            ty_of("data Point = { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }").unwrap();
+            ty_of("data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }")
+                .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("Point".into(), vec![])
@@ -12078,9 +12123,10 @@ mod tests {
 
     #[test]
     fn field_project_produces_float_value() {
-        let t =
-            ty_of("data Point = { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x")
-                .unwrap();
+        let t = ty_of(
+            "data Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x",
+        )
+        .unwrap();
         assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
     }
 
@@ -12096,7 +12142,7 @@ mod tests {
     #[test]
     fn field_update_preserves_record_type() {
         let t = ty_of(
-            "data Point = { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x := 3.0",
+            "data Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x := 3.0",
         )
         .unwrap();
         assert_eq!(
@@ -12171,13 +12217,15 @@ mod tests {
 
     #[test]
     fn record_ctor_missing_field_is_error() {
-        assert!(ty_of("data Point = { x: Double, y: Double }; foo = Point { x: 1.0 }").is_err());
+        assert!(
+            ty_of("data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0 }").is_err()
+        );
     }
 
     #[test]
     fn record_ctor_duplicate_field_is_error() {
         assert!(ty_of(
-            "data Point = { x: Double, y: Double }; foo = Point { x: 1.0, x: 2.0, y: 3.0 }"
+            "data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, x: 2.0, y: 3.0 }"
         )
         .is_err());
     }
@@ -12246,7 +12294,8 @@ mod tests {
     fn type_after_data_resolves() {
         // Regression: the synonym is declared AFTER the data type that uses it.
         // Registration must be order-independent (two-phase: aliases first).
-        let t = ty_of("data P = { x: Angles }; type Angles = Double; foo = P { x: 1.0 }").unwrap();
+        let t =
+            ty_of("data P = P { x: Angles }; type Angles = Double; foo = P { x: 1.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("P".into(), vec![])
@@ -12259,7 +12308,7 @@ mod tests {
         // must resolve to `Newtype("Hz")` (not `Data("Hz")`), so constructing
         // it requires the explicit `Hz 440.0` wrapper.
         let t =
-            ty_of("data P = { f: Hz }; newtype Hz = Hz Double; foo = P { f: Hz 440.0 }").unwrap();
+            ty_of("data P = P { f: Hz }; newtype Hz = Hz Double; foo = P { f: Hz 440.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("P".into(), vec![])
@@ -12267,13 +12316,15 @@ mod tests {
         // Newtypes are distinct wrappers: a bare Double does not satisfy a Hz
         // field (no automatic wrapping) — this is what the ordering fix buys
         // (a pre-fix `Data("Hz")` field would accept nothing, not even `Hz 440.0`).
-        assert!(ty_of("data P = { f: Hz }; newtype Hz = Hz Double; foo = P { f: 440.0 }").is_err());
+        assert!(
+            ty_of("data P = P { f: Hz }; newtype Hz = Hz Double; foo = P { f: 440.0 }").is_err()
+        );
     }
 
     #[test]
     fn chained_alias_resolves() {
         let t =
-            ty_of("data P = { f: A }; type A = B; type B = Double; foo = P { f: 1.0 }").unwrap();
+            ty_of("data P = P { f: A }; type A = B; type B = Double; foo = P { f: 1.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("P".into(), vec![])
@@ -12297,7 +12348,8 @@ mod tests {
     #[test]
     fn acyclic_data_type_still_compiles() {
         let t =
-            ty_of("data Point = { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }").unwrap();
+            ty_of("data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }")
+                .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con("Point".into(), vec![])
@@ -12379,7 +12431,7 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
-            ty_with("data World; data Box = { w: World }; foo = 1.0").is_ok(),
+            ty_with("data World; data Box = Box { w: World }; foo = 1.0").is_ok(),
             "an opaque type must be nameable in a type position"
         );
         assert!(
@@ -12394,7 +12446,7 @@ mod tests {
         // match against: both are compile-time errors. The record wrapper
         // pins the binder's type so the projection/match is not deferred.
         let err = match ty_with(
-            "data World; data Box = { w: World }; name b = let v = b.w in v.name; foo = 1.0",
+            "data World; data Box = Box { w: World }; name b = let v = b.w in v.name; foo = 1.0",
         ) {
             Ok(_) => panic!("projecting a field of an opaque type must be rejected"),
             Err(e) => e,
@@ -12405,7 +12457,7 @@ mod tests {
             "unexpected error: {err}"
         );
         let err = match ty_with(
-            "data W; data Box = { w: W }; first b = let v = b.w in case v of { W -> 1.0 }; foo = 1.0",
+            "data W; data Box = Box { w: W }; first b = let v = b.w in case v of { W -> 1.0 }; foo = 1.0",
         ) {
             Ok(_) => panic!("matching an opaque type's nonexistent constructor must be rejected"),
             Err(e) => e,

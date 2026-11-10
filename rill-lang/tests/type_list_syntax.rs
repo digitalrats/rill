@@ -124,7 +124,7 @@ fn list_syntax_is_an_atom_in_every_type_position() {
     // A data field and a data payload are type positions too.
     assert_eq!(
         sig_of(
-            "data H = { h: [Int] }; g :: H -> Int; g x = 1; main = 1.0;",
+            "data H = H { h: [Int] }; g :: H -> Int; g x = 1; main = 1.0;",
             "g"
         ),
         TypeExpr::TFunc(
@@ -133,7 +133,7 @@ fn list_syntax_is_an_atom_in_every_type_position() {
         )
     );
     assert!(
-        try_compile("data H = { h: [Maybe [Int]] }; main = 1.0;").is_ok(),
+        try_compile("data H = H { h: [Maybe [Int]] }; main = 1.0;").is_ok(),
         "a nested list field type must compile"
     );
     assert!(
@@ -355,14 +355,14 @@ fn bracket_and_list_syntax_build_the_same_tree() {
 
 #[test]
 fn an_ffi_record_schema_reads_a_bracketed_list_field() {
-    // `bands: [EqBand]` must produce the same BandList schema entry the nominal
-    // `bands: List EqBand` produces — the FFI side sees one shape, not two.
+    // `bands: [MyBand]` must produce the same BandList schema entry the nominal
+    // `bands: List MyBand` produces — the FFI side sees one shape, not two.
     use rill_lang::types::ffi::FfiScalar;
 
     let schema_of = |field_ty: &str| {
         let src = format!(
-            "data EqBand = {{ freq: Double }}\n\
-             data Cfg = {{ bands: {field_ty} }}\n\
+            "data MyBand = MyBand {{ freq: Double }}\n\
+             data Cfg = Cfg {{ bands: {field_ty} }}\n\
              main = 1.0"
         );
         let toks = tokenize(&src).unwrap();
@@ -373,15 +373,15 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
             .expect("the record schema must be readable")
     };
 
-    let nominal = schema_of("List EqBand");
-    let bracket = schema_of("[EqBand]");
+    let nominal = schema_of("List MyBand");
+    let bracket = schema_of("[MyBand]");
     assert_eq!(
         bracket, nominal,
-        "`[EqBand]` and `List EqBand` must produce the same record schema"
+        "`[MyBand]` and `List MyBand` must produce the same record schema"
     );
     assert!(
-        matches!(&bracket.fields[0].1, FfiScalar::BandList(t) if t == "EqBand"),
-        "the bracketed field must classify as a BandList of `EqBand`, got {:?}",
+        matches!(&bracket.fields[0].1, FfiScalar::BandList(t) if t == "MyBand"),
+        "the bracketed field must classify as a BandList of `MyBand`, got {:?}",
         bracket.fields
     );
 }

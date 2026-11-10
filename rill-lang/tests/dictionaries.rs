@@ -1289,7 +1289,7 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
     let ir = ir_of(
         r#"
         typeclass Arrow a where { arr: (b -> c) -> a b c; }
-        data K m a b = { unK: a -> m b };
+        data K m a b = K { unK: a -> m b };
         instance (Monad m) => Arrow (K m) where { arr f = K { unK: \x -> Just (f x) }; }
         ap k x = k.unK x;
         lifted = ap (arr (\x -> x * 2.0)) 3.0;
@@ -1341,7 +1341,7 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
     let world = eval(
         r#"
         typeclass Arrow a where { arr: (b -> c) -> a b c; }
-        data K m a b = { unK: a -> m b };
+        data K m a b = K { unK: a -> m b };
         instance (Monad m) => Arrow (K m) where { arr f = K { unK: \x -> Just (f x) }; }
         ap k x = k.unK x;
         "#,

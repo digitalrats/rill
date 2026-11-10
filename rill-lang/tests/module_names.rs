@@ -37,7 +37,7 @@ fn every_declaration_kind_reaches_the_one_table() {
     // The registry question, not a compile question: after registration each
     // declared name has exactly one binding, whatever kind it is.
     let env = env_of(
-        "data R = { x: Double };\ndata S = A | B;\ndata O;\nnewtype N = N Double;\n\
+        "data R = R { x: Double };\ndata S = A | B;\ndata O;\nnewtype N = N Double;\n\
          type Al = Double;\ntypeclass C a where { m: a; };",
     );
     for name in ["R", "S", "O", "N", "Al", "C", "A", "B"] {
@@ -65,7 +65,7 @@ fn assert_duplicate(src: &str, what: &str) {
 #[test]
 fn two_data_declarations_of_one_name_collide() {
     assert_duplicate(
-        "data P = { x: Double };\ndata P = { y: Double };\nmain = 1.0;",
+        "data P = P { x: Double };\ndata P = Q { y: Double };\nmain = 1.0;",
         "data then data",
     );
 }
@@ -109,14 +109,14 @@ fn one_constructor_name_in_two_types_collides() {
 #[test]
 fn a_type_and_a_value_may_share_a_name() {
     assert!(
-        err("data P = { x: Double };\nP = 1.0;\nmain = 1.0;").is_empty(),
+        err("data P = P { x: Double };\nP = 1.0;\nmain = 1.0;").is_empty(),
         "Haskell 2010 §1.4 keeps types and values in separate spaces"
     );
 }
 
 #[test]
 fn distinct_names_are_unaffected() {
-    assert!(err("data A = { x: Double };\ndata B = { y: Double };\nmain = 1.0;").is_empty());
+    assert!(err("data A = A { x: Double };\ndata B = B { y: Double };\nmain = 1.0;").is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -138,7 +138,7 @@ fn a_prelude_name_surviving_a_user_declaration_is_still_visible() {
     // merge_prelude_decls used to DROP the Prelude decl when a user name
     // matched it. GHC keeps both; both must be registered.
     //
-    // `Ratio` is a real PRELUDE declaration (`data Ratio a = { num, den }`),
+    // `Ratio` is a real PRELUDE declaration (`data Ratio a = Ratio { num, den }`),
     // unlike `Maybe`, which is a seeded builtin shape and not a module
     // declaration at all.
     let env = env_of("data Ratio a = R a;");
