@@ -125,6 +125,12 @@ pub enum Tok {
     Le,
     /// `>=`
     Ge,
+    /// `*>` — `Applicative`, `infixl 4` (GHC 9.10.3: `(*>) :: f a -> f b -> f b`).
+    StarGt,
+    /// `<*>` — the `Applicative` application method (GHC 9.10.3).
+    LtStarGt,
+    /// `<*` — `Applicative`, `infixl 4` (GHC 9.10.3: `(<*) :: f a -> f b -> f a`).
+    LtStar,
     /// `>>=` — Monad bind, `infixl 1` (Haskell 2010 §4.4.2).
     Bind,
     /// `>>` — Monad sequence, `infixl 1` (Haskell 2010 §4.4.2).
@@ -135,6 +141,10 @@ pub enum Tok {
     OrOr,
     /// `do` keyword — monadic sequencing block.
     KwDo,
+    /// `<->` — a user operator whose spelling begins with `<-`.
+    LArrowGt,
+    /// `<+>` — the `Arrow`-vocabulary operator, checked before `<*>`.
+    LtPlusGt,
     /// `<-` — do-block monadic binding.
     LArrow,
     /// `\` — lambda literal `\x -> body`.
@@ -607,6 +617,35 @@ pub fn tokenize_with(src: &str, allow_hash_names: bool) -> Result<Vec<Token>, Co
             });
             continue;
         }
+        // `*>` and `<*` — the `Applicative` sequencing operators. They must be
+        // tested BEFORE the single-character `*` / `<` rules, or the prefix is
+        // consumed and the pair never forms.
+        if c == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            i += 2;
+            out.push(Token {
+                tok: Tok::StarGt,
+                span: Span::new(start, i),
+            });
+            continue;
+        }
+        // `<*>` before `<*`: the longer operator must win, or `(<*>)` lexes as
+        // `<*` followed by `>` and never parses.
+        if c == b'<' && i + 2 < bytes.len() && bytes[i + 1] == b'*' && bytes[i + 2] == b'>' {
+            i += 3;
+            out.push(Token {
+                tok: Tok::LtStarGt,
+                span: Span::new(start, i),
+            });
+            continue;
+        }
+        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            out.push(Token {
+                tok: Tok::LtStar,
+                span: Span::new(start, i),
+            });
+            continue;
+        }
         if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
             i += 2;
             out.push(Token {
@@ -619,6 +658,28 @@ pub fn tokenize_with(src: &str, allow_hash_names: bool) -> Result<Vec<Token>, Co
             i += 2;
             out.push(Token {
                 tok: Tok::AndAnd,
+                span: Span::new(start, i),
+            });
+            continue;
+        }
+        // `<+>` before `<*>` and `<*`: the LONGEST operator wins, else `(<+>)`
+        // lexes as `<` `+` `>` and can never be a method name.
+        if c == b'<' && i + 2 < bytes.len() && bytes[i + 1] == b'+' && bytes[i + 2] == b'>' {
+            i += 3;
+            out.push(Token {
+                tok: Tok::LtPlusGt,
+                span: Span::new(start, i),
+            });
+            continue;
+        }
+        // `<->` before `<-`: a user operator whose name STARTS with `<-` must
+        // lex as one token, or `( <-> )` splits into `<-` and `>` and can never
+        // be a method name. The do-block binding `<-` is unaffected: a statement
+        // writes `x <- m`, never `x <-> m`.
+        if c == b'<' && i + 2 < bytes.len() && bytes[i + 1] == b'-' && bytes[i + 2] == b'>' {
+            i += 3;
+            out.push(Token {
+                tok: Tok::LArrowGt,
                 span: Span::new(start, i),
             });
             continue;

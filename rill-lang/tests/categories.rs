@@ -71,7 +71,7 @@ fn append_list_and_concat_string() {
 fn monad_bind_maybe_short_circuits_nothing() {
     // bind (Nothing) f = Nothing
     let prog = run(
-        r"main = case (bind (Nothing) (\x -> Just (x + 1.0))) of { Nothing -> 0.0; Just x -> x; };",
+        r"main = case ((>>=) (Nothing) (\x -> Just (x + 1.0))) of { Nothing -> 0.0; Just x -> x; };",
     );
     assert_eq!(out_float(&prog), 0.0);
 }
@@ -79,14 +79,14 @@ fn monad_bind_maybe_short_circuits_nothing() {
 #[test]
 fn monad_bind_maybe_chains() {
     let prog = run(
-        r"main = case (bind (Just 1.0) (\x -> Just (x + 2.0))) of { Nothing -> 0.0; Just x -> x; };",
+        r"main = case ((>>=) (Just 1.0) (\x -> Just (x + 2.0))) of { Nothing -> 0.0; Just x -> x; };",
     );
     assert_eq!(out_float(&prog), 3.0);
 }
 
 #[test]
 fn monad_bind_list_concat() {
-    let prog = run(r"main = length (bind [1.0, 2.0] (\x -> [x, x]));");
+    let prog = run(r"main = length ((>>=) [1.0, 2.0] (\x -> [x, x]));");
     assert_eq!(out_int(&prog), 4);
 }
 
@@ -177,7 +177,7 @@ fn applicative_pure_auto_derived_from_monad() {
     // `instance Monad Maybe`. `pure` is result-directed: the expected type
     // comes from `bind`'s second argument signature (a -> m b).
     let src = r"
-        main = case (bind (Just 1.0) (\x -> pure x)) of { Nothing -> 0.0; Just z -> z; };
+        main = case ((>>=) (Just 1.0) (\x -> pure x)) of { Nothing -> 0.0; Just z -> z; };
     ";
     let prog = run(src);
     assert_eq!(out_float(&prog), 1.0);

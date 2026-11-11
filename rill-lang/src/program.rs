@@ -351,6 +351,15 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     pub(crate) regions: Vec<RegionState>,
     /// The id of each open region, parallel to [`Self::regions`].
     pub(crate) region_ids: Vec<u32>,
+    /// The ONE `World` token this world owns, allocated on first use.
+    ///
+    /// `World` is the ARENA ITSELF — GHC measures `State# RealWorld ::
+    /// ZeroBitType` (zero bits, and nothing at the value level accepts one) —
+    /// so a token must not be a per-action heap node. Every `IO` application
+    /// nevertheless threads a value through the erased newtype body, so the
+    /// world keeps exactly ONE slot and every action borrows it. Measured
+    /// before: one `Opaque` slot per run; after: one per world.
+    pub(crate) world_token: Option<crate::arena::ArenaRef>,
     /// The next region id to hand out. Only grows, so a released region's id is
     /// never reused and a stale token cannot alias a later region.
     pub(crate) next_region: u32,
@@ -433,6 +442,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             forked: Vec::new(),
             regions: Vec::new(),
             region_ids: Vec::new(),
+            world_token: None,
             next_region: 0,
             st_cells: Vec::new(),
             dicts: Vec::new(),
@@ -518,6 +528,9 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.drops_scratch = Vec::with_capacity(max_drops(ir));
         self.regions.clear();
         self.region_ids.clear();
+        // The ONE world token is this world's, not a run's: it survives a
+        // re-seat. Dropping it here would re-allocate (and leak) on the next
+        // run; the run-end cleanup already frees everything it allocated.
         self.next_region = 0;
         self.st_cells.clear();
         self.block_len = 0;

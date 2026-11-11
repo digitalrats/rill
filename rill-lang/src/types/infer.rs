@@ -526,7 +526,7 @@ impl GivenVar {
             // fall back to the NAME the signature spells.
             None => matches!(
                 t,
-                ValueTy::Con(n, _) | ValueTy::Newtype(n, _) if *n == self.name.as_str()
+                ValueTy::Con(n, _) if *n == self.name.as_str()
             ),
         }
     }
@@ -1178,6 +1178,15 @@ fn record_selection(ctx: &mut Ctx, span: Span, class: &str, evidence: &ValueTy) 
 ///
 /// Also consulted by lowering to align a recovered λ-parameter list with a
 /// definition's λ-nest depth before specializing it per call site.
+/// The number of leading unary arrows in a value type — the λ-count a scheme
+/// for that type must carry (`a -> b -> c` is 2).
+fn thunk_depth(ty: &ValueTy) -> usize {
+    match ty {
+        ValueTy::Thunk(_, r) => 1 + thunk_depth(r),
+        _ => 0,
+    }
+}
+
 pub(crate) fn leading_lambda_count(body: &Expr) -> usize {
     match body {
         Expr::Lambda { body, .. } => 1 + leading_lambda_count(body),
@@ -1323,9 +1332,7 @@ fn max_placeholder(ty: &ValueTy) -> u32 {
     match ty {
         ValueTy::Var(k) | ValueTy::TyConVar(k) => *k,
         ValueTy::TyConApp(f, xs) => xs.iter().map(max_placeholder).fold(*f, |acc, x| acc.max(x)),
-        ValueTy::Con(_, xs) | ValueTy::Newtype(_, xs) => {
-            xs.iter().map(max_placeholder).max().unwrap_or(0)
-        }
+        ValueTy::Con(_, xs) => xs.iter().map(max_placeholder).max().unwrap_or(0),
         ValueTy::Thunk(arg, ret) => max_placeholder(arg).max(max_placeholder(ret)),
         _ => 0,
     }
@@ -1440,7 +1447,7 @@ pub(crate) fn substitute_field_params(fty: &ValueTy, args: &[ValueTy]) -> ValueT
                 let sub_args = xs.iter().map(|x| sub(x, args)).collect();
                 match head {
                     Some(ValueTy::Con(c, _)) => ValueTy::Con(c, sub_args),
-                    Some(ValueTy::Newtype(c, _)) => ValueTy::Newtype(c, sub_args),
+                    Some(ValueTy::Con(c, _)) => ValueTy::Con(c, sub_args),
                     // An unresolved head (a fresh record type arg) carries the
                     // LIVE var id, not the placeholder id — so the substituted
                     // field type participates in live unification (`m := Maybe`)
@@ -1452,9 +1459,7 @@ pub(crate) fn substitute_field_params(fty: &ValueTy, args: &[ValueTy]) -> ValueT
             }
             ValueTy::Thunk(a, r) => ValueTy::thunk(sub(a, args), sub(r, args)),
             ValueTy::Con(n, a) => ValueTy::Con(n.clone(), a.iter().map(|x| sub(x, args)).collect()),
-            ValueTy::Newtype(n, a) => {
-                ValueTy::Newtype(n.clone(), a.iter().map(|x| sub(x, args)).collect())
-            }
+            ValueTy::Con(n, a) => ValueTy::Con(n.clone(), a.iter().map(|x| sub(x, args)).collect()),
             t => t.clone(),
         }
     }
@@ -1981,6 +1986,9 @@ fn bind_constraint_instance(
         Some(i) => (i.head_args.clone(), i.constraints.clone()),
         None => (vec![], vec![]),
     };
+    // A NEWTYPE head carries its arguments in `Newtype`, not `Con` — GHC
+    // declares `IO`/`ST s`/`STM` as newtypes, so a partial instance head
+    // (`instance Monad (ST s)`) must read `s` from the newtype's arguments.
     let concrete_args = match container_vty {
         ValueTy::Con(_, a) => a.clone(),
         _ => vec![],
@@ -2254,7 +2262,7 @@ pub(crate) fn method_dispatch_key(
     // m)` applied to `Kleisli Maybe b c` binds `m := Maybe`. They travel with the
     // evidence so the dictionary planner can name the pair it cannot build.
     let lead: Vec<ValueTy> = match selector_ty {
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
+        ValueTy::Con(_, args) => {
             let n = env
                 .instances
                 .get(class_name)
@@ -2293,9 +2301,7 @@ pub(crate) fn first_arg_solves_class_var(env: &TypeEnv, name: &str, selector_ty:
     fn value_has_var(ty: &ValueTy, var: TypeVarId) -> bool {
         match ty {
             ValueTy::Var(id) | ValueTy::TyConVar(id) => *id == var,
-            ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
-                args.iter().any(|t| value_has_var(t, var))
-            }
+            ValueTy::Con(_, args) => args.iter().any(|t| value_has_var(t, var)),
             ValueTy::Thunk(arg, ret) => value_has_var(arg, var) || value_has_var(ret, var),
             ValueTy::TyConApp(id, args) => *id == var || args.iter().any(|t| value_has_var(t, var)),
             // The element is part of the buffer type.
@@ -2441,13 +2447,21 @@ fn conv(
     te: &crate::ast::TypeExpr,
 ) -> ValueTy {
     match te {
+        // The class variable ALONE stands for the constructor (a HEAD), never
+        // for the head applied to the instance's own arguments. `f` in
+        // `Functor f` is `* -> *`; spelling it `Con("IO", [fresh])` made every
+        // occurrence of the bare `f` a fully applied type, so a method value
+        // read as a result instead of a function ("expression expects 0
+        // argument(s), got 1"). The LEADING arguments belong to an APPLICATION
+        // (`f a`), which `TApp` below consumes.
         crate::ast::TypeExpr::TName(n) if n == class_var => match class_var_subst {
-            ClassVarSubst::Ctor(c, lead) => match resolve_type_name(env, c) {
-                ValueTy::Con(n, _) | ValueTy::Newtype(n, _) if !lead.is_empty() => {
-                    ValueTy::Con(n, lead.clone())
-                }
-                other => other,
-            },
+            // The bare class variable is the HEAD ONLY. `resolve_type_name`
+            // answers with the FULLY APPLIED form (a bare `W` means `W a` for
+            // every parameter — right in a type position, wrong here): splicing
+            // the application's arguments onto that placeholder gave `W` TWO
+            // arguments, so `fmap g m` in `instance Functor W` could not unify
+            // with the real `W a`.
+            ClassVarSubst::Ctor(c, lead) => ValueTy::Con(Symbol::intern(c), lead.clone()),
             ClassVarSubst::Ty(t) => t.clone(),
             ClassVarSubst::Var(id) => ValueTy::Var(*id),
         },
@@ -2468,10 +2482,11 @@ fn conv(
                     // leading arguments go FIRST, because the class variable
                     // stands for the partial application (`a := Kleisli m`).
                     if env.type_ctor_arity(ctor).is_some() {
-                        ValueTy::Con(
-                            Symbol::intern(ctor),
-                            lead.iter().cloned().chain(vargs).collect(),
-                        )
+                        // The head's OWN representation decides: a declared
+                        // NEWTYPE (`IO`, `ST s`, `STM`) must be `Newtype(..)` in
+                        // the value model, or its methods' arguments unify a
+                        // `Newtype` against a `Con` and fail.
+                        env.ctor_application(ctor, lead.iter().cloned().chain(vargs).collect())
                     } else {
                         resolve_type_name(env, ctor)
                     }
@@ -2483,8 +2498,8 @@ fn conv(
                     ValueTy::Con(n, pre) => {
                         ValueTy::Con(n.clone(), pre.iter().cloned().chain(vargs).collect())
                     }
-                    ValueTy::Newtype(n, pre) => {
-                        ValueTy::Newtype(n.clone(), pre.iter().cloned().chain(vargs).collect())
+                    ValueTy::Con(n, pre) => {
+                        ValueTy::Con(n.clone(), pre.iter().cloned().chain(vargs).collect())
                     }
                     // The class variable is a VARIABLE of higher kind (`m` in
                     // `Monad m`): the applied form is `TyConApp(m, args)`, NOT
@@ -2584,6 +2599,56 @@ fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
 /// — the field IS the parameter. A wrapper whose field does not mention a
 /// parameter (`newtype N a = MkN Int`) leaves that parameter as its placeholder
 /// variable, so the position stays polymorphic and unifies with any use.
+/// Replace every PLACEHOLDER id in a declared type shape (`Var(1)`, `Var(2)`,
+/// `TyConVar(k)`, and a `TyConApp` head) with a FRESH live inference variable,
+/// consistently per original id.
+///
+/// A declared shape's parameters are placeholders living in the same numeric
+/// space as live unification variables, so using the shape's ids directly as an
+/// EXPECTED type silently binds unrelated inference state: `IO`'s declared field
+/// `World -> Pair World a` carries the placeholder `Var(1)`, and unifying it
+/// against an `IO ()` payload pinned the payload to whatever `Var(1)` already
+/// meant — the `Unit` vs `Double` failures on every `IO`/`ST`/`STM` bind.
+fn freshen_placeholders(
+    ty: &ValueTy,
+    bindings: &mut HashMap<u32, ValueTy>,
+    ctx: &mut Ctx,
+) -> ValueTy {
+    fn fresh_id(k: u32, bindings: &mut HashMap<u32, ValueTy>, ctx: &mut Ctx) -> u32 {
+        match bindings.get(&k) {
+            Some(ValueTy::Var(f)) | Some(ValueTy::TyConVar(f)) => *f,
+            Some(_) => unreachable!("placeholder binding is a fresh var"),
+            None => {
+                let f = ctx.next.get();
+                ctx.next.set(f + 1);
+                bindings.insert(k, ValueTy::Var(f));
+                f
+            }
+        }
+    }
+    match ty {
+        ValueTy::Var(k) => ValueTy::Var(fresh_id(*k, bindings, ctx)),
+        ValueTy::TyConVar(k) => ValueTy::TyConVar(fresh_id(*k, bindings, ctx)),
+        ValueTy::TyConApp(f, xs) => ValueTy::TyConApp(
+            fresh_id(*f, bindings, ctx),
+            xs.iter()
+                .map(|x| freshen_placeholders(x, bindings, ctx))
+                .collect(),
+        ),
+        ValueTy::Thunk(a, r) => ValueTy::thunk(
+            freshen_placeholders(a, bindings, ctx),
+            freshen_placeholders(r, bindings, ctx),
+        ),
+        ValueTy::Con(n, a) => ValueTy::Con(
+            n.clone(),
+            a.iter()
+                .map(|x| freshen_placeholders(x, bindings, ctx))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn wrapper_args_from_field(env: &TypeEnv, name: &str, field: &ValueTy) -> Vec<ValueTy> {
     let Some(info) = env.newtypes.get(name) else {
         return Vec::new();
@@ -2612,8 +2677,7 @@ fn wrapper_args_from_field(env: &TypeEnv, name: &str, field: &ValueTy) -> Vec<Va
 fn field_at_var(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
     match (probed, concrete) {
         (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
-        (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
-        | (ValueTy::Newtype(_, pa), ValueTy::Newtype(_, ca))
+        (ValueTy::Con(_, pa), ValueTy::Con(_, ca)) | (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
             if pa.len() == ca.len() =>
         {
             pa.iter()
@@ -2804,6 +2868,16 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     }
     ctx.method_lifting.insert(key.clone());
     let saved_locals = ctx.locals.clone();
+    // The instance body's OWN bindings (`let p = …`, `let q = …`) are LOCAL to
+    // this inline. Without this save/restore they stay in `ctx.decls` after the
+    // body is typed, so a LATER declaration of the same name in the calling
+    // module reports `duplicate definition` — measured: `p = 1.0; main = do { …
+    // }` failed with `duplicate definition \`p\`` because `Monad IO`'s `(>>=)`
+    // body binds `let p = …`. GHC 9.10.3 accepts that program; the two `p`s are
+    // in different scopes (the Prelude module's method body vs `Main`).
+    //
+    // This is the SCOPE half of "the Prelude is just a module": its bodies are
+    // typed like any others, which is only sound if their locals die with them.
     // 3. Method parameters, with the instance's head arguments restored.
     let mut param_tys = signature_param_tys(ctx, class_var, &cv_subst, sig);
     prepend_instance_head_args(
@@ -3204,7 +3278,7 @@ pub(crate) fn bind_sig_type_vars(
         }
         crate::ast::TypeExpr::TApp(head, args) => {
             let actual_args: &[ValueTy] = match actual {
-                ValueTy::Con(_, a) | ValueTy::Newtype(_, a) => a,
+                ValueTy::Con(_, a) => a,
                 _ => &[],
             };
             if !is_declared_type_name(env, head) {
@@ -3290,8 +3364,8 @@ fn sig_ty_to_vty_inner(
                 Some(ValueTy::Con(n, pre)) => {
                     ValueTy::Con(n.clone(), pre.iter().cloned().chain(vargs).collect())
                 }
-                Some(ValueTy::Newtype(n, pre)) => {
-                    ValueTy::Newtype(n.clone(), pre.iter().cloned().chain(vargs).collect())
+                Some(ValueTy::Con(n, pre)) => {
+                    ValueTy::Con(n.clone(), pre.iter().cloned().chain(vargs).collect())
                 }
                 Some(other) => other.clone(),
                 None => {
@@ -3372,19 +3446,20 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
         // failure here is a real prelude defect, not a reason to skip.
         ctx.env
             .check_instance_head(&class, &info.head, Span::new(0, 0))?;
-        // A prelude-DECLARED instance's BODY is trusted compiler machinery;
-        // validating it here would type it against the USER's data environment,
-        // where a legal shadowing declaration (`data Pair = Pair { x, y }`) can make
-        // a prelude body's field names unresolvable. Its body is still typed at
-        // every call site (do-notation binds through `Monad IO`).
+        // EVERY instance body is typed here, the prelude's included. There is
+        // no trust flag: the prelude is ONE MODULE among the imported ones
+        // (Haskell 2010 §5.1 — `Main` is a module, `Prelude` is a module, and
+        // GHC 9.10.3 measures their declarations as EQUALS: a user `map` is
+        // `Ambiguous occurrence 'map'`, listing `Prelude.map` and `Use5.map`).
         //
-        // The trust flag lives on the declaration, not on the `(class, type)`
-        // key: a user `instance Monad IO` REPLACES the prelude entry with a
-        // fresh `InstanceInfo` whose `from_prelude` is false, so it is
-        // validated here like any other user instance.
-        if info.from_prelude {
-            continue;
-        }
+        // A `from_prelude` exemption used to skip these bodies. That made the
+        // SAME source type-check as a user instance and not as a prelude one —
+        // measured: `instance Monad W` written by hand compiled, while the
+        // identical prelude body surfaced as a lowering-stage error with a
+        // worse message. Omitted bodies are exactly where a defect hides.
+        //
+        // A prelude body that does not type is a REAL defect: fix the body, do
+        // not restore the exemption.
         // A constraint / partial-head instance (`instance (Monad m) => Arrow
         // (Kleisli m)`) cannot have its bodies inferred in isolation: the head
         // args are abstract until a call site binds them to concrete types
@@ -3409,13 +3484,17 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
         let cv_subst = if class_arity == 0 {
             ClassVarSubst::Ty(info.class_var_ty(&ctx.env))
         } else {
-            ClassVarSubst::Ctor(
-                ty_name.clone(),
-                match info.class_var_ty(&ctx.env) {
-                    ValueTy::Con(_, a) | ValueTy::Newtype(_, a) => a,
-                    _ => Vec::new(),
-                },
-            )
+            // ONLY the arguments a PARTIAL head binds travel as leading args.
+            // `instance Functor W` binds nothing, so `f a` must build `W a` —
+            // one argument. Passing the head's own placeholder args here put
+            // TWO on `f a` (`Con("W", [Var(1), Var(12)])`), and the instance
+            // body's `m` then could not unify with the real `W a`.
+            let all_args: Vec<ValueTy> = match info.class_var_ty(&ctx.env) {
+                ValueTy::Con(_, a) => a,
+                _ => Vec::new(),
+            };
+            let bound = info.head_args.len().min(all_args.len());
+            ClassVarSubst::Ctor(ty_name.clone(), all_args[..bound].to_vec())
         };
         for (mname, (params, body)) in &info.methods {
             let key = (class.clone(), ty_name.clone(), mname.clone());
@@ -3723,6 +3802,15 @@ pub fn infer_program_with_entry(
         let mut pc = Ctx::for_module(env.clone(), mode, &[], 0);
         pc.in_instance_body = true;
         infer_decl_group(&mut pc, &env.prelude_decls)?;
+        // The Prelude is a MODULE, so its INSTANCE BODIES are typed by the very
+        // pass `Main`'s are. Without this line the prelude's bodies were never
+        // checked: identical source compiled as a user instance and surfaced as
+        // a lowering-stage error as a prelude one (measured — `instance Monad W`
+        // written by hand was `OK`, the same prelude body reported
+        // `expression expects 0 argument(s), got 1`). GHC 9.10.3 checks an
+        // instance body wherever it is declared, so this is the same rule, not
+        // an extra one.
+        validate_instances(&mut pc)?;
         // Carry the TYPED Prelude forward: only the schemes and bodies survive,
         // because the schemes were formed against the builtin env and are
         // quantified. The Prelude's substitution dies with `pc` — measured safe.
@@ -3741,8 +3829,21 @@ pub fn infer_program_with_entry(
     // The user's own declarations join the registry now, AFTER the Prelude was
     // typed. A name the Prelude already declares gains a SECOND binding here,
     // which is exactly the ambiguity the resolver reports at the use.
-    env.begin_module();
-    env.register_decls(&program.decls)?;
+    //
+    // The USER's declarations only — never `program.decls`, which by now has the
+    // Prelude's own declarations MERGED IN. Registering that list bound every
+    // Prelude `newtype` twice (`IO`/`ST`/`STM` in module 2 and again here),
+    // making `IO Double` an `Ambiguous occurrence` for every program. The
+    // `data`/`sum` declarations this merge carries never showed the defect
+    // because `register_decls` deliberately does not handle them.
+    //
+    // The program IS `module Main` (Haskell 2010 §5.1) — a module like any
+    // other, registered under its own name so a collision with an imported
+    // module (the prelude included) reports WHICH two modules collided. It is
+    // deliberately given a REAL name: an anonymous id keeps the resolver
+    // working but makes every ambiguity diagnostic name a number.
+    env.begin_named_module("Main");
+    env.register_decls(&user_decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the
     // ambiguity when the name is used (rule 2).
@@ -3789,6 +3890,12 @@ pub fn infer_program_with_entry(
     // Derive `Eq`/`Ord` instances for every concrete data type (user + builtin)
     // and the scalar leaves, keeping any user-written instances intact.
     env.derive_eq_ord();
+
+    // `Functor`/`Applicative`/`Monad` are EXPLICIT: a user `instance Monad T`
+    // with no `instance Applicative T` is an error, exactly as in GHC 9.10.3
+    // (`No instance for 'Applicative T' arising from the superclasses`). rill
+    // used to synthesise them, which gave one pair two sources of truth.
+    env.require_user_superclass_instances(&user_decls)?;
 
     // ONE context for this module, built by the constructor that owns the
     // fresh-vs-accumulated split. The Prelude's schemes were typed above
@@ -4757,7 +4864,19 @@ fn infer_decl_group_inner(
         // A name the PRELUDE (or any imported module) already provides is not a
         // duplicate: both bindings exist and the USE is what reports the
         // ambiguity. Only two declarations in THIS module collide here.
-        if ctx.decls.contains_key(decl.name()) && !ctx.imported_names.contains(decl.name()) {
+        //
+        // A NESTED group (`let`/`where`) shadows the enclosing scope instead of
+        // colliding with it (Haskell 2010 §3.17): `let p = … in …` inside a body
+        // whose own group already has a `p` is legal, and the inner `p` simply
+        // wins for the rest of the block. Without this, a Prelude method body
+        // that binds `let p = …` could not be inlined into a module that also
+        // declares `p` — measured: `p = 1.0;` alone failed with `duplicate
+        // definition \`p\`` because `Monad IO`'s `(>>=)` body binds `let p = …`.
+        // GHC 9.10.3 accepts it; the two `p`s are in different scopes.
+        if ctx.nested_group_depth == 0
+            && ctx.decls.contains_key(decl.name())
+            && !ctx.imported_names.contains(decl.name())
+        {
             return Err(CompileError::Type {
                 msg: format!("duplicate definition `{}`", decl.name()),
                 span: decl.body().span(),
@@ -4779,16 +4898,52 @@ fn infer_decl_group_inner(
         // otherwise a recursive self-call in the body cannot dispatch — `take`
         // would see a bare placeholder var and report "expects 0 argument(s)".
         let body_lams = leading_lambda_count(decl.body());
-        let out = ctx.fresh_vty();
-        let mut vty = out;
-        for _ in 0..body_lams {
-            let arg = ctx.fresh_vty();
-            vty = ValueTy::thunk(arg, vty);
-        }
+        // AN ALIAS TAKES ITS TARGET'S SHAPE (OD-113).
+        //
+        // `let f = g in f x` binds `f` to a bare name. The λ-count of that body
+        // is 0, so the placeholder made `f` a VALUE and the call site answered
+        // "`f` expects 0 argument(s), got 1" — while `let f = \a -> a in f x`
+        // (λ-count 1) and `let f = k in f x` (where `k` is a TOP-LEVEL function
+        // whose real scheme is already visible) both worked.
+        //
+        // GHC 9.10.3 accepts all three: a binding's type is the type of its
+        // body, and an alias body is the aliased name's type. A PARAMETER alias
+        // is the case that had nothing to rescue it — the parameter's type is
+        // still a variable, so no later pass could repair the 0.
+        //
+        // Only the headline SHAPE is copied (the arrow nest and its λ-count),
+        // not the scheme itself: `g`'s own quantified variables belong to `g`,
+        // and re-using its ids here would alias two bindings' variables.
+        let alias_shape: Option<(usize, ValueTy)> = match decl.body() {
+            Expr::Ref(target, _) => {
+                let resolved = ctx
+                    .locals
+                    .get(target)
+                    .map(|a| a.vty.clone())
+                    .or_else(|| ctx.decls.get(target).map(|sc| sc.ty.vty.clone()));
+                resolved.map(|shape| {
+                    let n = thunk_depth(&shape);
+                    (n, shape)
+                })
+            }
+            _ => None,
+        };
+        let (lam_count, vty) = match alias_shape {
+            Some((n, shape)) => (n, shape),
+            None => {
+                let out = ctx.fresh_vty();
+                let mut v = out;
+                for _ in 0..body_lams {
+                    let arg = ctx.fresh_vty();
+                    v = ValueTy::thunk(arg, v);
+                }
+                (body_lams, v)
+            }
+        };
         ctx.decls.insert(
             decl.name().to_string(),
             Scheme {
-                lam_count: body_lams,
+                lam_count,
                 vars: vec![],
                 // Placeholder scheme: the class context (if any) is recorded
                 // when the real scheme replaces this one in phase 2.
@@ -5468,9 +5623,7 @@ fn contains_unresolved(t: &ValueTy, subst: &Subst) -> bool {
     let t = subst.resolve_value(t);
     match &t {
         ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
-            args.iter().any(|a| contains_unresolved(a, subst))
-        }
+        ValueTy::Con(_, args) => args.iter().any(|a| contains_unresolved(a, subst)),
         ValueTy::Thunk(a, r) => contains_unresolved(a, subst) || contains_unresolved(r, subst),
         _ => false,
     }
@@ -5755,7 +5908,7 @@ fn vty_mentions_tyvar(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Var(v) | ValueTy::TyConVar(v) => *v == id,
         ValueTy::TyConApp(f, args) => *f == id || args.iter().any(|a| vty_mentions_tyvar(a, id)),
         ValueTy::Thunk(a, r) => vty_mentions_tyvar(a, id) || vty_mentions_tyvar(r, id),
-        ValueTy::Con(_, a) | ValueTy::Newtype(_, a) => a.iter().any(|x| vty_mentions_tyvar(x, id)),
+        ValueTy::Con(_, a) => a.iter().any(|x| vty_mentions_tyvar(x, id)),
         // mentioned by the buffer, so a region phantom / quantified element
         // cannot hide inside it.
         _ => false,
@@ -5802,7 +5955,7 @@ fn value_free_vars_into(t: &ValueTy, subst: &Subst, acc: &mut Vec<TypeVarId>) {
             value_free_vars_into(a, subst, acc);
             value_free_vars_into(r, subst, acc);
         }
-        ValueTy::Con(_, a) | ValueTy::Newtype(_, a) => {
+        ValueTy::Con(_, a) => {
             for x in a {
                 value_free_vars_into(x, subst, acc);
             }
@@ -5834,11 +5987,11 @@ fn value_instantiate(t: &ValueTy, fresh: &HashMap<TypeVarId, TypeVarId>) -> Valu
         ValueTy::Thunk(a, r) => {
             ValueTy::thunk(value_instantiate(a, fresh), value_instantiate(r, fresh))
         }
-        ValueTy::Con(name, a) | ValueTy::Newtype(name, a) => {
+        ValueTy::Con(name, a) => {
             let a = a.iter().map(|x| value_instantiate(x, fresh)).collect();
             match t {
                 ValueTy::Con(..) => ValueTy::Con(name.clone(), a),
-                ValueTy::Newtype(..) => ValueTy::Newtype(name.clone(), a),
+                ValueTy::Con(..) => ValueTy::Con(name.clone(), a),
                 _ => ValueTy::Con(name.clone(), a),
             }
         }
@@ -5966,12 +6119,18 @@ fn bind_pattern(
                     });
                 }
                 // The payload's type is the wrapper's declared FIELD, with the
-                // wrapper's parameters bound to the scrutinee's arguments —
-                // resolved through the environment exactly as the expression
-                // form does. The field's NAME is the pattern's fallback label.
+                // wrapper's parameters bound to the SCRUTINEE's arguments.
+                // Passing `&[]` left every parameter a placeholder, so
+                // `case m of { STM f -> f s }` bound `f` to a function whose
+                // parameter type was an unsubstituted variable — the body then
+                // reported "unknown identifier".
+                let scrutinee_args: Vec<ValueTy> = match ctx.subst.resolve_value(vty) {
+                    ValueTy::Con(_, a) => a,
+                    _ => Vec::new(),
+                };
                 let field_ty = ctx
                     .env
-                    .newtype_field_vty(name, &[])
+                    .newtype_field_vty(name, &scrutinee_args)
                     .unwrap_or(ValueTy::Double);
                 let field_name = ctx
                     .env
@@ -6532,7 +6691,12 @@ fn infer_expr_expected(
                         span: *span,
                     }),
                 },
-                ValueTy::Newtype(name, args) => {
+                // A record-style newtype projects its single field, exactly
+                // like a record. The guard asks the REGISTRY, because a newtype
+                // and a data type share the one `Con` shape: without it every
+                // non-record `Con` (`Pair`) fell into this arm and reported
+                // "unknown newtype `Pair`".
+                ValueTy::Con(name, args) if ctx.env.newtypes.contains_key(&name.as_str()) => {
                     // A record-style newtype projects its single field, exactly
                     // like a record: `newtype Age = Age { unAge :: Int }` makes
                     // `a.unAge` the wrapped value, with the wrapper's parameters
@@ -6695,7 +6859,7 @@ fn infer_expr_expected(
                         let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
                         let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
                         let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
-                        Some(ValueTy::Newtype(Symbol::intern(&wrapper), args))
+                        Some(ValueTy::Con(Symbol::intern(&wrapper), args))
                     }
                     _ => None,
                 });
@@ -6805,7 +6969,7 @@ fn infer_expr_expected(
                 // Keep the wrapper's ARGUMENTS: `Box Double` is not `Box`, and
                 // dropping them made an applied wrapper fail to meet its own
                 // pattern (`case b of { Box x -> x }`).
-                ValueTy::Newtype(nw, args) => Some(ValueTy::Newtype(*nw, args.clone())),
+                ValueTy::Con(nw, args) => Some(ValueTy::Con(*nw, args.clone())),
                 ValueTy::Var(_) => {
                     let mut found: Option<ValueTy> = None;
                     for a in arms {
@@ -6815,7 +6979,7 @@ fn infer_expr_expected(
                             {
                                 let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
                                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
-                                found = Some(ValueTy::Newtype(Symbol::intern(&wrapper), args));
+                                found = Some(ValueTy::Con(Symbol::intern(&wrapper), args));
                                 break;
                             }
                         }
@@ -6826,7 +6990,7 @@ fn infer_expr_expected(
             };
             if let Some(ty) = newtype_scrutinee {
                 let nw_name = match &ty {
-                    ValueTy::Newtype(nw, _) => nw.as_str(),
+                    ValueTy::Con(nw, _) => nw.as_str(),
                     _ => String::new(),
                 };
                 unify_value(&scrutinee_vty, &ty, &mut ctx.subst, *span)?;
@@ -7752,7 +7916,7 @@ fn field_selector_scheme(ctx: &mut Ctx, name: &str) -> Option<ArrowTy> {
     // result type and the argument type share them.
     let args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
     let arg_ty = if ctx.env.newtypes.contains_key(&record) {
-        ValueTy::Newtype(Symbol::intern(&record), args.clone())
+        ValueTy::Con(Symbol::intern(&record), args.clone())
     } else {
         ValueTy::Con(Symbol::intern(&record), args.clone())
     };
@@ -8316,7 +8480,7 @@ fn is_concrete_vty(t: &ValueTy) -> bool {
             false
         }
         ValueTy::Dict(_) => false,
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args.iter().all(is_concrete_vty),
+        ValueTy::Con(_, args) => args.iter().all(is_concrete_vty),
         _ => true,
     }
 }
@@ -8967,10 +9131,7 @@ fn infer_apply_impl_inner(
         // the region types as its body. Honor the call site's expected type.
         if let Some(exp) = &expected {
             let exp = ctx.subst.resolve_value(exp);
-            if matches!(
-                exp,
-                ValueTy::Con(..) | ValueTy::Newtype(..) | ValueTy::Thunk(..)
-            ) {
+            if matches!(exp, ValueTy::Con(..) | ValueTy::Thunk(..)) {
                 unify_value(&resolved, &exp, &mut ctx.subst, span)?;
             }
         }
@@ -9290,7 +9451,7 @@ fn infer_apply_impl_inner(
                                     .map(|x| freshen_placeholder(x, bindings, ctx))
                                     .collect(),
                             ),
-                            ValueTy::Newtype(n, a) => ValueTy::Newtype(
+                            ValueTy::Con(n, a) => ValueTy::Con(
                                 n.clone(),
                                 a.iter()
                                     .map(|x| freshen_placeholder(x, bindings, ctx))
@@ -9433,18 +9594,32 @@ fn infer_apply_impl_inner(
         // declared `Double` (an error where GHC accepts the program, since a
         // literal is `fromInteger`-polymorphic). A field that names no concrete
         // type supplies no expectation.
-        let inner = ctx
+        // The declared field's parameters are PLACEHOLDER ids (`Var(1)`, `Var(2)`),
+        // and that id space collides with LIVE inference variables. Used as the
+        // argument's expected type they must be FRESH copies: passing them in
+        // place pinned the wrapper's payload to whatever those ids already
+        // meant, so `IO (\w -> …)` rejected an `IO ()` payload as `Double`.
+        let field_shape = ctx
             .env
             .newtype_field_vty(&name, &[])
             .unwrap_or(ValueTy::Double);
+        let mut field_bindings: HashMap<u32, ValueTy> = HashMap::new();
+        let inner = freshen_placeholders(&field_shape, &mut field_bindings, ctx);
         let vt = infer_const_value_expected(ctx, &args[0], Some(&inner))?;
         unify_value(&vt, &inner, &mut ctx.subst, args[0].span())?;
         // The constructor's RESULT is the wrapper applied to the argument types
         // its field determined: `Box 3.5` is `Box Double`, and a wrapper whose
         // field does not mention a parameter (`newtype N a = MkN Int`) leaves
         // that parameter free.
-        let result_args = wrapper_args_from_field(&ctx.env, &name, &inner);
-        return Ok(ArrowTy::value_channel(ValueTy::Newtype(
+        // The CONCRETE side is the argument's inferred type, NOT the declared
+        // field: passing the field (whose parameters are `Var(1)` placeholders)
+        // read each parameter's slot back out as a PLACEHOLDER, and those ids
+        // collide with live inference variables. `IO (\w -> …)` therefore
+        // returned `IO` applied to a colliding var, which pinned the result type
+        // to whatever that var had already been bound to — so `(>>=)` at `IO`
+        // rejected every `IO Double -> IO ()` bind with `Unit vs Double`.
+        let result_args = wrapper_args_from_field(&ctx.env, &name, &vt);
+        return Ok(ArrowTy::value_channel(ValueTy::Con(
             Symbol::intern(&name),
             result_args,
         )));
@@ -10416,6 +10591,10 @@ fn infer_apply_impl_inner(
             // Constraint instance: bind head args from the container's LEADING
             // args and discharge the constraints, then match the class pattern
             // against the REMAINING args.
+            // A declared NEWTYPE head (`IO`, `ST s`, `STM`) is the SAME head as
+            // the instance it selects; reading only `Con` left `head_args` empty
+            // for all three, and every method call on them failed with "the
+            // argument type does not apply `m`".
             let container_head: Option<String> = match &container_vty {
                 ValueTy::Con(c, _) => Some(c.as_str()),
                 _ => None,
@@ -10424,6 +10603,11 @@ fn infer_apply_impl_inner(
                 Some(c) => bind_constraint_instance(ctx, &class_name, c, &container_vty, span)?,
                 None => (vec![], vec![]),
             };
+            // A declared NEWTYPE head is `Newtype(..)` in the value model while
+            // its instance keys the same head, so both shapes must read their
+            // arguments here. Without the Newtype arm `IO`/`ST s`/`STM` had an
+            // EMPTY argument list and every method call on them failed with
+            // "the argument type does not apply `m`".
             let concrete_args = match &container_vty {
                 ValueTy::Con(_, a) => a.clone(),
                 _ => vec![],
@@ -10438,6 +10622,9 @@ fn infer_apply_impl_inner(
                 container_vty.clone()
             } else {
                 match &container_vty {
+                    ValueTy::Con(c, _) => {
+                        ValueTy::Con(c.clone(), concrete_args[head_args.len()..].to_vec())
+                    }
                     ValueTy::Con(c, _) => {
                         ValueTy::Con(c.clone(), concrete_args[head_args.len()..].to_vec())
                     }
@@ -10488,10 +10675,24 @@ fn infer_apply_impl_inner(
             // Phase 2: infer the remaining args with their signature param type
             // as expected (so `bind mx (fn x -> return x)` resolves `return` by
             // the monad), then bind all params.
+            // The substitution carries the instance head's BOUND arguments:
+            // `instance Monad (ST s)` means the class variable stands for
+            // `ST s`, so a use `m a` must become `ST s a` — with the bare head
+            // it became `ST a`, one argument short, and unification against the
+            // real `ST s a` failed.
+            let head_arg_tys: Vec<ValueTy> = head_args
+                .iter()
+                .map(|h| {
+                    ctx.type_var_bindings
+                        .get(h)
+                        .cloned()
+                        .unwrap_or_else(|| ValueTy::Var(ctx.bump()))
+                })
+                .collect();
             let (mut param_tys, result_ty) = signature_param_and_result_tys_conv(
                 &ctx.env,
                 &class_var,
-                &ClassVarSubst::Ctor(ctor.clone(), Vec::new()),
+                &ClassVarSubst::Ctor(ctor.clone(), head_arg_tys),
                 sig,
                 || ValueTy::Var(ctx.bump()),
             );
@@ -10909,6 +11110,36 @@ fn infer_apply_impl_inner(
             }
         }
         let scheme_arity = crate::types::ty::arrow_arity(&scheme.ty.vty);
+        // A CALL DEFINES THE ARITY OF AN UNRESOLVED BINDING (OD-113).
+        //
+        // `let f = g in f x` binds `f` to a bare name, so its placeholder
+        // scheme has no arrows and `arrow_arity` is 0 — but `g` is a PARAMETER
+        // whose type is still a variable, so nothing has told `f` that it is a
+        // function. `f x` is exactly what tells it, and GHC 9.10.3 accepts it.
+        //
+        // A resolved variable goes through `applied_result`/`check_application_arity`
+        // below; this arm handles the unresolved case the same way the LOCALS
+        // path already does for a λ-parameter (`f x` where the parameter is
+        // still a `Var`): bind the type to a fresh curried nest of the applied
+        // arity and unify the arguments against it.
+        //
+        // Restricted to `Var`/`TyConVar` on purpose: a CONCRETE type really does
+        // fix the arity, so `x :: Double; x 1.0` must stay the arity error.
+        if matches!(
+            ctx.subst.resolve_value(&scheme.ty.vty),
+            ValueTy::Var(_) | ValueTy::TyConVar(_)
+        ) && !args.is_empty()
+        {
+            let mut arg_tys: Vec<ValueTy> = Vec::with_capacity(args.len());
+            let ret = ctx.fresh_vty();
+            for a in args {
+                let vt = infer_method_value_vty(ctx, a, "argument")?;
+                arg_tys.push(vt);
+            }
+            let wanted = nest_thunk(&arg_tys, ret.clone());
+            unify_value(&scheme.ty.vty, &wanted, &mut ctx.subst, span)?;
+            return Ok(ArrowTy::value_channel(ret));
+        }
         if args.len() != scheme_arity {
             // Partial application of a named definition (`add5 = add2 5.0` where
             // `add2` takes two λ-params): the remaining λ-params become the

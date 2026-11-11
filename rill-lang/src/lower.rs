@@ -43,12 +43,12 @@ fn match_field_expected(
             true
         }
         ValueTy::TyConApp(f, pat_args) => match concrete {
-            ValueTy::Con(c, c_args) | ValueTy::Newtype(c, c_args) => {
+            ValueTy::Con(c, c_args) => {
                 if pat_args.len() != c_args.len() {
                     return false;
                 }
                 if let Some((_, existing)) = bindings.iter().find(|(b, _)| b == f) {
-                    if !matches!(existing, ValueTy::Con(h, _) | ValueTy::Newtype(h, _) if h == c) {
+                    if !matches!(existing, ValueTy::Con(h, _) if h == c) {
                         return false;
                     }
                 } else {
@@ -70,8 +70,8 @@ fn match_field_expected(
             }
             _ => false,
         },
-        ValueTy::Con(n, pat_args) | ValueTy::Newtype(n, pat_args) => match concrete {
-            ValueTy::Con(c, c_args) | ValueTy::Newtype(c, c_args) => {
+        ValueTy::Con(n, pat_args) => match concrete {
+            ValueTy::Con(c, c_args) => {
                 n == c
                     && pat_args.len() == c_args.len()
                     && pat_args
@@ -92,9 +92,7 @@ fn param_placeholder_max(ty: &ValueTy) -> u32 {
     match ty {
         ValueTy::Var(k) | ValueTy::TyConVar(k) => *k,
         ValueTy::TyConApp(f, args) => args.iter().fold(*f, |m, a| m.max(param_placeholder_max(a))),
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
-            args.iter().fold(0, |m, a| m.max(param_placeholder_max(a)))
-        }
+        ValueTy::Con(_, args) => args.iter().fold(0, |m, a| m.max(param_placeholder_max(a))),
         ValueTy::Thunk(arg, ret) => param_placeholder_max(arg).max(param_placeholder_max(ret)),
         _ => 0,
     }
@@ -155,7 +153,7 @@ fn is_concrete_ty(v: &ValueTy) -> bool {
         // registry key. Excluding it keeps this predicate exactly in step with
         // `value_type_key`.
         ValueTy::Dict(_) => false,
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args.iter().all(is_concrete_ty),
+        ValueTy::Con(_, args) => args.iter().all(is_concrete_ty),
         _ => true,
     }
 }
@@ -407,9 +405,7 @@ fn bind_pattern_vars(
             bind_pattern_vars(pa, aa, out);
             bind_pattern_vars(pr, ar, out);
         }
-        (ValueTy::Newtype(pn, pa), ValueTy::Newtype(an, aa))
-            if pn == an && pa.len() == aa.len() =>
-        {
+        (ValueTy::Con(pn, pa), ValueTy::Con(an, aa)) if pn == an && pa.len() == aa.len() => {
             for (p, a) in pa.iter().zip(aa.iter()) {
                 bind_pattern_vars(p, a, out);
             }
@@ -431,7 +427,7 @@ fn subst_value_vars(t: &ValueTy, vars: &HashMap<crate::types::TypeVarId, ValueTy
             n.clone(),
             args.iter().map(|a| subst_value_vars(a, vars)).collect(),
         ),
-        ValueTy::Newtype(n, args) => ValueTy::Newtype(
+        ValueTy::Con(n, args) => ValueTy::Con(
             n.clone(),
             args.iter().map(|a| subst_value_vars(a, vars)).collect(),
         ),
@@ -636,7 +632,7 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
             n.clone(),
             a.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
         ),
-        ValueTy::Newtype(n, a) => ValueTy::Newtype(
+        ValueTy::Con(n, a) => ValueTy::Con(
             n.clone(),
             a.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
         ),
@@ -1333,40 +1329,35 @@ impl<'a> Lowerer<'a> {
         dst
     }
 
-    /// Wrap an already-emitted primitive effect closure in the `ST s a` record
-    /// (its `unST` field) and return the record's register with its `ST` type.
+    /// Type an already-emitted primitive effect closure as `ST s a`.
+    ///
+    /// A `newtype`'s in-memory representation IS its field's, so there is no
+    /// node to build: GHC 9.10.3 measures `mk = \ds -> ds `cast`` in Core and
+    /// a bare `jmp` in the asm. `ST s a = ST (STState -> Pair STState a)`, so
+    /// the effect closure already IS the `ST s a` value — wrapping it in a
+    /// record would add exactly the level of indirection a newtype must not
+    /// have.
     ///
     /// The region phantom `s` has no runtime representation, so it is typed
-    /// `Void` here; the payload `a` is what `runST` extracts after running the
+    /// `Unit` here; the payload `a` is what `runST` extracts after running the
     /// region.
     fn finish_st_effect(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        let rec = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructRecord {
-            dst: rec,
-            fields: vec![effect],
-        });
-        (rec, ValueTy::Con("ST".into(), vec![ValueTy::Unit, payload]))
+        (
+            effect,
+            ValueTy::Con("ST".into(), vec![ValueTy::Unit, payload]),
+        )
     }
 
-    /// Wrap an STM effect in the `STM a` record (`{ unSTM: … }`), the shape
-    /// `atomically` consumes. Mirrors [`Self::finish_st_effect`].
+    /// Type an STM effect as `STM a`. `STM` is a newtype, so the effect
+    /// register already IS the value. Mirrors [`Self::finish_st_effect`].
     fn finish_stm(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        let rec = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructRecord {
-            dst: rec,
-            fields: vec![effect],
-        });
-        (rec, ValueTy::Con("STM".into(), vec![payload]))
+        (effect, ValueTy::Con("STM".into(), vec![payload]))
     }
 
-    /// Wrap an effect in the `IO a` record (`{ unIO: … }`).
+    /// Type an effect as `IO a`. `IO` is a newtype, so — exactly as with `ST`
+    /// — no wrapper node is built and the effect register is the `IO` value.
     fn finish_io(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        let rec = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructRecord {
-            dst: rec,
-            fields: vec![effect],
-        });
-        (rec, ValueTy::Con("IO".into(), vec![payload]))
+        (effect, ValueTy::Con("IO".into(), vec![payload]))
     }
 
     /// Lower `runSTArray (fn s -> body)` — the freezing sibling of `runST`.
@@ -2168,29 +2159,28 @@ impl<'a> Lowerer<'a> {
                 // A record-style NEWTYPE projects its single field, which is
                 // exactly an UNWRAP: `newtype Age = Age { unAge :: Int }` makes
                 // `a.unAge` the wrapped value, not a field slot.
-                if let ValueTy::Newtype(nw, args) = &rec_vty {
-                    let info = self
-                        .env
-                        .newtypes
-                        .get(&nw.as_str())
-                        .cloned()
-                        .ok_or_else(|| CompileError::Type {
-                            msg: format!("unknown newtype `{nw}`"),
-                            span: *span,
-                        })?;
-                    if info.field.as_deref() != Some(field.as_str()) {
-                        return Err(CompileError::Type {
-                            msg: format!("no field `{field}` in `{nw}`"),
-                            span: *span,
-                        });
+                //
+                // The guard asks the REGISTRY, never the shape: a newtype and a
+                // data type share the one `Con`, so a `ValueTy::Con` test alone
+                // sent every record through the unwrap path (`Pair` reported
+                // "unknown newtype `Pair`"). A name that is NOT a newtype falls
+                // through to the ordinary projection below.
+                if let ValueTy::Con(nw, args) = &rec_vty {
+                    if let Some(info) = self.env.newtypes.get(&nw.as_str()).cloned() {
+                        if info.field.as_deref() != Some(field.as_str()) {
+                            return Err(CompileError::Type {
+                                msg: format!("no field `{field}` in `{nw}`"),
+                                span: *span,
+                            });
+                        }
+                        let dst = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueUnwrap { dst, src: rec_reg });
+                        let ret_ty = self
+                            .env
+                            .newtype_field_vty(&nw.as_str(), args)
+                            .unwrap_or(ValueTy::Double);
+                        return Ok((dst, ret_ty));
                     }
-                    let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueUnwrap { dst, src: rec_reg });
-                    let ret_ty = self
-                        .env
-                        .newtype_field_vty(&nw.as_str(), args)
-                        .unwrap_or(ValueTy::Double);
-                    return Ok((dst, ret_ty));
                 }
                 // A lambda-bound record parameter has NO resolved record type
                 // yet (`Var`), so the field NAME is the only identification
@@ -2363,7 +2353,7 @@ impl<'a> Lowerer<'a> {
                             let v = self.next_tyvar;
                             self.next_tyvar += arity as u32;
                             let args = (0..arity).map(|k| ValueTy::Var(v + k as u32)).collect();
-                            Some(ValueTy::Newtype(Symbol::intern(&wrapper), args))
+                            Some(ValueTy::Con(Symbol::intern(&wrapper), args))
                         }
                         _ => None,
                     });
@@ -2397,7 +2387,7 @@ impl<'a> Lowerer<'a> {
                     ValueTy::Con(n, _) => Some(n.as_str()),
                     // A NEWTYPE scrutinee has no sum name; the `Newtype` arm of
                     // `lower_pattern_test` handles every arm as an unwrap.
-                    ValueTy::Newtype(..) => None,
+                    ValueTy::Con(..) => None,
                     _ if arms
                         .iter()
                         .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
@@ -2422,6 +2412,12 @@ impl<'a> Lowerer<'a> {
                                 )
                             })
                             .collect(),
+                        // A NEWTYPE is not a sum: its match is an unwrap, and
+                        // `newtypes` — not `data_types` — owns it. Reaching here
+                        // with one means the arm set was not recognized as an
+                        // unwrap, so the empty constructor list is the honest
+                        // answer rather than "not a sum type".
+                        _ if self.env.newtypes.contains_key(n.as_str()) => Vec::new(),
                         _ => {
                             return Err(CompileError::Type {
                                 msg: format!("`{n}` is not a sum type"),
@@ -2737,8 +2733,14 @@ impl<'a> Lowerer<'a> {
                         // A record-style NEWTYPE has one field and no slot:
                         // projecting it is an UNWRAP, exactly as `a.unAge` is.
                         // A `data` record projects by field INDEX.
-                        let is_newtype = self.env.newtypes.contains_key(&_rec)
-                            || matches!(&arg_vty, ValueTy::Newtype(..));
+                        //
+                        // The question is asked of the REGISTRY alone. A
+                        // `ValueTy::Con` test is true for EVERY constructor
+                        // application (`Pair`, `Maybe`, a user `data`), so
+                        // adding one turned every record projection into an
+                        // unwrap: `p.first` returned the whole `Pair` and
+                        // `Pair.first`/`.second` silently aliased.
+                        let is_newtype = self.env.newtypes.contains_key(&_rec);
                         if is_newtype {
                             self.emit_value(ValueInstr::ValueUnwrap { dst, src: arg_reg });
                         } else {
@@ -2752,7 +2754,7 @@ impl<'a> Lowerer<'a> {
                             ValueTy::Con(_, args) if !args.is_empty() => {
                                 crate::types::infer::substitute_field_params(&fty, args)
                             }
-                            ValueTy::Newtype(_, args) if !args.is_empty() => {
+                            ValueTy::Con(_, args) if !args.is_empty() => {
                                 crate::types::infer::substitute_field_params(&fty, args)
                             }
                             _ => fty,
@@ -3231,11 +3233,7 @@ impl<'a> Lowerer<'a> {
                         op,
                         args: arg_regs,
                     });
-                    let rec = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueConstructRecord {
-                        dst: rec,
-                        fields: vec![effect],
-                    });
+                    let rec = effect;
                     return Ok((rec, ValueTy::Con("IO".into(), vec![payload])));
                 }
                 // The remaining io-streams operations (`read`, `atEnd`,
@@ -3299,11 +3297,7 @@ impl<'a> Lowerer<'a> {
                             op,
                             args: vec![r],
                         });
-                        let rec = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueConstructRecord {
-                            dst: rec,
-                            fields: vec![effect],
-                        });
+                        let rec = effect;
                         let name = match op {
                             ValueEffectOp::StreamMakeInput => "InputStream",
                             _ => "OutputStream",
@@ -3339,11 +3333,7 @@ impl<'a> Lowerer<'a> {
                         op,
                         args: arg_regs,
                     });
-                    let rec = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueConstructRecord {
-                        dst: rec,
-                        fields: vec![effect],
-                    });
+                    let rec = effect;
                     return Ok((rec, ValueTy::Con("IO".into(), vec![payload])));
                 }
                 // `smooth sig ms sr` — one-pole smoothing over a Buffer.
@@ -7321,11 +7311,19 @@ impl<'a> Lowerer<'a> {
         // Which substitution the method's own signature is typed under mirrors
         // the registry's own dispatch: an arity-0 class solved its variable to
         // the FULL concrete type, a constructor class only to the head.
+        // Which substitution the method's own signature is typed under mirrors
+        // the registry's own dispatch: an arity-0 class solved its variable to
+        // the FULL concrete type, a constructor class only to the head.
+        //
+        // The head is the WHOLE substitution. `f` alone means `* -> *`, and
+        // `f a` builds `Con("IO", [a])` from it; supplying "leading arguments"
+        // here made `f a` carry TWO arguments for a one-parameter head.
         let subst = if plan.class_arity == 0 {
             crate::types::infer::ClassVarSubst::Ty(plan.ty.clone())
         } else {
             crate::types::infer::ClassVarSubst::Ctor(plan.ty_key.clone(), Vec::new())
         };
+
         let (param_tys, result_ty) = match &sig {
             Some(sig) => crate::types::infer::signature_param_and_result_tys_conv(
                 self.env,
@@ -7603,12 +7601,16 @@ impl<'a> Lowerer<'a> {
             Some(exp) => self.lower_value_expected(&call_args[0], Some(exp))?,
             None => self.lower_value(&call_args[0])?,
         };
-        let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueNewtype { dst, src });
+        // A NEWTYPE HAS NO RUNTIME CONSTRUCTOR, so the payload register IS the
+        // value: GHC 9.10.3 measures `mk = \ds -> ds `cast`` in Core and a
+        // bare `jmp` in the asm (no allocation, no tag). Emitting a wrapper
+        // node here would create exactly the indirection a newtype must not
+        // have.
+        let dst = src;
         // The result carries the wrapper APPLIED to the argument types its
         // field determined, so a signature's `Box Double` meets it.
         let args = self.env.newtype_args_from_field(&wrapper, &ft);
-        Ok((dst, ValueTy::Newtype(Symbol::intern(&wrapper), args)))
+        Ok((dst, ValueTy::Con(Symbol::intern(&wrapper), args)))
     }
 
     /// Rebind a primitive method's INSTANCE from the caller's expectation.
@@ -8422,7 +8424,7 @@ impl<'a> Lowerer<'a> {
                 let arity = self.env.type_ctor_arity(&rec_name).unwrap_or(0);
                 let arg: ValueTy = if arity == 0 {
                     if self.env.newtypes.contains_key(&rec_name) {
-                        ValueTy::Newtype(Symbol::intern(&rec_name), vec![])
+                        ValueTy::Con(Symbol::intern(&rec_name), vec![])
                     } else {
                         ValueTy::Con(Symbol::intern(&rec_name), vec![])
                     }
@@ -8438,7 +8440,7 @@ impl<'a> Lowerer<'a> {
                         })
                         .collect();
                     if self.env.newtypes.contains_key(&rec_name) {
-                        ValueTy::Newtype(Symbol::intern(&rec_name), args)
+                        ValueTy::Con(Symbol::intern(&rec_name), args)
                     } else {
                         ValueTy::Con(Symbol::intern(&rec_name), args)
                     }
@@ -10352,9 +10354,19 @@ impl<'a> Lowerer<'a> {
                         dst: inner_reg,
                         src: scrutinee_reg,
                     });
+                    // The wrapper's OWN type arguments, read from the
+                    // scrutinee's static type. Passing `&[]` left every
+                    // parameter a PLACEHOLDER, so `case m of { ST f -> f s }`
+                    // bound `f` to a function whose argument type was an
+                    // unsubstituted variable and the projection reported
+                    // "unknown identifier".
+                    let wrapper_args: Vec<ValueTy> = match vty {
+                        ValueTy::Con(_, a) => a.clone(),
+                        _ => Vec::new(),
+                    };
                     let inner_ty = self
                         .env
-                        .newtype_field_vty(name, &[])
+                        .newtype_field_vty(name, &wrapper_args)
                         .unwrap_or(ValueTy::Double);
                     let sub_args: Vec<ValueTy> = match &inner_ty {
                         ValueTy::Con(_, a) => a.clone(),
@@ -10741,7 +10753,7 @@ impl<'a> Lowerer<'a> {
                     s
                 }
             },
-            ValueTy::Newtype(name, _) => {
+            ValueTy::Con(name, _) => {
                 if !visiting.insert(name.as_str()) {
                     return 1;
                 }
@@ -11713,7 +11725,7 @@ fn free_value_vars(t: &ValueTy) -> Vec<crate::types::TypeVarId> {
                 go(a, out);
                 go(r, out);
             }
-            ValueTy::Con(_, xs) | ValueTy::Newtype(_, xs) => {
+            ValueTy::Con(_, xs) => {
                 for x in xs {
                     go(x, out);
                 }

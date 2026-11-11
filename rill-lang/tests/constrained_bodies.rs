@@ -31,9 +31,7 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Var(v) | ValueTy::TyConVar(v) => *v == id,
         ValueTy::TyConApp(f, args) => *f == id || args.iter().any(|a| mentions_var(a, id)),
         ValueTy::Thunk(a, r) => mentions_var(a, id) || mentions_var(r, id),
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => {
-            args.iter().any(|a| mentions_var(a, id))
-        }
+        ValueTy::Con(_, args) => args.iter().any(|a| mentions_var(a, id)),
         // An unboxed primitive is a leaf and mentions no type variable.
         ValueTy::Int
         | ValueTy::Double
@@ -168,7 +166,7 @@ fn dict_unifies_only_with_the_same_class() {
         ValueTy::Int,
         ValueTy::Con("Num".into(), vec![]),
         ValueTy::Con("Num".into(), vec![ValueTy::Int]),
-        ValueTy::Newtype("Num".into(), vec![]),
+        ValueTy::Con("Num".into(), vec![]),
     ] {
         let mut s = Subst::default();
         assert!(
@@ -232,7 +230,7 @@ fn dict_has_no_data_interpretation() {
         ValueTy::buffer_ty(ValueTy::Double),
         ValueTy::Unit,
         ValueTy::Con("Pair".into(), vec![]),
-        ValueTy::Newtype("Wrap".into(), vec![]),
+        ValueTy::Con("Wrap".into(), vec![]),
         ValueTy::Con("List".into(), vec![]),
         ValueTy::thunk(ValueTy::Double, ValueTy::Int),
         ValueTy::Var(0),

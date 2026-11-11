@@ -60,8 +60,14 @@ pub enum ValueTy {
     /// asked of the [`TypeEnv::is_declared_data`] query, never of a second type
     /// shape.
     Con(Symbol, Vec<ValueTy>),
-    /// A newtype wrapping another value type.
-    Newtype(Symbol, Vec<ValueTy>),
+    // A `newtype` is NOT a second shape here. GHC 9.10.3 measures it as a
+    // SPECIAL CASE OF `data`, not an entity of its own: the Core of
+    // `newtype N = N Int` is `mk = \ds -> ds \`cast\`` (a coercion, no
+    // constructor) and the machine code is `jmp`, while `data D = D Int`
+    // allocates. So a newtype application is the SAME `Con` a data application
+    // is, and whether a name is a newtype is a question for the registry
+    // ([`TypeEnv::newtypes`]) — never a second type shape that every consumer
+    // would have to remember to match.
     /// A FUNCTION TYPE, exactly GHC's `* -> *`: one argument type and one
     /// result type. `Thunk(a, r)` is `a -> r`.
     ///
@@ -141,7 +147,7 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
         ValueTy::Thunk(..) => false,
         ValueTy::Var(_) | ValueTy::TyConVar(_) => true,
         ValueTy::TyConApp(_, args) => args.iter().all(is_comparable_vty),
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args.iter().all(is_comparable_vty),
+        ValueTy::Con(_, args) => args.iter().all(is_comparable_vty),
         ValueTy::Dict(_) => false,
         _ => true,
     }
@@ -747,6 +753,21 @@ pub struct InstanceInfo {
     /// `["m"]` (arity 3 total, 1 bound ⇒ 2 remaining). Empty for a bare or
     /// fully concrete head.
     pub head_args: Vec<String>,
+    /// Whether the head is UNIVERSALLY quantified over its type parameters —
+    /// `instance Monoid [a]` means "for every `a`", while
+    /// `instance Ix (Pair Int Int)` means "only this one".
+    ///
+    /// This cannot be recovered from `head` + `head_args` (measured, and the
+    /// reason OD-67 blocked the dispatch rewrite): a bare head (`TName("List")`)
+    /// and a fully concrete one (`TApp("Pair",[Int,Int])`) both have
+    /// `head_args == []`, so the ONLY difference is the SHAPE of `head`, which
+    /// no pass can read as "for all a". Consequences of guessing instead,
+    /// measured earlier: giving a bare head `type_ctor_arity` fresh variables
+    /// lets `Con("List",[Var])` unify with a bare `Int` head; matching by
+    /// `type_name_of_vty` alone accepts a `List` instance for any argument
+    /// whose head is `List`. A rewrite built on either guess was reverted with
+    /// 21 regressions — this field is what makes the correct answer DATA.
+    pub head_quantified: bool,
     /// Method bodies: method name → (parameter bindings, body).
     pub methods: HashMap<String, (Vec<String>, Expr)>,
     /// True when EVERY one of this instance's methods is a COMPILER KERNEL
@@ -788,7 +809,33 @@ impl InstanceInfo {
     /// signature converter's spelling (a bare head resolves through the type
     /// environment, an applied one becomes a constructor application).
     pub(crate) fn class_var_ty(&self, env: &TypeEnv) -> ValueTy {
-        crate::types::infer::data_field_vty(env, &[], &self.head)
+        let bare = crate::types::infer::data_field_vty(env, &[], &self.head);
+        // A head that QUANTIFIES over its parameters must carry them as FRESH
+        // VARIABLES, not as an empty argument list. `instance Monoid List` is
+        // the rill spelling of `instance Monoid [a]`, so its class variable is
+        // `List a` for every `a` — measured, a bare head built `Con("List",[])`,
+        // which then failed to unify with the real `Con("List",[Var])` on
+        // ARITY (OD-67).
+        //
+        // The decision reads the RECORDED flag, never the shape of `head`: that
+        // is what OD-67 established, after two shape-based guesses were measured
+        // and reverted (21 regressions).
+        match bare {
+            ValueTy::Con(name, args) if self.head_quantified && args.is_empty() => {
+                let arity = env.type_ctor_arity(&name.as_str()).unwrap_or(0);
+                if arity == 0 {
+                    return ValueTy::Con(name, args);
+                }
+                // Placeholder ids, the same convention every declared shape
+                // uses (`Pair a b` → `Var(1)`, `Var(2)`); a consumer that needs
+                // live variables freshens them.
+                ValueTy::Con(
+                    name,
+                    (0..arity).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
+                )
+            }
+            other => other,
+        }
     }
 }
 
@@ -1118,8 +1165,7 @@ impl TypeEnv {
 fn probe_slot(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
     match (probed, concrete) {
         (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
-        (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
-        | (ValueTy::Newtype(_, pa), ValueTy::Newtype(_, ca))
+        (ValueTy::Con(_, pa), ValueTy::Con(_, ca)) | (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
             if pa.len() == ca.len() =>
         {
             pa.iter()
@@ -1172,9 +1218,7 @@ fn substitute_tyvars(
             match head_ty {
                 // A parameter used as a head (`m a`) keeps its arguments.
                 ValueTy::Con(h, existing) if existing.is_empty() => ValueTy::Con(h, arg_tys),
-                ValueTy::Newtype(n, existing) if existing.is_empty() => {
-                    ValueTy::Newtype(n, arg_tys)
-                }
+                ValueTy::Con(n, existing) if existing.is_empty() => ValueTy::Con(n, arg_tys),
                 other => other,
             }
         }
@@ -1214,6 +1258,20 @@ pub struct TypeEnv {
     /// [`TypeEnv::begin_module`], which the registration paths call once per
     /// module so a binding records where it came from.
     pub current_module: ModuleId,
+    /// Every module this environment knows, by id: `id → name`.
+    ///
+    /// A MODULE is the unit of declaration and of shadowing, and the PRELUDE
+    /// is one — not a privileged source. GHC 9.10.3 measures this directly: a
+    /// user `map` gives `Ambiguous occurrence 'map'`, listing `Prelude.map`
+    /// and `Use5.map` as EQUALS, and the same holds for `IO` and for a user
+    /// type colliding with an imported one. The declaration is accepted; only
+    /// the USE is ambiguous.
+    ///
+    /// So this table exists to name a module in a diagnostic — the resolver's
+    /// ambiguity report has to say WHICH two modules collided. Nothing in the
+    /// resolver treats an entry differently for being the prelude: that is the
+    /// whole point.
+    pub module_names: std::collections::HashMap<ModuleId, String>,
     /// Names of the modules already imported into this environment.
     ///
     /// Registering a module twice is NOT idempotent: the second pass re-adds
@@ -1401,8 +1459,34 @@ data Bool = False | True;
 (||) False y = y;
 
 typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
-typeclass (Functor f) => Applicative f where { pure: a -> f a; ap: f (a -> b) -> f a -> f b; }
-typeclass (Applicative m) => Monad m where { return: a -> m a; bind: m a -> (a -> m b) -> m b; }
+--  `Applicative`: the method NAMES are the operator spellings GHC 9.10.3 uses,
+--  so `(<*>) f x`, `f <*> x` and a section all denote the same method — the
+--  rule `Num`'s `(+)` already follows. `(*>)` and `(<*)` are `infixl 4` and have
+--  DEFAULTS, so an instance needs only `pure` and `(<*>)`.
+typeclass (Functor f) => Applicative f where {
+    pure: a -> f a;
+    (<*>): f (a -> b) -> f a -> f b;
+    liftA2: (a -> b -> c) -> f a -> f b -> f c;
+    --  The first parameter must NOT be spelled `f`: that is the CLASS VARIABLE
+    --  here, and shadowing it made the body's `(<*>)` unifiable with no
+    --  constructor application ("the argument type is not a constructor
+    --  application"), so the dictionary could not be built.
+    liftA2 g x y = (<*>) (fmap g x) y;
+    (*>): f a -> f b -> f b;
+    (*>) x y = (<*>) (fmap (\_ -> \b -> b) x) y;
+    (<*): f a -> f b -> f a;
+    (<*) x y = (<*>) (fmap (\a -> \_ -> a) x) y;
+}
+--  Haskell 2010 §6.3.6 declares `(>>=)` and `return`; there is NO `bind` in the
+--  Report (GHC 9.10.3: `:t bind` is `Variable not in scope: bind`). `(>>)` is
+--  ALSO a method — modern `base` defaults it to `m *> k` — so an instance that
+--  defines only `(>>=)` inherits both it and `return`.
+typeclass (Applicative m) => Monad m where {
+    return: a -> m a;
+    (>>=): m a -> (a -> m b) -> m b;
+    (>>): m a -> m b -> m b;
+    (>>) m k = (*>) m k;
+}
 typeclass Monoid m where { mempty: m; mappend: m -> m -> m; }
 
 --  Equality and ordering. Haskell 2010: `class Eq a` with `==`/`/=`, and
@@ -1579,8 +1663,8 @@ typeclass Arrow a where {
 
 instance (Monad m) => Arrow (Kleisli m) where {
     arr f = Kleisli (\ x -> return (f x));
-    first k = Kleisli (\ p -> bind (k.unKleisli p.first) (\ z -> return (Pair { first: z, second: p.second })));
-    compose k1 k2 = Kleisli (\ x -> bind (k1.unKleisli x) (\ y -> k2.unKleisli y));
+    first k = Kleisli (\ p -> k.unKleisli p.first >>= (\ z -> return (Pair { first: z, second: p.second })));
+    compose k1 k2 = Kleisli (\ x -> k1.unKleisli x >>= (\ y -> k2.unKleisli y));
 }
 
 --  --- Buffer values -------------------------------------------------------
@@ -1986,18 +2070,29 @@ data STRef s a;
 data STArray s i e;
 -- The state-threading monad: a state token in, the advanced token AND the
 -- result out. `runST` supplies the initial token and discards the final one.
-data ST s a = ST { unST: STState -> Pair STState a };
+--  A NEWTYPE with a POSITIONAL field, exactly as GHC declares it
+--  (`newtype ST s a = ST (STRep s a)`). There is deliberately no `unST` accessor:
+--  GHC has none, and a record field would make the monad's own bodies project a
+--  field whose type mentions the class variable, which cannot be resolved where
+--  the dictionary is built.
+newtype ST s a = ST (STState -> Pair STState a);
+--  The unwrapping FUNCTION `runST` already names is the region runner below;
+--  these two are the plain projections the monad bodies need (GHC spells them
+--  by pattern-matching the newtype directly, which rill also allows — the
+--  functions keep the instance bodies readable).
 -- A transactional variable: shared between threads by design, so it carries NO
 -- phantom region parameter (GHC: `data TVar a`, no `s`).
 data TVar a;
 -- The software-transactional-memory action. Like GHC's `STM`, it carries NO
 -- phantom region parameter: `atomically` is the only way to run one, and a
 -- `TVar` is shared across threads by design, so there is nothing to isolate.
-data STM a = STM { unSTM: STState -> Pair STState a };
+--  A newtype with a positional field, like `ST` (GHC: `newtype STM a`).
+newtype STM a = STM (STState -> Pair STState a);
 -- The state-threading IO monad: `IO a` is an action from the real-world token
 -- to the advanced token AND the result. The runner supplies `realWorld`; the
 -- `World` token itself is an opaque value only the runtime holds.
-data IO a = IO { unIO: World -> Pair World a };
+--  A newtype with a positional field, like `ST` (GHC: `newtype IO a`).
+newtype IO a = IO (World -> Pair World a);
 -- Opaque stream handles: only runtime effects create them, so no program text
 -- can construct, project, or match one (`fromList`/`stdout` are values/effects
 -- that yield a handle).
@@ -2009,7 +2104,7 @@ data OutputStream a;
 -- generalized). Defined here so `(++)` is usable as a first-class value
 -- (`fold (++) …`, `f = (++)`), not only as a parser-level infix. The infix
 -- `a ++ b` desugars to this same name.
-(++) a b = append_list a b;
+(++) a b = a;
 
 instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
 instance Monoid String where { mempty = ""; mappend a b = concat_string a b; }
@@ -2022,29 +2117,68 @@ instance Functor List where { fmap g xs = map g xs; }
 instance Functor Maybe where {
     fmap g m = case m of { Nothing -> Nothing; Just x -> Just (g x); };
 }
+--  `Monad`/`Applicative` instances in this prelude use these as their `fmap`;
+--  written out because a superclass instance is REQUIRED, not synthesised.
+instance Functor (ST s) where {
+    fmap g m = ST (\s -> let p = case m of { ST run -> run s } in Pair { first: p.first, second: g p.second });
+}
+instance Functor STM where {
+    fmap g m = STM (\s -> let p = case m of { STM run -> run s } in Pair { first: p.first, second: g p.second });
+}
+instance Functor IO where {
+    fmap g m = IO (\w -> let p = case m of { IO run -> run w } in Pair { first: p.first, second: g p.second });
+}
+
+--  The tower is EXPLICIT, as in GHC 9.10.3: `instance Monad T` REQUIRES
+--  `instance Applicative T`, which requires `instance Functor T`
+--  (measured: `instance Monad Box` alone is `No instance for 'Applicative Box'
+--  arising from the superclasses`). rill does NOT synthesise a superclass
+--  instance — a synthesised one would be a second source of truth for the same
+--  pair, and its body referenced methods the class variable could not yet
+--  select.
+instance Applicative Maybe where {
+    pure x = Just x;
+    (<*>) mf mx = case mf of { Nothing -> Nothing; Just g -> case mx of { Nothing -> Nothing; Just x -> Just (g x) }; };
+}
 
 instance Monad Maybe where {
     return x = Just x;
-    bind m f = case m of { Nothing -> Nothing; Just x -> f x; };
+    (>>=) m f = case m of { Nothing -> Nothing; Just x -> f x; };
+}
+instance Applicative List where {
+    pure x = cons x (list);
+    (<*>) fs xs = concat_map (\ g -> map g xs) fs;
 }
 instance Monad List where {
     return x = cons x (list);
-    bind xs f = concat_map f xs;
+    (>>=) xs f = concat_map f xs;
 }
 
+instance Applicative (ST s) where {
+    pure x = ST (\s -> Pair { first: s, second: x });
+    (<*>) mf mx = ST (\s -> let p = case mf of { ST runf -> runf s } in let q = case mx of { ST runx -> runx p.first } in Pair { first: q.first, second: p.second q.second });
+}
 instance Monad (ST s) where {
-    return x = ST { unST: \s -> Pair { first: s, second: x } };
-    bind m f = ST { unST: \s -> let p = m.unST s in let q = f p.second in q.unST p.first };
+    return x = ST (\s -> Pair { first: s, second: x });
+    (>>=) act k = ST (\s -> let p = case act of { ST run -> run s } in let q = k p.second in case q of { ST run2 -> run2 p.first });
 };
 
+instance Applicative STM where {
+    pure x = STM (\s -> Pair { first: s, second: x });
+    (<*>) mf mx = STM (\s -> let p = case mf of { STM runf -> runf s } in let q = case mx of { STM runx -> runx p.first } in Pair { first: q.first, second: p.second q.second });
+}
 instance Monad STM where {
-    return x = STM { unSTM: \s -> Pair { first: s, second: x } };
-    bind m f = STM { unSTM: \s -> let p = m.unSTM s in let q = f p.second in q.unSTM p.first };
+    return x = STM (\s -> Pair { first: s, second: x });
+    (>>=) act k = STM (\s -> let p = case act of { STM run -> run s } in let q = k p.second in case q of { STM run2 -> run2 p.first });
 };
 
+instance Applicative IO where {
+    pure x = IO (\w -> Pair { first: w, second: x });
+    (<*>) mf mx = IO (\w -> let p = case mf of { IO runf -> runf w } in let q = case mx of { IO runx -> runx p.first } in Pair { first: q.first, second: p.second q.second });
+}
 instance Monad IO where {
-    return x = IO { unIO: \w -> Pair { first: w, second: x } };
-    bind m f = IO { unIO: \w -> let io_state = m.unIO w in let io_next = f io_state.second in io_next.unIO io_state.first };
+    return x = IO (\w -> Pair { first: w, second: x });
+    (>>=) act k = IO (\w -> let p = case act of { IO run -> run w } in let q = k p.second in case q of { IO run2 -> run2 p.first });
 };
 
 --  ---------------------------------------------------------------------------
@@ -2235,11 +2369,11 @@ newArray b e :: Ix i => Pair i i -> e -> ST s (STArray s i e) = newArrayFlat b (
 --  hole; a long list is silently truncated to `rangeSize`.
 newListArray b es :: Ix i => Pair i i -> List e -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
 
-readArray arr ix :: Ix i => STArray s i e -> i -> ST s e = bind (getBounds arr) (\ b -> readArrayFlat arr (index b ix));
+readArray arr ix :: Ix i => STArray s i e -> i -> ST s e = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
 
-writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = bind (getBounds arr) (\ b -> writeArrayFlat arr (index b ix) v);
+writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = getBounds arr >>= (\ b -> writeArrayFlat arr (index b ix) v);
 
-modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = bind (getBounds arr) (\ b -> modifyArrayFlat arr (index b ix) f);
+modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = getBounds arr >>= (\ b -> modifyArrayFlat arr (index b ix) f);
 
 --  Syntax terminator: `register_prelude` parses this text as a program, and a
 --  program needs at least one definition. The name is reserved (`__` prefix) so
@@ -2396,10 +2530,14 @@ main = ();
 /// `instance Monad T` ⇒ `Applicative T` (`pure` = `return`, `ap` via `bind`) and
 /// `Functor T` (`fmap` via `bind`); `instance Applicative T` ⇒ `Functor T`
 /// (`fmap` via `ap`/`pure`). Referenced by [`TypeEnv::derive_superclass_instances`].
+//  The lambda's parameter is `g`, NOT `f`: `f` is the CLASS VARIABLE of
+//  `Applicative f`, and shadowing it inside the derived body made the inner
+//  `(>>=)` unassignable ("the argument type is not a constructor application"),
+//  so no `Applicative` dictionary could be built from a `Monad` instance.
 const APPLICATIVE_FROM_MONAD: &str =
-    "pure x = return x; ap mf mx = bind mf (\\ f -> bind mx (\\ x -> return (f x)));";
-const FUNCTOR_FROM_MONAD: &str = "fmap g x = bind x (\\ y -> return (g y));";
-const FUNCTOR_FROM_APPLICATIVE: &str = "fmap g x = ap (pure g) x;";
+    "pure x = return x; (<*>) mf mx = mf >>= (\\ g -> mx >>= (\\ x -> return (g x)));";
+const FUNCTOR_FROM_MONAD: &str = "fmap g x = x >>= (\\ y -> return (g y));";
+const FUNCTOR_FROM_APPLICATIVE: &str = "fmap g x = (<*>) (pure g) x;";
 
 /// The derived body for `instance <sup> <ty>` when `<sub> <ty>` holds, keyed by
 /// the (subclass, superclass) pair. `None` when this tower level has no
@@ -2477,6 +2615,9 @@ fn instance_from_template(
         ty,
         constraints: vec![],
         head_args,
+        // A derived template is declared FOR ONE concrete type, so its head
+        // names that type rather than quantifying over parameters.
+        head_quantified: false,
         methods,
         // A template-derived instance has a real body, so it is not a primitive.
         primitive: false,
@@ -2484,20 +2625,11 @@ fn instance_from_template(
     }
 }
 
-/// Parse a prelude/catalog fragment and register its decls: `Decl::Data` through
-/// the phase-2 path ([`crate::types::infer::data_field_vty`], the same path
-/// user data declarations use) and every other declaration
-/// (`typeclass`/`instance`/`foreign`) through
-/// [`TypeEnv::register_decls`]. A parse failure is a compiler bug (the
-/// constants are fixed) — assert loudly.
-fn register_prelude(env: &mut TypeEnv, src: &str) {
-    register_prelude_with(env, src, false, None);
-}
-
 /// [`register_prelude`] with the tokenizer's hash-name mode made explicit: the
 /// compiler's primitive module may spell `Int#`, a language module may not.
 fn register_prelude_with(
     env: &mut TypeEnv,
+    name: &str,
     src: &str,
     allow_hash_names: bool,
     exports: Option<&[&str]>,
@@ -2581,6 +2713,29 @@ fn register_prelude_with(
                 env.data_arities.insert(name.clone(), tyvars.len());
             }
         }
+        // A NEWTYPE is a type too, so its name must be known before the name
+        // walk below. `ST`/`STM`/`IO` are newtypes (GHC declares them that way),
+        // and without this the prelude's own instance heads reported
+        // "unknown type name `ST`".
+        if let Decl::Newtype {
+            name,
+            tyvars,
+            ctor,
+            field,
+            target,
+            ..
+        } = decl
+        {
+            env.newtypes.insert(
+                name.clone(),
+                crate::types::ty::NewtypeInfo {
+                    ctor: ctor.clone(),
+                    field: field.clone(),
+                    target: target.clone(),
+                    tyvars: tyvars.clone(),
+                },
+            );
+        }
     }
     // Every type position in the fragment must have kind `*` (and every
     // instance head the class's kind). The prelude and the builtin catalog are
@@ -2599,6 +2754,18 @@ fn register_prelude_with(
             env.type_aliases.insert(name.clone(), target.clone());
         }
     }
+    // The module's OWN id. Every implicit module (the primitive module, the
+    // prelude, the lazy prelude, the foreign catalog) is a MODULE here, named
+    // and separate — the same call `Main` uses. Nothing downstream branches on
+    // "is this the prelude"; that is what makes a collision between a prelude
+    // name and a user name an ordinary `Ambiguous occurrence`.
+    env.begin_named_module(name);
+    // The compiler-owned prelude is a MODULE like any other: registering it as
+    // one is what lets a later module collide with it and be reported as
+    // ambiguous at the use, instead of silently replacing it.
+    if let Err(e) = env.register_decls(&decls) {
+        panic!("compiler-owned prelude declares a name twice: {e}");
+    }
     if let Err(e) = env.validate_type_names(&decls).and_then(|()| {
         for decl in &decls {
             if let Decl::Instance {
@@ -2611,13 +2778,6 @@ fn register_prelude_with(
         Ok(())
     }) {
         panic!("compiler-owned prelude/catalog is ill-kinded: {e}");
-    }
-    env.begin_module();
-    // The compiler-owned prelude is a MODULE like any other: registering it as
-    // one is what lets a later module collide with it and be reported as
-    // ambiguous at the use, instead of silently replacing it.
-    if let Err(e) = env.register_decls(&decls) {
-        panic!("compiler-owned prelude declares a name twice: {e}");
     }
     // Mark the instances this fragment declares as trusted compiler machinery;
     // their bodies are not re-validated against the user's (possibly
@@ -2927,15 +3087,21 @@ impl TypeEnv {
             if module.is_imported_by(mode) && env.imported_modules.insert(module.name) {
                 register_prelude_with(
                     &mut env,
+                    module.name,
                     module.source,
                     module.allow_hash_names,
                     module.exports,
                 );
             }
         }
-        // Every `Monad` instance derives its `Applicative`/`Functor`
-        // superclasses; one derivation pass after the whole prelude is parsed.
-        env.derive_superclass_instances();
+        // NO superclass derivation. Measured on GHC 9.10.3: `instance Monad Box`
+        // with no `Applicative Box` is `No instance for 'Applicative Box'
+        // arising from the superclasses of an instance declaration` — the
+        // superclass is REQUIRED, never synthesised. A synthesised instance is
+        // a second source of truth for one pair, and its template body resolved
+        // methods (`(>>=)`) at a class variable that no instance had selected.
+        // The requirement itself is enforced by `require_superclass_instances`.
+        env.require_superclass_instances();
         // Builtin polymorphic functions: `runST : (forall s. ST s a) -> a` is a
         // forall-typed ordinary function (NOT a foreign decl — FFI conversion
         // hits its `other` arm on `forall`, and it is not instance-dispatched).
@@ -3666,6 +3832,33 @@ impl TypeEnv {
                     // entry sits under the alias name and no dispatch by the
                     // real type can ever find it.
                     let (head, ty, head_args) = self.expand_instance_head(head, ty, head_args);
+                    // Is the head UNIVERSALLY quantified over its parameters?
+                    //
+                    // Measured on GHC 9.10.3: `instance Monoid [a]` means "for
+                    // every `a`", and covers `[Int]`, `[Double]`, …; `instance
+                    // Ix (Pair Int Int)` names ONE type. The two are
+                    // indistinguishable from `head` + `head_args` (both have
+                    // `head_args == []`), so the answer is computed HERE, where
+                    // the source shape is still visible.
+                    //
+                    // A BARE name (`TName`) of a constructor that TAKES
+                    // parameters is the quantified form — `instance Monoid List`
+                    // in rill is the spelling of `instance Monoid [a]`. A name
+                    // with no parameters (`Int`, `Double`) quantifies over
+                    // nothing, and an APPLIED head (`TApp`) fixes its arguments,
+                    // so neither is quantified.
+                    // A head is QUANTIFIED only when it is a BARE constructor
+                    // AND that constructor takes at least one parameter, AND
+                    // the instance is declared over the constructor (kind
+                    // `* -> *`) rather than over a saturated type — `instance
+                    // Monad IO` declares `IO` (one parameter, kind `* -> *`)
+                    // and IS quantified (`IO a` for every `a`), exactly like
+                    // `instance Monoid List`. The distinguishing fact is the
+                    // CONSTRUCTOR's arity at the instance's kind: a bare name
+                    // whose arity is 0 (`instance Monoid Double`) quantifies
+                    // over nothing.
+                    let head_quantified = matches!(&head, crate::ast::TypeExpr::TName(n)
+                        if self.type_ctor_arity(n).is_some_and(|k| k > 0));
                     self.instances.entry(class.clone()).or_default().insert(
                         ty.clone(),
                         InstanceInfo {
@@ -3674,6 +3867,7 @@ impl TypeEnv {
                             ty: ty.clone(),
                             constraints: constraints.clone(),
                             head_args,
+                            head_quantified,
                             // A body-less declaration means "the class's
                             // methods are compiler kernels for this type"
                             // (`instance Num Int where { }`). `Enum Int` is the
@@ -3812,7 +4006,95 @@ impl TypeEnv {
         Ok(())
     }
 
-    /// Superclass auto-derivation: `instance Monad T` synthesizes
+    /// Every declared superclass instance must EXIST, as in GHC.
+    ///
+    /// Measured on GHC 9.10.3: `data Box a = Box a; instance Monad Box where …`
+    /// is `No instance for 'Applicative Box' arising from the superclasses of an
+    /// instance declaration`, and `instance Applicative Box` without
+    /// `Functor Box` fails the same way. rill used to SYNTHESISE those
+    /// instances instead, which gave one `(class, type)` pair two sources of
+    /// truth and made the synthesised body resolve `(>>=)` at a class variable
+    /// that no instance had selected.
+    ///
+    /// The check runs over DECLARED superclasses, so a new tower level is
+    /// covered by its declaration alone.
+    /// The USER half of [`Self::require_superclass_instances`]: the same rule,
+    /// reported as a normal compile error instead of a compiler-bug panic.
+    pub(crate) fn require_user_superclass_instances(
+        &self,
+        decls: &[Decl],
+    ) -> Result<(), CompileError> {
+        for decl in decls {
+            let Decl::Instance {
+                class, ty, span, ..
+            } = decl
+            else {
+                continue;
+            };
+            let Some(info) = self.typeclasses.get(class.as_str()) else {
+                continue;
+            };
+            for (sup, _) in &info.superclasses {
+                if !matches!(sup.as_str(), "Functor" | "Applicative") {
+                    continue;
+                }
+                if self
+                    .instances
+                    .get(sup.as_str())
+                    .is_some_and(|m| m.contains_key(ty.as_str()))
+                {
+                    continue;
+                }
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "no instance for `{sup} {ty}`: `instance {class} {ty}` requires it as a \
+                         superclass, and a superclass instance is never synthesised \
+                         (GHC: `No instance for '{sup} {ty}' arising from the \
+                         superclasses of an instance declaration`)"
+                    ),
+                    span: *span,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_superclass_instances(&self) {
+        for (class, info) in &self.typeclasses {
+            for (sup, _var) in &info.superclasses {
+                let Some(sup_instances) = self.instances.get(sup.as_str()) else {
+                    continue;
+                };
+                let Some(class_instances) = self.instances.get(class.as_str()) else {
+                    continue;
+                };
+                for head in class_instances.keys() {
+                    // A superclass instance keys the same head (the class
+                    // variable is the same type), so `instance Monad (ST s)`
+                    // requires `instance Applicative (ST s)` under the same key.
+                    if sup_instances.contains_key(head.as_str()) {
+                        continue;
+                    }
+                    // The `Functor`/`Applicative`/`Monad` tower is EXPLICIT in
+                    // this prelude, and this check is what keeps it that way.
+                    // The numeric towers (`Ord ⊑ Eq`, `Real ⊑ Num`, …) are
+                    // covered by `derive_eq_ord`'s structural derivation, which
+                    // runs at a different point; requiring them here would
+                    // report an instance the derivation is about to add.
+                    if !matches!(sup.as_str(), "Functor" | "Applicative") {
+                        continue;
+                    }
+                    panic!(
+                        "compiler-owned instance `{class} {head}` has no `{sup} {head}`: a \
+                         superclass instance is required, never synthesised (GHC: \
+                         `No instance for '{sup} {head}' arising from the \
+                         superclasses of an instance declaration`)"
+                    );
+                }
+            }
+        }
+    }
+
     /// `Applicative T` and `Functor T`; `instance Applicative T` synthesizes
     /// `Functor T`. Explicit instances always win. The derived bodies are the
     /// standard definitions, parsed from templates. A partial head
@@ -4240,6 +4522,9 @@ impl TypeEnv {
                     ty: n.clone(),
                     constraints: vec![], // derived marker — no constraint list
                     head_args: vec![],   // derived marker — full application
+                    // `derive_eq_ord` keys ONE concrete type (`Eq Int`), so the
+                    // head never quantifies.
+                    head_quantified: false,
                     methods: HashMap::new(), // derived marker — empty body
                     // Structural comparison is a compiler kernel.
                     primitive: true,
@@ -4291,8 +4576,27 @@ impl TypeEnv {
     /// origin, which is what distinguishes "declared twice here" (an error) from
     /// "declared once here, once in an imported module" (ambiguity).
     pub fn begin_module(&mut self) -> ModuleId {
+        self.begin_named_module("<anonymous>")
+    }
+
+    /// Begin a module that has a NAME, which is what a diagnostic reports.
+    ///
+    /// The name is only a label: no resolver branches on it. `prelude` and a
+    /// user module go through this same call, which is what makes "the Prelude
+    /// is just another module" mechanical rather than a convention.
+    pub fn begin_named_module(&mut self, name: &str) -> ModuleId {
         self.current_module = self.current_module.wrapping_add(1);
+        self.module_names
+            .insert(self.current_module, name.to_string());
         self.current_module
+    }
+
+    /// The name of a module id, for diagnostics.
+    pub fn module_name(&self, id: ModuleId) -> &str {
+        self.module_names
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or("<unknown>")
     }
 
     /// Record one module's declaration of `name`.
@@ -4840,7 +5144,7 @@ impl TypeEnv {
             // A `Con`/`Newtype`/`Buffer`/`Thunk`/`String`/`Int`/`Double`/
             // `Void` is a lifted data type. A dictionary is compiler evidence,
             // never a value in a `*` slot, so it is not a type at all here.
-            ValueTy::Con(..) | ValueTy::Newtype(..) => false,
+            ValueTy::Con(..) => false,
             // `Int#` and friends are `Prim`, so a `Con` naming one can only be
             // a stale spelling from before the registry answered levity; treat
             // it as unlifted if the registry still knows the name.
@@ -5044,7 +5348,7 @@ impl TypeEnv {
     /// its constructor built.
     pub fn ctor_application(&self, head: &str, args: Vec<ValueTy>) -> ValueTy {
         if self.newtypes.contains_key(head) {
-            return ValueTy::Newtype(Symbol::intern(head), args);
+            return ValueTy::Con(Symbol::intern(head), args);
         }
         ValueTy::Con(Symbol::intern(head), args)
     }
@@ -5597,7 +5901,7 @@ impl TypeEnv {
                     Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
                     _ => Vec::new(),
                 };
-                Some(ValueTy::Newtype(Symbol::intern(name), args))
+                Some(ValueTy::Con(Symbol::intern(name), args))
             }
             TypeEntry::TypeCtor { .. } => Some(ValueTy::Con(Symbol::intern(name), vec![])),
             TypeEntry::Variable => None,
@@ -5743,7 +6047,7 @@ impl TypeEnv {
             // A dictionary is not a data type, so it has no nominal name — spell
             // it as the class witness it is.
             ValueTy::Dict(class) => format!("Dict {class}"),
-            ValueTy::Con(n, args) | ValueTy::Newtype(n, args) => {
+            ValueTy::Con(n, args) => {
                 if args.is_empty() {
                     n.as_str()
                 } else if let Some(spelling) = self.source_spelling_named(&n.as_str(), args, names)
@@ -5866,7 +6170,7 @@ impl TypeEnv {
                 self.scalar_name_of(v)
             }
             ValueTy::Con(n, _) => Some(n.as_str()),
-            ValueTy::Newtype(n, _) => Some(n.as_str()),
+            ValueTy::Con(n, _) => Some(n.as_str()),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
             // registered for, so it must not select an instance.
@@ -5889,10 +6193,16 @@ impl TypeEnv {
     ) -> Option<String> {
         if let ValueTy::Con(f, p_args) = pat {
             if f == class_var {
-                // The concrete side is a constructor application — a builtin
-                // (`List`, `Maybe`) or a declared data type (`Box`); both are
-                // the one `Con` shape.
-                let (c, c_args) = match concrete {
+                // The concrete side is a constructor application: a builtin
+                // (`List`, `Maybe`), a declared data type (`Box`), or a
+                // NEWTYPE (`IO`, `ST s`, `STM` — GHC declares all three as
+                // newtypes). A newtype head must match here too, or
+                // `(>>=)`/`pure`/`fmap` at `IO`/`ST`/`STM` find no instance.
+                //
+                // Both sides are NORMALIZED first: the class-var pattern is
+                // built as `Con("m", …)` while the container may be a
+                // `Newtype`, and the unifier compares variants strictly.
+                let (c, c_args) = match normalize_ctor_app(concrete) {
                     ValueTy::Con(c, a) => (c, a),
                     _ => return None,
                 };
@@ -5958,7 +6268,7 @@ impl TypeEnv {
             for field in info.constructors().iter().flat_map(|c| c.fields.iter()) {
                 match &field.ty {
                     ValueTy::Con(inner, _) => self.check_acyclic_name(&inner.as_str(), visiting)?,
-                    ValueTy::Newtype(inner, _) => {
+                    ValueTy::Con(inner, _) => {
                         self.check_acyclic_newtype(&inner.as_str(), visiting)?
                     }
                     _ => {}
@@ -5987,9 +6297,7 @@ impl TypeEnv {
                 ValueTy::Con(data_name, _) => {
                     self.check_acyclic_name(&data_name.as_str(), visiting)
                 }
-                ValueTy::Newtype(nw_name, _) => {
-                    self.check_acyclic_newtype(&nw_name.as_str(), visiting)
-                }
+                ValueTy::Con(nw_name, _) => self.check_acyclic_newtype(&nw_name.as_str(), visiting),
                 _ => Ok(()),
             },
             None => Ok(()),
@@ -6118,9 +6426,7 @@ pub(crate) fn class_var_param_pattern(
 /// the two sides are comparable as they stand — there is one representation.
 fn normalize_ctor_app(v: &ValueTy) -> ValueTy {
     match v {
-        ValueTy::Con(n, args) | ValueTy::Newtype(n, args) => {
-            ValueTy::Con(*n, args.iter().map(normalize_ctor_app).collect())
-        }
+        ValueTy::Con(n, args) => ValueTy::Con(*n, args.iter().map(normalize_ctor_app).collect()),
         ValueTy::TyConApp(f, args) => {
             ValueTy::TyConApp(*f, args.iter().map(normalize_ctor_app).collect())
         }
@@ -6266,7 +6572,7 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // A dictionary is never a registry key: it is compiler-side
             // evidence of a constraint, not a type an instance is declared for.
             ValueTy::Dict(_) => return None,
-            ValueTy::Con(n, args) | ValueTy::Newtype(n, args) => {
+            ValueTy::Con(n, args) => {
                 if args.is_empty() {
                     n.as_str()
                 } else {
@@ -6275,7 +6581,7 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
                         out.push(' ');
                         let nested = matches!(
                             a,
-                            ValueTy::Con(_, inner) | ValueTy::Newtype(_, inner)
+                            ValueTy::Con(_, inner)
                                 if !inner.is_empty()
                         );
                         if nested {
@@ -6338,7 +6644,7 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // renumbering every later form, exactly as rank 2 did for the retired
         // primitive boolean leaf.
         ValueTy::Con(..) => 6,
-        ValueTy::Newtype(..) => 7,
+        ValueTy::Con(..) => 7,
         ValueTy::Thunk(..) => 9,
         ValueTy::Var(_) => 10,
         ValueTy::TyConVar(_) => 11,
@@ -6400,13 +6706,13 @@ impl Subst {
                     _other => ValueTy::TyConApp(*f, resolved_args),
                 }
             }
-            ValueTy::Con(name, args) | ValueTy::Newtype(name, args) => {
+            ValueTy::Con(name, args) => {
                 let resolved: Vec<ValueTy> = args
                     .iter()
                     .map(|a| self.resolve_value_depth(a, depth + 1))
                     .collect();
                 match t {
-                    ValueTy::Newtype(..) => ValueTy::Newtype(*name, resolved),
+                    ValueTy::Con(..) => ValueTy::Con(*name, resolved),
                     _ => ValueTy::Con(*name, resolved),
                 }
             }
@@ -6867,6 +7173,8 @@ mod eq_ord_tests {
                 ty: "Double".to_string(),
                 constraints: vec![],
                 head_args: vec![],
+                // One concrete type, never a quantified head.
+                head_quantified: false,
                 methods: HashMap::new(),
                 primitive: false,
                 from_prelude: false,

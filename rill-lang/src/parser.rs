@@ -36,6 +36,14 @@ enum InfixOp {
     Bind,
     /// `>>` — the `Monad` sequence method (`infixl 1`).
     Then,
+    /// `*>` — the `Applicative` "keep the right" method (`infixl 4`).
+    StarGt,
+    /// `<*` — the `Applicative` "keep the left" method (`infixl 4`).
+    LtStar,
+    /// `<*>` — the `Applicative` application method (`infixl 4`).
+    Ap,
+    /// `<+>` — the `Arrow`-vocabulary operator.
+    LtPlusGt,
     LogicAnd,
     LogicOr,
     /// `!` — infix array access (`a ! i` ≡ `(!) a i`, GHC's `Ix` accessor).
@@ -77,12 +85,20 @@ impl InfixOp {
             InfixOp::Index => "!",
             InfixOp::AppendList => "++",
             InfixOp::AppendSemigroup => "<>",
-            InfixOp::Bind => "bind",
-            // `>>` has NO class method: Haskell 2010's `Monad` declares only
-            // `>>=` and `return`, and `>>` is a FUNCTION defaulting to
-            // `m >> k = m >>= \_ -> k`. So `a >> b` desugars to `bind a (\_ ->
-            // b)` — the same shape `do { a; b }` produces.
-            InfixOp::Then => "bind",
+            // The INFIX spelling is the method's own name applied to two
+            // arguments — exactly how `+` is `(+)`. Measured on GHC 9.10.3, the
+            // `Monad` method IS `(>>=)`; `bind` is not in the standard.
+            InfixOp::Bind => ">>=",
+            // `>>` is a FUNCTION, not a class method: Haskell 2010 §6.3.6
+            // declares only `(>>=)` and `return` in `Monad`, and gives `>>` the
+            // default `m >> k = m >>= \_ -> k`. Declaring it in the Prelude
+            // lets an instance override it, which a hard-coded desugaring to
+            // `>>=` would prevent.
+            InfixOp::Then => ">>",
+            InfixOp::StarGt => "*>",
+            InfixOp::LtStar => "<*",
+            InfixOp::Ap => "<*>",
+            InfixOp::LtPlusGt => "<+>",
             InfixOp::LogicAnd => "&&",
             InfixOp::LogicOr => "||",
             InfixOp::Backtick => return None,
@@ -174,6 +190,11 @@ fn infix_binding_power(t: &Tok) -> Option<(InfixOp, u8, u8)> {
         // chains, so the sugar and the written operator MUST be the same
         // application.
         Tok::Bind => (InfixOp::Bind, 0, 1),
+        // `*>`, `<*` — `infixl 4` (GHC 9.10.3), the same level as `*`.
+        Tok::StarGt => (InfixOp::StarGt, 10, 11),
+        Tok::LtStar => (InfixOp::LtStar, 10, 11),
+        Tok::LtStarGt => (InfixOp::Ap, 10, 11),
+        Tok::LtPlusGt => (InfixOp::LtPlusGt, 11, 12),
         Tok::Then => (InfixOp::Then, 0, 1),
         // `||` — `infixr 2`.
         Tok::OrOr => (InfixOp::LogicOr, 1, 1),
@@ -263,6 +284,14 @@ fn infix_op_from_name(name: &str) -> Option<InfixOp> {
         ">=" => InfixOp::CmpGe,
         ">>=" => InfixOp::Bind,
         ">>" => InfixOp::Then,
+        // The `Applicative`/`Arrow` vocabulary. Every name `bare_operator_name`
+        // can return MUST appear here too: a name the token table knows and this
+        // one does not reaches an `expect` that panics on a legal section (the
+        // same defect `%` and `/=` had).
+        "*>" => InfixOp::StarGt,
+        "<*" => InfixOp::LtStar,
+        "<*>" => InfixOp::Ap,
+        "<+>" => InfixOp::LtPlusGt,
         "&&" => InfixOp::LogicAnd,
         "||" => InfixOp::LogicOr,
         ":" => InfixOp::Cons,
@@ -340,6 +369,17 @@ fn bare_operator_name(tok: &Tok) -> Option<&'static str> {
         Tok::Ge => ">=",
         Tok::AndAnd => "&&",
         Tok::OrOr => "||",
+        // `>>=` is the `Monad` METHOD (GHC 9.10.3: `class Applicative m => Monad
+        // m where { (>>=) :: m a -> (a -> m b) -> m b; … }`); `bind` does not
+        // exist in the standard at all. Both are listed so the parenthesized
+        // form `(>>=)` is a first-class name, like `(+)`.
+        Tok::Bind => ">>=",
+        Tok::Then => ">>",
+        Tok::StarGt => "*>",
+        Tok::LArrowGt => "<->",
+        Tok::LtPlusGt => "<+>",
+        Tok::LtStar => "<*",
+        Tok::LtStarGt => "<*>",
         Tok::Colon => ":",
         Tok::Bang => "!",
         _ => return None,
@@ -1785,6 +1825,13 @@ impl<'a> Parser<'a> {
         let mut field_name: Option<String> = None;
         let target = if self.peek().tok == Tok::LBrace {
             self.bump();
+            // `newtype N = N {}` has NO field. GHC 9.10.3 rejects it with the
+            // same message as the nullary form — "A newtype constructor must
+            // have exactly one field, but 'N' has none" — never a syntax error.
+            if self.peek().tok == Tok::RBrace {
+                return Err(self
+                    .error("a newtype constructor must have exactly one field, but it has none"));
+            }
             let (fname, _) = self.expect_ident()?;
             field_name = Some(fname);
             // The record form may spell the field with `::` (Haskell 2010
@@ -1801,6 +1848,14 @@ impl<'a> Parser<'a> {
             let t = self.parse_type_expr()?;
             self.eat(&Tok::RBrace)?;
             t
+        } else if matches!(self.peek().tok, Tok::Semi | Tok::RBrace | Tok::Eof) {
+            // `newtype N = N` — a nullary constructor. This is a newtype with
+            // NO field, not a syntax error: GHC 9.10.3 reports "A newtype
+            // constructor must have exactly one field, but 'N' has none".
+            // `data D = D` stays legal, so the rule is `newtype`'s alone.
+            return Err(
+                self.error("a newtype constructor must have exactly one field, but it has none")
+            );
         } else {
             self.parse_type_single()?
         };
@@ -1843,16 +1898,84 @@ impl<'a> Parser<'a> {
         let mut defaults = Vec::new();
         while self.peek().tok != Tok::RBrace {
             let (mname, _) = self.expect_method_name()?;
-            self.eat(&Tok::Colon)?;
-            let sig = self.parse_type_expr()?;
+            // TWO legal method spellings (both measured on GHC 9.10.3):
+            //
+            //     m  : a -> a -> a;            -- signature only
+            //     m  : a -> a -> a;  m x y = e; -- signature, then a default
+            //     m x y = e;                   -- a default whose signature the
+            //                                     class already declared above
+            //
+            // The third form is what a real Prelude writes for one method after
+            // declaring its signature; requiring `: sig` on every line rejected
+            // `m1 x y = x` with "expected Colon".
+            let mut dparams = Vec::new();
+            if self.peek().tok != Tok::Colon {
+                while matches!(self.peek().tok, Tok::Ident(_)) {
+                    let (p, ps) = self.expect_ident()?;
+                    dparams.push(Param {
+                        name: p,
+                        span: ps,
+                        bang: false,
+                    });
+                }
+            }
+            let sigs_here = self.peek().tok == Tok::Colon;
+            let sig = if sigs_here {
+                self.bump();
+                self.parse_type_expr()?
+            } else {
+                // No signature on this line: the method was declared earlier in
+                // the same body, and this line only supplies its default.
+                methods
+                    .iter()
+                    .find(|(m, _): &&(String, crate::ast::TypeExpr)| *m == mname)
+                    .map(|(_, s): &(String, crate::ast::TypeExpr)| s.clone())
+                    .ok_or_else(|| {
+                        self.error(&format!(
+                            "method `{mname}` has no signature; declare `{mname}: <type>;` first"
+                        ))
+                    })?
+            };
             let mut default = None;
             if self.peek().tok == Tok::Eq {
                 self.bump();
-                // Zero or more parameter bindings before the body:
-                // `second k = …`, `both f g = …`.
-                let mut dparams = Vec::new();
+                // PARAMETERS BEFORE `=` were already collected above (`m1 x y =
+                // …`), so this loop runs only for the form whose parameters sit
+                // AFTER a signature: `m : T = x y -> body` is not Haskell, but
+                // `m : T = …` with the parameters written after `:` is the
+                // Report's `second k = …` shape only when the signature is
+                // omitted — measurements: `m x y = e` (2 params before `=`) and
+                // `k (compose …)` (0 before `=`, none after).
+                //
+                // Collecting AGAIN here ate the body's first identifier as a
+                // PARAMETER, leaving `;` where the body should start.
+                // Parameters may be written BEFORE `=` (`m x y = e`) or AFTER
+                // it (`second k = compose (first k)`, the Report's shape for a
+                // one-parameter default). Both are legal; only the before-`=`
+                // form has been consumed already, so the loop here collects the
+                // after-`=` one and must not steal the body's first token.
                 while matches!(self.peek().tok, Tok::Ident(_)) {
+                    let save = self.pos;
                     let (p, ps) = self.expect_ident()?;
+                    // An identifier followed by `=`-body punctuation is the BODY;
+                    // a parameter is followed by another identifier or by an
+                    // application (which also starts with an identifier).
+                    // A parameter is a BARE identifier; the body may also start
+                    // with one (`m x y = x`). Disambiguate by what FOLLOWS the
+                    // body-starting identifier: when the next token ENDS the
+                    // method (`;` or `}`) it was the body (`m x y = x`), and when
+                    // it starts an application (`(`, a literal, an operator) the
+                    // identifier was a PARAMETER (`second k = compose (first k)`
+                    // has `k` followed by `(`).
+                    // A parameter must be followed by the START of another
+                    // application — an identifier or `(` — because the body of a
+                    // default is itself an application of the parameters.
+                    //   `second k = compose (first k)` → `k` then `compose`  ⇒ param
+                    //   `m x y = x <+> y`             → body `x` then `<+>`   ⇒ body
+                    if !matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen) {
+                        self.pos = save;
+                        break;
+                    }
                     dparams.push(Param {
                         name: p,
                         span: ps,
@@ -1862,11 +1985,25 @@ impl<'a> Parser<'a> {
                 let body = self.parse_expr(0, true)?;
                 default = Some((dparams, body));
             }
-            methods.push((mname.clone(), sig));
+            // A method is registered ONCE. When this line carried the signature
+            // it is new; when it only supplied a default for an earlier
+            // declaration, the entry already exists — pushing it again made
+            // `class_of_method` see a duplicate and answer `None`, which broke
+            // dictionary resolution for every method declared this way.
+            if sigs_here {
+                methods.push((mname.clone(), sig));
+            }
             if let Some((p, b)) = default {
                 defaults.push((mname, p, b));
             }
-            self.eat(&Tok::Semi)?;
+            // The separator is OPTIONAL before the closing brace — Haskell 2010
+            // §3.17 makes `{ decls }` a layout-free block whose last item needs
+            // no terminator, and GHC 9.10.3 measures it: `class A m where { f ::
+            // m Int -> m Int }` compiles. Requiring it rejected the common
+            // one-method class.
+            if self.peek().tok != Tok::RBrace {
+                self.eat(&Tok::Semi)?;
+            }
         }
         self.eat(&Tok::RBrace)?;
         Ok(Decl::Typeclass {
@@ -1951,8 +2088,11 @@ impl<'a> Parser<'a> {
         let mut method_bodies = Vec::new();
         while self.peek().tok != Tok::RBrace {
             let (mname, _) = self.expect_method_name()?;
-            // Zero or more parameter bindings before `=`: `show f = f`,
-            // `fmap g xs = map g xs`.
+            // Zero or more VARIABLE parameter bindings before `=`: `show f = f`,
+            // `fmap g xs = map g xs`. A constructor-pattern parameter
+            // (`(<*>) (Box g) (Box x) = …`) is legal in GHC but needs
+            // `Decl::Instance` to carry PATTERNS rather than names — recorded as
+            // a gap instead of half-supporting it here.
             let mut params = Vec::new();
             while matches!(self.peek().tok, Tok::Ident(_)) {
                 let (pname, pspan) = self.expect_ident()?;
@@ -1965,7 +2105,11 @@ impl<'a> Parser<'a> {
             self.eat(&Tok::Eq)?;
             let body = self.parse_expr(0, true)?;
             method_bodies.push((mname, params, body));
-            self.eat(&Tok::Semi)?;
+            // Optional before `}`: `instance C T where { m x = e }` is accepted
+            // by GHC 9.10.3, and requiring the `;` rejected it.
+            if self.peek().tok != Tok::RBrace {
+                self.eat(&Tok::Semi)?;
+            }
         }
         self.eat(&Tok::RBrace)?;
         Ok(Decl::Instance {

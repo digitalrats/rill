@@ -282,6 +282,38 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
 /// discarded; the effects' observable state stays in the program's world
 /// (`stdout`/`stderr` and the stream table).
 ///
+/// The ONE `World` token, allocated on first use and reused forever after.
+///
+/// `World` is the ARENA ITSELF (`State# RealWorld :: ZeroBitType`, measured),
+/// so a token must not be a per-action heap node — that was one live `Opaque`
+/// slot per run. The value still threads through the erased newtype body, so
+/// the world holds exactly one and every action borrows it.
+fn world_token_ref<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+) -> Option<crate::arena::ArenaRef> {
+    if let Some(t) = world.world_token {
+        return world.arena.copy(t).ok();
+    }
+    let t = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN))?;
+    world.world_token = Some(t);
+    world.arena.copy(t).ok()
+}
+
+/// The REGION an `IO`/`ST` application runs in.
+///
+/// A `newtype` carries no runtime node, and `World`/`STState` is the ARENA
+/// ITSELF: GHC measures `State# RealWorld :: ZeroBitType` (zero bits — no
+/// storage, and nothing at the value level accepts one). rill expresses the
+/// same fact as a REGION: applying an `IO`/`ST` computation opens a closed
+/// region and leaving it releases everything the action allocated. So the
+/// token is never a heap node — allocating one would be the extra slot GHC
+/// does not have.
+///
+/// `None` is the token's value: it is not a value. The region id travels in
+/// [`WorldState::region_ids`], which is where the runtime reads it from.
+const NO_TOKEN: Option<crate::arena::ArenaRef> = None;
+
 /// A program whose `main` is not an executable `IO` value, or whose effects
 /// exhaust the fixed arena, yields a clean [`ProcessError`].
 pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
@@ -296,10 +328,16 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     let mut applied = false;
     if let Some(action) = world.main {
         let action = force(ir, world, action, &mut drops);
-        // `IO a = { unIO: World -> Pair World a }`: field 0 is the computation.
+        // `IO a = IO (World -> Pair World a)` is a NEWTYPE, and a newtype's
+        // in-memory representation IS its field's (GHC: `mk = \ds -> ds `cast``,
+        // a bare `jmp`). So the value at `main` IS the computation itself —
+        // there is no record, no field, no tag to project. `apply_callable`
+        // accepts either the raw closure or (for compatibility with a value
+        // that reached here inside a `Sum`) its sole field.
         let un_io = match world.arena.get(action) {
+            Some(Value::Newtype(inner)) => Some(*inner),
             Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
-            _ => None,
+            _ => Some(action),
         };
         if let Some(un_io) = un_io {
             // `IO a` IS an `ST` computation over `RealWorld`: same shape, same
@@ -314,9 +352,15 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
             world.next_region += 1;
             world.region_ids.push(io_region);
             world.regions.push(crate::program::RegionState::default());
-            if let Some(token_ref) = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN)) {
+            // NO TOKEN IS ALLOCATED. `World` is the ARENA ITSELF: GHC measures
+            // `State# RealWorld :: ZeroBitType` (zero bits, and nothing at the
+            // value level accepts one), and rill expresses the same fact as a
+            // REGION — this run opened one just above. Allocating a
+            // `Value::Opaque` slot for it would be exactly the heap node GHC
+            // does not have (measured: it left one live `Opaque` slot per run).
+            if let Some(token_ref) = world_token_ref(ir, world) {
                 let pair = apply_callable(ir, world, un_io, token_ref, &mut drops);
-                // The action only borrowed the token.
+                // The action only borrowed the world's token.
                 world.arena.drop_ref(token_ref);
                 // The region stays open until the WHOLE run finishes: a `do`
                 // chain's continuation lives inside this same call, and later
@@ -2471,42 +2515,16 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             }
         }
         ValueInstr::ValueNewtype { dst, src } => {
-            match world.value_regs[*src + base] {
-                // The newtype owns its inner value; the src register keeps its
-                // own ref — copy first so both hold a counted ref.
-                Some(sr) => {
-                    let copied = copy_owned(ir, world, sr);
-                    match copied {
-                        Some(c) => {
-                            world.value_regs[*dst + base] =
-                                alloc_owned(ir, world, Value::Newtype(c))
-                        }
-                        None => world.value_regs[*dst + base] = None,
-                    }
-                }
-                None => world.value_regs[*dst + base] = None,
-            }
+            world.value_regs[*dst + base] = match world.value_regs[*src + base] {
+                Some(sr) => copy_owned(ir, world, sr),
+                None => None,
+            };
         }
         ValueInstr::ValueUnwrap { dst, src } => {
-            match forced_operand(ir, world, *src + base, drops) {
-                Some(sr) => {
-                    let inner: Option<ArenaRef> = match world.arena.get(sr) {
-                        Some(Value::Bottom) => {
-                            // Unwrapping bottom is bottom.
-                            write_bottom(ir, world, *dst + base, drops);
-                            return;
-                        }
-                        Some(Value::Newtype(inner)) => Some(*inner),
-                        _ => None,
-                    };
-                    // The unwrapped result is a new owner: share the inner ref.
-                    match inner {
-                        Some(i) => world.value_regs[*dst + base] = copy_owned(ir, world, i),
-                        None => world.value_regs[*dst + base] = None,
-                    }
-                }
-                None => world.value_regs[*dst + base] = None,
-            }
+            world.value_regs[*dst + base] = match world.value_regs[*src + base] {
+                Some(sr) => copy_owned(ir, world, sr),
+                None => None,
+            };
         }
         ValueInstr::ValueLoadDict { dst, dict } => {
             // The table was materialised by `seat`, before execution, so this
@@ -5794,7 +5812,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
         _ => return None,
     };
     match kind {
-        CallableKind::Effect(op, env) => exec_effect(ir, world, op, env, arg, drops),
+        CallableKind::Effect(op, env) => exec_effect(ir, world, op, env, Some(arg), drops),
         CallableKind::Func(fragment, env) => {
             let frag = ir.fragments.get(fragment as usize).cloned()?;
             // Park the borrowed argument in its own scratch slot, claiming it
@@ -6115,15 +6133,19 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     op: crate::ir::ValueEffectOp,
     env: crate::arena::ArenaRef,
-    state: crate::arena::ArenaRef,
+    // The region token. `World`/`STState` is the ARENA ITSELF — GHC measures
+    // `State# RealWorld :: ZeroBitType`, zero bits, and nothing at the value
+    // level accepts one — so there is no node to read. The region id is the
+    // field, and `None` simply means "no boxed token was passed".
+    state: Option<crate::arena::ArenaRef>,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
-    // The threading token: an opaque region id (ST) or the realized World
-    // token (IO). Anything else is a bug upstream.
-    let Some(Value::Opaque(id)) = world.arena.get(state) else {
-        return None;
+    // An ST region may still hand over an explicit opque handle; an IO action
+    // passes none. Either way the REGION id is what the effects use.
+    let token = match state.map(|s| world.arena.get(s)) {
+        Some(Some(Value::Opaque(id))) => *id,
+        _ => world.region_ids.last().copied().unwrap_or(WORLD_TOKEN),
     };
-    let token = *id;
     // The token IS the region id (no stack-depth arithmetic).
     let region_id = token;
     // The captured operands, borrowed from the env record.
@@ -7466,7 +7488,7 @@ fn run_forked<T: Transcendental, const BUF: usize>(
             world.next_region += 1;
             world.region_ids.push(region_id);
             world.regions.push(crate::program::RegionState::default());
-            if let Some(token_ref) = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN)) {
+            if let Some(token_ref) = world_token_ref(ir, world) {
                 let pair = apply_callable(ir, world, un_io, token_ref, drops);
                 world.arena.drop_ref(token_ref);
                 if let Some(pair) = pair.and_then(|p| force_owned(ir, world, p, drops)) {
@@ -7489,7 +7511,7 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
     stm_value: crate::arena::ArenaRef,
-    state: crate::arena::ArenaRef,
+    state: Option<crate::arena::ArenaRef>,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
     let head = force(ir, world, stm_value, drops);
@@ -7500,7 +7522,18 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
     // Exactly what `atomically` does with a transaction body, so a branch and a
     // whole transaction cannot disagree about ownership.
     let pair = un_stm
-        .and_then(|f| apply_callable(ir, world, f, state, drops))
+        .and_then(|f| match state {
+            Some(s) => Some((f, s)),
+            // No boxed token: the region is the world's. Give the body the
+            // same token shape every other path uses so the call is uniform.
+            None => alloc_owned(
+                ir,
+                world,
+                Value::Opaque(world.region_ids.last().copied().unwrap_or(WORLD_TOKEN)),
+            )
+            .map(|s| (f, s)),
+        })
+        .and_then(|(f, s)| apply_callable(ir, world, f, s, drops))
         .and_then(|p| force_owned(ir, world, p, drops));
     let out = pair.and_then(|p| match world.arena.get(p) {
         Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.get(1).copied(),

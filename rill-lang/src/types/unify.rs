@@ -44,7 +44,7 @@ fn value_contains_var_impl(
             value_contains_var_impl(subst, arg, v, seen)
                 || value_contains_var_impl(subst, ret, v, seen)
         }
-        ValueTy::Con(_, args) | ValueTy::Newtype(_, args) => args
+        ValueTy::Con(_, args) => args
             .iter()
             .any(|a| value_contains_var_impl(subst, a, v, seen)),
         // `m b` (a type-constructor variable applied to args): check the head
@@ -236,7 +236,7 @@ pub fn unify_value(
             }
             Ok(())
         }
-        (ValueTy::Newtype(x, ax), ValueTy::Newtype(y, ay)) if x == y && ax.len() == ay.len() => {
+        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y && ax.len() == ay.len() => {
             for (m, n) in ax.iter().zip(ay.iter()) {
                 unify_value(m, n, subst, span)?;
             }

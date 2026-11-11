@@ -615,15 +615,48 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             // block's result, so iterating in reverse assembles the chain without
             // recursion.
             for stmt in stmts.into_iter().rev() {
-                let lam_param;
+                // The OPERATOR is decided by the statement's FORM, exactly as
+                // Haskell 2010 §3.14 specifies and GHC 9.10.3 measures:
+                //
+                //   do { e;      stmts }  ≡  e >>      do { stmts }
+                //   do { p <- e; stmts }  ≡  e >>= \p -> do { stmts }
+                //
+                // A statement WITHOUT `<-` is `(>>)`, never `(>>=) \_ -> …`:
+                // measured, `do { a; b }` is `>> a b`. The old shared `>>=`
+                // path invented a lambda the Report does not have and left
+                // `(>>)` — a real method with a `(*>)` default — unused by
+                // every `do` block in the language.
                 let action = match stmt {
                     DoStmt::Bind(name, e) => {
-                        lam_param = name;
-                        desugar_expr(*e)?
+                        let action = desugar_expr(*e)?;
+                        let lam = Expr::Lambda {
+                            params: vec![Param {
+                                name,
+                                span,
+                                bang: false,
+                            }],
+                            body: Box::new(tail),
+                            span,
+                        };
+                        tail = Expr::Apply {
+                            callee: Box::new(Expr::apply(">>=", vec![action], span)),
+                            args: vec![lam],
+                            span,
+                        };
+                        continue;
                     }
                     DoStmt::Stmt(e) => {
-                        lam_param = "_".to_string();
-                        desugar_expr(*e)?
+                        // `e >> rest`: the action takes no continuation, so the
+                        // application is the two-argument `(>>)` — still
+                        // CURRIED, matching how the parser emits every other
+                        // application.
+                        let action = desugar_expr(*e)?;
+                        tail = Expr::Apply {
+                            callee: Box::new(Expr::apply(">>", vec![action], span)),
+                            args: vec![tail],
+                            span,
+                        };
+                        continue;
                     }
                     DoStmt::Let(name, e) => {
                         // `let x = e` scopes over the REST of the block: wrap it.
@@ -642,27 +675,6 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                         };
                         continue;
                     }
-                };
-                let lam = Expr::Lambda {
-                    params: vec![Param {
-                        name: lam_param,
-                        span,
-                        bang: false,
-                    }],
-                    body: Box::new(tail),
-                    span,
-                };
-                // CURRIED, exactly as the parser emits an application: the
-                // chain is `Apply(Apply(Ref bind, [action]), [lam])`.
-                // Emitting one `Apply` with two arguments instead would give
-                // `do` a shape no other application has, and every walker that
-                // peels one argument at a time would then see one link instead of
-                // two — which is how the binding level was skipped and the
-                // compiler's stack grew per statement.
-                tail = Expr::Apply {
-                    callee: Box::new(Expr::apply("bind", vec![action], span)),
-                    args: vec![lam],
-                    span,
                 };
             }
             tail

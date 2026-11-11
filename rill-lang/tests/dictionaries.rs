@@ -1130,7 +1130,7 @@ fn the_monad_tower_is_closed_and_ordered() {
     // `Monad m` entails `Applicative m` entails `Functor m`; a `Maybe` bind
     // therefore yields all three dictionaries, Functor first.
     let ir =
-        ir_of("go x :: Maybe Double -> Maybe Double = bind x (\\ y -> return y);\nmain = 1.0;");
+        ir_of("go x :: Maybe Double -> Maybe Double = (>>=) x (\\ y -> return y);\nmain = 1.0;");
     let mut classes: Vec<&str> = ir.dicts.iter().map(|d| d.class.as_str()).collect();
     classes.sort_unstable();
     assert_eq!(
@@ -1249,7 +1249,7 @@ fn a_constructor_class_tower_over_a_data_type_is_built() {
     // their own three-dictionary tower, keyed `IO` and `ST`. Typing the body
     // under the wrong substitution (`App("IO", [])` instead of the registry's
     // `Data("IO", [])`) would make `bind`'s field projection fail instead.
-    let io = ir_of("g x :: IO Double -> IO Double = bind x (\\ y -> return y);\nmain = 1.0;");
+    let io = ir_of("g x :: IO Double -> IO Double = (>>=) x (\\ y -> return y);\nmain = 1.0;");
     let mut classes: Vec<&str> = io.dicts.iter().map(|d| d.class.as_str()).collect();
     classes.sort_unstable();
     assert_eq!(
@@ -1268,7 +1268,7 @@ fn a_constructor_class_tower_over_a_data_type_is_built() {
 
     // `ST s` is the same tower under a different head. The head name is `ST`
     // for both — the region variable `s` is not part of the instance key.
-    let st = ir_of("g x :: ST s Double -> ST s Double = bind x (\\ y -> return y);\nmain = 1.0;");
+    let st = ir_of("g x :: ST s Double -> ST s Double = (>>=) x (\\ y -> return y);\nmain = 1.0;");
     let mut st_classes: Vec<&str> = st.dicts.iter().map(|d| d.class.as_str()).collect();
     st_classes.sort_unstable();
     assert_eq!(st_classes, vec!["Applicative", "Functor", "Monad"]);
