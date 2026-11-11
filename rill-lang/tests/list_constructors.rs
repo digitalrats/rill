@@ -106,3 +106,45 @@ fn a_colon_pattern_binds_and_returns_the_head() {
         "0.0"
     );
 }
+
+#[test]
+fn a_recursive_case_over_a_list_constructor_compiles() {
+    // OD-112. ROOT CAUSE: `reduce::is_self_recursive`'s `mentions` walk did not
+    // descend into `Expr::Match` (nor `Expr::If`/`Expr::Do`), so a SMALL
+    // recursive definition written as a `case` was classified as NOT
+    // self-recursive, inlined, and expanded into itself forever — a compiler
+    // stack overflow. The `if` spelling escaped only because it exceeds
+    // MAX_INLINE_NODES and is therefore never inlined, which is why the defect
+    // looked `case`-specific.
+    //
+    // GHC 9.10.3 accepts all of these; so must rill.
+    assert!(
+        err("len :: List Double -> Int;\nlen xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\nmain = 1.0;").is_empty(),
+        "a recursive `case` over a list must compile"
+    );
+    // The same recursion through `if` (already worked) and a plain one.
+    assert!(
+        err("len :: List Double -> Int;\nlen xs = if length xs == 0 then 0 else 1 + len (tail xs);\nmain = 1.0;").is_empty(),
+        "the `if` spelling must keep compiling"
+    );
+    assert!(
+        err("f :: List Double -> Int;\nf xs = 1 + f xs;\nmain = 1.0;").is_empty(),
+        "a plain recursive definition must keep compiling"
+    );
+}
+
+#[test]
+fn a_recursive_case_over_a_list_runs() {
+    assert_eq!(
+        run("len :: List Double -> Int;\n\
+             len xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\n\
+             main = do { write (Just (show (len [1.0, 2.0, 3.0]))) stdout; return () };"),
+        "3"
+    );
+    assert_eq!(
+        run("len :: List Double -> Int;\n\
+             len xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\n\
+             main = do { write (Just (show (len []))) stdout; return () };"),
+        "0"
+    );
+}

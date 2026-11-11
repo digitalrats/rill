@@ -351,6 +351,98 @@ fn is_constrained_decl(decl: &Decl) -> bool {
 /// Counting NODES (not bytes, not identifiers) is enough because inlining cost
 /// is dominated by how much tree the substituted body contributes: every node
 /// becomes registers and instructions downstream.
+/// Visit every DIRECT sub-expression of `e`, whatever its variant.
+///
+/// The ONE place that knows the full `Expr` shape for questions phrased as
+/// "does this tree mention X". Hand-written `match`es that list a few variants
+/// and fall through with `_ => false` silently answer "no" for every variant
+/// they forget — that is exactly how `is_self_recursive` came to miss a
+/// self-reference inside a `case` arm, which made a small recursive definition
+/// look non-recursive and inlined it into an infinite expansion (OD-112). A new
+/// `Expr` variant added here fails to compile until it is handled, because the
+/// match is exhaustive and has no catch-all.
+pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
+    match e {
+        // Leaves: no sub-expressions, and listing them explicitly is what makes
+        // the match exhaustive without a `_` arm.
+        Expr::IntegerLit(..)
+        | Expr::FractionalLit(..)
+        | Expr::Void(_)
+        | Expr::Str(..)
+        | Expr::Ref(..) => {}
+        Expr::Neg(inner, _) => f(inner),
+        Expr::Annot { expr, .. } => f(expr),
+        Expr::Lambda { body, .. } => f(body),
+        Expr::Apply { callee, args, .. } => {
+            f(callee);
+            for a in args {
+                f(a);
+            }
+        }
+        Expr::Let { decls, body, .. } => {
+            for d in decls.iter().filter(|d| !d.is_type_declaration()) {
+                f(d.body());
+            }
+            f(body);
+        }
+        Expr::Record(fields, _) | Expr::MapLit(fields, _) => {
+            for (_, v) in fields {
+                f(v);
+            }
+        }
+        Expr::ActorParam { default, .. } => {
+            if let Some(d) = default {
+                f(d);
+            }
+        }
+        Expr::FieldProject { record, .. } => f(record),
+        Expr::FieldUpdate { record, value, .. } => {
+            f(record);
+            f(value);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            f(scrutinee);
+            for arm in arms {
+                for (g, b) in &arm.guards {
+                    if let Some(g) = g {
+                        f(g);
+                    }
+                    f(b);
+                }
+            }
+        }
+        Expr::If {
+            cond, then, els, ..
+        } => {
+            f(cond);
+            f(then);
+            f(els);
+        }
+        Expr::ListLit(elems, _) => {
+            for e in elems {
+                f(e);
+            }
+        }
+        Expr::Do { stmts, result, .. } => {
+            for st in stmts {
+                match st {
+                    crate::ast::DoStmt::Bind(_, x)
+                    | crate::ast::DoStmt::Let(_, x)
+                    | crate::ast::DoStmt::Stmt(x) => f(x),
+                }
+            }
+            f(result);
+        }
+        Expr::Kernel { args, .. } => {
+            for a in args {
+                f(a);
+            }
+        }
+    }
+}
+
 pub(crate) fn expr_nodes(e: &Expr) -> usize {
     match e {
         Expr::Apply { callee, args, .. } => {
@@ -459,18 +551,26 @@ fn is_inlinable(decl: &Decl) -> bool {
 
 pub(crate) fn is_self_recursive(decl: &Decl) -> bool {
     let name = decl.name();
+    // EVERY sub-expression is walked. The old version listed only `Ref`,
+    // `Apply`, `Lambda` and `Let`, so a self-reference inside `case`, `if` or
+    // `do` returned `false` — the definition was then classified as NOT
+    // self-recursive, got inlined, and expanded into itself forever (measured:
+    // a compiler stack overflow on `len xs = case xs of { [] -> 0; (y : ys) ->
+    // 1 + len ys }`). The `if` spelling escaped only because it exceeds
+    // MAX_INLINE_NODES, which made the defect look `case`-specific.
     fn mentions(e: &Expr, name: &str) -> bool {
-        match e {
-            Expr::Ref(n, _) => n == name,
-            Expr::Apply { callee, args, .. } => {
-                mentions(callee, name) || args.iter().any(|a| mentions(a, name))
+        // `walk_subexprs` yields the DIRECT children, so the recursion must be
+        // ours: a `case` arm's body sits well below the definition's λ, and
+        // visiting only the root's children sees `Match` and never the `Ref`
+        // inside it — which is why this returned `false` for every recursive
+        // `case` and let the definition be inlined into an infinite expansion.
+        let mut found = false;
+        walk_subexprs(e, &mut |sub| {
+            if !found && (matches!(sub, Expr::Ref(n, _) if n == name) || mentions(sub, name)) {
+                found = true;
             }
-            Expr::Lambda { body, .. } => mentions(body, name),
-            Expr::Let { decls, body, .. } => {
-                mentions(body.as_ref(), name) || decls.iter().any(|d| mentions(d.body(), name))
-            }
-            _ => false,
-        }
+        });
+        found
     }
     mentions(decl.body(), name)
 }
