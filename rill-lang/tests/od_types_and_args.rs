@@ -14,7 +14,7 @@ fn err(src: &str) -> String {
 /// context) must be rejected. GHC: `The type variable 'i0' is ambiguous`.
 #[test]
 fn a_context_variable_absent_from_the_type_is_ambiguous() {
-    let e = err("f :: Ix i => Int = 1;\nmain = 0.0;");
+    let e = err("module Test where\nf :: Ix i => Int = 1;\nmain = 0.0;");
     assert!(
         !e.is_empty(),
         "GHC rejects `f :: Ix i => Int`; rill accepted it"
@@ -25,7 +25,7 @@ fn a_context_variable_absent_from_the_type_is_ambiguous() {
 /// GHC: `Not in scope: type constructor or class 'List'`.
 #[test]
 fn the_list_name_is_not_in_scope() {
-    let e = err("f :: List Int -> Int;\nf x = 1;\nmain = 0.0;");
+    let e = err("module Test where\nf :: List Int -> Int;\nf x = 1;\nmain = 0.0;");
     assert!(
         !e.is_empty(),
         "GHC has no `List` type constructor; rill accepted it"

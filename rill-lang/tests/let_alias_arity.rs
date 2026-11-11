@@ -15,7 +15,7 @@
 #[test]
 fn a_let_bound_alias_of_a_parameter_is_applied() {
     assert_eq!(
-        compile_ok("h g x = let f = g in f x;\nmain = 0.0;"),
+        compile_ok("module Test where\nh g x = let f = g in f x;\nmain = 0.0;"),
         true,
         "`let f = g in f x` must type: the alias keeps `g`'s (function) shape"
     );
@@ -24,7 +24,7 @@ fn a_let_bound_alias_of_a_parameter_is_applied() {
 #[test]
 fn a_let_bound_alias_of_a_lambda_is_applied() {
     assert_eq!(
-        compile_ok("h x = let f = \\a -> a in f x;\nmain = 0.0;"),
+        compile_ok("module Test where\nh x = let f = \\a -> a in f x;\nmain = 0.0;"),
         true
     );
 }
@@ -32,7 +32,7 @@ fn a_let_bound_alias_of_a_lambda_is_applied() {
 #[test]
 fn a_let_bound_alias_of_a_top_level_function_is_applied() {
     assert_eq!(
-        compile_ok("k a = a;\nh g x = let f = k in f x;\nmain = 0.0;"),
+        compile_ok("module Test where\nk a = a;\nh g x = let f = k in f x;\nmain = 0.0;"),
         true
     );
 }
@@ -41,7 +41,7 @@ fn a_let_bound_alias_of_a_top_level_function_is_applied() {
 fn a_concrete_non_function_still_rejects_an_argument() {
     // The unresolved-call arm must NOT swallow this: a CONCRETE type really does
     // fix the arity, so applying it stays the arity error it was.
-    let src = "x :: Double;\nx = 1.0;\ny = x 1.0;\nmain = 0.0;";
+    let src = "module Test where\nx :: Double;\nx = 1.0;\ny = x 1.0;\nmain = 0.0;";
     let err = rill_lang::compile(src, rill_lang::mode::Mode::Complete)
         .expect_err("`x :: Double` applied to an argument must be rejected");
     let msg = err.to_string();

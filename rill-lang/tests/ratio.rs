@@ -374,7 +374,7 @@ fn division_normalises_the_sign() {
     // (measured), because `Fractional (Ratio a)` carries `Integral a`, and so
     // does rill now.
     let err = match rill_lang::compile_eval::<f32, 256>(
-        "a :: Ratio Double;\na = Ratio { __ratioNum: 1.0, __ratioDen: 2.0 };\nq = recip a;\nmain = 0.0;",
+        "module Test where\na :: Ratio Double;\na = Ratio { __ratioNum: 1.0, __ratioDen: 2.0 };\nq = recip a;\nmain = 0.0;",
         "main",
         rill_lang::mode::Mode::Strict,
     ) {

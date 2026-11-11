@@ -1237,6 +1237,9 @@ pub fn reduce_with_cafs_mode(program: &Program, cafs: &HashSet<String>, mode: Mo
         .map(|d| (d.name().to_string(), d.clone()))
         .collect();
     let mut result = Program {
+        // The reducer rewrites DECLARATIONS; the module's identity travels with
+        // them, so a reduced program is still the module that was parsed.
+        module: program.module.clone(),
         decls: Vec::new(),
         mode: program.mode,
         mode_explicit: program.mode_explicit,

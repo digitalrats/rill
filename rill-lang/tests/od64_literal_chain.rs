@@ -16,7 +16,7 @@ fn err(src: &str) -> String {
 /// GHC: `Could not deduce 'Fractional a' arising from the literal '42.0'`.
 #[test]
 fn a_fractional_literal_does_not_widen_through_num() {
-    let e = err("i :: Num a => a;\ni = 42.0;\nmain = 0.0;");
+    let e = err("module Test where\ni :: Num a => a;\ni = 42.0;\nmain = 0.0;");
     assert!(
         !e.is_empty(),
         "GHC rejects `i :: Num a => a; i = 42.0` (needs `Fractional a`); rill accepted it"
@@ -27,7 +27,7 @@ fn a_fractional_literal_does_not_widen_through_num() {
 /// `g = \@a $dNum -> fromInteger $dNum (IS 42#)`.
 #[test]
 fn an_integer_literal_widens_through_num() {
-    let e = err("g :: Num a => a;\ng = 42;\nmain = 0.0;");
+    let e = err("module Test where\ng :: Num a => a;\ng = 42;\nmain = 0.0;");
     assert!(
         e.is_empty(),
         "GHC accepts this and calls `fromInteger`; got: {e:?}"
@@ -38,7 +38,7 @@ fn an_integer_literal_widens_through_num() {
 /// `h = \@a $dFractional -> fromRational $dFractional (:% (IS 42#) (IS 1#))`.
 #[test]
 fn a_fractional_literal_widens_through_fractional() {
-    let e = err("h :: Fractional a => a;\nh = 42.0;\nmain = 0.0;");
+    let e = err("module Test where\nh :: Fractional a => a;\nh = 42.0;\nmain = 0.0;");
     assert!(
         e.is_empty(),
         "GHC accepts this via `fromRational`; got: {e:?}"
@@ -49,7 +49,7 @@ fn a_fractional_literal_widens_through_fractional() {
 /// ends there — it can never reach a class and then be widened elsewhere.
 #[test]
 fn a_fixed_floating_literal_does_not_reach_a_class() {
-    let e = err("a :: Double;\na = 42;\nmain = 0.0;");
+    let e = err("module Test where\na :: Double;\na = 42;\nmain = 0.0;");
     assert!(
         e.is_empty(),
         "a `Double`-annotated integer literal is `D# 42.0##`; got: {e:?}"

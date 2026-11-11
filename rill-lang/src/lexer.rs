@@ -67,6 +67,8 @@ pub enum Tok {
     Semi,
     /// `where` keyword — optional definition block.
     KwWhere,
+    /// `module` — the MODULE HEADER (`module Main where …`, Haskell 2010 §5.1).
+    KwModule,
     /// `let` keyword — expression-level mutually-recursive bindings.
     KwLet,
     /// `in` keyword — separator in `let decls in expr`.
@@ -791,6 +793,7 @@ pub fn tokenize_with(src: &str, allow_hash_names: bool) -> Result<Vec<Token>, Co
             let tok = match text {
                 "_" => Tok::Wire,
                 "where" if !followed_by_paren => Tok::KwWhere,
+                "module" if !followed_by_paren => Tok::KwModule,
                 "let" if !followed_by_paren => Tok::KwLet,
                 "in" if !followed_by_paren => Tok::KwIn,
                 "data" if !followed_by_paren => Tok::KwData,

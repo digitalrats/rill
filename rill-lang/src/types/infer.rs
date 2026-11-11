@@ -279,6 +279,10 @@ pub(crate) struct Ctx {
     /// NAME would give that value an `IO t` type it never asked for.
     ///
     /// [`compile_eval`]: crate::compile_eval
+    ///
+    /// `None` when the program has no entry (a library module, or
+    /// [`compile_eval`]'s marker, which IS a name and is therefore always set).
+    entry: Option<String>,
     /// Whether inference is in a definition group's FINAL pass.
     ///
     /// [`infer_decl_group_inner`] types every body twice — first with placeholder
@@ -378,6 +382,25 @@ impl Ctx {
         schemes: &[(String, Scheme, Option<Expr>)],
         next: TypeVarId,
     ) -> Ctx {
+        Self::for_module_with_entry(env, mode, schemes, next, None)
+    }
+
+    /// [`Self::for_module`] for a program whose ENTRY is known.
+    ///
+    /// The entry carries a type CONTRACT — Haskell 2010 §5.1 gives `main ::
+    /// IO t` — and applying it at the DECLARATION (not after compilation) is
+    /// what lets the value's own type be solved: `main = return 1.0` has an
+    /// ambiguous class variable without it, and an inlined instance body loses
+    /// the result type its projections need (measured: `main = do { …; … }`
+    /// reached lowering with `Var(1)` in callee position because no expectation
+    /// flowed in).
+    pub(crate) fn for_module_with_entry(
+        env: TypeEnv,
+        mode: Mode,
+        schemes: &[(String, Scheme, Option<Expr>)],
+        next: TypeVarId,
+        entry: Option<String>,
+    ) -> Ctx {
         let mut ctx = Ctx {
             next: std::cell::Cell::new(next),
             subst: Subst::default(),
@@ -399,6 +422,7 @@ impl Ctx {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
+            entry,
             final_pass: false,
             deferred_defaults: Vec::new(),
             scopes: Vec::new(),
@@ -3989,7 +4013,46 @@ pub fn infer_program_with_entry(
     // Every Prelude scheme is seeded. A user declaration of one of these names
     // keeps its own binding too; the two coexist, and the ambiguity is reported
     // when the name is used.
-    let mut ctx = Ctx::for_module(env, mode, &prelude_schemes, 0);
+    // The ENTRY is the module's exported runnable value (Haskell 2010 §5.1).
+    // `Main`'s is `main`; a library module has none, and `compile_eval` passes
+    // its own marker. Its `IO t` contract is applied at the DECLARATION (see
+    // `infer_decl_body`), not checked after compilation.
+    // THE MODULE CONTRACT (Haskell 2010 §5.1). It belongs to the MODULE named
+    // `Main` — not to the identifier `main`:
+    //
+    //     module Test where main = 0.0   →  main :: Double          (accepted)
+    //     module Main where main = 0.0   →  No instance for Fractional (IO t0)
+    //
+    // A source with NO header is `Main` (GHC 9.10.3 measures that: a headerless
+    // file compiles as `Main` and its `main` gets `IO t`). So the ordinary
+    // program — which writes no header — keeps the contract, while a test or
+    // library module that names itself something else does not.
+    // The contract is the MODULE's (`module Main`), and GHC 9.10.3 measures both
+    // directions: `module Test where main = 0.0` is accepted (`main :: Double`),
+    // `module Main where main = 0.0` is `No instance for 'Fractional (IO t0)'`,
+    // and a headerless file IS `Main`.
+    // The contract is the MODULE's (`module Main`), and GHC 9.10.3 measures both
+    // directions: `module Test where main = 0.0` is accepted (`main :: Double`),
+    // `module Main where main = 0.0` is `No instance for 'Fractional (IO t0)'`,
+    // and a headerless file IS `Main`.
+    //
+    // A VALUE surface is not a program: `compile_eval` appends its own
+    // `__rill_eval` marker and evaluates THAT, so the module declares no
+    // `Main` entry and `main` there is an ordinary binding (its own docs say
+    // so). The marker's presence is the difference, and it needs no extra
+    // parameter — the entry a caller treats as the program IS visible in the
+    // declaration list.
+    let has_eval_marker = user_decls.iter().any(|d| d.name() == "__rill_eval");
+    let is_main_module = !has_eval_marker
+        && program
+            .module
+            .as_deref()
+            .map(|m| m == "Main")
+            .unwrap_or(true);
+    let entry_name: Option<String> = Some("main".to_string())
+        .filter(|_| is_main_module)
+        .filter(|n| user_decls.iter().any(|d| d.name() == n));
+    let mut ctx = Ctx::for_module_with_entry(env, mode, &prelude_schemes, 0, entry_name);
     // §4.5.1: run the module's declaration groups in DEPENDENCY order, then
     // close the module — discharge the constraints unification left, default the
     // rest (§4.5.5 Rule 2, at module completion), and re-resolve the schemes over
@@ -4386,24 +4449,48 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // `Int -> Int`. That residue — not the final result — is what GHC 9.10.3
     // unifies the right-hand side with, and it is why an under-applied body is a
     // type error at its own arrow rather than at the definition's.
-    let sig_ret: Option<ValueTy> = sig_tys.as_ref().map(|(param_tys, ret_ty)| {
-        let spent = params.len().min(param_tys.len());
-        // The residue is built as a NEST of one-argument thunks, because that is
-        // the value model's ONE representation of a multi-parameter function
-        // (Haskell 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`, so a
-        // two-argument function is two thunks). Building it flat
-        // (`Thunk([a, a], [a])`) compares two spellings of one type and rejects
-        // the definition: `g :: Integral a => a -> a -> a; g = quot` measured
-        //
-        //     cannot unify Thunk([a], [Thunk([a], [a])]) with Thunk([a, a], [a])
-        //
-        // — the same type written the way the unapplied method reference writes
-        // it versus the way a flattened scheme writes it.
-        let mut ty = ret_ty.clone();
-        for arg in param_tys.iter().skip(spent).rev() {
-            ty = ValueTy::thunk(arg.clone(), ty);
+    // THE ENTRY CONTRACT (Haskell 2010 §5.1): `main :: IO t`.
+    //
+    // Applied at the DECLARATION, so the value's own type is solved WITH this
+    // expectation rather than checked after the fact. A signature the user wrote
+    // still wins (they may declare `main :: IO ()` explicitly); this only fills
+    // the case where they did not.
+    if decl.name() == "main" {
+        eprintln!(
+            "ENTRY-CHECK name={} entry={:?} sig_none={} params={}",
+            decl.name(),
+            ctx.entry,
+            sig_tys.is_none(),
+            params.len()
+        );
+    }
+    let entry_expectation: Option<ValueTy> = match (&ctx.entry, sig_tys.is_none()) {
+        (Some(entry), true) if decl.name() == entry && params.is_empty() => {
+            let payload = ctx.fresh_vty();
+            Some(ValueTy::Con("IO".into(), vec![payload]))
         }
-        ty
+        _ => None,
+    };
+    let sig_ret: Option<ValueTy> = entry_expectation.clone().or_else(|| {
+        sig_tys.as_ref().map(|(param_tys, ret_ty)| {
+            let spent = params.len().min(param_tys.len());
+            // The residue is built as a NEST of one-argument thunks, because that is
+            // the value model's ONE representation of a multi-parameter function
+            // (Haskell 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`, so a
+            // two-argument function is two thunks). Building it flat
+            // (`Thunk([a, a], [a])`) compares two spellings of one type and rejects
+            // the definition: `g :: Integral a => a -> a -> a; g = quot` measured
+            //
+            //     cannot unify Thunk([a], [Thunk([a], [a])]) with Thunk([a, a], [a])
+            //
+            // — the same type written the way the unapplied method reference writes
+            // it versus the way a flattened scheme writes it.
+            let mut ty = ret_ty.clone();
+            for arg in param_tys.iter().skip(spent).rev() {
+                ty = ValueTy::thunk(arg.clone(), ty);
+            }
+            ty
+        })
     });
     ctx.given = given;
     for (i, p) in params.iter().enumerate() {
@@ -4429,7 +4516,14 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // A SIGNED definition's body is checked against its declared context (§4.1.3);
     // an unsigned binding's context is inferred, so it is exempt.
     let saved_signed = ctx.in_signed_body;
-    ctx.in_signed_body = decl.sig().is_some();
+    // A signed body's demands are judged against its declared context. The ENTRY
+    // contract (`main :: IO t`, applied below when the user wrote no signature)
+    // is a DECLARED type just the same — GHC 9.10.3 measures the consequence:
+    // `module Main where main = 0.1` is `No instance for 'Fractional (IO t0)'`,
+    // the SAME judgement an explicit `main :: IO ()` gets. Treating the entry
+    // expectation as unsigned let the literal's `Fractional a` residual escape
+    // the check, so `main = 0.1` was accepted where GHC rejects it.
+    ctx.in_signed_body = decl.sig().is_some() || entry_expectation.is_some();
     let (result, lambda_param_tys) = match infer_expr_expected(ctx, &body, sig_ret.clone()) {
         Ok(t) => {
             // The body's result must BE the declared result (Haskell 2010
@@ -5482,9 +5576,34 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                 // may still fix it, so a missing instance here is not the final
                 // answer. Deferring is what lets `Ix (Pair Integer Integer)`
                 // become reachable after defaulting.
+                //
+                // But deferring is only sound when the HEAD still admits an
+                // instance. `instance Fractional (IO a)` cannot exist — the
+                // registry keys no instance under `IO` at all — so waiting for
+                // `a` to become concrete can never change the answer, and GHC
+                // 9.10.3 rejects the declaration outright (`No instance for
+                // 'Fractional (IO a)'`, measured for `f :: IO a; f = 0.1` and
+                // equally for `Maybe a`, `[a]`). The head is DECISIVE: if no
+                // instance is keyed by it, the question is already final.
                 if contains_unresolved(&concrete, &ctx.subst) {
-                    kept.push(r);
-                    continue;
+                    let head_admits = ctx.env.type_name_of_vty(&concrete).is_some_and(|head| {
+                        ctx.env
+                            .instances
+                            .get(&r.class)
+                            .is_some_and(|by_ty| by_ty.contains_key(head.as_str()))
+                    });
+                    if head_admits {
+                        kept.push(r);
+                        continue;
+                    }
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "no instance of `{}` for type `{}`",
+                            r.class,
+                            ctx.env.type_spelling(&concrete)
+                        ),
+                        span: r.span,
+                    });
                 }
                 if !ctx.env.instance_exists(&r.class, &concrete) {
                     return Err(CompileError::Type {
@@ -12107,6 +12226,7 @@ mod tests {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
+            entry,
             final_pass: false,
             deferred_defaults: Vec::new(),
             scopes: Vec::new(),

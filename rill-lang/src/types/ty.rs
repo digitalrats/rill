@@ -2824,6 +2824,8 @@ fn register_prelude_with(
         match decl {
             Decl::Equations { .. } => {
                 let mut one = crate::ast::Program {
+                    // A compiler-owned prelude fragment has no module header.
+                    module: None,
                     decls: vec![decl],
                     mode: crate::mode::Mode::Complete,
                     mode_explicit: false,

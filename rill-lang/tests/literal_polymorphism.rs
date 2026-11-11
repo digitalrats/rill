@@ -102,7 +102,10 @@ fn stage_3_defaulting_picks_integer_then_double() {
 #[ignore = "needs Integral/fromIntegral or a single function shape — see Task 10a/10b"]
 fn stage_3_does_not_fire_inside_a_signature_constrained_body() {
     // A constraint the SIGNATURE binds is not ambiguous: no defaulting.
-    assert_eq!(run("f :: Num a => a;\nf = 1 + 2;\nmain = 0.0;"), "");
+    assert_eq!(
+        run("module Test where\nf :: Num a => a;\nf = 1 + 2;\nmain = 0.0;"),
+        ""
+    );
 }
 
 #[test]

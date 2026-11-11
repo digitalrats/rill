@@ -327,12 +327,12 @@ fn an_applied_primitive_method_has_its_result_type() {
     // Two targets of the SAME polymorphic method, so the answer comes from the
     // instance and not from a defaulted variable.
     assert_eq!(
-        infer_x("x :: Integer = fromInteger 1;\nmain = 0.0;"),
+        infer_x("module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;"),
         integer_ty(),
         "`(fromInteger 1) :: Integer` is the applied RESULT, not the method arrow"
     );
     assert_eq!(
-        infer_x("x :: Double = fromInteger 1;\nmain = 0.0;"),
+        infer_x("module Test where\nx :: Double = fromInteger 1;\nmain = 0.0;"),
         ValueTy::Double,
         "`(fromInteger 1) :: Double` is the applied RESULT, not the method arrow"
     );
@@ -356,20 +356,20 @@ fn a_result_directed_primitive_method_checks_its_arity() {
     // The result-directed primitive branch had no arity check, so returning the
     // applied result (the previous fix) made these typecheck as `Integer`.
     assert!(
-        infer_err("x :: Integer = fromInteger 1 2;\nmain = 0.0;").is_some(),
+        infer_err("module Test where\nx :: Integer = fromInteger 1 2;\nmain = 0.0;").is_some(),
         "`fromInteger 1 2` must be an arity error, not an `Integer`"
     );
     assert!(
-        infer_err("x :: Integer = fromInteger 1 2 3;\nmain = 0.0;").is_some(),
+        infer_err("module Test where\nx :: Integer = fromInteger 1 2 3;\nmain = 0.0;").is_some(),
         "`fromInteger 1 2 3` must be an arity error"
     );
     // Controls: correct arity still works.
     assert_eq!(
-        infer_x("x :: Integer = fromInteger 1;\nmain = 0.0;"),
+        infer_x("module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;"),
         integer_ty()
     );
     assert_eq!(
-        infer_x("x :: Double = fromInteger 1;\nmain = 0.0;"),
+        infer_x("module Test where\nx :: Double = fromInteger 1;\nmain = 0.0;"),
         ValueTy::Double
     );
 }
@@ -385,14 +385,26 @@ fn every_call_site_applies_the_same_curried_rule() {
     };
     // Under-application yields a function value; over-application is an error.
     // GHC 9.10.3: `fromInteger 1 2` is "No instance for `Num (t0 -> t1)`".
-    assert!(ok("x :: Integer = fromInteger 1;\nmain = 0.0;"));
-    assert!(!ok("x :: Integer = fromInteger 1 2;\nmain = 0.0;"));
-    assert!(!ok("x :: Integer = fromInteger 1 2 3;\nmain = 0.0;"));
+    assert!(ok(
+        "module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;"
+    ));
+    assert!(!ok(
+        "module Test where\nx :: Integer = fromInteger 1 2;\nmain = 0.0;"
+    ));
+    assert!(!ok(
+        "module Test where\nx :: Integer = fromInteger 1 2 3;\nmain = 0.0;"
+    ));
     // A partial application of a TWO-parameter method is a function value, and
     // applying it once more completes it — the property the copies disagreed on.
-    assert!(ok("h :: Double -> Double;\nh = (+) 1.0;\nmain = 0.0;"));
-    assert!(ok("x :: Double = (+) 1.0 2.0;\nmain = 0.0;"));
-    assert!(!ok("x :: Double = (+) 1.0 2.0 3.0;\nmain = 0.0;"));
+    assert!(ok(
+        "module Test where\nh :: Double -> Double;\nh = (+) 1.0;\nmain = 0.0;"
+    ));
+    assert!(ok(
+        "module Test where\nx :: Double = (+) 1.0 2.0;\nmain = 0.0;"
+    ));
+    assert!(!ok(
+        "module Test where\nx :: Double = (+) 1.0 2.0 3.0;\nmain = 0.0;"
+    ));
 }
 
 #[test]
@@ -411,7 +423,7 @@ fn a_routed_site_keeps_its_arity_wording() {
     // `fromInteger 1 2`, "No instance for 'Num (t0 -> Integer)'". There is no
     // "expects N argument(s)" message in GHC, so there is none here either.
     assert_eq!(
-        msg("x :: Integer = fromInteger 1 2;\nmain = 0.0;"),
+        msg("module Test where\nx :: Integer = fromInteger 1 2;\nmain = 0.0;"),
         "`fromInteger` is applied to more arguments than its type takes: \
          its result `Con(\"Integer\", [])` is not a function"
     );
@@ -419,19 +431,21 @@ fn a_routed_site_keeps_its_arity_wording() {
     // types `1.0` at the lambda parameter, so the surplus shows as the literal
     // failing at a FUNCTION type — GHC's "No instance for Fractional (t0 -> Double)".
     assert_eq!(
-        msg("x :: Double = (\\y -> y) 1.0 2.0;\nmain = 0.0;"),
+        msg("module Test where\nx :: Double = (\\y -> y) 1.0 2.0;\nmain = 0.0;"),
         "no instance of `Fractional` for type `a -> Double`"
     );
     // A source-instance method: the surplus applies to its Bool result.
     assert_eq!(
-        msg("x :: Double = (<) 1.0 2.0 3.0;\nmain = 0.0;"),
+        msg("module Test where\nx :: Double = (<) 1.0 2.0 3.0;\nmain = 0.0;"),
         "cannot unify value type Con(\"Bool\", []) with Double"
     );
     // A source-instance method under its own name, over-applied.
     assert_eq!(
-        msg("typeclass Add a where { add: a -> a -> a; }\n\
+        msg(
+            "module Test where\ntypeclass Add a where { add: a -> a -> a; }\n\
              instance Add Double where { add x y = x + y; }\n\
-             x :: Double = add 1.0 2.0 3.0;\nmain = 0.0;"),
+             x :: Double = add 1.0 2.0 3.0;\nmain = 0.0;"
+        ),
         "`add` is applied to more arguments than its type takes: \
          its result `Double` is not a function"
     );
@@ -442,13 +456,16 @@ fn a_routed_site_keeps_its_arity_wording() {
         instance Add Double where { add x y = x + y; }\n";
     assert!(
         infer_err(&format!(
-            "{hs}h :: Double -> Double;\nh = add 1.0;\nmain = 0.0;"
+            "module Test where\n{hs}h :: Double -> Double;\nh = add 1.0;\nmain = 0.0;"
         ))
         .is_none(),
         "a partial application of a source method must be a function value"
     );
     assert!(
-        infer_err(&format!("{hs}x :: Double = add 1.0 2.0;\nmain = 0.0;")).is_none(),
+        infer_err(&format!(
+            "module Test where\n{hs}x :: Double = add 1.0 2.0;\nmain = 0.0;"
+        ))
+        .is_none(),
         "a full application of a source method must yield its result"
     );
 }
@@ -459,7 +476,7 @@ fn a_forall_signature_reports_its_real_arity() {
     // application rule compares against must too. Before the rule was shared,
     // `signature_param_and_result_tys_conv` did not strip the quantifier, and
     // the two disagreed: the arity message said 1 for a 2-argument method.
-    let src = "\
+    let src = "module Test where\n\
         typeclass C a where { f: forall b. a -> b -> a; }\n\
         instance C Int where { f x y = x; }\n\
         x :: Int = f 1 2 3;\n\
@@ -475,7 +492,7 @@ fn a_forall_signature_reports_its_real_arity() {
         other => panic!("expected a type error, got {other:?}"),
     }
     // A partial application of the same quantified method is a function value.
-    let partial = "\
+    let partial = "module Test where\n\
         typeclass C a where { f: forall b. a -> b -> a; }\n\
         instance C Int where { f x y = x; }\n\
         h :: Int -> Int;\n\
@@ -513,11 +530,11 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     for (why, src) in [
         (
             "`Int` position",
-            "f :: Int;\nf = let a = 1 in a + 1;\nmain = 0.0;",
+            "module Test where\nf :: Int;\nf = let a = 1 in a + 1;\nmain = 0.0;",
         ),
         (
             "`Double` position",
-            "f :: Double;\nf = let a = 1 in a + 1.0;\nmain = 0.0;",
+            "module Test where\nf :: Double;\nf = let a = 1 in a + 1.0;\nmain = 0.0;",
         ),
     ] {
         assert!(infer(src).is_ok(), "`{src}` must typecheck ({why})");
@@ -584,7 +601,9 @@ fn from_integral_is_from_integer_of_to_integer() {
     // `No instance for Integral Double`, and so does rill — the source type is
     // fixed by the signature before defaulting, so the registry is asked and
     // answers no.
-    let err = match infer("x :: Integer;\nx = fromIntegral (2.7 :: Double);\nmain = 0.0;") {
+    let err = match infer(
+        "module Test where\nx :: Integer;\nx = fromIntegral (2.7 :: Double);\nmain = 0.0;",
+    ) {
         Ok(_) => panic!("`fromIntegral` from a `Double` must be rejected (GHC rejects it)"),
         Err(e) => e.to_string(),
     };
@@ -646,7 +665,8 @@ fn integral_division_satisfies_the_report_sign_laws() {
         rill_lang::types::infer::infer_module(&prog, Mode::Strict)
     };
     assert!(
-        infer("f :: Integral a => a -> a -> a;\nf x y = quot x y;\nmain = 0.0;").is_ok(),
+        infer("module Test where\nf :: Integral a => a -> a -> a;\nf x y = quot x y;\nmain = 0.0;")
+            .is_ok(),
         "`Integral a =>` must supply `quot`"
     );
     // A `Double` position is REJECTED, as GHC does (`No instance for Integral
@@ -656,11 +676,11 @@ fn integral_division_satisfies_the_report_sign_laws() {
     for (why, src) in [
         (
             "a nullary signature fixes the result",
-            "x :: Double\nx = quot 7 2\nmain = 0.0;",
+            "module Test where\nx :: Double\nx = quot 7 2\nmain = 0.0;",
         ),
         (
             "a parameterised signature fixes an operand",
-            "g :: Double -> Double -> Double\ng x y = quot x y\nmain = 0.0;",
+            "module Test where\ng :: Double -> Double -> Double\ng x y = quot x y\nmain = 0.0;",
         ),
     ] {
         let err = match infer(src) {
@@ -674,10 +694,13 @@ fn integral_division_satisfies_the_report_sign_laws() {
     }
     // The same methods at a type that IS `Integral` still type.
     for (why, src) in [
-        ("`Int` is Integral", "x :: Int\nx = quot 7 2\nmain = 0.0;"),
+        (
+            "`Int` is Integral",
+            "module Test where\nx :: Int\nx = quot 7 2\nmain = 0.0;",
+        ),
         (
             "`Integer` is Integral",
-            "x :: Integer\nx = quot 7 2\nmain = 0.0;",
+            "module Test where\nx :: Integer\nx = quot 7 2\nmain = 0.0;",
         ),
     ] {
         assert!(infer(src).is_ok(), "`{src}` must compile ({why})");
@@ -713,15 +736,15 @@ fn a_signature_context_restricts_its_body() {
     for (why, src) in [
         (
             "no context at all",
-            "f :: a -> a -> Bool;\nf x y = x < y;\nmain = 0.0;",
+            "module Test where\nf :: a -> a -> Bool;\nf x y = x < y;\nmain = 0.0;",
         ),
         (
             "`Num` does not entail `Ord`",
-            "f :: Num a => a -> Bool;\nf x = x < x;\nmain = 0.0;",
+            "module Test where\nf :: Num a => a -> Bool;\nf x = x < x;\nmain = 0.0;",
         ),
         (
             "`Eq` does not entail `Ord`",
-            "f :: Eq a => a -> Bool;\nf x = x < x;\nmain = 0.0;",
+            "module Test where\nf :: Eq a => a -> Bool;\nf x = x < x;\nmain = 0.0;",
         ),
     ] {
         let err = match infer(src) {
@@ -737,23 +760,23 @@ fn a_signature_context_restricts_its_body() {
     for (why, src) in [
         (
             "`Ord a` is exactly what `(<)` needs",
-            "f :: Ord a => a -> a -> Bool;\nf x y = x < y;\nmain = 0.0;",
+            "module Test where\nf :: Ord a => a -> a -> Bool;\nf x y = x < y;\nmain = 0.0;",
         ),
         (
             "`Ord` entails `Eq`",
-            "f :: Ord a => a -> Bool;\nf x = x == x;\nmain = 0.0;",
+            "module Test where\nf :: Ord a => a -> Bool;\nf x = x == x;\nmain = 0.0;",
         ),
         (
             "`Num a` is what `(+)` needs",
-            "f :: Num a => a -> a -> a;\nf x y = x + y;\nmain = 0.0;",
+            "module Test where\nf :: Num a => a -> a -> a;\nf x y = x + y;\nmain = 0.0;",
         ),
         (
             "a CONCRETE type needs no witness",
-            "f :: Double -> Double -> Bool;\nf x y = x < y;\nmain = 0.0;",
+            "module Test where\nf :: Double -> Double -> Bool;\nf x y = x < y;\nmain = 0.0;",
         ),
         (
             "an UNSIGNED binding's context is inferred, not violated",
-            "f (Just x) | x > 2.0 = 10.0 | otherwise = 0.0;\nf Nothing = 99.0;\nmain = 0.0;",
+            "module Test where\nf (Just x) | x > 2.0 = 10.0 | otherwise = 0.0;\nf Nothing = 99.0;\nmain = 0.0;",
         ),
     ] {
         assert!(
@@ -837,7 +860,7 @@ fn a_nullary_method_inside_a_buffer_operand_still_resolves() {
     // requirement here; the operator's own result type is checked too.
     let mut ffi = ForeignRegistry::<f32>::new();
     rill_lang::register::register_foreign_generators(&mut ffi);
-    let src = "typeclass Zero a where { zero: a; }\n\
+    let src = "module Test where\ntypeclass Zero a where { zero: a; }\n\
                instance Zero (FixedBuffer Double) where { zero = sine 440.0 0.5 0.0; }\n\
                x :: Buffer = sine 440.0 0.5 0.0 + zero;\n\
                main = 0.0;";
@@ -1025,15 +1048,15 @@ fn a_point_free_definition_is_its_remaining_function() {
     for (why, src) in [
         (
             "one arrow",
-            "n :: Num a => a -> a;\nn = negate;\nmain = 0.0;",
+            "module Test where\nn :: Num a => a -> a;\nn = negate;\nmain = 0.0;",
         ),
         (
             "two arrows",
-            "g :: Integral a => a -> a -> a;\ng = quot;\nmain = 0.0;",
+            "module Test where\ng :: Integral a => a -> a -> a;\ng = quot;\nmain = 0.0;",
         ),
         (
             "a partial method application",
-            "h :: Integral a => a -> a;\nh = quot 1;\nmain = 0.0;",
+            "module Test where\nh :: Integral a => a -> a;\nh = quot 1;\nmain = 0.0;",
         ),
     ] {
         assert!(infer(src).is_ok(), "`{src}` must compile ({why})");
@@ -1044,12 +1067,12 @@ fn a_point_free_definition_is_its_remaining_function() {
     for (why, src, needle) in [
         (
             "a literal at a one-arrow constrained signature",
-            "n :: Num a => a -> a;\nn = 1;\nmain = 0.0;",
+            "module Test where\nn :: Num a => a -> a;\nn = 1;\nmain = 0.0;",
             "no instance of `Num` for type `a -> a`",
         ),
         (
             "a literal at a one-arrow plain signature",
-            "h :: Int -> Int;\nh = 1;\nmain = 0.0;",
+            "module Test where\nh :: Int -> Int;\nh = 1;\nmain = 0.0;",
             "no instance of `Num` for type `Int -> Int`",
         ),
     ] {
@@ -1070,7 +1093,7 @@ fn a_point_free_definition_is_its_remaining_function() {
     // it, which is a signature the definition contradicts.
     for (why, src, needle) in [(
         "a constrained result variable is rigid",
-        "f :: Num a => a -> b -> c;\nf x y = x;\nmain = 0.0;",
+        "module Test where\nf :: Num a => a -> b -> c;\nf x y = x;\nmain = 0.0;",
         "cannot unify signature type variable",
     )] {
         let err = match infer(src) {
@@ -1084,7 +1107,7 @@ fn a_point_free_definition_is_its_remaining_function() {
     }
     // The same shape IS well typed when the result is the declared variable.
     assert!(
-        infer("f :: Num a => a -> b -> a;\nf x y = x;\nmain = 0.0;").is_ok(),
+        infer("module Test where\nf :: Num a => a -> b -> a;\nf x y = x;\nmain = 0.0;").is_ok(),
         "`a -> b -> a` with body `x` is well typed (GHC accepts)"
     );
     // The same obligation at an UNDER-APPLIED body: the definition binds one of
@@ -1094,11 +1117,11 @@ fn a_point_free_definition_is_its_remaining_function() {
     for (why, src) in [
         (
             "one λ for two arrows",
-            "f :: Int -> Int -> Int;\nf x = x;\nmain = 0.0;",
+            "module Test where\nf :: Int -> Int -> Int;\nf x = x;\nmain = 0.0;",
         ),
         (
             "two λs for one arrow",
-            "f :: Int -> Int;\nf x y = x;\nmain = 0.0;",
+            "module Test where\nf :: Int -> Int;\nf x y = x;\nmain = 0.0;",
         ),
     ] {
         assert!(infer(src).is_err(), "`{src}` must be rejected ({why})");
@@ -1107,11 +1130,11 @@ fn a_point_free_definition_is_its_remaining_function() {
     for (why, src) in [
         (
             "a λ for both arrows",
-            "f :: Int -> Int -> Int;\nf x y = x;\nmain = 0.0;",
+            "module Test where\nf :: Int -> Int -> Int;\nf x y = x;\nmain = 0.0;",
         ),
         (
             "one λ, then a λ literal",
-            "f :: Int -> Int -> Int;\nf x = \\y -> x;\nmain = 0.0;",
+            "module Test where\nf :: Int -> Int -> Int;\nf x = \\y -> x;\nmain = 0.0;",
         ),
     ] {
         assert!(infer(src).is_ok(), "`{src}` must compile ({why})");

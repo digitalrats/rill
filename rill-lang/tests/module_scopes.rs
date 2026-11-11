@@ -14,11 +14,11 @@ fn a_user_name_that_a_prelude_body_binds_locally_is_not_a_duplicate() {
     // `Monad IO`'s `(>>=)` body binds `let p = …`. Before scopes were honoured
     // per group, this made a user `p` a `duplicate definition`.
     assert_compiles(
-        "p = 1.0;\nmain = 0.0;",
+        "module Test where\np = 1.0;\nmain = 0.0;",
         "a top-level `p` beside the Prelude",
     );
     assert_compiles(
-        "q = 1.0;\nmain = 0.0;",
+        "module Test where\nq = 1.0;\nmain = 0.0;",
         "a top-level `q` beside the Prelude",
     );
 }
@@ -26,7 +26,7 @@ fn a_user_name_that_a_prelude_body_binds_locally_is_not_a_duplicate() {
 #[test]
 fn a_duplicate_in_one_module_is_still_rejected() {
     let err = rill_lang::compile(
-        "f = 1.0;\nf = 2.0;\nmain = 0.0;",
+        "module Test where\nf = 1.0;\nf = 2.0;\nmain = 0.0;",
         rill_lang::mode::Mode::Complete,
     )
     .expect_err("two declarations of one value in a module must be rejected");
@@ -38,11 +38,11 @@ fn a_prelude_newtype_is_usable_by_its_own_name() {
     // `IO`/`ST`/`STM` are newtypes declared in the prelude MODULE, so their
     // names resolve exactly like a user module's would.
     assert_compiles(
-        "f :: IO Double;\nf = return 1.0;\nmain = 0.0;",
+        "module Test where\nf :: IO Double;\nf = return 1.0;\nmain = 0.0;",
         "`IO Double` in a signature",
     );
     assert_compiles(
-        "f :: ST s Double;\nf = return 1.0;\nmain = 0.0;",
+        "module Test where\nf :: ST s Double;\nf = return 1.0;\nmain = 0.0;",
         "`ST s Double` in a signature",
     );
 }

@@ -1040,6 +1040,17 @@ impl Decl {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Program {
+    /// The MODULE HEADER's name, when the source wrote one
+    /// (`module Main where …`, Haskell 2010 §5.1).
+    ///
+    /// `None` means "no header", which GHC 9.10.3 treats as `Main` (measured: a
+    /// headerless file compiles as `Main` and its `main` gets the `IO t`
+    /// contract). The name matters because that contract belongs to the MODULE
+    /// `Main`, not to the identifier `main`: `module Test where main = 0.0` is
+    /// legal (`main :: Double`) while the same line under `Main` is
+    /// `No instance for 'Fractional (IO t0)'`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub module: Option<String>,
     /// Top-level definitions.
     pub decls: Vec<Decl>,
     /// Evaluation mode selected by a leading `{-# MODE ... #-}` pragma.

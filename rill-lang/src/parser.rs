@@ -979,6 +979,51 @@ impl<'a> Parser<'a> {
                 _ => unreachable!("pragma token expected"),
             }
         }
+        // THE MODULE HEADER (Haskell 2010 §5.1): `module Main where …`.
+        //
+        // Parsed for its NAME only — the export list is not enforced yet, and
+        // `where` after the name is consumed as the block opener. A source with
+        // no header has `module: None`, which the runner reads as `Main` (GHC
+        // 9.10.3 measures that: a headerless file compiles as `Main`).
+        let module = if self.peek().tok == Tok::KwModule {
+            self.bump();
+            let (name, _) = self.expect_ident()?;
+            // A dotted name (`Data.List`) is one module NAME; rill has no
+            // hierarchy, so the dots join into the name the diagnostics report.
+            let mut name = name;
+            while self.peek().tok == Tok::Dot {
+                self.bump();
+                let (part, _) = self.expect_ident()?;
+                name.push('.');
+                name.push_str(&part);
+            }
+            // An EXPORT list is accepted and ignored: `module M (x, y) where`.
+            if self.peek().tok == Tok::LParen {
+                let mut depth = 0usize;
+                loop {
+                    match self.peek().tok {
+                        Tok::LParen => depth += 1,
+                        Tok::RParen => {
+                            depth -= 1;
+                            self.bump();
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        Tok::Eof => {
+                            return Err(self.error("unterminated module export list"));
+                        }
+                        _ => {}
+                    }
+                    self.bump();
+                }
+            }
+            self.eat(&Tok::KwWhere)?;
+            Some(name)
+        } else {
+            None
+        };
         let mut decls = Vec::new();
         while self.peek().tok != Tok::Eof {
             decls.push(self.parse_top_def()?);
@@ -996,6 +1041,7 @@ impl<'a> Parser<'a> {
             });
         }
         Ok(Program {
+            module,
             mode,
             mode_explicit,
             decls,

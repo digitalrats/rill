@@ -11944,7 +11944,18 @@ fn lower_module(
             lw.next_value_reg = 0;
             lw.value_regs_out.clear();
             lw.value_out_tys.clear();
-            match lw.lower_value(body) {
+            // The declaration's OWN inferred type is the body's expectation
+            // (Haskell 2010 §4.4.1.2: the body must inhabit the declared
+            // result). Lowering used to pass NONE here, so an inlined instance
+            // body reached `exec`-free lowering with every unresolved variable
+            // bare — measured: `main = do { …; … }` failed with `callee = Var(1)`
+            // and `expected = None`, from `Monad IO`'s `(>>=)` body.
+            //
+            // This is the LOWERING half of the entry contract: inference applies
+            // `main :: IO t` at the declaration, and this carries the answer to
+            // the body it was computed for.
+            let decl_expectation: Option<ValueTy> = Some(scheme.ty.vty.clone());
+            match lw.lower_value_expected(body, decl_expectation.as_ref()) {
                 Ok((vr, _vty)) => {
                     lw.value_regs_out.push(vr);
                     lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);

@@ -12,7 +12,7 @@
 #[test]
 fn a_let_bound_name_is_visible_in_the_body() {
     assert_compiles(
-        "f = let { y = 1.0; } in y;\nmain = 0.0;",
+        "module Test where\nf = let { y = 1.0; } in y;\nmain = 0.0;",
         "a `let` binding must be visible in its body",
     );
 }
@@ -23,7 +23,7 @@ fn a_where_bound_name_is_visible_in_a_constrained_body() {
     // (`attach_where` folds it into the body otherwise), so this is the shape
     // that exercises the scope directly.
     assert_compiles(
-        "f :: Integral a => a -> a;\nf x = g x where { g y = y; };\nmain = 0.0;",
+        "module Test where\nf :: Integral a => a -> a;\nf x = g x where { g y = y; };\nmain = 0.0;",
         "a `where` binding must be visible in the body",
     );
 }
@@ -32,7 +32,7 @@ fn a_where_bound_name_is_visible_in_a_constrained_body() {
 fn an_inner_binding_shadows_an_outer_one_and_is_restored_after() {
     // The inner `p` wins inside the block; the outer `p` is untouched after it.
     assert_compiles(
-        "p = 1.0;\nf = let { p = 2.0; } in p;\ng = p;\nmain = 0.0;",
+        "module Test where\np = 1.0;\nf = let { p = 2.0; } in p;\ng = p;\nmain = 0.0;",
         "an inner binding shadows the outer one",
     );
 }
@@ -40,7 +40,7 @@ fn an_inner_binding_shadows_an_outer_one_and_is_restored_after() {
 #[test]
 fn two_declarations_of_one_name_in_the_same_group_are_rejected() {
     let err = rill_lang::compile(
-        "f = let { g = 1.0; g = 2.0; } in g;\nmain = 0.0;",
+        "module Test where\nf = let { g = 1.0; g = 2.0; } in g;\nmain = 0.0;",
         rill_lang::mode::Mode::Complete,
     )
     .expect_err("a duplicate inside one `let` group must be rejected");
@@ -50,7 +50,7 @@ fn two_declarations_of_one_name_in_the_same_group_are_rejected() {
 #[test]
 fn nested_shadowing_three_deep_keeps_each_level() {
     assert_compiles(
-        "f = let { p = 1.0; } in let { p = 2.0; } in let { p = 3.0; } in p;\nmain = 0.0;",
+        "module Test where\nf = let { p = 1.0; } in let { p = 2.0; } in let { p = 3.0; } in p;\nmain = 0.0;",
         "each nesting level shadows the previous one",
     );
 }

@@ -250,7 +250,7 @@ fn the_position_solves_a_class_variable_the_arguments_leave_open() {
     "#;
     // Positive: the annotation determines the instance, so this must compile.
     let pinned = format!(
-        "{ix}\nlab3 :: LabIx i => Double -> i\nlab3 v = labSize v\nx :: Int\nx = lab3 0.0\nmain = 0.0;"
+        "module Test where\n{ix}\nlab3 :: LabIx i => Double -> i\nlab3 v = labSize v\nx :: Int\nx = lab3 0.0\nmain = 0.0;"
     );
     assert!(
         compile_eval::<f32, 256>(&pinned, "main", Mode::Strict).is_ok(),
@@ -262,7 +262,7 @@ fn the_position_solves_a_class_variable_the_arguments_leave_open() {
     // not a standard class. GHC rejects `y = lab3 0.0` with
     // `Ambiguous type variable 'i0'`.
     let open = format!(
-        "{ix}\nlab3 :: LabIx i => Double -> i\nlab3 v = labSize v\ny = lab3 0.0\nmain = 0.0;"
+        "module Test where\n{ix}\nlab3 :: LabIx i => Double -> i\nlab3 v = labSize v\ny = lab3 0.0\nmain = 0.0;"
     );
     let msg = compile_err(&open);
     assert!(

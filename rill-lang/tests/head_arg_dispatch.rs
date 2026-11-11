@@ -58,7 +58,7 @@ fn instance_heads_register_under_distinct_full_type_keys() {
     // well formed: `size (0,9)` alone is AMBIGUOUS (measured on GHC 9.10.3:
     // "Ambiguous type variable 'a0' arising from a use of 'size'"), and rill
     // reports the same. Dispatch is pinned separately, on ANNOTATED calls.
-    let src = format!("{THREE_INDEX_INSTANCES}\n main = 0.0;");
+    let src = format!("module Test where\n{THREE_INDEX_INSTANCES}\n main = 0.0;");
     let env = env_of(&src);
     let by_ty = env.instances.get("C").expect("class C is registered");
     for key in ["Int", "Pair Int Int", "Pair Int (Pair Int Int)"] {
@@ -76,7 +76,7 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
     // The registry lookup is by the FULL type: the nested instance's body is
     // reachable even though its head constructor (`Pair`) is shared with the
     // 2-D instance.
-    let src = format!("{THREE_INDEX_INSTANCES}\n main = 0.0;");
+    let src = format!("module Test where\n{THREE_INDEX_INSTANCES}\n main = 0.0;");
     let env = env_of(&src);
     let (_, _, body) = env
         .resolve_method("size", "Pair Int (Pair Int Int)")

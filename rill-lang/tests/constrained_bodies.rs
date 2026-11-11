@@ -89,7 +89,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     // order, each paired with its OWN variable (two constraints must not
     // collapse onto one variable id).
     let multi =
-        "two p q :: (Ix i, Ix j) => Pair i i -> Pair j j -> Int = rangeSize p;\nmain = 0.0;";
+        "module Test where\ntwo p q :: (Ix i, Ix j) => Pair i i -> Pair j j -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(multi).unwrap();
     let prog = parse(&toks, multi.as_bytes()).unwrap();
     let typed =
@@ -118,7 +118,8 @@ fn a_constrained_scheme_carries_its_constraint() {
 
     // The `forall`-wrapped spelling (`forall i. Ix i => …`, Haskell 2010)
     // carries the same constraint — the context sits under the binder.
-    let foralled = "mk2 p :: forall i. Ix i => Pair i i -> Int = rangeSize p;\nmain = 0.0;";
+    let foralled =
+        "module Test where\nmk2 p :: forall i. Ix i => Pair i i -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(foralled).unwrap();
     let prog = parse(&toks, foralled.as_bytes()).unwrap();
     let typed = infer_module(&prog, Mode::Strict).expect("a forall-wrapped context must typecheck");
@@ -304,7 +305,9 @@ fn a_constrained_body_is_type_checked() {
     // An ill-typed body is rejected at LOAD, with no call site in the program.
     // Before Task 3 the body was skipped entirely (`infer_def_body` returned the
     // signature's result), so this program compiled.
-    let msg = type_err("mk p :: Ix i => Pair i i -> Int = \"not an Int\";\nmain = 0.0;");
+    let msg = type_err(
+        "module Test where\nmk p :: Ix i => Pair i i -> Int = \"not an Int\";\nmain = 0.0;",
+    );
     assert!(
         msg.contains("String") && msg.contains("Int"),
         "an ill-typed constrained body must be rejected naming both types, got: {msg}"
@@ -312,7 +315,9 @@ fn a_constrained_body_is_type_checked() {
 
     // A body naming an unknown function is rejected too — the body is really
     // walked, not merely result-checked.
-    let msg = type_err("mk p :: Ix i => Pair i i -> Int = missing_helper p;\nmain = 0.0;");
+    let msg = type_err(
+        "module Test where\nmk p :: Ix i => Pair i i -> Int = missing_helper p;\nmain = 0.0;",
+    );
     assert!(
         msg.contains("missing_helper"),
         "an unknown name in a constrained body must be rejected, got: {msg}"
@@ -321,7 +326,7 @@ fn a_constrained_body_is_type_checked() {
     // The NEGATIVE control: the same shape, well typed, is accepted — so the
     // rejections above come from the body's content, not from constrained
     // bodies being untypeable in general.
-    typed("mk p :: Ix i => Pair i i -> Int = rangeSize p;\nmain = 0.0;");
+    typed("module Test where\nmk p :: Ix i => Pair i i -> Int = rangeSize p;\nmain = 0.0;");
 }
 
 #[test]
@@ -337,7 +342,7 @@ fn a_superclass_method_resolves_in_a_body() {
     // infix form must resolve against the given `Ord` witness exactly like the
     // prefix one. That was OD-13: before dictionary stage 3a the infix spelling
     // never reached method dispatch and recorded nothing.
-    let t = typed("f x y :: Ord a => a -> a -> Bool = (==) x y;\nmain = 0.0;");
+    let t = typed("module Test where\nf x y :: Ord a => a -> a -> Bool = (==) x y;\nmain = 0.0;");
     assert_eq!(
         selection_for(&t, "Eq"),
         Some(ValueTy::Dict("Ord".into())),
@@ -359,7 +364,7 @@ fn a_superclass_method_resolves_in_a_body() {
 
     // The `Eq`/`Ord` superclass relation is exercised on a second method too,
     // and the recorded evidence names the class that actually arrives.
-    let t = typed("g x y :: Ord a => a -> a -> Bool = (<) x y;\nmain = 0.0;");
+    let t = typed("module Test where\ng x y :: Ord a => a -> a -> Bool = (<) x y;\nmain = 0.0;");
     assert_eq!(
         selection_for(&t, "Ord"),
         Some(ValueTy::Dict("Ord".into())),
@@ -371,13 +376,13 @@ fn a_superclass_method_resolves_in_a_body() {
     // the property OD-13 denied.
     for (infix_src, prefix_src, class) in [
         (
-            "f x y :: Ord a => a -> a -> Bool = x == y;\nmain = 0.0;",
-            "f x y :: Ord a => a -> a -> Bool = (==) x y;\nmain = 0.0;",
+            "module Test where\nf x y :: Ord a => a -> a -> Bool = x == y;\nmain = 0.0;",
+            "module Test where\nf x y :: Ord a => a -> a -> Bool = (==) x y;\nmain = 0.0;",
             "Eq",
         ),
         (
-            "f x y :: Ord a => a -> a -> Bool = x < y;\nmain = 0.0;",
-            "f x y :: Ord a => a -> a -> Bool = (<) x y;\nmain = 0.0;",
+            "module Test where\nf x y :: Ord a => a -> a -> Bool = x < y;\nmain = 0.0;",
+            "module Test where\nf x y :: Ord a => a -> a -> Bool = (<) x y;\nmain = 0.0;",
             "Ord",
         ),
     ] {
@@ -406,8 +411,8 @@ fn a_superclass_method_resolves_in_a_body() {
     // not supply `Num`, and the same error is reported here as at top level
     // (`f :: Ord a => a -> a; f x = x + x`).
     for src in [
-        "f x :: Ord a => a -> a = (+) x x;\nmain = 0.0;",
-        "f x :: Ord a => a -> a = x + x;\nmain = 0.0;",
+        "module Test where\nf x :: Ord a => a -> a = (+) x x;\nmain = 0.0;",
+        "module Test where\nf x :: Ord a => a -> a = x + x;\nmain = 0.0;",
     ] {
         let msg = type_err(src);
         assert!(
@@ -509,7 +514,7 @@ fn an_inner_operator_sharing_the_selector_span_does_not_erase_the_selection() {
 
 #[test]
 fn both_selections_at_one_span_are_recorded() {
-    let t = typed("f x :: Integer -> Bool = 0 == (x + 0);\nmain = 0.0;");
+    let t = typed("module Test where\nf x :: Integer -> Bool = 0 == (x + 0);\nmain = 0.0;");
     // The outer comparison and the inner addition share an operator span; both
     // must be recorded, with the right class each.
     let classes: Vec<String> = t.dict_selections.keys().map(|(_, c)| c.clone()).collect();
