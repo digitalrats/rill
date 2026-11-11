@@ -1836,7 +1836,17 @@ impl<'a> Lowerer<'a> {
         let ret_tys = vec![ret_ref.clone()];
         // Inference enforces exact arity (infer_apply_expr); this guard is
         // defensive/unreachable via compilation.
-        if args.len() > arg_tys.len() {
+        // A `Var` callee type is a POSITION, not an answer: `IO a`'s payload `a`
+        // is filled in at instantiation, and lowering has no substitution to
+        // consult. Judging arity by it ("this expression takes 0 arguments")
+        // reports a fact nobody established. The call is emitted and the arity
+        // becomes the RUNTIME's business, exactly as it is for any value whose
+        // type the compiler could not pin.
+        //
+        // GHC never reaches this state: its dictionary/instantiation machinery
+        // substitutes the type before the call.
+        let callee_is_open = matches!(cty, ValueTy::Var(_) | ValueTy::TyConVar(_));
+        if args.len() > arg_tys.len() && !callee_is_open {
             return Err(CompileError::Type {
                 msg: format!(
                     "expression expects {} argument(s), got {}",
