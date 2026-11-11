@@ -594,37 +594,22 @@ pub(crate) fn has_bang_param(decl: &Decl) -> bool {
 /// Whether `decl`'s body names any definition in `group` — used to detect a
 /// self- or mutually-recursive `let` group, which β-reduction must NOT inline.
 fn group_mentions(decl: &Decl, group: &HashSet<&str>) -> bool {
+    // The SAME exhaustive walk `is_self_recursive` uses. The hand-written
+    // version here listed most variants but still fell through to `_ => false`
+    // for `Do` and `Kernel`, so a recursive `let` group whose self-reference sat
+    // in a `do` block looked non-recursive and was inlined — the same class of
+    // defect OD-112 fixed one function over. One walker, one answer.
     fn walk(e: &Expr, group: &HashSet<&str>) -> bool {
-        match e {
-            Expr::Ref(n, _) => group.contains(n.as_str()),
-            Expr::Apply { callee, args, .. } => {
-                walk(callee, group) || args.iter().any(|a| walk(a, group))
-            }
-            Expr::Lambda { body, .. } => walk(body, group),
-            Expr::Let { decls, body, .. } => {
-                walk(body, group) || decls.iter().any(|d| walk(d.body(), group))
-            }
-            Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => walk(inner, group),
-            Expr::If {
-                cond, then, els, ..
-            } => walk(cond, group) || walk(then, group) || walk(els, group),
-            Expr::Match {
-                scrutinee, arms, ..
-            } => {
-                walk(scrutinee, group)
-                    || arms.iter().any(|arm| {
-                        arm.guards.iter().any(|(g, b)| {
-                            g.as_ref().is_some_and(|g| walk(g, group)) || walk(b, group)
-                        })
-                    })
-            }
-            Expr::Record(fields, _) => fields.iter().any(|(_, f)| walk(f, group)),
-            Expr::FieldProject { record, .. } => walk(record, group),
-            Expr::FieldUpdate { record, value, .. } => walk(record, group) || walk(value, group),
-            Expr::ListLit(elems, _) => elems.iter().any(|el| walk(el, group)),
-            Expr::MapLit(entries, _) => entries.iter().any(|(_, v)| walk(v, group)),
-            _ => false,
+        if matches!(e, Expr::Ref(n, _) if group.contains(n.as_str())) {
+            return true;
         }
+        let mut found = false;
+        walk_subexprs(e, &mut |sub| {
+            if !found && walk(sub, group) {
+                found = true;
+            }
+        });
+        found
     }
     !decl.is_type_declaration() && walk(decl.body(), group)
 }

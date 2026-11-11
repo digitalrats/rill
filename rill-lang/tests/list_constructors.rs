@@ -148,3 +148,29 @@ fn a_recursive_case_over_a_list_runs() {
         "0"
     );
 }
+
+#[test]
+fn a_recursive_case_over_a_user_constructor_also_compiles() {
+    // The same defect was not list-specific: any self-reference hidden inside a
+    // `case`, `if` or `do` was invisible to `is_self_recursive`, so a SMALL
+    // recursive definition got inlined and expanded forever. This pins the
+    // user-`data` half, which is where it was first measured on `5ab0c52`.
+    assert_eq!(
+        run("data T = A | B T;\n\
+             f :: T -> Int;\n\
+             f t = case t of { A -> 0; B u -> 1 + f u };\n\
+             main = do { write (Just (show (f (B (B A))))) stdout; return () };"),
+        "2"
+    );
+}
+
+#[test]
+fn a_recursive_definition_that_folds_a_list_runs() {
+    // A recursive `case` that CONSUMES the element, not just counts it.
+    assert_eq!(
+        run("sum :: List Double -> Double;\n\
+             sum xs = case xs of { [] -> 0.0; (y : ys) -> y + sum ys };\n\
+             main = do { write (Just (show (sum [1.0, 2.0, 3.0, 4.0]))) stdout; return () };"),
+        "10.0"
+    );
+}
