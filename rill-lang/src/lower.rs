@@ -3793,11 +3793,24 @@ impl<'a> Lowerer<'a> {
                         payload_regs.push(pr);
                     }
                     let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueConstructSum {
-                        dst,
-                        ctor: ctor_idx as u32,
-                        payload: payload_regs,
-                    });
+                    // `(:)` builds the LAZY spine: `Value::Cons(head, tail)` with
+                    // the tail NOT forced, which is what makes an infinite list
+                    // representable. A `Value::Sum` here made
+                    // `length ((:) 9.0 xs)` fault with "operand is not a list",
+                    // because every list consumer reads the dedicated variants.
+                    if sum_name == "List" {
+                        self.emit_value(ValueInstr::ValueCallBuiltin {
+                            dst,
+                            op: ValueBuiltinOp::LazyCons,
+                            args: payload_regs,
+                        });
+                    } else {
+                        self.emit_value(ValueInstr::ValueConstructSum {
+                            dst,
+                            ctor: ctor_idx as u32,
+                            payload: payload_regs,
+                        });
+                    }
                     return Ok((dst, ValueTy::Con(Symbol::intern(&sum_name), vec![])));
                 }
                 // Newtype constructor: `Hz 440.0` wraps its single argument.
@@ -8351,11 +8364,19 @@ impl<'a> Lowerer<'a> {
         if let Some((sum_name, ctor_idx, payload)) = self.sum_ctor(name) {
             if payload.is_empty() {
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstructSum {
-                    dst,
-                    ctor: ctor_idx as u32,
-                    payload: vec![],
-                });
+                if sum_name == "List" {
+                    self.emit_value(ValueInstr::ValueCallBuiltin {
+                        dst,
+                        op: ValueBuiltinOp::Nil,
+                        args: vec![],
+                    });
+                } else {
+                    self.emit_value(ValueInstr::ValueConstructSum {
+                        dst,
+                        ctor: ctor_idx as u32,
+                        payload: vec![],
+                    });
+                }
                 return Ok((dst, ValueTy::Con(Symbol::intern(&sum_name), vec![])));
             }
             // A non-nullary constructor in value position is an ordinary CURRIED
