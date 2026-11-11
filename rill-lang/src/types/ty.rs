@@ -2745,6 +2745,36 @@ impl TypeEnv {
         // 7/8 consumer that resolves these shapes MUST instantiate them with
         // fresh ids before unifying against a live `Subst`.
         let data_types = HashMap::from([
+            // `data List a = [] | a : [a]` (Haskell 2010 §3.7). The ARENA has a
+            // dedicated lazy spine for it (`Value::Cons`/`Value::Nil`), because
+            // the tail is a thunk: that is what makes infinite lists
+            // representable, and it is why `check_acyclic` exempts this one type
+            // (see there). Registering it here gives `[]` and `:` the same
+            // first-class constructor standing every other data constructor has.
+            (
+                "List".to_string(),
+                DataInfo::Data(vec![
+                    ConstructorInfo {
+                        name: "[]".to_string(),
+                        fields: vec![],
+                    },
+                    ConstructorInfo {
+                        name: ":".to_string(),
+                        fields: vec![
+                            ConstructorField {
+                                name: None,
+                                ty: ValueTy::Var(1),
+                                strict: false,
+                            },
+                            ConstructorField {
+                                name: None,
+                                ty: ValueTy::Con("List".into(), vec![ValueTy::Var(1)]),
+                                strict: false,
+                            },
+                        ],
+                    },
+                ]),
+            ),
             (
                 "Maybe".to_string(),
                 DataInfo::Data(vec![
@@ -5903,6 +5933,19 @@ impl TypeEnv {
         name: &str,
         visiting: &mut HashSet<String>,
     ) -> Result<(), CompileError> {
+        // `List` is DELIBERATELY self-referential (`data List a = [] | a : [a]`)
+        // and is the one type exempt from the acyclic contract. The contract
+        // exists because "a self-referential declaration would materialise an
+        // unbounded subtree and exhaust the arena" — that reasoning does not
+        // apply here: the spine lives in its own arena variant
+        // (`Value::Cons(head, tail)`), the tail is a THUNK or another `Cons`
+        // that is deliberately NOT forced, and every consumer walks it one cell
+        // at a time. This is what makes `[1..]`-style infinite lists
+        // representable at all, and GHC 9.10.3 declares the same type in
+        // `ghc-prim`: `data List a = [] | a : [a]`.
+        if name == "List" {
+            return Ok(());
+        }
         if !visiting.insert(name.to_string()) {
             return Err(CompileError::Type {
                 msg: format!(
