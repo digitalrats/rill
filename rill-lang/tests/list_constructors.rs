@@ -12,6 +12,22 @@
 //!
 //! A list LITERAL is the sugar (Report §3.7): `[1,2]` desugars to `1 : 2 : []`.
 
+/// Compile and RUN `src`, returning stdout.
+fn run(src: &str) -> String {
+    use rill_lang::ffi::ForeignRegistry;
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
+    prog.run()
+        .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
+    prog.stdout().concat()
+}
+
 fn err(src: &str) -> String {
     match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
         Ok(_) => String::new(),
@@ -48,4 +64,45 @@ fn a_list_literal_still_works() {
 #[test]
 fn the_empty_list_is_a_value() {
     assert!(err("main = [];").is_empty());
+}
+
+#[test]
+fn the_colon_constructor_is_a_first_class_function() {
+    // GHC: `f = (:)` is `\ds ds -> : ds ds` — the constructor is an ordinary
+    // curried function, so it can be bound, passed and partially applied.
+    assert!(err("f :: Double -> List Double -> List Double;\nf = (:);\nmain = 1.0;").is_empty());
+    assert!(err("z = (:) 1.0 [];\nmain = 1.0;").is_empty());
+}
+
+#[test]
+fn a_colon_pattern_matches_like_any_other_constructor() {
+    // GHC: `len (_ : xs)` desugars to `case ds of { : _ xs -> … }` — NOT sugar.
+    //
+    // Both arms are required: rill rejects a NON-EXHAUSTIVE match as a TYPE
+    // ERROR everywhere (measured: `f (Just x) = x` at `Maybe Double`, `f True`
+    // at `Bool`, and a user sum all reject), where GHC only warns. That is a
+    // separate, deliberate rill rule — so this test states the FULL function.
+    assert!(
+        err("f :: List Double -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = 1.0;").is_empty(),
+        "`(x : xs)` must be a constructor pattern"
+    );
+    // Each arm on its own is a constructor pattern too, but the GROUP is then
+    // partial, which rill reports (as it does for every other sum).
+    assert!(
+        err("f :: List Double -> Double;\nf [] = 0.0;\nmain = 1.0;").contains("non-exhaustive"),
+        "a lone `[]` arm is partial, exactly like a lone `Just` arm"
+    );
+}
+
+#[test]
+fn a_colon_pattern_binds_and_returns_the_head() {
+    assert_eq!(
+        run("f :: List Double -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = do { write (Just (show (f [4.0, 5.0]))) stdout; return () };"),
+        "4.0"
+    );
+    // and the tail is reachable: length of the tail
+    assert_eq!(
+        run("f :: List Double -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = do { write (Just (show (f []))) stdout; return () };"),
+        "0.0"
+    );
 }

@@ -35,6 +35,17 @@ pub const BOOL_FALSE_TAG: u32 = 0;
 /// Constructor tag of `True` in the Prelude's `data Bool = False | True`.
 pub const BOOL_TRUE_TAG: u32 = 1;
 
+/// Constructor tag of `[]` in `data List a = [] | a : [a]`.
+///
+/// The spine is NOT a `Value::Sum`: the tail is a thunk, which is what makes an
+/// infinite list representable, so the list owns the dedicated lazy variants
+/// [`Value::Nil`] and [`Value::Cons`]. These constants state the DECLARED
+/// constructor order (Haskell 2010 §3.7: `[]` is the first alternative), so a
+/// pattern match reports the same index a `Sum` would carry.
+pub const LIST_NIL_TAG: u32 = 0;
+/// Constructor tag of `:` in `data List a = [] | a : [a]`.
+pub const LIST_CONS_TAG: u32 = 1;
+
 /// The kind of a [`Value`], used for runtime dispatch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueKind {

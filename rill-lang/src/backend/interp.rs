@@ -502,6 +502,13 @@ fn value_reg_ctor<T: Transcendental, const BUF: usize>(
         // must succeed for it — the tag it never carried is implied by the
         // shape.
         Some(Value::Record(_)) => Some(0),
+        // `List` keeps a LAZY spine in its own arena variants rather than a
+        // `Sum` (the tail is a thunk, which is what makes infinite lists
+        // representable), so its two constructors report their DECLARED index:
+        // `[]` is the first alternative and `:` the second, exactly the order
+        // `data List a = [] | a : [a]` gives them.
+        Some(Value::Nil) => Some(0),
+        Some(Value::Cons(_, _)) => Some(1),
         _ => None,
     }
 }
@@ -2831,6 +2838,13 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // A PRODUCT is constructor 0 with no tag of its own: the
                     // `Record` shape it may still carry IS payload of tag 0.
                     Some(Value::Record(fields)) if *ctor == 0 => Some(fields.clone()),
+                    // `List`'s lazy spine: `:` carries head and tail as its two
+                    // fields, and `[]` has none — the same tuple a `Sum` would
+                    // hold, read from the dedicated variants.
+                    Some(Value::Cons(h, t)) if *ctor == crate::arena::LIST_CONS_TAG => {
+                        Some(vec![*h, *t])
+                    }
+                    Some(Value::Nil) if *ctor == crate::arena::LIST_NIL_TAG => Some(Vec::new()),
                     _ => None,
                 },
                 None => None,

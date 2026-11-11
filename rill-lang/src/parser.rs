@@ -436,6 +436,11 @@ fn is_pattern_start(tok: &Tok) -> bool {
             | Tok::Wire
             | Tok::LParen
             | Tok::Bang
+            // `[]` is a nullary constructor pattern, so it STARTS one
+            // (Haskell 2010 §3.7). Without it `f (x : xs) = …; f [] = …` split
+            // into two single-equation declarations — each with one arm — and
+            // the totality check then reported the group as non-exhaustive.
+            | Tok::LBracket
     )
 }
 
@@ -769,8 +774,24 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 self.bump();
                 let p = self.parse_pattern()?;
+                // `(x : xs)` — the INFIX constructor pattern, an ordinary match
+                // (GHC: `len (_ : xs)` is `case ds of { : _ xs -> … }`, NOT
+                // sugar). `:` is right-associative, so the tail is the next
+                // pattern and the chain nests to the right.
+                if self.peek().tok == Tok::Colon {
+                    self.bump();
+                    let tail = self.parse_pattern()?;
+                    self.eat(&Tok::RParen)?;
+                    return Ok(Pattern::Ctor(":".to_string(), vec![p, tail]));
+                }
                 self.eat(&Tok::RParen)?;
                 Ok(p)
+            }
+            // `[]` — the nullary list constructor (Haskell 2010 §3.7).
+            Tok::LBracket => {
+                self.bump();
+                self.eat(&Tok::RBracket)?;
+                Ok(Pattern::Ctor("[]".to_string(), Vec::new()))
             }
             Tok::Bang => {
                 // A bang pattern is always written attached: `!x`, `!Just y`.
@@ -1097,8 +1118,22 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 self.bump();
                 let p = self.parse_pattern()?;
+                // `(x : xs)` — the INFIX constructor pattern. GHC treats it as an
+                // ordinary match (`case ds of { : _ xs -> … }`), not sugar.
+                if self.peek().tok == Tok::Colon {
+                    self.bump();
+                    let tail = self.parse_pattern()?;
+                    self.eat(&Tok::RParen)?;
+                    return Ok(Pattern::Ctor(":".to_string(), vec![p, tail]));
+                }
                 self.eat(&Tok::RParen)?;
                 Ok(p)
+            }
+            // `[]` — the nullary list constructor (Haskell 2010 §3.7).
+            Tok::LBracket => {
+                self.bump();
+                self.eat(&Tok::RBracket)?;
+                Ok(Pattern::Ctor("[]".to_string(), Vec::new()))
             }
             Tok::Int(_) | Tok::FractionalLit(..) | Tok::Str(_) | Tok::Wire => self.parse_pattern(),
             Tok::Ident(name) => {
@@ -1135,7 +1170,9 @@ impl<'a> Parser<'a> {
             | Tok::FractionalLit(..)
             | Tok::Str(_)
             | Tok::Wire
-            | Tok::LParen => true,
+            | Tok::LParen
+            // `[]` is a pattern argument: `f [] = …` (Haskell 2010 §3.7).
+            | Tok::LBracket => true,
             _ => false,
         }
     }
