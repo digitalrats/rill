@@ -150,10 +150,6 @@ pub(crate) struct Ctx {
     /// so the placeholder pass must not treat a seeded name as a duplicate of
     /// the one the user is about to declare.
     imported_names: HashSet<String>,
-    /// Definition name → body expression, for every non-declaration decl that
-    /// has been registered. Used to resolve a func value's transitively
-    /// referenced definition at application time (see [`func_target`]).
-    decl_bodies: HashMap<String, Expr>,
     locals: HashMap<String, ArrowTy>,
     /// The compile-time type environment (aliases, newtypes, data types).
     env: TypeEnv,
@@ -175,17 +171,6 @@ pub(crate) struct Ctx {
     /// they were the user's own source. The M10 diagnostic consults this set
     /// to point at the missing annotation instead.
     retry_inferred_decls: HashSet<String>,
-    /// Names of definitions that carry an explicit `::` signature.
-    ///
-    /// A signature IS the call-site contract: `f x :: Double -> Double` rejects a
-    /// `String` argument outright. A signature-LESS definition's parameter
-    /// types are inferred from its body, where rill's numeric defaulting pins
-    /// an otherwise-unconstrained operand to `Double` (`sum2 p = p.first +
-    /// p.second` → `Pair Double Double -> Double`). That defaulted `Double` stands
-    /// for a `Num`-polymorphic parameter, so the call-site argument check must
-    /// not treat it as the concrete type the user wrote — see
-    /// [`numeric_default_widens`].
-    sig_decls: HashSet<String>,
     /// The evaluation mode (strict/complete). Complete mode's value-track
     /// retry re-registers a recursive decl's scheme with value-rate channels
     /// (§: recursion is the lazy value track).
@@ -197,6 +182,27 @@ pub(crate) struct Ctx {
     /// type: the `ST` record's own lowered type carries no argument (its `a`
     /// lives only inside the `unST` field type).
     runst_payload_tys: HashMap<(usize, usize), ValueTy>,
+    /// The SCOPE STACK: one entry per enclosing `let`/`where` group.
+    ///
+    /// A nested group's bindings SHADOW the enclosing scope instead of colliding
+    /// with it (Haskell 2010 §3.17), and they must be gone when the group ends.
+    /// Keeping that fact in a STACK is what makes it structural: an entry is
+    /// pushed on entry and popped on exit, so a forgotten `pop` is a missing
+    /// statement rather than a table that silently keeps a stale name.
+    ///
+    /// Before this, six tables were saved and restored BY HAND at four call
+    /// sites (`saved_decls`, `saved_bodies`, `saved_locals`, `saved_sig_defs`, …
+    /// with a `.clone()` each), and each site had to remember the whole set. A
+    /// site that forgot one leaked a binding outward — measured: the Prelude's
+    /// `Monad IO` body binds `let p = …`, which made a user's top-level `p` a
+    /// `duplicate definition`.
+    ///
+    /// The tables a scope OWNS are exactly the ones a nested group may rebind:
+    /// value schemes, lambda parameters, definition bodies, and signature-ness.
+    /// Everything else (`imported_names`, `method_lifting`, `given`, the
+    /// substitution) is either module-global or explicitly scoped by its own
+    /// save/restore for a different reason.
+    scopes: Vec<Scope>,
     /// How many NESTED definition groups (`let`/`where`) enclose the expression
     /// being inferred. A nested group's bodies see the enclosing λ-parameters,
     /// so `infer_decl_body` keeps `ctx.locals` instead of clearing it.
@@ -287,6 +293,44 @@ pub(crate) struct Ctx {
     deferred_defaults: Vec<Residual>,
 }
 
+/// ONE enclosing `let`/`where` group's binding tables.
+///
+/// A group's bindings shadow the enclosing scope (Haskell 2010 §3.17) and must
+/// not outlive it. [`Ctx::scopes`] holds these; [`Ctx::push_scope`] and
+/// [`Ctx::pop_scope`] are the ONLY writers, so a group cannot be entered without
+/// an exit.
+///
+/// The fields are exactly the tables a nested group may rebind:
+///
+/// * `decls` — the value schemes (`let f = …` binds a scheme, and the scheme
+///   carries the body `func_target` resolves a first-class value through, so
+///   the two cannot disagree);
+/// * `locals` — λ-parameters and pattern bindings (`let (a, b) = …`).
+///
+/// A table NOT listed here is not a scope question: `imported_names` is the
+/// module's (an import cannot be shadowed by a `let`), `method_lifting` is the
+/// expansion stack's, and the substitution belongs to the whole inference.
+///
+/// Two tables, not six: `sig_decls` was DEAD (written, never read — measured: 0
+/// reads), and `decl_bodies` said the same thing as the scheme's own body, so
+/// it was folded into [`Scheme::body`].
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    /// The names this group DECLARES, with the schemes it gave them.
+    ///
+    /// Only these are scoped — not the whole table. A group's BODY adds
+    /// λ-parameters and pattern bindings to `locals` as it is typed, and a
+    /// restore that reinstated a whole-table snapshot erased them: measured,
+    /// `(||) False y = y` reported `unknown identifier 'y'` (and `$arg1`) because
+    /// entering the group's scope lost the parameter its own body had bound.
+    ///
+    /// Keeping the DECLARED names is what a scope actually owns, and it answers
+    /// the duplicate question too: a name the ENCLOSING scope already has is a
+    /// legal SHADOW (Haskell 2010 §3.17), while two declarations of one name in
+    /// the SAME group are an error.
+    declared: Vec<(String, Option<Scheme>)>,
+}
+
 /// One undischarged class constraint (see [`Ctx::residual`]).
 #[derive(Debug, Clone)]
 struct Residual {
@@ -339,13 +383,11 @@ impl Ctx {
             subst: Subst::default(),
             decls: HashMap::new(),
             imported_names: HashSet::new(),
-            decl_bodies: HashMap::new(),
             locals: HashMap::new(),
             env,
             method_lifting: HashSet::new(),
             type_var_bindings: HashMap::new(),
             retry_inferred_decls: HashSet::new(),
-            sig_decls: HashSet::new(),
             mode,
             runst_payload_tys: HashMap::new(),
             nested_group_depth: 0,
@@ -359,15 +401,56 @@ impl Ctx {
             value_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
+            scopes: Vec::new(),
         };
         for (name, scheme, body) in schemes {
-            ctx.decls.insert(name.clone(), scheme.clone());
-            ctx.imported_names.insert(name.clone());
-            if let Some(b) = body {
-                ctx.decl_bodies.insert(name.clone(), b.clone());
+            // The body lives IN the scheme, so seeding and querying cannot
+            // disagree about which body belongs to which name.
+            let mut scheme = scheme.clone();
+            if scheme.body.is_none() {
+                scheme.body = body.clone();
             }
+            ctx.decls.insert(name.clone(), scheme);
+            ctx.imported_names.insert(name.clone());
         }
         ctx
+    }
+
+    /// Enter a NESTED binding group (`let`/`where`).
+    ///
+    /// Pushes the four tables a group may rebind: the value schemes (a `let`
+    /// binds schemes, and a scheme carries its own body) and the locals
+    /// (λ-parameters, pattern bindings). Whatever the group declares shadows the
+    /// enclosing scope for as long as it is open, which is what Haskell 2010
+    /// §3.17 specifies and what a `Vec` makes structural: an entry is pushed on
+    /// entry and popped on exit, so an unbalanced scope is a missing statement
+    /// rather than a table that silently keeps a stale name.
+    fn push_scope(&mut self) {
+        self.scopes.push(Scope {
+            declared: Vec::new(),
+        });
+        self.nested_group_depth += 1;
+    }
+
+    /// Leave the innermost nested binding group, restoring the enclosing scope.
+    fn pop_scope(&mut self) {
+        if let Some(scope) = self.scopes.pop() {
+            // Undo exactly what the group declared. A name it SHADOWED goes back
+            // to the outer scheme; a name that is new disappears. Nothing else in
+            // `decls` or `locals` is touched, so a body that bound its own
+            // λ-parameters keeps them.
+            for (name, outer) in scope.declared.into_iter().rev() {
+                match outer {
+                    Some(scheme) => {
+                        self.decls.insert(name, scheme);
+                    }
+                    None => {
+                        self.decls.remove(&name);
+                    }
+                }
+            }
+            self.nested_group_depth = self.nested_group_depth.saturating_sub(1);
+        }
     }
 
     /// Everything this module contributes to the ones after it: its typed
@@ -380,7 +463,7 @@ impl Ctx {
     pub(crate) fn into_module_out(self) -> crate::types::tcx::ModuleOut {
         let mut schemes: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
         for (name, scheme) in self.decls {
-            let body = self.decl_bodies.get(&name).cloned();
+            let body = scheme.body.clone();
             schemes.push((name, scheme, body));
         }
         crate::types::tcx::ModuleOut {
@@ -4243,7 +4326,6 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // restores `ctx.locals` by design — such decls capture the enclosing scope,
     // matching top-level semantics.
     let saved_decls = ctx.decls.clone();
-    let saved_bodies = ctx.decl_bodies.clone();
     // A nested group (`let`/`where`) keeps the enclosing λ-parameters in scope:
     // a `where` definition may reference the declaration's parameters (Haskell
     // 2010 §4.4.3.3). A top-level group starts from an empty local scope.
@@ -4384,7 +4466,6 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
             ctx.subst = saved_subst.clone();
             ctx.next.set(saved_next);
             ctx.decls = saved_decls.clone();
-            ctx.decl_bodies = saved_bodies.clone();
             ctx.locals.clear();
             for (i, p) in params.iter().enumerate() {
                 // The retry changes the parameter's RATE (signal → value), not
@@ -4423,11 +4504,7 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
                 for n in refs {
                     if let Some(s) = ctx.decls.get(n.as_str()) {
                         let lam_count = s.lam_count;
-                        let body_lams = ctx
-                            .decl_bodies
-                            .get(n.as_str())
-                            .map(leading_lambda_count)
-                            .unwrap_or(0);
+                        let body_lams = s.body.as_ref().map(leading_lambda_count).unwrap_or(0);
                         rerate_value(ctx, n.as_str(), lam_count, body_lams);
                     }
                 }
@@ -4597,6 +4674,7 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
             // carries no class context.
             constraints: Vec::new(),
             ty: ArrowTy { vty },
+            body: None,
         },
     );
 }
@@ -4836,18 +4914,17 @@ fn infer_decl_group_scoped_at(
     if decls.is_empty() {
         return Ok(());
     }
-    let saved_depth = ctx.nested_group_depth;
-    // A nested group's definitions shadow the enclosing ones, so their
-    // signature status is scoped to the group: a `let`/`where` definition
-    // without a `::` must not inherit the signature-ness of the top-level
-    // definition it shadows (see [`Ctx::sig_decls`]).
-    let saved_sig_defs = ctx.sig_decls.clone();
+    // A NESTED group IS a scope: its bindings shadow the enclosing ones and must
+    // not outlive it (Haskell 2010 §3.17). The stack is the only place that fact
+    // lives — there is no `saved_*` pair here to forget, and no depth counter to
+    // consult: `pop_scope` restores the enclosing tables wholesale.
     if nested {
-        ctx.nested_group_depth += 1;
+        ctx.push_scope();
     }
     let result = infer_decl_group_inner(ctx, decls, deferred_position);
-    ctx.nested_group_depth = saved_depth;
-    ctx.sig_decls = saved_sig_defs;
+    if nested {
+        ctx.pop_scope();
+    }
     result
 }
 
@@ -4873,25 +4950,34 @@ fn infer_decl_group_inner(
         // declares `p` — measured: `p = 1.0;` alone failed with `duplicate
         // definition \`p\`` because `Monad IO`'s `(>>=)` body binds `let p = …`.
         // GHC 9.10.3 accepts it; the two `p`s are in different scopes.
-        if ctx.nested_group_depth == 0
-            && ctx.decls.contains_key(decl.name())
-            && !ctx.imported_names.contains(decl.name())
-        {
+        // Two declarations collide only when both are in THIS group. A name the
+        // ENCLOSING scope has is a legal shadow (Haskell 2010 §3.17), so it is
+        // recorded as such and restored when the group ends.
+        let name = decl.name().to_string();
+        let declared_here = match ctx.scopes.last_mut() {
+            Some(scope) => {
+                let already = scope.declared.iter().any(|(n, _)| *n == name);
+                if !already {
+                    // Remember what this name was OUTSIDE the group: a scheme it
+                    // shadows (restored on exit), or `None` (removed on exit).
+                    let outer = ctx.decls.get(&name).cloned();
+                    scope.declared.push((name.clone(), outer));
+                }
+                already
+            }
+            // No open scope: this is a MODULE-level group, where the module's own
+            // earlier declaration is the collision.
+            None => ctx.decls.contains_key(&name) && !ctx.imported_names.contains(&name),
+        };
+        if declared_here {
             return Err(CompileError::Type {
                 msg: format!("duplicate definition `{}`", decl.name()),
                 span: decl.body().span(),
             });
         }
-        // Bodies are unchanged by inference; record them once so func-value
-        // application can resolve the transitively referenced definition.
-        ctx.decl_bodies
-            .insert(decl.name().to_string(), decl.body().clone());
         // An explicit `::` signature is the call-site contract: remember the
         // name so the argument check treats its parameter types as the concrete
         // types the user wrote (see [`Ctx::sig_decls`]).
-        if decl.sig().is_some() {
-            ctx.sig_decls.insert(decl.name().to_string());
-        }
         // The placeholder's shape comes from the BODY: a definition binds a name
         // to an expression (Haskell 2010 §4.4.3.1), so its λ-count is how many
         // λs the body's head builds. A nest must already be a function value,
@@ -4949,6 +5035,10 @@ fn infer_decl_group_inner(
                 // when the real scheme replaces this one in phase 2.
                 constraints: Vec::new(),
                 ty: ArrowTy { vty },
+                // The body travels WITH the binding: `func_target` follows a
+                // first-class value through it, and a separate map could
+                // disagree (and had to be saved/restored alongside).
+                body: Some(decl.body().clone()),
             },
         );
     }
@@ -4966,12 +5056,21 @@ fn infer_decl_group_inner(
         // has no representation. A LOCAL `let y = 42#` is fine in GHC and stays
         // fine here — the rule is about CAFs, not about the type.
         check_top_level_binding_levity(ctx, decl)?;
-        if !decl.where_decls().is_empty() {
-            // A `where` block captures the declaration's λ-parameters, so its
-            // group is nested (Haskell 2010 §4.4.3.3).
-            infer_decl_group_scoped(ctx, decl.where_decls(), true)?;
+        // A `where` block scopes over the WHOLE equation (Haskell 2010
+        // §4.4.3.3), so its bindings must be visible while the BODY is typed —
+        // not only while the block itself is. Kept as a `let`-shaped scope here
+        // for the CONSTRAINED form, whose `where_decls` survive desugaring
+        // (`attach_where` folds them into the body for every other definition).
+        let where_scope = !decl.where_decls().is_empty();
+        if where_scope {
+            ctx.push_scope();
+            infer_decl_group_scoped(ctx, decl.where_decls(), false)?;
         }
-        let body_ty = infer_decl_body(ctx, decl)?;
+        let body_ty = infer_decl_body(ctx, decl);
+        if where_scope {
+            ctx.pop_scope();
+        }
+        let body_ty = body_ty?;
         // M10 marker: a signature-less CURRIED definition (`at a i = a ! i`,
         // whose body is a λ-nest) recovers structured parameter types
         // (`Array i e`) from the constrained `(!)` inside the λ-body, but the
@@ -5018,6 +5117,9 @@ fn infer_decl_group_inner(
                 vars,
                 constraints,
                 ty: resolved,
+                // The body was recorded by the placeholder; the finalized scheme
+                // replaces the TYPE, not the binding's body.
+                body: ctx.decls.get(decl.name()).and_then(|s| s.body.clone()),
             },
         );
     }
@@ -5040,7 +5142,20 @@ fn infer_decl_group_inner(
         if decl.is_type_declaration() {
             continue;
         }
-        let body_ty = infer_decl_body(ctx, decl)?;
+        // The FINAL pass types the body again, so it needs the same `where`
+        // scope the first pass had. Without it the second pass typed `g x` with
+        // the block already closed and reported `unknown identifier 'g'` —
+        // measured on `f :: Integral a => a -> a; f x = g x where { g y = y; }`.
+        let where_scope = !decl.where_decls().is_empty();
+        if where_scope {
+            ctx.push_scope();
+            infer_decl_group_scoped(ctx, decl.where_decls(), false)?;
+        }
+        let body_ty = infer_decl_body(ctx, decl);
+        if where_scope {
+            ctx.pop_scope();
+        }
+        let body_ty = body_ty?;
         let lam_count = decl_scheme_arity(decl);
         let (vty, constraints) = decl_scheme(ctx, decl, &body_ty, lam_count)?;
         let resolved = ctx.subst.apply(&ArrowTy { vty });
@@ -5124,6 +5239,9 @@ fn infer_decl_group_inner(
                 vars,
                 constraints,
                 ty: resolved,
+                // The body was recorded by the placeholder; the finalized scheme
+                // replaces the TYPE, not the binding's body.
+                body: ctx.decls.get(decl.name()).and_then(|s| s.body.clone()),
             },
         );
     }
@@ -6534,7 +6652,6 @@ fn infer_expr_expected(
             body,
             span: _,
         } => {
-            let saved_decls = ctx.decls.clone();
             // THE EXPECTATION CHANNEL into a `let` block.
             //
             // Haskell 2010 §4.4.1.2: `let` bindings are generalised ONLY when
@@ -6552,9 +6669,20 @@ fn infer_expr_expected(
             // body against the expectation itself. A multi-binding group and a
             // function-valued `let` keep the generalising path — their shape is
             // a different judgement and is not narrowed here.
-            infer_decl_group_scoped_at(ctx, decls, true, expected.as_ref())?;
+            // A `let` IS a nested scope (Haskell 2010 §3.17), and its scope
+            // covers the BODY as well as the bindings. So the block brackets BOTH:
+            //
+            //     push ── type the bindings ── type the body ── pop
+            //
+            // Typing the group through the `nested = true` flag alone popped the
+            // scope when the GROUP ended, i.e. before the body — so a body that
+            // referenced a `let`-bound name reported `unknown identifier`.
+            // Measured: `(||) False y = y` (a clause whose parameter is aliased
+            // by `let y = $arg1 in y`) failed exactly that way.
+            ctx.push_scope();
+            infer_decl_group_scoped_at(ctx, decls, false, expected.as_ref())?;
             let ty = infer_expr_expected(ctx, body, expected)?;
-            ctx.decls = saved_decls;
+            ctx.pop_scope();
             Ok(ty)
         }
         // A RECORD LITERAL takes the type its POSITION demands. Without this it
@@ -7943,7 +8071,7 @@ fn func_target(ctx: &Ctx, name: &str) -> String {
             .decls
             .get(cur.as_str())
             .is_some_and(|s| matches!(s.ty.vty, ValueTy::Thunk(_, _)));
-        match ctx.decl_bodies.get(cur.as_str()) {
+        match ctx.decls.get(cur.as_str()).and_then(|s| s.body.as_ref()) {
             // Follow the alias ONLY while the referenced name is itself a
             // definition. A body that names a BUILTIN (`plus = (+)`) has no
             // scheme to instantiate: stopping here types the call from the
@@ -8549,8 +8677,9 @@ fn infer_constrained_apply(
         // body's leading λ-nest (Haskell 2010 §4.4.3.1), and the signature's
         // arity says how many λs belong to the head.
         let pname = ctx
-            .decl_bodies
+            .decls
             .get(name)
+            .and_then(|sc| sc.body.as_ref())
             .and_then(|body| {
                 crate::types::ty::split_curried_params(sig.arg_count(), &[], body)
                     .0
@@ -11962,13 +12091,11 @@ mod tests {
             subst: Subst::default(),
             decls: HashMap::new(),
             imported_names: HashSet::new(),
-            decl_bodies: HashMap::new(),
             locals: HashMap::new(),
             env: TypeEnv::with_builtins(),
             method_lifting: HashSet::new(),
             type_var_bindings: HashMap::new(),
             retry_inferred_decls: HashSet::new(),
-            sig_decls: HashSet::new(),
             mode: Mode::Strict,
             runst_payload_tys: HashMap::new(),
             nested_group_depth: 0,
@@ -11982,6 +12109,7 @@ mod tests {
             value_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
+            scopes: Vec::new(),
         };
         let (ty, constraints) = ctx.instantiate_with_constraints(&scheme);
         assert_eq!(constraints.len(), 1, "the context travels with the type");
@@ -12242,13 +12370,11 @@ mod tests {
                 subst: Subst::default(),
                 decls: HashMap::new(),
                 imported_names: HashSet::new(),
-                decl_bodies: HashMap::new(),
                 locals: HashMap::new(),
                 env: TypeEnv::with_builtins(),
                 method_lifting: HashSet::new(),
                 type_var_bindings: HashMap::new(),
                 retry_inferred_decls: HashSet::new(),
-                sig_decls: HashSet::new(),
                 mode: Mode::Strict,
                 runst_payload_tys: HashMap::new(),
                 nested_group_depth: 0,

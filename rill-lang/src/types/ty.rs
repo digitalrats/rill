@@ -317,6 +317,17 @@ pub struct Scheme {
     pub constraints: Vec<(String, TypeVarId)>,
     /// The generalized value type.
     pub ty: Ty,
+    /// The definition's BODY, when the scheme was registered from one.
+    ///
+    /// `func_target` follows a first-class value through aliases by reading this
+    /// (`f = g`, then `g`'s own body), so the body must travel WITH the scheme it
+    /// belongs to. It used to live in a separate `Ctx::decl_bodies` map keyed by
+    /// the same name: two tables for one binding, which could disagree and had to
+    /// be saved and restored together by hand. One binding, one entry.
+    ///
+    /// `None` for a scheme with no source body here — a seeded module scheme
+    /// carries its own separately, and a synthesized/derived one has none.
+    pub body: Option<Expr>,
 }
 
 /// A substitution mapping type variables to value types.
