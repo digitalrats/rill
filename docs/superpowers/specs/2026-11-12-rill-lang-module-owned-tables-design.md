@@ -105,9 +105,42 @@ pub struct TypeEnv {
 }
 ```
 
-**`current_module` is DELETED.** A module is a PARAMETER, never state. That
-removes the measured 14 assignments and, with them, the class of bug where a
-lookup asks the wrong module because a pointer was left pointing elsewhere.
+**`current_module` is DELETED.** Compiling a module is a RECURSIVE CALL: a
+module imports others, those compile in the process, and while its body is typed
+the module is a stack frame. That removes the measured 14 assignments and, with
+them, the class of bug where a lookup asks the wrong module because a pointer was
+left pointing elsewhere.
+
+### Compilation is recursive, and that is what makes ownership possible
+
+The measured failure of the earlier design had one cause: module registration was
+a FLAT LOOP over `IMPLICIT_IMPORTS`, writing every module into one environment.
+With no stack frame that says "I am compiling module M", the only way to name M is
+ambient state — and ambient state is wrong during seeding. Measured twice:
+550/1106 and 512/1144.
+
+The shape is therefore a recursion, not a loop:
+
+```
+compile_module(import, mode):
+    id = begin_module(import.name)          // the frame exists FIRST
+    for dep in import.dependencies():       // PRIMITIVES before PRELUDE
+        add_import(compile_module(dep, mode))    // the recursion
+    register_decls(import.decls()) into symbols[id]   // its OWN table
+    infer bodies with reading_from = id     // the frame names the reader
+    id
+```
+
+Order is the contract, not an implementation detail:
+
+1. the module begins before its body is read, so its id and imports exist;
+2. its dependencies compile FIRST, so a body may name what an earlier module
+   supplies (`PRELUDE` names `Integer`, which `PRIMITIVES` declares);
+3. its own declarations land in its OWN `ModuleSymbols`;
+4. its bodies are typed with that module as the reading frame.
+
+`with_builtins_mode` stops looping and calls this recursion, which is why the
+prelude's route to `Integer` exists by the time its bodies are typed.
 
 ### Where `Capability` fits
 

@@ -379,15 +379,153 @@ git commit -m 'fix(rill-lang): the capability tier is disjoint, and compiler mod
 
 ---
 
-### Task 6: Delete `current_module` and the four duplicate tables
+### Task 6: Compile a module RECURSIVELY
+
+This replaces an earlier Task 6 that migrated call sites while leaving module
+registration a FLAT LOOP. That failed twice, measured 550/1106 and 512/1144: with
+a flat loop there is no stack frame that says "I am compiling module M", so every
+lookup needs an ambient pointer and the pointer is wrong during seeding.
+
+The human settled the shape: **compiling a module IS a recursive call.** A module
+imports others, which are compiled in the process, and while its body is typed it
+lives on the stack as a parameter. `current_module` is then not merely removable —
+it is unnecessary.
+
+**Files:**
+- Modify: `rill-lang/src/types/ty.rs` (`Source::decls`, the recursion)
+- Modify: `rill-lang/src/types/infer.rs` (`Ctx::reading_from` becomes a parameter)
+- Test: `rill-lang/src/types/ty.rs` (`#[cfg(test)] mod recursive_compile_tests`)
+
+**Interfaces:**
+- Consumes: `ModuleSymbols`, `resolve`, `add_import` (Tasks 3-5).
+- Produces: `Source::decls(&self, allow_hash: bool) -> Option<Vec<Decl>>`
+- Produces: `TypeEnv::compile_module(&mut self, import: &Import, mode: Mode, schemes: &mut Vec<...>, next: &mut TypeVarId) -> Result<ModuleId, CompileError>`
+- Produces: `ModuleSymbols.id: ModuleId`
+
+- [ ] **Step 1: Write the failing test**
+
+```rust
+#[test]
+fn compiling_a_module_registers_its_dependencies_first() {
+    let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+    let mut schemes = Vec::new();
+    let mut next = 0;
+    let prelude = IMPLICIT_IMPORTS
+        .iter()
+        .find(|i| i.name == "prelude")
+        .expect("prelude is implicit");
+    let id = env
+        .compile_module(prelude, crate::mode::Mode::Complete, &mut schemes, &mut next)
+        .expect("the prelude compiles");
+    // A declared Prelude type is attributed to the PRELUDE, not to whichever
+    // module happened to register last.
+    let ratio = env.declared_in(id, "Ratio").expect("Ratio is the prelude's");
+    assert_eq!(ratio.module, id, "a module's own declarations belong to it");
+    // Its dependency is reachable through the import route.
+    assert!(
+        !env.modules[&id].imports.is_empty(),
+        "the prelude must import its dependencies"
+    );
+    assert!(
+        env.declared_in(env.modules[&id].imports[0], "Integer").is_some(),
+        "`Integer` is PRIMITIVES', and the prelude reaches it through the route"
+    );
+}
+
+#[test]
+fn a_module_body_reads_its_own_tables() {
+    let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+    let mut schemes = Vec::new();
+    let mut next = 0;
+    for import in IMPLICIT_IMPORTS {
+        if import.applies_to(crate::mode::Mode::Complete) {
+            env.compile_module(import, crate::mode::Mode::Complete, &mut schemes, &mut next)
+                .expect("every implicit import compiles");
+        }
+    }
+    // A user module sees `Maybe` — a capability — and `Bool` — the prelude's.
+    let main = env.begin_named_module("Main");
+    assert!(env.data_of("Maybe", main).is_some(), "capabilities are visible");
+    assert!(env.data_of("Bool", main).is_some(), "the prelude is visible");
+}
+```
+
+- [ ] **Step 2: Run to verify failure**
+
+Run: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --lib recursive_compile_tests`
+Expected: FAIL — `no method named compile_module`.
+
+- [ ] **Step 3: Implement the recursion**
+
+`Source` gains a method that returns the module's declarations, so `Embedded`
+and `File` share one path:
+
+```rust
+impl Source {
+    /// This module's declarations, parsed. `None` for a source the caller
+    /// supplies itself (today the user's file, which arrives already parsed).
+    pub fn decls(&self, allow_hash: bool) -> Option<Vec<Decl>>;
+}
+```
+
+`TypeEnv::compile_module` is the recursion, and its ORDER is the contract:
+
+```
+compile_module(import, mode, schemes, next):
+    // 1. begin THIS module, so its imports and its id exist before anything
+    //    in its body is read.
+    if already compiled (imported_modules guard): return its id
+    let id = self.begin_named_module(import.name)
+
+    // 2. compile every dependency FIRST (the recursion), recording each as an
+    //    import of this module.
+    for dep in import.dependencies():          // PRIMITIVES before PRELUDE
+        let dep_id = self.compile_module(dep, mode, schemes, next)?
+        self.add_import(dep_id)
+
+    // 3. register THIS module's declarations into ITS OWN symbols[id].
+    let decls = import.decls(import.source.allows_hash_names())?;
+    self.register_decls(&decls)?;
+    self.register_data_decls(&decls)?;
+
+    // 4. type its bodies with reading_from = id.
+    let mut ctxt = Ctx::for_module_in(id, self.clone(), mode, schemes, *next);
+    infer_module_into(&mut ctxt, &decls)?;
+    ...
+    Ok(id)
+```
+
+`Ctx::for_module_in(id, env, …)` sets `reading_from = id`. `for_module` stays as a
+thin wrapper for the module currently being registered, and is only used where a
+module id genuinely comes from the environment.
+
+`with_builtins_mode` stops looping: it calls `compile_module` for each implicit
+import in order, so `PRIMITIVES` compiles before `PRELUDE` and the prelude's route
+to `Integer` exists by the time its bodies are typed.
+
+- [ ] **Step 4: Run to verify pass**
+
+Both tests PASS.
+Run the full gate. Expected: no new failing names against `/tmp/n5_names.txt`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add rill-lang/src/types/ty.rs rill-lang/src/types/infer.rs
+git commit -m 'feat(rill-lang): compiling a module recursively compiles its imports first'
+```
+
+---
+
+### Task 7: Delete `current_module`
 
 **Files:**
 - Modify: `rill-lang/src/types/ty.rs`, `rill-lang/src/types/infer.rs`, `rill-lang/src/lower.rs`, `rill-lang/src/dicts.rs`, `rill-lang/src/types/ffi.rs`
 - Test: `rill-lang/tests/hof.rs`, `rill-lang/tests/module_names.rs`
 
 **Interfaces:**
-- Consumes: `resolve` and the `*_of(name, from)` accessors (Task 4).
-- Produces: `Ctx::reading_from: ModuleId`; `Lowerer::reading_from: ModuleId`.
+- Consumes: `compile_module` (Task 6), `Ctx::reading_from`.
+- Produces: `TypeEnv` with no `current_module`; `bind(name, module, kind)`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -411,26 +549,34 @@ fn a_user_data_shadows_a_capability_in_inference() {
 Run: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --lib a_user_data_shadows_a_capability_in_inference`
 Expected: FAIL — `missing field 'first' in 'Pair' constructor` from a prelude span.
 
-- [ ] **Step 3: Migrate and contract**
+- [ ] **Step 3: Make the module a parameter everywhere**
 
-Convert every remaining read of `data_types`/`newtypes`/`typeclasses`/`data_arities`/`bindings`/`ctor_kinds`/`builtin_sigs` to the accessors, passing an explicit module: `Ctx::reading_from` in `infer.rs`, `Lowerer::reading_from` in `lower.rs`, the owning `ModuleId` in `dicts.rs`, and the module being registered in `ty.rs`. Delete `current_module` and the four duplicate tables. `type_ctor_arity(name)` becomes `arity_of(name, from)`.
+`bind` gains the module: `bind(&mut self, name: &str, module: ModuleId, kind: NameKind)`.
+Its 25 measured call sites take the module from the recursion frame. Delete
+`current_module` and `imported_modules`' implicit coupling. Every lookup that took
+`from` takes it from `Ctx::reading_from` in `infer.rs`, from `Lowerer::reading_from`
+in `lower.rs`, and from the owning `ModuleId` in `dicts.rs`. Delete the four
+duplicate tables (`data_types`, `newtypes`, `typeclasses`, `data_arities`) and
+`ctor_kinds`; `type_ctor_arity(name)` becomes `arity_of(name, from)`.
+
+`Lowerer` sets `reading_from = decl.module()` when it begins a declaration's body.
 
 - [ ] **Step 4: Run to verify pass**
 
 Run the new test — PASS.
 Run: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --test module_names` — all PASS, including the `Ratio` control.
-Full gate; no new failing names.
+Full gate; no new failing names against `58c5291`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add -A rill-lang/src
-git commit -m 'refactor(rill-lang): a module owns its tables, and no module pointer exists'
+git commit -m 'refactor(rill-lang): a module is a parameter, not ambient state'
 ```
 
 ---
 
-### Task 7: Lowering resolves per declaration
+### Task 8: Lowering resolves per declaration
 
 **Files:**
 - Modify: `rill-lang/src/lower.rs`
@@ -438,7 +584,7 @@ git commit -m 'refactor(rill-lang): a module owns its tables, and no module poin
 
 - [ ] **Step 1: Write the failing test**
 
-`rill-lang/tests/hof.rs`, `map_combinator_over_fixed_shape`, with the bare source (no header):
+`rill-lang/tests/hof.rs`, `map_combinator_over_fixed_shape`, bare source:
 
 ```rust
 let prog = run(r"data Pair = Pair { x: Double, y: Double };
@@ -456,7 +602,10 @@ Expected: FAIL — a fault naming the `Pair` constructor.
 
 - [ ] **Step 3: Implement**
 
-`Lowerer` sets `reading_from = decl.module()` whenever it begins a declaration's body and restores it after, so a Prelude body reads the Prelude's tables. Remove the `debug_assert` about a duplicate value-definition name if it can no longer fire; otherwise note in place why it is unreachable.
+`Lowerer` switches `reading_from` to `decl.module()` at the start of each
+declaration's body and restores it after, so a Prelude body reads the Prelude's
+tables. Remove the `debug_assert` about a duplicate value-definition name if it can
+no longer fire; otherwise note in place why it is unreachable.
 
 - [ ] **Step 4: Run to verify pass**
 
@@ -471,28 +620,32 @@ git commit -m 'fix(rill-lang): lowering resolves a body against its own module'
 
 ---
 
-### Task 8: Record the structure in the documentation
+### Task 9: Record the structure in the documentation
 
 **Files:**
 - Modify: `rill-lang/src/types/ty.rs` (module docs on `TypeEnv`)
-- Modify: `docs/superpowers/specs/2026-11-12-rill-lang-module-owned-tables-design.md` (mark shipped)
+- Modify: `docs/superpowers/specs/2026-11-12-rill-lang-module-owned-tables-design.md`
 
 - [ ] **Step 1: Write the check**
 
 Run: `grep -c 'ModuleSymbols' rill-lang/src/types/ty.rs`
-Expected: a count with no doc paragraph explaining ownership — the check is that the doc text is absent.
+Expected: no doc paragraph explaining ownership yet.
 
 - [ ] **Step 2: Write the docs**
 
-On `TypeEnv`: a module OWNS `ModuleSymbols`; identity is `(ModuleId, name)` per §5.5.2; ambiguity is reported at the use; `capabilities` are ownerless and shadowable; `PartialEq` on `Decl` is test-only; there is no `current_module` because a module is a parameter.
+On `TypeEnv`: compiling a module is a RECURSIVE call that compiles its imports
+first; a module OWNS `ModuleSymbols`; identity is `(ModuleId, name)` per §5.5.2;
+ambiguity is reported at the use; `capabilities` are ownerless and shadowable;
+`PartialEq` on `Decl` is test-only; there is no `current_module` because a module is
+a stack frame.
 
 - [ ] **Step 3: Verify**
 
-Run: `grep -c 'own' rill-lang/src/types/ty.rs` and confirm the new paragraph exists by reading it.
+Read the new paragraph back and confirm it names the recursion and ownership.
 
 - [ ] **Step 4: Commit**
 
 ```bash
 git add rill-lang/src/types/ty.rs docs/superpowers/specs/2026-11-12-rill-lang-module-owned-tables-design.md
-git commit -m 'docs(rill-lang): a module owns its symbol tables'
+git commit -m 'docs(rill-lang): a module is a stack frame that owns its tables'
 ```
