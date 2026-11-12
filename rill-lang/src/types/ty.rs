@@ -1386,7 +1386,9 @@ pub struct TypeEnv {
     /// The module currently being registered. Advanced by
     /// [`TypeEnv::begin_module`], which the registration paths call once per
     /// module so a binding records where it came from.
-    pub current_module: ModuleId,
+    /// The id the NEXT `begin_named_module` hands out. An allocator, never a
+    /// statement about which module is being compiled: a module is a parameter.
+    next_module: ModuleId,
     /// Every module this environment knows, by id: `id → name`.
     ///
     /// A MODULE is the unit of declaration and of shadowing, and the PRELUDE
@@ -2908,9 +2910,6 @@ fn import_module(
     allow_hash_names: bool,
     exports: Option<&[&str]>,
 ) -> Vec<crate::ast::Decl> {
-    // THE FRAME. Every registration below belongs to `module`, which the
-    // recursion decided before this module's text was read.
-    env.current_module = module;
     let toks = crate::lexer::tokenize_with(src, allow_hash_names);
     debug_assert!(toks.is_ok(), "prelude must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
@@ -2982,7 +2981,7 @@ fn import_module(
                     arity: tyvars.len(),
                 }
             };
-            if let Err(e) = env.bind(name, type_kind) {
+            if let Err(e) = env.bind(name, module, type_kind) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
             }
             // Every CONSTRUCTOR is a name of its own, and its binding carries
@@ -3000,6 +2999,7 @@ fn import_module(
                 let own = DataInfo::Data(vec![built[i].clone()]);
                 if let Err(e) = env.bind(
                     &c.name,
+                    module,
                     NameKind::Sum {
                         data: own,
                         arity: tyvars.len(),
@@ -3068,7 +3068,7 @@ fn import_module(
     // The compiler-owned prelude is a MODULE like any other: registering it as
     // one is what lets a later module collide with it and be reported as
     // ambiguous at the use, instead of silently replacing it.
-    if let Err(e) = env.register_decls(&decls) {
+    if let Err(e) = env.register_decls_into(module, &decls) {
         panic!("compiler-owned prelude declares a name twice: {e}");
     }
     if let Err(e) = env.validate_type_names(&decls).and_then(|()| {
@@ -4247,7 +4247,24 @@ impl TypeEnv {
     /// env. Extracted from inference phase 1 so the category prelude (parsed in
     /// [`Self::with_builtins`]) and user declarations share one registration
     /// path.
-    pub fn register_decls(&mut self, decls: &[Decl]) -> Result<(), CompileError> {
+    /// Register `decls` into a FRESH module, returning its id.
+    ///
+    /// The convenience for a caller that has no frame of its own (a test, a
+    /// one-off probe): it allocates one and hands it back, so the caller can
+    /// resolve against it. Production paths pass their frame to
+    /// [`Self::register_decls_into`].
+    pub fn register_decls(&mut self, decls: &[Decl]) -> Result<ModuleId, CompileError> {
+        let module = self.begin_named_module("<registered>");
+        self.register_decls_into(module, decls)?;
+        Ok(module)
+    }
+
+    /// Register `decls` into the module `module`.
+    pub fn register_decls_into(
+        &mut self,
+        module: ModuleId,
+        decls: &[Decl],
+    ) -> Result<(), CompileError> {
         // A user definition SHADOWS a compiler-owned one of the same name, and
         // the shadowing must reach THIS registry, not only the decl list. A
         // Prelude constrained definition (`gcd :: Integral a => …`) leaves its
@@ -4266,7 +4283,7 @@ impl TypeEnv {
         for decl in decls {
             match decl {
                 Decl::TypeAlias { name, target, .. } => {
-                    self.bind(name, NameKind::Alias(target.clone()))?;
+                    self.bind(name, module, NameKind::Alias(target.clone()))?;
                     self.type_aliases.insert(name.clone(), target.clone());
                 }
                 Decl::Newtype {
@@ -4283,7 +4300,7 @@ impl TypeEnv {
                         target: target.clone(),
                         field: field.clone(),
                     };
-                    self.bind(name, NameKind::Newtype(info.clone()))?;
+                    self.bind(name, module, NameKind::Newtype(info.clone()))?;
                     self.newtypes.insert(name.clone(), info);
                     // The constructor is a name in its own right, so record the
                     // reverse lookup every constructor resolver needs.
@@ -4327,7 +4344,7 @@ impl TypeEnv {
                             })
                             .collect(),
                     };
-                    self.bind(name, NameKind::Class(info.clone()))?;
+                    self.bind(name, module, NameKind::Class(info.clone()))?;
                     self.typeclasses.insert(name.clone(), info);
                 }
                 Decl::Instance {
@@ -4449,7 +4466,11 @@ impl TypeEnv {
     /// therefore type the Prelude fragment between its `register_decls` call and
     /// the `register_data_decls` call for user declarations — see
     /// [`crate::types::infer::infer_program_with_entry`].
-    pub(crate) fn register_data_decls(&mut self, decls: &[Decl]) -> Result<(), CompileError> {
+    pub(crate) fn register_data_decls(
+        &mut self,
+        module: ModuleId,
+        decls: &[Decl],
+    ) -> Result<(), CompileError> {
         for decl in decls {
             match decl {
                 Decl::Data {
@@ -4491,7 +4512,7 @@ impl TypeEnv {
                             arity: tyvars.len(),
                         }
                     };
-                    self.bind(name, kind)?;
+                    self.bind(name, module, kind)?;
                     // Every CONSTRUCTOR is a name of its own: `data R = Mk { … }`
                     // makes `Mk` usable in expressions and patterns, and two
                     // declarations using one constructor name collide
@@ -4511,7 +4532,7 @@ impl TypeEnv {
                                 arity: tyvars.len(),
                             }
                         };
-                        self.bind(&c.name, k)?;
+                        self.bind(&c.name, module, k)?;
                     }
                     self.data_types
                         .insert(name.clone(), DataInfo::Data(ctors_ty));
@@ -4526,6 +4547,7 @@ impl TypeEnv {
                     // projecting, updating, and matching one.
                     self.bind(
                         name,
+                        module,
                         NameKind::Abstract {
                             arity: tyvars.len(),
                         },
@@ -5123,19 +5145,21 @@ impl TypeEnv {
     /// user module go through this same call, which is what makes "the Prelude
     /// is just another module" mechanical rather than a convention.
     pub fn begin_named_module(&mut self, name: &str) -> ModuleId {
-        self.current_module = self.current_module.wrapping_add(1);
-        self.module_names
-            .insert(self.current_module, name.to_string());
+        // An ID ALLOCATOR, not a "current module": the id it returns is the
+        // caller's to hold in its own frame. Nothing here says which module is
+        // being compiled — that is always a parameter.
+        self.next_module = self.next_module.wrapping_add(1);
+        let id = self.next_module;
+        self.module_names.insert(id, name.to_string());
         self.modules.insert(
-            self.current_module,
+            id,
             ModuleInfo {
                 name: name.to_string(),
                 imports: Vec::new(),
             },
         );
-        self.symbols
-            .insert(self.current_module, ModuleSymbols::default());
-        self.current_module
+        self.symbols.insert(id, ModuleSymbols::default());
+        id
     }
 
     /// Begin a module and record the imports the CALLER decided it has.
@@ -5148,7 +5172,7 @@ impl TypeEnv {
     pub fn begin_module_with_imports(&mut self, name: &str, dependencies: &[ModuleId]) -> ModuleId {
         let id = self.begin_named_module(name);
         for d in dependencies {
-            self.add_import(*d);
+            self.add_import(id, *d);
         }
         id
     }
@@ -5226,11 +5250,10 @@ impl TypeEnv {
     ///
     /// Idempotent: an import listed twice is still one route. The import list is
     /// what [`Self::resolve`] walks, so a repeat would only cost a lookup.
-    pub fn add_import(&mut self, module: ModuleId) {
-        let cur = self.current_module;
-        if let Some(info) = self.modules.get_mut(&cur) {
-            if !info.imports.contains(&module) {
-                info.imports.push(module);
+    pub fn add_import(&mut self, module: ModuleId, imported: ModuleId) {
+        if let Some(info) = self.modules.get_mut(&module) {
+            if !info.imports.contains(&imported) {
+                info.imports.push(imported);
             }
         }
     }
@@ -5323,9 +5346,14 @@ impl TypeEnv {
     /// of 'P'` when one module declares a name twice, and accepts the
     /// declaration when two DIFFERENT modules each declare it (reporting the
     /// ambiguity only at the use). Both facts read off this one comparison.
-    pub fn bind(&mut self, name: &str, kind: NameKind) -> Result<(), CompileError> {
+    pub fn bind(
+        &mut self,
+        name: &str,
+        module: ModuleId,
+        kind: NameKind,
+    ) -> Result<(), CompileError> {
+        // The module is the FRAME the caller is compiling, never ambient state.
         let space = kind.space();
-        let module = self.current_module;
         let entries = self.bindings.entry(name.to_string()).or_default();
         if entries
             .iter()
@@ -8118,9 +8146,9 @@ mod resolution_tests {
     fn two_declarations_of_one_name_in_one_module_is_still_an_error() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         env.begin_named_module("Test");
-        env.bind("X", NameKind::Abstract { arity: 0 })
+        env.bind("X", 1, NameKind::Abstract { arity: 0 })
             .expect("the first declaration is fine");
-        let err = env.bind("X", NameKind::Abstract { arity: 0 });
+        let err = env.bind("X", 1, NameKind::Abstract { arity: 0 });
         assert!(
             err.is_err(),
             "Haskell 2010 §4.4.1: one declaration list declares a name once"
@@ -8133,6 +8161,7 @@ mod resolution_tests {
         let m = env.begin_named_module("Test");
         env.bind(
             "Pair",
+            m,
             NameKind::Record {
                 data: DataInfo::Data(vec![]),
                 arity: 0,
@@ -8158,10 +8187,10 @@ mod resolution_tests {
         // `Ratio` would be a DISTINCT second entity (the real prelude declares
         // it) and the use would legitimately be ambiguous.
         let lib = env.begin_named_module("Lib");
-        env.bind("OnlyHere", NameKind::Abstract { arity: 1 })
+        env.bind("OnlyHere", lib, NameKind::Abstract { arity: 1 })
             .expect("bind Lib's OnlyHere");
         let main = env.begin_named_module("Main");
-        env.add_import(lib);
+        env.add_import(main, lib);
         assert!(
             matches!(
                 env.resolve("OnlyHere", NameSpace::Type, main),
@@ -8175,14 +8204,14 @@ mod resolution_tests {
     fn two_distinct_declarations_are_ambiguous() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let a = env.begin_named_module("A");
-        env.bind("X", NameKind::Abstract { arity: 0 })
+        env.bind("X", a, NameKind::Abstract { arity: 0 })
             .expect("bind A.X");
         let b = env.begin_named_module("B");
-        env.bind("X", NameKind::Abstract { arity: 0 })
+        env.bind("X", b, NameKind::Abstract { arity: 0 })
             .expect("bind B.X");
         let m = env.begin_named_module("Main");
-        env.add_import(a);
-        env.add_import(b);
+        env.add_import(m, a);
+        env.add_import(m, b);
         assert!(
             matches!(
                 env.resolve("X", NameSpace::Type, m),
@@ -8196,7 +8225,7 @@ mod resolution_tests {
     fn a_declaration_of_a_capability_name_is_not_ambiguous() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let m = env.begin_named_module("Main");
-        env.bind("Maybe", NameKind::Abstract { arity: 1 })
+        env.bind("Maybe", m, NameKind::Abstract { arity: 1 })
             .expect("shadow the seeded Maybe");
         assert!(
             matches!(
@@ -8218,22 +8247,23 @@ mod arity_tests {
         env.begin_named_module("Test");
         env.bind(
             "Box",
+            1,
             NameKind::Record {
                 data: DataInfo::Data(vec![]),
                 arity: 1,
             },
         )
         .expect("bind");
-        assert_eq!(env.arity_of("Box", env.current_module), Some(1));
+        assert_eq!(env.arity_of("Box", 1), Some(1));
     }
 
     #[test]
     fn an_opaque_declaration_carries_its_arity() {
         let mut env = TypeEnv::with_builtins();
         env.begin_named_module("Test");
-        env.bind("Cell", NameKind::Abstract { arity: 2 })
+        env.bind("Cell", 1, NameKind::Abstract { arity: 2 })
             .expect("bind");
-        assert_eq!(env.arity_of("Cell", env.current_module), Some(2));
+        assert_eq!(env.arity_of("Cell", 1), Some(2));
     }
 }
 
@@ -8287,9 +8317,11 @@ mod module_symbols_tests {
     fn each_module_keeps_its_own_declarations() {
         let mut env = TypeEnv::with_builtins();
         let a = env.begin_named_module("A");
-        env.bind("X", NameKind::Abstract { arity: 0 }).expect("A.X");
+        env.bind("X", a, NameKind::Abstract { arity: 0 })
+            .expect("A.X");
         let b = env.begin_named_module("B");
-        env.bind("X", NameKind::Abstract { arity: 1 }).expect("B.X");
+        env.bind("X", b, NameKind::Abstract { arity: 1 })
+            .expect("B.X");
         assert!(
             env.declared_in(a, "X").is_some(),
             "module A declares X and must keep its own entry"
@@ -8311,9 +8343,10 @@ mod ownership_resolution_tests {
     fn one_entity_behind_two_routes_is_one_answer() {
         let mut env = TypeEnv::with_builtins();
         let d = env.begin_named_module("D");
-        env.bind("d", NameKind::Abstract { arity: 0 }).expect("D.d");
+        env.bind("d", d, NameKind::Abstract { arity: 0 })
+            .expect("D.d");
         let m = env.begin_named_module("M");
-        env.add_import(d);
+        env.add_import(m, d);
         assert!(
             matches!(
                 env.resolve("d", NameSpace::Type, m),
@@ -8327,12 +8360,14 @@ mod ownership_resolution_tests {
     fn two_distinct_entities_are_ambiguous() {
         let mut env = TypeEnv::with_builtins();
         let b = env.begin_named_module("B");
-        env.bind("x", NameKind::Abstract { arity: 0 }).expect("B.x");
+        env.bind("x", b, NameKind::Abstract { arity: 0 })
+            .expect("B.x");
         let c = env.begin_named_module("C");
-        env.bind("x", NameKind::Abstract { arity: 0 }).expect("C.x");
+        env.bind("x", c, NameKind::Abstract { arity: 0 })
+            .expect("C.x");
         let a = env.begin_named_module("A");
-        env.add_import(b);
-        env.add_import(c);
+        env.add_import(a, b);
+        env.add_import(a, c);
         assert!(
             matches!(
                 env.resolve("x", NameSpace::Type, a),
@@ -8348,6 +8383,7 @@ mod ownership_resolution_tests {
         let m = env.begin_named_module("M");
         env.bind(
             "Pair",
+            m,
             NameKind::Record {
                 data: DataInfo::Data(vec![]),
                 arity: 2,
@@ -8367,10 +8403,10 @@ mod ownership_resolution_tests {
     fn two_declarations_of_one_name_in_one_module_is_an_error() {
         let mut env = TypeEnv::with_builtins();
         env.begin_named_module("T");
-        env.bind("Y", NameKind::Abstract { arity: 0 })
+        env.bind("Y", 1, NameKind::Abstract { arity: 0 })
             .expect("the first declaration is fine");
         assert!(
-            env.bind("Y", NameKind::Abstract { arity: 0 }).is_err(),
+            env.bind("Y", 1, NameKind::Abstract { arity: 0 }).is_err(),
             "§4.4.1: one declaration list declares a name once"
         );
     }

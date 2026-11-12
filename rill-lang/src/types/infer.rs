@@ -4002,8 +4002,8 @@ pub fn infer_program_with_entry(
     // module (the prelude included) reports WHICH two modules collided. It is
     // deliberately given a REAL name: an anonymous id keeps the resolver
     // working but makes every ambiguity diagnostic name a number.
-    env.begin_named_module("Main");
-    env.register_decls(&user_decls)?;
+    let main_module = env.begin_named_module("Main");
+    env.register_decls_into(main_module, &user_decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the
     // ambiguity when the name is used (rule 2).
@@ -4014,7 +4014,7 @@ pub fn infer_program_with_entry(
     // field types resolve through the alias/newtype registry, and the Prelude was
     // typed between the two phases so a user `data` cannot shadow a builtin
     // record its bodies use (see `TypeEnv::register_data_decls`).
-    env.register_data_decls(&program.decls)?;
+    env.register_data_decls(main_module, &program.decls)?;
 
     // Reject recursive data types / newtypes: v1 guarantees acyclic value
     // graphs at compile time (the `strict` contract), keeping the arena
