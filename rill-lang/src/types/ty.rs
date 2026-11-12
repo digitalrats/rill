@@ -2940,24 +2940,41 @@ fn import_module(
                 })
                 .collect();
             let info = DataInfo::Data(ctors_ty);
-            if let Err(e) = env.bind(
-                name,
+            // A RECORD only when the declaration has ONE record constructor —
+            // the same rule `register_data_decls` applies. Hardcoding `Record`
+            // made `data Bool = False | True` a record, so every boolean match
+            // reported "`False` is a sum type; use one of its constructors".
+            let type_kind = if ctors.len() == 1 && ctors[0].is_record {
                 NameKind::Record {
                     data: info.clone(),
                     arity: tyvars.len(),
-                },
-            ) {
+                }
+            } else {
+                NameKind::Sum {
+                    data: info.clone(),
+                    arity: tyvars.len(),
+                }
+            };
+            if let Err(e) = env.bind(name, type_kind) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
             }
-            // Every CONSTRUCTOR is a name of its own (`data R = Mk { … }`).
-            for c in ctors {
+            // Every CONSTRUCTOR is a name of its own, and its binding carries
+            // THAT constructor ALONE: a value-position reference requires
+            // `ctors.len() == 1 && ctors[0].name == name`. Sharing the whole
+            // shape made `main = False` report "`False` is a sum type".
+            let built = match &info {
+                DataInfo::Data(v) => v.clone(),
+                _ => Vec::new(),
+            };
+            for (i, c) in ctors.iter().enumerate() {
                 if c.name == *name {
                     continue;
                 }
+                let own = DataInfo::Data(vec![built[i].clone()]);
                 if let Err(e) = env.bind(
                     &c.name,
-                    NameKind::Record {
-                        data: info.clone(),
+                    NameKind::Sum {
+                        data: own,
                         arity: tyvars.len(),
                     },
                 ) {
@@ -8049,5 +8066,47 @@ mod arity_tests {
         env.bind("Cell", NameKind::Abstract { arity: 2 })
             .expect("bind");
         assert_eq!(env.arity_of("Cell", env.current_module), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod seeding_shape_tests {
+    use super::*;
+
+    #[test]
+    fn a_two_constructor_declaration_is_a_sum_not_a_record() {
+        let env = TypeEnv::with_builtins();
+        // The SHAPE is what this task pins. WHICH module `Bool` lands in is the
+        // attribution defect Task 5 fixes (measured: it is module 1,
+        // `primitives`, because registration ran before `begin_named_module`).
+        let kind = env
+            .bindings
+            .get("Bool")
+            .and_then(|bs| bs.first())
+            .map(|b| &b.kind)
+            .expect("Bool is declared");
+        assert!(
+            matches!(kind, NameKind::Sum { .. }),
+            "`data Bool = False | True` has two constructors, so it is a Sum; got {kind:?}"
+        );
+    }
+
+    #[test]
+    fn a_constructor_binding_carries_only_itself() {
+        let env = TypeEnv::with_builtins();
+        let binding = env
+            .bindings
+            .get("False")
+            .and_then(|bs| bs.first())
+            .expect("False is bound");
+        let data = match &binding.kind {
+            NameKind::Sum { data, .. } | NameKind::Record { data, .. } => data,
+            other => panic!("expected a shape, got {other:?}"),
+        };
+        assert_eq!(
+            data.constructors().len(),
+            1,
+            "a constructor's own binding must not carry its siblings"
+        );
     }
 }
