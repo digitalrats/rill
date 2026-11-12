@@ -5149,27 +5149,26 @@ impl TypeEnv {
     /// * A capability is not an entity at all, so a declaration of its name
     ///   shadows it rather than colliding.
     pub fn resolve(&self, name: &str, space: NameSpace, from: ModuleId) -> Resolution<'_> {
-        let Some(entries) = self.bindings.get(name) else {
-            return match self.capabilities.get(name) {
-                Some(c) => Resolution::Capability(c),
-                None => Resolution::Unknown,
-            };
-        };
-        let visible = |m: ModuleId| m == from || self.imports_of(from).contains(&m);
-        // Entity identity is `(module, name)`; the dedup below is that identity,
-        // never the declaration's TEXT.
+        // Haskell 2010 §5.5.2, read straight off the OWNERSHIP structure: the
+        // routes are the module itself and its imports, and a route contributes
+        // whatever THAT module declares. Because a declaration lives in exactly
+        // one module's table, deduplication by module is the Report's "the same
+        // entity is brought into scope by two routes" case, and two entries are
+        // two DISTINCT entities.
         let mut routes: Vec<&NameBinding> = Vec::new();
-        for b in entries
-            .iter()
-            .filter(|b| b.space == space && visible(b.module))
-        {
-            if !routes.iter().any(|r| r.module == b.module) {
-                routes.push(b);
+        for m in std::iter::once(from).chain(self.imports_of(from).iter().copied()) {
+            let Some(one) = self.declared_in(m, name) else {
+                continue;
+            };
+            if one.space == space {
+                routes.push(one);
             }
         }
         match routes.len() {
             1 => Resolution::Declared(routes[0]),
             0 => match self.capabilities.get(name) {
+                // A capability is not an entity: it has no module, so it can
+                // never be ambiguous with a declaration.
                 Some(c) => Resolution::Capability(c),
                 None => Resolution::Unknown,
             },
@@ -8172,6 +8171,79 @@ mod module_symbols_tests {
             env.declared_in(a, "X").map(|x| x.module),
             Some(a),
             "A's entry must belong to A, not to the last module that bound X"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ownership_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn one_entity_behind_two_routes_is_one_answer() {
+        let mut env = TypeEnv::with_builtins();
+        let d = env.begin_named_module("D");
+        env.bind("d", NameKind::Abstract { arity: 0 }).expect("D.d");
+        let m = env.begin_named_module("M");
+        env.add_import(d);
+        assert!(
+            matches!(
+                env.resolve("d", NameSpace::Type, m),
+                Resolution::Declared(_)
+            ),
+            "Haskell 2010 §5.5.2: the same entity by two routes is ONE entity"
+        );
+    }
+
+    #[test]
+    fn two_distinct_entities_are_ambiguous() {
+        let mut env = TypeEnv::with_builtins();
+        let b = env.begin_named_module("B");
+        env.bind("x", NameKind::Abstract { arity: 0 }).expect("B.x");
+        let c = env.begin_named_module("C");
+        env.bind("x", NameKind::Abstract { arity: 0 }).expect("C.x");
+        let a = env.begin_named_module("A");
+        env.add_import(b);
+        env.add_import(c);
+        assert!(
+            matches!(
+                env.resolve("x", NameSpace::Type, a),
+                Resolution::Ambiguous(_)
+            ),
+            "two distinct entities are ambiguous at the use"
+        );
+    }
+
+    #[test]
+    fn a_module_shadowing_a_capability_is_not_ambiguous() {
+        let mut env = TypeEnv::with_builtins();
+        let m = env.begin_named_module("M");
+        env.bind(
+            "Pair",
+            NameKind::Record {
+                data: DataInfo::Data(vec![]),
+                arity: 2,
+            },
+        )
+        .expect("M.Pair");
+        assert!(
+            matches!(
+                env.resolve("Pair", NameSpace::Type, m),
+                Resolution::Declared(_)
+            ),
+            "a capability is not an entity, so a declaration shadows it"
+        );
+    }
+
+    #[test]
+    fn two_declarations_of_one_name_in_one_module_is_an_error() {
+        let mut env = TypeEnv::with_builtins();
+        env.begin_named_module("T");
+        env.bind("Y", NameKind::Abstract { arity: 0 })
+            .expect("the first declaration is fine");
+        assert!(
+            env.bind("Y", NameKind::Abstract { arity: 0 }).is_err(),
+            "§4.4.1: one declaration list declares a name once"
         );
     }
 }
