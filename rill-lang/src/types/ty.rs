@@ -584,6 +584,24 @@ pub enum Capability {
     },
 }
 
+/// Every symbol ONE module declares — the OWNERSHIP table.
+///
+/// This is the structure the design turns on. A name written here belongs to
+/// exactly one module, so no other module can erase it: there is no shared slot
+/// to overwrite. Resolution reads `symbols[m]` for the module it is asking
+/// about (Haskell 2010 §5.5.2), never one global map with an owner annotation.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleSymbols {
+    /// This module's OWN declarations, by name.
+    pub declared: HashMap<String, NameBinding>,
+    /// Instance entries this module declares: class → type → info.
+    ///
+    /// Kept per module for PROVENANCE — so a user instance does not destroy a
+    /// Prelude one — never for selection: instance selection is global in
+    /// Haskell 2010, not name resolution.
+    pub instances: HashMap<String, HashMap<String, InstanceInfo>>,
+}
+
 /// One module's identity and the modules it imports.
 ///
 /// `imports` is INFRASTRUCTURE, not syntax: rill has no `import` keyword yet, so
@@ -1383,6 +1401,11 @@ pub struct TypeEnv {
     /// resolver treats an entry differently for being the prelude: that is the
     /// whole point.
     pub module_names: std::collections::HashMap<ModuleId, String>,
+    /// One entry per module: THE OWNERSHIP of declarations.
+    ///
+    /// Written in parallel with `bindings` until every reader has moved over;
+    /// after that the flat tables are deleted and this is the only store.
+    pub symbols: std::collections::HashMap<ModuleId, ModuleSymbols>,
     /// Every module's identity and imports, by id.
     ///
     /// The registry resolution reads (`TypeEnv::resolve`). `module_names` stays
@@ -5095,6 +5118,8 @@ impl TypeEnv {
                 imports: Vec::new(),
             },
         );
+        self.symbols
+            .insert(self.current_module, ModuleSymbols::default());
         self.current_module
     }
 
@@ -5188,12 +5213,28 @@ impl TypeEnv {
                 span: Span::new(0, 0),
             });
         }
-        entries.push(NameBinding {
+        let binding = NameBinding {
             module,
             space,
             kind,
-        });
+        };
+        // The OWNER copy: this module's own table. Written in parallel while the
+        // flat tables still serve readers.
+        self.symbols
+            .entry(module)
+            .or_default()
+            .declared
+            .insert(name.to_string(), binding.clone());
+        entries.push(binding);
         Ok(())
+    }
+
+    /// The declaration `name` that `module` ITSELF declares, if any.
+    ///
+    /// This is a single-module lookup: it never follows imports. Resolution
+    /// (`resolve`) is what walks the routes.
+    pub fn declared_in(&self, module: ModuleId, name: &str) -> Option<&NameBinding> {
+        self.symbols.get(&module)?.declared.get(name)
     }
 
     /// The declared DATA shape `name` denotes when read from `from`.
@@ -8107,6 +8148,30 @@ mod seeding_shape_tests {
             data.constructors().len(),
             1,
             "a constructor's own binding must not carry its siblings"
+        );
+    }
+}
+
+#[cfg(test)]
+mod module_symbols_tests {
+    use super::*;
+
+    #[test]
+    fn each_module_keeps_its_own_declarations() {
+        let mut env = TypeEnv::with_builtins();
+        let a = env.begin_named_module("A");
+        env.bind("X", NameKind::Abstract { arity: 0 }).expect("A.X");
+        let b = env.begin_named_module("B");
+        env.bind("X", NameKind::Abstract { arity: 1 }).expect("B.X");
+        assert!(
+            env.declared_in(a, "X").is_some(),
+            "module A declares X and must keep its own entry"
+        );
+        assert!(env.declared_in(b, "X").is_some());
+        assert_eq!(
+            env.declared_in(a, "X").map(|x| x.module),
+            Some(a),
+            "A's entry must belong to A, not to the last module that bound X"
         );
     }
 }
