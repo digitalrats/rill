@@ -833,6 +833,17 @@ fn alloc_copy<T: Transcendental, const BUF: usize>(
 }
 
 /// Share `r` into a new owner (RC++). `None` on arena error — never `Some(0)`.
+///
+/// The three arena errors mean different things and must not share one message:
+///
+/// - `CapacityExceeded` is a real resource limit (the build-time bound was too
+///   small) — the program asked for more slots than were provisioned.
+/// - `DanglingRef` is a LOWERING/RUNTIME bug: a reference was used after the
+///   slot was freed. No capacity would fix it, and reporting it as "exhausted"
+///   sends the search in exactly the wrong direction (measured: a `DanglingRef`
+///   from `ValueCallLazy` read as "arena ref copy exhausted" while the arena's
+///   peak live count was 3 out of 1256 slots).
+/// - `RcOverflow` is a reference count past `u32::MAX` — a leaked count.
 fn copy_owned<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -840,8 +851,21 @@ fn copy_owned<T: Transcendental, const BUF: usize>(
 ) -> Option<ArenaRef> {
     match world.arena.copy(r) {
         Ok(c) => Some(c),
-        Err(_) => {
-            latch_exhaustion(ir, world, "arena ref copy");
+        Err(e) => {
+            use rill_core::memory::arena::ArenaError;
+            match e {
+                ArenaError::CapacityExceeded => latch_exhaustion(ir, world, "arena ref copy"),
+                ArenaError::DanglingRef => latch_fault(
+                    ir,
+                    world,
+                    &format!("copy of a DANGLING arena ref {r:?} (freed slot; lowering bug)"),
+                ),
+                ArenaError::RcOverflow => latch_fault(
+                    ir,
+                    world,
+                    &format!("arena ref {r:?} has an overflowing refcount"),
+                ),
+            }
             None
         }
     }
