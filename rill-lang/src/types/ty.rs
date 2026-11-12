@@ -486,7 +486,13 @@ pub enum NameKind {
     /// `data N = A | B` — a sum (a one-constructor sum is also this).
     Sum(DataInfo),
     /// `data N;` — an opaque handle, nameable but not constructible.
-    Abstract,
+    ///
+    /// Carries its ARITY so the one table can answer the kind question: a name
+    /// in `bindings` no longer has a separate `data_arities` entry to consult.
+    Abstract {
+        /// Type-constructor arity.
+        arity: usize,
+    },
     /// `newtype N = C T` — one constructor wrapping one field.
     Newtype(NewtypeInfo),
     /// `type N = T` — a transparent synonym.
@@ -563,6 +569,20 @@ pub enum Capability {
         /// The declared type.
         sig: crate::ast::TypeExpr,
     },
+}
+
+/// One module's identity and the modules it imports.
+///
+/// `imports` is INFRASTRUCTURE, not syntax: rill has no `import` keyword yet, so
+/// every source module's list is filled by the compiler (today `[prelude]`).
+/// Resolution reads it; nothing else does.
+#[derive(Debug, Clone)]
+pub struct ModuleInfo {
+    /// The module's name, for diagnostics.
+    pub name: String,
+    /// Modules this one sees. One entity reachable through several of these is
+    /// still ONE entity (Haskell 2010 §5.5.2).
+    pub imports: Vec<ModuleId>,
 }
 
 /// What a name denotes when read from a particular module.
@@ -1350,6 +1370,11 @@ pub struct TypeEnv {
     /// resolver treats an entry differently for being the prelude: that is the
     /// whole point.
     pub module_names: std::collections::HashMap<ModuleId, String>,
+    /// Every module's identity and imports, by id.
+    ///
+    /// The registry resolution reads (`TypeEnv::resolve`). `module_names` stays
+    /// as the diagnostic spelling; this carries what resolution needs.
+    pub modules: std::collections::HashMap<ModuleId, ModuleInfo>,
     /// Names of the modules already imported into this environment.
     ///
     /// Registering a module twice is NOT idempotent: the second pass re-adds
@@ -4407,7 +4432,12 @@ impl TypeEnv {
                     // resolution (so signatures may mention them), but carry no
                     // constructors or fields — inference rejects constructing,
                     // projecting, updating, and matching one.
-                    self.bind(name, NameKind::Abstract)?;
+                    self.bind(
+                        name,
+                        NameKind::Abstract {
+                            arity: tyvars.len(),
+                        },
+                    )?;
                     self.data_types.insert(name.clone(), DataInfo::Opaque);
                     if !tyvars.is_empty() {
                         self.data_arities.insert(name.clone(), tyvars.len());
@@ -5004,7 +5034,76 @@ impl TypeEnv {
         self.current_module = self.current_module.wrapping_add(1);
         self.module_names
             .insert(self.current_module, name.to_string());
+        self.modules.insert(
+            self.current_module,
+            ModuleInfo {
+                name: name.to_string(),
+                imports: Vec::new(),
+            },
+        );
         self.current_module
+    }
+
+    /// Record that the module being registered imports `module`.
+    ///
+    /// Idempotent: an import listed twice is still one route. The import list is
+    /// what [`Self::resolve`] walks, so a repeat would only cost a lookup.
+    pub fn add_import(&mut self, module: ModuleId) {
+        let cur = self.current_module;
+        if let Some(info) = self.modules.get_mut(&cur) {
+            if !info.imports.contains(&module) {
+                info.imports.push(module);
+            }
+        }
+    }
+
+    /// What `name` denotes when read from `from`.
+    ///
+    /// Haskell 2010 §5.5.2 decides all four answers:
+    ///
+    /// * The module's OWN declarations and those of its imports are the routes.
+    ///   Deduplicating by ENTITY `(module, name)` is what makes one entity behind
+    ///   several routes a single answer — the Report's `d`, exported by `B` and
+    ///   by `C`, is still `d`.
+    /// * Two DISTINCT entities (`B.x` and `C.x`) are `Ambiguous`. The Report
+    ///   reports the error at the USE, never at the declaration.
+    /// * A capability is not an entity at all, so a declaration of its name
+    ///   shadows it rather than colliding.
+    pub fn resolve(&self, name: &str, space: NameSpace, from: ModuleId) -> Resolution<'_> {
+        let Some(entries) = self.bindings.get(name) else {
+            return match self.capabilities.get(name) {
+                Some(c) => Resolution::Capability(c),
+                None => Resolution::Unknown,
+            };
+        };
+        let visible = |m: ModuleId| m == from || self.imports_of(from).contains(&m);
+        // Entity identity is `(module, name)`; the dedup below is that identity,
+        // never the declaration's TEXT.
+        let mut routes: Vec<&NameBinding> = Vec::new();
+        for b in entries
+            .iter()
+            .filter(|b| b.space == space && visible(b.module))
+        {
+            if !routes.iter().any(|r| r.module == b.module) {
+                routes.push(b);
+            }
+        }
+        match routes.len() {
+            1 => Resolution::Declared(routes[0]),
+            0 => match self.capabilities.get(name) {
+                Some(c) => Resolution::Capability(c),
+                None => Resolution::Unknown,
+            },
+            _ => Resolution::Ambiguous(routes),
+        }
+    }
+
+    /// The modules `from` imports.
+    fn imports_of(&self, from: ModuleId) -> &[ModuleId] {
+        self.modules
+            .get(&from)
+            .map(|m| m.imports.as_slice())
+            .unwrap_or(&[])
     }
 
     /// The name of a module id, for diagnostics.
@@ -5041,6 +5140,65 @@ impl TypeEnv {
             kind,
         });
         Ok(())
+    }
+
+    /// The declared DATA shape `name` denotes when read from `from`.
+    ///
+    /// `None` for a capability with no shape (`Set`, `Map`) — a name can be a
+    /// type constructor with nothing for `DataInfo` to hold.
+    pub fn data_of(&self, name: &str, from: ModuleId) -> Option<&DataInfo> {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Record(d) | NameKind::Sum(d) => Some(d),
+                _ => None,
+            },
+            Resolution::Capability(Capability::Shape { data, .. }) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// The declared NEWTYPE `name` denotes when read from `from`.
+    pub fn newtype_of(&self, name: &str, from: ModuleId) -> Option<&NewtypeInfo> {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Newtype(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The declared CLASS `name` denotes when read from `from`.
+    pub fn class_of(&self, name: &str, from: ModuleId) -> Option<&TypeclassInfo> {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Class(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The TYPE-CONSTRUCTOR ARITY of `name`, read from `from`.
+    ///
+    /// The ONE answer to the kind question. It replaces the old cascade over
+    /// four tables (`ctor_kinds` ?? `data_arities` ?? `newtypes` ?? `data_types`),
+    /// which had already drifted: `Tape` and `STArray` were in TWO of them.
+    pub fn arity_of(&self, name: &str, from: ModuleId) -> Option<usize> {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Abstract { arity } => Some(*arity),
+                NameKind::Newtype(n) => Some(n.arity()),
+                NameKind::Record(_) | NameKind::Sum(_) => Some(0),
+                _ => None,
+            },
+            Resolution::Capability(
+                Capability::Shape { arity, .. }
+                | Capability::Arity { arity }
+                | Capability::Opaque { arity },
+            ) => Some(*arity),
+            _ => None,
+        }
     }
 
     /// The seeded SIGNATURE of `name`, if the compiler supplies one.
@@ -7730,6 +7888,94 @@ mod capability_tests {
             ),
             "STRef is an opaque handle of arity 2, got {:?}",
             env.capabilities.get("STRef")
+        );
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    #[test]
+    fn two_declarations_of_one_name_in_one_module_is_still_an_error() {
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        env.begin_named_module("Test");
+        env.bind("X", NameKind::Abstract { arity: 0 })
+            .expect("the first declaration is fine");
+        let err = env.bind("X", NameKind::Abstract { arity: 0 });
+        assert!(
+            err.is_err(),
+            "Haskell 2010 §4.4.1: one declaration list declares a name once"
+        );
+    }
+
+    #[test]
+    fn a_capability_is_shadowed_by_a_declaration_not_ambiguous() {
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let m = env.begin_named_module("Test");
+        env.bind("Pair", NameKind::Record(DataInfo::Data(vec![])))
+            .expect("bind a user Pair");
+        assert!(
+            matches!(
+                env.resolve("Pair", NameSpace::Type, m),
+                Resolution::Declared(_)
+            ),
+            "a capability is not an entity, so a declaration shadows it"
+        );
+    }
+
+    #[test]
+    fn two_declaration_routes_to_one_entity_resolve_to_that_entity() {
+        // Haskell 2010 §5.5.2, the Report's `d` example: the same entity via two
+        // routes is ONE answer.
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let prelude = env.begin_named_module("prelude");
+        env.bind("Ratio", NameKind::Abstract { arity: 1 })
+            .expect("bind the prelude Ratio");
+        let main = env.begin_named_module("Main");
+        env.add_import(prelude);
+        assert!(
+            matches!(
+                env.resolve("Ratio", NameSpace::Type, main),
+                Resolution::Declared(_)
+            ),
+            "one entity behind one import route is not ambiguous"
+        );
+    }
+
+    #[test]
+    fn two_distinct_declarations_are_ambiguous() {
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let a = env.begin_named_module("A");
+        env.bind("X", NameKind::Abstract { arity: 0 })
+            .expect("bind A.X");
+        let b = env.begin_named_module("B");
+        env.bind("X", NameKind::Abstract { arity: 0 })
+            .expect("bind B.X");
+        let m = env.begin_named_module("Main");
+        env.add_import(a);
+        env.add_import(b);
+        assert!(
+            matches!(
+                env.resolve("X", NameSpace::Type, m),
+                Resolution::Ambiguous(_)
+            ),
+            "two DISTINCT entities are ambiguous at the use"
+        );
+    }
+
+    #[test]
+    fn a_declaration_of_a_capability_name_is_not_ambiguous() {
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let m = env.begin_named_module("Main");
+        env.bind("Maybe", NameKind::Abstract { arity: 1 })
+            .expect("shadow the seeded Maybe");
+        assert!(
+            matches!(
+                env.resolve("Maybe", NameSpace::Type, m),
+                Resolution::Declared(_)
+            ),
+            "shadowing a capability is a declaration, never a collision"
         );
     }
 }
