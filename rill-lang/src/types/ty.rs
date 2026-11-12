@@ -522,6 +522,71 @@ pub struct NameBinding {
     pub kind: NameKind,
 }
 
+/// A name the COMPILER seeds, which is not a module declaration.
+///
+/// Haskell 2010 has no builtin types, so the Report has no equivalent tier. rill
+/// needs one because its Prelude is written in the same source language as user
+/// code: `Pair`, `Maybe`, `Set` are compiler-supplied shapes, not declarations
+/// any module wrote.
+///
+/// The distinction is load-bearing for resolution. Measured: EVERY seeded name
+/// has `bindings == []`. A module that declares a capability's name therefore
+/// SHADOWS it — there is no second entity to be ambiguous with. A name the
+/// PRELUDE declares (`Ratio`) is a real declaration, so a user `data Ratio`
+/// stays `Ambiguous` at the use (Haskell 2010 §5.5.2).
+#[derive(Debug, Clone)]
+pub enum Capability {
+    /// A seeded shape with constructors (`Pair`, `Maybe`, `List`, `Either`).
+    Shape {
+        /// Type-constructor arity.
+        arity: usize,
+        /// The constructors and their fields.
+        data: DataInfo,
+    },
+    /// A seeded arity with NO shape (`Set`, `Map`, `Array`, `FixedBuffer`).
+    ///
+    /// These are types to the kind system and carry no constructors, so there is
+    /// nothing for `DataInfo` to hold. Measured: `data_types` has no entry for
+    /// any of them.
+    Arity {
+        /// Type-constructor arity.
+        arity: usize,
+    },
+    /// A seeded OPAQUE handle (`World`, `STRef`, `TVar`, `InputStream`,
+    /// `OutputStream`, `STArray`): nameable, not constructible.
+    Opaque {
+        /// Type-constructor arity.
+        arity: usize,
+    },
+    /// A seeded function signature (`runST`, `smooth`, …).
+    Signature {
+        /// The declared type.
+        sig: crate::ast::TypeExpr,
+    },
+}
+
+/// What a name denotes when read from a particular module.
+///
+/// Haskell 2010 §5.5.2 draws the three non-`Unknown` cases apart:
+///
+/// * ONE entity reachable by many routes is ONE answer (`Declared`) — the
+///   Report's `d`, exported by `B` and by `C` and still a single `d`.
+/// * TWO distinct entities are `Ambiguous` — the Report's `x`. The error is
+///   reported at the USE, never at the declaration.
+/// * A capability is not an entity at all, so a declaration of its name shadows
+///   it (`Declared`, not `Ambiguous`).
+#[derive(Debug, Clone)]
+pub enum Resolution<'a> {
+    /// Exactly one entity: `(module, name)`.
+    Declared(&'a NameBinding),
+    /// Two or more DISTINCT entities declare the name.
+    Ambiguous(Vec<&'a NameBinding>),
+    /// No declaration; a compiler-seeded name.
+    Capability(&'a Capability),
+    /// Nothing denotes it.
+    Unknown,
+}
+
 /// The kind of a type-level name or expression: how many type arguments it
 /// still expects before it is a type (`*`).
 ///
@@ -1358,6 +1423,12 @@ pub struct TypeEnv {
     /// methods (these are ordinary functions, not instance-dispatched): a
     /// `forall`-bound argument makes the callee's application rank-N.
     pub builtin_sigs: HashMap<String, crate::ast::TypeExpr>,
+    /// Names the COMPILER seeds — not module declarations.
+    ///
+    /// Ownerless and globally visible, therefore shadowable: a module declaring
+    /// the same name wins outright, and there is no ambiguity because a
+    /// capability is not an entity. See [`Capability`] and [`Resolution`].
+    pub capabilities: HashMap<String, Capability>,
     /// Ordinary function definitions declared by the prelude (`gcd`,
     /// `fromIntegral`, the array surface, …). Unlike
     /// typeclasses/instances/foreign decls, these are plain `Decl::Eval`s, so
@@ -4028,6 +4099,42 @@ impl TypeEnv {
             panic!("a builtin signature is ill-kinded: {e}");
         }
 
+        // THE CAPABILITY TIER. Every name the compiler seeds rather than a
+        // module declaring it. Measured: not one of these has a `bindings`
+        // entry, which is exactly why a module may shadow it — there is no
+        // second entity for §5.5.2 to call ambiguous.
+        for (name, arity) in &env.ctor_kinds {
+            // A shape carries its constructors; an arity-only name has none.
+            // Measured: `data_types` has `Pair`/`Maybe`/`List`/`Either`/
+            // `STArray` but NOT `Set`/`Map`/`Array`/`FixedBuffer`.
+            let capability = match env.data_types.get(name) {
+                Some(data) => Capability::Shape {
+                    arity: *arity,
+                    data: data.clone(),
+                },
+                None => Capability::Arity { arity: *arity },
+            };
+            env.capabilities.insert(name.clone(), capability);
+        }
+        // The opaque seeded handles live in `data_types` as `Opaque` and carry
+        // their arity in `data_arities`. `STArray` appears in BOTH that table
+        // and `ctor_kinds` (measured drift); `ctor_kinds` already answered for
+        // it above, so the seed here must not overwrite that answer.
+        for (name, arity) in &env.data_arities {
+            if env.capabilities.contains_key(name) {
+                continue;
+            }
+            if matches!(env.data_types.get(name), Some(DataInfo::Opaque)) {
+                env.capabilities
+                    .insert(name.clone(), Capability::Opaque { arity: *arity });
+            }
+        }
+        // Seeded function signatures.
+        for (name, sig) in &env.builtin_sigs {
+            env.capabilities
+                .insert(name.clone(), Capability::Signature { sig: sig.clone() });
+        }
+
         env
     }
 
@@ -4934,6 +5041,17 @@ impl TypeEnv {
             kind,
         });
         Ok(())
+    }
+
+    /// The seeded SIGNATURE of `name`, if the compiler supplies one.
+    ///
+    /// Takes no reading module: a capability has no owner, so the answer cannot
+    /// depend on who is asking.
+    pub fn capability_sig(&self, name: &str) -> Option<&crate::ast::TypeExpr> {
+        match self.capabilities.get(name) {
+            Some(Capability::Signature { sig }) => Some(sig),
+            _ => None,
+        }
     }
 
     /// How many modules declare `name`.
@@ -7560,5 +7678,58 @@ mod module_import_tests {
         env.imported_modules.clear();
         env.imported_modules.insert("prelude");
         assert_eq!(env.imported_modules.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn a_seeded_shape_is_a_capability_not_a_declaration() {
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        assert!(
+            matches!(
+                env.capabilities.get("Pair"),
+                Some(Capability::Shape { arity: 2, .. })
+            ),
+            "Pair is a seeded shape with arity 2, got {:?}",
+            env.capabilities.get("Pair")
+        );
+        assert_eq!(
+            env.binding_count("Pair"),
+            0,
+            "a capability is not a module declaration"
+        );
+    }
+
+    #[test]
+    fn an_arity_only_seeded_name_has_no_shape() {
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        assert!(
+            matches!(
+                env.capabilities.get("Set"),
+                Some(Capability::Arity { arity: 1 })
+            ),
+            "Set is a seeded arity with no shape, got {:?}",
+            env.capabilities.get("Set")
+        );
+        assert!(
+            !env.data_types.contains_key("Set"),
+            "Set has no shape to carry"
+        );
+    }
+
+    #[test]
+    fn an_opaque_seeded_handle_keeps_its_arity() {
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        assert!(
+            matches!(
+                env.capabilities.get("STRef"),
+                Some(Capability::Opaque { arity: 2 })
+            ),
+            "STRef is an opaque handle of arity 2, got {:?}",
+            env.capabilities.get("STRef")
+        );
     }
 }
