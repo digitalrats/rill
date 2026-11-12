@@ -2903,11 +2903,14 @@ fn instance_from_template(
 fn import_module(
     env: &mut TypeEnv,
     name: &str,
+    module: ModuleId,
     src: &str,
     allow_hash_names: bool,
     exports: Option<&[&str]>,
-    imports: &[ModuleId],
-) {
+) -> Vec<crate::ast::Decl> {
+    // THE FRAME. Every registration below belongs to `module`, which the
+    // recursion decided before this module's text was read.
+    env.current_module = module;
     let toks = crate::lexer::tokenize_with(src, allow_hash_names);
     debug_assert!(toks.is_ok(), "prelude must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
@@ -3062,13 +3065,6 @@ fn import_module(
     // and separate — the same call `Main` uses. Nothing downstream branches on
     // "is this the prelude"; that is what makes a collision between a prelude
     // name and a user name an ordinary `Ambiguous occurrence`.
-    env.begin_named_module(name);
-    // Every compiler module imports its PREDECESSORS: `PRELUDE` names `Integer`,
-    // which `PRIMITIVES` declares, and with no route its own kind check reported
-    // `unknown type name Integer`.
-    for m in imports {
-        env.add_import(*m);
-    }
     // The compiler-owned prelude is a MODULE like any other: registering it as
     // one is what lets a later module collide with it and be reported as
     // ambiguous at the use, instead of silently replacing it.
@@ -3147,6 +3143,7 @@ fn import_module(
             env.prelude_decls.push(decl.clone());
         }
     }
+    desugared
 }
 
 /// What a method call's class variable resolves to, or why it does not.
@@ -3517,25 +3514,23 @@ impl TypeEnv {
         // language's.
         // The IMPLICIT IMPORT: each module this program's mode accepts, in
         // order. There is no separate "prelude" path — a module is a module.
+        // RECURSION, not a loop: compiling a module compiles its imports
+        // first. A flat loop writes every module into one environment and has no
+        // stack frame that says "I am compiling M", so the only way to name the
+        // module is ambient state — measured, that is what broke the earlier
+        // attempt (550/1106 and 512/1144).
+        let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
         for import in IMPLICIT_IMPORTS {
-            if !import.applies_to(mode) || !env.imported_modules.insert(import.name) {
+            if !import.applies_to(mode) {
                 continue;
             }
-            // Every implicit import is a module the COMPILER carries; a
-            // `Source::File` cannot appear in this list, and saying so here is
-            // what keeps the register path total instead of fallible.
-            let Some(text) = import.source.text() else {
-                continue;
-            };
-            let earlier: Vec<ModuleId> = env.modules.keys().copied().collect();
-            import_module(
-                &mut env,
-                import.name,
-                text,
-                import.source.allows_hash_names(),
-                import.only,
-                &earlier,
-            );
+            match env.compile_embedded_module(import, mode, &mut typed_modules) {
+                Ok(_) => {}
+                Err(e) => panic!(
+                    "the compiler-owned module `{}` must compile: {e}",
+                    import.name
+                ),
+            }
         }
         // NO superclass derivation. Measured on GHC 9.10.3: `instance Monad Box`
         // with no `Applicative Box` is `No instance for 'Applicative Box'
@@ -5140,7 +5135,92 @@ impl TypeEnv {
         );
         self.symbols
             .insert(self.current_module, ModuleSymbols::default());
+        // Every module IMPLICITLY imports the compiler's modules for its mode —
+        // GHC 9.10.3 gives every module `import Prelude` without writing it, and
+        // a program declaring its own `Pair` still sees the Prelude's `Just`.
+        // Recorded here so `resolve` has the routes the moment a body is read.
+        let implicit: Vec<ModuleId> = IMPLICIT_IMPORTS
+            .iter()
+            .filter_map(|i| {
+                self.modules
+                    .iter()
+                    .find(|(_, m)| m.name == i.name)
+                    .map(|(id, _)| *id)
+            })
+            .collect();
+        for m in implicit {
+            self.add_import(m);
+        }
         self.current_module
+    }
+
+    /// Compile one compiler-owned module RECURSIVELY.
+    ///
+    /// Compiling a module compiles its imports first, in order — `PRIMITIVES`
+    /// before `PRELUDE`, so the prelude's bodies may name `Integer`. The module
+    /// then registers its declarations into ITS OWN `ModuleSymbols` and, once
+    /// every implicit import is in place, its bodies are type-checked with that
+    /// module as the reading frame.
+    ///
+    /// `typed_modules` collects `(id, decls)` so the caller can type the bodies
+    /// AFTER the capability tier exists (a body names `List`/`Pair`/`Maybe`,
+    /// which only the tier supplies).
+    pub fn compile_embedded_module(
+        &mut self,
+        import: &Import,
+        mode: crate::mode::Mode,
+        typed_modules: &mut Vec<(ModuleId, Vec<crate::ast::Decl>)>,
+    ) -> Result<ModuleId, CompileError> {
+        // The repeat guard: a module compiles once.
+        if let Some(existing) = self
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == import.name)
+            .map(|(id, _)| *id)
+        {
+            return Ok(existing);
+        }
+        let Some(text) = import.source.text() else {
+            return Err(CompileError::Type {
+                msg: format!("`{}` is not a compiler-owned module", import.name),
+                span: Span::new(0, 0),
+            });
+        };
+
+        // 1. The frame exists BEFORE anything in the body is read.
+        let id = self.begin_named_module(import.name);
+        // The repeat guard the rest of the compiler reads: a module is imported
+        // once, and `imported_modules` is where that is recorded.
+        self.imported_modules.insert(import.name);
+
+        // 2. The DEPENDENCIES first (the recursion). Every module imports the
+        //    ones that precede it, which is what gives `PRELUDE` a route to
+        //    `Integer`.
+        let upto = IMPLICIT_IMPORTS
+            .iter()
+            .position(|d| d.name == import.name)
+            .unwrap_or(0);
+        let deps: Vec<Import> = IMPLICIT_IMPORTS[..upto]
+            .iter()
+            .filter(|d| d.applies_to(mode))
+            .cloned()
+            .collect();
+        for dep in &deps {
+            let dep_id = self.compile_embedded_module(dep, mode, typed_modules)?;
+            self.add_import(dep_id);
+        }
+
+        // 3. Its own declarations into ITS OWN table.
+        let decls = import_module(
+            self,
+            import.name,
+            id,
+            text,
+            import.source.allows_hash_names(),
+            import.only,
+        );
+        typed_modules.push((id, decls));
+        Ok(id)
     }
 
     /// Record that the module being registered imports `module`.
@@ -8049,14 +8129,18 @@ mod resolution_tests {
         // Haskell 2010 §5.5.2, the Report's `d` example: the same entity via two
         // routes is ONE answer.
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
-        let prelude = env.begin_named_module("prelude");
-        env.bind("Ratio", NameKind::Abstract { arity: 1 })
-            .expect("bind the prelude Ratio");
+        // A module of this test's OWN, and a name no compiler module declares:
+        // every module now implicitly imports the compiler's modules, so
+        // `Ratio` would be a DISTINCT second entity (the real prelude declares
+        // it) and the use would legitimately be ambiguous.
+        let lib = env.begin_named_module("Lib");
+        env.bind("OnlyHere", NameKind::Abstract { arity: 1 })
+            .expect("bind Lib's OnlyHere");
         let main = env.begin_named_module("Main");
-        env.add_import(prelude);
+        env.add_import(lib);
         assert!(
             matches!(
-                env.resolve("Ratio", NameSpace::Type, main),
+                env.resolve("OnlyHere", NameSpace::Type, main),
                 Resolution::Declared(_)
             ),
             "one entity behind one import route is not ambiguous"
@@ -8311,6 +8395,63 @@ mod capability_tier_tests {
         assert!(
             env.modules[&prelude].imports.contains(&primitives),
             "the prelude must import primitives, or its own bodies cannot name `Integer`"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recursive_compile_tests {
+    use super::*;
+
+    #[test]
+    fn compiling_a_module_registers_its_dependencies_first() {
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        // The recursion already ran during seeding; ask it directly for the
+        // prelude and check the attribution and the route.
+        let prelude_id = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "prelude")
+            .map(|(id, _)| *id)
+            .expect("the prelude compiled");
+        let ratio = env
+            .declared_in(prelude_id, "Ratio")
+            .expect("Ratio is the prelude's own declaration");
+        assert_eq!(
+            ratio.module, prelude_id,
+            "a module's own declarations belong to it, not to whichever module registered last"
+        );
+        assert!(
+            !env.modules[&prelude_id].imports.is_empty(),
+            "the prelude must import its dependencies"
+        );
+        let primitives = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "primitives")
+            .map(|(id, _)| *id)
+            .expect("primitives compiled");
+        assert!(
+            env.modules[&prelude_id].imports.contains(&primitives),
+            "the prelude reaches PRIMITIVES through an import route"
+        );
+        assert!(
+            env.declared_in(primitives, "Integer").is_some(),
+            "`Integer` is PRIMITIVES' own declaration"
+        );
+    }
+
+    #[test]
+    fn a_module_body_reads_its_own_tables() {
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let main = env.begin_named_module("Main");
+        assert!(
+            env.data_of("Maybe", main).is_some(),
+            "a capability is visible everywhere"
+        );
+        assert!(
+            env.data_of("Bool", main).is_some(),
+            "the prelude is visible through the implicit import"
         );
     }
 }
