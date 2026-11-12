@@ -482,9 +482,22 @@ pub enum NameSpace {
 #[derive(Debug, Clone)]
 pub enum NameKind {
     /// `data N = N { … }` — a product with named fields.
-    Record(DataInfo),
+    ///
+    /// Carries its ARITY so the one table answers the kind question, instead of
+    /// a second `data_arities` table that has already drifted from it.
+    Record {
+        /// The constructors and their fields.
+        data: DataInfo,
+        /// Type-constructor arity.
+        arity: usize,
+    },
     /// `data N = A | B` — a sum (a one-constructor sum is also this).
-    Sum(DataInfo),
+    Sum {
+        /// The constructors and their fields.
+        data: DataInfo,
+        /// Type-constructor arity.
+        arity: usize,
+    },
     /// `data N;` — an opaque handle, nameable but not constructible.
     ///
     /// Carries its ARITY so the one table can answer the kind question: a name
@@ -2927,7 +2940,13 @@ fn import_module(
                 })
                 .collect();
             let info = DataInfo::Data(ctors_ty);
-            if let Err(e) = env.bind(name, NameKind::Record(info.clone())) {
+            if let Err(e) = env.bind(
+                name,
+                NameKind::Record {
+                    data: info.clone(),
+                    arity: tyvars.len(),
+                },
+            ) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
             }
             // Every CONSTRUCTOR is a name of its own (`data R = Mk { … }`).
@@ -2935,7 +2954,13 @@ fn import_module(
                 if c.name == *name {
                     continue;
                 }
-                if let Err(e) = env.bind(&c.name, NameKind::Record(info.clone())) {
+                if let Err(e) = env.bind(
+                    &c.name,
+                    NameKind::Record {
+                        data: info.clone(),
+                        arity: tyvars.len(),
+                    },
+                ) {
                     panic!("compiler-owned prelude declares `{}` twice: {e}", c.name);
                 }
             }
@@ -4401,9 +4426,15 @@ impl TypeEnv {
                     // describes the shape — every consumer reads `DataInfo`,
                     // which carries both.
                     let kind = if ctors.len() == 1 && ctors[0].is_record {
-                        NameKind::Record(DataInfo::Data(ctors_ty.clone()))
+                        NameKind::Record {
+                            data: DataInfo::Data(ctors_ty.clone()),
+                            arity: tyvars.len(),
+                        }
                     } else {
-                        NameKind::Sum(DataInfo::Data(ctors_ty.clone()))
+                        NameKind::Sum {
+                            data: DataInfo::Data(ctors_ty.clone()),
+                            arity: tyvars.len(),
+                        }
                     };
                     self.bind(name, kind)?;
                     // Every CONSTRUCTOR is a name of its own: `data R = Mk { … }`
@@ -4415,9 +4446,15 @@ impl TypeEnv {
                             continue;
                         }
                         let k = if c.is_record {
-                            NameKind::Record(DataInfo::Data(ctors_ty.clone()))
+                            NameKind::Record {
+                                data: DataInfo::Data(ctors_ty.clone()),
+                                arity: tyvars.len(),
+                            }
                         } else {
-                            NameKind::Sum(DataInfo::Data(ctors_ty.clone()))
+                            NameKind::Sum {
+                                data: DataInfo::Data(ctors_ty.clone()),
+                                arity: tyvars.len(),
+                            }
                         };
                         self.bind(&c.name, k)?;
                     }
@@ -5149,7 +5186,7 @@ impl TypeEnv {
     pub fn data_of(&self, name: &str, from: ModuleId) -> Option<&DataInfo> {
         match self.resolve(name, NameSpace::Type, from) {
             Resolution::Declared(b) => match &b.kind {
-                NameKind::Record(d) | NameKind::Sum(d) => Some(d),
+                NameKind::Record { data: d, .. } | NameKind::Sum { data: d, .. } => Some(d),
                 _ => None,
             },
             Resolution::Capability(Capability::Shape { data, .. }) => Some(data),
@@ -5189,7 +5226,7 @@ impl TypeEnv {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Abstract { arity } => Some(*arity),
                 NameKind::Newtype(n) => Some(n.arity()),
-                NameKind::Record(_) | NameKind::Sum(_) => Some(0),
+                NameKind::Record { arity, .. } | NameKind::Sum { arity, .. } => Some(*arity),
                 _ => None,
             },
             Resolution::Capability(
@@ -7913,8 +7950,14 @@ mod resolution_tests {
     fn a_capability_is_shadowed_by_a_declaration_not_ambiguous() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let m = env.begin_named_module("Test");
-        env.bind("Pair", NameKind::Record(DataInfo::Data(vec![])))
-            .expect("bind a user Pair");
+        env.bind(
+            "Pair",
+            NameKind::Record {
+                data: DataInfo::Data(vec![]),
+                arity: 0,
+            },
+        )
+        .expect("bind a user Pair");
         assert!(
             matches!(
                 env.resolve("Pair", NameSpace::Type, m),
@@ -7977,5 +8020,34 @@ mod resolution_tests {
             ),
             "shadowing a capability is a declaration, never a collision"
         );
+    }
+}
+
+#[cfg(test)]
+mod arity_tests {
+    use super::*;
+
+    #[test]
+    fn a_declared_shape_carries_its_arity_on_the_kind() {
+        let mut env = TypeEnv::with_builtins();
+        env.begin_named_module("Test");
+        env.bind(
+            "Box",
+            NameKind::Record {
+                data: DataInfo::Data(vec![]),
+                arity: 1,
+            },
+        )
+        .expect("bind");
+        assert_eq!(env.arity_of("Box", env.current_module), Some(1));
+    }
+
+    #[test]
+    fn an_opaque_declaration_carries_its_arity() {
+        let mut env = TypeEnv::with_builtins();
+        env.begin_named_module("Test");
+        env.bind("Cell", NameKind::Abstract { arity: 2 })
+            .expect("bind");
+        assert_eq!(env.arity_of("Cell", env.current_module), Some(2));
     }
 }
