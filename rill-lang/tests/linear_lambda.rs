@@ -8,13 +8,16 @@ use rill_lang::parser::parse;
 use rill_lang::types::infer::infer_module;
 use rill_lang::types::ty::ValueTy;
 
-fn arrowty(src: &str) -> rill_lang::types::ty::ArrowTy {
+/// The resolved `foo` type together with the environment its `Symbol`s were
+/// minted in — a spelling can only be read through that same table.
+fn arrowty_typed(src: &str) -> (rill_lang::types::ty::TypeEnv, rill_lang::types::ty::ArrowTy) {
     let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-    infer_module(&p, rill_lang::mode::Mode::default())
-        .unwrap()
-        .decl_schemes["foo"]
-        .ty
-        .clone()
+    let tp = infer_module(&p, rill_lang::mode::Mode::default()).unwrap();
+    (tp.type_env.clone(), tp.decl_schemes["foo"].ty.clone())
+}
+
+fn arrowty(src: &str) -> rill_lang::types::ty::ArrowTy {
+    arrowty_typed(src).1
 }
 
 #[test]
@@ -34,6 +37,8 @@ fn list_and_float_are_equal_data() {
 
 #[test]
 fn record_is_an_ordinary_value_type() {
-    let t = arrowty("data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }");
-    assert!(matches!(&t.vty, ValueTy::Con(name, _) if name == "Point"));
+    let (env, t) = arrowty_typed(
+        "data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }",
+    );
+    assert!(matches!(&t.vty, ValueTy::Con(name, _) if name.is(&env, "Point")));
 }

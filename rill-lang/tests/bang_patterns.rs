@@ -193,7 +193,18 @@ fn value_force_count(ir: &rill_lang::ir::Ir) -> usize {
 }
 
 fn force_count(src: &str) -> usize {
-    let toks = rill_lang::lexer::tokenize(src).unwrap();
+    // A LIBRARY module, so `main = <scalar>` below is an ordinary probe
+    // binding rather than `Main`'s `IO t` entry. A `{-# MODE … #-}` pragma is a
+    // FILE-HEADER pragma and must stay FIRST, hence the two cases.
+    let src = if let Some(rest) = src.strip_prefix("{-# MODE strict #-}\n") {
+        format!("{{-# MODE strict #-}}\nmodule Test where\n{rest}")
+    } else if let Some(rest) = src.strip_prefix("{-# MODE complete #-}\n") {
+        format!("{{-# MODE complete #-}}\nmodule Test where\n{rest}")
+    } else {
+        format!("module Test where\n{src}")
+    };
+
+    let toks = rill_lang::lexer::tokenize(&src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).unwrap();

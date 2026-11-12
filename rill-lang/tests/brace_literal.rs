@@ -3,7 +3,15 @@
 //! a signature; `z = { }` likewise.
 
 fn err(src: &str) -> String {
-    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
+    // A LIBRARY module, unless the source already names one: a headerless
+    // file IS `module Main` (Haskell 2010 §5.1), whose `main` owes `IO t`,
+    // and these cases bind `main = <scalar>` as an ordinary probe.
+    let src = if src.starts_with("module ") {
+        src.to_string()
+    } else {
+        format!("module Test where\n{src}")
+    };
+    match rill_lang::compile(&src, rill_lang::mode::Mode::Complete) {
         Ok(_) => String::new(),
         Err(e) => e.to_string(),
     }

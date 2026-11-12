@@ -946,13 +946,6 @@ pub enum ValueInstr {
         /// New field value register.
         src: usize,
     },
-    /// Wrap a value in a newtype.
-    ValueNewtype {
-        /// Destination value register.
-        dst: usize,
-        /// Inner value register.
-        src: usize,
-    },
     /// Unwrap a newtype to its inner value.
     ValueUnwrap {
         /// Destination value register.
@@ -1476,6 +1469,13 @@ pub struct DeclTrack {
     pub value_blocks: Vec<ValueBlock>,
     /// Entry block of this declaration's value track.
     pub value_entry: usize,
+    /// The block this declaration's body FINISHED in.
+    ///
+    /// Distinct from [`Self::value_entry`] (the START of the track): a
+    /// consumer that restores these blocks into a live lowerer must resume on
+    /// a block that exists in the restored list, and only this one does. It is
+    /// not a walk entry — the walk begins at `value_entry`.
+    pub finished_in: usize,
     /// Value registers this declaration's body needs.
     pub num_value_regs: usize,
     /// The register where this declaration's value landed.
@@ -1483,8 +1483,24 @@ pub struct DeclTrack {
 }
 
 /// A complete lowered program.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `PartialEq` is deliberately absent: [`names`](Self::names) is a mutable
+/// interning table, so two programs with identical code never compare equal
+/// (a fresh table is empty until a name is asked for). Nothing compared `Ir`
+/// before, and a "same program" question belongs to the IR it lowered, not to
+/// the table that spells it.
+#[derive(Debug, Clone)]
 pub struct Ir {
+    /// The name table behind every [`Symbol`](crate::types::symbol::Symbol) the
+    /// declarations below carry.
+    ///
+    /// A compiled artefact OUTLIVES the [`TypedProgram`](crate::types::infer::TypedProgram)
+    /// that produced it, and a `DeclIr`'s type (`main :: IO t`) is read after
+    /// compilation — inside [`ProgramRunner`](crate::program_runner::ProgramRunner),
+    /// which has no type environment. Carrying the table means a `Symbol` in the
+    /// IR always has the table that issued it, with no global and no second
+    /// lookup.
+    pub names: crate::types::symbol::Interner,
     /// Persistent state layout.
     pub state: StateLayout,
     /// Built-in construction RECIPES, indexed by [`ValueInstr::ValueCreateBuiltin`].

@@ -105,8 +105,10 @@ fn a_repeated_seat_does_not_accumulate_instances() {
     let (d, e) = src.rsplit_once("main = ").unwrap();
     let e = e.trim().trim_end_matches(';');
 
-    let toks = rill_lang::lexer::tokenize(&format!("{d}main = {e};")).unwrap();
-    let prog = rill_lang::parser::parse(&toks, format!("{d}main = {e};").as_bytes()).unwrap();
+    // A LIBRARY module: `main = <expr>` is an ordinary probe binding here.
+    let src = format!("module Test where\n{d}main = {e};");
+    let toks = rill_lang::lexer::tokenize(&src).unwrap();
+    let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let reduced = rill_lang::reduce::reduce(&typed.program);
     let mut t2 = typed;

@@ -28,7 +28,7 @@ fn partial_application_is_first_class() {
     // fp = onepole 200.0 0.7 : Buffer -> Buffer; mapping it over the program's
     // input list compiles and runs (a signal-arrow typing would have arity
     // 1->1 and fail the value-track map application).
-    let src = r#"fp = onepole 200.0; main = fp (square 0.0 1.0 0.0);"#;
+    let src = "module Test where\nfp = onepole 200.0; main = fp (square 0.0 1.0 0.0);";
     let prog = run_value(ffi(), src);
     let mut out = [0.0f32; 64];
     let r = prog.result().expect("whole-buffer result expected");
@@ -61,7 +61,9 @@ fn partial_application_matches_direct_call() {
 #[test]
 fn partial_application_keeps_scalars_folded() {
     use rill_lang::lower::lower_with_cafs;
-    let src = r#"fp = onepole 200.0; main = fp (square 0.0 1.0 0.0);"#;
+    // A LIBRARY module: `main = <buffer expr>` is a probe binding here, not the
+    // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
+    let src = "module Test where\nfp = onepole 200.0; main = fp (square 0.0 1.0 0.0);";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let mut typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();

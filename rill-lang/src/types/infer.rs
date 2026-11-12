@@ -7,12 +7,9 @@
 use super::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 
-use super::ty::{
-    concat_map_result_elem, ArrowTy, Block, DataInfo, Scheme, Subst, TypeEntry, TypeEnv, TypeVarId,
-    ValueTy,
-};
+use super::ty::{ArrowTy, Block, DataInfo, Scheme, Subst, TypeEntry, TypeEnv, TypeVarId, ValueTy};
 use super::unify::unify_value;
-use crate::ast::{Decl, Expr, MatchArm, Param, Pattern, Program};
+use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
 use crate::error::{CompileError, Span};
 use crate::mode::Mode;
 use crate::reduce::pattern_vars;
@@ -27,7 +24,7 @@ pub struct TypedProgram {
     /// This is the MERGED list — the Prelude's surviving declarations first,
     /// then the user's. Use [`main_decls`](Self::main_decls) for the source
     /// module's own top-level declarations.
-    pub program: Program,
+    pub program: Module,
     /// `module Main`'s own top-level declarations, before the Prelude is merged
     /// in.
     ///
@@ -621,7 +618,7 @@ impl GivenVar {
     /// constructor class (`Functor f`) is witnessed by a type whose head is the
     /// class variable (`f a`), which the signature conversion spells with the
     /// variable's name.
-    fn witness_of(&self, t: &ValueTy) -> bool {
+    fn witness_of(&self, env: &TypeEnv, t: &ValueTy) -> bool {
         match self.id {
             // Every class variable is witnessed by its ID occurring in the type,
             // whatever the class's arity. `m a` is `TyConApp(m, [a])` and `a` is
@@ -633,7 +630,7 @@ impl GivenVar {
             // fall back to the NAME the signature spells.
             None => matches!(
                 t,
-                ValueTy::Con(n, _) if *n == self.name.as_str()
+                ValueTy::Con(n, _) if n.is(env, &self.name)
             ),
         }
     }
@@ -641,13 +638,13 @@ impl GivenVar {
     /// The abstract type this given stands for, in the spelling the signature
     /// conversion gives the class variable: a bare variable id for an arity-0
     /// class, the named application head for a constructor class.
-    fn abstract_ty(&self) -> ValueTy {
+    fn abstract_ty(&self, env: &TypeEnv) -> ValueTy {
         match self.id {
             // The class variable as a TYPE VARIABLE. `ClassVarSubst::Ty` then
             // splices its own arguments, so `m a` becomes `TyConApp(m, [a])` and
             // unifies with `Maybe Double` by binding `m := Maybe`.
             Some(id) => ValueTy::Var(id),
-            None => ValueTy::Con(Symbol::intern(&self.name), Vec::new()),
+            None => ValueTy::Con(env.intern(&self.name), Vec::new()),
         }
     }
 }
@@ -680,7 +677,7 @@ fn given_witness<'a>(
 ) -> Option<&'a GivenVar> {
     given
         .iter()
-        .find(|g| env.entails(&g.class, class) && g.witness_of(evidence))
+        .find(|g| env.entails(&g.class, class) && g.witness_of(env, evidence))
 }
 
 /// The GIVEN constraint (if any) that types a method call, decided by the same
@@ -817,7 +814,7 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
             },
         );
         let mut probe = Subst::default();
-        if unify_value(&pattern, selector_ty, &mut probe, Span::new(0, 0)).is_err() {
+        if unify_value(&ctx.env, &pattern, selector_ty, &mut probe, Span::new(0, 0)).is_err() {
             continue;
         }
         // An ABSTRACT match leaves the given variable unbound; a match that
@@ -855,7 +852,7 @@ fn infer_method_under_given(
     args: &[Expr],
     span: Span,
 ) -> Result<ArrowTy, CompileError> {
-    let cv_subst = ClassVarSubst::Ty(given.abstract_ty());
+    let cv_subst = ClassVarSubst::Ty(given.abstract_ty(&ctx.env));
     let (param_tys, ret) =
         signature_param_and_result_tys_conv(&ctx.env, class_var, &cv_subst, sig, || {
             ValueTy::Var(ctx.bump())
@@ -996,10 +993,10 @@ fn apply_args_curried(
     // type the parameter supplies, so a failed bare inference must fall through
     // to the expected-type path instead of aborting the application.
     for (a, pt) in args.iter().zip(params.iter()) {
-        if ctx.subst.resolve_value(pt).is_buffer() {
+        if ctx.subst.resolve_value(pt).is_buffer(&ctx.env) {
             if let Ok(at) = infer_expr(ctx, a) {
-                if at.arity_out() == 1 && at.vty.is_buffer() {
-                    unify_value(&at.vty, pt, &mut ctx.subst, a.span())?;
+                if at.arity_out() == 1 && at.vty.is_buffer(&ctx.env) {
+                    unify_value(&ctx.env, &at.vty, pt, &mut ctx.subst, a.span())?;
                     continue;
                 }
             }
@@ -1023,7 +1020,7 @@ fn apply_args_curried(
             // as GHC rejects it). The argument's own type is the LEFT operand so
             // the diagnostic reads "cannot unify value type Double with Int" —
             // the mismatch's subject first, as every routed site reported it.
-            ArgUnify::Exact => unify_value(&at, pt, &mut ctx.subst, a.span())?,
+            ArgUnify::Exact => unify_value(&ctx.env, &at, pt, &mut ctx.subst, a.span())?,
             // A `Buffer`-constant position: a numeric literal here is the
             // buffer's constant, exactly what lowering's `buffer_operand`
             // emits (`sine 440.0 0.5 0.0 * 0.5`, `arrayFromBuffer 1`). The
@@ -1033,7 +1030,7 @@ fn apply_args_curried(
                 if literal_fills_buffer(ctx, pt, &at, a) {
                     continue;
                 }
-                unify_value(&at, pt, &mut ctx.subst, a.span())?;
+                unify_value(&ctx.env, &at, pt, &mut ctx.subst, a.span())?;
             }
         }
     }
@@ -1074,7 +1071,8 @@ fn apply_args_curried(
             // message is the one the enclosing position expects.
             return Err(CompileError::Type {
                 msg: format!(
-                    "`{what}` is applied to more arguments than its type takes: `{cur_vty:?}` is not a function"
+                    "`{what}` is applied to more arguments than its type takes: `{}` is not a function",
+                    ctx.env.type_spelling(&cur_vty)
                 ),
                 span,
             });
@@ -1100,13 +1098,13 @@ fn cv_subst_is_head_only(cv: &ClassVarSubst, head: &str) -> bool {
 /// constructor-class dispatch (`ClassVarSubst::Ctor`) names the constructor
 /// only — its head arguments come from the call site and are not part of the
 /// selection — so it is recorded as the bare application.
-fn selection_evidence(cv: &ClassVarSubst) -> ValueTy {
+fn selection_evidence(env: &TypeEnv, cv: &ClassVarSubst) -> ValueTy {
     match cv {
         ClassVarSubst::Ty(t) => t.clone(),
         // The applied form, so the evidence describes the whole type:
         // `Ctor("Kleisli", [Maybe])` is `Kleisli Maybe`, which is what a
         // constraint-parameterised instance is keyed against.
-        ClassVarSubst::Ctor(c, lead) => ValueTy::Con(Symbol::intern(c), lead.clone()),
+        ClassVarSubst::Ctor(c, lead) => ValueTy::Con(env.intern(c), lead.clone()),
         ClassVarSubst::Var(id) => ValueTy::Var(*id),
     }
 }
@@ -1339,7 +1337,7 @@ fn applied_result(ctx: &mut Ctx, vty: &ValueTy, n: usize) -> Option<ValueTy> {
                 let args: Vec<ValueTy> = (0..remaining).map(|_| ctx.fresh_vty()).collect();
                 let ret = ctx.fresh_vty();
                 let wanted = nest_thunk(&args, ret.clone());
-                if unify_value(&cur, &wanted, &mut ctx.subst, Span::new(0, 0)).is_err() {
+                if unify_value(&ctx.env, &cur, &wanted, &mut ctx.subst, Span::new(0, 0)).is_err() {
                     return None;
                 }
                 return Some(ret);
@@ -1429,7 +1427,7 @@ fn sum_ctor_scheme(ctx: &mut Ctx, sum_name: &str, ctor: &str) -> (Vec<ValueTy>, 
         .iter()
         .map(|p| substitute_field_params(p, &subst_args))
         .collect();
-    (params, ValueTy::Con(sum_name.into(), result_args))
+    (params, ValueTy::Con(ctx.env.intern(sum_name), result_args))
 }
 
 /// The largest placeholder index a declared field/payload type mentions (`1`
@@ -1514,7 +1512,7 @@ pub(crate) fn data_field_vty_with_free(
             if let Some(k) = tyvars.iter().position(|t| *t == head) {
                 ValueTy::TyConApp((k + 1) as u32, vargs)
             } else {
-                ValueTy::Con(Symbol::intern(&head), vargs)
+                ValueTy::Con(env.intern(&head), vargs)
             }
         }
         crate::ast::TypeExpr::TFunc(args, ret) => {
@@ -1961,7 +1959,7 @@ fn class_var_pattern(ctx: &mut Ctx, sig: &crate::ast::TypeExpr, idx: usize) -> V
     match container_te {
         Some(crate::ast::TypeExpr::TApp(head, type_args)) => {
             let fresh: Vec<ValueTy> = type_args.iter().map(|_| ctx.fresh_vty()).collect();
-            ValueTy::Con(Symbol::intern(&head), fresh)
+            ValueTy::Con(ctx.env.intern(&head), fresh)
         }
         _ => unreachable!(
             "class_var_pattern requires a TApp at container_idx (class_var_arg_index guarantees it)"
@@ -2005,7 +2003,7 @@ fn infer_method_value_vty_expected(
         // value-track operand. Numeric literals stay Int/Double (their `Buffer`
         // typing is the signal-constant compatibility), everything else resolves
         // to the registry's buffer type.
-        b if b.is_buffer() => match e {
+        b if b.is_buffer(&ctx.env) => match e {
             Expr::IntegerLit(_, _) => Ok(ValueTy::Int),
             Expr::FractionalLit(_, _, _) => Ok(ValueTy::Double),
             _ => Ok(ctx.env.buffer_vty()),
@@ -2025,8 +2023,8 @@ fn infer_method_value_vty_expected(
 /// never stands in for a different SCALAR type (`1 == 1.0` stays an error).
 fn literal_fills_buffer(ctx: &Ctx, param: &ValueTy, actual: &ValueTy, arg: &Expr) -> bool {
     matches!(arg, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _))
-        && ctx.subst.resolve_value(param).is_buffer()
-        && !ctx.subst.resolve_value(actual).is_buffer()
+        && ctx.subst.resolve_value(param).is_buffer(&ctx.env)
+        && !ctx.subst.resolve_value(actual).is_buffer(&ctx.env)
 }
 
 /// Whether `e` is a bare reference to a nullary method of `class_name` (e.g./// `mempty` in `mappend xs mempty`) — such an argument resolves by the selector
@@ -2568,13 +2566,31 @@ fn conv(
             // the application's arguments onto that placeholder gave `W` TWO
             // arguments, so `fmap g m` in `instance Functor W` could not unify
             // with the real `W a`.
-            ClassVarSubst::Ctor(c, lead) => ValueTy::Con(Symbol::intern(c), lead.clone()),
+            ClassVarSubst::Ctor(c, lead) => ValueTy::Con(env.intern(c), lead.clone()),
             ClassVarSubst::Ty(t) => t.clone(),
             ClassVarSubst::Var(id) => ValueTy::Var(*id),
         },
         crate::ast::TypeExpr::TName(n) => match env.type_entry(n) {
             Some(TypeEntry::Variable) | None => vars.entry(n.clone()).or_insert_with(fresh).clone(),
-            Some(_) => resolve_type_name(env, n),
+            // A DECLARED name resolves to its registered SHAPE, and a shape's
+            // parameters are PLACEHOLDERS — `List` is `Con("List", [Var(1)])`.
+            // Using that id directly as an expected type puts a live inference
+            // variable and a shape parameter on the same number: `mappend ::
+            // a -> a -> a` under `instance Monoid List` gave its `a` the fresh
+            // id 1, which is exactly the placeholder `List`'s own shape uses,
+            // so `a` unified with `List a` and the occurs-check rejected a legal
+            // program. Measured: `recursive function type: type variable 1
+            // cannot unify with … Con(#0, [Var(1)])`, intermittently — it
+            // depended on how many variables earlier bodies had consumed.
+            //
+            // Freshening makes the shape's parameters FRESH every time it is
+            // read, which is what "a shape is a template" has to mean; the
+            // placeholder ids never reach the unifier.
+            Some(_) => {
+                let shape = resolve_type_name(env, n);
+                let mut bindings: HashMap<u32, ValueTy> = HashMap::new();
+                freshen_placeholders(&shape, &mut bindings, fresh)
+            }
         },
         crate::ast::TypeExpr::TApp(head, args) if head == class_var => {
             let vargs: Vec<ValueTy> = args
@@ -2696,7 +2712,7 @@ fn conv(
 /// spelled as a value type degrades to its nominal form rather than panicking.
 fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
     env.vty_of_name(name)
-        .unwrap_or_else(|| ValueTy::Con(Symbol::intern(name), vec![]))
+        .unwrap_or_else(|| ValueTy::Con(env.intern(name), vec![]))
 }
 
 /// The wrapper's type arguments, recovered from the field type its constructor
@@ -2719,37 +2735,43 @@ fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
 fn freshen_placeholders(
     ty: &ValueTy,
     bindings: &mut HashMap<u32, ValueTy>,
-    ctx: &mut Ctx,
+    fresh: &mut impl FnMut() -> ValueTy,
 ) -> ValueTy {
-    fn fresh_id(k: u32, bindings: &mut HashMap<u32, ValueTy>, ctx: &mut Ctx) -> u32 {
+    fn fresh_id(
+        k: u32,
+        bindings: &mut HashMap<u32, ValueTy>,
+        fresh: &mut impl FnMut() -> ValueTy,
+    ) -> u32 {
         match bindings.get(&k) {
             Some(ValueTy::Var(f)) | Some(ValueTy::TyConVar(f)) => *f,
             Some(_) => unreachable!("placeholder binding is a fresh var"),
             None => {
-                let f = ctx.next.get();
-                ctx.next.set(f + 1);
+                let f = match fresh() {
+                    ValueTy::Var(f) | ValueTy::TyConVar(f) => f,
+                    other => unreachable!("a fresh variable is a var, got {other:?}"),
+                };
                 bindings.insert(k, ValueTy::Var(f));
                 f
             }
         }
     }
     match ty {
-        ValueTy::Var(k) => ValueTy::Var(fresh_id(*k, bindings, ctx)),
-        ValueTy::TyConVar(k) => ValueTy::TyConVar(fresh_id(*k, bindings, ctx)),
+        ValueTy::Var(k) => ValueTy::Var(fresh_id(*k, bindings, fresh)),
+        ValueTy::TyConVar(k) => ValueTy::TyConVar(fresh_id(*k, bindings, fresh)),
         ValueTy::TyConApp(f, xs) => ValueTy::TyConApp(
-            fresh_id(*f, bindings, ctx),
+            fresh_id(*f, bindings, fresh),
             xs.iter()
-                .map(|x| freshen_placeholders(x, bindings, ctx))
+                .map(|x| freshen_placeholders(x, bindings, fresh))
                 .collect(),
         ),
         ValueTy::Thunk(a, r) => ValueTy::thunk(
-            freshen_placeholders(a, bindings, ctx),
-            freshen_placeholders(r, bindings, ctx),
+            freshen_placeholders(a, bindings, fresh),
+            freshen_placeholders(r, bindings, fresh),
         ),
         ValueTy::Con(n, a) => ValueTy::Con(
             n.clone(),
             a.iter()
-                .map(|x| freshen_placeholders(x, bindings, ctx))
+                .map(|x| freshen_placeholders(x, bindings, fresh))
                 .collect(),
         ),
         other => other.clone(),
@@ -2828,7 +2850,7 @@ pub(crate) fn prepend_instance_head_args(
         .collect();
     let ctor_arity = env.type_ctor_arity(ctor);
     for t in param_tys.iter_mut() {
-        prepend_head_args_into_class_var(t, ctor, ctor_arity, &head_values);
+        prepend_head_args_into_class_var(env, t, ctor, ctor_arity, &head_values);
     }
 }
 
@@ -3021,7 +3043,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         for (i, av) in arg_vtys.iter().enumerate() {
             if let Some(p) = params.get(i) {
                 if let Some(bound) = ctx.locals.get(p).cloned() {
-                    unify_value(av, &bound.vty, &mut ctx.subst, span)?;
+                    unify_value(&ctx.env, av, &bound.vty, &mut ctx.subst, span)?;
                 }
             }
         }
@@ -3066,13 +3088,14 @@ fn instance_constraints(env: &TypeEnv, class: &str, ctor: &str) -> Vec<(String, 
 /// argument short, so a body whose own computation was the full `ST s e`
 /// failed to unify with it.
 fn prepend_head_args_into_class_var(
+    env: &TypeEnv,
     t: &mut ValueTy,
     ctor: &str,
     ctor_arity: Option<usize>,
     head_values: &[ValueTy],
 ) {
     match t {
-        ValueTy::Con(c, args) if c == ctor => {
+        ValueTy::Con(c, args) if c.is(env, ctor) => {
             // Only a PARTIAL application of the constructor is the class
             // variable's own form (`m a` in `ST s` is `Con("ST", [a])`, one
             // argument short of `data ST s a`). An occurrence that already has
@@ -3093,8 +3116,8 @@ fn prepend_head_args_into_class_var(
             }
         }
         ValueTy::Thunk(arg, ret) => {
-            prepend_head_args_into_class_var(arg, ctor, ctor_arity, head_values);
-            prepend_head_args_into_class_var(ret, ctor, ctor_arity, head_values);
+            prepend_head_args_into_class_var(env, arg, ctor, ctor_arity, head_values);
+            prepend_head_args_into_class_var(env, ret, ctor, ctor_arity, head_values);
         }
         _ => {}
     }
@@ -3394,7 +3417,7 @@ pub(crate) fn bind_sig_type_vars(
                 // the instance registry is keyed by.
                 if let Some(c) = env.type_name_of_vty(actual) {
                     out.entry(head.clone())
-                        .or_insert_with(|| ValueTy::Con(Symbol::intern(&c), vec![]));
+                        .or_insert_with(|| ValueTy::Con(env.intern(&c), vec![]));
                 }
             }
             // A synonym HEAD expands first, so the pattern's arguments line up
@@ -3589,7 +3612,21 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             .map(|c| c.arity)
             .unwrap_or(0);
         let cv_subst = if class_arity == 0 {
-            ClassVarSubst::Ty(info.class_var_ty(&ctx.env))
+            // The class variable is the instance TYPE, and a declared shape
+            // carries PLACEHOLDERS (`instance Monoid List` → `Con("List",
+            // [Var(1)])`). Those ids live in the same numeric space as live
+            // inference variables, so using the shape verbatim handed the
+            // method's own `a` the id 1 that `List`'s shape already occupies —
+            // and `a ~ List a` is an infinite type. Measured: `mappend` in
+            // `instance Monoid List` failed the occurs-check intermittently
+            // (`type variable 1 cannot unify with … Con(#0, [Var(1)])`), because
+            // whether `a` landed on id 1 depended on how many variables earlier
+            // bodies had burned.
+            let shape = info.class_var_ty(&ctx.env);
+            let mut bindings: HashMap<u32, ValueTy> = HashMap::new();
+            ClassVarSubst::Ty(freshen_placeholders(&shape, &mut bindings, &mut || {
+                ValueTy::Var(ctx.bump())
+            }))
         } else {
             // ONLY the arguments a PARTIAL head binds travel as leading args.
             // `instance Functor W` binds nothing, so `f a` must build `W a` —
@@ -3691,7 +3728,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
 /// This function types DECLARATIONS — the `module Foo` case — so a `main`
 /// binding of a bare value is legal through it. The entry contract belongs to
 /// whoever RUNS a program, and lives in [`crate::compile`].
-pub fn infer_module(program: &Program, mode: Mode) -> Result<TypedProgram, CompileError> {
+pub fn infer_module(program: &Module, mode: Mode) -> Result<TypedProgram, CompileError> {
     infer_program_with(program, mode)
 }
 
@@ -3702,7 +3739,7 @@ pub fn infer_module(program: &Program, mode: Mode) -> Result<TypedProgram, Compi
 /// Top-level definitions are mutually recursive: all names are visible
 /// to all bodies. `mode` is carried onto the returned [`TypedProgram`]; the
 /// strict/complete distinction gates later pipeline stages (reduce, lower).
-pub fn infer_program_with(program: &Program, mode: Mode) -> Result<TypedProgram, CompileError> {
+pub fn infer_program_with(program: &Module, mode: Mode) -> Result<TypedProgram, CompileError> {
     infer_program_with_entry(program, mode)
 }
 
@@ -3791,7 +3828,7 @@ fn cyclic_in_call_graph(nodes: &HashSet<String>, edges: &[(String, String)]) -> 
 ///
 /// Only `do` today: it is a first-class AST node that the desugaring pass
 /// eliminates before any core pass runs.
-fn program_has_surface_sugar(program: &Program) -> bool {
+fn program_has_surface_sugar(program: &Module) -> bool {
     fn expr_has_do(e: &Expr) -> bool {
         match e {
             Expr::Do { .. } => true,
@@ -3845,7 +3882,7 @@ fn program_has_surface_sugar(program: &Program) -> bool {
 /// user `data Pair` must not shadow the builtin record the Prelude bodies use),
 /// not a separate-namespace one.
 pub fn infer_program_with_entry(
-    program: &Program,
+    program: &Module,
     mode: Mode,
 ) -> Result<TypedProgram, CompileError> {
     // Inference requires the CORE AST: `do` is a surface form the desugaring
@@ -4167,6 +4204,32 @@ pub fn infer_program_with_entry(
     // `ctx.env` is moved out: the env is the largest field `Ctx` holds, and
     // cloning it here would copy the whole type environment once per compile.
     let literal_tys = literal_types(&ctx);
+    // The module's SURFACE, on the module. §5.2: a header with no export list
+    // exports every declaration the module holds, and `Main`'s list is its entry
+    // — `main` — because §5.1 makes that the program's runnable action. Writing
+    // it here (rather than leaving it for lowering to guess) is what keeps
+    // "which names may a runner select?" a property of the module.
+    let program = {
+        let mut p = program.clone();
+        if p.exports.is_none() {
+            p.exports = Some(if is_main_module {
+                // `Main` exports its entry and nothing else. Measured on GHC
+                // 9.10.3: `module Main (foo) where … main = …` is «The IO action
+                // 'main' is not exported by module 'Main'».
+                Some("main".to_string())
+                    .filter(|n| user_decls.iter().any(|d| d.name() == n))
+                    .into_iter()
+                    .collect()
+            } else {
+                user_decls
+                    .iter()
+                    .filter(|d| !d.is_type_declaration())
+                    .map(|d| d.name().to_string())
+                    .collect()
+            });
+        }
+        p
+    };
     Ok(TypedProgram {
         program: program.clone(),
         main_decls: user_decls,
@@ -4474,7 +4537,7 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     let entry_expectation: Option<ValueTy> = match (&ctx.entry, sig_tys.is_none()) {
         (Some(entry), true) if decl.name() == entry && params.is_empty() => {
             let payload = ctx.fresh_vty();
-            Some(ValueTy::Con("IO".into(), vec![payload]))
+            Some(ValueTy::Con(ctx.env.intern("IO"), vec![payload]))
         }
         _ => None,
     };
@@ -4548,7 +4611,9 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
             // variable.
             {
                 if let Some(declared) = sig_ret.as_ref() {
-                    if let Err(e) = unify_value(&t.vty, declared, &mut ctx.subst, body.span()) {
+                    if let Err(e) =
+                        unify_value(&ctx.env, &t.vty, declared, &mut ctx.subst, body.span())
+                    {
                         ctx.subst.rigid_name = saved_rigid.clone();
                         return Err(e);
                     }
@@ -4565,7 +4630,6 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
         }
         Err(_) => {
             ctx.subst = saved_subst.clone();
-            ctx.next.set(saved_next);
             ctx.decls = saved_decls.clone();
             ctx.locals.clear();
             for (i, p) in params.iter().enumerate() {
@@ -5837,7 +5901,7 @@ fn default_residuals(
             .env
             .vty_of_name(cand)
             .expect("the chosen candidate is a registered type");
-        unify_value(&ValueTy::Var(id), &ty, &mut ctx.subst, first_span)?;
+        unify_value(&ctx.env, &ValueTy::Var(id), &ty, &mut ctx.subst, first_span)?;
         defaulted_any = true;
         // Lowering reads the answer from the recorded dictionaries, so record
         // the defaulted instance at EVERY use site of this variable. A site with
@@ -6047,7 +6111,7 @@ fn decl_scheme(
                 });
             }
             let demanded: Option<&str> = match &concrete {
-                ValueTy::Con(n, _) if n.as_str() == "Integer" => Some("Num"),
+                ValueTy::Con(n, _) if n.as_str(&ctx.env) == "Integer" => Some("Num"),
                 ValueTy::Double => Some("Fractional"),
                 _ => None,
             };
@@ -6124,7 +6188,12 @@ fn decl_scheme(
 /// Resolve an arm/branch body's result value type: a value channel directly,
 /// or a bare `Int`/`Double` literal (signal-rate in v1 but value-compatible in
 /// value positions).
-fn arm_result_vty(bt: ArrowTy, body: &Expr, span: Span) -> Result<ValueTy, CompileError> {
+fn arm_result_vty(
+    env: &TypeEnv,
+    bt: ArrowTy,
+    body: &Expr,
+    span: Span,
+) -> Result<ValueTy, CompileError> {
     if bt.arity_in() != 0 || bt.arity_out() != 1 {
         return Err(CompileError::Type {
             msg: "branch must be a value expression (0->1 value channel)".into(),
@@ -6132,7 +6201,7 @@ fn arm_result_vty(bt: ArrowTy, body: &Expr, span: Span) -> Result<ValueTy, Compi
         });
     }
     match &bt.vty {
-        b if b.is_buffer() => match body {
+        b if b.is_buffer(env) => match body {
             Expr::IntegerLit(_, _) => Ok(ValueTy::Int),
             Expr::FractionalLit(_, _, _) => Ok(ValueTy::Double),
             _ => Err(CompileError::Type {
@@ -6157,6 +6226,50 @@ fn vty_mentions_tyvar(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Con(_, a) => a.iter().any(|x| vty_mentions_tyvar(x, id)),
         // mentioned by the buffer, so a region phantom / quantified element
         // cannot hide inside it.
+        _ => false,
+    }
+}
+
+/// Whether a resolved value type carries a REGION-SCOPED HANDLE (`STRef` or
+/// `STArray`) anywhere inside it.
+///
+/// This is the escape question `runST` has to answer, and it is about the
+/// HANDLE rather than about the phantom variable id. Measured on GHC 9.10.3:
+///
+/// ```text
+/// runST (do { r <- newSTRef 1.0; readSTRef r })     -- Double        → accepted
+/// runST (do { r <- newSTRef 1.0; return r })        -- STRef s Double → rejected
+/// runST (newSTRef 1.0)                              -- STRef s Double → rejected
+/// ```
+///
+/// The payloads rill's inference actually produces for those three spellings
+/// are `Var(30)`, `Con(STRef, [Var(33), Var(34)])` and
+/// `Con(STRef, [TyConVar(1), Var(3)])`, so an id test answers `false` for the
+/// first two and `true` only for the third: it accepts the escaping `STRef`
+/// and refuses the legal `Double` if it is asked for the other polarity.
+///
+/// The region argument is deliberately NOT compared with the phantom: the
+/// handle in the payload carries `Var(33)` while the region variable is
+/// `Var(1)`, because the link between them lives in a different representation.
+/// Any region handle in the result escapes *some* region and the only candidate
+/// here is the one `runST` is closing, so the head name is the whole rule.
+///
+/// Nested positions count, because a handle under a constructor or a lambda is
+/// just as untouchable: `runST (return (\r -> r))` would be
+/// `STRef s a -> STRef s a`, which GHC rejects as well.
+fn escapes_the_region(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> bool {
+    match t {
+        // `STRef`/`STArray` are plain `data` declarations in the PRELUDE, so a
+        // handle is an ordinary `Con` whose head is that declared name. A
+        // `newtype` needs no separate arm: `ValueTy` has ONE application shape
+        // (`Con`), and whether a head is a newtype is a registry question.
+        ValueTy::Con(head, args) => {
+            env.names.sym_is(*head, "STRef")
+                || env.names.sym_is(*head, "STArray")
+                || args.iter().any(|a| escapes_the_region(env, a))
+        }
+        ValueTy::TyConApp(_, args) => args.iter().any(|a| escapes_the_region(env, a)),
+        ValueTy::Thunk(arg, ret) => escapes_the_region(env, arg) || escapes_the_region(env, ret),
         _ => false,
     }
 }
@@ -6264,7 +6377,7 @@ fn infer_guarded_arm_body(
         if let Some(g) = g {
             let gt = infer_expr(ctx, g)?;
             if gt.arity_out() != 1
-                || !matches!(ctx.subst.resolve_value(&gt.vty), t if t == ValueTy::bool_ty())
+                || !matches!(ctx.subst.resolve_value(&gt.vty), t if t == ValueTy::bool_ty(&ctx.env))
             {
                 return Err(CompileError::Type {
                     msg: "match guard must be a Bool value".into(),
@@ -6273,9 +6386,9 @@ fn infer_guarded_arm_body(
             }
         }
         let bt = infer_expr_expected(ctx, body, expected.clone())?;
-        let bv = arm_result_vty(bt, body, body.span())?;
+        let bv = arm_result_vty(&ctx.env, bt, body, body.span())?;
         if let Some(acc) = result {
-            unify_value(acc, &bv, &mut ctx.subst, body.span())?;
+            unify_value(&ctx.env, acc, &bv, &mut ctx.subst, body.span())?;
         } else {
             *result = Some(bv);
         }
@@ -6402,10 +6515,10 @@ fn bind_pattern(
                     if ctx
                         .env
                         .data_types
-                        .get(&n.as_str())
+                        .get(&n.as_str(&ctx.env))
                         .is_some_and(|i| !i.constructors().is_empty()) =>
                 {
-                    n.as_str()
+                    n.as_str(&ctx.env)
                 }
                 _ => fallback_sum.to_string(),
             };
@@ -6508,19 +6621,33 @@ fn check_scalar_pattern(
             // against an `Integer`/`Double` scrutinee.
             let resolved = ctx.subst.resolve_value(scrutinee_vty);
             if matches!(resolved, ValueTy::Int | ValueTy::Double)
-                || crate::types::ty::is_integer_ty(&resolved)
+                || ctx.env.is_integer_ty(&resolved)
             {
                 Ok(())
             } else {
-                unify_value(scrutinee_vty, &ValueTy::Int, &mut ctx.subst, arm_span)
+                unify_value(
+                    &ctx.env,
+                    scrutinee_vty,
+                    &ValueTy::Int,
+                    &mut ctx.subst,
+                    arm_span,
+                )
             }
         }
-        Pattern::FractionalLit(..) => {
-            unify_value(scrutinee_vty, &ValueTy::Double, &mut ctx.subst, arm_span)
-        }
-        Pattern::LitStr(_) => {
-            unify_value(scrutinee_vty, &ValueTy::String, &mut ctx.subst, arm_span)
-        }
+        Pattern::FractionalLit(..) => unify_value(
+            &ctx.env,
+            scrutinee_vty,
+            &ValueTy::Double,
+            &mut ctx.subst,
+            arm_span,
+        ),
+        Pattern::LitStr(_) => unify_value(
+            &ctx.env,
+            scrutinee_vty,
+            &ValueTy::String,
+            &mut ctx.subst,
+            arm_span,
+        ),
         Pattern::Ctor(_, _) => Err(CompileError::Type {
             msg: "constructor pattern requires a sum scrutinee".into(),
             span: arm_span,
@@ -6684,7 +6811,7 @@ fn infer_literal(
         ctx.literal_vars.insert((span.start, span.end), id);
     }
     if let Some(exp) = expected {
-        unify_value(&v, &exp, &mut ctx.subst, span)?;
+        unify_value(&ctx.env, &v, &exp, &mut ctx.subst, span)?;
     }
     // The residual names the literal's class variable, so a later unification of
     // that variable is visible to stages 2 and 3.
@@ -6758,7 +6885,7 @@ fn infer_expr_expected(
             // lowering.
             let ann = annot_type_vty(ctx, ty);
             let inner = infer_expr_expected(ctx, expr, Some(ann.clone()))?;
-            unify_value(&inner.vty, &ann, &mut ctx.subst, *span)?;
+            unify_value(&ctx.env, &inner.vty, &ann, &mut ctx.subst, *span)?;
             Ok(ArrowTy::value(ctx.subst.resolve_value(&ann)))
         }
         Expr::Apply { callee, args, span } => match callee.as_ref() {
@@ -6829,7 +6956,7 @@ fn infer_expr_expected(
             if let Some(ValueTy::Con(name, cargs)) = wanted {
                 if cargs.is_empty() {
                     let ctor_fields: Option<Vec<(String, ValueTy)>> =
-                        match ctx.env.data_types.get(&name.as_str()) {
+                        match ctx.env.data_types.get(&name.as_str(&ctx.env)) {
                             Some(crate::types::ty::DataInfo::Data(ctors)) => {
                                 ctors.first().map(|c| {
                                     c.fields
@@ -6846,7 +6973,7 @@ fn infer_expr_expected(
                                 fields.iter().find(|(n, _)| n.as_str() == fname.as_str())
                             {
                                 let at = infer_expr_expected(ctx, e, Some(fty.clone()))?;
-                                unify_value(&at.vty, &fty, &mut ctx.subst, e.span())?;
+                                unify_value(&ctx.env, &at.vty, &fty, &mut ctx.subst, e.span())?;
                             }
                         }
                         return Ok(ArrowTy::value_channel(ValueTy::Con(name, Vec::new())));
@@ -6868,11 +6995,18 @@ fn infer_expr_expected(
                     });
                 }
             }
-            // An actor param is a control value: in a signal position it is a
-            // signal constant (`Buffer`), elsewhere a numeric scalar. Leave it
-            // unresolved so the surrounding arithmetic/combinator pins it.
-            let s = ctx.fresh_vty();
-            Ok(ArrowTy::uniform(0, 1, s))
+            // An actor param ALWAYS reads a `Double`: lowering emits
+            // `ValueReadParam`, which allocates `Value::Double` unconditionally
+            // (`lower.rs` returns `ValueTy::Double` for the same expression).
+            // Leaving the type as a fresh variable made the surface disagree
+            // with the value: measured, `?level` typed as `Var(2)` while `?level
+            // + 0.0` typed as `Double`, so `show ?level` resolved `Show` by
+            // defaulting the free variable to `Integer` and dispatched to the
+            // INTEGER implementation — which then read a `Double` and produced
+            // no value at all ("primitive effect StreamWrite has an unbound
+            // operand at position 0"). A parameter is a scalar; saying so is the
+            // one honest answer.
+            Ok(ArrowTy::uniform(0, 1, ValueTy::Double))
         }
         Expr::FieldProject {
             record,
@@ -6902,7 +7036,7 @@ fn infer_expr_expected(
                 // raw `Var(2)`).
                 let arity = ctx.env.type_ctor_arity(rec_name).unwrap_or(0);
                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect::<Vec<_>>();
-                Some(ValueTy::Con(Symbol::intern(rec_name), args))
+                Some(ValueTy::Con(ctx.env.intern(rec_name), args))
             } else {
                 None
             };
@@ -6918,41 +7052,50 @@ fn infer_expr_expected(
                 });
             }
             match &t.vty {
-                ValueTy::Con(name, args) => match ctx.env.data_types.get(&name.as_str()) {
-                    // An OPAQUE type is a handle: it has no fields, and saying so
-                    // is a different answer from "no field `x` here".
-                    Some(DataInfo::Opaque) => Err(CompileError::Type {
-                        msg: format!("opaque type `{name}` has no fields"),
-                        span: *span,
-                    }),
-                    Some(info) => {
-                        let fty = info.field_named(field).map(|(_, f)| f.ty.clone());
-                        match fty {
-                            // Parameterized user data (`data Box a = Box { value: a }`,
-                            // `data Kleisli m a b = Kleisli { unKleisli: a -> m b }`):
-                            // substitute the record's concrete type args for the
-                            // field type's placeholder positions.
-                            Some(ft) if !args.is_empty() => {
-                                Ok(ArrowTy::value_channel(substitute_field_params(&ft, args)))
+                ValueTy::Con(name, args)
+                    if !ctx.env.newtypes.contains_key(&name.as_str(&ctx.env)) =>
+                {
+                    match ctx.env.data_types.get(&name.as_str(&ctx.env)) {
+                        // An OPAQUE type is a handle: it has no fields, and saying so
+                        // is a different answer from "no field `x` here".
+                        Some(DataInfo::Opaque) => Err(CompileError::Type {
+                            msg: format!("opaque type `{}` has no fields", ctx.env.name_of(*name)),
+                            span: *span,
+                        }),
+                        Some(info) => {
+                            let fty = info.field_named(field).map(|(_, f)| f.ty.clone());
+                            match fty {
+                                // Parameterized user data (`data Box a = Box { value: a }`,
+                                // `data Kleisli m a b = Kleisli { unKleisli: a -> m b }`):
+                                // substitute the record's concrete type args for the
+                                // field type's placeholder positions.
+                                Some(ft) if !args.is_empty() => {
+                                    Ok(ArrowTy::value_channel(substitute_field_params(&ft, args)))
+                                }
+                                Some(ft) => Ok(ArrowTy::value_channel(ft)),
+                                None => Err(CompileError::Type {
+                                    msg: format!(
+                                        "no field `{field}` in `{}`",
+                                        ctx.env.name_of(*name)
+                                    ),
+                                    span: *span,
+                                }),
                             }
-                            Some(ft) => Ok(ArrowTy::value_channel(ft)),
-                            None => Err(CompileError::Type {
-                                msg: format!("no field `{field}` in `{name}`"),
-                                span: *span,
-                            }),
                         }
+                        None => Err(CompileError::Type {
+                            msg: format!("`{}` is not a record type", ctx.env.name_of(*name)),
+                            span: *span,
+                        }),
                     }
-                    None => Err(CompileError::Type {
-                        msg: format!("`{name}` is not a record type"),
-                        span: *span,
-                    }),
-                },
+                }
                 // A record-style newtype projects its single field, exactly
                 // like a record. The guard asks the REGISTRY, because a newtype
                 // and a data type share the one `Con` shape: without it every
                 // non-record `Con` (`Pair`) fell into this arm and reported
                 // "unknown newtype `Pair`".
-                ValueTy::Con(name, args) if ctx.env.newtypes.contains_key(&name.as_str()) => {
+                ValueTy::Con(name, args)
+                    if ctx.env.newtypes.contains_key(&name.as_str(&ctx.env)) =>
+                {
                     // A record-style newtype projects its single field, exactly
                     // like a record: `newtype Age = Age { unAge :: Int }` makes
                     // `a.unAge` the wrapped value, with the wrapper's parameters
@@ -6960,23 +7103,23 @@ fn infer_expr_expected(
                     let info = ctx
                         .env
                         .newtypes
-                        .get(&name.as_str())
+                        .get(&name.as_str(&ctx.env))
                         .cloned()
                         .ok_or_else(|| CompileError::Type {
-                            msg: format!("unknown newtype `{name}`"),
+                            msg: format!("unknown newtype `{}`", ctx.env.name_of(*name)),
                             span: *span,
                         })?;
                     if info.field.as_deref() != Some(field) {
                         return Err(CompileError::Type {
-                            msg: format!("no field `{field}` in `{name}`"),
+                            msg: format!("no field `{field}` in `{}`", ctx.env.name_of(*name)),
                             span: *span,
                         });
                     }
                     let ft = ctx
                         .env
-                        .newtype_field_vty(&name.as_str(), args)
+                        .newtype_field_vty(&name.as_str(&ctx.env), args)
                         .ok_or_else(|| CompileError::Type {
-                            msg: format!("newtype `{name}` has no field type"),
+                            msg: format!("newtype `{}` has no field type", ctx.env.name_of(*name)),
                             span: *span,
                         })?;
                     Ok(ArrowTy::value_channel(ft))
@@ -6995,7 +7138,7 @@ fn infer_expr_expected(
                         Some(ValueTy::Con(name, args)) => ctx
                             .env
                             .data_types
-                            .get(&name.as_str())
+                            .get(&name.as_str(&ctx.env))
                             .and_then(|info| info.field_named(field))
                             .map(|(_, ft)| {
                                 if args.is_empty() {
@@ -7037,25 +7180,25 @@ fn infer_expr_expected(
             match &rt.vty {
                 ValueTy::Con(name, args) => {
                     if matches!(
-                        ctx.env.data_types.get(&name.as_str()),
+                        ctx.env.data_types.get(&name.as_str(&ctx.env)),
                         Some(DataInfo::Opaque)
                     ) {
                         return Err(CompileError::Type {
-                            msg: format!("opaque type `{name}` has no fields"),
+                            msg: format!("opaque type `{}` has no fields", ctx.env.name_of(*name)),
                             span: *span,
                         });
                     }
                     let fty = ctx
                         .env
                         .data_types
-                        .get(&name.as_str())
+                        .get(&name.as_str(&ctx.env))
                         .and_then(|info| info.field_named(field))
                         .map(|(_, f)| substitute_field_params(&f.ty, args));
                     let fty = match fty {
                         Some(t) => t,
                         None => {
                             return Err(CompileError::Type {
-                                msg: format!("no field `{field}` in `{name}`"),
+                                msg: format!("no field `{field}` in `{}`", ctx.env.name_of(*name)),
                                 span: *span,
                             });
                         }
@@ -7063,7 +7206,7 @@ fn infer_expr_expected(
                     // COW update: the new value must be a constant or a value
                     // channel whose type matches the declared field type.
                     let vt = infer_const_value(ctx, value)?;
-                    unify_value(&vt, &fty, &mut ctx.subst, value.span())?;
+                    unify_value(&ctx.env, &vt, &fty, &mut ctx.subst, value.span())?;
                     Ok(rt)
                 }
                 ValueTy::Var(_) => {
@@ -7115,7 +7258,7 @@ fn infer_expr_expected(
                         let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
                         let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
                         let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
-                        Some(ValueTy::Con(Symbol::intern(&wrapper), args))
+                        Some(ValueTy::Con(ctx.env.intern(&wrapper), args))
                     }
                     _ => None,
                 });
@@ -7157,7 +7300,7 @@ fn infer_expr_expected(
                         while args.len() < arity {
                             args.push(ctx.fresh_vty());
                         }
-                        ValueTy::Con(Symbol::intern(n), args)
+                        ValueTy::Con(ctx.env.intern(n), args)
                     })
                 })
             });
@@ -7173,7 +7316,7 @@ fn infer_expr_expected(
                     span: *span,
                 });
             }
-            if st.vty.is_buffer() {
+            if st.vty.is_buffer(&ctx.env) {
                 return Err(CompileError::Type {
                     msg:
                         "match scrutinee cannot be a signal buffer; match requires a value channel"
@@ -7193,11 +7336,11 @@ fn infer_expr_expected(
             // cannot be pattern-matched (`data W; f w = case w of { … }`).
             if let ValueTy::Con(name, _) = &resolved {
                 if matches!(
-                    ctx.env.data_types.get(&name.as_str()),
+                    ctx.env.data_types.get(&name.as_str(&ctx.env)),
                     Some(DataInfo::Opaque)
                 ) {
                     return Err(CompileError::Type {
-                        msg: format!("opaque type `{name}` cannot be matched"),
+                        msg: format!("opaque type `{}` cannot be matched", ctx.env.name_of(*name)),
                         span: *span,
                     });
                 }
@@ -7207,8 +7350,8 @@ fn infer_expr_expected(
             // constructors decide. That is a question about the constructor
             // (`is_declared_data`), not about the type's shape.
             let scrutinee_sum = match &resolved {
-                ValueTy::Con(name, _) if ctx.env.is_declared_data(&name.as_str()) => {
-                    Some(name.as_str())
+                ValueTy::Con(name, _) if ctx.env.is_declared_data(&name.as_str(&ctx.env)) => {
+                    Some(name.as_str(&ctx.env))
                 }
                 _ => None,
             };
@@ -7225,7 +7368,16 @@ fn infer_expr_expected(
                 // Keep the wrapper's ARGUMENTS: `Box Double` is not `Box`, and
                 // dropping them made an applied wrapper fail to meet its own
                 // pattern (`case b of { Box x -> x }`).
-                ValueTy::Con(nw, args) => Some(ValueTy::Con(*nw, args.clone())),
+                //
+                // A concrete scrutinee type pins the wrapper ONLY when that
+                // type IS a newtype — otherwise EVERY sum match would take this
+                // branch and skip sum totality entirely (measured:
+                // `case True of { True -> 1.0 }` compiled, so a `Bool`/`Maybe`
+                // match missing a constructor was silently accepted).
+                ValueTy::Con(nw, args) if ctx.env.newtypes.contains_key(&nw.as_str(&ctx.env)) => {
+                    Some(ValueTy::Con(*nw, args.clone()))
+                }
+                ValueTy::Con(..) => None,
                 ValueTy::Var(_) => {
                     let mut found: Option<ValueTy> = None;
                     for a in arms {
@@ -7235,7 +7387,7 @@ fn infer_expr_expected(
                             {
                                 let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
                                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
-                                found = Some(ValueTy::Con(Symbol::intern(&wrapper), args));
+                                found = Some(ValueTy::Con(ctx.env.intern(&wrapper), args));
                                 break;
                             }
                         }
@@ -7246,10 +7398,10 @@ fn infer_expr_expected(
             };
             if let Some(ty) = newtype_scrutinee {
                 let nw_name = match &ty {
-                    ValueTy::Con(nw, _) => nw.as_str(),
+                    ValueTy::Con(nw, _) => nw.as_str(&ctx.env),
                     _ => String::new(),
                 };
-                unify_value(&scrutinee_vty, &ty, &mut ctx.subst, *span)?;
+                unify_value(&ctx.env, &scrutinee_vty, &ty, &mut ctx.subst, *span)?;
                 let mut result: Option<ValueTy> = None;
                 for a in arms {
                     let saved = ctx.locals.clone();
@@ -7324,11 +7476,11 @@ fn infer_expr_expected(
                         while args.len() < arity {
                             args.push(ctx.fresh_vty());
                         }
-                        ValueTy::Con(Symbol::intern(&sum_name), args)
+                        ValueTy::Con(ctx.env.intern(&sum_name), args)
                     }
-                    None => ValueTy::Con(Symbol::intern(&sum_name), vec![]),
+                    None => ValueTy::Con(ctx.env.intern(&sum_name), vec![]),
                 };
-                unify_value(&scrutinee_vty, &pin_ty, &mut ctx.subst, *span)?;
+                unify_value(&ctx.env, &scrutinee_vty, &pin_ty, &mut ctx.subst, *span)?;
                 let result =
                     check_match_arms(ctx, &sum_name, &pin_ty, arms, *span, expected.clone())?;
                 Ok(ArrowTy::value_channel(result))
@@ -7359,7 +7511,7 @@ fn infer_expr_expected(
                     span: cond.span(),
                 });
             }
-            if ctx.subst.resolve_value(&ct.vty) != ValueTy::bool_ty() {
+            if ctx.subst.resolve_value(&ct.vty) != ValueTy::bool_ty(&ctx.env) {
                 return Err(CompileError::Type {
                     msg: "if condition must be a Bool value".into(),
                     span: cond.span(),
@@ -7367,9 +7519,9 @@ fn infer_expr_expected(
             }
             let tt = infer_expr_expected(ctx, then, expected.clone())?;
             let et = infer_expr_expected(ctx, els, expected)?;
-            let tv = arm_result_vty(tt, then, then.span())?;
-            let ev = arm_result_vty(et, els, els.span())?;
-            unify_value(&tv, &ev, &mut ctx.subst, *span)?;
+            let tv = arm_result_vty(&ctx.env, tt, then, then.span())?;
+            let ev = arm_result_vty(&ctx.env, et, els, els.span())?;
+            unify_value(&ctx.env, &tv, &ev, &mut ctx.subst, *span)?;
             Ok(ArrowTy::value_channel(tv))
         }
         Expr::Lambda { params, body, span } => {
@@ -7444,7 +7596,7 @@ fn infer_expr_expected(
             // reported "cannot unify Double with Con(\"EqBand\")".
             let want_elem: Option<ValueTy> = match &expected {
                 Some(e) => match ctx.subst.resolve_value(e) {
-                    ValueTy::Con(n, args) if n == "List" && args.len() == 1 => {
+                    ValueTy::Con(n, args) if n.is(&ctx.env, "List") && args.len() == 1 => {
                         Some(args[0].clone())
                     }
                     _ => None,
@@ -7458,7 +7610,7 @@ fn infer_expr_expected(
                     None => infer_const_value(ctx, e)?,
                 };
                 if let Some(prev) = &elem_ty {
-                    unify_value(prev, &et, &mut ctx.subst, e.span())?;
+                    unify_value(&ctx.env, prev, &et, &mut ctx.subst, e.span())?;
                 } else {
                     elem_ty = Some(et);
                 }
@@ -7467,7 +7619,7 @@ fn infer_expr_expected(
                 .map(|t| ctx.subst.resolve_value(&t))
                 .unwrap_or(ValueTy::Double);
             Ok(ArrowTy::value_channel(ValueTy::Con(
-                "List".into(),
+                ctx.env.intern("List"),
                 vec![elem_ty],
             )))
         }
@@ -7480,7 +7632,7 @@ fn infer_expr_expected(
             for (_, ve) in entries {
                 let vt = infer_const_value(ctx, ve)?;
                 if let Some(prev) = &val_ty {
-                    unify_value(prev, &vt, &mut ctx.subst, ve.span())?;
+                    unify_value(&ctx.env, prev, &vt, &mut ctx.subst, ve.span())?;
                 } else {
                     val_ty = Some(vt);
                 }
@@ -7489,7 +7641,7 @@ fn infer_expr_expected(
                 .map(|t| ctx.subst.resolve_value(&t))
                 .unwrap_or(ValueTy::Double);
             Ok(ArrowTy::value_channel(ValueTy::Con(
-                "Map".into(),
+                ctx.env.intern("Map"),
                 vec![ValueTy::String, val_ty],
             )))
         }
@@ -7625,7 +7777,7 @@ fn infer_ref_expected(
                         // constraints land on ONE type: `mempty`'s `m` and the
                         // literal's `a` must be the same variable, which is what
                         // lets `3.5`'s `Fractional` reach this residual.
-                        unify_value(&value_ty, &resolved_exp, &mut ctx.subst, span)?;
+                        unify_value(&ctx.env, &value_ty, &resolved_exp, &mut ctx.subst, span)?;
                         return Ok(ArrowTy::value_channel(resolved_exp));
                     }
                     let param_tys = first;
@@ -7662,7 +7814,12 @@ fn infer_ref_expected(
                     }
                 };
                 // Primitive instance: kernel-backed, no source body.
-                record_selection(ctx, span, &class_name, &selection_evidence(&cv_subst));
+                record_selection(
+                    ctx,
+                    span,
+                    &class_name,
+                    &selection_evidence(&ctx.env, &cv_subst),
+                );
                 if ctx
                     .env
                     .instances
@@ -7725,7 +7882,7 @@ fn infer_ref_expected(
                         method: name,
                         class_var: &class_var,
                         cv_subst: ClassVarSubst::Ty(ValueTy::Con(
-                            Symbol::intern(&ty_name),
+                            ctx.env.intern(&ty_name),
                             Vec::new(),
                         )),
                         sig,
@@ -7884,7 +8041,7 @@ fn infer_ref_expected(
     // a re-pin is an arg-wise unify, not a clobber.
     if let Some(exp) = expected {
         if t.arity_in() == 0 && t.arity_out() == 1 && matches!(&t.vty, ValueTy::Var(_)) {
-            unify_value(&t.vty, &exp, &mut ctx.subst, span)?;
+            unify_value(&ctx.env, &t.vty, &exp, &mut ctx.subst, span)?;
         }
     }
     Ok(t)
@@ -7958,19 +8115,19 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
             // fresh var that unifies with the context. `mempty = list` (Monoid
             // List) must be usable at any element type.
             return Ok(ArrowTy::value_channel(ValueTy::Con(
-                "List".into(),
+                ctx.env.intern("List"),
                 vec![ctx.fresh_vty()],
             )));
         }
         "empty_map" => {
             return Ok(ArrowTy::value_channel(ValueTy::Con(
-                "Map".into(),
+                ctx.env.intern("Map"),
                 vec![ValueTy::String, ValueTy::Double],
             )))
         }
         "empty_set" => {
             return Ok(ArrowTy::value_channel(ValueTy::Con(
-                "Set".into(),
+                ctx.env.intern("Set"),
                 vec![ValueTy::Double],
             )))
         }
@@ -8172,9 +8329,9 @@ fn field_selector_scheme(ctx: &mut Ctx, name: &str) -> Option<ArrowTy> {
     // result type and the argument type share them.
     let args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
     let arg_ty = if ctx.env.newtypes.contains_key(&record) {
-        ValueTy::Con(Symbol::intern(&record), args.clone())
+        ValueTy::Con(ctx.env.intern(&record), args.clone())
     } else {
-        ValueTy::Con(Symbol::intern(&record), args.clone())
+        ValueTy::Con(ctx.env.intern(&record), args.clone())
     };
     let result_ty = if args.is_empty() {
         field_ty
@@ -8529,7 +8686,8 @@ fn infer_chain_over_named(
                 return Err(CompileError::Type {
                     msg: format!(
                         "{what} is applied to more arguments than its type takes: \
-                         its result `{other:?}` is not a function"
+                         its result `{}` is not a function",
+                        ctx.env.type_spelling(&other)
                     ),
                     span,
                 })
@@ -8542,14 +8700,14 @@ fn infer_chain_over_named(
             });
         };
         let at = infer_expr_expected(ctx, arg, Some(param.clone()))?;
-        unify_value(&at.vty, &param, &mut ctx.subst, span)?;
+        unify_value(&ctx.env, &at.vty, &param, &mut ctx.subst, span)?;
         cur = ctx.subst.resolve_value(&rets);
         // More than one argument left: the result must still be callable, which
         // the loop's own head check enforces on the next iteration.
     }
     let final_ty = ctx.subst.resolve_value(&cur);
     if let Some(exp) = expected {
-        unify_value(&final_ty, &exp, &mut ctx.subst, span)?;
+        unify_value(&ctx.env, &final_ty, &exp, &mut ctx.subst, span)?;
     }
     Ok(ArrowTy::value(ctx.subst.resolve_value(&final_ty)))
 }
@@ -8668,7 +8826,7 @@ fn infer_apply_expr(
             let a = (0..args.len()).map(|_| ctx.fresh_vty()).collect::<Vec<_>>();
             let r = ctx.fresh_vty();
             let wanted = nest_thunk(&a, r.clone());
-            unify_value(&cty, &wanted, &mut ctx.subst, span)?;
+            unify_value(&ctx.env, &cty, &wanted, &mut ctx.subst, span)?;
             (a, r)
         }
         _ => {
@@ -8718,7 +8876,7 @@ fn pin_result_to_expected(
         // function type pins nothing.
         if is_concrete_vty(&exp) {
             let ret = ctx.subst.resolve_value(ret);
-            unify_value(&ret, &exp, &mut ctx.subst, span)?;
+            unify_value(&ctx.env, &ret, &exp, &mut ctx.subst, span)?;
         }
     }
     Ok(())
@@ -8986,7 +9144,7 @@ fn infer_kernel(
             let field = ctx.fresh_vty();
             for (i, a) in args.iter().enumerate() {
                 let t = infer_method_value_vty(ctx, a, "argument")?;
-                if let Err(e) = unify_value(&t, &field, &mut ctx.subst, a.span()) {
+                if let Err(e) = unify_value(&ctx.env, &t, &field, &mut ctx.subst, a.span()) {
                     return Err(CompileError::Type {
                         msg: format!(
                             "`{name}` expects both arguments at one `Integral` type; argument {} \
@@ -9011,7 +9169,7 @@ fn infer_kernel(
                 literal: false,
             });
             let ret = if kernel == crate::ast::Kernel::RatioPercent {
-                ValueTy::Con("Ratio".into(), vec![field])
+                ValueTy::Con(ctx.env.intern("Ratio"), vec![field])
             } else {
                 field
             };
@@ -9029,8 +9187,9 @@ fn infer_kernel(
             }
             let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
             unify_value(
+                &ctx.env,
                 &operand,
-                &ValueTy::Con("Integer".into(), vec![]),
+                &ValueTy::Con(ctx.env.intern("Integer"), vec![]),
                 &mut ctx.subst,
                 args[0].span(),
             )
@@ -9049,14 +9208,14 @@ fn infer_kernel(
         crate::ast::Kernel::IntegerToBytes | crate::ast::Kernel::IntegerFromBytes => {
             let (from, to, what) = if kernel == crate::ast::Kernel::IntegerToBytes {
                 (
-                    ValueTy::Con("Integer".into(), vec![]),
-                    ValueTy::Prim("ByteArray#".into()),
+                    ValueTy::Con(ctx.env.intern("Integer"), vec![]),
+                    ValueTy::Prim(ctx.env.intern("ByteArray#")),
                     "an `Integer`",
                 )
             } else {
                 (
-                    ValueTy::Prim("ByteArray#".into()),
-                    ValueTy::Con("Integer".into(), vec![]),
+                    ValueTy::Prim(ctx.env.intern("ByteArray#")),
+                    ValueTy::Con(ctx.env.intern("Integer"), vec![]),
                     "a `ByteArray#`",
                 )
             };
@@ -9067,12 +9226,12 @@ fn infer_kernel(
                 });
             }
             let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
-                CompileError::Type {
+            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
+                |e| CompileError::Type {
                     msg: format!("`{name}` expects {what} argument: {e}"),
                     span: args[0].span(),
-                }
-            })?;
+                },
+            )?;
             Ok(ArrowTy::value_channel(to))
         }
         // The `Show` rendering kernels (`__show_double` etc.): one operand of
@@ -9088,9 +9247,9 @@ fn infer_kernel(
                 crate::ast::Kernel::ShowDouble => (ValueTy::Double, "`Double`"),
                 crate::ast::Kernel::ShowInt => (ValueTy::Int, "`Int`"),
                 crate::ast::Kernel::ShowInteger => {
-                    (ValueTy::Con("Integer".into(), vec![]), "`Integer`")
+                    (ValueTy::Con(ctx.env.intern("Integer"), vec![]), "`Integer`")
                 }
-                crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(), "`Bool`"),
+                crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(&ctx.env), "`Bool`"),
                 _ => (ValueTy::String, "`String`"),
             };
             if args.len() != 1 {
@@ -9100,19 +9259,23 @@ fn infer_kernel(
                 });
             }
             let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
-                CompileError::Type {
+            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
+                |e| CompileError::Type {
                     msg: format!("`{name}` expects a {what} argument: {e}"),
                     span: args[0].span(),
-                }
-            })?;
+                },
+            )?;
             Ok(ArrowTy::value_channel(ValueTy::String))
         }
         crate::ast::Kernel::UnboxInt | crate::ast::Kernel::BoxInt => {
             let (from, to, what) = if kernel == crate::ast::Kernel::UnboxInt {
-                (ValueTy::Int, ValueTy::Prim("Int#".into()), "`Int`")
+                (ValueTy::Int, ValueTy::Prim(ctx.env.intern("Int#")), "`Int`")
             } else {
-                (ValueTy::Prim("Int#".into()), ValueTy::Int, "`Int#`")
+                (
+                    ValueTy::Prim(ctx.env.intern("Int#")),
+                    ValueTy::Int,
+                    "`Int#`",
+                )
             };
             if args.len() != 1 {
                 return Err(CompileError::Type {
@@ -9121,20 +9284,24 @@ fn infer_kernel(
                 });
             }
             let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
-                CompileError::Type {
+            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
+                |e| CompileError::Type {
                     msg: format!("`{name}` expects a {what} argument: {e}"),
                     span: args[0].span(),
-                }
-            })?;
+                },
+            )?;
             Ok(ArrowTy::value_channel(to))
         }
         crate::ast::Kernel::UnboxDouble | crate::ast::Kernel::BoxDouble => {
             let (from, to, what) = if kernel == crate::ast::Kernel::UnboxDouble {
-                (ValueTy::Double, ValueTy::Prim("Double#".into()), "`Double`")
+                (
+                    ValueTy::Double,
+                    ValueTy::Prim(ctx.env.intern("Double#")),
+                    "`Double`",
+                )
             } else {
                 (
-                    ValueTy::Prim("Double#".into()),
+                    ValueTy::Prim(ctx.env.intern("Double#")),
                     ValueTy::Double,
                     "`Double#`",
                 )
@@ -9146,12 +9313,12 @@ fn infer_kernel(
                 });
             }
             let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&operand, &from, &mut ctx.subst, args[0].span()).map_err(|e| {
-                CompileError::Type {
+            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
+                |e| CompileError::Type {
                     msg: format!("`{name}` expects a {what} argument: {e}"),
                     span: args[0].span(),
-                }
-            })?;
+                },
+            )?;
             Ok(ArrowTy::value_channel(to))
         }
     }
@@ -9309,8 +9476,14 @@ fn infer_apply_impl_inner(
         // region result whatever it was, which let `runST 1.0` and
         // `runST (outer Double)` compile here and nowhere else.
         let (ret_vty, is_st) = match &resolved_body {
-            ValueTy::Con(n, st_args) if n == "ST" && st_args.len() == 2 => {
-                unify_value(&st_args[0], &ValueTy::TyConVar(s_id), &mut ctx.subst, span)?;
+            ValueTy::Con(n, st_args) if n.is(&ctx.env, "ST") && st_args.len() == 2 => {
+                unify_value(
+                    &ctx.env,
+                    &st_args[0],
+                    &ValueTy::TyConVar(s_id),
+                    &mut ctx.subst,
+                    span,
+                )?;
                 (st_args[1].clone(), true)
             }
             other => {
@@ -9333,8 +9506,14 @@ fn infer_apply_impl_inner(
         if is_runst_array {
             let payload = ctx.subst.resolve_value(&ret_vty);
             let (index, elem) = match (is_st, &payload) {
-                (true, ValueTy::Con(n, args)) if n == "STArray" && args.len() == 3 => {
-                    unify_value(&args[0], &ValueTy::TyConVar(s_id), &mut ctx.subst, span)?;
+                (true, ValueTy::Con(n, args)) if n.is(&ctx.env, "STArray") && args.len() == 3 => {
+                    unify_value(
+                        &ctx.env,
+                        &args[0],
+                        &ValueTy::TyConVar(s_id),
+                        &mut ctx.subst,
+                        span,
+                    )?;
                     (args[1].clone(), args[2].clone())
                 }
                 _ => {
@@ -9345,12 +9524,16 @@ fn infer_apply_impl_inner(
                     })
                 }
             };
-            // The frozen `Array i e` LEAVES the region: neither half may mention
-            // the phantom (the same check-escaping rule as `runST`).
+            // The frozen `Array i e` LEAVES the region: no handle may survive in
+            // either half (the same rule as `runST`, see
+            // [`escapes_the_region`]). The phantom id itself is not the test —
+            // linking the body's region to `s_id` is what puts `s_id` in
+            // `value_map`, so requiring that key to be absent refused every
+            // legal `runSTArray` whose body used its own region.
             let frozen = ctx
                 .subst
-                .resolve_value(&ValueTy::Con("Array".into(), vec![index, elem]));
-            if vty_mentions_tyvar(&frozen, s_id) || ctx.subst.value_map.contains_key(&s_id) {
+                .resolve_value(&ValueTy::Con(ctx.env.intern("Array"), vec![index, elem]));
+            if escapes_the_region(&ctx.env, &frozen) {
                 return Err(CompileError::Type {
                     msg: "ST region result escapes the phantom type s".into(),
                     span,
@@ -9360,15 +9543,17 @@ fn infer_apply_impl_inner(
                 .insert((span.start, span.end), frozen.clone());
             return Ok(ArrowTy::value_channel(frozen));
         }
-        // Check-escaping: the region result must not mention the phantom. A
-        // signal-rate channel carries no value type variables (its `vty` is a
-        // placeholder), so only value-rate results can escape — `resolve_value`
-        // follows any chain that unified an outer var with the phantom, and
-        // `value_map.contains_key(s_id)` catches the case where a cross-kind
-        // unification bound the phantom itself away into an outer variable
-        // (the phantom leaked even though `s_id` no longer appears).
+        // Check-escaping. See `escapes_the_region`: what escapes a region is a
+        // region-scoped HANDLE in the result, not a mention of the phantom id.
+        // `s_id` being bound by `value_map` is the LINK that ties the body's
+        // region to this one, so it carries no information about escaping;
+        // requiring that key to be absent refused every legal `runST` whose body
+        // used its own region, which GHC 9.10.3 accepts.
         let resolved = ctx.subst.resolve_value(&ret_vty);
-        if vty_mentions_tyvar(&resolved, s_id) || ctx.subst.value_map.contains_key(&s_id) {
+        if std::env::var("RILL_ST").is_ok() {
+            eprintln!("RUNST s_id={} resolved={:?}", s_id, resolved);
+        }
+        if escapes_the_region(&ctx.env, &resolved) {
             return Err(CompileError::Type {
                 msg: "ST region result escapes the phantom type s".into(),
                 span,
@@ -9389,7 +9574,7 @@ fn infer_apply_impl_inner(
         if let Some(exp) = &expected {
             let exp = ctx.subst.resolve_value(exp);
             if matches!(exp, ValueTy::Con(..) | ValueTy::Thunk(..)) {
-                unify_value(&resolved, &exp, &mut ctx.subst, span)?;
+                unify_value(&ctx.env, &resolved, &exp, &mut ctx.subst, span)?;
             }
         }
         return Ok(bt);
@@ -9467,13 +9652,13 @@ fn infer_apply_impl_inner(
             });
         }
         let arg_vty = infer_method_value_vty(ctx, &args[0], "argument")?;
-        if arg_vty != ValueTy::bool_ty() {
+        if arg_vty != ValueTy::bool_ty(&ctx.env) {
             return Err(CompileError::Type {
                 msg: format!("`not` expects a Bool argument, got {arg_vty:?}"),
                 span: args[0].span(),
             });
         }
-        return Ok(ArrowTy::value_channel(ValueTy::bool_ty()));
+        return Ok(ArrowTy::value_channel(ValueTy::bool_ty(&ctx.env)));
     }
     // Binary elementwise buffer ops (`atan2 y x`, `min a b`, `max a b`): each
     // operand may be a Buffer computation or a scalar constant (broadcast), so
@@ -9746,14 +9931,14 @@ fn infer_apply_impl_inner(
                     // types below resolve through the substitution.
                     if let Some(exp) = &expected {
                         let eargs = match ctx.subst.resolve_value(exp) {
-                            ValueTy::Con(n, a) if n == *name => Some(a.clone()),
+                            ValueTy::Con(n, a) if n.is(&ctx.env, name) => Some(a.clone()),
                             _ => None,
                         };
                         if let Some(eargs) = eargs {
                             for (k, t) in eargs.into_iter().enumerate() {
                                 let pid = (k + 1) as u32;
                                 let f = fresh_placeholder_id(pid, &mut placeholder_bindings, ctx);
-                                unify_value(&ValueTy::Var(f), &t, &mut ctx.subst, span)?;
+                                unify_value(&ctx.env, &ValueTy::Var(f), &t, &mut ctx.subst, span)?;
                             }
                         }
                     }
@@ -9778,7 +9963,7 @@ fn infer_apply_impl_inner(
                         // as it infers.
                         let fty_resolved = ctx.subst.resolve_value(&fty);
                         let vt = infer_const_value_expected(ctx, e, Some(&fty_resolved))?;
-                        unify_value(&vt, &fty, &mut ctx.subst, e.span())?;
+                        unify_value(&ctx.env, &vt, &fty, &mut ctx.subst, e.span())?;
                     }
                     // A PARAMETERIZED record (a builtin shape `Pair a b`, a
                     // declared `data Kleisli m a b`, `data ST s a`): resolve each
@@ -9816,7 +10001,7 @@ fn infer_apply_impl_inner(
                             // not the constructor's own spelling.
                             let ty_name = data_name.as_deref().unwrap_or(name);
                             return Ok(ArrowTy::value_channel(ValueTy::Con(
-                                ty_name.into(),
+                                ctx.env.intern(ty_name),
                                 arg_tys,
                             )));
                         }
@@ -9825,7 +10010,7 @@ fn infer_apply_impl_inner(
                         _ => {
                             let ty_name = data_name.as_deref().unwrap_or(name);
                             return Ok(ArrowTy::value_channel(ValueTy::Con(
-                                ty_name.into(),
+                                ctx.env.intern(ty_name),
                                 vec![],
                             )));
                         }
@@ -9871,9 +10056,11 @@ fn infer_apply_impl_inner(
             .newtype_field_vty(&name, &[])
             .unwrap_or(ValueTy::Double);
         let mut field_bindings: HashMap<u32, ValueTy> = HashMap::new();
-        let inner = freshen_placeholders(&field_shape, &mut field_bindings, ctx);
+        let inner = freshen_placeholders(&field_shape, &mut field_bindings, &mut || {
+            ValueTy::Var(ctx.bump())
+        });
         let vt = infer_const_value_expected(ctx, &args[0], Some(&inner))?;
-        unify_value(&vt, &inner, &mut ctx.subst, args[0].span())?;
+        unify_value(&ctx.env, &vt, &inner, &mut ctx.subst, args[0].span())?;
         // The constructor's RESULT is the wrapper applied to the argument types
         // its field determined: `Box 3.5` is `Box Double`, and a wrapper whose
         // field does not mention a parameter (`newtype N a = MkN Int`) leaves
@@ -9887,7 +10074,7 @@ fn infer_apply_impl_inner(
         // rejected every `IO Double -> IO ()` bind with `Unit vs Double`.
         let result_args = wrapper_args_from_field(&ctx.env, &name, &vt);
         return Ok(ArrowTy::value_channel(ValueTy::Con(
-            Symbol::intern(&name),
+            ctx.env.intern(&name),
             result_args,
         )));
     }
@@ -9959,7 +10146,7 @@ fn infer_apply_impl_inner(
                     ctx,
                     span,
                     &class_name,
-                    &ValueTy::Dict(Symbol::intern(&given.class)),
+                    &ValueTy::Dict(ctx.env.intern(&given.class)),
                 );
                 return Ok(at);
             }
@@ -10176,7 +10363,12 @@ fn infer_apply_impl_inner(
                 bind_constraint_instance(ctx, &class_name, &ty_name, &exp, span)?;
                 // The type checker SELECTED an instance here: record the
                 // dictionary lowering must pass (design §3.0 point 3).
-                record_selection(ctx, span, &class_name, &selection_evidence(&cv_subst));
+                record_selection(
+                    ctx,
+                    span,
+                    &class_name,
+                    &selection_evidence(&ctx.env, &cv_subst),
+                );
                 // A PRIMITIVE instance (a compiler kernel: `Num Int`,
                 // `Num Double`, a buffer arithmetic instance, a structural
                 // Eq/Ord) has no source body. Its dictionary entry is the
@@ -10200,7 +10392,12 @@ fn infer_apply_impl_inner(
                     // and `length` recorded exactly ONE selection (the `Monad`),
                     // because this arm returned without writing — which is why
                     // lowering had to keep five separate re-derivation paths.
-                    record_selection(ctx, span, &class_name, &selection_evidence(&cv_subst));
+                    record_selection(
+                        ctx,
+                        span,
+                        &class_name,
+                        &selection_evidence(&ctx.env, &cv_subst),
+                    );
                     // A kernel-backed method: its type IS the class signature
                     // with the class variable solved to the dispatch type. The
                     // arguments are unified against the parameter types so a
@@ -10277,7 +10474,7 @@ fn infer_apply_impl_inner(
                 // the instance's own parameter binding before inlining.
                 for (i, (a, av)) in args.iter().zip(arg_vtys.iter()).enumerate() {
                     if let Some(pt) = param_tys.get(i) {
-                        unify_value(av, pt, &mut ctx.subst, a.span())?;
+                        unify_value(&ctx.env, av, pt, &mut ctx.subst, a.span())?;
                     }
                 }
                 let body_vty = inline_instance_body(
@@ -10289,7 +10486,7 @@ fn infer_apply_impl_inner(
                         method: name,
                         class_var: &class_var,
                         cv_subst: ClassVarSubst::Ty(ValueTy::Con(
-                            Symbol::intern(&ty_name),
+                            ctx.env.intern(&ty_name),
                             Vec::new(),
                         )),
                         sig,
@@ -10360,7 +10557,7 @@ fn infer_apply_impl_inner(
                     });
                     if let Some(exp) = ret_expected {
                         let expected_ret = ret_ty.clone();
-                        let _ = unify_value(&expected_ret, &exp, &mut ctx.subst, span);
+                        let _ = unify_value(&ctx.env, &expected_ret, &exp, &mut ctx.subst, span);
                     }
                     let what = format!("method `{name}` of `{class_name}`");
                     return apply_args_curried(
@@ -10534,7 +10731,7 @@ fn infer_apply_impl_inner(
                     // Unregistered, but the class variable IS concrete: that is
                     // a genuine stage-2 failure and stays with the resolver,
                     // which reports it.
-                    !matches!(selection_evidence(cv_subst), ValueTy::Con(_, _))
+                    !matches!(selection_evidence(&ctx.env, cv_subst), ValueTy::Con(_, _))
                         || !cv_subst_is_head_only(cv_subst, ty_name)
                 });
                 let Some((ty_name, cv_subst)) = dispatch else {
@@ -10581,7 +10778,7 @@ fn infer_apply_impl_inner(
                     // Without this the variable stayed unresolved, lowering had
                     // no instance to select, and it refused `h`.
                     if let Some(exp) = expected.as_ref() {
-                        unify_value(&at.vty, exp, &mut ctx.subst, span)?;
+                        unify_value(&ctx.env, &at.vty, exp, &mut ctx.subst, span)?;
                     }
                     // The class variable may ALREADY be CONCRETE by now: an
                     // expectation on the whole call fixes it before stage 2
@@ -10613,7 +10810,12 @@ fn infer_apply_impl_inner(
                 };
                 // The type checker SELECTED an instance here: record the
                 // dictionary lowering must pass (design §3.0 point 3).
-                record_selection(ctx, span, &class_name, &selection_evidence(&cv_subst));
+                record_selection(
+                    ctx,
+                    span,
+                    &class_name,
+                    &selection_evidence(&ctx.env, &cv_subst),
+                );
                 // Primitive instances (compiler kernels) have no source body:
                 // the dictionary entry is the kernel, selected at lowering, so
                 // inference needs only the method signature.
@@ -10665,7 +10867,7 @@ fn infer_apply_impl_inner(
                     // `2.5` became `Double` — two answers for one `a` — and
                     // lowering had no instance to select.
                     if let Some(exp) = expected.as_ref() {
-                        unify_value(&at.vty, exp, &mut ctx.subst, span)?;
+                        unify_value(&ctx.env, &at.vty, exp, &mut ctx.subst, span)?;
                     }
                     return Ok(at);
                 }
@@ -10823,7 +11025,7 @@ fn infer_apply_impl_inner(
                         .env
                         .instances
                         .get(&class_name)
-                        .and_then(|m| m.get(&c.as_str()));
+                        .and_then(|m| m.get(&c.as_str(&ctx.env)));
                     match inst {
                         Some(i) => {
                             let head_len = i.head_args.len();
@@ -10863,7 +11065,7 @@ fn infer_apply_impl_inner(
             // for all three, and every method call on them failed with "the
             // argument type does not apply `m`".
             let container_head: Option<String> = match &container_vty {
-                ValueTy::Con(c, _) => Some(c.as_str()),
+                ValueTy::Con(c, _) => Some(c.as_str(&ctx.env)),
                 _ => None,
             };
             let (head_args, _) = match &container_head {
@@ -11008,7 +11210,7 @@ fn infer_apply_impl_inner(
                     // until its first use — enough to let a cell from one ST
                     // region be used inside another.
                     if let Some(exp) = param_tys.get(i) {
-                        unify_value(&container_vty, exp, &mut ctx.subst, a.span())?;
+                        unify_value(&ctx.env, &container_vty, exp, &mut ctx.subst, a.span())?;
                     }
                     arg_vtys.push(container_vty.clone());
                 } else {
@@ -11138,10 +11340,10 @@ fn infer_apply_impl_inner(
                 // call defines the arity: bind the local to a fresh nest of the
                 // applied arity and unify the arguments against it.
                 let func_ty = nest_thunk(&arg_tys, ret_tys.clone());
-                unify_value(lty, &func_ty, &mut ctx.subst, span)?;
+                unify_value(&ctx.env, lty, &func_ty, &mut ctx.subst, span)?;
                 for (a, pty) in args.iter().zip(arg_tys.iter()) {
                     let vt = infer_method_value_vty(ctx, a, "argument")?;
-                    unify_value(&vt, pty, &mut ctx.subst, a.span())?;
+                    unify_value(&ctx.env, &vt, pty, &mut ctx.subst, a.span())?;
                 }
                 return Ok(ArrowTy::value_channel(ret_tys.clone()));
             }
@@ -11235,7 +11437,7 @@ fn infer_apply_impl_inner(
                             "argument",
                             Some((*pty).clone()),
                         )?;
-                        unify_value(&vt, pty, &mut ctx.subst, a.span())?;
+                        unify_value(&ctx.env, &vt, pty, &mut ctx.subst, a.span())?;
                     }
                     let remaining: Vec<ValueTy> =
                         arg_tys[args.len()..].iter().map(|a| (*a).clone()).collect();
@@ -11281,7 +11483,7 @@ fn infer_apply_impl_inner(
                     // mismatch thus dumps the recovered `App` shapes as if
                     // they were the user's own source. Point at the missing
                     // signature instead of dumping those shapes.
-                    if let Err(e) = unify_value(&vt, pty, &mut ctx.subst, a.span()) {
+                    if let Err(e) = unify_value(&ctx.env, &vt, pty, &mut ctx.subst, a.span()) {
                         if ctx.retry_inferred_decls.contains(name) {
                             return Err(CompileError::Type {
                                 msg: format!(
@@ -11404,7 +11606,7 @@ fn infer_apply_impl_inner(
                 arg_tys.push(vt);
             }
             let wanted = nest_thunk(&arg_tys, ret.clone());
-            unify_value(&scheme.ty.vty, &wanted, &mut ctx.subst, span)?;
+            unify_value(&ctx.env, &scheme.ty.vty, &wanted, &mut ctx.subst, span)?;
             return Ok(ArrowTy::value_channel(ret));
         }
         if args.len() != scheme_arity {
@@ -11417,7 +11619,7 @@ fn infer_apply_impl_inner(
                 let remaining = scheme_arity - args.len();
                 for a in args {
                     let vt = infer_const_value(ctx, a)?;
-                    unify_value(&vt, &ValueTy::Double, &mut ctx.subst, a.span())?;
+                    unify_value(&ctx.env, &vt, &ValueTy::Double, &mut ctx.subst, a.span())?;
                 }
                 return Ok(ArrowTy::value_channel(nest_thunk(
                     &vec![ValueTy::Double; remaining],
@@ -11474,7 +11676,7 @@ fn infer_apply_impl_inner(
     // is a SIGNAL constant: infer it with `Buffer` expected so the literal
     // unifies as a buffer value, not a value Double.
     let want_buffer = match ctx.subst.resolve_value(&callee.vty) {
-        ValueTy::Thunk(arg, _) => arg.as_ref().is_buffer(),
+        ValueTy::Thunk(arg, _) => arg.as_ref().is_buffer(&ctx.env),
         _ => false,
     };
     let at = if matches!(arg, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _)) && want_buffer
@@ -11583,7 +11785,7 @@ fn check_def_call_args(
                 // 9.10.3 reports `No instance for 'Fractional Int'` (OD-89).
                 // The deferral above is about a variable that a LATER expectation
                 // should decide; a concrete type is not such a variable.
-                unify_value(&actual, &formal, &mut ctx.subst, a.span())?;
+                unify_value(&ctx.env, &actual, &formal, &mut ctx.subst, a.span())?;
                 let _ = &resolved_actual;
             }
             continue;
@@ -11594,7 +11796,7 @@ fn check_def_call_args(
         // only at ITS call site. There is no type to compare, so the argument
         // defers — rejecting it would refuse every higher-order call that passes
         // a named function, which is valid Haskell 2010.
-        if let Err(e) = unify_value(&actual, &formal, &mut ctx.subst, a.span()) {
+        if let Err(e) = unify_value(&ctx.env, &actual, &formal, &mut ctx.subst, a.span()) {
             // PARK M10 — now a contract of Task 10a, not a stopgap.
             //
             // A signature-less definition's parameter types are the shapes its
@@ -11685,19 +11887,20 @@ fn apply_one(
 ) -> Result<ArrowTy, CompileError> {
     match ctx.subst.resolve_value(&callee.vty) {
         ValueTy::Thunk(param, ret) => {
-            unify_value(&arg.vty, param.as_ref(), &mut ctx.subst, span)?;
+            unify_value(&ctx.env, &arg.vty, param.as_ref(), &mut ctx.subst, span)?;
             Ok(ArrowTy::value(ret.as_ref().clone()))
         }
         ValueTy::Var(_) => {
             let p = ctx.fresh_vty();
             let r = ctx.fresh_vty();
             unify_value(
+                &ctx.env,
                 &callee.vty,
                 &ValueTy::thunk(p.clone(), r.clone()),
                 &mut ctx.subst,
                 span,
             )?;
-            unify_value(&arg.vty, &p, &mut ctx.subst, span)?;
+            unify_value(&ctx.env, &arg.vty, &p, &mut ctx.subst, span)?;
             Ok(ArrowTy::value(r))
         }
         _ => Err(CompileError::Type {
@@ -11785,9 +11988,15 @@ fn infer_collection_call(
         }
     };
     // The element type of a `List` value type; Double for a non-list.
+    //
+    // The `List` symbol is resolved ONCE here, before the closure, so the
+    // closure captures a `Symbol` (a `u32`) instead of `ctx`. A closure that
+    // named `ctx` kept the whole context immutably borrowed, which blocked the
+    // `&mut ctx` calls in the same match arms (`E0502`).
+    let list_sym = ctx.env.intern("List");
     let list_elem = |t: &ValueTy| -> ValueTy {
         match t {
-            ValueTy::Con(n, inner) if n == "List" => {
+            ValueTy::Con(n, inner) if *n == list_sym => {
                 inner.first().cloned().unwrap_or(ValueTy::Double)
             }
             _ => ValueTy::Double,
@@ -11803,13 +12012,13 @@ fn infer_collection_call(
     let require_list = |ctx: &mut Ctx, idx: usize, what: &str| -> Result<ValueTy, CompileError> {
         let t = arg_vty(ctx, idx)?;
         match ctx.subst.resolve_value(&t) {
-            ValueTy::Con(n, inner) if n == "List" => {
+            ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
                 Ok(inner.first().cloned().unwrap_or(ValueTy::Double))
             }
             ValueTy::Var(_) => {
                 let elem = ctx.fresh_vty();
-                let list = ValueTy::Con("List".into(), vec![elem.clone()]);
-                unify_value(&list, &t, &mut ctx.subst, args[idx].span())?;
+                let list = ValueTy::Con(ctx.env.intern("List"), vec![elem.clone()]);
+                unify_value(&ctx.env, &list, &t, &mut ctx.subst, args[idx].span())?;
                 Ok(elem)
             }
             other => Err(CompileError::Type {
@@ -11818,7 +12027,9 @@ fn infer_collection_call(
             }),
         }
     };
-    let list_of = |t: &ValueTy| ValueTy::Con("List".into(), vec![list_elem(t)]);
+    // `list_sym` is a captured `Symbol`, so this closure never names `ctx`
+    // either (see `list_elem` above).
+    let list_of = |t: &ValueTy| ValueTy::Con(list_sym, vec![list_elem(t)]);
     match name {
         "length" => {
             if args.len() != 1 {
@@ -11838,8 +12049,11 @@ fn infer_collection_call(
             // be an `Array`) a spurious unification failure.
             let at = arg_vty(ctx, 0)?;
             match ctx.subst.resolve_value(&at) {
-                ValueTy::Con(n, _) if n == "List" => {}
-                ValueTy::Con(n, _) if n == "Map" || n == "Set" || n == "Array" => {}
+                ValueTy::Con(n, _) if n.is(&ctx.env, "List") => {}
+                ValueTy::Con(n, _)
+                    if n.is(&ctx.env, "Map")
+                        || n.is(&ctx.env, "Set")
+                        || n.is(&ctx.env, "Array") => {}
                 ValueTy::Var(_) => {}
                 other => {
                     return Err(CompileError::Type {
@@ -11857,8 +12071,8 @@ fn infer_collection_call(
             let xt = arg_vty(ctx, 0)?;
             let lt = arg_vty(ctx, 1)?;
             let elem = list_elem(&lt);
-            unify_value(&xt, &elem, &mut ctx.subst, args[0].span())?;
-            Ok(ValueTy::Con("List".into(), vec![elem]))
+            unify_value(&ctx.env, &xt, &elem, &mut ctx.subst, args[0].span())?;
+            Ok(ValueTy::Con(ctx.env.intern("List"), vec![elem]))
         }
         "head" => {
             if args.len() != 1 {
@@ -11870,12 +12084,13 @@ fn infer_collection_call(
             let lt = arg_vty(ctx, 0)?;
             let fresh = ctx.fresh_vty();
             unify_value(
+                &ctx.env,
                 &lt,
-                &ValueTy::Con("List".into(), vec![fresh]),
+                &ValueTy::Con(ctx.env.intern("List"), vec![fresh]),
                 &mut ctx.subst,
                 args[0].span(),
             )?;
-            Ok(ValueTy::Con("Maybe".into(), vec![list_elem(&lt)]))
+            Ok(ValueTy::Con(ctx.env.intern("Maybe"), vec![list_elem(&lt)]))
         }
         "tail" => {
             if args.len() != 1 {
@@ -11884,8 +12099,9 @@ fn infer_collection_call(
             let lt = arg_vty(ctx, 0)?;
             let fresh = ctx.fresh_vty();
             unify_value(
+                &ctx.env,
                 &lt,
-                &ValueTy::Con("List".into(), vec![fresh]),
+                &ValueTy::Con(ctx.env.intern("List"), vec![fresh]),
                 &mut ctx.subst,
                 args[0].span(),
             )?;
@@ -11924,7 +12140,7 @@ fn infer_collection_call(
                 });
             }
             let ret_ty = closure_ret;
-            Ok(ValueTy::Con("List".into(), vec![ret_ty]))
+            Ok(ValueTy::Con(ctx.env.intern("List"), vec![ret_ty]))
         }
         "fold" => {
             if args.len() != 3 {
@@ -11980,9 +12196,9 @@ fn infer_collection_call(
                 });
             }
             for (g, w) in got_args.iter().zip(want_args.iter()) {
-                unify_value(g, w, &mut ctx.subst, args[0].span())?;
+                unify_value(&ctx.env, g, w, &mut ctx.subst, args[0].span())?;
             }
-            unify_value(got_ret, &want_ret, &mut ctx.subst, args[0].span())?;
+            unify_value(&ctx.env, got_ret, &want_ret, &mut ctx.subst, args[0].span())?;
             Ok(zt)
         }
         "filter" => {
@@ -11991,7 +12207,7 @@ fn infer_collection_call(
             }
             expect_closure(ctx, 1, "unary")?;
             let elem = require_list(ctx, 1, "source")?;
-            Ok(ValueTy::Con("List".into(), vec![elem]))
+            Ok(ValueTy::Con(ctx.env.intern("List"), vec![elem]))
         }
         "concat_map" => {
             if args.len() != 2 {
@@ -12002,8 +12218,8 @@ fn infer_collection_call(
             let ft0 = arg_vty(ctx, 0)?;
             let ft = ctx.subst.resolve_value(&ft0);
             // See `concat_map_result_elem`: `(a -> List b) -> List a -> List b`.
-            let b = concat_map_result_elem(&ft, elem);
-            Ok(ValueTy::Con("List".into(), vec![b]))
+            let b = ctx.env.concat_map_result_elem(&ft, elem);
+            Ok(ValueTy::Con(ctx.env.intern("List"), vec![b]))
         }
         "append_list" => {
             if args.len() != 2 {
@@ -12016,13 +12232,13 @@ fn infer_collection_call(
             // an ordinary function value instead of only in infix position.
             let lt = arg_vty(ctx, 0)?;
             let elem = match ctx.subst.resolve_value(&lt) {
-                ValueTy::Con(n, inner) if n == "List" => {
+                ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
                     inner.first().cloned().unwrap_or(ValueTy::Double)
                 }
                 ValueTy::Var(_) => {
                     let elem = ctx.fresh_vty();
-                    let list = ValueTy::Con("List".into(), vec![elem.clone()]);
-                    unify_value(&list, &lt, &mut ctx.subst, args[0].span())?;
+                    let list = ValueTy::Con(ctx.env.intern("List"), vec![elem.clone()]);
+                    unify_value(&ctx.env, &list, &lt, &mut ctx.subst, args[0].span())?;
                     elem
                 }
                 // `(++) :: [a] -> [a] -> [a]`: a non-list FIRST operand is a
@@ -12043,8 +12259,8 @@ fn infer_collection_call(
             // and `fold (++) [] [1.0,2.0]` — ill-typed in Haskell 2010 —
             // silently produced no result.
             let rt = arg_vty(ctx, 1)?;
-            let list_ty = ValueTy::Con("List".into(), vec![elem.clone()]);
-            unify_value(&list_ty, &rt, &mut ctx.subst, args[1].span())?;
+            let list_ty = ValueTy::Con(ctx.env.intern("List"), vec![elem.clone()]);
+            unify_value(&ctx.env, &list_ty, &rt, &mut ctx.subst, args[1].span())?;
             Ok(list_ty)
         }
         "concat_string" => {
@@ -12060,14 +12276,20 @@ fn infer_collection_call(
                 return Err(arity_err("1", args.len()));
             }
             let a = arg_vty(ctx, 0)?;
-            unify_value(&ValueTy::String, &a, &mut ctx.subst, args[0].span())?;
+            unify_value(
+                &ctx.env,
+                &ValueTy::String,
+                &a,
+                &mut ctx.subst,
+                args[0].span(),
+            )?;
             Ok(ValueTy::String)
         }
         "list" => {
             if !args.is_empty() {
                 return Err(arity_err("0", args.len()));
             }
-            Ok(ValueTy::Con("List".into(), vec![ValueTy::Double]))
+            Ok(ValueTy::Con(ctx.env.intern("List"), vec![ValueTy::Double]))
         }
         "insert" => match args.len() {
             3 => {
@@ -12079,7 +12301,7 @@ fn infer_collection_call(
                 // (`insert 1 2 m` with `m : Map Int Double`), and the literal's
                 // variable is unresolved until then.
                 check_ord(ctx, &kt, "key")?;
-                Ok(ValueTy::Con("Map".into(), vec![kt, vt]))
+                Ok(ValueTy::Con(ctx.env.intern("Map"), vec![kt, vt]))
             }
             2 => {
                 let kt = arg_vty(ctx, 0)?;
@@ -12090,17 +12312,17 @@ fn infer_collection_call(
                 // instead of staying an unconstrained variable that `check_ord`
                 // then rejects.
                 let elem = match &st {
-                    ValueTy::Con(n, inner) if n == "Set" => {
+                    ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") => {
                         inner.first().cloned().unwrap_or(ValueTy::Double)
                     }
-                    ValueTy::Con(n, inner) if n == "List" => {
+                    ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
                         inner.first().cloned().unwrap_or(ValueTy::Double)
                     }
                     _ => kt.clone(),
                 };
-                unify_value(&kt, &elem, &mut ctx.subst, args[0].span())?;
+                unify_value(&ctx.env, &kt, &elem, &mut ctx.subst, args[0].span())?;
                 check_ord(ctx, &elem, "element")?;
-                Ok(ValueTy::Con("Set".into(), vec![elem]))
+                Ok(ValueTy::Con(ctx.env.intern("Set"), vec![elem]))
             }
             _ => Err(arity_err("2 or 3", args.len())),
         },
@@ -12115,13 +12337,13 @@ fn infer_collection_call(
             let mt = arg_vty(ctx, 1)?;
             let kt = arg_vty(ctx, 0)?;
             let (key_ty, v) = match &mt {
-                ValueTy::Con(n, inner) if n == "Map" => (
+                ValueTy::Con(n, inner) if n.is(&ctx.env, "Map") => (
                     inner.first().cloned().unwrap_or(ValueTy::Int),
                     inner.get(1).cloned().unwrap_or(ValueTy::Double),
                 ),
-                ValueTy::Con(n, inner) if n == "Set" => (
+                ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") => (
                     inner.first().cloned().unwrap_or(ValueTy::Int),
-                    ValueTy::bool_ty(),
+                    ValueTy::bool_ty(&ctx.env),
                 ),
                 _ => (kt.clone(), ValueTy::Double),
             };
@@ -12133,9 +12355,9 @@ fn infer_collection_call(
             // "cannot unify value type Thunk(Var(6), Var(7)) with String",
             // which names neither the class nor the user's function.
             check_ord(ctx, &kt, "key")?;
-            unify_value(&kt, &key_ty, &mut ctx.subst, args[0].span())?;
+            unify_value(&ctx.env, &kt, &key_ty, &mut ctx.subst, args[0].span())?;
             check_ord(ctx, &key_ty, "key")?;
-            Ok(ValueTy::Con("Maybe".into(), vec![v]))
+            Ok(ValueTy::Con(ctx.env.intern("Maybe"), vec![v]))
         }
         "member" => {
             if args.len() != 2 {
@@ -12145,24 +12367,24 @@ fn infer_collection_call(
             let ct = arg_vty(ctx, 1)?;
             let kt = arg_vty(ctx, 0)?;
             let elem = match &ct {
-                ValueTy::Con(n, inner) if n == "Set" || n == "Map" => {
+                ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") || n.is(&ctx.env, "Map") => {
                     inner.first().cloned().unwrap_or(ValueTy::Int)
                 }
-                ValueTy::Con(n, inner) if n == "List" => {
+                ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
                     inner.first().cloned().unwrap_or(ValueTy::Double)
                 }
                 _ => kt.clone(),
             };
-            unify_value(&kt, &elem, &mut ctx.subst, args[0].span())?;
+            unify_value(&ctx.env, &kt, &elem, &mut ctx.subst, args[0].span())?;
             check_ord(ctx, &elem, "element")?;
-            Ok(ValueTy::bool_ty())
+            Ok(ValueTy::bool_ty(&ctx.env))
         }
         "empty_map" => {
             if !args.is_empty() {
                 return Err(arity_err("0", args.len()));
             }
             Ok(ValueTy::Con(
-                "Map".into(),
+                ctx.env.intern("Map"),
                 vec![ValueTy::String, ValueTy::Double],
             ))
         }
@@ -12170,7 +12392,7 @@ fn infer_collection_call(
             if !args.is_empty() {
                 return Err(arity_err("0", args.len()));
             }
-            Ok(ValueTy::Con("Set".into(), vec![ValueTy::Double]))
+            Ok(ValueTy::Con(ctx.env.intern("Set"), vec![ValueTy::Double]))
         }
         _ => Err(CompileError::Type {
             msg: format!("unknown collection op `{name}`"),
@@ -12202,9 +12424,17 @@ mod tests {
     use crate::lexer::tokenize;
     use crate::parser::parse;
 
+    /// Parse and type `src` as a LIBRARY module.
+    ///
+    /// A file with no header IS `module Main` (Haskell 2010 §5.1), so a scalar
+    /// `main` in one owes `IO t` and every inference test that writes
+    /// `main = 1.0` would stop at the ENTRY contract instead of the behaviour it
+    /// measures. The entry contract has its own tests, which go through
+    /// `infer_module` with no header on purpose.
     fn ty_of(src: &str) -> Result<TypedProgram, CompileError> {
+        let src = format!("module Test where\n{src}");
         infer_module(
-            &parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap(),
+            &parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap(),
             Mode::default(),
         )
     }
@@ -12221,7 +12451,7 @@ mod tests {
             vars: vec![7],
             constraints: vec![("Ix".to_string(), 7)],
             ty: ArrowTy {
-                vty: ValueTy::thunk(ValueTy::Var(7), ValueTy::bool_ty()),
+                vty: ValueTy::thunk(ValueTy::Var(7), ValueTy::bool_ty(&TypeEnv::with_builtins())),
             },
             body: None,
         };
@@ -12330,7 +12560,7 @@ mod tests {
         let t = ty_of("foo = do { write Nothing stdout; return () }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("IO".into(), vec![ValueTy::Unit])
+            ValueTy::Con(t.type_env.intern("IO"), vec![ValueTy::Unit])
         );
     }
 
@@ -12376,7 +12606,7 @@ mod tests {
         let t = ty_of(r"foo = sine 440.0 0.5 0.0 * 0.5;").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
         );
     }
 
@@ -12386,7 +12616,7 @@ mod tests {
         let t = ty_of("foo = integrator (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
         );
     }
 
@@ -12446,9 +12676,11 @@ mod tests {
         assert!(ty_of("main x = let g = 0.5 in g * x; other = g").is_err());
     }
 
+    /// [`ty_of`] through the program path (mode-carrying).
     fn ty_with(src: &str) -> Result<TypedProgram, CompileError> {
+        let src = format!("module Test where\n{src}");
         infer_program_with(
-            &parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap(),
+            &parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap(),
             Mode::default(),
         )
     }
@@ -12458,7 +12690,7 @@ mod tests {
         let t = ty_with("foo = lowpass 1000.0 0.7 (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
         );
     }
 
@@ -12494,7 +12726,7 @@ mod tests {
         // A buffer-valued main is the program's single signal output.
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
         );
     }
 
@@ -12646,7 +12878,7 @@ mod tests {
         let t = ty_of(r"foo = sine 440.0 ?gain=0.5 0.0").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
         );
     }
 
@@ -12686,7 +12918,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("Point".into(), vec![])
+            ValueTy::Con(t.type_env.intern("Point"), vec![])
         );
     }
 
@@ -12716,7 +12948,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("Point".into(), vec![])
+            ValueTy::Con(t.type_env.intern("Point"), vec![])
         );
     }
 
@@ -12810,7 +13042,7 @@ mod tests {
         let t2 = ty_of("foo = if 1.0 < 2.0 then 1 else 2").unwrap();
         assert_eq!(
             t2.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("Integer".into(), vec![])
+            ValueTy::Con(t2.type_env.intern("Integer"), vec![])
         );
     }
 
@@ -12835,7 +13067,7 @@ mod tests {
         let t2 = ty_of(r"foo = case 0.0 of { 0.0 -> 1; _ -> 2; }").unwrap();
         assert_eq!(
             t2.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("Integer".into(), vec![])
+            ValueTy::Con(t2.type_env.intern("Integer"), vec![])
         );
     }
 
@@ -12867,7 +13099,7 @@ mod tests {
             ty_of("data P = P { x: Angles }; type Angles = Double; foo = P { x: 1.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("P".into(), vec![])
+            ValueTy::Con(t.type_env.intern("P"), vec![])
         );
     }
 
@@ -12880,7 +13112,7 @@ mod tests {
             ty_of("data P = P { f: Hz }; newtype Hz = Hz Double; foo = P { f: Hz 440.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("P".into(), vec![])
+            ValueTy::Con(t.type_env.intern("P"), vec![])
         );
         // Newtypes are distinct wrappers: a bare Double does not satisfy a Hz
         // field (no automatic wrapping) — this is what the ordering fix buys
@@ -12896,7 +13128,7 @@ mod tests {
             ty_of("data P = P { f: A }; type A = B; type B = Double; foo = P { f: 1.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("P".into(), vec![])
+            ValueTy::Con(t.type_env.intern("P"), vec![])
         );
     }
 
@@ -12921,7 +13153,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con("Point".into(), vec![])
+            ValueTy::Con(t.type_env.intern("Point"), vec![])
         );
     }
 
@@ -12942,7 +13174,7 @@ mod tests {
         match &t.decl_schemes["foo"].ty.vty {
             ValueTy::Thunk(_, ret) => match ret.as_ref() {
                 ValueTy::Con(name, _) => {
-                    assert_eq!(name.as_str(), "Pair");
+                    assert_eq!(name.as_str(&t.type_env), "Pair");
                 }
                 other => panic!("expected Pair result, got {other:?}"),
             },

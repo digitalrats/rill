@@ -102,7 +102,12 @@ fn lazy_sum_ctor_stores_payload_unforced() {
 }
 
 fn compile_ir(src: &str, mode: Mode) -> rill_lang::Ir {
-    let tokens = rill_lang::lexer::tokenize(src).expect("lex");
+    // A LIBRARY module, so `main = <scalar>` is an ordinary binding: a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t` and would stop at the entry contract before the behaviour these
+    // tests measure.
+    let src = format!("module Test where\n{src}");
+    let tokens = rill_lang::lexer::tokenize(&src).expect("lex");
     let mut program = rill_lang::parser::parse(&tokens, src.as_bytes()).expect("parse");
     program.mode = mode;
     let typed = rill_lang::types::infer::infer_module(&program, mode).expect("infer");

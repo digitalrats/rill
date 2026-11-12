@@ -44,7 +44,12 @@ const PROBE_DEF: &str = "mk p v :: ProbeIx i => Pair i i -> Double -> Double = p
 
 /// Infer `src` and return its type environment.
 fn env_of(src: &str) -> TypeEnv {
-    let toks = rill_lang::lexer::tokenize(src).unwrap();
+    // A LIBRARY module: the sources below bind `main = <scalar>` as a probe.
+    // A headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`, so the entry contract would answer about the entry instead of the
+    // constraint registration these cases inspect.
+    let src = format!("module Test where\n{src}");
+    let toks = rill_lang::lexer::tokenize(&src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     infer_module(&prog, Mode::Strict).unwrap().type_env
 }

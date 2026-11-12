@@ -1,6 +1,6 @@
 //! Recursive-descent + Pratt (operator-precedence) parser.
 
-use crate::ast::{Decl, Expr, Kernel, MatchArm, Param, Pattern, Program, TypeExpr};
+use crate::ast::{Decl, Expr, Kernel, MatchArm, Module, Param, Pattern, TypeExpr};
 use crate::error::{CompileError, Span};
 use crate::lexer::{Tok, Token};
 use crate::mode::Mode;
@@ -945,7 +945,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_program(&mut self) -> Result<Program, CompileError> {
+    fn parse_program(&mut self) -> Result<Module, CompileError> {
         let mut mode = Mode::default();
         let mut mode_explicit = false;
         loop {
@@ -985,6 +985,12 @@ impl<'a> Parser<'a> {
         // `where` after the name is consumed as the block opener. A source with
         // no header has `module: None`, which the runner reads as `Main` (GHC
         // 9.10.3 measures that: a headerless file compiles as `Main`).
+        // The header's EXPORT LIST, when written (`module M (x, y) where …`).
+        // `None` = no list (export everything, §5.2); `Some(vec![])` = an empty
+        // list (`module M () where`), which exports nothing. Parsed for real:
+        // it is the module's SURFACE, so a name it lists must be a declaration
+        // of this module (checked at lowering).
+        let mut exports: Option<Vec<String>> = None;
         let module = if self.peek().tok == Tok::KwModule {
             self.bump();
             let (name, _) = self.expect_ident()?;
@@ -997,27 +1003,57 @@ impl<'a> Parser<'a> {
                 name.push('.');
                 name.push_str(&part);
             }
-            // An EXPORT list is accepted and ignored: `module M (x, y) where`.
+            // The EXPORT LIST (`module M (x, y) where`). Each entry is a name;
+            // `Type (..)` and `Type (a, b)` forms list the name plus its
+            // constructors/methods, and only the NAME is what an importer
+            // selects (the members travel with it, as §5.2 defines).
             if self.peek().tok == Tok::LParen {
-                let mut depth = 0usize;
-                loop {
-                    match self.peek().tok {
-                        Tok::LParen => depth += 1,
-                        Tok::RParen => {
-                            depth -= 1;
+                self.bump();
+                let mut listed: Vec<String> = Vec::new();
+                if self.peek().tok != Tok::RParen {
+                    loop {
+                        let (name, _) = self.expect_ident()?;
+                        // A dotted qualifier (`M.x`) or a trailing `(..)`: the
+                        // list is a selection of NAMES this module declares, so
+                        // anything after the name is that name's detail.
+                        let mut name = name;
+                        while self.peek().tok == Tok::Dot {
                             self.bump();
-                            if depth == 0 {
-                                break;
+                            let (part, _) = self.expect_ident()?;
+                            name.push('.');
+                            name.push_str(&part);
+                        }
+                        listed.push(name);
+                        let mut depth = 0usize;
+                        if self.peek().tok == Tok::LParen {
+                            loop {
+                                match self.peek().tok {
+                                    Tok::LParen => depth += 1,
+                                    Tok::RParen => {
+                                        depth -= 1;
+                                        self.bump();
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Tok::Eof => {
+                                        return Err(self.error("unterminated module export list"));
+                                    }
+                                    _ => {}
+                                }
+                                self.bump();
                             }
+                        }
+                        if self.peek().tok == Tok::Comma {
+                            self.bump();
                             continue;
                         }
-                        Tok::Eof => {
-                            return Err(self.error("unterminated module export list"));
-                        }
-                        _ => {}
+                        break;
                     }
-                    self.bump();
                 }
+                self.eat(&Tok::RParen)?;
+                exports = Some(listed);
             }
             self.eat(&Tok::KwWhere)?;
             Some(name)
@@ -1040,8 +1076,9 @@ impl<'a> Parser<'a> {
                 span: self.peek().span,
             });
         }
-        Ok(Program {
+        Ok(Module {
             module,
+            exports,
             mode,
             mode_explicit,
             decls,
@@ -2981,7 +3018,7 @@ fn ctor_alias(name: &str) -> &str {
 }
 
 /// Parse a complete program (list of mutually-recursive top-level definitions).
-pub fn parse(tokens: &[Token], src: &[u8]) -> Result<Program, CompileError> {
+pub fn parse(tokens: &[Token], src: &[u8]) -> Result<Module, CompileError> {
     let mut program = Parser::new(tokens, src).parse_program()?;
     desugar_program(&mut program);
     Ok(program)
@@ -2995,7 +3032,7 @@ pub fn parse(tokens: &[Token], src: &[u8]) -> Result<Program, CompileError> {
 /// A definition's PARAMETERS need no rewrite here: Haskell 2010 §4.4.3.1 makes
 /// `f x = e` SHORTENING for `f = \x -> e`, and [`Parser::parse_equations`]
 /// already wraps them as the body's leading λ-nest ([`Param::lambda_wrap`]).
-pub(crate) fn desugar_program(p: &mut Program) {
+pub(crate) fn desugar_program(p: &mut Module) {
     curry_program(p);
 }
 
@@ -3005,7 +3042,7 @@ pub(crate) fn desugar_program(p: &mut Program) {
 /// again by [`crate::desugar::desugar_program`], which BUILDS applications of its
 /// own (`do` → `bind action (\x -> …)`, sections → lambdas, equations → matches).
 /// Both callers need the same normalization, so it lives in one place.
-pub(crate) fn curry_program(p: &mut Program) {
+pub(crate) fn curry_program(p: &mut Module) {
     curry_decls_in(&mut p.decls);
 }
 
@@ -3179,7 +3216,7 @@ mod tests {
     use crate::lexer::tokenize;
     use num_rational::BigRational;
 
-    fn prog(src: &str) -> Program {
+    fn prog(src: &str) -> Module {
         parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap()
     }
     fn body(src: &str) -> Expr {

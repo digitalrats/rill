@@ -87,7 +87,7 @@ pub(crate) enum StreamHandle {
     ///
     /// `write Nothing` to the console is accepted but inert: the console is the
     /// runner's process-lifetime output handle (the program does not own it),
-    /// so it is never closed. Program-owned sinks ([`StreamHandle::Sink`]) do
+    /// so it is never closed. Module-owned sinks ([`StreamHandle::Sink`]) do
     /// close on `write Nothing`.
     Stdout,
     /// The realized `stderr` sink: line-oriented text captured by the runner
@@ -241,7 +241,7 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// Lines written to `stderr`, in program order.
     pub stderr: Vec<String>,
     /// Delay lines: region-backed ring buffers, one per `@` site.
-    /// Program-level buffer table: one
+    /// Module-level buffer table: one
     /// `RegionHandle<T>` per `Value::Buffer` index, each carved at length
     /// `BUF` from a [`BufferAllocator`] at build. `Value::Buffer(i)` resolves
     /// against `buffers[i]`; mutation is in-place via `with_data_mut`.
@@ -1313,6 +1313,7 @@ mod program_value_tests {
     #[test]
     fn new_program_seats_the_arena_layout() {
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
@@ -1348,6 +1349,7 @@ mod program_value_tests {
         // read the new value through `?name` but the bound built-in would keep
         // its constructed default.
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
@@ -1405,6 +1407,7 @@ mod program_value_tests {
     #[test]
     fn set_param_clamps_to_the_declared_range() {
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
@@ -1458,6 +1461,7 @@ mod program_value_tests {
         // the caller's entry. An in-range pre-seed is the identity and stays
         // untouched; an out-of-range one is pulled into the declared range.
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
@@ -1510,6 +1514,7 @@ mod program_value_tests {
     #[test]
     fn reset_drops_value_track_refs() {
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),

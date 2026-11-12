@@ -19,7 +19,7 @@ fn a_two_parameter_class_head_is_accepted() {
 #[test]
 fn a_single_parameter_class_head_still_works() {
     // The control: this must not regress when the head grows a parameter list.
-    let e = err("typeclass Box a where { unbox: a -> Double; }\nmain = 1.0;");
+    let e = err("module Test where\ntypeclass Box a where { unbox: a -> Double; }\nmain = 1.0;");
     assert!(
         e.is_empty(),
         "a one-parameter class must keep compiling; got: {e:?}"

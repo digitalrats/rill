@@ -1,6 +1,6 @@
 //! End-to-end `type` / `newtype` tests: type synonyms substitute in field
-//! types, and newtype wrappers construct and flow through the value track to
-//! `WorldState::result` as `Value::Newtype`.
+//! types, and a newtype constructor is ERASED — it has no runtime node, so the
+//! payload itself is the value.
 pub mod common;
 
 use common::*;
@@ -18,21 +18,18 @@ fn run(src: &str) -> WorldState<f32, 256> {
 }
 
 #[test]
-fn newtype_construct_runs() {
-    // `h = Hz 440.0` is a newtype constructor; the value output holds a
-    // `Newtype` wrapping the inner `Double(440.0)`.
+fn newtype_constructor_is_erased() {
+    // `h = Hz 440.0` is a newtype constructor, and a newtype has NO runtime
+    // constructor: `Hz 440.0` IS the `Double`. Measured on GHC 9.10.3 —
+    // `seq (N undefined)` diverges on the payload (no node for `seq` to see),
+    // while a one-field `data D = D Double` returns at once (a node exists) —
+    // and the Core of `mk = N` is `mk = \ds -> ds `cast``, a bare coercion.
     let prog = run("newtype Hz = Hz Double; h = Hz 440.0; main = h");
     let v = prog.result().unwrap();
-    let val = prog.arena().get(v).unwrap();
-    let inner = match val {
-        rill_lang::arena::Value::Newtype(r) => *r,
-        other => {
-            panic!("expected a Newtype value, got {:?}", other);
-        }
-    };
     assert_eq!(
-        prog.arena().get(inner).unwrap(),
-        &rill_lang::arena::Value::Double(440.0)
+        prog.arena().get(v).unwrap(),
+        &rill_lang::arena::Value::Double(440.0),
+        "a newtype leaves no wrapper: the payload IS the value"
     );
 }
 

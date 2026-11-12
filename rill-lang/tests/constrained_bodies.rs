@@ -20,8 +20,11 @@ use rill_lang::types::unify::unify_value;
 use rill_lang::types::Subst;
 
 /// `Integer` is `Con("Integer", [])` (a declared sum), not a scalar leaf.
-fn integer_con() -> ValueTy {
-    ValueTy::Con("Integer".into(), vec![])
+///
+/// Minted through `env`: a `Symbol` is only meaningful to the table that issued
+/// it, so a test reads one through the environment it asserts against.
+fn integer_con(env: &TypeEnv) -> ValueTy {
+    ValueTy::Con(env.intern("Integer"), vec![])
 }
 
 /// Whether `t` mentions the type-variable id `id` anywhere (a free `Var`, a
@@ -143,18 +146,19 @@ fn a_constrained_scheme_carries_its_constraint() {
 #[test]
 fn dict_unifies_only_with_the_same_class() {
     let sp = Span::new(0, 1);
-    let num = ValueTy::Dict("Num".into());
-    let eq = ValueTy::Dict("Eq".into());
+    let env = TypeEnv::with_builtins();
+    let num = ValueTy::Dict(env.intern("Num"));
+    let eq = ValueTy::Dict(env.intern("Eq"));
 
     // Same class: the dictionaries are the same type.
     let mut s = Subst::default();
-    unify_value(&num, &num, &mut s, sp).expect("Dict(Num) ~ Dict(Num) must succeed");
-    unify_value(&num, &ValueTy::Dict("Num".into()), &mut s, sp)
+    unify_value(&env, &num, &num, &mut s, sp).expect("Dict(Num) ~ Dict(Num) must succeed");
+    unify_value(&env, &num, &ValueTy::Dict(env.intern("Num")), &mut s, sp)
         .expect("Dict(Num) ~ Dict(Num) must succeed across separate allocations");
 
     // Different classes: a `Num` dictionary is not an `Eq` dictionary.
     let mut s = Subst::default();
-    let err = unify_value(&num, &eq, &mut s, sp).expect_err("Dict(Num) ~ Dict(Eq) must fail");
+    let err = unify_value(&env, &num, &eq, &mut s, sp).expect_err("Dict(Num) ~ Dict(Eq) must fail");
     let msg = err.to_string();
     assert!(
         msg.contains("Num") && msg.contains("Eq"),
@@ -165,18 +169,18 @@ fn dict_unifies_only_with_the_same_class() {
     // the class name.
     for data in [
         ValueTy::Int,
-        ValueTy::Con("Num".into(), vec![]),
-        ValueTy::Con("Num".into(), vec![ValueTy::Int]),
-        ValueTy::Con("Num".into(), vec![]),
+        ValueTy::Con(env.intern("Num"), vec![]),
+        ValueTy::Con(env.intern("Num"), vec![ValueTy::Int]),
+        ValueTy::Con(env.intern("Num"), vec![]),
     ] {
         let mut s = Subst::default();
         assert!(
-            unify_value(&num, &data, &mut s, sp).is_err(),
+            unify_value(&env, &num, &data, &mut s, sp).is_err(),
             "Dict(Num) must not unify with {data:?}"
         );
         let mut s = Subst::default();
         assert!(
-            unify_value(&data, &num, &mut s, sp).is_err(),
+            unify_value(&env, &data, &num, &mut s, sp).is_err(),
             "{data:?} must not unify with Dict(Num)"
         );
     }
@@ -184,14 +188,14 @@ fn dict_unifies_only_with_the_same_class() {
     // A type variable binds to a dictionary (this is how a dictionary
     // parameter's type is solved later), and the binding is recorded.
     let mut s = Subst::default();
-    unify_value(&ValueTy::Var(3), &num, &mut s, sp).expect("a var must bind to a dictionary");
+    unify_value(&env, &ValueTy::Var(3), &num, &mut s, sp).expect("a var must bind to a dictionary");
     assert_eq!(s.resolve_value(&ValueTy::Var(3)), num);
 }
 
 #[test]
 fn dict_has_no_data_interpretation() {
     let env = TypeEnv::with_builtins();
-    let dict = ValueTy::Dict("Num".into());
+    let dict = ValueTy::Dict(env.intern("Num"));
 
     // A dictionary is not a nominal data type: no instance can be selected by
     // its "name", even though the class name is carried as the id.
@@ -202,7 +206,7 @@ fn dict_has_no_data_interpretation() {
     );
     // ... while a real data type of that spelling does.
     assert_eq!(
-        env.type_name_of_vty(&ValueTy::Con("Num".into(), vec![])),
+        env.type_name_of_vty(&ValueTy::Con(env.intern("Num"), vec![])),
         Some("Num".to_string()),
         "control: a nominal data type still names itself"
     );
@@ -225,14 +229,14 @@ fn dict_has_no_data_interpretation() {
     for data in [
         ValueTy::Int,
         ValueTy::Double,
-        integer_con(),
-        ValueTy::bool_ty(),
+        integer_con(&env),
+        ValueTy::bool_ty(&env),
         ValueTy::String,
-        ValueTy::buffer_ty(ValueTy::Double),
+        ValueTy::buffer_ty(&env, ValueTy::Double),
         ValueTy::Unit,
-        ValueTy::Con("Pair".into(), vec![]),
-        ValueTy::Con("Wrap".into(), vec![]),
-        ValueTy::Con("List".into(), vec![]),
+        ValueTy::Con(env.intern("Pair"), vec![]),
+        ValueTy::Con(env.intern("Wrap"), vec![]),
+        ValueTy::Con(env.intern("List"), vec![]),
         ValueTy::thunk(ValueTy::Double, ValueTy::Int),
         ValueTy::Var(0),
         ValueTy::TyConVar(0),
@@ -252,7 +256,7 @@ fn dict_has_no_data_interpretation() {
     // The rank orders type FORMS, not the dictionary's class: two different
     // class witnesses share a rank (a rank comparison can order, never equate).
     assert_eq!(
-        kind_rank(&ValueTy::Dict("Eq".into())),
+        kind_rank(&ValueTy::Dict(TypeEnv::with_builtins().intern("Eq"))),
         dict_rank,
         "the rank is per type form, not per class"
     );
@@ -273,7 +277,14 @@ use common::*;
 
 /// Infer `src`, expecting success.
 fn typed(src: &str) -> rill_lang::types::infer::TypedProgram {
-    let toks = tokenize(src).unwrap();
+    // A LIBRARY module: `main = <scalar>` below is a probe binding, not the
+    // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
+    let src = if src.starts_with("module ") {
+        src.to_string()
+    } else {
+        format!("module Test where\n{src}")
+    };
+    let toks = tokenize(&src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
     infer_module(&prog, Mode::Strict).unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"))
 }
@@ -345,7 +356,7 @@ fn a_superclass_method_resolves_in_a_body() {
     let t = typed("module Test where\nf x y :: Ord a => a -> a -> Bool = (==) x y;\nmain = 0.0;");
     assert_eq!(
         selection_for(&t, "Eq"),
-        Some(ValueTy::Dict("Ord".into())),
+        Some(ValueTy::Dict(t.type_env.intern("Ord"))),
         "`(==)` inside `Ord a =>` records the GIVEN `Ord` witness (the dictionary \
          that arrives), not a concrete Eq instance; selections: {:?}",
         t.dict_selections
@@ -367,7 +378,7 @@ fn a_superclass_method_resolves_in_a_body() {
     let t = typed("module Test where\ng x y :: Ord a => a -> a -> Bool = (<) x y;\nmain = 0.0;");
     assert_eq!(
         selection_for(&t, "Ord"),
-        Some(ValueTy::Dict("Ord".into())),
+        Some(ValueTy::Dict(t.type_env.intern("Ord"))),
         "a DIRECT method of the given class records that class; selections: {:?}",
         t.dict_selections
     );
@@ -390,7 +401,7 @@ fn a_superclass_method_resolves_in_a_body() {
         let prefix = typed(prefix_src);
         assert_eq!(
             selection_for(&infix, class),
-            Some(ValueTy::Dict("Ord".into())),
+            Some(ValueTy::Dict(t.type_env.intern("Ord"))),
             "`{infix_src}` must record the GIVEN `Ord` witness for `{class}`;              selections: {:?}",
             infix.dict_selections
         );

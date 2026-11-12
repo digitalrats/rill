@@ -167,7 +167,7 @@ fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
         "Num",
         &sig,
         &info.var,
-        &[ValueTy::Con("Integer".into(), vec![])],
+        &[ValueTy::Con(env.intern("Integer"), vec![])],
         result,
         || {
             next += 1;
@@ -193,7 +193,7 @@ fn a_known_result_selects_that_instance() {
     for (want, key) in [
         (ValueTy::Double, "Double"),
         (ValueTy::Int, "Int"),
-        (ValueTy::Con("Integer".into(), vec![]), "Integer"),
+        (ValueTy::Con(env.intern("Integer"), vec![]), "Integer"),
     ] {
         match select_from_integer(&env, Some(&want)) {
             Selected::One { key: got, .. } => assert_eq!(got, key),

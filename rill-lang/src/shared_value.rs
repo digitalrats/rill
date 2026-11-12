@@ -41,8 +41,6 @@ pub enum SharedValue {
     Record(Vec<SharedValue>),
     /// A sum-type constructor: its tag plus the payload values.
     Sum(u32, Vec<SharedValue>),
-    /// A `newtype` wrapper's inner value.
-    Newtype(Box<SharedValue>),
     /// A list, in `Cons`/`Nil` shape (so a lazy spine keeps its structure).
     Cons(Box<SharedValue>, Box<SharedValue>),
     /// The empty list.
@@ -135,7 +133,6 @@ pub fn to_shared<'a, T: Transcendental>(
                 .map(|f| deref(*f, get))
                 .collect::<Result<_, _>>()?,
         ),
-        Value::Newtype(inner) => SharedValue::Newtype(Box::new(deref(*inner, get)?)),
         Value::Cons(head, tail) => {
             SharedValue::Cons(Box::new(deref(*head, get)?), Box::new(deref(*tail, get)?))
         }
@@ -204,7 +201,6 @@ pub fn from_shared<T: Transcendental>(
         SharedValue::String(s) => Value::String(s.clone()),
         SharedValue::Record(fields) => Value::Record(rebuild(fields, alloc)?),
         SharedValue::Sum(tag, fields) => Value::Sum(*tag, rebuild(fields, alloc)?),
-        SharedValue::Newtype(inner) => Value::Newtype(from_shared(inner, alloc)?),
         SharedValue::Cons(h, t) => Value::Cons(from_shared(h, alloc)?, from_shared(t, alloc)?),
         SharedValue::Nil => Value::Nil,
         SharedValue::Map(pairs) => {

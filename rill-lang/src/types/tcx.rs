@@ -22,23 +22,24 @@
 //!
 //! # Shape today
 //!
-//! Only `names` is populated. `arena` arrives with the copyable-`ValueTy` step;
-//! the type is here already so the call sites that will need it are written
-//! against a real context rather than a future one.
+//! The name table is [`TypeEnv::names`]. There is no second table here: a
+//! `ValueTy` is STORED inside the environment (`data_types`, `newtypes`,
+//! `scalars`, `decl_schemes`, …), so whoever reads one through the environment
+//! must be able to resolve its `Symbol` with the same object. A table sitting
+//! beside the environment would split the ids in two — the defect this whole
+//! change exists to remove — so the context owns the environment and delegates.
 
-use crate::types::symbol::{Interner, Symbol};
+use crate::types::symbol::Symbol;
 
-/// The tables a type is interpreted against.
+/// The compilation context: everything a type is interpreted against.
 ///
-/// [`TypeEnv`] is a FIELD, not a sibling: the environment is one of the tables a
-/// type is read against, so the context OWNS it. Call sites take `&TyCtxt` where
-/// they took `&TypeEnv`, which is why adding a table later does not add a
-/// parameter everywhere.
+/// [`TypeEnv`] is a FIELD, and it owns the name table ([`TypeEnv::names`]).
+/// Call sites take `&TyCtxt` where they took `&TypeEnv`, which is why adding a
+/// table later does not add a parameter everywhere.
 #[derive(Debug, Default, Clone)]
 pub struct TyCtxt {
-    /// The name table behind every [`Symbol`].
-    pub names: Interner,
-    /// The type registry: scalars, data types, classes, instances, signatures.
+    /// The type registry: scalars, data types, classes, instances, signatures —
+    /// and the name table behind every [`Symbol`].
     pub env: crate::types::ty::TypeEnv,
 }
 
@@ -67,14 +68,16 @@ impl TyCtxt {
     /// `mode` already loaded.
     pub fn with_builtins_mode(mode: crate::mode::Mode) -> TyCtxt {
         TyCtxt {
-            names: Interner::default(),
             env: crate::types::ty::TypeEnv::with_builtins_mode(mode),
         }
     }
 
     /// Intern `name` in this context's table.
-    pub fn intern(&mut self, name: &str) -> Symbol {
-        self.names.intern(name)
+    ///
+    /// Delegates to [`TypeEnv::intern`]: ONE table, so a symbol this context
+    /// hands out always resolves through the environment that carries it.
+    pub fn intern(&self, name: &str) -> Symbol {
+        self.env.intern(name)
     }
 
     /// Compile one module into this context.
@@ -107,10 +110,16 @@ impl TyCtxt {
 
     /// The spelling of `sym`, or `<unknown N>` for an id from another context.
     pub fn name_of(&self, sym: Symbol) -> String {
-        self.names
-            .name_of(sym)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("<unknown {}>", sym.id()))
+        let spelling = self.env.names.name_of(sym);
+        // A symbol from another context's table is an id past the end of this
+        // one. `Interner::name_of` renders that as a placeholder, so the
+        // out-of-context case is detected by the id being out of range rather
+        // than by the text.
+        if (sym.id() as usize) < self.env.names.len() {
+            spelling
+        } else {
+            format!("<unknown {}>", sym.id())
+        }
     }
 }
 
@@ -120,14 +129,14 @@ mod tests {
 
     #[test]
     fn a_context_owns_its_names() {
-        let mut ctxt = TyCtxt::new();
+        let ctxt = TyCtxt::new();
         let list = ctxt.intern("List");
         assert_eq!(ctxt.name_of(list), "List");
     }
 
     #[test]
     fn a_symbol_from_another_context_names_nothing_here() {
-        let mut a = TyCtxt::new();
+        let a = TyCtxt::new();
         let only_here = a.intern("OnlyHere");
         let b = TyCtxt::new();
         assert_eq!(

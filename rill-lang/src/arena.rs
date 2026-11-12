@@ -62,8 +62,6 @@ pub enum ValueKind {
     Record,
     /// Sum-type constructor invocation with a payload of arena refs.
     Sum,
-    /// `newtype`-wrapped inner value.
-    Newtype,
     /// A callable value (unified closure/thunk): captured environment record,
     /// body fragment id, and an optional memo cell.
     Callable,
@@ -295,8 +293,6 @@ pub enum Value<T: rill_core::math::Transcendental> {
     /// boolean is `Sum(0, [])` (`False`) or `Sum(1, [])` (`True`). Nullary
     /// constructors own no children, so the payload vector is empty.
     Sum(u32, Vec<ArenaRef>),
-    /// A single inner value wrapped by a `newtype`.
-    Newtype(ArenaRef),
     /// A callable value: captured env + body fragment + optional memo cell.
     /// `cell: None` = eager closure (no memo); `cell: Some(c)` = lazy thunk
     /// (memoized, call-by-need). Unifies the former `Closure` and `Thunk`.
@@ -488,7 +484,6 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::String(_) => ValueKind::String,
             Value::Record(_) => ValueKind::Record,
             Value::Sum(_, _) => ValueKind::Sum,
-            Value::Newtype(_) => ValueKind::Newtype,
             Value::Callable { .. } => ValueKind::Callable,
             Value::Map { .. } => ValueKind::Map,
             Value::Set { .. } => ValueKind::Set,
@@ -539,7 +534,6 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
                     f(x);
                 }
             }
-            Value::Newtype(inner) => f(*inner),
             Value::Callable { env, arg, cell, .. } => {
                 f(*env);
                 // The suspended application's ARGUMENT is owned by the

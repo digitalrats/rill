@@ -335,7 +335,6 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
         // accepts either the raw closure or (for compatibility with a value
         // that reached here inside a `Sum`) its sole field.
         let un_io = match world.arena.get(action) {
-            Some(Value::Newtype(inner)) => Some(*inner),
             Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
             _ => Some(action),
         };
@@ -721,9 +720,6 @@ fn recount_children<T: Transcendental, const BUF: usize>(
                 _ = world.arena.copy(*f);
             }
         }
-        Value::Newtype(inner) => {
-            _ = world.arena.copy(*inner);
-        }
         Value::Callable { env, cell, .. } => {
             _ = world.arena.copy(*env);
             if let Some(c) = cell {
@@ -984,7 +980,6 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
                 world.arena.drop_ref(*f);
             }
         }
-        Value::Newtype(inner) => world.arena.drop_ref(*inner),
         Value::Callable { env, cell, .. } => {
             world.arena.drop_ref(*env);
             if let Some(c) = cell {
@@ -1036,7 +1031,7 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
 /// Returns `< 0`, `== 0`, or `> 0`.
 ///
 /// Leaves compare by value; a `Sum` by constructor index then payload; a
-/// `Record` by field order; a `Newtype` by its inner value; `List`/`Set`
+/// `Record` by field order; `List`/`Set`
 /// lexicographically over elements; `Array` by bounds then elements
 /// lexicographically; `Map` lexicographically over the sorted (key, value)
 /// pairs; a `Dictionary` by superclass refs, then method slots. Mixed kinds
@@ -1111,7 +1106,6 @@ fn value_cmp_ref<T: Transcendental>(arena: &Arena<Value<T>>, a: &Value<T>, b: &V
         // sorted Map/Set binary search.
         (Double(x), Double(y)) => x.total_cmp(y) as i8,
         (String(x), String(y)) => x.cmp(y) as i8,
-        (Newtype(x), Newtype(y)) => value_cmp(arena, *x, *y),
         (Sum(i, px), Sum(j, py)) => {
             let c = i.cmp(j) as i8;
             if c != 0 {
@@ -1207,7 +1201,6 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         Bytes(_) => 3,
         Record(_) => 4,
         Sum(..) => 5,
-        Newtype(_) => 6,
         Map { .. } => 8,
         Set { .. } => 9,
         Callable { .. } => 10,
@@ -2538,12 +2531,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 _ => world.value_regs[*slot + base] = None,
             }
         }
-        ValueInstr::ValueNewtype { dst, src } => {
-            world.value_regs[*dst + base] = match world.value_regs[*src + base] {
-                Some(sr) => copy_owned(ir, world, sr),
-                None => None,
-            };
-        }
         ValueInstr::ValueUnwrap { dst, src } => {
             world.value_regs[*dst + base] = match world.value_regs[*src + base] {
                 Some(sr) => copy_owned(ir, world, sr),
@@ -3072,7 +3059,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 // Build the effect closure: an argument record owning copies of
                 // the operand refs (the operand registers keep their own).
                 let mut fields: Vec<crate::arena::ArenaRef> = Vec::with_capacity(args.len());
-                for a in args {
+                for (idx, a) in args.iter().enumerate() {
                     let Some(r) = world.value_regs.get(*a + base).copied().flatten() else {
                         // `exec_effect` reads the captured operands
                         // POSITIONALLY, so skipping an unbound one would
@@ -3083,7 +3070,19 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                             world.arena.drop_ref(*f);
                         }
                         world.value_regs[*dst + base] = None;
-                        latch_fault(ir, world, "primitive effect with an unbound operand");
+                        // Name the operand: which effect, which position, which
+                        // register. Without the position the message says only
+                        // "some operand" and the fault cannot be traced to the
+                        // instruction that left the register empty.
+                        latch_fault(
+                            ir,
+                            world,
+                            &format!(
+                                "primitive effect {op:?} has an unbound operand at position \
+                                 {idx} of {} (register {a})",
+                                args.len()
+                            ),
+                        );
                         return;
                     };
                     match copy_owned(ir, world, r) {
@@ -7331,7 +7330,7 @@ fn stream_write<T: Transcendental, const BUF: usize>(
 /// The console streams are output handles of the runner's `realWorld`, not
 /// program-owned streams: writing `Nothing` to one is accepted as the (inert)
 /// io-streams close signal but never closes the process console, so later
-/// writes still appear. Program-owned sinks (`makeOutputStream`) do close.
+/// writes still appear. Module-owned sinks (`makeOutputStream`) do close.
 fn write_console<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -7370,10 +7369,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
     // The action may be a lazy thunk (`let`-bound); force it to WHNF (the IO
     // record) before projecting `unIO`.
     let action = force(ir, world, action, drops);
-    let un_io = match world.arena.get(action) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
-        _ => None,
-    };
+    let un_io = newtype_payload(world, action);
     let Some(un_io) = un_io else {
         latch_fault(ir, world, "`make*Stream` operand is not an IO action");
         return None;
@@ -7416,6 +7412,30 @@ fn stream_handle_index<T: Transcendental, const BUF: usize>(
             latch_fault(ir, world, "expected a stream handle");
             None
         }
+    }
+}
+
+/// The computation inside a `newtype`-shaped effect value.
+///
+/// `ST s a`, `STM a` and `IO a` are `newtype`s, and a newtype's in-memory
+/// representation IS its field's (GHC 9.10.3): `mk = \ds -> ds `cast`` in Core,
+/// a bare `jmp` in the asm. Lowering therefore builds NO wrapper node — the
+/// effect register already holds the computation — so a consumer that projects
+/// "field 0" has nothing to project and must take the value itself.
+///
+/// `Record`/`Sum` are still accepted because a value can reach a runner inside
+/// one (a `Pair`'s field, an older lowering path).
+///
+/// Anything else IS the computation: a newtype has no representation, so there
+/// is no wrapper node to strip.
+fn newtype_payload<T: Transcendental, const BUF: usize>(
+    world: &WorldState<T, BUF>,
+    r: crate::arena::ArenaRef,
+) -> Option<crate::arena::ArenaRef> {
+    match world.arena.get(r) {
+        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
+        // The newtype's field IS the value: no node was built.
+        _ => Some(r),
     }
 }
 
@@ -7508,10 +7528,7 @@ fn run_forked<T: Transcendental, const BUF: usize>(
         // The action is a first-class `IO ()`: project `unIO` and apply it to
         // the world token, exactly as the entry driver does.
         let head = force(ir, world, action, drops);
-        let un_io = match world.arena.get(head) {
-            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
-            _ => None,
-        };
+        let un_io = newtype_payload(world, head);
         if let Some(un_io) = un_io {
             let region_id = world.next_region;
             world.next_region += 1;
@@ -7544,10 +7561,7 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
     let head = force(ir, world, stm_value, drops);
-    let un_stm = match world.arena.get(head) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
-        _ => None,
-    };
+    let un_stm = newtype_payload(world, head);
     // Exactly what `atomically` does with a transaction body, so a branch and a
     // whole transaction cannot disagree about ownership.
     let pair = un_stm
@@ -7588,11 +7602,9 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         // dropping it, which is what makes `retry` leave no trace.
         world.tx = Some(crate::stm::TxLog::default());
         let st_ref = force(ir, world, st_value, drops);
-        // `STM a` is `{ unSTM: State -> Pair State a }`, shaped like `ST a`.
-        let un_st = match world.arena.get(st_ref) {
-            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
-            _ => None,
-        };
+        // `STM a` is `newtype STM a = STM (State -> Pair State a)`, shaped like
+        // `ST a`: the transaction body IS the value.
+        let un_st = newtype_payload(world, st_ref);
         let region_id = world.next_region;
         world.next_region += 1;
         world.region_ids.push(region_id);
@@ -7664,12 +7676,9 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
     // Force it to WHNF before projecting `unST`. (`force` memoizes in place and
     // the caller keeps ownership of `st_value`, so no drop happens here.)
     let st_ref = force(ir, world, st_value, drops);
-    // `ST s a` is `{ unST: STState -> Pair STState a }`: field 0 is the region
-    // computation.
-    let un_st = match world.arena.get(st_ref) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
-        _ => None,
-    };
+    // `ST s a` is `newtype ST s a = ST (STState -> Pair STState a)`, so the
+    // region computation IS the value (no wrapper node).
+    let un_st = newtype_payload(world, st_ref);
     // A region id is a HANDLE, not a stack depth: two live regions must not
     // share one. `next_region` only ever grows, so a released id is never
     // reused by a later region (a stale token would alias it).
@@ -7774,7 +7783,7 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
             }
         }
     }
-    // Program-owned streams die with the region: their arena refs (element
+    // Module-owned streams die with the region: their arena refs (element
     // lists, captured actions/handlers) belong to it. The console slots are the
     // world's and are never in this list.
     // Elements this region pushed onto a stream it does NOT own: drop the refs
@@ -8269,6 +8278,7 @@ mod closure_dispatch_tests {
         // fragment computes const int 7; CallFunc copies the result to the
         // output register.
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: Default::default(),
@@ -8332,6 +8342,7 @@ mod closure_dispatch_tests {
         // The fragment returns 7, so a result of 7 proves the whole chain: the
         // table, the slot index, the callable construction, and the call.
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: Default::default(),
@@ -8400,6 +8411,7 @@ mod closure_dispatch_tests {
         // returns an EAGER closure over fragment 1, which echoes its argument;
         // register 3 is that argument (9).
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: Default::default(),
@@ -8490,6 +8502,7 @@ mod value_track_tests {
         num_value_regs: usize,
     ) -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
@@ -9165,11 +9178,6 @@ mod value_cmp_tests {
         let r2 = a.alloc(Value::Record(vec![f2])).unwrap();
         assert!(value_cmp(&a, r1, r2) < 0, "record field order");
 
-        // Newtype: unwraps to the inner value.
-        let n1 = a.alloc(Value::Newtype(f1)).unwrap();
-        let n2 = a.alloc(Value::Newtype(f2)).unwrap();
-        assert!(value_cmp(&a, n1, n2) < 0, "newtype compares by inner value");
-
         // List: lexicographic, shorter is less when prefixes match.
         let nil = a.alloc(Value::Nil).unwrap();
         let l1 = a.alloc(Value::Cons(f1, nil)).unwrap();
@@ -9273,6 +9281,7 @@ mod lazy_track_tests {
         fragments: Vec<Arc<FragmentIr>>,
     ) -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
@@ -9672,6 +9681,7 @@ mod dictionary_walker_tests {
     /// real world (not a bare arena) is what they run against.
     fn world() -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
+            names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),

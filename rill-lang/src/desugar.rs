@@ -26,13 +26,13 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{Decl, DoStmt, Equation, Expr, MatchArm, Param, Pattern, Program, TypeExpr};
+use crate::ast::{Decl, DoStmt, Equation, Expr, MatchArm, Module, Param, Pattern, TypeExpr};
 use crate::error::{CompileError, Span};
 
 /// Rewrite every equation-surface construct in `program` into the core AST.
 ///
 /// Runs after parsing and before inference.
-pub fn desugar_program(program: &mut Program) -> Result<(), CompileError> {
+pub fn desugar_program(program: &mut Module) -> Result<(), CompileError> {
     program.decls = desugar_decls(std::mem::take(&mut program.decls))?;
     // Every desugaring above BUILDS applications of its own: `do` becomes
     // `bind action (\x -> …)`, guarded equations become matches, operator

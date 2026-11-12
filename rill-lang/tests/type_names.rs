@@ -73,7 +73,11 @@ fn compile_err(src: &str) -> String {
 /// consumer reads, so a registry assertion here is an assertion about the
 /// compiler, not about a test-local copy.
 fn env_of(decls: &str) -> TypeEnv {
-    let src = format!("{decls}\nmain = 1.0;");
+    // A LIBRARY module: `main = 1.0` is a probe binding, and a headerless file
+    // is `module Main` (Haskell 2010 §5.1), where `main` owes `IO t` — the
+    // probe would be an entry-contract error rather than the registry question
+    // these tests ask.
+    let src = format!("module Test where\n{decls}\nmain = 1.0;");
     let toks = rill_lang::lexer::tokenize(&src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Strict)
@@ -111,7 +115,7 @@ fn an_undeclared_type_name_is_rejected() {
     // `Integer` is a DECLARED SUM now, not a scalar leaf.
     assert_eq!(
         env.vty_of_name("Integer"),
-        Some(ValueTy::Con("Integer".into(), vec![]))
+        Some(ValueTy::Con(env.intern("Integer"), vec![]))
     );
     compile("f :: Integer -> Integer; f x = x; main = 1.0;")
         .expect("a registered type name must be accepted");
@@ -216,7 +220,10 @@ fn a_declared_data_type_is_accepted() {
         Some(TypeEntry::TypeCtor { arity: 3 })
     );
     assert!(env.is_type_name("P"));
-    assert_eq!(env.vty_of_name("P"), Some(ValueTy::Con("P".into(), vec![])));
+    assert_eq!(
+        env.vty_of_name("P"),
+        Some(ValueTy::Con(env.intern("P"), vec![]))
+    );
 
     let out = compile("data P = P { x: Int }; f :: P -> Int; f p = p.x; main = f (P { x: 7 });")
         .expect("a declared data type must be accepted");
@@ -299,7 +306,7 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     let env = env_of("data Box a = Box { v: a }; type IntBox = Box Int;");
     assert_eq!(
         env.vty_of_name("IntBox"),
-        Some(ValueTy::Con("Box".into(), vec![ValueTy::Int]))
+        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::Int]))
     );
     assert_eq!(
         env.kind_of("IntBox"),
@@ -314,13 +321,13 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     );
     assert_eq!(
         env.vty_of_name("IntBox2"),
-        Some(ValueTy::Con("Box".into(), vec![ValueTy::Int]))
+        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::Int]))
     );
     assert_eq!(
         env.vty_of_name("PairBox"),
         Some(ValueTy::Con(
-            "Box".into(),
-            vec![ValueTy::Con("Box".into(), vec![ValueTy::Int])]
+            env.intern("Box"),
+            vec![ValueTy::Con(env.intern("Box"), vec![ValueTy::Int])]
         ))
     );
 
@@ -359,7 +366,7 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
             "L".into(),
             vec![TypeExpr::TName("Int".into())]
         )),
-        Some(ValueTy::Con("List".into(), vec![ValueTy::Int]))
+        Some(ValueTy::Con(env.intern("List"), vec![ValueTy::Int]))
     );
 
     // A synonym of a PARTIALLY APPLIED target is `* -> *` too (`type F = Pair
@@ -372,8 +379,8 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
             vec![TypeExpr::TName("Bool".into())]
         )),
         Some(ValueTy::Con(
-            "Pair".into(),
-            vec![ValueTy::Int, ValueTy::bool_ty()]
+            env.intern("Pair"),
+            vec![ValueTy::Int, ValueTy::bool_ty(&env)]
         ))
     );
     let out = compile(
@@ -452,7 +459,7 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
         .expect("a synonym must not hide a signal signature");
     assert_eq!(
         sig.params,
-        vec![ValueTy::Double, ValueTy::buffer_ty(ValueTy::Double)],
+        vec![ValueTy::Double, ValueTy::buffer_ty(&env, ValueTy::Double)],
         "a synonym must denote its target"
     );
     assert_eq!(
@@ -683,7 +690,7 @@ fn a_synonym_chain_through_an_alias_resolves() {
     let env = env_of("type IntList = List Int; type L = IntList;");
     assert_eq!(
         env.vty_of_name("L"),
-        Some(ValueTy::Con("List".into(), vec![ValueTy::Int]))
+        Some(ValueTy::Con(env.intern("List"), vec![ValueTy::Int]))
     );
     let out = compile(
         "type IntList = List Int; type L = IntList; f :: L -> Int; f xs = length xs; main = f [7]",

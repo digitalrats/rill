@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Decl, Expr, MatchArm, Pattern, Program};
+use crate::ast::{Decl, Expr, MatchArm, Module, Pattern};
 use crate::mode::Mode;
 
 /// All variable bindings introduced by a pattern (for shadowing-aware
@@ -1206,14 +1206,14 @@ fn merge_contexts(
 /// would fork the stateful process. They are left as `Expr::Ref`s so lowering
 /// can lift them once and route multiple consumers to the single instance.
 /// Open blocks (macros) are still inlined as before.
-pub fn reduce_with_cafs(program: &Program, cafs: &HashSet<String>) -> Program {
+pub fn reduce_with_cafs(program: &Module, cafs: &HashSet<String>) -> Module {
     reduce_with_cafs_mode(program, cafs, program.mode)
 }
 
 /// Like [`reduce_with_cafs`], carrying the evaluation mode. The mode is
 /// preserved on the returned program; a later task uses it for mode-aware
 /// reduction (recursion-aware CAF extraction in `complete` mode).
-pub fn reduce_with_cafs_mode(program: &Program, cafs: &HashSet<String>, mode: Mode) -> Program {
+pub fn reduce_with_cafs_mode(program: &Module, cafs: &HashSet<String>, mode: Mode) -> Module {
     let mut reducing: HashSet<String> = HashSet::new();
     let top_ctx: HashMap<String, Decl> = program
         .decls
@@ -1236,10 +1236,13 @@ pub fn reduce_with_cafs_mode(program: &Program, cafs: &HashSet<String>, mode: Mo
         .iter()
         .map(|d| (d.name().to_string(), d.clone()))
         .collect();
-    let mut result = Program {
+    let mut result = Module {
         // The reducer rewrites DECLARATIONS; the module's identity travels with
-        // them, so a reduced program is still the module that was parsed.
+        // them, so a reduced program is still the module that was parsed —
+        // including its SURFACE, which is a property of the header, not of the
+        // bodies the reducer rewrites.
         module: program.module.clone(),
+        exports: program.exports.clone(),
         decls: Vec::new(),
         mode: program.mode,
         mode_explicit: program.mode_explicit,
@@ -1262,7 +1265,7 @@ pub fn reduce_with_cafs_mode(program: &Program, cafs: &HashSet<String>, mode: Mo
 /// `let` blocks with all decls inlined collapse to their reduced body.
 /// With no CAF set, every closed top-level local is inlined (back-compat
 /// for callers that do not distinguish CAFs).
-pub fn reduce(program: &Program) -> Program {
+pub fn reduce(program: &Module) -> Module {
     reduce_with_cafs(program, &HashSet::new())
 }
 
@@ -1281,14 +1284,21 @@ mod tests {
         main.body().clone()
     }
 
+    /// The closed-definition names of `src`, typed as a LIBRARY module.
+    ///
+    /// The header is load-bearing for the same reason it is everywhere else in
+    /// these tests: a file with none IS `module Main` (Haskell 2010 §5.1), so a
+    /// scalar `main` in it owes `IO t` and every reduce test would trip the
+    /// ENTRY contract before reaching the rewriting this module exists to do.
     fn caf_names(src: &str) -> std::collections::HashSet<String> {
-        let tokens = tokenize(src).unwrap();
+        let src = format!("module Test where\n{src}");
+        let tokens = tokenize(&src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let typed = infer_module(&program, program.mode).unwrap();
         typed.cafs
     }
 
-    fn reduced_with_cafs(src: &str) -> Program {
+    fn reduced_with_cafs(src: &str) -> Module {
         let tokens = tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let cafs = caf_names(src);

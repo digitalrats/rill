@@ -1,11 +1,11 @@
-//! `Program` ↔ JSON round-trip contract: the AST must survive serialization
+//! `Module` ↔ JSON round-trip contract: the AST must survive serialization
 //! and deserialization unchanged.
 
-use rill_lang::ast::Program;
+use rill_lang::ast::Module;
 use rill_lang::program_serde::{program_from_json, program_to_json};
 
 /// Parse `src` into an AST program.
-fn parse(src: &str) -> Program {
+fn parse(src: &str) -> Module {
     let tokens = rill_lang::lexer::tokenize(src).unwrap();
     rill_lang::parser::parse(&tokens, src.as_bytes()).unwrap()
 }
@@ -18,7 +18,7 @@ fn roundtrip(src: &str) {
         json.contains('\n'),
         "program_to_json must emit pretty-printed JSON"
     );
-    let back: Program = program_from_json(&json).unwrap();
+    let back: Module = program_from_json(&json).unwrap();
     assert_eq!(
         back, program,
         "Program<->JSON round-trip must be exact for:\n{src}"
@@ -94,7 +94,7 @@ fn roundtrips_a_fractional_literal_exactly() {
 
 #[test]
 fn a_fractional_literal_survives_json_with_its_exact_value() {
-    // Assert the VALUE, not only `Program` equality: the serialized form must
+    // Assert the VALUE, not only `Module` equality: the serialized form must
     // carry the ratio's two integers, so `0.1` comes back as `1/10` and never
     // as the nearest double.
     let program = parse("main = 0.1");

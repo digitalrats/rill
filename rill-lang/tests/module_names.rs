@@ -10,7 +10,9 @@ use rill_lang::types::ty::TypeEnv;
 
 /// The rejection message, or an empty string when the program compiled.
 fn err(src: &str) -> String {
-    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
+    // A LIBRARY module — see `env_of`: `main` here is a probe binding.
+    let src = format!("module Test where\n{src}");
+    match rill_lang::compile(&src, rill_lang::mode::Mode::Complete) {
         Ok(_) => String::new(),
         Err(e) => e.to_string(),
     }
@@ -20,7 +22,11 @@ fn err(src: &str) -> String {
 /// reads, so an assertion here is about the compiler, not a test-local copy.
 /// Same shape as `tests/type_names.rs::env_of`.
 fn env_of(decls: &str) -> TypeEnv {
-    let src = format!("{decls}\nmain = 1.0;");
+    // A LIBRARY module: `main = 1.0` below is a probe binding, not the entry.
+    // A headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`, and the entry contract would answer about the entry instead of the
+    // name table these cases inspect.
+    let src = format!("module Test where\n{decls}\nmain = 1.0;");
     let toks = rill_lang::lexer::tokenize(&src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Complete)

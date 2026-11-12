@@ -35,7 +35,12 @@ fn run(src: &str) -> String {
 
 /// The compile error `src` produces, panicking when it compiles.
 fn err(src: &str) -> String {
-    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
+    let src = if src.starts_with("module ") {
+        src.to_string()
+    } else {
+        format!("module Test where\n{src}")
+    };
+    match rill_lang::compile(&src, rill_lang::mode::Mode::Complete) {
         Ok(_) => panic!("must be a compile error:\n{src}"),
         Err(e) => e.to_string(),
     }

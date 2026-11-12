@@ -276,8 +276,9 @@ fn visit(
             ty_key: crate::types::ty::value_type_key(env, ty),
             reason: match ty {
                 ValueTy::Dict(given) => format!(
-                    "abstract witness of the given constraint `{given}`: the dictionary \
-                     arrives as a parameter (design §3.7 step 3), not from this table"
+                    "abstract witness of the given constraint `{}`: the dictionary \
+                     arrives as a parameter (design §3.7 step 3), not from this table",
+                    env.names.name_of(*given)
                 ),
                 other => format!("no instance of `{class}` is registered for `{other:?}`"),
             },

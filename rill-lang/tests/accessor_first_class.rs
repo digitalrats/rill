@@ -189,7 +189,10 @@ fn render_accessor_def_is_idempotent() {
     // signature-less accessor (`at a i = a ! i`) must leave its `sig` at
     // `None`, so the typed-program render emits no `::` on the def and the
     // accessor def alone is a fixed point across render → parse → render.
-    let src = "at a i = a ! i;\n\
+    // A LIBRARY module: `main = <scalar>` below is a probe binding, not the
+    // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
+    let src = "module Test where\n\
+               at a i = a ! i;\n\
                main = at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1;";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let program = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -214,8 +217,9 @@ fn render_accessor_def_is_idempotent() {
     // carries them (the `main` body's record-arg application hits a pre-existing
     // ApplyExpr re-parse gap in the renderer, so the fixed-point assertion
     // below is scoped to the accessor def the plan touches).
-    let render_prog = rill_lang::ast::Program {
+    let render_prog = rill_lang::ast::Module {
         module: program.module.clone(),
+        exports: None,
         mode: program.mode,
         mode_explicit: program.mode_explicit,
         decls: typed
@@ -237,8 +241,9 @@ fn render_accessor_def_is_idempotent() {
     );
     // The accessor def alone is a fixed point: render → parse → render is
     // byte-identical.
-    let at_prog = rill_lang::ast::Program {
+    let at_prog = rill_lang::ast::Module {
         module: typed.program.module.clone(),
+        exports: None,
         mode: typed.mode,
         mode_explicit: false,
         decls: vec![at_def.clone()],

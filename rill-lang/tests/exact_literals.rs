@@ -18,7 +18,7 @@
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use rill_lang::ast::{Expr, Pattern, Program};
+use rill_lang::ast::{Expr, Module, Pattern};
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::lexer::tokenize;
 use rill_lang::parser::parse;
@@ -34,7 +34,7 @@ fn ratio_text(n: &str, d: &str) -> BigRational {
     BigRational::new(n.parse().unwrap(), d.parse().unwrap())
 }
 
-fn program_of(src: &str) -> Program {
+fn program_of(src: &str) -> Module {
     parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap()
 }
 

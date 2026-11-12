@@ -1,17 +1,17 @@
 //! AST → DSL source renderer.
 //!
-//! Converts a parsed [`crate::ast::Program`] back into a rill-lang source
+//! Converts a parsed [`crate::ast::Module`] back into a rill-lang source
 //! string. The renderer is used for round-trip tests that verify
 //! isomorphism between JSON and DSL representations. Rendering is total:
 //! `if` and `match` render every arm, including guarded alternatives.
 
-use crate::ast::{Decl, Expr, Pattern, Program, TypeExpr};
+use crate::ast::{Decl, Expr, Module, Pattern, TypeExpr};
 use crate::error::CompileError;
 use crate::mode::Mode;
 use std::fmt::Write;
 
 /// Render a program as a rill-lang source string.
-pub fn render(program: &Program) -> Result<String, CompileError> {
+pub fn render(program: &Module) -> Result<String, CompileError> {
     let mut buf = String::new();
     if program.mode != Mode::Strict {
         writeln!(buf, "{{-# MODE {} #-}}", mode_name(program.mode)).ok();
@@ -895,8 +895,9 @@ mod tests {
 
     #[test]
     fn render_simple_apply() {
-        let prog = Program {
+        let prog = Module {
             module: None,
+            exports: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -919,8 +920,9 @@ mod tests {
 
     #[test]
     fn render_apply() {
-        let prog = Program {
+        let prog = Module {
             module: None,
+            exports: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -946,8 +948,9 @@ mod tests {
         // `main gain = 2.0 * gain` IS `main = \gain -> 2.0 * gain` (Haskell
         // 2010 §4.4.3.1): the parameter lives in the body's leading λ, so that
         // is where the renderer prints it.
-        let prog = Program {
+        let prog = Module {
             module: None,
+            exports: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -978,8 +981,9 @@ mod tests {
 
     #[test]
     fn render_lambda() {
-        let prog = Program {
+        let prog = Module {
             module: None,
+            exports: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -1015,8 +1019,9 @@ mod tests {
     fn roundtrip_main(src: &str) -> String {
         let tokens = crate::lexer::tokenize(src).unwrap();
         let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
-        let main_program = Program {
+        let main_program = Module {
             module: program.module.clone(),
+            exports: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![program.main_decl().unwrap().clone()],
@@ -1105,8 +1110,9 @@ mod tests {
     fn render_decl_with_signature() {
         // `Decl::Eval` with a `sig` renders the annotation between the head and
         // the `=`.
-        let prog = Program {
+        let prog = Module {
             module: None,
+            exports: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {

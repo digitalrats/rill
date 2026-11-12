@@ -57,6 +57,7 @@ fn foreign_fn_in_brace_where_block_parses() {
     // `parse_where_block` (brace style) to consume — double-eating used to
     // fail with "expected Semi, found Ident(x)".
     let src = r"
+        module Test where
         main = x where { foreign biquad : FixedBuffer Double -> FixedBuffer Double; x = 1.0; }
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -141,7 +142,7 @@ fn foreign_sig_describes_signal_and_scalar_params() {
             ValueTy::Double,
             ValueTy::Double,
             ValueTy::Double,
-            ValueTy::buffer_ty(ValueTy::Double),
+            ValueTy::buffer_ty(&env, ValueTy::Double),
         ]
     );
     assert_eq!(
@@ -215,7 +216,12 @@ fn foreign_fn_types_as_signal_arrow() {
     // scalar params and the signal over the program input — in the unary value
     // model the arrow typing is gone, but the foreign fn over the input still
     // types as a value program (arity_in is always 0; arity_out is 1).
+    // A LIBRARY module. `main = <signal expr>` is a probe binding here; a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`, so the entry contract would answer about the entry instead of the
+    // FFI typing these cases measure.
     let src = r"
+        module Test where
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -266,7 +272,12 @@ fn foreign_fn_lowers_to_callblock() {
     // value-track argument (not a folded param).
     use rill_lang::lower::lower_with_cafs;
 
+    // A LIBRARY module. `main = <signal expr>` is a probe binding here; a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`, so the entry contract would answer about the entry instead of the
+    // FFI typing these cases measure.
     let src = r"
+        module Test where
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -406,7 +417,12 @@ fn foreign_fn_runs_end_to_end() {
     });
     rill_lang::register::register_foreign_generators(&mut ffi);
 
+    // A LIBRARY module. `main = <signal expr>` is a probe binding here; a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`, so the entry contract would answer about the entry instead of the
+    // FFI typing these cases measure.
     let src = r"
+        module Test where
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -426,7 +442,12 @@ fn foreign_fn_not_registered_is_compile_error() {
     use rill_lang::ffi::ForeignRegistry;
 
     let ffi = ForeignRegistry::<f32>::new();
+    // A LIBRARY module. `main = <signal expr>` is a probe binding here; a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`, so the entry contract would answer about the entry instead of the
+    // FFI typing these cases measure.
     let src = r"
+        module Test where
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -447,6 +468,7 @@ fn builtin_catalog_is_auto_registered() {
     // `TypeEnv::foreign_sigs` (SP-3b Task 3). The generator list is a
     // 0-input IO program.
     let src = r#"
+        module Test where
         main = sine 440.0 1.0 0.0;
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -461,7 +483,12 @@ fn signal_input_builtin_legacy_call_style_sugar() {
     // Task 13b: the legacy `_ : onepole 200.0 0.7` combinator style is removed;
     // the same signal-input builtin now applies as an ordinary value function
     // over the program input. This pins the value-model typing.
+    // A LIBRARY module. `main = <signal expr>` is a probe binding here; a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`, so the entry contract would answer about the entry instead of the
+    // FFI typing these cases measure.
     let src = r"
+        module Test where
         foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = onepole 200.0 (square 0.0 1.0 0.0);
     ";
@@ -499,6 +526,7 @@ fn combinator_sugar_binds_both_seq_operands() {
     // now compose as nested `map`s over the program input. The program types
     // as a value program (arity_in 0, arity_out 1).
     let src = r#"
+        module Test where
         main = onepole 1000.0 (onepole 200.0 (square 0.0 1.0 0.0));
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -515,6 +543,7 @@ fn combinator_sugar_rewrites_where_block_defs() {
     // whole value program (FFI effect over the input), and the program types
     // as a value program.
     let src = r#"
+        module Test where
         main = x where { x = onepole 200.0 (square 0.0 1.0 0.0); }
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -532,6 +561,7 @@ fn combinator_sugar_lowers_positionally() {
     use rill_lang::lower::lower_with_cafs;
 
     let src = r#"
+        module Test where
         main = onepole 200.0 (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -565,7 +595,7 @@ fn builtin_catalog_registers_record_data_types() {
             assert!(matches!(
                 &ctor.fields[0].ty,
                 rill_lang::types::ty::ValueTy::Con(head, args)
-                    if head == "List" && args.len() == 1
+                    if head.is(&env, "List") && args.len() == 1
             ));
         }
         other => panic!("EqConfig must be a record, got {other:?}"),
@@ -679,6 +709,7 @@ fn record_default_ffi_applies() {
     // Follow-up A end-to-end: omitted BAND fields in a `bands` list must apply
     // the legacy `EqBand` defaults (`freq: 1000.0`) — not silently 0.0.
     let src = r#"
+        module Test where
         main = eq_parametric { bands: [ { q: 2.0 } ] } (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -699,6 +730,7 @@ fn band_list_flattens_band_fields() {
     // gain_db: 0.0, band_type: 0 } ] }` flattens each band's fields in schema
     // order into the folded param list.
     let src = r#"
+        module Test where
         main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] } (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
@@ -760,6 +792,7 @@ fn eq_parametric_ffi_end_to_end() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"
+        module Test where
         main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] } (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -834,6 +867,7 @@ fn digital_effects_ffi_end_to_end() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"
+        module Test where
         main = delay 0.1 0.3 0.5 (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -863,6 +897,7 @@ fn digital_effects_distortion_runs() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"
+        module Test where
         main = distortion 2.0 1.0 (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -900,6 +935,7 @@ fn digital_effects_limiter_runs() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"
+        module Test where
         main = limiter (-6.0) 0.1 (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -1199,6 +1235,7 @@ fn eq_parametric_ffi_two_bands() {
     rill_lang::register::register_foreign_generators(&mut ffi);
 
     let src = r#"
+        module Test where
         main = eq_parametric { bands: [
             { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 },
             { freq: 3000.0, q: 1.0, gain_db: -3.0, band_type: 4 }

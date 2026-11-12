@@ -12,8 +12,11 @@ use rill_lang::mode::Mode;
 use rill_lang::types::ty::ValueTy;
 
 /// `Integer` is `Con("Integer", [])` (a declared sum), not a scalar leaf.
-fn integer_ty() -> ValueTy {
-    ValueTy::Con("Integer".into(), vec![])
+///
+/// The symbol comes from `env`: a `Symbol` is only meaningful to the table that
+/// issued it, so a test builds one through the environment it asserts against.
+fn integer_ty(env: &rill_lang::types::ty::TypeEnv) -> ValueTy {
+    ValueTy::Con(env.intern("Integer"), vec![])
 }
 
 /// Compile and run `src`, returning the concatenated stdout.
@@ -288,11 +291,21 @@ fn user_def_shadows_builtin_eq_ord_method_names() {
     );
 }
 
-/// Infer the program and return the value type of the binding `x`. Panics when
-/// the program is rejected — use [`infer_err`] for a program that must fail.
-fn infer_x(src: &str) -> ValueTy {
+/// Infer the program and return the value type of the binding `x`, with the
+/// environment its `Symbol`s were minted in. Panics when the program is
+/// rejected — use [`infer_err`] for a program that must fail.
+fn infer_x_typed(src: &str) -> (rill_lang::types::ty::TypeEnv, ValueTy) {
     let typed = infer_typed(src);
-    typed.decl_schemes["x"].ty.vty.clone()
+    (
+        typed.type_env.clone(),
+        typed.decl_schemes["x"].ty.vty.clone(),
+    )
+}
+
+/// [`infer_x_typed`]'s type alone, for a binding whose spelling the test does
+/// not need to read.
+fn infer_x(src: &str) -> ValueTy {
+    infer_x_typed(src).1
 }
 
 /// Infer `src` at `Mode::Complete`, panicking with the diagnostic if rejected.
@@ -326,9 +339,10 @@ fn an_applied_primitive_method_has_its_result_type() {
     // measure the kernel instead.
     // Two targets of the SAME polymorphic method, so the answer comes from the
     // instance and not from a defaulted variable.
+    let (env, got) = infer_x_typed("module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;");
     assert_eq!(
-        infer_x("module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;"),
-        integer_ty(),
+        got,
+        integer_ty(&env),
         "`(fromInteger 1) :: Integer` is the applied RESULT, not the method arrow"
     );
     assert_eq!(
@@ -364,10 +378,8 @@ fn a_result_directed_primitive_method_checks_its_arity() {
         "`fromInteger 1 2 3` must be an arity error"
     );
     // Controls: correct arity still works.
-    assert_eq!(
-        infer_x("module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;"),
-        integer_ty()
-    );
+    let (env, got) = infer_x_typed("module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;");
+    assert_eq!(got, integer_ty(&env));
     assert_eq!(
         infer_x("module Test where\nx :: Double = fromInteger 1;\nmain = 0.0;"),
         ValueTy::Double
@@ -424,8 +436,11 @@ fn a_routed_site_keeps_its_arity_wording() {
     // "expects N argument(s)" message in GHC, so there is none here either.
     assert_eq!(
         msg("module Test where\nx :: Integer = fromInteger 1 2;\nmain = 0.0;"),
+        // The spelling, not `Debug`: a `Symbol` prints as a bare id, and a
+        // user reading a diagnostic must see the type they wrote. GHC names it
+        // the same way ("its type 'a -> Maybe a' has only one").
         "`fromInteger` is applied to more arguments than its type takes: \
-         its result `Con(\"Integer\", [])` is not a function"
+         its result `Integer` is not a function"
     );
     // The runtime-application path (`(\y -> y) 1.0 2.0`): the inner application
     // types `1.0` at the lambda parameter, so the surplus shows as the literal
@@ -437,7 +452,9 @@ fn a_routed_site_keeps_its_arity_wording() {
     // A source-instance method: the surplus applies to its Bool result.
     assert_eq!(
         msg("module Test where\nx :: Double = (<) 1.0 2.0 3.0;\nmain = 0.0;"),
-        "cannot unify value type Con(\"Bool\", []) with Double"
+        // The SPELLING, not `Debug`: `Bool` is what the user wrote, and what
+        // GHC names ("Couldn't match expected type 'Bool'").
+        "cannot unify value type Bool with Double"
     );
     // A source-instance method under its own name, over-applied.
     assert_eq!(

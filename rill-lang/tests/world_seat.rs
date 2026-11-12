@@ -15,7 +15,12 @@ use rill_lang::Ir;
 
 /// Compile `src` to an `Ir` with the given evaluation mode, entry `"main"`.
 fn compile_ir(src: &str, mode: Mode) -> Ir {
-    let tokens = rill_lang::lexer::tokenize(src).expect("lex");
+    // A LIBRARY module, so `main = <scalar>` is an ordinary binding: a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t` and would stop at the entry contract before the behaviour these
+    // tests measure.
+    let src = format!("module Test where\n{src}");
+    let tokens = rill_lang::lexer::tokenize(&src).expect("lex");
     let mut program = rill_lang::parser::parse(&tokens, src.as_bytes()).expect("parse");
     program.mode = mode;
     let mut typed = rill_lang::types::infer::infer_program_with(&program, mode).expect("infer");

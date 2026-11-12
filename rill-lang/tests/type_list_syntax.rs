@@ -361,7 +361,10 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
 
     let schema_of = |field_ty: &str| {
         let src = format!(
-            "data MyBand = MyBand {{ freq: Double }}\n\
+            // A LIBRARY module: `main = 1.0` is a probe binding, not the
+            // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
+            "module Test where\n\
+             data MyBand = MyBand {{ freq: Double }}\n\
              data Cfg = Cfg {{ bands: {field_ty} }}\n\
              main = 1.0"
         );

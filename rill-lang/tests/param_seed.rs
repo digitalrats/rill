@@ -33,7 +33,12 @@ const BUF: usize = 256;
 
 /// Compile `src` to an `Ir` with entry `"main"` (the `world_seat` pipeline).
 fn compile_ir(src: &str) -> Ir {
-    let tokens = rill_lang::lexer::tokenize(src).expect("lex");
+    // A LIBRARY module, so `main = <scalar>` is an ordinary binding: a
+    // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t` and would stop at the entry contract before the behaviour these
+    // tests measure.
+    let src = format!("module Test where\n{src}");
+    let tokens = rill_lang::lexer::tokenize(&src).expect("lex");
     let mut program = rill_lang::parser::parse(&tokens, src.as_bytes()).expect("parse");
     program.mode = Mode::Strict;
     let mut typed =

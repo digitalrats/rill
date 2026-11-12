@@ -81,16 +81,21 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
     /// decides none of this: [`crate::compile`] returns a MODULE, and a module
     /// with no `main` is a perfectly good module.
     pub fn new(ir: Ir, mut world: WorldState<T, BUF>) -> Result<Self, CompileError> {
-        let main = ir.decl("main").ok_or_else(|| {
-            CompileError::Unsupported("`main` is not defined in this module".to_string())
-        })?;
+        let is_io = {
+            let main = ir.decl("main").ok_or_else(|| {
+                CompileError::Unsupported("`main` is not defined in this module".to_string())
+            })?;
+            // The IR carries the name table its own `Symbol`s were made in, so
+            // this reads the entry's type with no type environment in scope —
+            // and without a global.
+            matches!(&main.ty, crate::types::ty::ValueTy::Con(name, args)
+                if ir.names.sym_is(*name, "IO") && args.len() == 1)
+        };
         if !ir.is_exported("main") {
             return Err(CompileError::Unsupported(
                 "`main` must be exported by `module Main`".to_string(),
             ));
         }
-        let is_io = matches!(&main.ty, crate::types::ty::ValueTy::Con(name, args)
-            if name.as_str() == "IO" && args.len() == 1);
         if !is_io {
             return Err(CompileError::Unsupported(
                 "`main` must have type `IO t`".to_string(),

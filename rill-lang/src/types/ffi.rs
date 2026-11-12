@@ -38,7 +38,10 @@ fn validate_result_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<()> {
     let expanded = env.expand_alias_expr(te);
     // A result must be a buffer the host can produce, which is exactly: a
     // `FixedBuffer elem` whose element the registry marks.
-    let elem = env.vty_of_expr(&expanded)?.buffer_element_ty().cloned()?;
+    let elem = env
+        .vty_of_expr(&expanded)?
+        .buffer_element_ty(env)
+        .cloned()?;
     if !env.is_buffer_element_ty(&elem) {
         return None;
     }
@@ -92,12 +95,12 @@ impl FfiSig {
 ///   arguments such as a `Tape` handle — has no role, because nothing at a call
 ///   site produces one.
 pub fn role_of_vty(env: &TypeEnv, ty: &ValueTy) -> Option<FfiSlot> {
-    if ty.is_buffer() {
+    if ty.is_buffer(env) {
         return Some(FfiSlot::Buffer);
     }
     match ty {
         ValueTy::Int | ValueTy::Double | ValueTy::String => Some(FfiSlot::Scalar),
-        ValueTy::Con(name, args) if args.is_empty() && env.is_declared_data(&name.as_str()) => {
+        ValueTy::Con(name, args) if args.is_empty() && env.is_declared_data(&name.as_str(&env)) => {
             Some(FfiSlot::Record)
         }
         _ => None,
@@ -235,18 +238,22 @@ pub fn ffi_record_schema(env: &TypeEnv, type_name: &str) -> Option<FfiRecordSche
             // `Integer` has no host scalar representation: a bignum record
             // field cannot cross the FFI boundary as an f32/i64 parameter.
             // `Integer` is a declared sum now: no host scalar denotes a bignum.
-            v if crate::types::ty::is_integer_ty(v) => {}
+            _ if env.is_integer_ty(vty) => {}
             // `bands: List EqBand` — a sequence of band records, each flattened
             // in the band schema's field order at lowering.
             ValueTy::Con(head, args)
-                if head == "List"
+                if head.is(&env, "List")
                     && args.len() == 1
                     && matches!(&args[0], ValueTy::Con(_band_ty, _)) =>
             {
                 let ValueTy::Con(band_ty, _) = &args[0] else {
                     unreachable!()
                 };
-                out.push((name.clone(), FfiScalar::BandList(band_ty.as_str()), default));
+                out.push((
+                    name.clone(),
+                    FfiScalar::BandList(band_ty.as_str(&env)),
+                    default,
+                ));
             }
             _ => {} // other non-scalar fields contribute no params.
         }
@@ -350,7 +357,7 @@ fn param_vty(env: &TypeEnv, te: &TypeExpr) -> Option<ValueTy> {
     // parameter denotes `Con("Tape", [elem])` and is rejected by having no
     // role, not by a special case.
     let vty = env.vty_of_expr(&expanded)?;
-    if let Some(elem) = vty.buffer_element_ty() {
+    if let Some(elem) = vty.buffer_element_ty(env) {
         if !env.is_buffer_element_ty(elem) {
             return None;
         }

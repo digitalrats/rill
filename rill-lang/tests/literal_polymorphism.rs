@@ -59,7 +59,7 @@ fn stage_2_discharge_reports_a_missing_instance_not_a_unification_failure() {
     // GHC: "No instance for 'Fractional Int'". Unification SUCCEEDS (`a := Int`
     // comes from the annotation) and the INSTANCE search fails, so the message
     // must name the missing instance and must NOT claim a unification failure.
-    let e = err("main = (1 :: Int) + 1.0;");
+    let e = err("module Test where\nmain = (1 :: Int) + 1.0;");
     assert!(
         e.contains("no instance") || e.contains("No instance"),
         "got: {e}"
@@ -69,7 +69,7 @@ fn stage_2_discharge_reports_a_missing_instance_not_a_unification_failure() {
         "a missing instance must not be reported as a unification failure: {e}"
     );
     // The same at `Integer`, for the same reason.
-    let e = err("main = (1 :: Integer) + 1.0;");
+    let e = err("module Test where\nmain = (1 :: Integer) + 1.0;");
     assert!(
         e.contains("no instance") || e.contains("No instance"),
         "got: {e}"

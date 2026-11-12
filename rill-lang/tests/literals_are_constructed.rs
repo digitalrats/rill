@@ -4,7 +4,12 @@
 //! while the CONSTRUCTOR name is an ordinary function: `:t R` → `Double -> R`.
 
 fn err(src: &str) -> String {
-    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
+    // A LIBRARY module: these cases bind `main = <scalar>` as an ordinary
+    // probe value. A headerless file IS `module Main` (Haskell 2010 §5.1),
+    // whose `main` owes `IO t`, and the entry contract would then answer a
+    // question about `main` instead of the constructor-ness these tests ask.
+    let src = format!("module Test where\n{src}");
+    match rill_lang::compile(&src, rill_lang::mode::Mode::Complete) {
         Ok(_) => String::new(),
         Err(e) => e.to_string(),
     }
@@ -50,8 +55,11 @@ fn a_constructor_sharing_the_type_name_is_a_function_of_its_payload() {
 /// Compile and RUN `src`, returning stdout, with the real FFI registry.
 fn run(src: &str) -> String {
     use rill_lang::ffi::ForeignRegistry;
+    // A LIBRARY module — see `err`. These programs print from an ordinary
+    // binding; `main` here is a probe, not the entry point.
+    let src = format!("module Test where\n{src}");
     let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
-        src,
+        &src,
         rill_lang::WorldConfig {
             ffi: Some(ForeignRegistry::new()),
             ..Default::default()
@@ -122,7 +130,10 @@ fn no_lifted_value_exists_without_its_constructor() {
     let env = rill_lang::types::ty::TypeEnv::with_builtins_mode(rill_lang::mode::Mode::Complete);
     assert_eq!(
         env.vty_of_name("Integer"),
-        Some(rill_lang::types::ty::ValueTy::Con("Integer".into(), vec![])),
+        Some(rill_lang::types::ty::ValueTy::Con(
+            env.intern("Integer"),
+            vec![]
+        )),
         "`Integer` is a declared data type"
     );
     assert_eq!(
@@ -154,7 +165,9 @@ fn a_bare_constructor_reference_does_not_recurse_at_lowering() {
 
 /// The IR of `src`, one instruction per line.
 fn ir_instrs(src: &str) -> Vec<String> {
-    let ir = rill_lang::compile(src, rill_lang::mode::Mode::Complete)
+    // A LIBRARY module — see `err`.
+    let src = format!("module Test where\n{src}");
+    let ir = rill_lang::compile(&src, rill_lang::mode::Mode::Complete)
         .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     ir.value_blocks
         .iter()

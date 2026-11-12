@@ -12,7 +12,7 @@ use rill_lang::lexer::tokenize;
 use rill_lang::parser::parse;
 use rill_lang::render::render;
 
-fn program(src: &str) -> rill_lang::ast::Program {
+fn program(src: &str) -> rill_lang::ast::Module {
     let toks = tokenize(src).unwrap();
     parse(&toks, src.as_bytes()).unwrap()
 }
@@ -80,7 +80,7 @@ fn class_name_is_not_hardcoded() {
 fn constrained_signature_survives_typing() {
     // Pins the T5 contract: typing must NOT strip the context from
     // `Decl::Eval.sig` — constrained-def dispatch reads it from there.
-    let src = "f x :: Ix i => Double -> Double = x;\nmain = f 1.0;";
+    let src = "module Test where\nf x :: Ix i => Double -> Double = x;\nmain = f 1.0;";
     let prog = program(src);
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode)
         .expect("a constrained signature must typecheck");

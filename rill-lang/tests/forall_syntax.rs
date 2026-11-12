@@ -78,7 +78,7 @@ fn forall_requires_at_least_one_type_variable() {
 #[test]
 fn forall_render_is_fixed_point() {
     // Render must be idempotent: re-rendering the re-parse of the rendered
-    // program reproduces the same text. (Program's PartialEq includes spans, so
+    // program reproduces the same text. (Module's PartialEq includes spans, so
     // assert the render fixed point, not structural equality.) Covers multi-var
     // binders, a nested binder, and a forall used as a function ARGUMENT — the
     // binder must be parenthesized there so it does not absorb the surrounding

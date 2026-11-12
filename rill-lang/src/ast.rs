@@ -1039,7 +1039,7 @@ impl Decl {
 /// Exactly one must be named `main`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct Program {
+pub struct Module {
     /// The MODULE HEADER's name, when the source wrote one
     /// (`module Main where …`, Haskell 2010 §5.1).
     ///
@@ -1051,6 +1051,20 @@ pub struct Program {
     /// `No instance for 'Fractional (IO t0)'`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub module: Option<String>,
+    /// The header's EXPORT LIST, when the source wrote one
+    /// (`module M (x, y) where …`, Haskell 2010 §5.1).
+    ///
+    /// `None` = no list written, which §5.2 defines as "export every
+    /// declaration this module holds"; `Some(vec![])` (`module M () where`) is
+    /// a real, different value: export nothing.
+    ///
+    /// It is a REQUIREMENT set, and it belongs to the MODULE — this is the
+    /// module, so the field is here rather than on the compiled program. `Main`
+    /// is the module whose list is `["main"]`, which is where the
+    /// `main :: IO t` contract lives; a library module has no `main` and needs
+    /// none (measured: GHC 9.10.3 compiles `module Test where main = 0.0`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exports: Option<Vec<String>>,
     /// Top-level definitions.
     pub decls: Vec<Decl>,
     /// Evaluation mode selected by a leading `{-# MODE ... #-}` pragma.
@@ -1063,7 +1077,7 @@ pub struct Program {
     pub mode_explicit: bool,
 }
 
-impl Program {
+impl Module {
     /// Returns the `main` definition, if present.
     pub fn main_decl(&self) -> Option<&Decl> {
         self.decls.iter().find(|d| d.name() == "main")

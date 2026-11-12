@@ -58,7 +58,7 @@ pub mod dicts;
 /// and dictionary construction.
 pub mod kernels;
 
-/// `Program` ↔ JSON serialization contract.
+/// `Module` ↔ JSON serialization contract.
 #[cfg(feature = "serialization")]
 pub mod program_serde;
 
@@ -180,7 +180,7 @@ pub fn test_eval<T: Transcendental, const BUF: usize>(
 /// Resolve the effective evaluation mode for a parsed program: the file's
 /// `{-# MODE ... #-}` pragma wins; the API-supplied mode is the default only
 /// when the file carries no pragma.
-fn apply_api_mode(program: &mut crate::ast::Program, api_mode: Mode) {
+fn apply_api_mode(program: &mut crate::ast::Module, api_mode: Mode) {
     if !program.mode_explicit {
         program.mode = api_mode;
     }
@@ -275,7 +275,7 @@ mod ir_tests {
         // CAF across multiple references is a Thunk-model concern (Task 7);
         // the value track lowers each reference to its own instance.
         let ir = compile_to_ir(
-            "osc = sine 440.0 1.0 0.0; main = osc * 1.0;",
+            "module Test where\nosc = sine 440.0 1.0 0.0; entry = osc * 1.0;",
             crate::mode::Mode::Strict,
         )
         .unwrap();
@@ -285,7 +285,8 @@ mod ir_tests {
 
     #[test]
     fn lang_chiptune_ir_structure() {
-        let src = r"main = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
+        let src = r"module Test where
+entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         let tokens = lexer::tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let mut typed = types::infer::infer_program_with(&program, program.mode).unwrap();
@@ -323,9 +324,13 @@ mod ir_tests {
 
     #[test]
     fn complete_mode_is_carried_to_typed_program() {
-        let tokens = lexer::tokenize("{-# MODE complete #-}\nmain = 1.0").unwrap();
-        let program =
-            parser::parse(&tokens, "{-# MODE complete #-}\nmain = 1.0".as_bytes()).unwrap();
+        let tokens =
+            lexer::tokenize("{-# MODE complete #-}\nmodule Test where\nentry = 1.0").unwrap();
+        let program = parser::parse(
+            &tokens,
+            "{-# MODE complete #-}\nmodule Test where\nentry = 1.0".as_bytes(),
+        )
+        .unwrap();
         let typed = types::infer::infer_module(&program, crate::mode::Mode::Complete).unwrap();
         assert_eq!(typed.mode, crate::mode::Mode::Complete);
     }
@@ -351,14 +356,22 @@ mod ir_tests {
 
     #[test]
     fn complete_mode_compiles() {
-        let res = compile_to_ir("main = 1.0", crate::mode::Mode::Complete);
+        // The subject is the MODE, so the module must be one a scalar `main`
+        // is legal in: a headerless file is `Main`, whose `main` owes `IO t`
+        // (GHC 9.10.3 measures `main = 1.0` there as `No instance for
+        // 'Fractional (IO t0)'`). Naming the module keeps the mode the only
+        // variable under test.
+        let res = compile_to_ir(
+            "module Test where\nentry = 1.0",
+            crate::mode::Mode::Complete,
+        );
         assert!(res.is_ok());
     }
 
     #[test]
     fn pragma_flows_through_compile_pipeline() {
         let res = compile_to_ir(
-            "{-# MODE complete #-}\nmain = 1.0",
+            "{-# MODE complete #-}\nmodule Test where\nentry = 1.0",
             crate::mode::Mode::Strict,
         );
         assert!(res.is_ok());

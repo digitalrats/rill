@@ -132,9 +132,6 @@ pub enum ValueTy {
 /// `Integer` is a DECLARED sum type now, so every site that used to ask "is this
 /// the Integer leaf" asks this instead. ONE helper, so a later change to the
 /// declaration cannot miss a site.
-pub fn is_integer_ty(v: &ValueTy) -> bool {
-    matches!(v, ValueTy::Con(n, args) if n.as_str() == "Integer" && args.is_empty())
-}
 
 /// Whether a VALUE type admits a structural `Eq`/`Ord`.
 ///
@@ -150,6 +147,22 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
         ValueTy::Con(_, args) => args.iter().all(is_comparable_vty),
         ValueTy::Dict(_) => false,
         _ => true,
+    }
+}
+
+/// Resolve a leftover inference variable to the runtime's default numeric type.
+///
+/// Lowering has no unification substitution: an effect payload whose static type
+/// was still an inference variable (`Var`/`TyConVar`/`TyConApp`) types as
+/// `Double`, the runtime representation of every scalar the effects manipulate.
+///
+/// Lives here rather than in `lower` because a type helper that reads an
+/// element type would otherwise need to reach across into the lowering pass;
+/// `lower` re-imports it.
+pub fn concrete_or_double(t: ValueTy) -> ValueTy {
+    match t {
+        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => ValueTy::Double,
+        other => other,
     }
 }
 
@@ -182,8 +195,8 @@ impl ValueTy {
     /// that walks a constructor application already walks a buffer. The name is
     /// the one the prelude declares and the one an `instance Num (FixedBuffer
     /// Double)` head spells, which is why there is no second buffer spelling.
-    pub fn buffer_ty(elem: ValueTy) -> ValueTy {
-        ValueTy::Con(Symbol::intern("FixedBuffer"), vec![elem])
+    pub fn buffer_ty(env: &TypeEnv, elem: ValueTy) -> ValueTy {
+        ValueTy::Con(env.intern("FixedBuffer"), vec![elem])
     }
 
     /// The buffer's SAMPLE ELEMENT when `self` is a buffer application
@@ -192,9 +205,9 @@ impl ValueTy {
     /// This is the ONLY place the buffer constructor name is recognized: a
     /// caller asks "is this a buffer?" by asking for its element, so no list of
     /// buffer spellings lives anywhere else.
-    pub fn buffer_element_ty(&self) -> Option<&ValueTy> {
+    pub fn buffer_element_ty(&self, env: &TypeEnv) -> Option<&ValueTy> {
         match self {
-            ValueTy::Con(name, args) if name.as_str() == "FixedBuffer" && args.len() == 1 => {
+            ValueTy::Con(name, args) if name.is(env, "FixedBuffer") && args.len() == 1 => {
                 args.first()
             }
             _ => None,
@@ -202,29 +215,18 @@ impl ValueTy {
     }
 
     /// Whether `self` is a buffer application (`FixedBuffer elem`).
-    pub fn is_buffer(&self) -> bool {
-        self.buffer_element_ty().is_some()
+    pub fn is_buffer(&self, env: &TypeEnv) -> bool {
+        self.buffer_element_ty(env).is_some()
     }
 
-    pub fn bool_ty() -> ValueTy {
-        ValueTy::Con(Symbol::intern("Bool"), Vec::new())
+    pub fn bool_ty(env: &TypeEnv) -> ValueTy {
+        ValueTy::Con(env.intern("Bool"), Vec::new())
     }
 }
 
 /// `(a -> List b) -> List a -> List b`: pick the result element type for
 /// `concat_map` from the closure's RETURN list element, falling back to the
 /// source list element when the return is not a `List`.
-pub(crate) fn concat_map_result_elem(closure_ty: &ValueTy, source_elem: ValueTy) -> ValueTy {
-    match closure_ty {
-        ValueTy::Thunk(_, ret) => match ret.as_ref() {
-            ValueTy::Con(name, inner) if name.as_str() == "List" => {
-                inner.first().cloned().unwrap_or(source_elem)
-            }
-            _ => source_elem,
-        },
-        _ => source_elem,
-    }
-}
 
 /// The type of a single expression: a unary core value type.
 ///
@@ -833,7 +835,7 @@ impl InstanceInfo {
         // and reverted (21 regressions).
         match bare {
             ValueTy::Con(name, args) if self.head_quantified && args.is_empty() => {
-                let arity = env.type_ctor_arity(&name.as_str()).unwrap_or(0);
+                let arity = env.type_ctor_arity(&name.as_str(env)).unwrap_or(0);
                 if arity == 0 {
                     return ValueTy::Con(name, args);
                 }
@@ -1211,7 +1213,7 @@ fn substitute_tyvars(
                 .unwrap_or(ValueTy::Var((k + 1) as u32)),
             None => env
                 .vty_of_name(n)
-                .unwrap_or_else(|| ValueTy::Con(Symbol::intern(n), Vec::new())),
+                .unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new())),
         },
         TypeExpr::TApp(head, args) => {
             let head_is_param = tyvars.iter().position(|t| t == head);
@@ -1220,7 +1222,7 @@ fn substitute_tyvars(
                     .get(k)
                     .cloned()
                     .unwrap_or(ValueTy::Var((k + 1) as u32)),
-                None => ValueTy::Con(Symbol::intern(head), Vec::new()),
+                None => ValueTy::Con(env.intern(head), Vec::new()),
             };
             let arg_tys: Vec<ValueTy> = args
                 .iter()
@@ -1393,6 +1395,14 @@ pub struct TypeEnv {
     /// [`TypedProgram::dict_selections`]:
     ///     crate::types::infer::TypedProgram::dict_selections
     pub constrained_sigs: HashMap<String, crate::ast::TypeExpr>,
+    /// The NAME TABLE every [`Symbol`] in this environment indexes into.
+    ///
+    /// The table is per-compilation, not global (see
+    /// [`crate::types::symbol`]): an embeddable language must not let one
+    /// program's names change another's, and must release them when it is done.
+    /// [`intern`](Self::intern) is the ONLY entry point, so every `Symbol` a
+    /// compiled type carries came from this table.
+    pub names: crate::types::symbol::Interner,
 }
 
 /// The single language prelude, declared in rill-lang itself and registered by
@@ -2161,7 +2171,7 @@ data OutputStream a;
 -- generalized). Defined here so `(++)` is usable as a first-class value
 -- (`fold (++) …`, `f = (++)`), not only as a parser-level infix. The infix
 -- `a ++ b` desugars to this same name.
-(++) a b = a;
+(++) a b = append_list a b;
 
 instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
 instance Monoid String where { mempty = ""; mappend a b = concat_string a b; }
@@ -2177,13 +2187,13 @@ instance Functor Maybe where {
 --  `Monad`/`Applicative` instances in this prelude use these as their `fmap`;
 --  written out because a superclass instance is REQUIRED, not synthesised.
 instance Functor (ST s) where {
-    fmap g m = ST (\s -> let p = case m of { ST run -> run s } in Pair { first: p.first, second: g p.second });
+    fmap g m = ST (\s -> case m of { ST run -> case run s of { p -> Pair { first: p.first, second: g p.second } } });
 }
 instance Functor STM where {
-    fmap g m = STM (\s -> let p = case m of { STM run -> run s } in Pair { first: p.first, second: g p.second });
+    fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> Pair { first: p.first, second: g p.second } } });
 }
 instance Functor IO where {
-    fmap g m = IO (\w -> let p = case m of { IO run -> run w } in Pair { first: p.first, second: g p.second });
+    fmap g m = IO (\w -> case m of { IO run -> case run w of { p -> Pair { first: p.first, second: g p.second } } });
 }
 
 --  The tower is EXPLICIT, as in GHC 9.10.3: `instance Monad T` REQUIRES
@@ -2213,20 +2223,20 @@ instance Monad List where {
 
 instance Applicative (ST s) where {
     pure x = ST (\s -> Pair { first: s, second: x });
-    (<*>) mf mx = ST (\s -> let p = case mf of { ST runf -> runf s } in let q = case mx of { ST runx -> runx p.first } in Pair { first: q.first, second: p.second q.second });
+    (<*>) mf mx = ST (\s -> case mf of { ST runf -> case runf s of { p -> case mx of { ST runx -> case runx p.first of { q -> Pair { first: q.first, second: p.second q.second } } } } });
 }
 instance Monad (ST s) where {
     return x = ST (\s -> Pair { first: s, second: x });
-    (>>=) act k = ST (\s -> let p = case act of { ST run -> run s } in let q = k p.second in case q of { ST run2 -> run2 p.first });
+    (>>=) act k = ST (\s -> case act of { ST run -> case run s of { p -> case k p.second of { ST run2 -> run2 p.first } } });
 };
 
 instance Applicative STM where {
     pure x = STM (\s -> Pair { first: s, second: x });
-    (<*>) mf mx = STM (\s -> let p = case mf of { STM runf -> runf s } in let q = case mx of { STM runx -> runx p.first } in Pair { first: q.first, second: p.second q.second });
+    (<*>) mf mx = STM (\s -> case mf of { STM runf -> case runf s of { p -> case mx of { STM runx -> case runx p.first of { q -> Pair { first: q.first, second: p.second q.second } } } } });
 }
 instance Monad STM where {
     return x = STM (\s -> Pair { first: s, second: x });
-    (>>=) act k = STM (\s -> let p = case act of { STM run -> run s } in let q = k p.second in case q of { STM run2 -> run2 p.first });
+    (>>=) act k = STM (\s -> case act of { STM run -> case run s of { p -> case k p.second of { STM run2 -> run2 p.first } } });
 };
 
 instance Applicative IO where {
@@ -2452,69 +2462,130 @@ modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = getB
 __prelude_end = ();
 "#;
 
-/// One implicitly-imported module: a named source plus the properties that say
-/// whether and how it is registered.
-pub struct Module {
-    /// The module's name, for diagnostics.
-    pub name: &'static str,
-    /// Its source text.
-    pub source: &'static str,
-    /// Whether the tokenizer may spell `Int#`-style primitive names here.
-    pub allow_hash_names: bool,
-    /// The evaluation mode this module requires, if any: `None` is always
-    /// imported, `Some(Complete)` only into a lazily-evaluated program.
-    pub requires_mode: Option<Mode>,
-    /// The names this module EXPORTS, or `None` for "everything it declares".
-    ///
-    /// An import must be bounded by an export list, or a module's private
-    /// helpers (and, for [`LAZY_PRELUDE`], its recursive `from`) leak into every
-    /// importer by accident — the `#include` failure mode. The list is checked
-    /// when the module is registered, so a name that is NOT exported is never
-    /// introduced into the importing environment.
-    pub exports: Option<&'static [&'static str]>,
+/// Where an imported module's TEXT comes from.
+///
+/// The variant is the only thing that differs between a module the compiler
+/// carries and one the source names, and it also answers "may this text spell
+/// `Int#`?". GHC 9.10.3 measures that distinction: `ghc-prim:GHC.Prim` spells
+/// its types `Int#`, `Double#`, `ByteArray#` because it belongs to the
+/// COMPILER, while a user module may not — Haskell 2010 §2.2 makes `#` a
+/// symbol, so `Int#` is not an identifier there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Text the compiler carries. Its owner is the compiler, so it may use the
+    /// primitive `#` spelling.
+    Embedded(&'static str),
+    /// A file on disk: the user's module, which may NOT spell `Int#`.
+    File,
 }
 
-impl Module {
-    /// Whether this module is imported into a program running `mode`.
-    pub fn is_imported_by(&self, mode: Mode) -> bool {
-        self.requires_mode.is_none_or(|required| required == mode)
+impl Source {
+    /// The text, when the compiler carries it.
+    pub fn text(&self) -> Option<&'static str> {
+        match self {
+            Source::Embedded(text) => Some(text),
+            Source::File => None,
+        }
+    }
+
+    /// Whether this module's text may spell `Int#`-style primitives.
+    ///
+    /// Derived, never stated: it is the OWNER that decides, not a flag a caller
+    /// can set. `tokenize_with` still enforces it — this only says which mode to
+    /// ask for.
+    pub fn allows_hash_names(&self) -> bool {
+        matches!(self, Source::Embedded(_))
     }
 }
 
-/// The implicit import list: every module a rill program sees BEFORE its own
-/// source, in order. `primitives` comes first because the others may name what
-/// it introduces.
-pub const IMPLICIT_MODULES: &[Module] = &[
-    Module {
+/// One `import`.
+///
+/// This is NOT a module. A module is a name, an export list and a body — that is
+/// [`crate::ast::Module`], the one type `parser::parse` returns. This describes
+/// the importing side: WHICH module to bring in, WHAT to take from it, and WHEN
+/// the import applies.
+///
+/// The variants a language needs are all here: a built-in is
+/// `Source::Embedded`, a user `import` is `Source::File`. Nothing about the
+/// consuming side changes with the source — a module does not care where its
+/// text came from.
+///
+/// GHC 9.10.3 measures the split. Every module gets `import Prelude` and
+/// `import GHC.Prim` without writing them; the `GHC` module proper is a
+/// different thing — it lives in the hidden `ghc` package and is the compiler's
+/// own API (`import GHC` fails with «Could not load module 'GHC'. It is a member
+/// of the hidden package 'ghc-9.10.3'»), so rill has no analogue of that one.
+#[derive(Debug, Clone)]
+pub struct Import {
+    /// The module's name, as a diagnostic reports it and as
+    /// [`TypeEnv::imported_modules`] deduplicates it.
+    ///
+    /// `&'static str` because the implicit list is a `const`: a name the
+    /// compiler does not carry (a user `import` from a file) is the ONE case
+    /// that needs an owned string, and it takes [`Source::File`] with it — see
+    /// [`Import::name`]'s owned counterpart there rather than widening this
+    /// list. Widening it would force every built-in name to allocate.
+    pub name: &'static str,
+    /// Where the module's text comes from.
+    pub source: Source,
+    /// The evaluation mode this import applies to: `None` for every mode,
+    /// `Some(Complete)` for a lazily-evaluated program only.
+    ///
+    /// A property of the IMPORT — "is this `import` line written here?" — never
+    /// of the module. `lazy-prelude` is an ordinary module; a Strict program
+    /// simply does not import it, exactly as a module that writes no
+    /// `import Data.List` does not see `sort`.
+    pub imported_in: Option<Mode>,
+    /// The names this import TAKES — GHC's `import M (x, y)` — or `None` for
+    /// "everything the module declares".
+    ///
+    /// Bounded on purpose: a module's private helper (and, for [`LAZY_PRELUDE`],
+    /// its recursive `from`) would otherwise arrive in every importer by
+    /// accident, the `#include` failure mode.
+    pub only: Option<&'static [&'static str]>,
+}
+
+impl Import {
+    /// Whether this import applies to a program running `mode`.
+    pub fn applies_to(&self, mode: Mode) -> bool {
+        self.imported_in.is_none_or(|required| required == mode)
+    }
+}
+
+/// The IMPLICIT import list: every `import` a rill module gets without writing
+/// one, in order. `primitives` comes first because the others may name what it
+/// introduces.
+///
+/// The entries are ordinary [`Import`]s — this list is what the compiler
+/// SUPPLIES, and that is the only sense in which they are implicit. GHC names
+/// the same mechanism `ImplicitPrelude` / `NoImplicitPrelude`.
+pub const IMPLICIT_IMPORTS: &[Import] = &[
+    Import {
         name: "primitives",
-        source: PRIMITIVES,
-        allow_hash_names: true,
-        requires_mode: None,
-        exports: None,
+        source: Source::Embedded(PRIMITIVES),
+        imported_in: None,
+        only: None,
     },
-    Module {
+    Import {
         name: "prelude",
-        source: PRELUDE,
-        allow_hash_names: false,
-        requires_mode: None,
-        exports: None,
+        source: Source::Embedded(PRELUDE),
+        imported_in: None,
+        only: None,
     },
-    Module {
+    Import {
         name: "lazy-prelude",
-        source: LAZY_PRELUDE,
-        allow_hash_names: false,
-        requires_mode: Some(Mode::Complete),
+        source: Source::Embedded(LAZY_PRELUDE),
+        imported_in: Some(Mode::Complete),
         // The ONE name this module exists to provide. Its terminator is
-        // private: a real export list is what keeps `from` from arriving
-        // anywhere it was not asked for.
-        exports: Some(&["from"]),
+        // private: an import list is what keeps `from` from arriving anywhere
+        // it was not asked for.
+        only: Some(&["from"]),
     },
-    Module {
+    Import {
         name: "foreign-catalog",
-        source: BUILTIN_FOREIGN_DECLS,
-        allow_hash_names: false,
-        requires_mode: None,
-        exports: None,
+        source: Source::Embedded(BUILTIN_FOREIGN_DECLS),
+        imported_in: None,
+        only: None,
     },
 ];
 
@@ -2697,7 +2768,7 @@ fn instance_from_template(
 
 /// [`register_prelude`] with the tokenizer's hash-name mode made explicit: the
 /// compiler's primitive module may spell `Int#`, a language module may not.
-fn register_prelude_with(
+fn import_module(
     env: &mut TypeEnv,
     name: &str,
     src: &str,
@@ -2882,9 +2953,12 @@ fn register_prelude_with(
     for decl in decls {
         match decl {
             Decl::Equations { .. } => {
-                let mut one = crate::ast::Program {
-                    // A compiler-owned prelude fragment has no module header.
+                let mut one = crate::ast::Module {
+                    // A compiler-owned prelude fragment has no module header,
+                    // and no export list: it is desugared as a whole, never
+                    // imported by name.
                     module: None,
+                    exports: None,
                     decls: vec![decl],
                     mode: crate::mode::Mode::Complete,
                     mode_explicit: false,
@@ -2932,6 +3006,119 @@ pub enum Selected {
 }
 
 impl TypeEnv {
+    /// The symbol for `name` in THIS environment's table.
+    ///
+    /// The ONE way a `Symbol` is produced while a program is compiled: every
+    /// type name a `ValueTy` carries comes from here, so the table that
+    /// resolves it is the same one that made it.
+    pub fn intern(&self, name: &str) -> crate::types::symbol::Symbol {
+        self.names.intern(name)
+    }
+
+    /// The spelling of `sym`, resolved through this environment's table.
+    pub fn name_of(&self, sym: crate::types::symbol::Symbol) -> String {
+        self.names.name_of(sym)
+    }
+
+    /// Whether `v` is the declared `Integer` sum with no arguments.
+    ///
+    /// `Integer` is a DECLARED sum type, so every site that used to ask "is this
+    /// the Integer leaf" asks this instead. ONE helper, so a later change to the
+    /// declaration cannot miss a site.
+    pub fn is_integer_ty(&self, v: &ValueTy) -> bool {
+        matches!(v, ValueTy::Con(n, args) if n.is(self, "Integer") && args.is_empty())
+    }
+
+    /// `(a -> List b) -> List a -> List b`: the result element type for
+    /// `concat_map`, read off the closure's RETURN list element.
+    pub(crate) fn concat_map_result_elem(
+        &self,
+        closure_ty: &ValueTy,
+        source_elem: ValueTy,
+    ) -> ValueTy {
+        match closure_ty {
+            ValueTy::Thunk(_, ret) => match ret.as_ref() {
+                ValueTy::Con(name, inner) if name.is(self, "List") => {
+                    inner.first().cloned().unwrap_or(source_elem)
+                }
+                _ => source_elem,
+            },
+            _ => source_elem,
+        }
+    }
+
+    /// The type arguments of a `List` value type (`[elem]`), if `t` is one.
+    pub fn list_type_args<'a>(&self, t: &'a ValueTy) -> Option<&'a Vec<ValueTy>> {
+        match t {
+            ValueTy::Con(name, inner) if name.is(self, "List") => Some(inner),
+            _ => None,
+        }
+    }
+
+    /// The type arguments of an `Array i e` value type (`[index, elem]`), if `t`
+    /// is one.
+    pub fn array_type_args<'a>(&self, t: &'a ValueTy) -> Option<&'a Vec<ValueTy>> {
+        match t {
+            ValueTy::Con(name, inner) if name.is(self, "Array") => Some(inner),
+            _ => None,
+        }
+    }
+
+    /// The index type `i` of an `Array i e` value type, or the builtin constant
+    /// `Int` when the argument is not an array.
+    ///
+    /// Deliberately NOT routed through `concrete_or_double`: an unresolved index
+    /// type is not a `Double`. Arrays store their bounds verbatim as a `Pair i i`
+    /// whose fields the buffer bridge always builds as `Int`, so a `Double`
+    /// fallback would mistype the stored value the caller is about to read.
+    pub fn array_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
+        t.and_then(|t| self.array_type_args(t))
+            .and_then(|inner| inner.first().cloned())
+            .unwrap_or(ValueTy::Int)
+    }
+
+    /// The element type `e` of an `Array i e` value type; `Double` when unknown.
+    pub fn array_elem_ty(&self, t: Option<&ValueTy>) -> ValueTy {
+        concrete_or_double(
+            t.and_then(|t| self.array_type_args(t))
+                .and_then(|inner| inner.get(1).cloned())
+                .unwrap_or(ValueTy::Double),
+        )
+    }
+
+    /// The index type `i` of a `Pair i i` value type (`arrayFromList`'s bounds), or
+    /// the builtin constant `Int` when the argument is not a pair.
+    ///
+    /// As with [`array_index_ty`], the fallback is the builtin `Int`, not a
+    /// `concrete_or_double` numeric fallback: the stored bounds are `Int` pairs on
+    /// every path that the interpreter builds (`arrayFromBuffer`), so typing an
+    /// unresolved parameter as `Double` would drift from the runtime value.
+    pub fn pair_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
+        // `Pair` reaches this helper in BOTH flavours: a record literal lowers to
+        // `Data("Pair", …)` while an inferred/parameter type is `App("Pair", …)`.
+        // Matching only `App` silently degraded a 2-D bound (`Pair (Pair Int Int)
+        // (Pair Int Int)`) to a flat `Int` index.
+        match t {
+            Some(ValueTy::Con(name, inner)) if name.is(self, "Pair") => {
+                inner.first().cloned().unwrap_or(ValueTy::Int)
+            }
+            _ => ValueTy::Int,
+        }
+    }
+
+    /// The `Pair i e` association-list element's SECOND type argument (the
+    /// element type `e` of an index-typed `List (Pair i e)`), or the builtin `Int`
+    /// when the argument is not a `Pair` (mirrors [`pair_index_ty`] but reads the
+    /// value side of the pair).
+    pub fn pair_second_ty(&self, t: Option<&ValueTy>) -> ValueTy {
+        match t {
+            Some(ValueTy::Con(name, inner)) if name.is(self, "Pair") => {
+                inner.get(1).cloned().unwrap_or(ValueTy::Int)
+            }
+            _ => ValueTy::Int,
+        }
+    }
+
     /// A `TypeEnv` with the predefined scalar registry, the builtin
     /// constructor table, the builtin `Maybe`/`Pair`/`Either` type shapes, and
     /// the category-theory prelude (`Functor`/`Applicative`/`Monad`/`Monoid`
@@ -2976,6 +3163,12 @@ impl TypeEnv {
         // live inference var space (`Ctx::next` counts from 0), so any Phase
         // 7/8 consumer that resolves these shapes MUST instantiate them with
         // fresh ids before unifying against a live `Subst`.
+        // The name table this environment will own. The `data` shapes below
+        // are built BEFORE the `TypeEnv` literal exists, so the symbols they
+        // carry are interned here and the finished table is moved into the
+        // environment afterwards — one table, one owner, no global lookup.
+        let mut names = crate::types::symbol::Interner::new();
+        let list_sym = names.intern("List");
         let data_types = HashMap::from([
             // `data List a = [] | a : [a]` (Haskell 2010 §3.7). The ARENA has a
             // dedicated lazy spine for it (`Value::Cons`/`Value::Nil`), because
@@ -3000,7 +3193,7 @@ impl TypeEnv {
                             },
                             ConstructorField {
                                 name: None,
-                                ty: ValueTy::Con("List".into(), vec![ValueTy::Var(1)]),
+                                ty: ValueTy::Con(list_sym, vec![ValueTy::Var(1)]),
                                 strict: false,
                             },
                         ],
@@ -3073,6 +3266,7 @@ impl TypeEnv {
             buffer_ctors,
             data_types,
             typeclasses,
+            names,
             ..TypeEnv::default()
         };
         // The predefined scalar/primitive types: Haskell 2010 §6.4.1 spells the
@@ -3115,7 +3309,7 @@ impl TypeEnv {
         env.register_scalar(
             "Buffer",
             ScalarType {
-                vty: ValueTy::buffer_ty(ValueTy::Double),
+                vty: ValueTy::buffer_ty(&env, ValueTy::Double),
                 levity: Levity::Lifted,
                 ffi_scalar: false,
                 buffer_element: false,
@@ -3128,9 +3322,9 @@ impl TypeEnv {
         // registry states it once and every consumer asks
         // [`TypeEnv::is_unlifted_ty`].
         for (name, vty) in [
-            ("Int#", ValueTy::Prim("Int#".into())),
-            ("Double#", ValueTy::Prim("Double#".into())),
-            ("ByteArray#", ValueTy::Prim("ByteArray#".into())),
+            ("Int#", ValueTy::Prim(env.intern("Int#"))),
+            ("Double#", ValueTy::Prim(env.intern("Double#"))),
+            ("ByteArray#", ValueTy::Prim(env.intern("ByteArray#"))),
         ] {
             env.register_scalar(
                 name,
@@ -3155,16 +3349,23 @@ impl TypeEnv {
         // language's.
         // The IMPLICIT IMPORT: each module this program's mode accepts, in
         // order. There is no separate "prelude" path — a module is a module.
-        for module in IMPLICIT_MODULES {
-            if module.is_imported_by(mode) && env.imported_modules.insert(module.name) {
-                register_prelude_with(
-                    &mut env,
-                    module.name,
-                    module.source,
-                    module.allow_hash_names,
-                    module.exports,
-                );
+        for import in IMPLICIT_IMPORTS {
+            if !import.applies_to(mode) || !env.imported_modules.insert(import.name) {
+                continue;
             }
+            // Every implicit import is a module the COMPILER carries; a
+            // `Source::File` cannot appear in this list, and saying so here is
+            // what keeps the register path total instead of fallible.
+            let Some(text) = import.source.text() else {
+                continue;
+            };
+            import_module(
+                &mut env,
+                import.name,
+                text,
+                import.source.allows_hash_names(),
+                import.only,
+            );
         }
         // NO superclass derivation. Measured on GHC 9.10.3: `instance Monad Box`
         // with no `Applicative Box` is `No instance for 'Applicative Box'
@@ -3324,33 +3525,45 @@ impl TypeEnv {
         };
         env.builtin_sigs.insert(
             "newSTRef".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![tv("a")],
-                Box::new(forall_s(st(vec![tv("s"), stref(vec![tv("s"), tv("a")])]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![tv("a")],
+                    Box::new(st(vec![tv("s"), stref(vec![tv("s"), tv("a")])])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "readSTRef".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![stref(vec![tv("s"), tv("a")])],
-                Box::new(forall_s(st(vec![tv("s"), tv("a")]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![stref(vec![tv("s"), tv("a")])],
+                    Box::new(st(vec![tv("s"), tv("a")])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "writeSTRef".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![stref(vec![tv("s"), tv("a")]), tv("a")],
-                Box::new(forall_s(st(vec![tv("s"), tv("()")]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![stref(vec![tv("s"), tv("a")]), tv("a")],
+                    Box::new(st(vec![tv("s"), tv("()")])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "modifySTRef".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![
-                    stref(vec![tv("s"), tv("a")]),
-                    crate::ast::TypeExpr::TFunc(vec![tv("a")], Box::new(tv("a"))),
-                ],
-                Box::new(forall_s(st(vec![tv("s"), tv("()")]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![
+                        stref(vec![tv("s"), tv("a")]),
+                        crate::ast::TypeExpr::TFunc(vec![tv("a")], Box::new(tv("a"))),
+                    ],
+                    Box::new(st(vec![tv("s"), tv("()")])),
+                )),
             ),
         );
         // The STArray primitives. Flat, type-agnostic operations mirroring the
@@ -3378,48 +3591,66 @@ impl TypeEnv {
         let sa_ie = || starray(vec![tv("s"), tv("i"), tv("e")]);
         env.builtin_sigs.insert(
             "newArrayFlat".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
-                Box::new(forall_s(st(vec![tv("s"), sa_ie()]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
+                    Box::new(st(vec![tv("s"), sa_ie()])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "readArrayFlat".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![sa_ie(), tv("Int")],
-                Box::new(forall_s(st(vec![tv("s"), tv("e")]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![sa_ie(), tv("Int")],
+                    Box::new(st(vec![tv("s"), tv("e")])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "writeArrayFlat".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![sa_ie(), tv("Int"), tv("e")],
-                Box::new(forall_s(st(vec![tv("s"), tv("()")]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![sa_ie(), tv("Int"), tv("e")],
+                    Box::new(st(vec![tv("s"), tv("()")])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "modifyArrayFlat".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![
-                    sa_ie(),
-                    tv("Int"),
-                    crate::ast::TypeExpr::TFunc(vec![tv("e")], Box::new(tv("e"))),
-                ],
-                Box::new(forall_s(st(vec![tv("s"), tv("()")]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![
+                        sa_ie(),
+                        tv("Int"),
+                        crate::ast::TypeExpr::TFunc(vec![tv("e")], Box::new(tv("e"))),
+                    ],
+                    Box::new(st(vec![tv("s"), tv("()")])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "getBounds".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![sa_ie()],
-                Box::new(forall_s(st(vec![tv("s"), pair_of(vec![tv("i"), tv("i")])]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![sa_ie()],
+                    Box::new(st(vec![tv("s"), pair_of(vec![tv("i"), tv("i")])])),
+                )),
             ),
         );
         env.builtin_sigs.insert(
             "getElems".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![sa_ie()],
-                Box::new(forall_s(st(vec![tv("s"), list_of(tv("e"))]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![sa_ie()],
+                    Box::new(st(vec![tv("s"), list_of(tv("e"))])),
+                )),
             ),
         );
         // `newArrayFromListFlat` — the strict `newListArray` allocation:
@@ -3430,9 +3661,12 @@ impl TypeEnv {
         // compares it with the list length and faults on a mismatch.
         env.builtin_sigs.insert(
             "newArrayFromListFlat".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), list_of(tv("e"))],
-                Box::new(forall_s(st(vec![tv("s"), sa_ie()]))),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), list_of(tv("e"))],
+                    Box::new(st(vec![tv("s"), sa_ie()])),
+                )),
             ),
         );
         // `runSTArray` — the freeze. Its signature is the rank-N shape of
@@ -4367,6 +4601,7 @@ impl TypeEnv {
             // narrowing the choice.
             for (want, got) in arg_tys.iter().zip(params.iter()) {
                 if unify_value(
+                    self,
                     &normalize_ctor_app(got),
                     &normalize_ctor_app(want),
                     &mut unify,
@@ -4382,6 +4617,7 @@ impl TypeEnv {
                 if let Some(want) = result_ty {
                     let got = ret.clone().unwrap_or(ValueTy::Var(cv));
                     if unify_value(
+                        self,
                         &normalize_ctor_app(&got),
                         &normalize_ctor_app(want),
                         &mut unify,
@@ -4456,14 +4692,14 @@ impl TypeEnv {
                 }
                 _ => self
                     .vty_of_name(n)
-                    .unwrap_or(ValueTy::Con(Symbol::intern(n), vec![])),
+                    .unwrap_or(ValueTy::Con(self.intern(n), vec![])),
             },
             crate::ast::TypeExpr::TApp(head, args) => {
                 let resolved: Vec<ValueTy> =
                     args.iter().filter_map(|a| arg_vty(a, &bound)).collect();
                 self.ctor_application(head, resolved)
             }
-            _ => ValueTy::Con(Symbol::intern(&instance.ty), vec![]),
+            _ => ValueTy::Con(self.intern(&instance.ty), vec![]),
         }
     }
 
@@ -4494,6 +4730,7 @@ impl TypeEnv {
         // the same head is the same type to the registry, but the unifier
         // compares variants strictly. Normalize both sides before unifying.
         unify_value(
+            self,
             &normalize_ctor_app(&pattern),
             &normalize_ctor_app(selector_ty),
             &mut subst,
@@ -5396,7 +5633,7 @@ impl TypeEnv {
     /// marked as a buffer element (a program could not observe a buffer at all
     /// in that state).
     pub fn buffer_vty(&self) -> ValueTy {
-        ValueTy::buffer_ty(self.buffer_element_ty().unwrap_or(ValueTy::Double))
+        ValueTy::buffer_ty(self, self.buffer_element_ty().unwrap_or(ValueTy::Double))
     }
 
     /// Build the value type a type CONSTRUCTOR application denotes.    ///
@@ -5420,9 +5657,9 @@ impl TypeEnv {
     /// its constructor built.
     pub fn ctor_application(&self, head: &str, args: Vec<ValueTy>) -> ValueTy {
         if self.newtypes.contains_key(head) {
-            return ValueTy::Con(Symbol::intern(head), args);
+            return ValueTy::Con(self.intern(head), args);
         }
-        ValueTy::Con(Symbol::intern(head), args)
+        ValueTy::Con(self.intern(head), args)
     }
 
     /// Whether `name` is a DECLARED data type — a `data`/`data … = …`/abstract
@@ -5973,9 +6210,9 @@ impl TypeEnv {
                     Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
                     _ => Vec::new(),
                 };
-                Some(ValueTy::Con(Symbol::intern(name), args))
+                Some(ValueTy::Con(self.intern(name), args))
             }
-            TypeEntry::TypeCtor { .. } => Some(ValueTy::Con(Symbol::intern(name), vec![])),
+            TypeEntry::TypeCtor { .. } => Some(ValueTy::Con(self.intern(name), vec![])),
             TypeEntry::Variable => None,
         }
     }
@@ -6115,14 +6352,15 @@ impl TypeEnv {
             }
             // An unboxed primitive is spelled by the name it is registered
             // under (`Int#`), never `Prim("Int#")`.
-            ValueTy::Prim(n) => n.as_str(),
+            ValueTy::Prim(n) => self.name_of(*n),
             // A dictionary is not a data type, so it has no nominal name — spell
             // it as the class witness it is.
-            ValueTy::Dict(class) => format!("Dict {class}"),
+            ValueTy::Dict(class) => format!("Dict {}", self.name_of(*class)),
             ValueTy::Con(n, args) => {
                 if args.is_empty() {
-                    n.as_str()
-                } else if let Some(spelling) = self.source_spelling_named(&n.as_str(), args, names)
+                    self.name_of(*n)
+                } else if let Some(spelling) =
+                    self.source_spelling_named(&self.name_of(*n), args, names)
                 {
                     // The built-in list/tuple CONSTRUCTORS are spelled with the
                     // syntax the user wrote (`[Int]`, `(a, b)`), not with the
@@ -6134,7 +6372,7 @@ impl TypeEnv {
                         .iter()
                         .map(|a| self.type_spelling_named(a, names))
                         .collect();
-                    format!("{n} {}", rendered.join(" "))
+                    format!("{} {}", self.name_of(*n), rendered.join(" "))
                 }
             }
             ValueTy::Thunk(..) => {
@@ -6241,8 +6479,8 @@ impl TypeEnv {
             ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(v)
             }
-            ValueTy::Con(n, _) => Some(n.as_str()),
-            ValueTy::Con(n, _) => Some(n.as_str()),
+            ValueTy::Con(n, _) => Some(n.as_str(self)),
+            ValueTy::Con(n, _) => Some(n.as_str(self)),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
             // registered for, so it must not select an instance.
@@ -6264,7 +6502,7 @@ impl TypeEnv {
         subst: &mut Subst,
     ) -> Option<String> {
         if let ValueTy::Con(f, p_args) = pat {
-            if f == class_var {
+            if f.is(self, class_var) {
                 // The concrete side is a constructor application: a builtin
                 // (`List`, `Maybe`), a declared data type (`Box`), or a
                 // NEWTYPE (`IO`, `ST s`, `STM` — GHC declares all three as
@@ -6283,11 +6521,11 @@ impl TypeEnv {
                     return None;
                 }
                 for (pa, ca) in p_args.iter().zip(c_args.iter()) {
-                    if unify_value(pa, ca, subst, Span::new(0, 0)).is_err() {
+                    if unify_value(self, pa, ca, subst, Span::new(0, 0)).is_err() {
                         return None;
                     }
                 }
-                return Some(c.as_str());
+                return Some(c.as_str(self));
             }
         }
         None
@@ -6339,9 +6577,11 @@ impl TypeEnv {
         if let Some(info) = self.data_types.get(name) {
             for field in info.constructors().iter().flat_map(|c| c.fields.iter()) {
                 match &field.ty {
-                    ValueTy::Con(inner, _) => self.check_acyclic_name(&inner.as_str(), visiting)?,
                     ValueTy::Con(inner, _) => {
-                        self.check_acyclic_newtype(&inner.as_str(), visiting)?
+                        self.check_acyclic_name(&inner.as_str(self), visiting)?
+                    }
+                    ValueTy::Con(inner, _) => {
+                        self.check_acyclic_newtype(&inner.as_str(self), visiting)?
                     }
                     _ => {}
                 }
@@ -6367,9 +6607,11 @@ impl TypeEnv {
         let res = match self.newtype_field_vty(name, &[]) {
             Some(inner) => match inner {
                 ValueTy::Con(data_name, _) => {
-                    self.check_acyclic_name(&data_name.as_str(), visiting)
+                    self.check_acyclic_name(&data_name.as_str(self), visiting)
                 }
-                ValueTy::Con(nw_name, _) => self.check_acyclic_newtype(&nw_name.as_str(), visiting),
+                ValueTy::Con(nw_name, _) => {
+                    self.check_acyclic_newtype(&nw_name.as_str(self), visiting)
+                }
                 _ => Ok(()),
             },
             None => Ok(()),
@@ -6646,9 +6888,9 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             ValueTy::Dict(_) => return None,
             ValueTy::Con(n, args) => {
                 if args.is_empty() {
-                    n.as_str()
+                    env.name_of(*n)
                 } else {
-                    let mut out = n.as_str();
+                    let mut out = n.as_str(env);
                     for a in args {
                         out.push(' ');
                         let nested = matches!(
@@ -6914,7 +7156,8 @@ mod hkt_value_ty_tests {
 
     #[test]
     fn app_constructs() {
-        let t = ValueTy::Con("List".into(), vec![ValueTy::Double]);
+        let env = TypeEnv::with_builtins();
+        let t = ValueTy::Con(env.intern("List"), vec![ValueTy::Double]);
         assert!(matches!(t, ValueTy::Con(..)));
     }
 
@@ -6922,9 +7165,13 @@ mod hkt_value_ty_tests {
     fn bool_is_a_declared_data_type_and_string_is_a_leaf() {
         // `Bool` is an ordinary declared sum type: `Data("Bool", [])`, exactly
         // like `Maybe`/`Either`. It is NOT a primitive value type.
-        assert_eq!(ValueTy::bool_ty(), ValueTy::Con("Bool".into(), vec![]));
-        assert_ne!(ValueTy::bool_ty(), ValueTy::Double);
-        assert_ne!(ValueTy::String, ValueTy::bool_ty());
+        let env = TypeEnv::with_builtins();
+        assert_eq!(
+            ValueTy::bool_ty(&env),
+            ValueTy::Con(env.intern("Bool"), vec![])
+        );
+        assert_ne!(ValueTy::bool_ty(&env), ValueTy::Double);
+        assert_ne!(ValueTy::String, ValueTy::bool_ty(&env));
     }
 
     #[test]
@@ -6934,7 +7181,7 @@ mod hkt_value_ty_tests {
         // the Prelude's declared sum type, so its name resolves to the
         // zero-argument `Data` application the prelude registered.
         let env = TypeEnv::with_builtins();
-        assert_eq!(env.vty_of_name("Bool"), Some(ValueTy::bool_ty()));
+        assert_eq!(env.vty_of_name("Bool"), Some(ValueTy::bool_ty(&env)));
         assert_eq!(env.vty_of_name("String"), Some(ValueTy::String));
         assert_eq!(env.vty_of_name("Double"), Some(ValueTy::Double));
         assert_eq!(env.vty_of_name("Int"), Some(ValueTy::Int));
@@ -6943,7 +7190,7 @@ mod hkt_value_ty_tests {
         // prelude's `Decl::Sum` path, and NOT a scalar leaf.
         let integer_ty = env.vty_of_name("Integer").expect("Integer is a type");
         assert!(
-            crate::types::ty::is_integer_ty(&integer_ty),
+            env.is_integer_ty(&integer_ty),
             "Integer must be Con(\"Integer\", []), got {integer_ty:?}"
         );
         // A name nothing declares is not a type (Haskell 2010 §3.1): a
@@ -7022,8 +7269,8 @@ mod hkt_value_ty_tests {
         let mut subst = Subst::default();
         // Pattern `f a b` (two type args) against `App("List", [Double])`
         // (one slot): the extra `b` slot must reject the match.
-        let pat = ValueTy::Con("f".into(), vec![ValueTy::Var(0), ValueTy::Var(1)]);
-        let concrete = ValueTy::Con("List".into(), vec![ValueTy::Double]);
+        let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0), ValueTy::Var(1)]);
+        let concrete = ValueTy::Con(env.intern("List"), vec![ValueTy::Double]);
         assert_eq!(
             env.match_ctor_pattern("f", &pat, &concrete, &mut subst),
             None
@@ -7035,15 +7282,15 @@ mod hkt_value_ty_tests {
         let env = TypeEnv::with_builtins();
         let mut subst = Subst::default();
         // `f a` (one arg) against a List (one slot) matches.
-        let pat = ValueTy::Con("f".into(), vec![ValueTy::Var(0)]);
-        let concrete = ValueTy::Con("List".into(), vec![ValueTy::Double]);
+        let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0)]);
+        let concrete = ValueTy::Con(env.intern("List"), vec![ValueTy::Double]);
         assert_eq!(
             env.match_ctor_pattern("f", &pat, &concrete, &mut subst),
             Some("List".to_string())
         );
         // `f a b` (two args) against a Pair (two slots) matches.
-        let pat2 = ValueTy::Con("f".into(), vec![ValueTy::Var(1), ValueTy::Var(2)]);
-        let concrete2 = ValueTy::Con("Pair".into(), vec![ValueTy::Double, ValueTy::Int]);
+        let pat2 = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(1), ValueTy::Var(2)]);
+        let concrete2 = ValueTy::Con(env.intern("Pair"), vec![ValueTy::Double, ValueTy::Int]);
         assert_eq!(
             env.match_ctor_pattern("f", &pat2, &concrete2, &mut subst),
             Some("Pair".to_string())
@@ -7059,13 +7306,14 @@ mod channel_tests {
     fn buffer_is_an_ordinary_value_type() {
         // Linear lambda model: no Channel/Rate — a signal is just a buffer value
         // type, which CARRIES its element.
-        let sig = ValueTy::buffer_ty(ValueTy::Double);
-        let val = ValueTy::Con("Point".into(), vec![]);
-        assert_eq!(sig, ValueTy::buffer_ty(ValueTy::Double));
+        let env = TypeEnv::with_builtins();
+        let sig = ValueTy::buffer_ty(&env, ValueTy::Double);
+        let val = ValueTy::Con(env.intern("Point"), vec![]);
+        assert_eq!(sig, ValueTy::buffer_ty(&env, ValueTy::Double));
         assert_ne!(sig, val);
         // The element is part of the type: a different element is a different
         // type.
-        assert_ne!(sig, ValueTy::buffer_ty(ValueTy::Int));
+        assert_ne!(sig, ValueTy::buffer_ty(&env, ValueTy::Int));
     }
 
     #[test]
@@ -7267,15 +7515,18 @@ mod module_import_tests {
     #[test]
     fn a_module_export_list_bounds_what_is_imported() {
         // `lazy-prelude` exports ONLY `from`: its terminator must not leak.
-        let lazy = IMPLICIT_MODULES
+        let lazy = IMPLICIT_IMPORTS
             .iter()
             .find(|m| m.name == "lazy-prelude")
-            .expect("lazy-prelude is an implicit module");
-        let exports = lazy.exports.expect("it has an export list");
-        assert_eq!(exports, &["from"], "only `from` is exported");
+            .expect("lazy-prelude is an implicit import");
+        // The list belongs to the IMPORT (`import M (x) where the importer
+        // chooses), not to the module: the module declares both `from` and its
+        // terminator, and the importing side takes only the first.
+        let only = lazy.only.expect("this import names what it takes");
+        assert_eq!(only, &["from"], "only `from` is imported");
         assert!(
-            !exports.contains(&"__lazy_prelude_end"),
-            "the terminator is private"
+            !only.contains(&"__lazy_prelude_end"),
+            "the terminator stays private"
         );
     }
 
@@ -7296,9 +7547,9 @@ mod module_import_tests {
         // double-register instances (which changes superclass derivation).
         let mut env = TypeEnv::with_builtins_mode(Mode::Strict);
         let instances_before: usize = env.instances.values().map(|m| m.len()).sum();
-        for module in IMPLICIT_MODULES {
-            if module.is_imported_by(Mode::Strict) && env.imported_modules.insert(module.name) {
-                // (the real loop calls register_prelude_with here)
+        for module in IMPLICIT_IMPORTS {
+            if module.applies_to(Mode::Strict) && env.imported_modules.insert(module.name) {
+                // (the real loop calls `import_module` here)
             }
         }
         let instances_after: usize = env.instances.values().map(|m| m.len()).sum();

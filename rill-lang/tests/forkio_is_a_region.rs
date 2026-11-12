@@ -83,7 +83,11 @@ fn forks_are_drained_to_exhaustion() {
 /// has already exited.
 #[test]
 fn a_fork_keeps_what_it_captured() {
-    let (out, _) = run(r#"main = do {
+    // A LIBRARY module: `main` here is an ordinary probe binding, so the
+    // `Main` entry contract (`main :: IO t`, Haskell 2010 §5.1) does not pin
+    // the `do` block's monad before its own inference resolves it.
+    let (out, _) = run(r#"module Test where
+main = do {
              let v = runST (do { a <- newSTRef 42.0; readSTRef a });
              forkIO (write (Just (show (v :: Double))) stdout);
              return ()

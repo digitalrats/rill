@@ -2,7 +2,7 @@ use rill_lang::ast::Expr;
 use rill_lang::lexer;
 use rill_lang::parser;
 
-fn parse_str(src: &str) -> Result<rill_lang::ast::Program, rill_lang::CompileError> {
+fn parse_str(src: &str) -> Result<rill_lang::ast::Module, rill_lang::CompileError> {
     let tokens = lexer::tokenize(src).unwrap();
     parser::parse(&tokens, src.as_bytes())
 }

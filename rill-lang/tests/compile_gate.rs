@@ -48,8 +48,17 @@ fn rejected(src: &str, ffi: ForeignRegistry<f32>) -> CompileError {
 
 #[test]
 fn a_scalar_main_is_rejected_at_compile() {
-    // `main` must be an `IO ()` value: a plain `Double` is not one.
-    let err = rejected("main = 1.0 + 2.0", ForeignRegistry::new());
+    // `main` must be an `IO t` ACTION: a plain `Double` is not one. The
+    // signature is written out because the gate is a check on a COMPILED
+    // module's entry type — inference applies `main :: IO t` to an unsignatured
+    // headerless `main` first, which would answer at the type level instead of
+    // at the gate this pins. GHC 9.10.3 measures both layers:
+    //     module Lib where main = 1.0 + 2.0   → compiles (a library has no entry)
+    //     (no header)    main = 1.0 + 2.0     → No instance for Fractional (IO t0)
+    let err = rejected(
+        "module Main where\nmain :: Double\nmain = 1.0 + 2.0",
+        ForeignRegistry::new(),
+    );
 
     let message = err.to_string();
     assert!(
@@ -68,7 +77,10 @@ fn a_buffer_main_is_rejected_at_compile() {
     // The gate fires in `compile` before any `WorldState::new`, so this pins
     // the GATE rather than an unresolvable built-in: registration is never
     // observable here, and the entry type alone rejects the program.
-    let err = rejected("main = sine 440.0 0.5 0.0", ffi_with_generators());
+    let err = rejected(
+        "module Main where\nmain :: FixedBuffer Double\nmain = sine 440.0 0.5 0.0",
+        ffi_with_generators(),
+    );
 
     let message = err.to_string();
     assert!(
@@ -140,7 +152,10 @@ fn a_non_io_main_is_rejected_at_compile() {
     // The gate that REMAINS: the entry must be an `IO t` ACTION. A bare scalar
     // has no action to run — GHC agrees (`main = 1.0` is `No instance for
     // 'Fractional (IO t0)'`).
-    let err = rejected("main = 1.0;", ForeignRegistry::new());
+    let err = rejected(
+        "module Main where\nmain :: Double\nmain = 1.0;",
+        ForeignRegistry::new(),
+    );
     let message = err.to_string();
     assert!(
         matches!(err, CompileError::Unsupported(_)),
@@ -158,7 +173,8 @@ fn a_set_param_between_runs_is_observed_by_the_second_run() {
     // (declared defaults are seeded absent-only), so a `set_param` written
     // between runs is the second run's value.
     let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(
-        r#"main = do { write (Just (show ?level)) stdout; return () };"#,
+        r#"module Main where
+main = do { write (Just (show ?level)) stdout; return () };"#,
         rill_lang::WorldConfig {
             ffi: Some(ForeignRegistry::new()),
             ..Default::default()

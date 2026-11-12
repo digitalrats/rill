@@ -15,8 +15,16 @@
 /// Compile and RUN `src`, returning stdout.
 fn run(src: &str) -> String {
     use rill_lang::ffi::ForeignRegistry;
+    // A LIBRARY module, unless the source already names one: a headerless
+    // file IS `module Main` (Haskell 2010 §5.1), whose `main` owes `IO t`,
+    // and these cases bind `main = <scalar>` as an ordinary probe.
+    let src = if src.starts_with("module ") {
+        src.to_string()
+    } else {
+        format!("module Test where\n{src}")
+    };
     let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
-        src,
+        &src,
         rill_lang::WorldConfig {
             ffi: Some(ForeignRegistry::new()),
             ..Default::default()
@@ -29,7 +37,12 @@ fn run(src: &str) -> String {
 }
 
 fn err(src: &str) -> String {
-    match rill_lang::compile(src, rill_lang::mode::Mode::Complete) {
+    let src = if src.starts_with("module ") {
+        src.to_string()
+    } else {
+        format!("module Test where\n{src}")
+    };
+    match rill_lang::compile(&src, rill_lang::mode::Mode::Complete) {
         Ok(_) => String::new(),
         Err(e) => e.to_string(),
     }
