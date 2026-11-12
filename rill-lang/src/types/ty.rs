@@ -573,9 +573,18 @@ pub enum Capability {
     },
     /// A seeded OPAQUE handle (`World`, `STRef`, `TVar`, `InputStream`,
     /// `OutputStream`, `STArray`): nameable, not constructible.
+    ///
+    /// It carries [`DataInfo::Opaque`] so [`TypeEnv::data_of`] answers exactly
+    /// what the flat `data_types` table answered: the shape of an opaque handle
+    /// IS "opaque". Without it `data_of` returned `None` for six seeded names
+    /// (measured: `STRef`, `InputStream`, `OutputStream`, `TVar`, `World`,
+    /// `STState`), so a reader moved off the flat table would have seen a type
+    /// disappear.
     Opaque {
         /// Type-constructor arity.
         arity: usize,
+        /// The shape this name denotes: always [`DataInfo::Opaque`].
+        data: DataInfo,
     },
     /// A seeded function signature (`runST`, `smooth`, …).
     Signature {
@@ -4218,17 +4227,28 @@ impl TypeEnv {
             };
             env.capabilities.insert(name.clone(), capability);
         }
-        // The opaque seeded handles live in `data_types` as `Opaque` and carry
-        // their arity in `data_arities`. `STArray` appears in BOTH that table
-        // and `ctor_kinds` (measured drift); `ctor_kinds` already answered for
-        // it above, so the seed here must not overwrite that answer.
-        for (name, arity) in &env.data_arities {
+        // The opaque seeded handles live in `data_types` as `Opaque`; their
+        // arity is in `data_arities` ONLY when it is non-zero (`World` and
+        // `STState` have none — measured). Sweeping `data_arities` therefore
+        // missed both, and a reader moved off the flat table would have found
+        // them gone. The sweep is over `data_types`, which is where the handles
+        // actually live, and a missing arity entry means arity 0.
+        // `STArray` appears in BOTH `data_types` and `ctor_kinds` (measured
+        // drift); `ctor_kinds` already answered for it above, so this must not
+        // overwrite that answer.
+        for (name, data) in &env.data_types {
             if declared(name) || env.capabilities.contains_key(name) {
                 continue;
             }
-            if matches!(env.data_types.get(name), Some(DataInfo::Opaque)) {
-                env.capabilities
-                    .insert(name.clone(), Capability::Opaque { arity: *arity });
+            if matches!(data, DataInfo::Opaque) {
+                let arity = env.data_arities.get(name).copied().unwrap_or(0);
+                env.capabilities.insert(
+                    name.clone(),
+                    Capability::Opaque {
+                        arity,
+                        data: DataInfo::Opaque,
+                    },
+                );
             }
         }
         // Seeded function signatures.
@@ -5398,7 +5418,11 @@ impl TypeEnv {
                 NameKind::Record { data: d, .. } | NameKind::Sum { data: d, .. } => Some(d),
                 _ => None,
             },
-            Resolution::Capability(Capability::Shape { data, .. }) => Some(data),
+            // A shape capability and an opaque handle both answer with a
+            // `DataInfo`, which is exactly what the flat table held: `data_of`
+            // is a faithful replacement, not an approximation.
+            Resolution::Capability(Capability::Shape { data, .. })
+            | Resolution::Capability(Capability::Opaque { data, .. }) => Some(data),
             _ => None,
         }
     }
@@ -5441,7 +5465,7 @@ impl TypeEnv {
             Resolution::Capability(
                 Capability::Shape { arity, .. }
                 | Capability::Arity { arity }
-                | Capability::Opaque { arity },
+                | Capability::Opaque { arity, .. },
             ) => Some(*arity),
             _ => None,
         }
@@ -8130,7 +8154,7 @@ mod capability_tests {
         assert!(
             matches!(
                 env.capabilities.get("STRef"),
-                Some(Capability::Opaque { arity: 2 })
+                Some(Capability::Opaque { arity: 2, .. })
             ),
             "STRef is an opaque handle of arity 2, got {:?}",
             env.capabilities.get("STRef")
