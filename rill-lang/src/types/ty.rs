@@ -5135,23 +5135,22 @@ impl TypeEnv {
         );
         self.symbols
             .insert(self.current_module, ModuleSymbols::default());
-        // Every module IMPLICITLY imports the compiler's modules for its mode —
-        // GHC 9.10.3 gives every module `import Prelude` without writing it, and
-        // a program declaring its own `Pair` still sees the Prelude's `Just`.
-        // Recorded here so `resolve` has the routes the moment a body is read.
-        let implicit: Vec<ModuleId> = IMPLICIT_IMPORTS
-            .iter()
-            .filter_map(|i| {
-                self.modules
-                    .iter()
-                    .find(|(_, m)| m.name == i.name)
-                    .map(|(id, _)| *id)
-            })
-            .collect();
-        for m in implicit {
-            self.add_import(m);
-        }
         self.current_module
+    }
+
+    /// Begin a module and record the imports the CALLER decided it has.
+    ///
+    /// A module's imports are the modules it depends on — never itself, and
+    /// never guessed. Measured with the old auto-fill: `prelude` imported
+    /// `[1, 2]` and `foreign-catalog` imported `[1, 2, 3]`, i.e. each listed
+    /// ITSELF, because the module was already registered when the list was
+    /// scanned.
+    pub fn begin_module_with_imports(&mut self, name: &str, dependencies: &[ModuleId]) -> ModuleId {
+        let id = self.begin_named_module(name);
+        for d in dependencies {
+            self.add_import(*d);
+        }
+        id
     }
 
     /// Compile one compiler-owned module RECURSIVELY.
@@ -5187,15 +5186,11 @@ impl TypeEnv {
             });
         };
 
-        // 1. The frame exists BEFORE anything in the body is read.
-        let id = self.begin_named_module(import.name);
-        // The repeat guard the rest of the compiler reads: a module is imported
-        // once, and `imported_modules` is where that is recorded.
-        self.imported_modules.insert(import.name);
-
-        // 2. The DEPENDENCIES first (the recursion). Every module imports the
-        //    ones that precede it, which is what gives `PRELUDE` a route to
-        //    `Integer`.
+        // 1. The DEPENDENCIES first (the recursion): a module imports the ones
+        //    that precede it, which is what gives `PRELUDE` a route to
+        //    `Integer`. They must exist BEFORE this module begins, or the new
+        //    module would see itself among them (measured: `prelude` imported
+        //    `[1, 2]`, listing itself).
         let upto = IMPLICIT_IMPORTS
             .iter()
             .position(|d| d.name == import.name)
@@ -5205,10 +5200,14 @@ impl TypeEnv {
             .filter(|d| d.applies_to(mode))
             .cloned()
             .collect();
+        let mut dep_ids: Vec<ModuleId> = Vec::new();
         for dep in &deps {
-            let dep_id = self.compile_embedded_module(dep, mode, typed_modules)?;
-            self.add_import(dep_id);
+            dep_ids.push(self.compile_embedded_module(dep, mode, typed_modules)?);
         }
+
+        // 2. The frame, WITH the imports the recursion decided.
+        let id = self.begin_module_with_imports(import.name, &dep_ids);
+        self.imported_modules.insert(import.name);
 
         // 3. Its own declarations into ITS OWN table.
         let decls = import_module(
@@ -5249,21 +5248,20 @@ impl TypeEnv {
     /// * A capability is not an entity at all, so a declaration of its name
     ///   shadows it rather than colliding.
     pub fn resolve(&self, name: &str, space: NameSpace, from: ModuleId) -> Resolution<'_> {
-        // Haskell 2010 §5.5.2, read straight off the OWNERSHIP structure: the
-        // routes are the module itself and its imports, and a route contributes
-        // whatever THAT module declares. Because a declaration lives in exactly
-        // one module's table, deduplication by module is the Report's "the same
-        // entity is brought into scope by two routes" case, and two entries are
-        // two DISTINCT entities.
+        // THE SEARCH IS RECURSIVE, in this order:
+        //
+        //   1. this module's OWN declarations;
+        //   2. the compiler-seeded CAPABILITIES (ownerless, so globally visible);
+        //   3. its dependencies' EXPORTS, descending the same chain for each.
+        //
+        // An import chain is transitive: a module that imports `prelude` also
+        // reaches what `prelude` imports, which is how `Integer` (declared by
+        // `primitives`) arrives in a user module. §5.5.2 fixes what happens when
+        // two DISTINCT entities are reachable: the use is ambiguous — while the
+        // SAME entity reached by several routes stays one entity.
         let mut routes: Vec<&NameBinding> = Vec::new();
-        for m in std::iter::once(from).chain(self.imports_of(from).iter().copied()) {
-            let Some(one) = self.declared_in(m, name) else {
-                continue;
-            };
-            if one.space == space {
-                routes.push(one);
-            }
-        }
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        self.collect_routes(name, space, from, &mut seen, &mut routes);
         match routes.len() {
             1 => Resolution::Declared(routes[0]),
             0 => match self.capabilities.get(name) {
@@ -5273,6 +5271,32 @@ impl TypeEnv {
                 None => Resolution::Unknown,
             },
             _ => Resolution::Ambiguous(routes),
+        }
+    }
+
+    /// Collect the entities declaring `name` along the import chain from `m`.
+    ///
+    /// Depth-first, in import order, `seen` guarding a cycle. `routes` is keyed
+    /// by MODULE, so one entity reached by several chains is one entry — §5.5.2's
+    /// "the same entity is brought into scope by two routes".
+    fn collect_routes<'a>(
+        &'a self,
+        name: &str,
+        space: NameSpace,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        routes: &mut Vec<&'a NameBinding>,
+    ) {
+        if !seen.insert(m) {
+            return;
+        }
+        if let Some(one) = self.declared_in(m, name) {
+            if one.space == space && !routes.iter().any(|r| r.module == m) {
+                routes.push(one);
+            }
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            self.collect_routes(name, space, dep, seen, routes);
         }
     }
 
@@ -8444,14 +8468,29 @@ mod recursive_compile_tests {
     #[test]
     fn a_module_body_reads_its_own_tables() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
-        let main = env.begin_named_module("Main");
+        // A module's imports come from the CALLER, never from a self-scan: this
+        // user module imports the compiler's prelude and primitives the way
+        // `infer_program_with_entry` does for a real program.
+        let prelude = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "prelude")
+            .map(|(id, _)| *id)
+            .expect("the prelude compiled");
+        let primitives = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "primitives")
+            .map(|(id, _)| *id)
+            .expect("primitives compiled");
+        let main = env.begin_module_with_imports("Main", &[prelude, primitives]);
         assert!(
             env.data_of("Maybe", main).is_some(),
             "a capability is visible everywhere"
         );
         assert!(
             env.data_of("Bool", main).is_some(),
-            "the prelude is visible through the implicit import"
+            "the prelude is visible through the import route"
         );
     }
 }
