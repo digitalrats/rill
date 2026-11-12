@@ -5,6 +5,7 @@ use crate::mode::Mode;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 
+use crate::types::ty::ModuleId;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -723,6 +724,12 @@ pub enum Decl {
     /// [`Expr::Lambda`] nest (one argument each, curried). A constant is the
     /// arity-0 case — its body builds no λ. [`Decl::arity`] is that one arity.
     Eval {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Definition name.
         name: String,
         /// Right-hand side — the definition's whole value, parameters included
@@ -773,6 +780,12 @@ pub enum Decl {
     /// group into a single [`Decl::Eval`] whose body is a `case`-shaped
     /// [`Expr::Match`]. This variant never reaches inference or lowering.
     Equations {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Definition name.
         name: String,
         /// The equations of this name, in source order (at least one).
@@ -789,6 +802,12 @@ pub enum Decl {
     /// of its own; [`crate::desugar`] attaches it to the binding(s) of the same
     /// name that follow it. Never reaches inference or lowering.
     Signature {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// The signed name.
         name: String,
         /// The declared type.
@@ -798,6 +817,12 @@ pub enum Decl {
     },
     /// `data Name tv1 tv2 = Ctor { f1: T1, f2: T2 }` — product type.
     Data {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Type name.
         name: String,
         /// Type parameters (e.g. `a` in `data Box a`).
@@ -814,6 +839,12 @@ pub enum Decl {
     /// fields, so no program text can build, project, or pattern-match one. The
     /// compiler (not the surface language) produces values of these types.
     Abstract {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Type name.
         name: String,
         /// Type parameters (e.g. `a` in `data STRef s a`).
@@ -827,6 +858,12 @@ pub enum Decl {
     /// target is a full type EXPRESSION: `type Rational = Ratio Integer` is a
     /// constructor application, exactly like a signature's body.
     TypeAlias {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Alias name.
         name: String,
         /// Target type expression (`Ratio Integer`, `Double`, `Pair Int Int`).
@@ -842,6 +879,12 @@ pub enum Decl {
     /// expression, so `Fn (Double -> Double)` and `P a b = MkP (Pair a b)` are
     /// spellable.
     Newtype {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Wrapper name.
         name: String,
         /// Type parameters (e.g. `a` in `newtype Box a`).
@@ -864,6 +907,12 @@ pub enum Decl {
     /// a superclass constraint is a field of the subclass dictionary). The
     /// context is empty for the plain form.
     Typeclass {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Class name.
         name: String,
         /// Type variable (e.g. `a`).
@@ -885,6 +934,12 @@ pub enum Decl {
     /// body binds zero or more parameters (`show f = f`, `fmap g xs = ...`),
     /// β-substituted at each call site at compile time.
     Instance {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Class name.
         class: String,
         /// The instance head as parsed: a bare type (`List`, `Int`) or an
@@ -911,6 +966,12 @@ pub enum Decl {
     /// signature is declared in the language. The language owns the contract; a
     /// runtime factory bound by name provides the implementation.
     Foreign {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
+        module: ModuleId,
         /// Foreign function name (the builtin's registry name).
         name: String,
         /// Carried type signature: `FixedBuffer Double -> Double -> ... -> FixedBuffer Double`.
@@ -922,6 +983,26 @@ pub enum Decl {
 
 impl Decl {
     /// Returns the identifier name of this definition.
+    /// The module that declared this.
+    ///
+    /// Haskell 2010 §5.5.2 identifies an entity by its origin, so a name is
+    /// meaningful only together with the module that declared it. This is NOT a
+    /// comparison key: [`Self`]'s `PartialEq` is structural.
+    pub fn module(&self) -> ModuleId {
+        match self {
+            Decl::Eval { module, .. }
+            | Decl::Equations { module, .. }
+            | Decl::Signature { module, .. }
+            | Decl::Data { module, .. }
+            | Decl::Abstract { module, .. }
+            | Decl::TypeAlias { module, .. }
+            | Decl::Newtype { module, .. }
+            | Decl::Typeclass { module, .. }
+            | Decl::Instance { module, .. }
+            | Decl::Foreign { module, .. } => *module,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Decl::Eval { name, .. } => name,

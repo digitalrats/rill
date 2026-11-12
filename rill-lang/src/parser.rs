@@ -131,6 +131,13 @@ struct Parser<'a> {
     /// the section rather than to `e` (Haskell 2010 §3.5). `None` outside a
     /// section operand.
     section_stop: Option<usize>,
+    /// The module this parse is producing, stamped onto every `Decl`.
+    ///
+    /// A source file IS one module (Haskell 2010 §5.1), so the id is decided
+    /// once by the caller that registers it and every declaration it yields
+    /// carries that one id. Named `module_id` because `Module::module` already
+    /// means the module's NAME.
+    module_id: crate::types::ty::ModuleId,
     /// Offside column of a top-level `::` signature, when one is being parsed.
     /// A juxtaposed type application (`Double f x`) would otherwise swallow the
     /// NEXT declaration's head, so the type parser stops at a line indented less
@@ -573,6 +580,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             section_stop: None,
+            module_id: 0,
             type_layout_col: None,
             group_depth: 0,
             brace_value_ok: false,
@@ -1192,6 +1200,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 return Ok(Decl::Signature {
+                    module: self.module_id,
                     name,
                     sig: sig.expect("the signature was just parsed"),
                     span: self.span_from(start),
@@ -1327,6 +1336,7 @@ impl<'a> Parser<'a> {
             let where_decls = self.parse_trailing_where()?;
             let span = Span::new(start, body.span().end);
             return Ok(Decl::Eval {
+                module: self.module_id,
                 name,
                 body,
                 where_decls,
@@ -1354,6 +1364,7 @@ impl<'a> Parser<'a> {
             let span = Span::new(start, body.span().end);
             let wrote_params = !params.is_empty();
             return Ok(Decl::Eval {
+                module: self.module_id,
                 name,
                 body: Param::lambda_wrap(&params, body),
                 where_decls: equations[0].where_decls.clone(),
@@ -1370,6 +1381,7 @@ impl<'a> Parser<'a> {
             .map(|e| e.span)
             .unwrap_or_else(|| Span::new(start, start));
         Ok(Decl::Equations {
+            module: self.module_id,
             name,
             equations,
             sig,
@@ -1495,6 +1507,7 @@ impl<'a> Parser<'a> {
         // `data World;` / `data STRef s a;`.
         if self.peek().tok == Tok::Semi {
             return Ok(Decl::Abstract {
+                module: self.module_id,
                 name,
                 tyvars,
                 span: self.span_from(start),
@@ -1561,6 +1574,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Decl::Data {
+            module: self.module_id,
             name,
             tyvars,
             ctors,
@@ -1878,6 +1892,7 @@ impl<'a> Parser<'a> {
         self.type_layout_col = saved_col;
         let target = parsed?;
         Ok(Decl::TypeAlias {
+            module: self.module_id,
             name,
             target,
             span: self.span_from(start),
@@ -1948,6 +1963,7 @@ impl<'a> Parser<'a> {
             return Err(self.error("a newtype constructor must have exactly one field"));
         }
         Ok(Decl::Newtype {
+            module: self.module_id,
             name,
             tyvars,
             ctor,
@@ -2090,6 +2106,7 @@ impl<'a> Parser<'a> {
         }
         self.eat(&Tok::RBrace)?;
         Ok(Decl::Typeclass {
+            module: self.module_id,
             name,
             var,
             supers,
@@ -2196,6 +2213,7 @@ impl<'a> Parser<'a> {
         }
         self.eat(&Tok::RBrace)?;
         Ok(Decl::Instance {
+            module: self.module_id,
             class,
             head,
             ty,
@@ -2217,6 +2235,7 @@ impl<'a> Parser<'a> {
         self.eat(&Tok::Colon)?;
         let sig = self.parse_type_expr()?;
         Ok(Decl::Foreign {
+            module: self.module_id,
             name,
             sig,
             span: self.span_from(start),
@@ -3019,7 +3038,22 @@ fn ctor_alias(name: &str) -> &str {
 
 /// Parse a complete program (list of mutually-recursive top-level definitions).
 pub fn parse(tokens: &[Token], src: &[u8]) -> Result<Module, CompileError> {
-    let mut program = Parser::new(tokens, src).parse_program()?;
+    parse_with_module(tokens, src, crate::types::ty::ModuleId::default())
+}
+
+/// Parse `src` as the module `module`.
+///
+/// A source file IS one module (Haskell 2010 §5.1), so the caller that registers
+/// it supplies the id every declaration in the file carries. `parse` uses the
+/// default (0) for callers that only want the shape.
+pub fn parse_with_module(
+    tokens: &[Token],
+    src: &[u8],
+    module: crate::types::ty::ModuleId,
+) -> Result<Module, CompileError> {
+    let mut parser = Parser::new(tokens, src);
+    parser.module_id = module;
+    let mut program = parser.parse_program()?;
     desugar_program(&mut program);
     Ok(program)
 }
@@ -4845,5 +4879,25 @@ mod tests {
             }
             other => panic!("expected Match, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod decl_module_tests {
+    use super::*;
+    use crate::lexer::tokenize;
+
+    #[test]
+    fn every_parsed_decl_knows_its_module() {
+        let src = "module Test where\ndata D = D;\nf x = x;";
+        let p = parse_with_module(&tokenize(src).unwrap(), src.as_bytes(), 7).unwrap();
+        assert!(
+            p.decls.iter().all(|d| d.module() == 7),
+            "every declaration carries the module id the caller supplied, got {:?}",
+            p.decls
+                .iter()
+                .map(|d| (d.name().to_string(), d.module()))
+                .collect::<Vec<_>>()
+        );
     }
 }

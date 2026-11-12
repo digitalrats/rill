@@ -11517,6 +11517,7 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
 fn rename_bound_def(d: &Decl, renames: &HashMap<String, String>) -> Decl {
     match d {
         Decl::Eval {
+            module,
             name,
             body,
             where_decls,
@@ -11525,6 +11526,7 @@ fn rename_bound_def(d: &Decl, renames: &HashMap<String, String>) -> Decl {
             wrote_params,
             span,
         } => Decl::Eval {
+            module: *module,
             name: name.clone(),
             body: rename_bound(body, renames),
             where_decls: where_decls

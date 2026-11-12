@@ -901,6 +901,7 @@ mod tests {
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
+                module: crate::types::ty::ModuleId::default(),
                 name: "main".into(),
                 body: Expr::Apply {
                     callee: Box::new(Expr::Ref("sine".into(), span())),
@@ -926,6 +927,7 @@ mod tests {
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
+                module: crate::types::ty::ModuleId::default(),
                 name: "main".into(),
                 body: Expr::Apply {
                     callee: Box::new(Expr::Ref("lowpass".into(), span())),
@@ -954,6 +956,7 @@ mod tests {
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
+                module: crate::types::ty::ModuleId::default(),
                 name: "main".into(),
                 body: Expr::Lambda {
                     params: vec![crate::ast::Param {
@@ -987,6 +990,7 @@ mod tests {
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
+                module: crate::types::ty::ModuleId::default(),
                 name: "double".into(),
                 body: Expr::Lambda {
                     params: vec![crate::ast::Param {
@@ -1116,6 +1120,7 @@ mod tests {
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
+                module: crate::types::ty::ModuleId::default(),
                 name: "main".into(),
                 body: fl("1.0"),
                 where_decls: vec![],

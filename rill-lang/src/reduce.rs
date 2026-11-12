@@ -218,6 +218,7 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
 fn substitute_decl(decl: &Decl, subst: &HashMap<String, Expr>) -> Decl {
     match decl {
         Decl::Eval {
+            module,
             name,
             body,
             where_decls,
@@ -226,6 +227,7 @@ fn substitute_decl(decl: &Decl, subst: &HashMap<String, Expr>) -> Decl {
             wrote_params,
             span,
         } => Decl::Eval {
+            module: *module,
             name: name.clone(),
             body: substitute(body, subst),
             where_decls: where_decls
@@ -666,12 +668,14 @@ fn reduce_decl(
         .collect();
     let result = match decl {
         Decl::Eval {
+            module,
             name,
             sig,
             bang,
             span,
             ..
         } => Decl::Eval {
+            module: *module,
             name: name.clone(),
             body: reduced_body,
             where_decls: reduced_where,

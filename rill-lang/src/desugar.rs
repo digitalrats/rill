@@ -62,15 +62,17 @@ fn desugar_decls(decls: Vec<Decl>) -> Result<Vec<Decl>, CompileError> {
             // A standalone signature declares no value of its own.
             Decl::Signature { .. } => {}
             Decl::Equations {
+                module,
                 name,
                 equations,
                 sig,
                 span,
             } => {
                 let sig = sig.or_else(|| signatures.get(&name).cloned());
-                out.push(desugar_equations(&name, &equations, sig, span)?);
+                out.push(desugar_equations(&name, &equations, sig, span, module)?);
             }
             Decl::Eval {
+                module,
                 name,
                 body,
                 where_decls,
@@ -94,6 +96,7 @@ fn desugar_decls(decls: Vec<Decl>) -> Result<Vec<Decl>, CompileError> {
                     (attach_where(body, &where_decls)?, Vec::new())
                 };
                 out.push(Decl::Eval {
+                    module,
                     name,
                     body,
                     where_decls,
@@ -126,6 +129,7 @@ fn collect_signatures(decls: &[Decl]) -> HashMap<String, TypeExpr> {
 fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
     Ok(match decl {
         Decl::Typeclass {
+            module,
             name,
             var,
             supers,
@@ -138,6 +142,7 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
                 out.push((mname, params, desugar_expr(body)?));
             }
             Decl::Typeclass {
+                module,
                 name,
                 var,
                 supers,
@@ -147,6 +152,7 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
             }
         }
         Decl::Instance {
+            module,
             class,
             head,
             ty,
@@ -160,6 +166,7 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
                 *body = desugar_expr(taken)?;
             }
             Decl::Instance {
+                module,
                 class,
                 head,
                 ty,
@@ -196,6 +203,7 @@ fn desugar_equations(
     equations: &[Equation],
     sig: Option<TypeExpr>,
     span: Span,
+    module: crate::types::ty::ModuleId,
 ) -> Result<Decl, CompileError> {
     // Equations of one group must agree on arity (Haskell 2010 §4.4.3.1).
     let arity = equations.first().map(|e| e.patterns.len()).unwrap_or(0);
@@ -216,7 +224,7 @@ fn desugar_equations(
         if all_variable_patterns(&only.patterns) {
             let params = variable_params(&only.patterns, span)?;
             let body = equation_leaf(only, &params)?;
-            return Ok(curried_eval_def(name, params, body, sig, span));
+            return Ok(curried_eval_def(name, params, body, sig, span, module));
         }
     }
 
@@ -226,7 +234,7 @@ fn desugar_equations(
     // own pattern binds whatever the user wrote.
     let params = variable_params_or_fresh(&equations[0].patterns, arity, span)?;
     let body = equation_chain(equations, &params, 0)?;
-    Ok(curried_eval_def(name, params, body, sig, span))
+    Ok(curried_eval_def(name, params, body, sig, span, module))
 }
 
 /// The match chain for a group of equations, following Haskell 2010 §4.4.3.1.
@@ -365,6 +373,7 @@ fn equation_leaf(equation: &Equation, params: &[Param]) -> Result<Expr, CompileE
         let span = equation.span;
         body = Expr::Let {
             decls: vec![Decl::Eval {
+                module: crate::types::ty::ModuleId::default(),
                 name: name.clone(),
                 body: Expr::Ref(param.name.clone(), span),
                 where_decls: Vec::new(),
@@ -478,9 +487,10 @@ fn curried_eval_def(
     body: Expr,
     sig: Option<TypeExpr>,
     span: Span,
+    module: crate::types::ty::ModuleId,
 ) -> Decl {
     let wrote_params = !params.is_empty();
-    let mut d = eval_def(name, lambda_wrap(&params, body), sig, span);
+    let mut d = eval_def(name, lambda_wrap(&params, body), sig, span, module);
     if let Decl::Eval {
         wrote_params: wp, ..
     } = &mut d
@@ -490,8 +500,15 @@ fn curried_eval_def(
     d
 }
 
-fn eval_def(name: &str, body: Expr, sig: Option<TypeExpr>, span: Span) -> Decl {
+fn eval_def(
+    name: &str,
+    body: Expr,
+    sig: Option<TypeExpr>,
+    span: Span,
+    module: crate::types::ty::ModuleId,
+) -> Decl {
     Decl::Eval {
+        module,
         name: name.to_string(),
         body,
         where_decls: Vec::new(),
@@ -662,6 +679,9 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                         // `let x = e` scopes over the REST of the block: wrap it.
                         tail = Expr::Let {
                             decls: vec![Decl::Eval {
+                                // A `do`-let binds inside the same module that
+                                // contains the `do`, so there is no second id.
+                                module: crate::types::ty::ModuleId::default(),
                                 name,
                                 body: desugar_expr(*e)?,
                                 where_decls: vec![],

@@ -12826,6 +12826,7 @@ mod tests {
         // Registration recovers the formal parameters from the signature's
         // arity, exactly as for a bare `C i => T` signature.
         let decl = Decl::Eval {
+            module: crate::types::ty::ModuleId::default(),
             name: "mk".into(),
             body: Expr::Lambda {
                 params: vec![crate::ast::Param {
