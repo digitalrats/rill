@@ -2906,6 +2906,7 @@ fn import_module(
     src: &str,
     allow_hash_names: bool,
     exports: Option<&[&str]>,
+    imports: &[ModuleId],
 ) {
     let toks = crate::lexer::tokenize_with(src, allow_hash_names);
     debug_assert!(toks.is_ok(), "prelude must lex");
@@ -3062,6 +3063,12 @@ fn import_module(
     // "is this the prelude"; that is what makes a collision between a prelude
     // name and a user name an ordinary `Ambiguous occurrence`.
     env.begin_named_module(name);
+    // Every compiler module imports its PREDECESSORS: `PRELUDE` names `Integer`,
+    // which `PRIMITIVES` declares, and with no route its own kind check reported
+    // `unknown type name Integer`.
+    for m in imports {
+        env.add_import(*m);
+    }
     // The compiler-owned prelude is a MODULE like any other: registering it as
     // one is what lets a later module collide with it and be reported as
     // ambiguous at the use, instead of silently replacing it.
@@ -3520,12 +3527,14 @@ impl TypeEnv {
             let Some(text) = import.source.text() else {
                 continue;
             };
+            let earlier: Vec<ModuleId> = env.modules.keys().copied().collect();
             import_module(
                 &mut env,
                 import.name,
                 text,
                 import.source.allows_hash_names(),
                 import.only,
+                &earlier,
             );
         }
         // NO superclass derivation. Measured on GHC 9.10.3: `instance Monad Box`
@@ -4193,7 +4202,15 @@ impl TypeEnv {
         // module declaring it. Measured: not one of these has a `bindings`
         // entry, which is exactly why a module may shadow it — there is no
         // second entity for §5.5.2 to call ambiguous.
+        // DISJOINT by construction: a capability exists BECAUSE no module
+        // declares the name. Measured: the two tables overlapped on `Tape`
+        // (and `STArray`), which is exactly the arity drift this tier removes —
+        // there must be ONE answer per name.
+        let declared = |n: &str| env.bindings.contains_key(n);
         for (name, arity) in &env.ctor_kinds {
+            if declared(name) {
+                continue;
+            }
             // A shape carries its constructors; an arity-only name has none.
             // Measured: `data_types` has `Pair`/`Maybe`/`List`/`Either`/
             // `STArray` but NOT `Set`/`Map`/`Array`/`FixedBuffer`.
@@ -4211,7 +4228,7 @@ impl TypeEnv {
         // and `ctor_kinds` (measured drift); `ctor_kinds` already answered for
         // it above, so the seed here must not overwrite that answer.
         for (name, arity) in &env.data_arities {
-            if env.capabilities.contains_key(name) {
+            if declared(name) || env.capabilities.contains_key(name) {
                 continue;
             }
             if matches!(env.data_types.get(name), Some(DataInfo::Opaque)) {
@@ -4221,6 +4238,9 @@ impl TypeEnv {
         }
         // Seeded function signatures.
         for (name, sig) in &env.builtin_sigs {
+            if declared(name) {
+                continue;
+            }
             env.capabilities
                 .insert(name.clone(), Capability::Signature { sig: sig.clone() });
         }
@@ -8244,6 +8264,53 @@ mod ownership_resolution_tests {
         assert!(
             env.bind("Y", NameKind::Abstract { arity: 0 }).is_err(),
             "§4.4.1: one declaration list declares a name once"
+        );
+    }
+}
+
+#[cfg(test)]
+mod capability_tier_tests {
+    use super::*;
+
+    #[test]
+    fn the_capability_tier_is_disjoint_from_declarations() {
+        let env = TypeEnv::with_builtins();
+        let mut overlaps: Vec<String> = env
+            .capabilities
+            .keys()
+            .filter(|k| env.bindings.contains_key(*k))
+            .cloned()
+            .collect();
+        overlaps.sort();
+        assert!(
+            overlaps.is_empty(),
+            "a capability is a name NO module declares; measured overlap was \
+             STArray and Tape (the arity drift this tier removes), got {overlaps:?}"
+        );
+    }
+
+    #[test]
+    fn a_prelude_body_can_name_what_primitives_declares() {
+        // `Integer` belongs to `primitives`; `PRELUDE` names it. Without an
+        // import route the prelude's own kind check failed with
+        // `unknown type name Integer`.
+        let env = TypeEnv::with_builtins();
+        assert!(env.bindings.contains_key("Integer"));
+        let prelude = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "prelude")
+            .map(|(id, _)| *id)
+            .expect("the prelude module exists");
+        let primitives = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "primitives")
+            .map(|(id, _)| *id)
+            .expect("the primitives module exists");
+        assert!(
+            env.modules[&prelude].imports.contains(&primitives),
+            "the prelude must import primitives, or its own bodies cannot name `Integer`"
         );
     }
 }
