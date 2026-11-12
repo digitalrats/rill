@@ -215,6 +215,7 @@ fn render_accessor_def_is_idempotent() {
     // ApplyExpr re-parse gap in the renderer, so the fixed-point assertion
     // below is scoped to the accessor def the plan touches).
     let render_prog = rill_lang::ast::Program {
+        module: program.module.clone(),
         mode: program.mode,
         mode_explicit: program.mode_explicit,
         decls: typed
@@ -237,6 +238,7 @@ fn render_accessor_def_is_idempotent() {
     // The accessor def alone is a fixed point: render → parse → render is
     // byte-identical.
     let at_prog = rill_lang::ast::Program {
+        module: typed.program.module.clone(),
         mode: typed.mode,
         mode_explicit: false,
         decls: vec![at_def.clone()],

@@ -303,8 +303,20 @@ pub enum Value<T: rill_core::math::Transcendental> {
     Callable {
         /// Body fragment to run on call (or on forcing for a lazy cell).
         fragment: u32,
-        /// Captured environment record.
+        /// Captured environment record — the CLOSURE CONTEXT only: exactly the
+        /// free variables the body captures, never an argument.
         env: ArenaRef,
+        /// The ONE argument a suspended application carries.
+        ///
+        /// Separate from `env` by construction: every function in this language
+        /// is unary (Haskell 2010 §4.3.3), so an environment that also held the
+        /// argument forced `run_call` to split the record at the fragment's
+        /// capture count — a boundary a mis-built record silently moved, making
+        /// the callee read a capture as an argument.
+        ///
+        /// `None` for an EAGER closure (a function value awaiting application)
+        /// and for a thunk whose caller supplied no argument ref.
+        arg: Option<ArenaRef>,
         /// Memo/black-hole cell (ref to `Value::ThunkCell`), if lazy.
         cell: Option<ArenaRef>,
     },
@@ -528,8 +540,17 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
                 }
             }
             Value::Newtype(inner) => f(*inner),
-            Value::Callable { env, cell, .. } => {
+            Value::Callable { env, arg, cell, .. } => {
                 f(*env);
+                // The suspended application's ARGUMENT is owned by the
+                // callable exactly like `env`: `ValueCallInstr::ValueCallLazy`
+                // copies it in, and `run_call` reads it when the thunk is
+                // forced. Omitting it here left that ref outside the ownership
+                // graph, so it was never released — measured: a `do` block
+                // leaked six arena slots per run (`live` went 21 → 27 → 33).
+                if let Some(a) = arg {
+                    f(*a);
+                }
                 if let Some(c) = cell {
                     f(*c);
                 }
@@ -653,6 +674,7 @@ mod tests {
             .alloc(Value::Callable {
                 fragment: 0,
                 env,
+                arg: None,
                 cell: Some(cell),
             })
             .unwrap();

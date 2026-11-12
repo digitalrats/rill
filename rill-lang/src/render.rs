@@ -896,6 +896,7 @@ mod tests {
     #[test]
     fn render_simple_apply() {
         let prog = Program {
+            module: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -919,6 +920,7 @@ mod tests {
     #[test]
     fn render_apply() {
         let prog = Program {
+            module: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -945,6 +947,7 @@ mod tests {
         // 2010 §4.4.3.1): the parameter lives in the body's leading λ, so that
         // is where the renderer prints it.
         let prog = Program {
+            module: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -976,6 +979,7 @@ mod tests {
     #[test]
     fn render_lambda() {
         let prog = Program {
+            module: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -1012,6 +1016,7 @@ mod tests {
         let tokens = crate::lexer::tokenize(src).unwrap();
         let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
         let main_program = Program {
+            module: program.module.clone(),
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![program.main_decl().unwrap().clone()],
@@ -1101,6 +1106,7 @@ mod tests {
         // `Decl::Eval` with a `sig` renders the annotation between the head and
         // the `=`.
         let prog = Program {
+            module: None,
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {

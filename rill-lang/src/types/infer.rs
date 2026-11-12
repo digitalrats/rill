@@ -3653,7 +3653,23 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // walk's to make.
             let saved_in_instance = ctx.in_instance_body;
             ctx.in_instance_body = true;
+            // The body's DICTIONARY SELECTIONS are NOT the module's. This walk
+            // types the Prelude's instance bodies too (every instance body is
+            // checked, as GHC checks it), and without this save/restore their
+            // selections leaked into `TypedProgram::dict_selections` — measured:
+            // `main = 1.0` ended with 39 selections, every span inside the
+            // PRELUDE, and lowering built 7 dictionaries (`Num`/`Eq`/`Ord` over
+            // `Integer`/`Double`/`Int`) for a program GHC compiles to nothing but
+            // `D# 1.0##` and which mentions no class at all.
+            //
+            // Selections belong to code that will be LOWERED, and an instance
+            // body reached only through this check is not: a method's dictionary
+            // needs are re-derived at its real call sites (which is also why
+            // `head_args`/`constraints` instances skip this walk entirely). So
+            // the walk is a CHECK, and a check must not edit the program.
+            let saved_selections = std::mem::take(&mut ctx.dict_selections);
             let res = infer_method_value_vty_expected(ctx, body, "body", body_expected.clone());
+            ctx.dict_selections = saved_selections;
             ctx.in_instance_body = saved_in_instance;
             ctx.locals = saved;
             ctx.method_lifting.remove(&key);
@@ -4455,15 +4471,6 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // expectation rather than checked after the fact. A signature the user wrote
     // still wins (they may declare `main :: IO ()` explicitly); this only fills
     // the case where they did not.
-    if decl.name() == "main" {
-        eprintln!(
-            "ENTRY-CHECK name={} entry={:?} sig_none={} params={}",
-            decl.name(),
-            ctx.entry,
-            sig_tys.is_none(),
-            params.len()
-        );
-    }
     let entry_expectation: Option<ValueTy> = match (&ctx.entry, sig_tys.is_none()) {
         (Some(entry), true) if decl.name() == entry && params.is_empty() => {
             let payload = ctx.fresh_vty();
@@ -5620,16 +5627,18 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                 // re-deriving one from its own coarser static type.
                 //
                 // A LITERAL's constraint is exempt: its dictionary is never
-                // consulted (lowering converts the exact payload through
-                // `literal_tys`), so writing it here would put a slot in the
-                // table that no code path reads — and `main = 1.0` would
-                // advertise `Eq`/`Ord`/`Num`/`Fractional Double` for a program
-                // whose only class variable is the conversion target.
-                // STEP A EXPERIMENT: a literal's constraint is recorded like any
-                // other, so the exception is gone and lowering can read the same
-                // table for both.
-                ctx.dict_selections
-                    .insert((r.span, r.class.clone()), concrete);
+                // consulted, because lowering builds the literal from the
+                // CONSTRUCTOR its type names (`D# 1.0##`, `I# 42#`, `IS 42#` —
+                // measured on GHC 9.10.3) using the payload in `literal_tys`.
+                // Writing it here would put a slot in the table that no code
+                // path reads — and `main = 1.0`, which GHC compiles to nothing
+                // but `D# 1.0##`, would advertise a dictionary it never uses.
+                // Stage 3 already applies this exemption (`defaulted_any`); the
+                // two stages must agree on it.
+                if !r.literal {
+                    ctx.dict_selections
+                        .insert((r.span, r.class.clone()), concrete);
+                }
             }
         }
     }
@@ -9469,7 +9478,17 @@ fn infer_apply_impl_inner(
     // Binary elementwise buffer ops (`atan2 y x`, `min a b`, `max a b`): each
     // operand may be a Buffer computation or a scalar constant (broadcast), so
     // type them as 2→1 over a fresh value type and let the lowering pin it.
-    if matches!(name, "atan2" | "min" | "max") {
+    // `min` and `max` are NOT builtins: they are `Ord` METHODS (GHC 9.10.3:
+    // `max :: Ord a => a -> a -> a`, measured as `max $fOrdDouble …`), so they
+    // resolve through the class like any other method. They used to be
+    // intercepted here as a monomorphic 2→1 builtin, which bypassed dispatch
+    // entirely — measured: `max 1.0 2.0` produced ZERO dictionaries where GHC
+    // passes `$fOrdDouble`.
+    //
+    // `atan2` stays: it is NOT an `Ord` member (GHC: `atan2 :: RealFloat a =>
+    // a -> a -> a`) and this language has no `RealFloat` class yet, so its
+    // buffer-only spelling is the one path it has.
+    if name == "atan2" {
         if args.len() != 2 {
             return Err(CompileError::Type {
                 msg: format!("`{name}` expects 2 arguments, got {}", args.len()),
@@ -12204,6 +12223,7 @@ mod tests {
             ty: ArrowTy {
                 vty: ValueTy::thunk(ValueTy::Var(7), ValueTy::bool_ty()),
             },
+            body: None,
         };
         let mut ctx = Ctx {
             next: std::cell::Cell::new(0),
@@ -12226,7 +12246,7 @@ mod tests {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
-            entry,
+            entry: None,
             final_pass: false,
             deferred_defaults: Vec::new(),
             scopes: Vec::new(),
@@ -12506,8 +12526,10 @@ mod tests {
                 literal_vars: HashMap::new(),
                 literal_instances: HashMap::new(),
                 value_tys: HashMap::new(),
+                entry: None,
                 final_pass: false,
                 deferred_defaults: Vec::new(),
+                scopes: Vec::new(),
             };
             let decl = &prog.decls[0];
             let body = infer_decl_body(&mut ctx, decl).unwrap();

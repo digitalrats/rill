@@ -275,6 +275,20 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
     )
 }
 
+/// The extra arena slots a fragment's `ValueCallLazy` instructions need for
+/// their ARGUMENT copies.
+///
+/// The argument is a separate owner of the callable (its own `arg` field), so it
+/// is no longer one of the env record's fields and `num_capture_cells` does not
+/// cover it. One slot per lazy call, summed over the fragment's blocks.
+fn lazy_call_arg_slots(f: &crate::ir::FragmentIr) -> usize {
+    f.value_blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .filter(|i| matches!(i, ValueInstr::ValueCallLazy { .. }))
+        .count()
+}
+
 /// The host boolean a condition expression statically IS, when it is written as
 /// a bare constructor reference (`True` / `False`, or the lowercase aliases the
 /// parser resolves into the same references).
@@ -1203,11 +1217,33 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_call_one(&mut self, dst: usize, callee_reg: usize, args: Vec<usize>) {
+        // A call carries at most ONE argument, because every function in this
+        // language is unary (Haskell 2010 §4.3.3 makes application curried:
+        // `f a b` IS `(f a) b`). A multi-argument source form has already been
+        // split into a chain of one-argument calls by the loop above, so more
+        // than one here is a lowering bug, not a program shape. ZERO is a legal
+        // and different thing: a niladic call (`force_it`, or a thunk forced
+        // with no parameter) has no argument register to bind at all.
+        debug_assert!(
+            args.len() <= 1,
+            "a call carries at most one argument; the currying loop must have split this one"
+        );
         if self.policy.lazy_calls {
+            // A niladic call has no argument; `ValueCallLazy` carries one when
+            // the loop above bound it. That shape is only reachable through
+            // `ValueCallFunc` (eager) today, so guard rather than index.
+            let Some(&arg) = args.first() else {
+                self.emit_value(ValueInstr::ValueCallFunc {
+                    dst,
+                    closure_slot: callee_reg,
+                    args,
+                });
+                return;
+            };
             self.emit_value(ValueInstr::ValueCallLazy {
                 dst,
                 closure_slot: callee_reg,
-                args,
+                arg,
             });
         } else {
             self.emit_value(ValueInstr::ValueCallFunc {
@@ -3421,12 +3457,31 @@ impl<'a> Lowerer<'a> {
                 }
                 // Binary math over buffers (`min i1 0.5`, `atan2 b a`): a
                 // Buffer-typed operand makes the op element-wise over buffers.
-                if let Some(op) = match name {
-                    "min" => Some(BinArith::Min),
-                    "max" => Some(BinArith::Max),
-                    "atan2" => Some(BinArith::Atan2),
-                    _ => None,
-                } {
+                //
+                // `min`/`max` are `Ord` METHODS (GHC 9.10.3: `max :: Ord a =>
+                // a -> a -> a`), so a SCALAR `min`/`max` must never reach this
+                // arm — it falls through to the ordinary method call below and
+                // dispatches through the dictionary, exactly as `+` does. The
+                // arm used to claim both and then fall through for scalars,
+                // leaving the two arguments unapplied: measured, `max 1.0 2.0`
+                // emitted `ValueMakeClosure` and returned a closure instead of
+                // the larger number.
+                // `atan2` is a scalar/buffer builtin and stays here: GHC types
+                // it `RealFloat a => a -> a -> a`, and this language has no
+                // `RealFloat` class yet, so the buffer builtin is its only
+                // route.
+                //
+                // `min` and `max` are deliberately ABSENT. They are `Ord`
+                // METHODS, the class-info branch below is the one path that
+                // applies their dictionary, and this arm runs FIRST — so
+                // handling them here bypassed dispatch entirely. Measured:
+                // `max 1.0 2.0` produced ZERO dictionaries where GHC passes
+                // `$fOrdDouble`, and once inference stopped typing it as a
+                // builtin this arm emitted nothing for the scalar case and the
+                // two arguments were left unapplied (the result was a closure).
+                // The buffer element-wise form now comes from the `Ord`
+                // instance of `FixedBuffer elem`, like every other method.
+                if name == "atan2" {
                     if call_args.len() != 2 {
                         return Err(CompileError::Type {
                             msg: format!("`{name}` expects 2 arguments, got {}", call_args.len()),
@@ -3440,17 +3495,18 @@ impl<'a> Lowerer<'a> {
                         let a = self.buffer_operand(a_reg, &a_ty)?;
                         let b = self.buffer_operand(b_reg, &b_ty)?;
                         let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueBufferBin { dst, op, a, b });
+                        self.emit_value(ValueInstr::ValueBufferBin {
+                            dst,
+                            op: BinArith::Atan2,
+                            a,
+                            b,
+                        });
                         return Ok((dst, self.env.buffer_vty()));
                     }
-                    // Scalar `atan2`/`min`/`max` over value-track scalars: not
-                    // wired in v1 (the interpreter has no scalar atan2).
-                    if name == "atan2" {
-                        return Err(CompileError::Type {
-                            msg: "`atan2` over scalar values is not supported; use buffers".into(),
-                            span: *span,
-                        });
-                    }
+                    return Err(CompileError::Type {
+                        msg: "`atan2` over scalar values is not supported; use buffers".into(),
+                        span: *span,
+                    });
                 }
                 // Boolean negation: `not b` — a prefix value-track builtin
                 // (the `!` token stays the signal wire-cut combinator).
@@ -4181,6 +4237,77 @@ impl<'a> Lowerer<'a> {
                                     span: call_args[selector_idx].span(),
                                 });
                             };
+                            // THE DICTIONARY PATH comes FIRST, and it is the
+                            // SAME mechanism a constructor-class method uses
+                            // (`ValueLoadDict` + slot + `ValueCallFunc`).
+                            //
+                            // GHC passes a method's dictionary as a PARAMETER and
+                            // compiles a class default ONCE (`succ = toEnum . (+1)
+                            // . fromEnum` is one body, with `toEnum`/`fromEnum`
+                            // read out of the very dictionary `succ` received).
+                            // The class variable stays abstract inside that body,
+                            // which is the whole point: nothing about the
+                            // instance is needed until the call site supplies the
+                            // dictionary.
+                            //
+                            // The inline path below does the opposite — it pastes
+                            // the body in at every call site and therefore needs a
+                            // CONCRETE instance to paste. That requirement is what
+                            // made `succ`'s default unresolvable, and it also lost
+                            // arguments a default body could not be bound to
+                            // (measured: `mappend [1.0] [2.0]` returned `[1.0]`).
+                            // A slot is exactly the case where the dictionary
+                            // path applies, so it is decided FIRST and by a pure
+                            // query — the arguments are lowered once, below.
+                            if self.dict_slot_available(
+                                &class_name,
+                                name,
+                                ty_name.as_str(),
+                                call_args.len(),
+                            ) {
+                                let mut n_selector = 0usize;
+                                let arg_regs: Vec<usize> = {
+                                    let mut regs = Vec::with_capacity(call_args.len());
+                                    for (i, a) in call_args.iter().enumerate() {
+                                        if i == selector_idx {
+                                            regs.push(arg_reg);
+                                            n_selector += 1;
+                                            continue;
+                                        }
+                                        let exp = crate::types::infer::signature_param_tys_conv(
+                                            self.env,
+                                            &class_var,
+                                            &cv_subst,
+                                            sig,
+                                            || {
+                                                let v = self.next_tyvar;
+                                                self.next_tyvar += 1;
+                                                ValueTy::Var(v)
+                                            },
+                                        )
+                                        .get(i)
+                                        .cloned();
+                                        let (r, _) = match exp.as_ref() {
+                                            Some(e) => self.lower_value_expected(a, Some(e))?,
+                                            None => self.lower_value(a)?,
+                                        };
+                                        regs.push(r);
+                                    }
+                                    regs
+                                };
+                                debug_assert_eq!(
+                                    n_selector, 1,
+                                    "the selector argument is lowered once"
+                                );
+                                if let Some(hit) = self.try_dict_dispatch(
+                                    &class_name,
+                                    name,
+                                    ty_name.as_str(),
+                                    &arg_regs,
+                                ) {
+                                    return Ok(hit);
+                                }
+                            }
                             // Primitive instance: dispatch to the kernel,
                             // reusing the selector register the dispatch above
                             // already emitted. The solved instance key makes
@@ -5389,9 +5516,14 @@ impl<'a> Lowerer<'a> {
                     | "stderr"
                     | "smooth"
                     | "atan2"
-                    | "min"
-                    | "max"
             )
+            // `min`/`max` are NOT here: they are `Ord` methods (GHC 9.10.3:
+            // `max :: Ord a => a -> a -> a`), so they resolve like any other
+            // method. Listing them made a lambda capture the name as a primitive
+            // and bypassed the dictionary — and the scalar path then fell
+            // through with its arguments unapplied (measured: `max 1.0 2.0`
+            // returned a closure). `atan2` stays: no `RealFloat` class exists
+            // here, so the buffer builtin is its only route.
             || matches!(name, "sin" | "cos" | "tan" | "sqrt" | "exp" | "ln" | "tanh")
             // `error` is lowered to its own fault instruction (see the `Apply`
             // arm), so it is a builtin op for capture purposes too — unless a
@@ -7012,6 +7144,23 @@ impl<'a> Lowerer<'a> {
         };
         // (kernel-backed methods never reach here; see the `method_kernel`
         // guard at the call sites)
+        //
+        // A CLASS DEFAULT may carry its parameters INSIDE the body. The Prelude
+        // writes `max : a -> a -> a = \ x -> \ y -> …`, so the parser (which
+        // collects parameters written BEFORE `:`) records `params = []` while
+        // the body is already the λ-nest. Treating that empty list as the
+        // method's ARITY is wrong — `max` is `a -> a -> a`, not nullary — and it
+        // made every inlining site bind nothing, lower the body unapplied, and
+        // return the λ-nest itself (measured: `max 1.0 2.0` evaluated to a
+        // `Value::Callable` instead of `2.0`).
+        //
+        // The λ-nest IS the parameter list, under η-reduction: `\ x -> \ y -> e`
+        // with `params = []` carries the same two parameters the signature
+        // declares. Unwinding the leading λs here — the ONE place a method body
+        // enters an expression — makes the two PRELUDE spellings
+        // (`mappend a b = …` and `max : … = \ x -> …`) reach every caller in
+        // the same shape.
+        let (params, body) = unwrap_leading_lambdas(params, body);
         Some(self.fresh_method_params(&params, &body))
     }
 
@@ -7157,6 +7306,70 @@ impl<'a> Lowerer<'a> {
             .and_then(|m| m.get(ty_name))
             .map(|i| i.primitive)
             .unwrap_or(false)
+    }
+
+    /// Whether this method of this instance has a compiled dictionary SLOT.
+    ///
+    /// A pure query: it emits no instruction and lowers no argument, so a call
+    /// site can decide BETWEEN the dictionary path and the inline path before
+    /// lowering anything. Deciding first matters — [`Self::try_dict_dispatch`]
+    /// needs every argument already lowered, and lowering them to find out it
+    /// cannot dispatch would emit them twice on the fall-through path.
+    fn dict_slot_available(
+        &self,
+        class_name: &str,
+        name: &str,
+        ty_name: &str,
+        n_args: usize,
+    ) -> bool {
+        if self.in_dict_slot {
+            return false;
+        }
+        let Some(&dict) = self
+            .dict_index
+            .get(&(class_name.to_string(), ty_name.to_string()))
+        else {
+            return false;
+        };
+        let Some(desc) = self.pending_dicts.get(dict) else {
+            return false;
+        };
+        let Some(slot) = desc.method_names.iter().position(|m| m == name) else {
+            return false;
+        };
+        if !matches!(
+            desc.methods.get(slot),
+            Some(crate::arena::DictSlot::Fragment { .. })
+        ) {
+            return false;
+        }
+        // The slot's FRAGMENT must capture NOTHING. `ValueLoadDictSlot` builds
+        // its callable with an EMPTY env ("a dictionary method captures nothing:
+        // the class's type arguments are fixed by the dictionary that selected
+        // it"), so a slot whose body closes over a parameter would be called with
+        // no environment and read an unbound capture — measured as a `run_call`
+        // capture-count mismatch. A multi-parameter method is exactly that case
+        // (its inner level closes over the head parameter), so it stays on the
+        // inline path until the slot shape can carry an env.
+        let fragment_id = match desc.methods.get(slot) {
+            Some(crate::arena::DictSlot::Fragment { fragment }) => *fragment as usize,
+            _ => return false,
+        };
+        if self
+            .fragments
+            .get(fragment_id)
+            .is_some_and(|f| f.num_capture_cells != 0)
+        {
+            return false;
+        }
+        let arity = self
+            .env
+            .typeclasses
+            .get(class_name)
+            .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
+            .map(|(_, s)| s.sig_arg_count())
+            .unwrap_or(n_args);
+        n_args == arity
     }
 
     /// Whether THIS method of THIS instance is a compiler kernel.
@@ -9164,6 +9377,11 @@ impl<'a> Lowerer<'a> {
             };
             let head_ty = param_tys.first().cloned().unwrap_or(ValueTy::Double);
             let tail_tys: Vec<ValueTy> = param_tys.iter().skip(1).cloned().collect();
+            // A DICTIONARY SLOT cannot use a capture: `ValueLoadDictSlot` builds
+            // its callable with an EMPTY env ("a dictionary method captures
+            // nothing"). `slice_curried_method_body` is what makes a slot legal,
+            // by compiling the body as ONE fragment that takes every parameter
+            // in its leading registers.
             // This fragment's body is now the INNER λ, not the original body, so
             // `expected_body` has to be converted with it: `expected_body`
             // describes `bind x (\y -> …)` (an `IO b`), while the inner λ has
@@ -11015,6 +11233,51 @@ fn method_param_name(fresh: usize, index: usize) -> String {
     format!("$m{fresh}_{index}")
 }
 
+/// The (parameters, body) pair of a method body, with a λ-nest spelled INTO the
+/// body turned back into a parameter list.
+///
+/// A Prelude class default may write its parameters in either of two forms:
+///
+/// ```text
+///     mappend a b = a ++ b        -- parameters BEFORE `=`   → params = ["a","b"]
+///     max : a -> a -> a = \x -> \y -> …   -- parameters INSIDE the body → params = []
+/// ```
+///
+/// The parser collects parameters written before `:`, so the second form leaves
+/// `params` empty while the body IS the λ-nest. `params` is therefore not the
+/// method's ARITY, and an inlining site that treats it as one binds nothing,
+/// lowers the body unapplied and returns the λ-nest — measured: `max 1.0 2.0`
+/// produced a `Value::Callable` instead of `2.0`.
+///
+/// Unwinding the leading λs restores the parameter list under η-reduction, so
+/// both spellings reach callers in ONE shape: a body whose parameters are a
+/// list, plus a body that no longer hides them behind λs.
+///
+/// Only a body that BEGINS with λs is unwound, and only those λs: `succ : a ->
+/// a = \x -> toEnum (fromEnum x + 1)` becomes params `["x"]` over the application,
+/// while an instance body (`mappend a b = a ++ b`) is already in that shape and
+/// passes through untouched.
+fn unwrap_leading_lambdas(mut params: Vec<String>, mut body: Expr) -> (Vec<String>, Expr) {
+    // A body that already declares parameters owns them; the λ form is only the
+    // ALTERNATIVE spelling, so the two are never merged.
+    if !params.is_empty() {
+        return (params, body);
+    }
+    loop {
+        match body {
+            Expr::Lambda {
+                params: ls,
+                body: inner,
+                ..
+            } => {
+                params.extend(ls.iter().map(|p| p.name.clone()));
+                body = *inner;
+            }
+            other => return (params, other),
+        }
+    }
+}
+
 /// Rename the bound occurrences of `renames` throughout `e`, capture-avoidingly.
 ///
 /// `e` is an instance method body and `renames` maps the method's OWN parameter
@@ -12062,6 +12325,16 @@ fn lower_module(
                 .flat_map(|b| &b.instrs)
                 .filter(|i| is_alloc_producing(i))
                 .count()
+                // A `ValueCallLazy` copies its ARGUMENT into the callable's own
+                // `arg` field. That copy is NOT covered by `num_capture_cells`:
+                // the argument used to be a TRAILING FIELD of the env record, so
+                // that count included it. Now `env` is the closure context alone
+                // and `arg` is a separate owner, so the slot must be charged
+                // here — without it the bound under-counts every lazy call and a
+                // program dies with "arena ref copy exhausted" (measured: the
+                // capacity for `w = write (Just "x")` fell from 1600 to 1256 and
+                // the run faulted).
+                + lazy_call_arg_slots(f)
                 + f.num_capture_cells
                 + f.output_value_regs.len()
         })
@@ -12085,7 +12358,16 @@ fn lower_module(
         .flat_map(|t| t.value_blocks.iter())
         .flat_map(|b| &b.instrs)
         .filter(|i| is_alloc_producing(i))
-        .count();
+        .count()
+        // The same `ValueCallLazy` argument copy as above, for the tracks that
+        // are not fragments (a top-level declaration's own body).
+        + decl_irs
+            .iter()
+            .filter_map(|d| d.track.as_ref())
+            .flat_map(|t| t.value_blocks.iter())
+            .flat_map(|b| &b.instrs)
+            .filter(|i| matches!(i, ValueInstr::ValueCallLazy { .. }))
+            .count();
     let decl_output_capacity: usize = decl_irs
         .iter()
         .filter_map(|d| d.track.as_ref())

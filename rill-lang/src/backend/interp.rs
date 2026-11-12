@@ -2578,6 +2578,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         crate::arena::Value::Callable {
                             fragment,
                             env,
+                            arg: None,
                             cell: None,
                         },
                     )
@@ -2617,6 +2618,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 Some(Value::Callable {
                     fragment: fragment_id,
                     env: env_ref,
+                    arg: None,
                     cell: None,
                 }) => {
                     // Share the fragment via `Arc` so the world can be borrowed
@@ -2644,7 +2646,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueCallLazy {
             dst,
             closure_slot,
-            args,
+            arg,
         } => {
             // Lazily apply a callable: build a thunk over its fragment and an
             // env record that concatenates the callable's captured env fields
@@ -2677,10 +2679,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 world.arena.get(cr),
                 Some(Value::Callable { cell: None, .. })
             ) {
-                let arg = args
-                    .first()
-                    .and_then(|a| world.value_regs.get(*a + base).copied().flatten());
-                world.value_regs[*dst + base] = match arg {
+                let a = world.value_regs.get(*arg + base).copied().flatten();
+                world.value_regs[*dst + base] = match a {
                     Some(a) => apply_callable(ir, world, cr, a, drops),
                     None => None,
                 };
@@ -2691,6 +2691,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     fragment,
                     env,
                     cell: None,
+                    ..
                 }) => (*env, *fragment),
                 _ => {
                     world.value_regs[*dst + base] = None;
@@ -2717,26 +2718,15 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 }
                 _ => Vec::new(),
             };
-            for &a in args {
-                let Some(r) = world.value_regs.get(a + base).copied().flatten() else {
-                    // An argument register with no value means the application
-                    // itself has no value. It must NOT be skipped: the env
-                    // record's split into captures and arguments uses the
-                    // fragment's capture count (see `run_call`), so a shorter
-                    // record moves the boundary and the callee reads a capture as
-                    // an argument (or faults). The measured case was a `Value::Bottom` payload
-                    // reaching a projection (`Ratio`'s zero denominator):
-                    // dropping its field built an env of 0 fields for a fragment
-                    // taking 1, and the split silently lost the argument.
-                    for f in &fields {
-                        world.arena.drop_ref(*f);
-                    }
-                    world.arena.drop_ref(cell);
-                    world.value_regs[*dst + base] = None;
-                    return;
-                };
-                match world.arena.copy(r) {
-                    Ok(c) => fields.push(c),
+            // The ARGUMENT is NOT a field of `env`: `env` is the closure
+            // context (exactly the body's free variables), and every function
+            // here is unary, so the argument travels in the callable's own
+            // `arg` field. Keeping it in `env` forced `run_call` to split the
+            // record at `num_capture_cells`, a boundary a mis-built record could
+            // silently move.
+            let arg_ref = match world.value_regs.get(*arg + base).copied().flatten() {
+                Some(r) => match world.arena.copy(r) {
+                    Ok(c) => Some(c),
                     Err(_) => {
                         for f in &fields {
                             world.arena.drop_ref(*f);
@@ -2745,8 +2735,11 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         world.value_regs[*dst + base] = None;
                         return;
                     }
-                }
-            }
+                },
+                // An unbound argument register means the application itself has
+                // no value; the caller's fault is already latched.
+                None => None,
+            };
             let env_owned = match alloc_owned(ir, world, Value::Record(fields)) {
                 Some(e) => e,
                 None => {
@@ -2761,6 +2754,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 Value::Callable {
                     fragment: fid,
                     env: env_owned,
+                    arg: arg_ref,
                     cell: Some(cell),
                 },
             );
@@ -2812,6 +2806,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 Value::Callable {
                     fragment: *fragment as u32,
                     env: env_ref,
+                    arg: None,
                     cell: None,
                 },
             );
@@ -3139,6 +3134,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 Value::Callable {
                     fragment: *fragment as u32,
                     env: env_ref,
+                    arg: None,
                     cell: Some(cell),
                 },
             );
@@ -4778,6 +4774,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     Value::Callable {
                         fragment: frag,
                         env,
+                        arg: None,
                         cell: Some(cell),
                     },
                 ) else {
@@ -4998,6 +4995,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     Value::Callable {
                         fragment: frag,
                         env,
+                        arg: None,
                         cell: Some(cell),
                     },
                 ) else {
@@ -5702,6 +5700,7 @@ fn call_closure_args<T: Transcendental, const BUF: usize>(
                     fragment,
                     env,
                     cell: None,
+                    ..
                 }) => (*env, *fragment),
                 _ => return None,
             },
@@ -5767,9 +5766,13 @@ enum ArgsSource<'a> {
     /// `base + regs[i]` — the raw instruction args are fragment-local and must
     /// not be read as absolute registers.
     Registers { regs: &'a [usize], base: usize },
-    /// Value args come from the env-record tail past the fragment's capture
-    /// count (lazy thunk).
-    EnvTail,
+    /// The ONE argument a suspended application carries, read from the
+    /// callable's own `arg` field — never from the env record, which holds the
+    /// closure context alone.
+    One(crate::arena::ArenaRef),
+    /// No argument: a thunk whose body takes no parameter (a CAF, or a body
+    /// that was already fully applied when it was suspended).
+    None,
 }
 
 /// What an [`apply_callable`] callee resolves to after forcing.
@@ -5807,6 +5810,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
         Some(Value::Callable {
             fragment,
             env,
+            arg: None,
             cell: None,
         }) => CallableKind::Func(*fragment, *env),
         _ => return None,
@@ -6457,6 +6461,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                     Value::Callable {
                         fragment: frag,
                         env,
+                        arg: None,
                         cell: Some(cell),
                     },
                 ) else {
@@ -7835,42 +7840,31 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    lazy call the FIRST `num_capture_cells` fields are the lambda's free
     //    variables and the REST are the function's arguments. The boundary is
     //    the fragment's own capture count — an exact number, not a difference.
-    let mut arg_refs: Vec<ArenaRef> = Vec::new();
     let cell_base = world.frag_cells.len();
     if let Some(Value::Record(fields)) = world.arena.get(env_ref) {
         // Clone the field refs so the arena can be borrowed mutably while the
         // capture cells are allocated below.
         let fields = fields.clone();
-        let n_capture = match args {
-            ArgsSource::Registers { .. } => fields.len(),
-            ArgsSource::EnvTail => {
-                // The lazy env record is `[captures…, arguments…]`, and the
-                // boundary is the fragment's capture count — the only number
-                // that describes where its own free variables end.
-                let n = frag.num_capture_cells.min(fields.len());
-                debug_assert!(
-                    fields.len() >= frag.num_capture_cells,
-                    "lazy call env has {} field(s) but the fragment captures {}: the env \
-                     must be `[captures…, arguments…]`",
-                    fields.len(),
-                    frag.num_capture_cells
-                );
-                n
-            }
-        };
-        for (i, f) in fields.iter().enumerate() {
-            if i < n_capture {
-                // Clone the field value so the arena borrow ends before the
-                // mutable alloc_copy below (mirrors the outer `fields.clone()`).
-                let cell = match world.arena.get(*f).cloned() {
-                    Some(v) => alloc_copy(ir, world, &v),
-                    None => world.arena.alloc(Value::Void).ok(),
-                };
-                if let Some(c) = cell {
-                    world.frag_cells.push(c);
-                }
-            } else {
-                arg_refs.push(*f);
+        // The env record is the CLOSURE CONTEXT: every field is a capture, so
+        // its length is EXACTLY the fragment's capture count. There is no
+        // "boundary inside the record" any more — the argument travels in the
+        // callable's own `arg` field, which is why a mis-built record can no
+        // longer make the callee read a capture as an argument.
+        let n_capture = fields.len();
+        debug_assert_eq!(
+            n_capture, frag.num_capture_cells,
+            "env has {n_capture} field(s) but the fragment captures {}",
+            frag.num_capture_cells
+        );
+        for f in fields.iter() {
+            // Clone the field value so the arena borrow ends before the
+            // mutable alloc_copy below (mirrors the outer `fields.clone()`).
+            let cell = match world.arena.get(*f).cloned() {
+                Some(v) => alloc_copy(ir, world, &v),
+                None => world.arena.alloc(Value::Void).ok(),
+            };
+            if let Some(c) = cell {
+                world.frag_cells.push(c);
             }
         }
     }
@@ -7892,11 +7886,12 @@ fn run_call<T: Transcendental, const BUF: usize>(
                 }
             }
         }
-        ArgsSource::EnvTail => {
-            for (i, a) in arg_refs.iter().enumerate() {
-                if let Some(c) = copy_owned(ir, world, *a) {
-                    world.value_regs[base + i] = Some(c);
-                }
+        ArgsSource::None => {}
+        ArgsSource::One(a) => {
+            // The suspended application's argument, taken from the callable's
+            // own field. It binds the fragment's single value parameter.
+            if let Some(c) = copy_owned(ir, world, a) {
+                world.value_regs[base] = Some(c);
             }
         }
     }
@@ -7977,15 +7972,20 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
             Some(v) => v,
             None => return r, // dangling: caller's bug; treat as-is
         };
+        // A THUNK is a callable with a memo cell. Its `arg` is the suspended
+        // application's argument (part of the record the thunk body reads), so
+        // forcing it runs the body WITH that argument — never through the env
+        // record, which holds captures only.
         let Value::Callable {
             fragment,
             env,
+            arg,
             cell: Some(cell),
         } = v
         else {
             return r; // already WHNF (eager callable, or a non-callable value)
         };
-        let (fragment, env, cell) = (*fragment, *env, *cell);
+        let (fragment, env, arg, cell) = (*fragment, *env, *arg, *cell);
         let state: Option<Value<T>> = world.arena.get(cell).cloned();
         match state {
             Some(Value::ThunkCell(ThunkState::Forced(res))) => {
@@ -8012,7 +8012,10 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
                     }
                 });
                 let result: Option<ArenaRef> = match ir.fragments.get(fragment as usize).cloned() {
-                    Some(frag) => run_call(ir, world, &frag, env, ArgsSource::EnvTail, None, drops),
+                    Some(frag) => match arg {
+                        Some(a) => run_call(ir, world, &frag, env, ArgsSource::One(a), None, drops),
+                        None => run_call(ir, world, &frag, env, ArgsSource::None, None, drops),
+                    },
                     None => {
                         debug_assert!(false, "thunk body fragment {fragment} does not exist");
                         None
@@ -8393,7 +8396,7 @@ mod closure_dispatch_tests {
                     ValueInstr::ValueCallLazy {
                         dst: 2,
                         closure_slot: 1,
-                        args: vec![3],
+                        arg: 3,
                     },
                 ],
                 term: ValueTerm::Halt,
@@ -9289,6 +9292,7 @@ mod lazy_track_tests {
             .alloc(Value::Callable {
                 fragment: 0,
                 env,
+                arg: None,
                 cell: Some(cell),
             })
             .unwrap();
@@ -9546,6 +9550,7 @@ mod lazy_track_tests {
             .alloc(Value::Callable {
                 fragment: 0,
                 env,
+                arg: None,
                 cell: Some(cell),
             })
             .unwrap();
@@ -9587,6 +9592,7 @@ mod lazy_track_tests {
             .alloc(Value::Callable {
                 fragment: 0,
                 env,
+                arg: None,
                 cell: Some(cell),
             })
             .unwrap();
@@ -9598,6 +9604,7 @@ mod lazy_track_tests {
             .alloc(Value::Callable {
                 fragment: 0,
                 env,
+                arg: None,
                 cell: Some(cell),
             })
             .unwrap();

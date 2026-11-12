@@ -1469,7 +1469,15 @@ data Bool = False | True;
 (||) True  _ = True;
 (||) False y = y;
 
-typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
+typeclass Functor f where {
+    fmap: (a -> b) -> f a -> f b;
+    --  GHC 9.10.3 also declares the "fmap-replace" operator here, with the
+    --  default `a (fmap-replace) fb = fmap (const a) fb`. It is NOT declared
+    --  yet: the lexer has no token for it (see the operator-token note in
+    --  `lexer.rs`). Its only use in GHC's own defaults is the spelling of
+    --  `(*>)` below, where the replace IS `fmap (const id) a1` written out.
+    --  Declaring the operator is tracked as a separate gap.
+}
 --  `Applicative`: the method NAMES are the operator spellings GHC 9.10.3 uses,
 --  so `(<*>) f x`, `f <*> x` and a section all denote the same method — the
 --  rule `Num`'s `(+)` already follows. `(*>)` and `(<*)` are `infixl 4` and have
@@ -1484,8 +1492,17 @@ typeclass (Functor f) => Applicative f where {
     --  application"), so the dictionary could not be built.
     liftA2 g x y = (<*>) (fmap g x) y;
     (*>): f a -> f b -> f b;
+    --  GHC 9.10.3 spells this `a1 *> a2 = (id (fmap-replace) a1) <*> a2`, i.e.
+    --  it replaces the first action's result with `id` and then applies it — so
+    --  the first action RUNS and its result is discarded. `id (fmap-replace) a1`
+    --  is exactly `fmap (\_ -> \b -> b) a1`, which is what the body below
+    --  writes out, because the replace operator has no token yet.
     (*>) x y = (<*>) (fmap (\_ -> \b -> b) x) y;
     (<*): f a -> f b -> f a;
+    --  GHC 9.10.3: `(<*) = liftA2 const`. Written as the equivalent
+    --  `(<*>) (fmap const x) y`: a default body here binds ONE parameter per
+    --  level (the method is `infixl 4`, arity 2), so `liftA2 const x y` would
+    --  hand `liftA2` a second argument the fragment cannot take.
     (<*) x y = (<*>) (fmap (\a -> \_ -> a) x) y;
 }
 --  Haskell 2010 §6.3.6 declares `(>>=)` and `return`; there is NO `bind` in the
@@ -1496,7 +1513,8 @@ typeclass (Applicative m) => Monad m where {
     return: a -> m a;
     (>>=): m a -> (a -> m b) -> m b;
     (>>): m a -> m b -> m b;
-    (>>) m k = (*>) m k;
+    --  GHC 9.10.3 class default: `m >> k = m >>= \_ -> k`.
+    (>>) m k = (>>=) m (\_ -> k);
 }
 typeclass Monoid m where { mempty: m; mappend: m -> m -> m; }
 
@@ -1716,8 +1734,36 @@ instance Show String where { show x = __show_string x; }
 --  class's §9 DEFAULT definitions. A marker that only overrides the two minimal
 --  methods is the Report's "minimal complete definition", so the default has to
 --  be reachable — which is why `primitive` must stay false here.
-instance Enum Int where { }
-instance Enum Integer where { }
+instance Enum Int where {
+    --  GHC 9.10.3 (`GHC/Internal/Enum.hs`, `instance Enum Int`):
+    --      toEnum   x = x
+    --      fromEnum x = x
+    --  Both are the IDENTITY: `Int` is the class's own index type, so no
+    --  conversion happens and no instruction is needed. Writing the bodies (an
+    --  empty instance left the methods undefined, so lowering fell back to the
+    --  `ToEnum` kernel, which converts through `ValueFromInteger` — an `Integer`
+    --  opcode — and faulted on the `Int` it was handed: measured, `succ (1 ::
+    --  Int)` died with "`fromInteger` takes an `Integer` ... an `Int` operand is
+    --  a lowering bug").
+    --
+    --  `succ`/`pred` are left to the class defaults, which are GHC's own
+    --  (`succ = toEnum . (+1) . fromEnum`, written out as `toEnum (fromEnum x + 1)`).
+    --  GHC's `Int` instance adds a bounds check (`xh` maxBound → error); that
+    --  belongs with the `Enum` error surface, not with the conversion, so it is
+    --  not reproduced here.
+    toEnum x = x;
+    fromEnum x = x;
+}
+instance Enum Integer where {
+    --  GHC 9.10.3 (`instance Enum Integer`):
+    --      toEnum (I# n) = IS n          -- Int -> Integer, by constructors
+    --      fromEnum n    = integerToInt n -- Integer -> Int, a NARROWING
+    --  `toInteger`/`fromInteger` are the PRELUDE's own conversions and say
+    --  exactly this in the same direction, so the bodies are spelled with them
+    --  rather than with a new primitive.
+    toEnum x = toInteger x;
+    fromEnum x = fromInteger x;
+}
 
 --  `Integral` instances: the two integer leaf types, exactly as Report §9 lists
 --  them (`Ratio a` is `RealFrac`, not `Integral`; `Double` is neither).
@@ -2184,12 +2230,25 @@ instance Monad STM where {
 };
 
 instance Applicative IO where {
+    --  Measured against GHC 9.10.3 (`GHC/Internal/Base.hs`):
+    --      pure = returnIO; (*>) = thenIO; (<*>) = ap; liftA2 = liftM2
+    --      returnIO x = IO (\s -> (# s, x #))
+    --      thenIO (IO m) k = IO (\s -> case m s of (# new_s, _ #) -> unIO k new_s)
+    --  Every body below is a STRICT `case` on the action's Pair, never a `let`:
+    --  a `let` is lazy, so `let p = case act of { IO run -> run w } in …` binds
+    --  the pair WITHOUT running `act`. `(>>=)` still ran it by projecting
+    --  `p.second`, but `(*>)` discards that component, so its action never ran:
+    --  measured `(*>) a b` printed "b" and `do { a; b }` printed "ba".
     pure x = IO (\w -> Pair { first: w, second: x });
-    (<*>) mf mx = IO (\w -> let p = case mf of { IO runf -> runf w } in let q = case mx of { IO runx -> runx p.first } in Pair { first: q.first, second: p.second q.second });
+    (<*>) mf mx = IO (\w -> case mf of { IO runf -> case runf w of { p -> case mx of { IO runx -> case runx p.first of { q -> Pair { first: q.first, second: p.second q.second } } } } });
+    (*>) m k = IO (\w -> case m of { IO run -> case run w of { p -> case k of { IO run2 -> run2 p.first } } });
 }
 instance Monad IO where {
     return x = IO (\w -> Pair { first: w, second: x });
-    (>>=) act k = IO (\w -> let p = case act of { IO run -> run w } in let q = k p.second in case q of { IO run2 -> run2 p.first });
+    --  As GHC declares it: `(>>) = (*>)` and `(>>=) = bindIO`, with
+    --  `bindIO (IO m) k = IO (\s -> case m s of (# new_s, a #) -> unIO (k a) new_s)`.
+    (>>) m k = (*>) m k;
+    (>>=) act k = IO (\w -> case act of { IO run -> case run w of { p -> case k p.second of { IO run2 -> run2 p.first } } });
 };
 
 --  ---------------------------------------------------------------------------

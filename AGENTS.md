@@ -352,6 +352,34 @@ and admits no local exceptions:
   on the receiver's type", the change is wrong: express it as an **instance** or a
   **superclass default**, not as an exception.
 
+### A call is UNARY — arity > 1 exists only as currying sugar
+
+**Every call in the IR applies exactly ONE argument.** There is no n-ary
+application, and none may be introduced:
+
+- `f a b` **is** `(f a) b` (Haskell 2010 §4.3.3). The parser's currying pass
+  performs the split, so a lowering site never sees a two-argument call.
+- `ValueCallFunc` / `ValueCallLazy` carry ONE argument register. A fragment binds
+  ONE value parameter. `apply_callable` takes `(callee, arg)`.
+- A source form with several arguments is **sugar over currying**, not an n-ary
+  call: a 2-parameter definition compiles as `\x -> \y -> body`, and each level is
+  applied separately.
+- **Constructor applications are the only n-ary form** — a constructor's payload
+  is a fixed field list (`Pair { … }`, `R a b`), built by one instruction, not by
+  a chain of one-argument calls.
+
+Consequences that are easy to get wrong:
+
+- A method's declared arity (`sig_arg_count`) is the number of APPLICATIONS a
+  call site performs — never a register count. A class default written as a
+  λ-nest (`max : a -> a -> a = \x -> \y -> …`) is a one-parameter fragment whose
+  result is a one-parameter function.
+- A dictionary slot (`DictSlot::Fragment`) is invoked through the same unary
+  path, so a slot fragment that would need to capture its head parameter is
+  illegal: `ValueLoadDictSlot` builds its callable with an EMPTY env.
+- When lowering needs "several parameters at once", the answer is always a nest
+  of one-parameter applications, never a wider instruction or a wider fragment.
+
 ### `Buffer` uses the same classes as every other type
 
 A buffer is an ordinary value. It participates in `Eq`, `Ord`, `Num`,

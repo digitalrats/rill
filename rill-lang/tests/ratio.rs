@@ -733,20 +733,23 @@ fn percent_and_gcd_reject_a_non_integer_payload() {
     // never a silent `f64` computation. Both names are ordinary Prelude
     // DEFINITIONS, so the diagnostic is the shared call-checking one, naming
     // the offending argument and both types.
-    // The payload is `Integral a` (Report §6.4.2), so a `Double` operand is
-    // rejected because `Double` is not `Integral` — GHC's own reason, measured:
-    // `No instance for Integral Double`. The two names reject at different
-    // stages, each naming `Double` as the offending payload: `gcd` is a PRELUDE
-    // definition over the `__gcd` kernel, so lowering's kernel check reports it;
-    // `%` is a class-constrained definition, so inference's constraint
-    // discharge does.
+    // GHC 9.10.3 (measured): `gcd 1.0 2.0 :: Integer` is
+    //
+    //     No instance for 'Fractional Integer'
+    //     arising from the literal '1.0'
+    //     In the first argument of 'gcd', namely '1.0'
+    //
+    // — the DECIMAL literal pins `a` to `Integer` through `gcd :: Integral a =>
+    // a -> a -> a`, and `Integer` has no `Fractional` instance, so the literal
+    // itself is rejected before any `Integral` question is asked. rill reports
+    // the same thing at the same place.
     rejects_with(
         "main = do { write (Just (show ((gcd 1.0 2.0) :: Integer))) stdout; return () };",
-        "`__gcd` is an `Integral` method: its field type must be `Int` or `Integer`",
+        "no instance of `Fractional` for type `Integer`",
     );
     rejects_with(
         "main = do { write (Just (show ((numerator (1.0 % 2.0)) :: Integer))) stdout; return () };",
-        "no instance of `Integral` for type `Double`",
+        "no instance of `Fractional` for type `Integer`",
     );
     // GHC accepts `Ratio Int` arithmetic (`Integral Int` holds there) and
     // rejects `Ratio Double` (`No instance for 'Integral Double'`). rill

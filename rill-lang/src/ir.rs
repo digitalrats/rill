@@ -1005,17 +1005,29 @@ pub enum ValueInstr {
         args: Vec<usize>,
     },
     /// Lazily apply a first-class function value (complete mode): builds a lazy
-    /// [`Value::Callable`] (a thunk) over the callable's fragment and an env
-    /// record that concatenates the callable's captured env with the argument
-    /// refs. The application does NOT run — it suspends as a thunk and runs on
-    /// demand.
+    /// [`Value::Callable`] (a thunk) over the callable's fragment. The
+    /// application does NOT run — it suspends as a thunk and runs on demand.
+    ///
+    /// ONE argument, because every function in this language is UNARY
+    /// (Haskell 2010 §4.3.3 makes application curried: `f a b` IS `(f a) b`).
+    /// Measured on the whole corpus — every emitted `ValueCallLazy` carries
+    /// exactly one argument; a constructor is the only n-ary form and it is not
+    /// a callable.
+    ///
+    /// The ARGUMENT is its own field, NOT a field of `env`. `env` is the
+    /// CLOSURE CONTEXT (the free variables the callee's body captures) and
+    /// nothing else, so its length is exactly the fragment's
+    /// `num_capture_cells`. Carrying the argument inside `env` made the two
+    /// indistinguishable except by that count: `run_call` had to split the
+    /// record at `num_capture_cells`, and a mis-built record silently moved the
+    /// boundary so the callee read a capture as an argument.
     ValueCallLazy {
         /// Destination value register (the thunk).
         dst: usize,
         /// Value register holding the [`Value::Callable`] to apply.
         closure_slot: usize,
-        /// Argument value registers (captured into the thunk's env, unforced).
-        args: Vec<usize>,
+        /// The argument value register (stored unforced).
+        arg: usize,
     },
     /// Construct a first-class function value: allocates an eager
     /// [`Value::Callable`] (no memo cell) referencing an [`Ir::fragments`] body
