@@ -1591,7 +1591,7 @@ pub struct TypeEnv {
     /// they are visible to inference as top-level definitions.
     ///
     /// **They are kept apart from the user's decls only to apply the shadowing
-    /// rule** ([`crate::types::infer::merge_prelude_decls`]): a user definition of
+    /// rule: a user definition of
     /// the same name replaces the Prelude's.
     ///
     /// **Measured**: the Prelude is ORDINARY code — it passes the same §4.1.3
@@ -1609,7 +1609,6 @@ pub struct TypeEnv {
     ///
     /// Merging the two lists into one, with `compiler_owned` on the `Decl`, would
     /// delete all three costs and fix that defect at its source.
-    pub prelude_decls: Vec<crate::ast::Decl>,
     /// Class-constrained definitions (`mk :: Ix i => …`), keyed by name.
     ///
     /// Their bodies ARE type-checked once, at load, under the GIVEN constraints
@@ -3224,7 +3223,7 @@ fn import_module(
     }
     // Plain function definitions in a prelude (`&& True y = y`,
     // `otherwise = True`) become top-level decls visible to inference — see
-    // [`TypeEnv::prelude_decls`]. `Decl::Foreign`/`Typeclass`/`Instance`/`Data`/
+    // [`TypeEnv::compiler_module_bodies`]. `Decl::Foreign`/`Typeclass`/`Instance`/`Data`/
     // `Sum` are registered by the loops above and `register_decls`; only value
     // definitions (an `Eval`, or the parser's intermediate `Equations` form for
     // an equation group) land here, plus the type-level `type`/`newtype`
@@ -3256,15 +3255,10 @@ fn import_module(
             other => desugared.push(other),
         }
     }
-    for decl in &desugared {
-        if matches!(
-            decl,
-            Decl::Eval { .. } | Decl::TypeAlias { .. } | Decl::Newtype { .. }
-        ) && decl.name() != "main"
-        {
-            env.prelude_decls.push(decl.clone());
-        }
-    }
+    // NO FLAT LIST. The bodies live in the module that declares them
+    // ([`ModuleInfo::bodies`]), which is where `compiler_module_bodies` reads
+    // them back. The old `prelude_decls` was the same list, filtered and merged
+    // across modules — a duplicate that could disagree with the module tables.
     desugared
 }
 
@@ -4788,6 +4782,66 @@ impl TypeEnv {
         }
         typed_modules.push((id, decls));
         Ok(id)
+    }
+
+    /// The bodies of the COMPILER modules, in dependency order.
+    ///
+    /// This is what `prelude_decls` used to be: a flat list of the Prelude's
+    /// value definitions (`&&`, `gcd`, `++`, …) that inference types as one
+    /// group. The flat list is gone — each body lives in the module that
+    /// declares it ([`ModuleInfo::bodies`]), and this answers "the compiler's
+    /// modules, dependencies first" instead of "a list somebody appended to".
+    ///
+    /// Dependency order matters: `prelude` names `Integer` from `primitives`,
+    /// so `primitives` has to come first. The walk is the declared graph
+    /// ([`crate::types::registry::builtin_dependencies`]), not a positional
+    /// list.
+    ///
+    /// Only VALUE definitions, type synonyms and newtypes are returned, and
+    /// `main` is excluded: those are the forms whose BODIES inference types
+    /// (a `typeclass`, `instance`, `data` or `foreign` is registered, not
+    /// typed, and `main` is the program's own entry).
+    pub fn compiler_module_bodies(&self) -> Vec<Decl> {
+        let mut order: Vec<ModuleId> = Vec::new();
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        for import in implicit_imports() {
+            if let Some(id) = self.module_named(&import.name) {
+                self.collect_dependency_order(id, &mut seen, &mut order);
+            }
+        }
+        let mut out = Vec::new();
+        for id in order {
+            let Some(module) = self.modules.get(&id) else {
+                continue;
+            };
+            for decl in &module.bodies {
+                if matches!(
+                    decl,
+                    Decl::Eval { .. } | Decl::TypeAlias { .. } | Decl::Newtype { .. }
+                ) && decl.name() != "main"
+                {
+                    out.push(decl.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Depth-first post-order over the dependency graph: a module follows what
+    /// it depends on.
+    fn collect_dependency_order(
+        &self,
+        id: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        order: &mut Vec<ModuleId>,
+    ) {
+        if !seen.insert(id) {
+            return;
+        }
+        for dep in self.imports_of(id).iter().copied() {
+            self.collect_dependency_order(dep, seen, order);
+        }
+        order.push(id);
     }
 
     /// The id of the module named `name`, if this environment has it.
@@ -8300,7 +8354,11 @@ mod module_import_tests {
     fn a_strict_program_does_not_receive_the_lazy_module() {
         let strict = TypeEnv::with_builtins_mode(Mode::Strict);
         let complete = TypeEnv::with_builtins_mode(Mode::Complete);
-        let has_from = |e: &TypeEnv| e.prelude_decls.iter().any(|d| d.name() == "from");
+        let has_from = |e: &TypeEnv| {
+            e.compiler_module_bodies()
+                .iter()
+                .any(|d| d.name() == "from")
+        };
         assert!(!has_from(&strict), "Strict must not see `from`");
         assert!(has_from(&complete), "Complete must see `from`");
         assert!(!strict.imported_modules.contains("lazy-prelude"));

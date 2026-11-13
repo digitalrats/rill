@@ -4045,8 +4045,8 @@ pub fn infer_program_with_entry(
         .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
         .map(|d| d.name())
         .collect();
-    let prelude_decls: Vec<crate::ast::Decl> = env
-        .prelude_decls
+    let all_prelude_bodies = env.compiler_module_bodies();
+    let prelude_decls: Vec<crate::ast::Decl> = all_prelude_bodies
         .iter()
         .filter(|d| !user_value_names.contains(d.name()))
         .cloned()
@@ -4055,7 +4055,7 @@ pub fn infer_program_with_entry(
     // from the compiler rather than the source file. It gets `Ctx::for_module`
     // like any other, which is what keeps the fresh-vs-accumulated split in ONE
     // place instead of in two struct literals that could drift apart.
-    let prelude_out = if !env.prelude_decls.is_empty() {
+    let prelude_out = if !env.compiler_module_bodies().is_empty() {
         // The Prelude is ordinary code and passes the same §4.1.3 context check
         // as user code (measured: removing this flag changed no test). The flag
         // stays only because the Prelude is typed on its own pass, outside an
@@ -4068,7 +4068,8 @@ pub fn infer_program_with_entry(
             .expect("the prelude is a compiled module");
         let mut pc = Ctx::for_module(env.clone(), prelude_module, mode, &[], 0);
         pc.in_instance_body = true;
-        infer_decl_group(&mut pc, &env.prelude_decls)?;
+        let prelude_bodies = env.compiler_module_bodies();
+        infer_decl_group(&mut pc, &prelude_bodies)?;
         // The Prelude is a MODULE, so its INSTANCE BODIES are typed by the very
         // pass `Main`'s are. Without this line the prelude's bodies were never
         // checked: identical source compiled as a user instance and surfaced as
