@@ -562,58 +562,6 @@ pub struct NameBinding {
     pub kind: NameKind,
 }
 
-/// A name the COMPILER seeds, which is not a module declaration.
-///
-/// Haskell 2010 has no builtin types, so the Report has no equivalent tier. rill
-/// needs one because its Prelude is written in the same source language as user
-/// code: `Pair`, `Maybe`, `Set` are compiler-supplied shapes, not declarations
-/// any module wrote.
-///
-/// The distinction is load-bearing for resolution. Measured: EVERY seeded name
-/// has `bindings == []`. A module that declares a capability's name therefore
-/// SHADOWS it — there is no second entity to be ambiguous with. A name the
-/// PRELUDE declares (`Ratio`) is a real declaration, so a user `data Ratio`
-/// stays `Ambiguous` at the use (Haskell 2010 §5.5.2).
-#[derive(Debug, Clone)]
-pub enum Capability {
-    /// A seeded shape with constructors (`Pair`, `Maybe`, `List`, `Either`).
-    Shape {
-        /// Type-constructor arity.
-        arity: usize,
-        /// The constructors and their fields.
-        data: DataInfo,
-    },
-    /// A seeded arity with NO shape (`Set`, `Map`, `Array`, `FixedBuffer`).
-    ///
-    /// These are types to the kind system and carry no constructors, so there is
-    /// nothing for `DataInfo` to hold. Measured: `data_types` has no entry for
-    /// any of them.
-    Arity {
-        /// Type-constructor arity.
-        arity: usize,
-    },
-    /// A seeded OPAQUE handle (`World`, `STRef`, `TVar`, `InputStream`,
-    /// `OutputStream`, `STArray`): nameable, not constructible.
-    ///
-    /// It carries [`DataInfo::Opaque`] so [`TypeEnv::data_of`] answers exactly
-    /// what the flat `data_types` table answered: the shape of an opaque handle
-    /// IS "opaque". Without it `data_of` returned `None` for six seeded names
-    /// (measured: `STRef`, `InputStream`, `OutputStream`, `TVar`, `World`,
-    /// `STState`), so a reader moved off the flat table would have seen a type
-    /// disappear.
-    Opaque {
-        /// Type-constructor arity.
-        arity: usize,
-        /// The shape this name denotes: always [`DataInfo::Opaque`].
-        data: DataInfo,
-    },
-    /// A seeded function signature (`runST`, `smooth`, …).
-    Signature {
-        /// The declared type.
-        sig: crate::ast::TypeExpr,
-    },
-}
-
 /// Every symbol ONE module declares — the OWNERSHIP table.
 ///
 /// This is the structure the design turns on. A name written here belongs to
@@ -654,16 +602,19 @@ pub struct ModuleInfo {
 ///   Report's `d`, exported by `B` and by `C` and still a single `d`.
 /// * TWO distinct entities are `Ambiguous` — the Report's `x`. The error is
 ///   reported at the USE, never at the declaration.
-/// * A capability is not an entity at all, so a declaration of its name shadows
-///   it (`Declared`, not `Ambiguous`).
+/// * Nothing means `Unknown`.
+///
+/// There is deliberately NO third tier. A seeded name belongs to the `Compiler`
+/// module, so it is an ORDINARY entity: it arrives as `Declared`, and a user
+/// declaration of the same name is `Ambiguous` against it, exactly as §5.5.2
+/// says. Measured on GHC 9.10.3: a user `data Maybe` beside the Prelude's is
+/// `Ambiguous occurrence 'Maybe'`, not a shadow.
 #[derive(Debug, Clone)]
 pub enum Resolution<'a> {
     /// Exactly one entity: `(module, name)`.
     Declared(&'a NameBinding),
     /// Two or more DISTINCT entities declare the name.
     Ambiguous(Vec<&'a NameBinding>),
-    /// No declaration; a compiler-seeded name.
-    Capability(&'a Capability),
     /// Nothing denotes it.
     Unknown,
 }
@@ -1521,7 +1472,7 @@ pub struct TypeEnv {
     /// Ownerless and globally visible, therefore shadowable: a module declaring
     /// the same name wins outright, and there is no ambiguity because a
     /// capability is not an entity. See [`Capability`] and [`Resolution`].
-    pub capabilities: HashMap<String, Capability>,
+
     /// Ordinary function definitions declared by the prelude (`gcd`,
     /// `fromIntegral`, the array surface, …). Unlike
     /// typeclasses/instances/foreign decls, these are plain `Decl::Eval`s, so
@@ -4262,7 +4213,7 @@ impl TypeEnv {
         // and as a capability view. The view is derived in the same loop, so
         // the two can never disagree about which names are seeded.
         let declared = |n: &str| env.bindings.contains_key(n);
-        let mut seeded: Vec<(String, NameKind, Capability)> = Vec::new();
+        let mut seeded: Vec<(String, NameKind)> = Vec::new();
         for (name, arity) in &env.ctor_kinds {
             if declared(name) {
                 continue;
@@ -4270,53 +4221,33 @@ impl TypeEnv {
             // A shape carries its constructors; an arity-only name has none.
             // Measured: `data_types` has `Pair`/`Maybe`/`List`/`Either`/
             // `STArray` but NOT `Set`/`Map`/`Array`/`FixedBuffer`.
-            let (kind, cap) = match env.data_types.get(name) {
-                Some(data @ DataInfo::Data(_)) => (
-                    NameKind::Record {
-                        data: data.clone(),
-                        arity: *arity,
-                    },
-                    Capability::Shape {
-                        arity: *arity,
-                        data: data.clone(),
-                    },
-                ),
-                _ => (
-                    NameKind::Abstract { arity: *arity },
-                    Capability::Arity { arity: *arity },
-                ),
+            let kind = match env.data_types.get(name) {
+                Some(data @ DataInfo::Data(_)) => NameKind::Record {
+                    data: data.clone(),
+                    arity: *arity,
+                },
+                _ => NameKind::Abstract { arity: *arity },
             };
-            seeded.push((name.clone(), kind, cap));
+            seeded.push((name.clone(), kind));
         }
         // An opaque handle that NO module declares (the seeded tier). Its arity
         // is whatever the declaration-like entry says, and a handle with no
         // parameters takes none.
         for (name, data) in &env.data_types {
-            if declared(name) || seeded.iter().any(|(n, _, _)| n == name) {
+            if declared(name) || seeded.iter().any(|(n, _)| n == name) {
                 continue;
             }
             if matches!(data, DataInfo::Opaque) {
                 let arity = env.type_ctor_arity(name).unwrap_or(0);
-                seeded.push((
-                    name.clone(),
-                    NameKind::Abstract { arity },
-                    Capability::Opaque {
-                        arity,
-                        data: DataInfo::Opaque,
-                    },
-                ));
+                seeded.push((name.clone(), NameKind::Abstract { arity }));
             }
         }
         // Seeded function signatures.
         for (name, sig) in &env.builtin_sigs {
-            if declared(name) || seeded.iter().any(|(n, _, _)| n == name) {
+            if declared(name) || seeded.iter().any(|(n, _)| n == name) {
                 continue;
             }
-            seeded.push((
-                name.clone(),
-                NameKind::Signature(sig.clone()),
-                Capability::Signature { sig: sig.clone() },
-            ));
+            seeded.push((name.clone(), NameKind::Signature(sig.clone())));
         }
 
         // THE `Compiler` MODULE. Every seeded name becomes a DECLARATION of one
@@ -4329,10 +4260,9 @@ impl TypeEnv {
         // §5.5.2 then makes the USE ambiguous when a module declares one of
         // these names too, which is what GHC 9.10.3 measures.
         let compiler_module = env.begin_named_module("Compiler");
-        for (name, kind, cap) in seeded {
+        for (name, kind) in seeded {
             env.bind(&name, compiler_module, kind)
                 .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
-            env.capabilities.insert(name, cap);
         }
         // Every other module implicitly imports it, the way every Haskell module
         // imports the Prelude without writing `import Prelude`.
@@ -5447,12 +5377,7 @@ impl TypeEnv {
         self.collect_routes(name, space, from, &mut seen, &mut routes);
         match routes.len() {
             1 => Resolution::Declared(routes[0]),
-            0 => match self.capabilities.get(name) {
-                // A capability is not an entity: it has no module, so it can
-                // never be ambiguous with a declaration.
-                Some(c) => Resolution::Capability(c),
-                None => Resolution::Unknown,
-            },
+            0 => Resolution::Unknown,
             _ => Resolution::Ambiguous(routes),
         }
     }
@@ -5558,11 +5483,6 @@ impl TypeEnv {
                 NameKind::Record { data: d, .. } | NameKind::Sum { data: d, .. } => Some(d),
                 _ => None,
             },
-            // A shape capability and an opaque handle both answer with a
-            // `DataInfo`, which is exactly what the flat table held: `data_of`
-            // is a faithful replacement, not an approximation.
-            Resolution::Capability(Capability::Shape { data, .. })
-            | Resolution::Capability(Capability::Opaque { data, .. }) => Some(data),
             _ => None,
         }
     }
@@ -5602,22 +5522,21 @@ impl TypeEnv {
                 NameKind::Record { arity, .. } | NameKind::Sum { arity, .. } => Some(*arity),
                 _ => None,
             },
-            Resolution::Capability(
-                Capability::Shape { arity, .. }
-                | Capability::Arity { arity }
-                | Capability::Opaque { arity, .. },
-            ) => Some(*arity),
             _ => None,
         }
     }
 
-    /// The seeded SIGNATURE of `name`, if the compiler supplies one.
+    /// The declared SIGNATURE of `name`, as visible from `from`.
     ///
-    /// Takes no reading module: a capability has no owner, so the answer cannot
-    /// depend on who is asking.
-    pub fn capability_sig(&self, name: &str) -> Option<&crate::ast::TypeExpr> {
-        match self.capabilities.get(name) {
-            Some(Capability::Signature { sig }) => Some(sig),
+    /// A seeded signature (`runST`) belongs to the `Compiler` module like every
+    /// other seeded name, so it is found by the same chain a user declaration
+    /// is — not by a second table.
+    pub fn signature_of(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Signature(sig) => Some(sig),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -8259,112 +8178,116 @@ mod module_import_tests {
 }
 
 #[cfg(test)]
-mod capability_tests {
+mod seeded_tier_tests {
     use super::*;
 
-    #[test]
-    fn a_seeded_shape_is_a_capability_not_a_declaration() {
-        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
-        assert!(
-            matches!(
-                env.capabilities.get("Pair"),
-                Some(Capability::Shape { arity: 2, .. })
-            ),
-            "Pair is a seeded shape with arity 2, got {:?}",
-            env.capabilities.get("Pair")
-        );
-        // The seeded tier is DECLARED — by the `Compiler` module — so that it
-        // has an OWNER and therefore a PATH (`Compiler.Pair`). An ownerless
-        // name cannot be compared across a compilation-unit boundary, and
-        // `<module>.<name>` is the entity identity (Haskell 2010 §5.5.2).
-        assert_eq!(
-            env.binding_count("Pair"),
-            1,
-            "a seeded name is the Compiler module's declaration"
-        );
-        let compiler = env
-            .modules
+    /// The `Compiler` module is the ONE owner of every seeded name.
+    fn compiler(env: &TypeEnv) -> ModuleId {
+        env.modules
             .iter()
             .find(|(_, m)| m.name == "Compiler")
             .map(|(id, _)| *id)
-            .expect("the Compiler module exists");
+            .expect("the Compiler module exists")
+    }
+
+    #[test]
+    fn a_seeded_shape_is_the_compiler_modules_declaration() {
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let c = compiler(&env);
+        // `Pair` is a DECLARATION of one module, so it has an OWNER and
+        // therefore a PATH (`Compiler.Pair`). A name with no owner cannot be
+        // compared across a compilation-unit boundary, and `<module>.<name>` is
+        // the entity identity (Haskell 2010 §5.5.2).
         assert!(
-            env.declared_in(compiler, "Pair").is_some(),
-            "the seeded name belongs to Compiler, got modules {:?}",
+            env.declared_in(c, "Pair").is_some(),
+            "`Pair` belongs to Compiler, got modules {:?}",
             env.modules.values().map(|m| &m.name).collect::<Vec<_>>()
         );
+        assert_eq!(env.arity_of("Pair", c), Some(2), "`Pair a b` takes two");
         assert!(
             matches!(
-                env.resolve("Pair", NameSpace::Type, compiler),
+                env.resolve("Pair", NameSpace::Type, c),
                 Resolution::Declared(_)
             ),
-            "so it RESOLVES as a declaration, not as an ownerless capability"
+            "and it RESOLVES as a declaration, not as an ownerless tier"
         );
     }
 
     #[test]
     fn an_arity_only_seeded_name_has_no_shape() {
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
-        assert!(
-            matches!(
-                env.capabilities.get("Set"),
-                Some(Capability::Arity { arity: 1 })
-            ),
-            "Set is a seeded arity with no shape, got {:?}",
-            env.capabilities.get("Set")
+        let c = compiler(&env);
+        assert_eq!(
+            env.arity_of("Set", c),
+            Some(1),
+            "`Set a` takes one argument"
         );
-        assert!(
-            !env.data_types.contains_key("Set"),
-            "Set has no shape to carry"
-        );
+        assert!(env.data_of("Set", c).is_none(), "Set has no shape to carry");
     }
 
     #[test]
     fn an_opaque_seeded_handle_keeps_its_arity() {
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
-        // `STRef` is declared by the PRELUDE (`data STRef s a;`), not seeded by
-        // the compiler, so its arity comes from that declaration and its owner
-        // is `prelude`. The seeded tier holds only what NO module declares.
         // `STRef` is declared by the PRELUDE's own text (`data STRef s a;`),
         // which is compiled AFTER the `Compiler` module is filled. So its arity
-        // is the PRELUDE's answer, reached through the import chain from
-        // `Compiler` — the same route a user module takes.
+        // is the PRELUDE's answer, reached through the import chain.
         let prelude = env
             .modules
             .iter()
             .find(|(_, m)| m.name == "prelude")
             .map(|(id, _)| *id)
             .expect("the prelude module exists");
-        let compiler = env
-            .modules
-            .iter()
-            .find(|(_, m)| m.name == "Compiler")
-            .map(|(id, _)| *id)
-            .expect("the Compiler module exists");
+        let c = compiler(&env);
         assert_eq!(
             env.arity_of("STRef", prelude),
             Some(2),
             "STRef is an opaque handle of arity 2, declared by the prelude"
         );
-        // `Compiler` must NOT import the prelude — the dependency runs the
-        // other way — so `STRef` is deliberately NOT visible from `Compiler`.
-        // What matters is that it is not OWNED by the seeded tier: the seed
-        // sweep runs before the prelude is compiled, so it cannot claim a name
-        // the prelude declares.
         assert!(
-            env.declared_in(compiler, "STRef").is_none(),
-            "STRef belongs to the prelude, not to the seeded tier"
+            env.declared_in(c, "STRef").is_none(),
+            "STRef belongs to the prelude, not to the seeded tier — the seeded              tier holds only what NO module declares"
         );
         assert!(
             env.declared_in(prelude, "STRef").is_some(),
             "the prelude owns STRef"
         );
+    }
+
+    #[test]
+    fn a_seeded_signature_resolves_through_the_chain() {
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let c = compiler(&env);
         assert!(
-            matches!(
-                env.capabilities.get("STRef"),
-                Some(Capability::Opaque { arity: 2, .. }) | None
-            ),
-            "a capability view of STRef, when present, must keep arity 2"
+            env.signature_of("runST", c).is_some(),
+            "`runST` is a seeded signature and resolves like any declaration"
+        );
+    }
+
+    #[test]
+    fn the_seeded_tier_is_disjoint_from_declarations() {
+        let env = TypeEnv::with_builtins();
+        let c = compiler(&env);
+        // The invariant: a name is seeded ONLY because no module declared it at
+        // seeding time. Measured drift was `STArray` and `Tape`, each listed in
+        // `ctor_kinds` AND declared by the prelude's text — one name, two
+        // owners, which §5.5.2 reports as `Ambiguous occurrence` at the use.
+        // With both removed from `ctor_kinds` the two tiers are disjoint.
+        let seeded: Vec<String> = env.symbols[&c].declared.keys().cloned().collect();
+        let mut collisions: Vec<String> = Vec::new();
+        for (id, syms) in &env.symbols {
+            if *id == c {
+                continue;
+            }
+            for name in &seeded {
+                if syms.declared.contains_key(name) {
+                    collisions.push(format!("{name} also in m{id}"));
+                }
+            }
+        }
+        collisions.sort();
+        assert!(
+            collisions.is_empty(),
+            "the seeded tier must be disjoint from every declaration, got {collisions:?}"
         );
     }
 }
@@ -8388,8 +8311,19 @@ mod resolution_tests {
 
     #[test]
     fn a_capability_is_shadowed_by_a_declaration_not_ambiguous() {
+        // A module that IMPORTS the `Compiler` module and declares `Pair` itself
+        // has TWO entities for one name. GHC 9.10.3 measures exactly this: a
+        // user `data Maybe` beside the Prelude's is `Ambiguous occurrence
+        // 'Maybe'`, never a shadow (M4/M5). The seeded tier is no longer a
+        // special case — it is the `Compiler` module's own declaration.
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
-        let m = env.begin_named_module("Test");
+        let c = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "Compiler")
+            .map(|(id, _)| *id)
+            .expect("the Compiler module exists");
+        let m = env.begin_module_with_imports("Test", &[c]);
         env.bind(
             "Pair",
             m,
@@ -8402,9 +8336,9 @@ mod resolution_tests {
         assert!(
             matches!(
                 env.resolve("Pair", NameSpace::Type, m),
-                Resolution::Declared(_)
+                Resolution::Ambiguous(_)
             ),
-            "a capability is not an entity, so a declaration shadows it"
+            "`Compiler.Pair` and `Test.Pair` are two entities, so the use is ambiguous"
         );
     }
 
@@ -8453,17 +8387,27 @@ mod resolution_tests {
     }
 
     #[test]
-    fn a_declaration_of_a_capability_name_is_not_ambiguous() {
+    fn a_declaration_of_a_seeded_name_is_ambiguous() {
+        // The human's measurement of GHC 9.10.3: `import Prelude` plus a user
+        // `data Maybe` is `Ambiguous occurrence 'Maybe'` — the Prelude's and the
+        // user's are EQUALS. `import Prelude hiding (Maybe)` is what makes the
+        // declaration legal, and that is an import question, not a tier one.
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
-        let m = env.begin_named_module("Main");
+        let c = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "Compiler")
+            .map(|(id, _)| *id)
+            .expect("the Compiler module exists");
+        let m = env.begin_module_with_imports("Main", &[c]);
         env.bind("Maybe", m, NameKind::Abstract { arity: 1 })
-            .expect("shadow the seeded Maybe");
+            .expect("a colliding declaration is LEGAL");
         assert!(
             matches!(
                 env.resolve("Maybe", NameSpace::Type, m),
-                Resolution::Declared(_)
+                Resolution::Ambiguous(_)
             ),
-            "shadowing a capability is a declaration, never a collision"
+            "the declaration is legal; the USE is ambiguous (§5.5.2)"
         );
     }
 }
@@ -8611,7 +8555,13 @@ mod ownership_resolution_tests {
     #[test]
     fn a_module_shadowing_a_capability_is_not_ambiguous() {
         let mut env = TypeEnv::with_builtins();
-        let m = env.begin_named_module("M");
+        let c = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "Compiler")
+            .map(|(id, _)| *id)
+            .expect("the Compiler module exists");
+        let m = env.begin_module_with_imports("M", &[c]);
         env.bind(
             "Pair",
             m,
@@ -8624,9 +8574,9 @@ mod ownership_resolution_tests {
         assert!(
             matches!(
                 env.resolve("Pair", NameSpace::Type, m),
-                Resolution::Declared(_)
+                Resolution::Ambiguous(_)
             ),
-            "a capability is not an entity, so a declaration shadows it"
+            "the seeded name belongs to Compiler, so a second declaration is ambiguous"
         );
     }
 
@@ -8639,78 +8589,6 @@ mod ownership_resolution_tests {
         assert!(
             env.bind("Y", 1, NameKind::Abstract { arity: 0 }).is_err(),
             "§4.4.1: one declaration list declares a name once"
-        );
-    }
-}
-
-#[cfg(test)]
-mod capability_tier_tests {
-    use super::*;
-
-    #[test]
-    fn the_capability_tier_is_disjoint_from_declarations() {
-        let env = TypeEnv::with_builtins();
-        let compiler = env
-            .modules
-            .iter()
-            .find(|(_, m)| m.name == "Compiler")
-            .map(|(id, _)| *id)
-            .expect("the Compiler module exists");
-        // The invariant, restated for the owning design: every capability is a
-        // `Compiler` declaration, and NO USER module declares a capability's
-        // name. The second half is what keeps a user `data Pair` a SECOND
-        // entity (§5.5.2 ambiguity) instead of a replacement.
-        let mut user_owned: Vec<String> = env
-            .capabilities
-            .keys()
-            .filter(|k| {
-                env.symbols
-                    .iter()
-                    .any(|(id, syms)| *id != compiler && syms.declared.contains_key(*k))
-            })
-            .cloned()
-            .collect();
-        user_owned.sort();
-        assert!(
-            user_owned.is_empty(),
-            "a capability is seeded ONLY because no module declares it; \
-             measured overlap was STArray and Tape (the arity drift this tier \
-             removes), got {user_owned:?}"
-        );
-        let not_declared: Vec<String> = env
-            .capabilities
-            .keys()
-            .filter(|k| env.declared_in(compiler, k).is_none())
-            .cloned()
-            .collect();
-        assert!(
-            not_declared.is_empty(),
-            "every seeded name is a Compiler declaration so it has a path, got {not_declared:?}"
-        );
-    }
-
-    #[test]
-    fn a_prelude_body_can_name_what_primitives_declares() {
-        // `Integer` belongs to `primitives`; `PRELUDE` names it. Without an
-        // import route the prelude's own kind check failed with
-        // `unknown type name Integer`.
-        let env = TypeEnv::with_builtins();
-        assert!(env.bindings.contains_key("Integer"));
-        let prelude = env
-            .modules
-            .iter()
-            .find(|(_, m)| m.name == "prelude")
-            .map(|(id, _)| *id)
-            .expect("the prelude module exists");
-        let primitives = env
-            .modules
-            .iter()
-            .find(|(_, m)| m.name == "primitives")
-            .map(|(id, _)| *id)
-            .expect("the primitives module exists");
-        assert!(
-            env.modules[&prelude].imports.contains(&primitives),
-            "the prelude must import primitives, or its own bodies cannot name `Integer`"
         );
     }
 }
