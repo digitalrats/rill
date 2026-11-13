@@ -1,6 +1,7 @@
 //! HM type system: scalar unification + arity synthesis.
 
 pub mod boundary;
+pub mod compiler;
 pub mod ffi;
 pub mod infer;
 pub mod module;
