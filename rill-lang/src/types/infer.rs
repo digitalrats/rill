@@ -4,7 +4,6 @@
 //! All binding groups (top-level, `where`, `let`) use mutual recursion:
 //! every name in the group is visible to every body.
 
-use super::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 
 use super::ty::{
@@ -11504,9 +11503,6 @@ fn infer_apply_impl_inner(
                 &what,
                 ArgUnify::BufferConstant,
             );
-            // A foreign call's result is ONE value; the value-track type is
-            // that value's type, not an `(n_in → n_out)` channel shape.
-            return Ok(ArrowTy::value_channel(ctx.env.buffer_vty()));
         }
     }
     // A first-class function value bound to a LOCAL (a lambda parameter, a

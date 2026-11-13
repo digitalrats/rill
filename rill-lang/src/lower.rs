@@ -11,7 +11,6 @@ use crate::ir::{
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedProgram;
-use crate::types::symbol::Symbol;
 use crate::types::ty::{concrete_or_double, DataInfo, Subst, TypeEnv, ValueTy};
 use crate::types::unify::unify_value;
 use num_bigint::BigInt;
@@ -6764,20 +6763,14 @@ impl<'a> Lowerer<'a> {
         // arguments by solving `a := b -> b` (measured).
         let (mut reg, mut ty) = res?;
         for extra in surplus {
-            let (arg_reg, arg_ty) = self.lower_value(extra)?;
-            let callee_ty = ty.clone();
-            let (arg_tys, ret_ty): (Vec<ValueTy>, ValueTy) = match &callee_ty {
-                ValueTy::Thunk(a, r) => (vec![(**a).clone()], (**r).clone()),
-                other => (Vec::new(), other.clone()),
-            };
-            // A surplus argument against a non-function result is the ordinary
-            // "not a function" error; here the type is an unresolved variable, so
-            // the argument's own type instantiates it.
-            let param = arg_tys.first().cloned().unwrap_or(arg_ty);
-            let arg_reg = if matches!(param, ValueTy::Double) {
-                arg_reg
-            } else {
-                arg_reg
+            let (arg_reg, _arg_ty) = self.lower_value(extra)?;
+            // The result the surplus applies to: an arrow when the definition
+            // returns one, otherwise whatever it returns — and a non-function
+            // result is the "not a function" error the application itself
+            // reports, so no check is duplicated here.
+            let ret_ty = match &ty {
+                ValueTy::Thunk(_, r) => (**r).clone(),
+                other => other.clone(),
             };
             let dst = self.fresh_value_reg();
             self.emit_call(dst, reg, vec![arg_reg]);
