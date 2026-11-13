@@ -1572,7 +1572,6 @@ pub struct TypeEnv {
 
     /// Foreign function declarations: name → declared `TypeExpr` signature.
     /// The language-side contract for Rust-implemented builtins (SP-3a FFI layer).
-    pub foreign_sigs: HashMap<String, crate::ast::TypeExpr>,
     /// Built-in polymorphic function signatures carried by the environment
     /// (`runST : (forall s. ST s a) -> a`). Distinct from [`Self::foreign_sigs`]
     /// (the FFI signature conversion rejects `forall`) and from typeclass
@@ -3812,9 +3811,7 @@ impl TypeEnv {
                         .or_default()
                         .insert(ty.clone(), instance_info);
                 }
-                Decl::Foreign { name, sig, .. } => {
-                    self.foreign_sigs.insert(name.clone(), sig.clone());
-                }
+                Decl::Foreign { name, sig, .. } => {}
                 // A class-constrained definition (`mk :: Ix i => …`, also under
                 // a `forall` binder): register it for per-call-site
                 // specialization. Its body is NOT typed here (nor by the eager
@@ -4903,6 +4900,31 @@ impl TypeEnv {
     /// Whether `name` is a class-constrained definition visible from `from`.
     pub fn is_constrained(&self, name: &str, from: ModuleId) -> bool {
         self.constrained_sig(name, from).is_some()
+    }
+
+    /// The `foreign` signature `name` declares, as visible from `from`.
+    ///
+    /// Read from the DECLARATION (`Decl::Foreign { sig }`) in the module that
+    /// wrote it, through the import chain — the same route
+    /// [`Self::constrained_sig`] takes. The flat [`Self::foreign_sigs`] map was
+    /// the only route before this existed: `resolve("sine")` answered `Unknown`
+    /// because a `foreign` declaration never bound its NAME.
+    pub fn foreign_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
+        // The reader's OWN bodies first, then its import chain: the same order
+        // `visible_modules` gives, walked over borrows.
+        for id in self.visible_modules(from).into_iter().rev() {
+            let Some(module) = self.modules.get(&id) else {
+                continue;
+            };
+            let found = module.bodies.iter().find_map(|d| match d {
+                Decl::Foreign { name: n, sig, .. } if n == name => Some(sig),
+                _ => None,
+            });
+            if let Some(sig) = found {
+                return Some(sig);
+            }
+        }
+        None
     }
 
     /// The bodies THIS module declares, or an empty slice.

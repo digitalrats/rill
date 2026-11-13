@@ -205,9 +205,13 @@ fn foreign_decl_registers_into_type_env() {
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let mut env = TypeEnv::with_builtins();
     env.register_decls(&prog.decls);
+    // The signature is read from the DECLARATION, in the module the test just
+    // registered it into.
+    let registered = env
+        .module_named("<registered>")
+        .expect("the test module was registered");
     let sig = env
-        .foreign_sigs
-        .get("biquad")
+        .foreign_sig("biquad", registered)
         .expect("biquad foreign sig registered");
     assert!(matches!(sig, rill_lang::ast::TypeExpr::TFunc(..)));
 }
@@ -831,7 +835,18 @@ fn foreign_param_names_never_fallback_to_index_for_catalog() {
 
     let env = TypeEnv::with_builtins();
     let mut scalar_builtins = 0usize;
-    for (name, te) in &env.foreign_sigs {
+    let catalog_mod = catalog(&env);
+    let foreign: Vec<(String, rill_lang::ast::TypeExpr)> = env
+        .modules
+        .get(&catalog_mod)
+        .into_iter()
+        .flat_map(|m| m.bodies.iter())
+        .filter_map(|d| match d {
+            rill_lang::ast::Decl::Foreign { name, sig, .. } => Some((name.clone(), sig.clone())),
+            _ => None,
+        })
+        .collect();
+    for (name, te) in &foreign {
         let Some(sig) = ffi_sig_from_typeexpr(&env, name, te, catalog(&env)) else {
             continue;
         };

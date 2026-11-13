@@ -4730,7 +4730,7 @@ impl<'a> Lowerer<'a> {
                 // constant → `BuiltinSpec.params`, a `?name`/param ref →
                 // `param_bindings` (pushed via `set_param` before `process`).
                 // The `Algorithm` stays a pure function over its baked params.
-                if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
+                if let Some(fsig) = self.env.foreign_sig(name, self.module).cloned() {
                     if let Some(sig) =
                         crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
                     {
@@ -5514,7 +5514,7 @@ impl<'a> Lowerer<'a> {
         .iter()
         .any(|n| name == s(n));
         collection
-            || self.env.foreign_sigs.contains_key(name)
+            || self.env.foreign_sig(name, self.module).is_some()
             // Every EFFECT primitive comes from the ONE table: the list that
             // used to be spelled out here had to be kept in step with
             // `ir::effect_op_of` by hand, and a rename in one place silently
@@ -8570,7 +8570,7 @@ impl<'a> Lowerer<'a> {
             self.emit_value(ValueInstr::ValueReadCell { dst, cell: idx });
             return Ok((dst, ty));
         }
-        if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
+        if let Some(fsig) = self.env.foreign_sig(name, self.module).cloned() {
             if let Some(sig) =
                 crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
             {

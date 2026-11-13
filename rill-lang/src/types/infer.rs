@@ -8396,7 +8396,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     }
     // Foreign (FFI) declaration: type through the language-side signature. A bare
     // ref is valid when every param is a signal channel (no scalar params yet).
-    if let Some(fsig) = ctx.env.foreign_sigs.get(name).cloned() {
+    if let Some(fsig) = ctx.env.foreign_sig(name, ctx.module).cloned() {
         if let Some(sig) =
             crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, ctx.module)
         {
@@ -11472,7 +11472,7 @@ fn infer_apply_impl_inner(
     // occupy positional arg slots in declaration order (`gain _ 0.5` → the
     // buffer at args[0], the constant at args[1]). The arity is the DECLARED
     // count: a signature has no variadic tail.
-    if let Some(fsig) = ctx.env.foreign_sigs.get(name).cloned() {
+    if let Some(fsig) = ctx.env.foreign_sig(name, ctx.module).cloned() {
         if let Some(sig) =
             crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, ctx.module)
         {
