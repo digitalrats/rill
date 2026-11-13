@@ -3,6 +3,7 @@
 pub mod boundary;
 pub mod ffi;
 pub mod infer;
+pub mod module;
 pub mod registry;
 pub mod symbol;
 pub mod tcx;
