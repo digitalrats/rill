@@ -46,14 +46,19 @@ fn run(src: &str) -> WorldState<f32, 256> {
 
 #[test]
 fn typeclass_method_resolves_at_compile_time() {
-    // `show: a` declares the method over the class variable. `show f = f` is
-    // the Double instance's identity body: `show 1.0` resolves to it, binds
-    // `f := 1.0`, and the value output is Double(1.0). If resolution did not
-    // happen (or the param binding were lost), the call could not compile.
+    // `probe: a` declares the method over the class variable. `probe f = f` is
+    // the Double instance's identity body: `probe (1.0 :: Double)` resolves to
+    // it, binds `f := 1.0`, and the value output is Double(1.0). If resolution
+    // did not happen (or the param binding were lost), the call could not
+    // compile.
+    //
+    // The argument is ANNOTATED because `Probe` is a user class: an unpinned
+    // literal stays ambiguous, as Haskell 2010 §4.3.4 defaults only the
+    // Prelude's class set (GHC 9.10.3: `Ambiguous type variable`).
     let src = r#"
-        typeclass Show a where { show: a; }
-        instance Show Double where { show f = f; }
-        main = show 1.0;
+        typeclass Probe a where { probe: a; }
+        instance Probe Double where { probe f = f; }
+        main = probe (1.0 :: Double);
     "#;
     let prog = run(src);
     let v = prog.result().unwrap();
@@ -183,47 +188,64 @@ fn recursive_constructor_class_method_is_compile_error() {
 #[test]
 fn buffer_value_does_not_select_scalar_instance() {
     // A Buffer computation is an ordinary value, but it cannot select a
-    // `Show Double` instance: the operand's type is `Buffer`, never `Double`.
+    // `Probe Double` instance: the operand's type is `Buffer`, never `Double`.
     //
-    // The rejection is reported at the ARGUMENT, because `sin 1.0` is itself
-    // ill-typed (`sin` takes a `Buffer`; a bare literal is not one), and a
-    // type checker that reported the outer method first would hide the real
-    // cause. What must never happen is the other reading: a silent selection of
-    // `Show Double` for a Buffer, or a successful compile.
+    // The class is `Probe`, not `Show`: a module that imports the Prelude
+    // cannot also declare `Show` — GHC 9.10.3 reports `Ambiguous occurrence` —
+    // and this test is about the Buffer argument, not about the collision.
+    //
+    // The rejection is reported at the ARGUMENT, because `sin` takes a `Buffer`
+    // and its operand is a bare literal, and a type checker that reported the
+    // outer method first would hide the real cause. What must never happen is
+    // the other reading: a silent selection of `Probe Double` for a Buffer, or a
+    // successful compile.
+    //
+    // The argument carries an annotation so the question stays about the
+    // BUFFER. Without it the literal is ambiguous for a USER class (Haskell 2010
+    // §4.3.4 defaults only the Prelude's class set — GHC 9.10.3 answers
+    // `Ambiguous type variable`), which is a different defect and not what this
+    // test is about.
     let src = r#"
-        typeclass Show a where { show: a; }
-        instance Show Double where { show f = f; }
-        main = show (sin 1.0);
+        typeclass Probe a where { probe: a; }
+        instance Probe Double where { probe f = f; }
+        main = probe (sin (1.0 :: Double));
     "#;
     let res = compile_eval::<f32, 256>(src, "main", Mode::Strict);
     assert!(res.is_err(), "expected a compile error, got success");
     match res.expect_err("compile failed") {
         rill_lang::CompileError::Type { msg, .. } => {
             assert!(
-                msg.contains("`sin`") || msg.contains("cannot resolve method `show`"),
+                msg.contains("`sin`") || msg.contains("cannot resolve method `probe`"),
                 "expected a diagnostic naming the ill-typed argument or the \
                  unresolved method, got: {msg}",
             );
             assert!(
-                !msg.contains("no instance of `Show`"),
+                !msg.contains("no instance of `Probe`"),
                 "a Buffer must not select `Show Double`: {msg}"
             );
         }
         other => panic!("expected a Type error, got {other:?}"),
     }
-    // The same program with a literal operand DOES select the instance, so the
-    // rejection above is about the Buffer, not about `show` being unusable.
+    // The same program with a CONCRETELY TYPED operand DOES select the instance,
+    // so the rejection above is about the Buffer, not about `probe` being
+    // unusable.
+    //
+    // The annotation is required by Haskell 2010: `probe 1.0` with `Probe` a
+    // USER class leaves `a` ambiguous, because §4.3.4
+    // defaulting applies only to the Prelude's class set — GHC 9.10.3 answers
+    // `Ambiguous type variable` even with `default (Double)` in force (measured).
     let ok = r#"
-        typeclass Show a where { show: a; }
-        instance Show Double where { show f = f; }
-        main = show 1.0;
+        typeclass Probe a where { probe: a; }
+        instance Probe Double where { probe f = f; }
+        main = probe (1.0 :: Double);
     "#;
-    let ir = compile_eval::<f32, 256>(ok, "main", Mode::Strict).expect("`show 1.0` must compile");
+    let ir = compile_eval::<f32, 256>(ok, "main", Mode::Strict)
+        .expect("`probe (1.0 :: Double)` must compile");
     assert!(
         ir.dicts
             .iter()
-            .any(|d| d.class == "Show" && d.ty_key == "Double"),
-        "`show 1.0` selects `Show Double`; table = {:?}",
+            .any(|d| d.class == "Probe" && d.ty_key == "Double"),
+        "`probe (1.0 :: Double)` selects `Probe Double`; table = {:?}",
         ir.dicts
             .iter()
             .map(|d| (d.class.clone(), d.ty_key.clone()))

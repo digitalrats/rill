@@ -561,7 +561,7 @@ fn the_registry_is_the_single_source() {
     )
     .unwrap();
     assert!(
-        env.validate_type_names(&decls.decls).is_ok(),
+        env.validate_type_names(&decls.decls, m).is_ok(),
         "the declaration check must accept a registered name"
     );
     let old = rill_lang::parser::parse(
@@ -572,7 +572,7 @@ fn the_registry_is_the_single_source() {
     // `Double` still resolves, so the same signature is still legal. The
     // assertion that mattered is kept: a name NO module declares is rejected.
     assert!(
-        env.validate_type_names(&old.decls).is_ok(),
+        env.validate_type_names(&old.decls, m).is_ok(),
         "the compiler's own spelling still denotes a type"
     );
     let undeclared = rill_lang::parser::parse(
@@ -581,7 +581,7 @@ fn the_registry_is_the_single_source() {
     )
     .unwrap();
     assert!(
-        env.validate_type_names(&undeclared.decls).is_err(),
+        env.validate_type_names(&undeclared.decls, m).is_err(),
         "the declaration check must reject a name no module declares"
     );
 

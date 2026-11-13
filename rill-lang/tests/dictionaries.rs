@@ -1281,18 +1281,18 @@ fn a_constructor_class_tower_over_a_data_type_is_built() {
 
 #[test]
 fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
-    // `instance (Monad m) => Arrow (Kleisli m)` is constraint-parameterised:
+    // `instance (Monad m) => ProbeArrow (K m)` is constraint-parameterised:
     // its dictionary is a FUNCTION of another dictionary (design §3.10), which
     // a flat `supers` vector cannot express. It must be reported, and the
     // dictionary that would depend on it must not be built with a dangling
     // superclass.
     let ir = ir_of(
         r#"
-        typeclass Arrow a where { arr: (b -> c) -> a b c; }
+        typeclass ProbeArrow a where { arrP: (b -> c) -> a b c; }
         data K m a b = K { unK: a -> m b };
-        instance (Monad m) => Arrow (K m) where { arr f = K { unK: \x -> Just (f x) }; }
+        instance (Monad m) => ProbeArrow (K m) where { arrP f = K { unK: \x -> Just (f x) }; }
         ap k x = k.unK x;
-        lifted = ap (arr (\x -> x * 2.0)) 3.0;
+        lifted = ap (arrP (\x -> x * 2.0)) 3.0;
         main = case lifted of { Just v -> v; Nothing -> 0.0; };
         "#,
     );
@@ -1302,8 +1302,13 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
     let gap = ir
         .dict_gaps
         .iter()
-        .find(|g| g.class == "Arrow")
-        .unwrap_or_else(|| panic!("the `Arrow (K m)` gap must be visible: {:?}", ir.dict_gaps));
+        .find(|g| g.class == "ProbeArrow")
+        .unwrap_or_else(|| {
+            panic!(
+                "the `ProbeArrow (K m)` gap must be visible: {:?}",
+                ir.dict_gaps
+            )
+        });
     assert_eq!(gap.ty_key.as_deref(), Some("K"));
     assert!(
         gap.reason.contains("constraint-parameterised")

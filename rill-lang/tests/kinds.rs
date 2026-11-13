@@ -23,7 +23,14 @@ pub mod common;
 use common::*;
 use rill_lang::ast::TypeExpr;
 use rill_lang::mode::Mode;
-use rill_lang::types::ty::{Kind, TypeEnv};
+use rill_lang::types::ty::{Kind, ModuleId, TypeEnv};
+
+/// The widest reading scope `with_builtins` builds.
+fn top_scope(env: &TypeEnv) -> ModuleId {
+    env.module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the registry has a top prelude module")
+}
 
 /// Compile a program whose entry is `main`; report the error text or `Ok`.
 fn try_compile(src: &str) -> Result<(), String> {
@@ -253,15 +260,19 @@ fn kind_spelling_is_the_haskell_shape() {
 
 #[test]
 fn a_binary_constructor_for_a_unary_class_is_a_kind_error() {
-    // `Functor f` binds a `* -> *` constructor; `Pair` is `* -> * -> *`.
+    // `BumpF f` binds a `* -> *` constructor; `Pair` is `* -> * -> *`.
+    //
+    // The class is `BumpF`, not `Functor`: a module that imports the Prelude
+    // cannot also declare `Functor` — GHC 9.10.3 reports `Ambiguous occurrence`
+    // — and this test is about the KIND rule, not about the collision.
     match try_compile(
-        "typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }\n\
-         instance Functor Pair where { fmap g p = p; }\n\
+        "typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }\n\
+         instance BumpF Pair where { bump g p = p; }\n\
          main = 1.0;",
     ) {
-        Ok(()) => panic!("`instance Functor Pair` must be a kind error"),
+        Ok(()) => panic!("`instance BumpF Pair` must be a kind error"),
         Err(msg) => assert!(
-            msg.contains("`Functor` expects a type constructor of kind `* -> *`")
+            msg.contains("`BumpF` expects a type constructor of kind `* -> *`")
                 && msg.contains("`Pair` has kind `* -> * -> *`"),
             "expected a kind mismatch, got: {msg}"
         ),
@@ -270,15 +281,15 @@ fn a_binary_constructor_for_a_unary_class_is_a_kind_error() {
 
 #[test]
 fn a_type_for_a_constructor_class_is_a_kind_error() {
-    // `Int` has kind `*`, so it cannot bind `Functor`'s `* -> *` variable.
+    // `Int` has kind `*`, so it cannot bind `BumpF`'s `* -> *` variable.
     match try_compile(
-        "typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }\n\
-         instance Functor Int where { fmap g p = p; }\n\
+        "typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }\n\
+         instance BumpF Int where { bump g p = p; }\n\
          main = 1.0;",
     ) {
-        Ok(()) => panic!("`instance Functor Int` must be a kind error"),
+        Ok(()) => panic!("`instance BumpF Int` must be a kind error"),
         Err(msg) => assert!(
-            msg.contains("`Functor` expects a type constructor of kind `* -> *`")
+            msg.contains("`BumpF` expects a type constructor of kind `* -> *`")
                 && msg.contains("`Int` has kind `*`"),
             "expected a kind mismatch, got: {msg}"
         ),
@@ -298,13 +309,17 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     // dispatcher, not the kind rule this task owns.
     let env = TypeEnv::with_builtins();
     let mut env = env;
+    // The class is declared HERE, and its heads are checked in this module.
+    let from = env.begin_named_module("KindsTest");
     let src = "typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    env.register_decls(&prog.decls);
+    env.register_decls_into(from, &prog.decls)
+        .expect("the test class registers");
     env.check_instance_head(
         "Functor",
         &TypeExpr::TApp("Pair".into(), vec![TypeExpr::TName("Int".into())]),
+        from,
         rill_lang::error::Span::new(0, 0),
     )
     .expect("`Pair Int` is `* -> *`, so `instance Functor (Pair Int)` kind-checks");
@@ -313,6 +328,7 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     env.check_instance_head(
         "Functor",
         &TypeExpr::TApp("Pair".into(), vec![TypeExpr::TName("a".into())]),
+        from,
         rill_lang::error::Span::new(0, 0),
     )
     .expect("`Pair a` is `* -> *`");
@@ -325,6 +341,7 @@ fn a_partially_applied_head_has_the_remaining_kind() {
                 "Pair".into(),
                 vec![TypeExpr::TName("Int".into()), TypeExpr::TName("Int".into())],
             ),
+            from,
             rill_lang::error::Span::new(0, 0),
         )
         .is_err(),
@@ -377,10 +394,13 @@ fn the_prelude_loads_with_every_head_kind_checked() {
             .get(class)
             .and_then(|by_ty| by_ty.get(ty))
             .unwrap_or_else(|| panic!("the prelude must declare `instance {class} {ty}`"));
-        env.check_instance_head(class, &info.head, rill_lang::error::Span::new(0, 0))
-            .unwrap_or_else(|e| {
-                panic!("prelude head `instance {class} {ty}` must kind-check: {e}")
-            });
+        env.check_instance_head(
+            class,
+            &info.head,
+            top_scope(&env),
+            rill_lang::error::Span::new(0, 0),
+        )
+        .unwrap_or_else(|e| panic!("prelude head `instance {class} {ty}` must kind-check: {e}"));
     }
 }
 
@@ -396,10 +416,16 @@ fn the_prelude_loads_with_every_head_kind_checked() {
 #[test]
 fn a_variable_headed_instance_kind_checks() {
     let env = TypeEnv::with_builtins();
+    // The classes this test checks heads against are declared in the prelude
+    // chain, so the reading scope is its top.
+    let from = env
+        .module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the registry has a top prelude module");
     // `instance Monoid [a]`: the class variable `m` is a TYPE (Monoid's arity
     // is 0), and the head is `List a`, a type applied to a variable.
     let head = TypeExpr::TApp("List".into(), vec![TypeExpr::TName("a".into())]);
-    env.check_instance_head("Monoid", &head, rill_lang::error::Span::new(0, 0))
+    env.check_instance_head("Monoid", &head, from, rill_lang::error::Span::new(0, 0))
         .expect("`instance Monoid [a]` must kind-check: the head is `*`");
 
     // The bare-constructor spelling rill uses for the same instance
@@ -407,6 +433,7 @@ fn a_variable_headed_instance_kind_checks() {
     env.check_instance_head(
         "Monoid",
         &TypeExpr::TName("List".into()),
+        from,
         rill_lang::error::Span::new(0, 0),
     )
     .expect("`instance Monoid List` must kind-check as `Monoid [a]`");
@@ -417,8 +444,13 @@ fn a_variable_headed_instance_kind_checks() {
         "Pair".into(),
         vec![TypeExpr::TName("a".into()), TypeExpr::TName("b".into())],
     );
-    env.check_instance_head("Monoid", &pair_head, rill_lang::error::Span::new(0, 0))
-        .expect("`instance Monoid (Pair a b)` must kind-check");
+    env.check_instance_head(
+        "Monoid",
+        &pair_head,
+        from,
+        rill_lang::error::Span::new(0, 0),
+    )
+    .expect("`instance Monoid (Pair a b)` must kind-check");
 }
 
 #[test]
@@ -427,13 +459,17 @@ fn a_variable_head_bound_by_the_class_kind_passes() {
     // method) has arity 1; a variable head binds at `* -> *`, so `instance C f`
     // is well kinded (`instance Functor f` in GHC terms is the same shape).
     let mut env = TypeEnv::with_builtins();
+    // The class is declared HERE, so its heads are checked from this module.
+    let from = env.begin_named_module("KindsTest");
     let src = "typeclass Probe f where { probe: f Int -> Double; }";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
-    env.register_decls(&prog.decls);
+    env.register_decls_into(from, &prog.decls)
+        .expect("the test class registers");
     env.check_instance_head(
         "Probe",
         &TypeExpr::TName("f".into()),
+        from,
         rill_lang::error::Span::new(0, 0),
     )
     .expect("a variable head binds at the class variable's kind");

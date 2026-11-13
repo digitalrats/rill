@@ -1,4 +1,9 @@
-//! Kind polymorphism: typeclasses over type constructors (Functor/Foldable).
+//! Kind polymorphism: typeclasses over type constructors (`BumpF`/`Foldable`).
+//!
+//! The constructor class is declared as `BumpF`, never `Functor`: a module
+//! that imports the Prelude cannot also declare `Functor` — GHC 9.10.3
+//! reports `Ambiguous occurrence` — and these tests are about the KIND rule,
+//! not about colliding with the Prelude.
 pub mod common;
 
 use common::*;
@@ -18,11 +23,11 @@ fn run(src: &str) -> WorldState<f32, 256> {
 }
 
 #[test]
-fn fmap_over_maybe_matches() {
+fn bump_over_maybe_matches() {
     let src = r"
-        typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
-        instance Functor Maybe where { fmap g m = case m of { Nothing -> Nothing; Just x -> Just (g x); }; }
-        main = case (fmap (\x -> x + 1.0) (Just 1.0)) of { Nothing -> 0.0; Just x -> x; };
+        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        instance BumpF Maybe where { bump g m = case m of { Nothing -> Nothing; Just x -> Just (g x); }; }
+        main = case (bump (\x -> x + 1.0) (Just 1.0)) of { Nothing -> 0.0; Just x -> x; };
     ";
     let prog = run(src);
     let v = prog.result().unwrap();
@@ -33,11 +38,11 @@ fn fmap_over_maybe_matches() {
 }
 
 #[test]
-fn fmap_over_list_is_compile_time_inlined() {
+fn bump_over_list_is_compile_time_inlined() {
     let src = r"
-        typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
-        instance Functor List where { fmap g xs = map g xs; }
-        main = length (fmap (\x -> x * 2.0) [1.0, 2.0, 3.0, 4.0]);
+        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        instance BumpF List where { bump g xs = map g xs; }
+        main = length (bump (\x -> x * 2.0) [1.0, 2.0, 3.0, 4.0]);
     ";
     let prog = run(src);
     let v = prog.result().unwrap();
@@ -49,20 +54,20 @@ fn fmap_over_list_is_compile_time_inlined() {
 
 #[test]
 fn kind_mismatch_is_compile_error() {
-    // The dead `instance Functor Pair` must be rejected by the KIND CHECK in
-    // validate_instances: `Functor` binds a `* -> *` constructor, `Pair` is
+    // The dead `instance BumpF Pair` must be rejected by the KIND CHECK in
+    // validate_instances: `BumpF` binds a `* -> *` constructor, `Pair` is
     // `* -> * -> *`. GHC's message is a kind mismatch, so the assertion pins
     // the KIND vocabulary rather than a bare arity count (an arity-worded
     // check would satisfy the older assertion without ever naming a kind).
     let src = r#"
-        typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
-        instance Functor Pair where { fmap g p = p; }
+        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        instance BumpF Pair where { bump g p = p; }
         main = 1.0;
     "#;
     let res = compile_eval::<f32, 256>(src, "main", Mode::Strict);
-    let msg = format!("{}", res.err().expect("`Functor Pair` must be rejected"));
+    let msg = format!("{}", res.err().expect("`BumpF Pair` must be rejected"));
     assert!(
-        msg.contains("`Functor` expects a type constructor of kind `* -> *`")
+        msg.contains("`BumpF` expects a type constructor of kind `* -> *`")
             && msg.contains("`Pair` has kind `* -> * -> *`"),
         "expected GHC's kind mismatch, got: {msg}"
     );
@@ -71,7 +76,7 @@ fn kind_mismatch_is_compile_error() {
 #[test]
 fn parameterized_user_sum_instance_is_accepted() {
     // Haskell 2010 §4.1.1: `data Opt a = Some a | None` declares a type
-    // constructor of kind `* -> *`, so `instance Functor Opt` is a legal
+    // constructor of kind `* -> *`, so `instance BumpF Opt` is a legal
     // instance. This test used to assert the opposite — a documented v1
     // restriction that existed only because user sums were left out of the
     // arity table (their monomorphic `Data(name, [])` pins could not unify with
@@ -79,12 +84,12 @@ fn parameterized_user_sum_instance_is_accepted() {
     // now, the arity table records the declaration's parameters, and the
     // instance is accepted and runs.
     let src = r#"
-        typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
+        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
         data Opt a = Some a | None;
-        instance Functor Opt where {
-            fmap g o = case o of { Some x -> Some (g x); None -> None; };
+        instance BumpF Opt where {
+            bump g o = case o of { Some x -> Some (g x); None -> None; };
         }
-        main = case fmap (\ x -> x + 1.0) (Some 1.0) of { Some y -> y; None -> 0.0; };
+        main = case bump (\ x -> x + 1.0) (Some 1.0) of { Some y -> y; None -> 0.0; };
     "#;
     let ir = compile_eval::<f32, 256>(src, "main", Mode::Strict)
         .expect("a parameterized user sum instance is a legal Haskell 2010 program");
@@ -116,12 +121,12 @@ fn foldable_over_list() {
 }
 
 #[test]
-fn fmap_over_user_parameterized_data() {
+fn bump_over_user_parameterized_data() {
     let src = r"
         data Box a = Box { value: a };
-        typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }
-        instance Functor Box where { fmap g b = Box { value: g b.value }; }
-        main = (fmap (\x -> x * 10.0) (Box { value: 3.0 })).value;
+        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        instance BumpF Box where { bump g b = Box { value: g b.value }; }
+        main = (bump (\x -> x * 10.0) (Box { value: 3.0 })).value;
     ";
     let prog = run(src);
     let v = prog.result().unwrap();

@@ -551,6 +551,20 @@ pub enum NameKind {
         /// Index in the owning declaration's constructor list.
         index: usize,
     },
+    /// A CLASS METHOD (`show`, `fmap`, `(==)`) — a value-space name declared by
+    /// the `typeclass` that owns it.
+    ///
+    /// The method belongs to the module that declares its CLASS, which is what
+    /// makes the collision an ordinary one: a module declaring `class Show`
+    /// alongside the Prelude's declares `show` twice, and GHC 9.10.3 reports
+    /// `Ambiguous occurrence` at the use. Without this binding the method was
+    /// found by scanning every class declaration, so two classes sharing a
+    /// method name collapsed into "no class declares it" — measured as
+    /// `unknown identifier `show``.
+    Method {
+        /// The class that declares the method.
+        class: String,
+    },
     /// A compiler-supplied FUNCTION SIGNATURE (`runST`, `smooth`, …).
     ///
     /// Belongs to the `Compiler` module like every other seeded name: a
@@ -585,7 +599,13 @@ impl NameKind {
     /// today — a value binding lives in the inference `Ctx`, which is where its
     /// scheme is built.
     pub fn space(&self) -> NameSpace {
-        NameSpace::Type
+        match self {
+            // A method is a VALUE: `show` is an expression-level name, not a
+            // type. It is the only value-space declaration the registry keeps,
+            // and it keeps it so a collision is reported where GHC reports it.
+            NameKind::Method { .. } => NameSpace::Value,
+            _ => NameSpace::Type,
+        }
     }
 
     /// The type-argument arity this declaration has, when it declares a TYPE.
@@ -1519,8 +1539,6 @@ pub struct TypeEnv {
     /// `newtype N a = MkN a`), so the lookup needs its own index rather than
     /// assuming the constructor is spelled like the type.
 
-    /// Typeclass declarations: class name → method dictionary.
-    pub typeclasses: HashMap<String, TypeclassInfo>,
     /// Instances grouped by class, then by bound type name.
     ///
     /// An entry carries its declaration's provenance in
@@ -3166,13 +3184,13 @@ fn import_module(
     if let Err(e) = env.register_decls_into(module, &decls) {
         panic!("compiler-owned prelude declares a name twice: {e}");
     }
-    if let Err(e) = env.validate_type_names(&decls).and_then(|()| {
+    if let Err(e) = env.validate_type_names(&decls, module).and_then(|()| {
         for decl in &decls {
             if let Decl::Instance {
                 class, head, span, ..
             } = decl
             {
-                env.check_instance_head(class, head, *span)?;
+                env.check_instance_head(class, head, module, *span)?;
             }
         }
         Ok(())
@@ -3443,11 +3461,8 @@ impl TypeEnv {
         // Classes are declared in the PRELUDE text ONLY: one source of truth.
         // (`Eq`/`Ord` used to be built here as well, with wrong unary `eq`/`lt`
         // methods, which made operators impossible to express as methods.)
-        let typeclasses: HashMap<String, TypeclassInfo> = HashMap::new();
         let mut env = TypeEnv {
             buffer_ctors,
-            // The shapes live with the names that own them.
-            typeclasses,
             names,
             ..TypeEnv::default()
         };
@@ -3686,8 +3701,24 @@ impl TypeEnv {
                             })
                             .collect(),
                     };
-                    self.bind(name, module, NameKind::Class(info.clone()))?;
-                    self.typeclasses.insert(name.clone(), info);
+                    // Every METHOD is a name of its own in the VALUE space
+                    // (Haskell 2010 §1.4: `show` is an expression-level name).
+                    // Binding them here is what lets a second `class Show`
+                    // collide at the use (`Ambiguous occurrence`) instead of
+                    // silently replacing the first.
+                    let methods: Vec<String> =
+                        info.methods.iter().map(|(m, _)| m.clone()).collect();
+                    let class_name = name.clone();
+                    self.bind(name, module, NameKind::Class(info))?;
+                    for method in methods {
+                        self.bind(
+                            &method,
+                            module,
+                            NameKind::Method {
+                                class: class_name.clone(),
+                            },
+                        )?;
+                    }
                 }
                 Decl::Instance {
                     class,
@@ -3929,6 +3960,7 @@ impl TypeEnv {
     pub(crate) fn require_user_superclass_instances(
         &self,
         decls: &[Decl],
+        from: ModuleId,
     ) -> Result<(), CompileError> {
         for decl in decls {
             let Decl::Instance {
@@ -3937,7 +3969,7 @@ impl TypeEnv {
             else {
                 continue;
             };
-            let Some(info) = self.typeclasses.get(class.as_str()) else {
+            let Some(info) = self.class_of(class, from) else {
                 continue;
             };
             for (sup, _) in &info.superclasses {
@@ -3966,13 +3998,13 @@ impl TypeEnv {
     }
 
     pub(crate) fn require_superclass_instances(&self, from: ModuleId) {
-        for (class, info) in &self.typeclasses {
+        for (class, info) in self.class_entries_from(from) {
             for (sup, _var) in &info.superclasses {
                 let sup_instances = self.instances_of(sup, from);
                 if sup_instances.is_empty() {
                     continue;
                 }
-                let class_instances = self.instances_of(class, from);
+                let class_instances = self.instances_of(class.as_str(), from);
                 if class_instances.is_empty() {
                     continue;
                 }
@@ -4012,7 +4044,7 @@ impl TypeEnv {
     /// in breadth-first order. Cycle-safe (a malformed declaration cannot loop).
     ///
     /// System FC: projecting the superclass fields of a dictionary repeatedly.
-    pub fn entailed_classes(&self, class: &str) -> Vec<String> {
+    pub fn entailed_classes(&self, class: &str, from: ModuleId) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut queue: Vec<String> = vec![class.to_string()];
         while let Some(c) = queue.pop() {
@@ -4020,7 +4052,7 @@ impl TypeEnv {
                 continue;
             }
             out.push(c.clone());
-            if let Some(info) = self.typeclasses.get(&c) {
+            if let Some(info) = self.class_of(&c, from) {
                 for (sup, _var) in &info.superclasses {
                     if !out.iter().any(|x| x == sup) {
                         queue.push(sup.clone());
@@ -4032,8 +4064,12 @@ impl TypeEnv {
     }
 
     /// Whether `class` entails `target` (reflexive and transitive).
-    pub fn entails(&self, class: &str, target: &str) -> bool {
-        class == target || self.entailed_classes(class).iter().any(|c| c == target)
+    pub fn entails(&self, class: &str, target: &str, from: ModuleId) -> bool {
+        class == target
+            || self
+                .entailed_classes(class, from)
+                .iter()
+                .any(|c| c == target)
     }
 
     /// The kind arity of a class variable as used in a method signature: the
@@ -4354,7 +4390,7 @@ impl TypeEnv {
             self.symbols
                 .values()
                 .flat_map(|syms| syms.declared.iter())
-                .filter(|(n, b)| match &b.kind {
+                .filter(|(_n, b)| match &b.kind {
                     // A shape derives from its FIELDS.
                     NameKind::Record { data, .. } | NameKind::Sum { data, .. } => {
                         self.is_comparable_declaration(data)
@@ -4792,6 +4828,44 @@ impl TypeEnv {
             },
             _ => None,
         }
+    }
+
+    /// Every declared CLASS `(name, info)` that `from` can see.
+    pub fn class_entries_from(&self, from: ModuleId) -> Vec<(String, TypeclassInfo)> {
+        let mut out = Vec::new();
+        for id in self.visible_modules(from) {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            let mut names: Vec<&String> = syms.declared.keys().collect();
+            names.sort();
+            for n in names {
+                if let NameKind::Class(c) = &syms.declared[n].kind {
+                    out.push((n.clone(), c.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The declaration of class `name` in the module that DECLARES it.
+    ///
+    /// [`Self::class_of`] resolves from a reader's scope and reports `Ambiguous`
+    /// when two modules declare the name. A caller that already holds the class
+    /// NAME (from [`Self::class_of_method`], which scans declarations) needs the
+    /// declaration's own contents, and the owner is the only module that has
+    /// them.
+    pub fn class_owner_of(&self, name: &str) -> Option<(&TypeclassInfo, ModuleId)> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(NameKind::Class(info)) =
+                self.symbols[&id].declared.get(name).map(|b| &b.kind)
+            {
+                return Some((info, id));
+            }
+        }
+        None
     }
 
     /// The declared CLASS `name` denotes when read from `from`.
@@ -5851,9 +5925,10 @@ impl TypeEnv {
         &self,
         class: &str,
         head: &crate::ast::TypeExpr,
+        from: ModuleId,
         span: Span,
     ) -> Result<(), CompileError> {
-        let Some(class_arity) = self.typeclasses.get(class).map(|c| c.arity) else {
+        let Some(class_arity) = self.class_of(class, from).map(|c| c.arity) else {
             // An undeclared class is reported by class registration, not here.
             return Ok(());
         };
@@ -6133,16 +6208,16 @@ impl TypeEnv {
     /// typeclass method and default signatures, and `instance` heads and
     /// contexts. The prelude and the builtin `foreign` catalog are not walked —
     /// they are compiler-owned and correct by construction.
-    pub fn validate_type_names(&self, decls: &[Decl]) -> Result<(), CompileError> {
+    pub fn validate_type_names(&self, decls: &[Decl], from: ModuleId) -> Result<(), CompileError> {
         for decl in decls {
-            self.validate_decl_type_names(decl)?;
+            self.validate_decl_type_names(decl, from)?;
         }
         Ok(())
     }
 
     /// [`Self::validate_type_names`] for one definition, recursing into
     /// `where` blocks and the type annotations of its body.
-    fn validate_decl_type_names(&self, decl: &Decl) -> Result<(), CompileError> {
+    fn validate_decl_type_names(&self, decl: &Decl, from: ModuleId) -> Result<(), CompileError> {
         match decl {
             Decl::Data {
                 tyvars,
@@ -6228,7 +6303,7 @@ impl TypeEnv {
                     self.validate_type_expr(sig, &tyvars, *span)?;
                 }
                 for (_, _, body) in defaults {
-                    self.validate_body_type_names(body, &tyvars)?;
+                    self.validate_body_type_names(body, &tyvars, from)?;
                 }
             }
             Decl::Instance {
@@ -6247,9 +6322,9 @@ impl TypeEnv {
                 // The head is kind-checked against the CLASS's expected kind,
                 // not against `*`: `Functor List` binds a `* -> *` constructor,
                 // `Monoid (List a)` binds a type.
-                self.validate_instance_head(class, head, &tyvars, *span)?;
+                self.validate_instance_head(class, head, &tyvars, *span, from)?;
                 for (_, _, body) in method_bodies {
-                    self.validate_body_type_names(body, &tyvars)?;
+                    self.validate_body_type_names(body, &tyvars, from)?;
                 }
             }
             Decl::Foreign { sig, span, .. } => {
@@ -6266,9 +6341,9 @@ impl TypeEnv {
                     self.validate_type_expr(sig, &[], *span)?;
                 }
                 for w in where_decls {
-                    self.validate_decl_type_names(w)?;
+                    self.validate_decl_type_names(w, from)?;
                 }
-                self.validate_body_type_names(body, &[])?;
+                self.validate_body_type_names(body, &[], from)?;
             }
             // The parser's equation form: the bodies live in the equations,
             // each with its own `where` block. `desugar` turns them into a
@@ -6285,13 +6360,13 @@ impl TypeEnv {
                 }
                 for eq in equations {
                     for w in &eq.where_decls {
-                        self.validate_decl_type_names(w)?;
+                        self.validate_decl_type_names(w, from)?;
                     }
                     for (g, b) in &eq.guards {
                         if let Some(g) = g {
-                            self.validate_body_type_names(g, &[])?;
+                            self.validate_body_type_names(g, &[], from)?;
                         }
-                        self.validate_body_type_names(b, &[])?;
+                        self.validate_body_type_names(b, &[], from)?;
                     }
                 }
             }
@@ -6335,9 +6410,10 @@ impl TypeEnv {
         head: &crate::ast::TypeExpr,
         tyvars: &[String],
         span: Span,
+        from: ModuleId,
     ) -> Result<(), CompileError> {
         self.validate_type_names_in(head, tyvars, span)?;
-        self.check_instance_head(class, head, span)
+        self.check_instance_head(class, head, from, span)
     }
 
     /// [`Self::validate_type_expr`]'s NAME rule only: reject an unknown type
@@ -6469,7 +6545,12 @@ impl TypeEnv {
 
     /// [`Self::validate_type_expr`] over every type annotation inside an
     /// expression (`e :: T`, `let …`, lambdas, `case` arms).
-    fn validate_body_type_names(&self, e: &Expr, tyvars: &[String]) -> Result<(), CompileError> {
+    fn validate_body_type_names(
+        &self,
+        e: &Expr,
+        tyvars: &[String],
+        from: ModuleId,
+    ) -> Result<(), CompileError> {
         match e {
             // `do` is desugared away; a stray one is validated so its
             // annotations are still checked.
@@ -6480,25 +6561,25 @@ impl TypeEnv {
                         | crate::ast::DoStmt::Let(_, x)
                         | crate::ast::DoStmt::Stmt(x) => x,
                     };
-                    self.validate_body_type_names(x, tyvars)?;
+                    self.validate_body_type_names(x, tyvars, from)?;
                 }
-                self.validate_body_type_names(result, tyvars)
+                self.validate_body_type_names(result, tyvars, from)
             }
             Expr::Annot { expr, ty, span } => {
                 self.validate_type_expr(ty, tyvars, *span)?;
-                self.validate_body_type_names(expr, tyvars)
+                self.validate_body_type_names(expr, tyvars, from)
             }
             Expr::Let { decls, body, .. } => {
                 for d in decls {
-                    self.validate_decl_type_names(d)?;
+                    self.validate_decl_type_names(d, from)?;
                 }
-                self.validate_body_type_names(body, tyvars)
+                self.validate_body_type_names(body, tyvars, from)
             }
-            Expr::Lambda { body, .. } => self.validate_body_type_names(body, tyvars),
+            Expr::Lambda { body, .. } => self.validate_body_type_names(body, tyvars, from),
             Expr::Apply { callee, args, .. } => {
-                self.validate_body_type_names(callee, tyvars)?;
+                self.validate_body_type_names(callee, tyvars, from)?;
                 for a in args {
-                    self.validate_body_type_names(a, tyvars)?;
+                    self.validate_body_type_names(a, tyvars, from)?;
                 }
                 Ok(())
             }
@@ -6506,57 +6587,59 @@ impl TypeEnv {
             // only its arguments can carry an annotation.
             Expr::Kernel { args, .. } => {
                 for a in args {
-                    self.validate_body_type_names(a, tyvars)?;
+                    self.validate_body_type_names(a, tyvars, from)?;
                 }
                 Ok(())
             }
-            Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars),
+            Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars, from),
             Expr::If {
                 cond, then, els, ..
             } => {
-                self.validate_body_type_names(cond, tyvars)?;
-                self.validate_body_type_names(then, tyvars)?;
-                self.validate_body_type_names(els, tyvars)
+                self.validate_body_type_names(cond, tyvars, from)?;
+                self.validate_body_type_names(then, tyvars, from)?;
+                self.validate_body_type_names(els, tyvars, from)
             }
             Expr::Record(fields, _) => {
                 for (_, fe) in fields {
-                    self.validate_body_type_names(fe, tyvars)?;
+                    self.validate_body_type_names(fe, tyvars, from)?;
                 }
                 Ok(())
             }
             Expr::ListLit(elems, _) => {
                 for el in elems {
-                    self.validate_body_type_names(el, tyvars)?;
+                    self.validate_body_type_names(el, tyvars, from)?;
                 }
                 Ok(())
             }
             Expr::MapLit(entries, _) => {
                 for (_, ve) in entries {
-                    self.validate_body_type_names(ve, tyvars)?;
+                    self.validate_body_type_names(ve, tyvars, from)?;
                 }
                 Ok(())
             }
-            Expr::FieldProject { record, .. } => self.validate_body_type_names(record, tyvars),
+            Expr::FieldProject { record, .. } => {
+                self.validate_body_type_names(record, tyvars, from)
+            }
             Expr::FieldUpdate { record, value, .. } => {
-                self.validate_body_type_names(record, tyvars)?;
-                self.validate_body_type_names(value, tyvars)
+                self.validate_body_type_names(record, tyvars, from)?;
+                self.validate_body_type_names(value, tyvars, from)
             }
             Expr::Match {
                 scrutinee, arms, ..
             } => {
-                self.validate_body_type_names(scrutinee, tyvars)?;
+                self.validate_body_type_names(scrutinee, tyvars, from)?;
                 for arm in arms {
                     for (g, b) in &arm.guards {
                         if let Some(g) = g {
-                            self.validate_body_type_names(g, tyvars)?;
+                            self.validate_body_type_names(g, tyvars, from)?;
                         }
-                        self.validate_body_type_names(b, tyvars)?;
+                        self.validate_body_type_names(b, tyvars, from)?;
                     }
                 }
                 Ok(())
             }
             Expr::ActorParam { default, .. } => match default {
-                Some(d) => self.validate_body_type_names(d, tyvars),
+                Some(d) => self.validate_body_type_names(d, tyvars, from),
                 None => Ok(()),
             },
             Expr::IntegerLit(..)
@@ -6816,10 +6899,35 @@ impl TypeEnv {
         }
     }
 
+    /// Every declared class `(name, info)` in the whole registry, in module
+    /// order.
+    ///
+    /// The REGISTRY-WIDE scan, for questions about the vocabulary itself (which
+    /// class declares this method name, superclass validation over every
+    /// module). A query on behalf of a MODULE takes
+    /// [`Self::class_entries_from`].
+    pub fn all_class_entries(&self) -> Vec<(String, TypeclassInfo)> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            let mut names: Vec<&String> = syms.declared.keys().collect();
+            names.sort();
+            for n in names {
+                if let NameKind::Class(c) = &syms.declared[n].kind {
+                    out.push((n.clone(), c.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Whether `method` is declared with zero arguments (e.g. `mempty: m`).
-    pub(crate) fn is_nullary_method(&self, class: &str, method: &str) -> bool {
-        self.typeclasses
-            .get(class)
+    pub(crate) fn is_nullary_method(&self, class: &str, method: &str, from: ModuleId) -> bool {
+        self.class_of(class, from)
             .and_then(|c| c.methods.iter().find(|(m, _)| m == method))
             .map(|(_, s)| s.arg_count() == 0)
             .unwrap_or(false)
@@ -6829,17 +6937,42 @@ impl TypeEnv {
     /// `None` when no class declares it (the name may be a definition or
     /// builtin) and when several classes declare the same method name
     /// (ambiguous — the caller reports it as unresolvable).
-    pub fn class_of_method(&self, method: &str) -> Option<String> {
-        let mut found: Option<String> = None;
-        for (cname, info) in &self.typeclasses {
-            if info.methods.iter().any(|(m, _)| m == method) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(cname.clone());
-            }
+    pub fn class_of_method(&self, method: &str, from: ModuleId) -> Option<String> {
+        // A method is a DECLARED name, so the question is a resolution, not a
+        // scan: the module that declares the class declares its methods, and
+        // `resolve` already applies §5.5.2 (one entity through several routes is
+        // one answer; two distinct entities are `Ambiguous`).
+        //
+        // An AMBIGUOUS method still answers with its class, because every
+        // candidate declares the same method and the caller needs the class to
+        // type the call. The collision itself is reported from
+        // [`Self::method_is_ambiguous`] — GHC's `Ambiguous occurrence` belongs to
+        // the USE, while "which class does this method belong to" has an answer
+        // for every candidate here.
+        match self.resolve(method, NameSpace::Value, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Method { class } => Some(class.clone()),
+                _ => None,
+            },
+            Resolution::Ambiguous(routes) => routes.iter().find_map(|b| match &b.kind {
+                NameKind::Method { class } => Some(class.clone()),
+                _ => None,
+            }),
+            _ => None,
         }
-        found
+    }
+
+    /// Whether `method` is declared by MORE THAN ONE module, as seen from
+    /// `from`.
+    ///
+    /// GHC reports the collision at the use (`Ambiguous occurrence`), never at
+    /// the declaration, so a caller that finds no single owner asks this to tell
+    /// "ambiguous" from "absent".
+    pub fn method_is_ambiguous(&self, method: &str, from: ModuleId) -> bool {
+        matches!(
+            self.resolve(method, NameSpace::Value, from),
+            Resolution::Ambiguous(_)
+        )
     }
 
     /// The DSL type name of a concrete value type, used to look up instances
@@ -6863,7 +6996,6 @@ impl TypeEnv {
             ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(v)
             }
-            ValueTy::Con(n, _) => Some(n.as_str(self)),
             ValueTy::Con(n, _) => Some(n.as_str(self)),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
@@ -7045,8 +7177,9 @@ impl TypeEnv {
         &self,
         method: &str,
         ty_name: &str,
+        from: ModuleId,
     ) -> Option<(String, Vec<String>, Expr)> {
-        if let Some(cname) = self.class_of_method(method) {
+        if let Some(cname) = self.class_of_method(method, from) {
             if let Some(instance) = self
                 .instances
                 .get(cname.as_str())
@@ -7062,9 +7195,13 @@ impl TypeEnv {
 
     /// The default body for `method` of `class`, if the class declares one.
     /// Precedence: instance body > default > error.
-    pub(crate) fn class_default(&self, class: &str, method: &str) -> Option<(Vec<String>, Expr)> {
-        self.typeclasses
-            .get(class)
+    pub(crate) fn class_default(
+        &self,
+        class: &str,
+        method: &str,
+        from: ModuleId,
+    ) -> Option<(Vec<String>, Expr)> {
+        self.class_of(class, from)
             .and_then(|c| c.defaults.get(method).cloned())
     }
 }
@@ -7671,12 +7808,19 @@ mod hkt_value_ty_tests {
         // failure mode, caught here instead of at a user's first compile.
         let toks = crate::lexer::tokenize(PRELUDE).unwrap();
         let prog = crate::parser::parse(&toks, PRELUDE.as_bytes()).unwrap();
-        env.validate_type_names(&prog.decls)
+        // The prelude is a MODULE, and the check reads from it.
+        let prelude = env
+            .module_named("prelude")
+            .expect("the prelude module exists");
+        env.validate_type_names(&prog.decls, prelude)
             .expect("the prelude must pass the same name check a program does");
 
         let toks = crate::lexer::tokenize(BUILTIN_FOREIGN_DECLS).unwrap();
         let prog = crate::parser::parse(&toks, BUILTIN_FOREIGN_DECLS.as_bytes()).unwrap();
-        env.validate_type_names(&prog.decls)
+        let catalog = env
+            .module_named("foreign-catalog")
+            .expect("the FFI catalog module exists");
+        env.validate_type_names(&prog.decls, catalog)
             .expect("the builtin catalog must pass the same name check a program does");
     }
 
@@ -7836,8 +7980,9 @@ mod eq_ord_tests {
         )
         .expect("Point binds");
         env.derive_eq_ord();
-        assert!(env.typeclasses.contains_key("Eq"));
-        assert!(env.typeclasses.contains_key("Ord"));
+        let main = top_scope(&env);
+        assert!(env.class_of("Eq", main).is_some());
+        assert!(env.class_of("Ord", main).is_some());
         let by_ty = &env.instances["Ord"];
         assert!(by_ty.contains_key("Double"));
         assert!(by_ty.contains_key("Int"));

@@ -7,7 +7,16 @@
 
 use rill_lang::lexer;
 use rill_lang::parser;
-use rill_lang::types::ty::TypeEnv;
+use rill_lang::types::ty::{ModuleId, TypeEnv};
+
+/// The widest reading scope `with_builtins` builds (`lazy-prelude` reaches
+/// `prelude`, `primitives` and `Compiler`). A program module exists only once a
+/// program is compiled.
+fn top_scope(env: &TypeEnv) -> ModuleId {
+    env.module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the registry has a top prelude module")
+}
 
 fn env() -> TypeEnv {
     TypeEnv::with_builtins()
@@ -37,7 +46,9 @@ fn operator_method_names_parse_in_a_class_body() {
 #[test]
 fn ord_is_declared_with_eq_as_its_superclass() {
     let env = env();
-    let ord = env.typeclasses.get("Ord").expect("Ord is a builtin class");
+    let ord = env
+        .class_of("Ord", top_scope(&env))
+        .expect("Ord is a builtin class");
     assert!(
         ord.superclasses.iter().any(|(c, _)| c == "Eq"),
         "Haskell 2010: `class Eq a => Ord a`; got {:?}",
@@ -48,33 +59,33 @@ fn ord_is_declared_with_eq_as_its_superclass() {
 #[test]
 fn entailment_is_reflexive() {
     let env = env();
-    assert!(env.entails("Ord", "Ord"));
-    assert!(env.entails("Eq", "Eq"));
+    assert!(env.entails("Ord", "Ord", top_scope(&env)));
+    assert!(env.entails("Eq", "Eq", top_scope(&env)));
 }
 
 #[test]
 fn entailment_is_transitive() {
     let env = env();
     // `Ord a` entails `Eq a` (direct).
-    assert!(env.entails("Ord", "Eq"));
+    assert!(env.entails("Ord", "Eq", top_scope(&env)));
     // `Monad m` entails `Applicative m` entails `Functor f` (two levels).
-    assert!(env.entails("Monad", "Applicative"));
-    assert!(env.entails("Monad", "Functor"));
+    assert!(env.entails("Monad", "Applicative", top_scope(&env)));
+    assert!(env.entails("Monad", "Functor", top_scope(&env)));
 }
 
 #[test]
 fn entailment_does_not_invent_relationships() {
     let env = env();
     // `Eq a` does NOT entail `Ord a`: the tower points one way.
-    assert!(!env.entails("Eq", "Ord"));
+    assert!(!env.entails("Eq", "Ord", top_scope(&env)));
     // Unrelated classes stay unrelated.
-    assert!(!env.entails("Monoid", "Ord"));
+    assert!(!env.entails("Monoid", "Ord", top_scope(&env)));
 }
 
 #[test]
 fn the_entailed_closure_lists_every_class_once() {
     let env = env();
-    let closure = env.entailed_classes("Monad");
+    let closure = env.entailed_classes("Monad", top_scope(&env));
     assert_eq!(
         closure.iter().filter(|c| *c == "Monad").count(),
         1,
@@ -83,7 +94,7 @@ fn the_entailed_closure_lists_every_class_once() {
     assert!(closure.iter().any(|c| c == "Applicative"));
     assert!(closure.iter().any(|c| c == "Functor"));
     assert!(
-        closure.len() <= env.typeclasses.len(),
+        closure.len() <= env.all_class_entries().len(),
         "a cyclic declaration must not loop forever"
     );
 }
@@ -115,12 +126,18 @@ fn a_user_tower_is_registered_and_entailed() {
     let src = "typeclass (Eq a) => MyOrd a where { mycmp: a -> a -> Bool; };";
     let toks = lexer::tokenize(src).expect("lexes");
     let program = parser::parse(&toks, src.as_bytes()).expect("parses");
-    env.register_decls(&program.decls);
-    let info = env.typeclasses.get("MyOrd").expect("registered");
+    // The user class is declared in its OWN module; a name is visible from the
+    // module that declares it and from what imports it (§5.5.2).
+    let mine = env
+        .register_decls(&program.decls)
+        .expect("the user class registers");
+    let info = env.class_of("MyOrd", mine).expect("registered");
     assert_eq!(
         info.superclasses,
         vec![("Eq".to_string(), "a".to_string())],
         "the declared superclass is recorded"
     );
-    assert!(env.entails("MyOrd", "Eq"), "and it is entailed");
+    // `MyOrd` is declared in `mine`, so that module is the scope its own
+    // entailment is asked in.
+    assert!(env.entails("MyOrd", "Eq", mine), "and it is entailed");
 }

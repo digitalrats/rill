@@ -78,15 +78,20 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
     // 2-D instance.
     let src = format!("module Test where\n{THREE_INDEX_INSTANCES}\n main = 0.0;");
     let env = env_of(&src);
+    // The class is declared by the program itself, so the method is read from
+    // the module that declares it.
+    let from = env
+        .module_named("Test")
+        .expect("the program module is registered");
     let (_, _, body) = env
-        .resolve_method("size", "Pair Int (Pair Int Int)")
+        .resolve_method("size", "Pair Int (Pair Int Int)", from)
         .expect("nested instance resolves by its full type");
     assert!(
         matches!(&body, Expr::FractionalLit(_, t, _) if t == "3.0"),
         "expected the 3-D instance body, got {body:?}"
     );
     let (_, _, body) = env
-        .resolve_method("size", "Pair Int Int")
+        .resolve_method("size", "Pair Int Int", from)
         .expect("2-D instance resolves by its full type");
     assert!(
         matches!(&body, Expr::FractionalLit(_, t, _) if t == "2.0"),

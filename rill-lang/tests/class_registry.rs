@@ -6,7 +6,17 @@
 
 use rill_lang::lexer;
 use rill_lang::parser;
-use rill_lang::types::ty::TypeEnv;
+use rill_lang::types::ty::{ModuleId, TypeEnv};
+
+/// The widest reading scope `with_builtins` builds: `lazy-prelude` imports
+/// `prelude`, which imports `primitives` and `Compiler`, so it can name every
+/// class the compiler declares. A program module (`Main`) exists only once a
+/// program is compiled.
+fn top_scope(env: &TypeEnv) -> ModuleId {
+    env.module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the registry has a top prelude module")
+}
 
 fn env_after_decls() -> TypeEnv {
     let mut env = TypeEnv::with_builtins();
@@ -18,13 +28,17 @@ fn env_after_decls() -> TypeEnv {
 }
 
 fn methods(env: &TypeEnv, class: &str) -> Vec<String> {
-    env.typeclasses
-        .get(class)
+    env.class_of(class, top_scope(env))
         .unwrap_or_else(|| panic!("class {class} must be declared"))
         .methods
         .iter()
         .map(|(n, _)| n.clone())
         .collect()
+}
+
+fn class_of<'a>(env: &'a TypeEnv, class: &str) -> &'a rill_lang::types::ty::TypeclassInfo {
+    env.class_of(class, top_scope(env))
+        .unwrap_or_else(|| panic!("class {class} must be declared"))
 }
 
 #[test]
@@ -52,7 +66,7 @@ fn ord_declares_compare_and_the_ordering_operators() {
         );
     }
     assert_eq!(
-        e.typeclasses["Ord"].superclasses,
+        class_of(&e, "Ord").superclasses,
         vec![("Eq".to_string(), "a".to_string())],
         "Haskell 2010: class Eq a => Ord a"
     );
@@ -69,7 +83,7 @@ fn num_and_fractional_form_a_tower() {
         );
     }
     assert_eq!(
-        e.typeclasses["Fractional"].superclasses,
+        class_of(&e, "Fractional").superclasses,
         vec![("Num".to_string(), "a".to_string())],
         "Haskell 2010: class Num a => Fractional a"
     );
@@ -88,7 +102,7 @@ fn buffer_is_a_numeric_subclass_and_reuses_the_operators() {
         methods(&e, "Buffer")
     );
     assert_eq!(
-        e.typeclasses["Buffer"].superclasses,
+        class_of(&e, "Buffer").superclasses,
         vec![("Num".to_string(), "b".to_string())],
         "class Num b => Buffer b"
     );
@@ -96,13 +110,13 @@ fn buffer_is_a_numeric_subclass_and_reuses_the_operators() {
     // gives none, and rill takes the intersection (measured:
     // `f :: Num a => a == x` is rejected by GHC with `Could not deduce Eq a`).
     assert!(
-        e.typeclasses["Num"].superclasses.is_empty(),
+        class_of(&e, "Num").superclasses.is_empty(),
         "Num must have no superclasses; got {:?}",
-        e.typeclasses["Num"].superclasses
+        class_of(&e, "Num").superclasses
     );
     for op in ["+", "-", "*", "min", "max", "abs"] {
         assert!(
-            e.entails("Buffer", "Num") || e.entails("Buffer", "Ord"),
+            e.entails("Buffer", "Num", top_scope(&e)) || e.entails("Buffer", "Ord", top_scope(&e)),
             "a Buffer satisfies the numeric/ordering tower that declares `{op}`"
         );
     }
@@ -147,7 +161,7 @@ fn every_operator_resolves_to_exactly_one_class() {
         ("compare", "Ord"),
     ] {
         assert_eq!(
-            e.class_of_method(method).as_deref(),
+            e.class_of_method(method, top_scope(&e)).as_deref(),
             Some(expected),
             "`{method}` must resolve to exactly one class"
         );
@@ -172,9 +186,11 @@ fn no_second_registry_of_builtin_classes() {
     let toks = lexer::tokenize(src).expect("lexes");
     let program = parser::parse(&toks, src.as_bytes()).expect("parses");
     let mut env = TypeEnv::with_builtins();
-    env.register_decls(&program.decls);
+    let probe_mod = env
+        .register_decls(&program.decls)
+        .expect("the probe class registers");
     assert!(
-        env.typeclasses.contains_key("Probe"),
+        env.class_of("Probe", probe_mod).is_some(),
         "a textual declaration registers the class"
     );
 }

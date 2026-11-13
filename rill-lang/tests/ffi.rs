@@ -21,7 +21,7 @@ fn signal_prelude_registers_fixedbuffer_and_buffer() {
     let env = TypeEnv::with_builtins();
     assert_eq!(env.type_ctor_arity("FixedBuffer"), Some(1));
     assert!(env.is_buffer_ctor("FixedBuffer"));
-    assert!(env.typeclasses.contains_key("Buffer"));
+    assert!(env.class_of("Buffer", catalog(&env)).is_some());
     assert!(env
         .instances
         .get("Buffer")

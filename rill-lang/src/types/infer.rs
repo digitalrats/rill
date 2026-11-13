@@ -732,12 +732,13 @@ type SchemeContext = Vec<(String, TypeVarId)>;
 fn given_witness<'a>(
     given: &'a [GivenVar],
     env: &TypeEnv,
+    from: ModuleId,
     class: &str,
     evidence: &ValueTy,
 ) -> Option<&'a GivenVar> {
     given
         .iter()
-        .find(|g| env.entails(&g.class, class) && g.witness_of(env, evidence))
+        .find(|g| env.entails(&g.class, class, from) && g.witness_of(env, evidence))
 }
 
 /// The GIVEN constraint (if any) that types a method call, decided by the same
@@ -771,14 +772,9 @@ fn given_for_method_call(
             return Ok(None);
         };
         let exp = ctx.subst.resolve_value(exp);
-        return Ok(given_witness(&ctx.given, &ctx.env, class_name, &exp).cloned());
+        return Ok(given_witness(&ctx.given, &ctx.env, ctx.module, class_name, &exp).cloned());
     }
-    let arity = ctx
-        .env
-        .typeclasses
-        .get(class_name)
-        .map(|c| c.arity)
-        .unwrap_or(0);
+    let arity = ctx.class_of(class_name).map(|c| c.arity).unwrap_or(0);
     let selector_idx = if arity == 0 {
         class_var_selector_index(sig, class_var, args.len(), |i| {
             is_bare_nullary_method_ref(ctx, &args[i], class_name)
@@ -791,7 +787,7 @@ fn given_for_method_call(
     };
     let at = infer_method_value_vty(ctx, &args[idx], "argument")?;
     let at = ctx.subst.resolve_value(&at);
-    let witness = given_witness(&ctx.given, &ctx.env, class_name, &at).cloned();
+    let witness = given_witness(&ctx.given, &ctx.env, ctx.module, class_name, &at).cloned();
     if witness.is_none() {
         // No witness for this class. If the operand is ABSTRACT the body is
         // using a method its signature's context never granted — the §4.1.3
@@ -819,10 +815,10 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
     if ctx.given.is_empty() {
         return false;
     }
-    let Some(class_name) = ctx.env.class_of_method(name) else {
+    let Some(class_name) = ctx.env.class_of_method(name, ctx.module) else {
         return false;
     };
-    let Some(info) = ctx.env.typeclasses.get(&class_name) else {
+    let Some(info) = ctx.class_of(&class_name) else {
         return false;
     };
     let class_var = info.var.clone();
@@ -854,7 +850,7 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
         return false;
     };
     for g in &ctx.given {
-        if !ctx.env.entails(&g.class, &class_name) {
+        if !ctx.env.entails(&g.class, &class_name, ctx.module) {
             continue;
         }
         // A constructor-class given (`Functor f`) carries no variable id, so it
@@ -1289,7 +1285,7 @@ fn require_context_witness(
     // The operand is abstract: the class must come from the declared context.
     // `given_witness` already looks through superclasses (`Ord a` witnesses
     // `Eq a`), so it is the one judgement to ask.
-    if given_witness(&ctx.given, &ctx.env, class_name, evidence).is_some() {
+    if given_witness(&ctx.given, &ctx.env, ctx.module, class_name, evidence).is_some() {
         return Ok(());
     }
     // Inside an inlined INSTANCE body the class witness comes from the instance
@@ -2110,7 +2106,9 @@ fn literal_fills_buffer(ctx: &Ctx, param: &ValueTy, actual: &ValueTy, arg: &Expr
 /// argument's concrete type.
 fn is_bare_nullary_method_ref(ctx: &Ctx, e: &Expr, class_name: &str) -> bool {
     match e {
-        Expr::Ref(name, _) => ctx.env.is_nullary_method(class_name, name.as_str()),
+        Expr::Ref(name, _) => ctx
+            .env
+            .is_nullary_method(class_name, name.as_str(), ctx.module),
         _ => false,
     }
 }
@@ -2203,12 +2201,7 @@ fn bind_constraint_instance(
         // as the constraint check below does — this arm used to look at the head
         // alone, which is why `runSTArray`'s frozen index lost its `Ix`.
         let resolved = ctx.subst.resolve_value(&bound);
-        let arity = ctx
-            .env
-            .typeclasses
-            .get(cclass.as_str())
-            .map(|c| c.arity)
-            .unwrap_or(0);
+        let arity = ctx.class_of(cclass.as_str()).map(|c| c.arity).unwrap_or(0);
         let full = crate::types::ty::value_type_key(&ctx.env, &resolved);
         let head = ctx.env.type_name_of_vty(&resolved);
         if let Some(shown) = full.clone().or_else(|| head.clone()) {
@@ -2361,6 +2354,7 @@ pub(crate) fn class_var_selector_index(
 /// the head constructor is known.
 pub(crate) fn method_dispatch_key(
     env: &TypeEnv,
+    from: ModuleId,
     class_name: &str,
     class_var: &str,
     sig: &crate::ast::TypeExpr,
@@ -2383,11 +2377,7 @@ pub(crate) fn method_dispatch_key(
     ) {
         return None;
     }
-    let class_arity = env
-        .typeclasses
-        .get(class_name)
-        .map(|c| c.arity)
-        .unwrap_or(0);
+    let class_arity = env.class_of(class_name, from).map(|c| c.arity).unwrap_or(0);
     if class_arity == 0 {
         let solved = env
             .class_var_solved_ty(sig, class_var, selector_ty, class_var_var, fresh)
@@ -2481,7 +2471,12 @@ pub(crate) fn method_dispatch_key(
 /// first-argument type (`infer_expr` / the lowerer's sandbox probe), so the two
 /// passes agree on which name a call means — the invariant the T4 review
 /// established for class dispatch.
-pub(crate) fn first_arg_solves_class_var(env: &TypeEnv, name: &str, selector_ty: &ValueTy) -> bool {
+pub(crate) fn first_arg_solves_class_var(
+    env: &TypeEnv,
+    from: ModuleId,
+    name: &str,
+    selector_ty: &ValueTy,
+) -> bool {
     fn value_has_var(ty: &ValueTy, var: TypeVarId) -> bool {
         match ty {
             ValueTy::Var(id) | ValueTy::TyConVar(id) => *id == var,
@@ -2492,10 +2487,10 @@ pub(crate) fn first_arg_solves_class_var(env: &TypeEnv, name: &str, selector_ty:
             _ => false,
         }
     }
-    let Some(class_name) = env.class_of_method(name) else {
+    let Some(class_name) = env.class_of_method(name, from) else {
         return false;
     };
-    let Some(info) = env.typeclasses.get(&class_name) else {
+    let Some(info) = env.class_of(&class_name, from) else {
         return false;
     };
     let class_var = info.var.clone();
@@ -3392,6 +3387,7 @@ pub(crate) fn is_declared_type_name(env: &TypeEnv, name: &str) -> bool {
 /// dictionary to fall back to, so the error must not be postponed.
 pub(crate) fn discharge_def_constraints(
     env: &TypeEnv,
+    from: ModuleId,
     decl_name: &str,
     sig: &crate::ast::TypeExpr,
     bindings: &HashMap<String, ValueTy>,
@@ -3411,7 +3407,7 @@ pub(crate) fn discharge_def_constraints(
         // An arity-0 class (`Ix i`) keys its instances by the FULL applied type
         // (`Pair Int Int`); a constructor class (`Monad m`) by the constructor
         // name (`Maybe`). Mirrors `method_dispatch_key`.
-        let arity = env.typeclasses.get(class).map(|c| c.arity).unwrap_or(0);
+        let arity = env.class_of(class, from).map(|c| c.arity).unwrap_or(0);
         let key = if arity == 0 {
             crate::types::ty::value_type_key(env, bound)
         } else {
@@ -3432,12 +3428,13 @@ pub(crate) fn discharge_def_constraints(
         // g x y = gcd x y` compiled where GHC reports `No instance for
         // Integral Double`. Candidate suppliers are therefore the classes that
         // ENTAIL `class`, i.e. `class` itself and its subclasses.
-        let suppliers: Vec<&str> = env
-            .typeclasses
-            .keys()
-            .map(|c| c.as_str())
-            .filter(|c| env.entails(c, class.as_str()))
+        let suppliers: Vec<String> = env
+            .class_entries_from(from)
+            .into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| env.entails(c, class.as_str(), from))
             .collect();
+        let suppliers: Vec<&str> = suppliers.iter().map(String::as_str).collect();
         // An instance is registered under ONE of two spellings, and both are
         // legitimate: a POLYMORPHIC head (`instance Num (Ratio a)`) registers
         // under the bare constructor (`Ratio`, covering every field type), while
@@ -3669,7 +3666,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
         // failure here is a real prelude defect, not a reason to skip.
         if let Err(e) = ctx
             .env
-            .check_instance_head(&class, &info.head, Span::new(0, 0))
+            .check_instance_head(&class, &info.head, ctx.module, Span::new(0, 0))
         {
             // A bad HEAD still means this instance has no usable body layout,
             // so skip it — but keep checking the others.
@@ -3705,12 +3702,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
         // → `Pair Int Int`, an application), a constructor class to the head
         // constructor name (`Functor Maybe` → `Maybe`, so that `f a` becomes
         // `App("Maybe", [a])` rather than the environment's placeholder shape).
-        let class_arity = ctx
-            .env
-            .typeclasses
-            .get(&class)
-            .map(|c| c.arity)
-            .unwrap_or(0);
+        let class_arity = ctx.class_of(&class).map(|c| c.arity).unwrap_or(0);
         let cv_subst = if class_arity == 0 {
             // The class variable is the instance TYPE, and a declared shape
             // carries PLACEHOLDERS (`instance Monoid List` → `Con("List",
@@ -3761,7 +3753,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // concrete constructor). Falls back to the instance's bound type for
             // a param count that does not match the signature.
             let (class_var, method_sig) = {
-                let class_info = ctx.env.typeclasses.get(&class);
+                let class_info = ctx.class_of(&class);
                 match class_info.and_then(|c| c.methods.iter().find(|(m, _)| m == mname)) {
                     Some((_, sig)) => (class_info.map(|c| c.var.clone()), Some(sig.clone())),
                     None => (class_info.map(|c| c.var.clone()), None),
@@ -4206,7 +4198,7 @@ pub fn infer_program_with_entry(
     // order inside the program does not matter, and it covers every consumer
     // of a type name at once because each of them resolves through this same
     // environment.
-    env.validate_type_names(&user_decls)?;
+    env.validate_type_names(&user_decls, main_module)?;
 
     // Reject recursive function definitions (v1's acyclic call contract): a
     // runtime dispatch chain must terminate, so the call stack is statically
@@ -4230,7 +4222,7 @@ pub fn infer_program_with_entry(
     // with no `instance Applicative T` is an error, exactly as in GHC 9.10.3
     // (`No instance for 'Applicative T' arising from the superclasses`). rill
     // used to synthesise them, which gave one pair two sources of truth.
-    env.require_user_superclass_instances(&user_decls)?;
+    env.require_user_superclass_instances(&user_decls, main_module)?;
 
     // ONE context for this module, built by the constructor that owns the
     // fresh-vs-accumulated split. The Prelude's schemes were typed above
@@ -4906,10 +4898,9 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
         let body_residual: Vec<Residual> = std::mem::replace(&mut ctx.residual, saved);
         for r in body_residual {
             if given_ids.contains(&r.var) {
-                let witnessed = ctx
-                    .given
-                    .iter()
-                    .any(|g| g.id == Some(r.var) && ctx.env.entails(&g.class, &r.class));
+                let witnessed = ctx.given.iter().any(|g| {
+                    g.id == Some(r.var) && ctx.env.entails(&g.class, &r.class, ctx.module)
+                });
                 if !witnessed && unsupplied.is_none() {
                     unsupplied = Some((r.class.clone(), r.span));
                 }
@@ -5531,7 +5522,7 @@ fn infer_decl_group_inner(
                 .collect();
             if let Some((class, _)) = constraints
                 .iter()
-                .find(|(c, _)| !declared.iter().any(|d| ctx.env.entails(d, c)))
+                .find(|(c, _)| !declared.iter().any(|d| ctx.env.entails(d, c, ctx.module)))
             {
                 let class = class.clone();
                 return Err(CompileError::Type {
@@ -6275,7 +6266,7 @@ fn decl_scheme(
                     own_vars.contains(&v)
                         && !sig_constraints(sig)
                             .iter()
-                            .any(|(c, _)| ctx.env.entails(c, &r.class))
+                            .any(|(c, _)| ctx.env.entails(c, &r.class, ctx.module))
                 })
                 .map(|r| r.class.clone());
             if let Some(class) = residual_demand {
@@ -6295,7 +6286,7 @@ fn decl_scheme(
             if let Some(class) = demanded {
                 let supplied = sig_constraints(sig)
                     .iter()
-                    .any(|(c, _)| ctx.env.entails(c, class));
+                    .any(|(c, _)| ctx.env.entails(c, class, ctx.module));
                 if !supplied {
                     return Err(CompileError::Type {
                         msg: format!(
@@ -7836,8 +7827,8 @@ fn infer_ref_expected(
     // selected by the expected result type. `g` (a lambda or match binding) and
     // user definitions shadow class methods.
     if !ctx.locals.contains_key(name) && !ctx.decls.contains_key(name) {
-        if let Some(class_name) = ctx.env.class_of_method(name) {
-            let class_info = ctx.env.typeclasses.get(&class_name).cloned().unwrap();
+        if let Some(class_name) = ctx.env.class_of_method(name, ctx.module) {
+            let class_info = ctx.class_of(&class_name).cloned().unwrap();
             let sig = class_info
                 .methods
                 .iter()
@@ -7955,6 +7946,7 @@ fn infer_ref_expected(
                 } else {
                     match method_dispatch_key(
                         &ctx.env,
+                        ctx.module,
                         &class_name,
                         &class_var,
                         sig,
@@ -8016,15 +8008,16 @@ fn infer_ref_expected(
                         ArgUnify::Exact,
                     );
                 }
-                let (_, params, body) = match ctx.env.resolve_method(name, ty_name.as_str()) {
-                    Some(r) => r,
-                    None => {
-                        return Err(CompileError::Type {
-                            msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
-                            span,
-                        });
-                    }
-                };
+                let (_, params, body) =
+                    match ctx.env.resolve_method(name, ty_name.as_str(), ctx.module) {
+                        Some(r) => r,
+                        None => {
+                            return Err(CompileError::Type {
+                                msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
+                                span,
+                            });
+                        }
+                    };
                 // The inline itself is the shared act (see
                 // `inline_instance_body`): it binds the instance head arguments
                 // from the expected container, takes the recursion guard,
@@ -8105,15 +8098,18 @@ fn infer_ref_expected(
                             ArgUnify::Exact,
                         );
                     }
-                    let (_, params, body) = match ctx.env.resolve_method(name, ty_name.as_str()) {
-                        Some(r) => r,
-                        None => {
-                            return Err(CompileError::Type {
-                                msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
-                                span,
-                            });
-                        }
-                    };
+                    let (_, params, body) =
+                        match ctx.env.resolve_method(name, ty_name.as_str(), ctx.module) {
+                            Some(r) => r,
+                            None => {
+                                return Err(CompileError::Type {
+                                    msg: format!(
+                                        "no instance of `{class_name}` for type `{ty_name}`"
+                                    ),
+                                    span,
+                                });
+                            }
+                        };
                     // The body is TYPED (not returned): that is what makes the
                     // dispatch legal and records the nested selections. Its own
                     // type is discarded because the method CONTRACT is the class
@@ -8330,12 +8326,12 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // methods (a user `eq`/`lt` is a plain function, not the builtin Eq/Ord
     // method), so this only fires when no decl/local of that name exists.
     if !ctx.locals.contains_key(name) && !ctx.decls.contains_key(name) {
-        if let Some(class_name) = ctx.env.class_of_method(name) {
+        if let Some(class_name) = ctx.env.class_of_method(name, ctx.module) {
             // A PRIMITIVE method is an ordinary curried value
             // (`(+) :: Num a => a -> a -> a`): a bare `(+)` or a partial
             // `(+) 1.0` is legal Haskell 2010 (§4.3.3). Only a method whose
             // instance needs a body to select still requires an argument.
-            let sig = ctx.env.typeclasses.get(&class_name).and_then(|c| {
+            let sig = ctx.class_of(&class_name).and_then(|c| {
                 c.methods
                     .iter()
                     .find(|(m, _)| m == name)
@@ -8343,9 +8339,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
             });
             if let Some(sig) = sig {
                 let class_var = ctx
-                    .env
-                    .typeclasses
-                    .get(&class_name)
+                    .class_of(&class_name)
                     .map(|c| c.var.clone())
                     .unwrap_or_default();
                 // A LIVE class variable with a recorded demand, not the old
@@ -8472,6 +8466,27 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // instantiation (`data Box a = Box { unBox :: a }` gives `unBox :: Box t -> t`).
     if let Some(selector) = field_selector_scheme(ctx, name) {
         return Ok(selector);
+    }
+    // A name TWO modules declare is not unknown — it is AMBIGUOUS, and GHC
+    // reports the collision at the use (Haskell 2010 §5.5.2), naming both
+    // entities. `class Show` in a module that imports the Prelude is exactly
+    // this case: the flat class table used to REPLACE the Prelude's entry, so
+    // the collision was invisible and `show` resolved. With declarations owned
+    // per module both exist, and "unknown identifier" would be the wrong
+    // diagnosis — the name is declared twice, not absent.
+    let declaring: Vec<&str> = ctx
+        .env
+        .declarations_of(name)
+        .map(|b| ctx.env.module_name(b.module))
+        .collect();
+    if declaring.len() > 1 {
+        return Err(CompileError::Type {
+            msg: format!(
+                "Ambiguous occurrence `{name}` (declared in {})",
+                declaring.join(" and ")
+            ),
+            span,
+        });
     }
     Err(CompileError::Type {
         msg: format!("unknown identifier `{name}`"),
@@ -8925,11 +8940,9 @@ fn infer_apply_expr(
         // the two, which would ask a 1-argument method for 2 — so a method's
         // call is split here: type the declared application, then apply its
         // result type to the rest.
-        if let Some(class_name) = ctx.env.class_of_method(&name) {
+        if let Some(class_name) = ctx.env.class_of_method(&name, ctx.module) {
             let arity = ctx
-                .env
-                .typeclasses
-                .get(&class_name)
+                .class_of(&class_name)
                 .and_then(|info| info.methods.iter().find(|(m, _)| m == &name))
                 .map(|(_, sig)| sig.arg_count());
             if let Some(arity) = arity {
@@ -9161,7 +9174,7 @@ fn infer_constrained_apply(
         .iter()
         .map(|(k, v)| (k.clone(), ctx.subst.resolve_value(v)))
         .collect();
-    discharge_def_constraints(&ctx.env, name, sig, &bindings, span)?;
+    discharge_def_constraints(&ctx.env, ctx.module, name, sig, &bindings, span)?;
     // A class variable the call site did NOT solve is a constraint of THIS use
     // site, carried as a residual for the same stages that answer a method
     // call's class variable (Haskell 2010 §4.3.4). Without this the demand was
@@ -9171,7 +9184,16 @@ fn infer_constrained_apply(
     //
     // A LITERAL's variable is exempt for the same reason stage 2 exempts one:
     // its conversion target is a kernel payload, not a dictionary.
-    let arity = |class: &str| ctx.env.typeclasses.get(class).map(|c| c.arity).unwrap_or(0);
+    // Borrowed AHEAD of the loop: `class_of` reads the environment, and the loop
+    // mutates `ctx.residual`, so a closure capturing `ctx` would hold a live
+    // borrow across the mutation.
+    let class_arities: std::collections::HashMap<String, usize> = ctx
+        .env
+        .class_entries_from(ctx.module)
+        .into_iter()
+        .map(|(n, c)| (n, c.arity))
+        .collect();
+    let arity = |class: &str| class_arities.get(class).copied().unwrap_or(0);
     for (class, var) in sig_constraints(sig) {
         let Some(bound) = vars.get(var) else {
             continue;
@@ -9179,7 +9201,7 @@ fn infer_constrained_apply(
         let ValueTy::Var(id) = ctx.subst.resolve_value(bound) else {
             continue;
         };
-        if ctx.env.class_of_method(name).is_some() && arity(class) > 0 {
+        if ctx.env.class_of_method(name, ctx.module).is_some() && arity(class) > 0 {
             // A constructor class's variable is an application HEAD
             // (`TyConVar`), not a `Var`; those never reach a residual.
             continue;
@@ -9216,7 +9238,7 @@ fn method_shadowed_by_decl(ctx: &mut Ctx, name: &str, args: &[Expr]) -> bool {
     if !constrained && !ctx.decls.contains_key(name) {
         return false;
     }
-    if constrained && ctx.env.class_of_method(name).is_some() {
+    if constrained && ctx.env.class_of_method(name, ctx.module).is_some() {
         if let Some(first) = args.first() {
             return !probe_first_arg_solves_class_var(ctx, name, first);
         }
@@ -9247,7 +9269,7 @@ fn probe_first_arg_solves_class_var(ctx: &mut Ctx, name: &str, first: &Expr) -> 
     match probed {
         Some(ty) => {
             given_routes_to_method(ctx, name, &ty)
-                || first_arg_solves_class_var(&ctx.env, name, &ty)
+                || first_arg_solves_class_var(&ctx.env, ctx.module, name, &ty)
         }
         None => false,
     }
@@ -9513,13 +9535,14 @@ fn infer_apply_impl(
     // The declared arity is the callee's when it has one; a callee whose arity
     // is not knowable here keeps every argument (the surplus pass below then
     // sees an exhausted parameter list and applies the rest to the result).
-    let arity = ctx.env.class_of_method(name).and_then(|class_name| {
-        ctx.env
-            .typeclasses
-            .get(&class_name)
-            .and_then(|info| info.methods.iter().find(|(m, _)| m == name))
-            .map(|(_, sig)| sig.arg_count())
-    });
+    let arity = ctx
+        .env
+        .class_of_method(name, ctx.module)
+        .and_then(|class_name| {
+            ctx.class_of(&class_name)
+                .and_then(|info| info.methods.iter().find(|(m, _)| m == name))
+                .map(|(_, sig)| sig.arg_count())
+        });
     let split = arity.filter(|a| *a > 0 && args.len() > *a);
     let (call_args, surplus): (&[Expr], &[Expr]) = match split {
         Some(a) => args.split_at(a),
@@ -10291,8 +10314,17 @@ fn infer_apply_impl_inner(
     //   - constructor classes (`Functor f`, arity ≥ 1): the class-var-applied
     //     argument selects the instance by constructor via `match_ctor_pattern`.
     if !method_shadowed_by_decl(ctx, name, args) {
-        if let Some(class_name) = ctx.env.class_of_method(name) {
-            let class_info = ctx.env.typeclasses.get(&class_name).cloned().unwrap();
+        if let Some(class_name) = ctx.env.class_of_method(name, ctx.module) {
+            // The class may be declared in a module this program does not
+            // import (a user `class Show` colliding with the Prelude's): the
+            // method is a declared name, so read its class at its OWNER rather
+            // than through this module's scope, which folds the collision to
+            // `None`.
+            let class_info = ctx
+                .env
+                .class_owner_of(&class_name)
+                .map(|(info, _)| info.clone())
+                .expect("`class_of_method` names a declared class");
             let class_var = class_info.var.clone();
             let sig = class_info
                 .methods
@@ -10335,9 +10367,7 @@ fn infer_apply_impl_inner(
             // precisely the `f :: a -> a -> Bool` case.
             {
                 let arity = ctx
-                    .env
-                    .typeclasses
-                    .get(class_name.as_str())
+                    .class_of(class_name.as_str())
                     .map(|c| c.arity)
                     .unwrap_or(0);
                 let selector = if arity == 0 {
@@ -10515,6 +10545,7 @@ fn infer_apply_impl_inner(
                 }
                 let Some((ty_name, cv_subst)) = method_dispatch_key(
                     &ctx.env,
+                    ctx.module,
                     &class_name,
                     &class_var,
                     sig,
@@ -10602,9 +10633,13 @@ fn infer_apply_impl_inner(
                         ArgUnify::Exact,
                     );
                 }
-                let (_, params, body) = match ctx.env.resolve_method(name, ty_name.as_str()) {
+                let (_, params, body) = match ctx.env.resolve_method(
+                    name,
+                    ty_name.as_str(),
+                    ctx.module,
+                ) {
                     Some(r) => r,
-                    None => match ctx.env.class_default(&class_name, name) {
+                    None => match ctx.env.class_default(&class_name, name, ctx.module) {
                         Some((params, body)) => (class_name.clone(), params, body),
                         None => {
                             return Err(CompileError::Type {
@@ -10805,6 +10840,7 @@ fn infer_apply_impl_inner(
                         let vty = ctx.subst.resolve_value(&vty);
                         Ok(method_dispatch_key(
                             &ctx.env,
+                            ctx.module,
                             &class_name,
                             &class_var,
                             sig,
@@ -11043,9 +11079,13 @@ fn infer_apply_impl_inner(
                     }
                     return Ok(at);
                 }
-                let (_, params, body) = match ctx.env.resolve_method(name, ty_name.as_str()) {
+                let (_, params, body) = match ctx.env.resolve_method(
+                    name,
+                    ty_name.as_str(),
+                    ctx.module,
+                ) {
                     Some(r) => r,
-                    None => match ctx.env.class_default(&class_name, name) {
+                    None => match ctx.env.class_default(&class_name, name, ctx.module) {
                         Some((params, body)) => (class_name.clone(), params, body),
                         None => {
                             return Err(CompileError::Type {
@@ -11075,8 +11115,10 @@ fn infer_apply_impl_inner(
                             Expr::Ref(n, _) => n.as_str(),
                             _ => unreachable!("nullary arg must be a Ref"),
                         };
-                        let (_, _, nbody) =
-                            ctx.env.resolve_method(arg_name, ty_name.as_str()).unwrap();
+                        let (_, _, nbody) = ctx
+                            .env
+                            .resolve_method(arg_name, ty_name.as_str(), ctx.module)
+                            .unwrap();
                         let expected = param_tys.get(i).cloned().unwrap_or(ValueTy::Double);
                         infer_method_value_vty_expected(ctx, &nbody, "argument", Some(expected))?
                     };
@@ -11190,7 +11232,7 @@ fn infer_apply_impl_inner(
             // projection / match), derive the container arg's expected type
             // from it: the instance head's args (`m`) from the expected's
             // leading args, the remaining class-var slots freshened.
-            let class_info_for_container = ctx.env.typeclasses.get(&class_name).cloned();
+            let class_info_for_container = ctx.class_of(&class_name).cloned();
             let container_expected: Option<ValueTy> = match &expected {
                 Some(ValueTy::Con(c, args)) => {
                     let inst = ctx
@@ -11289,9 +11331,9 @@ fn infer_apply_impl_inner(
                     });
                 }
             };
-            let (_, params, body) = match ctx.env.resolve_method(name, ctor.as_str()) {
+            let (_, params, body) = match ctx.env.resolve_method(name, ctor.as_str(), ctx.module) {
                 Some(r) => r,
-                None => match ctx.env.class_default(&class_name, name) {
+                None => match ctx.env.class_default(&class_name, name, ctx.module) {
                     Some((params, body)) => (class_name.clone(), params, body),
                     None => {
                         return Err(CompileError::Type {
@@ -11540,7 +11582,7 @@ fn infer_apply_impl_inner(
     if !ctx.locals.contains_key(name) {
         if let Some(sig) = ctx.env.constrained_sigs.get(name).cloned() {
             let routes_to_method = args.first().is_some_and(|first| {
-                ctx.env.class_of_method(name).is_some()
+                ctx.env.class_of_method(name, ctx.module).is_some()
                     && probe_first_arg_solves_class_var(ctx, name, first)
             });
             if !routes_to_method {

@@ -16,6 +16,14 @@ use rill_lang::ffi::ForeignRegistry;
 use rill_lang::lexer::tokenize;
 use rill_lang::mode::Mode;
 use rill_lang::parser::parse;
+use rill_lang::types::ty::ModuleId;
+
+/// The widest reading scope `with_builtins` builds.
+fn top_scope(env: &TypeEnv) -> ModuleId {
+    env.module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the registry has a top prelude module")
+}
 use rill_lang::render::render;
 use rill_lang::types::ffi::ffi_sig_from_typeexpr;
 use rill_lang::types::ty::{TypeEnv, ValueTy};
@@ -234,6 +242,7 @@ fn bare_brackets_in_a_type_position_is_a_kind_error_not_a_parse_error() {
     env.check_instance_head(
         "Functor",
         &TypeExpr::TName("List".into()),
+        top_scope(&env),
         rill_lang::error::Span::new(0, 0),
     )
     .expect("`instance Functor []` must kind-check at kind `* -> *`");
@@ -491,8 +500,13 @@ fn nominal_spellings_behave_exactly_as_before() {
     // The bare-constructor instance head the prelude uses still kind-checks.
     let bare_list = TypeExpr::TName("List".into());
     let env = TypeEnv::with_builtins();
-    env.check_instance_head("Monoid", &bare_list, rill_lang::error::Span::new(0, 0))
-        .expect("`instance Monoid List` must still kind-check");
+    env.check_instance_head(
+        "Monoid",
+        &bare_list,
+        top_scope(&env),
+        rill_lang::error::Span::new(0, 0),
+    )
+    .expect("`instance Monoid List` must still kind-check");
     // `[]` parses to exactly that same constructor, so it kind-checks
     // identically — the reason `instance Monoid []` needs no second check.
     assert_eq!(

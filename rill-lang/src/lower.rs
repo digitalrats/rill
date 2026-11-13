@@ -818,6 +818,31 @@ fn is_local_function(d: &Decl) -> bool {
 }
 
 impl<'a> Lowerer<'a> {
+    /// The declared CLASS of `name`, as visible from this module.
+    fn class_of(&self, name: &str) -> Option<&'a crate::types::ty::TypeclassInfo> {
+        self.env.class_of(name, self.module)
+    }
+
+    /// The declaration of class `name` at its OWNER.
+    ///
+    /// [`Self::class_of`] answers "what does this name mean HERE", which is a
+    /// resolution and can be `Ambiguous` (a user `class Show` alongside the
+    /// prelude's). Once a caller already holds the class NAME — for instance
+    /// from [`TypeEnv::class_of_method`], which scans declarations — the
+    /// remaining question is that declaration's own contents, and the owner is
+    /// the only module that can answer it.
+    fn class_info_of(&self, name: &str) -> crate::types::ty::TypeclassInfo {
+        self.env
+            .class_owner_of(name)
+            .and_then(|(info, _)| Some(info.clone()))
+            .unwrap_or_else(|| {
+                // `class_of_method` names a class it found in the registry, so
+                // this cannot miss; a miss means the registry and the method
+                // scan disagree, which is a compiler bug and not a program error.
+                panic!("class `{name}` is declared somewhere but has no owner")
+            })
+    }
+
     /// The declared DATA shape of `name`, as visible from this module.
     fn data_of(&self, name: &str) -> Option<&'a crate::types::ty::DataInfo> {
         self.env.data_of(name, self.module)
@@ -2743,7 +2768,7 @@ impl<'a> Lowerer<'a> {
                 if call_args.len() == 1
                     && !self.decls.contains_key(&name)
                     && !self.env.is_newtype(&name)
-                    && !self.data_of(&name).is_some()
+                    && self.data_of(&name).is_none()
                     && !self.env.field_is_ambiguous(&name, self.module)
                 {
                     if let Some((_rec, idx, fty)) = self.env.record_of_field(&name, self.module) {
@@ -2788,10 +2813,8 @@ impl<'a> Lowerer<'a> {
                 // chain is flattened above (a method with arity > 1 NEEDS that,
                 // or `bind mx f` would look like a partial application), so the
                 // surplus is split back off HERE, once, for every method arm.
-                let method_arity = self.env.class_of_method(&name).and_then(|c| {
-                    self.env
-                        .typeclasses
-                        .get(&c)
+                let method_arity = self.env.class_of_method(&name, self.module).and_then(|c| {
+                    self.class_of(&c)
                         .and_then(|info| info.methods.iter().find(|(m, _)| m == &name))
                         .map(|(_, sig)| sig.sig_arg_count())
                 });
@@ -3574,7 +3597,7 @@ impl<'a> Lowerer<'a> {
                     } else if name == "fold"
                         && call_args.len() == 3
                         && matches!(&call_args[0],
-                            Expr::Ref(n, _) if self.env.class_of_method(n).is_some())
+                            Expr::Ref(n, _) if self.env.class_of_method(n, self.module).is_some())
                     {
                         // Out of line: this arm lives inside the deeply
                         // recursive `lower_value` dispatch, whose stack frame
@@ -3873,8 +3896,12 @@ impl<'a> Lowerer<'a> {
                 // (`Monoid mappend`, `Show show`), and constructor classes
                 // (`Functor f`, by the class-var-applied argument).
                 if !self.method_shadowed_by_decl(name, call_args) {
-                    if let Some(class_name) = self.env.class_of_method(name) {
-                        let class_info = self.env.typeclasses.get(&class_name).cloned().unwrap();
+                    if let Some(class_name) = self.env.class_of_method(name, self.module) {
+                        // The class may be declared in a module this program
+                        // does not import (a prelude class named by a user
+                        // declaration): read it from its OWNER rather than
+                        // unwrapping a scope-limited lookup.
+                        let class_info = self.class_info_of(&class_name);
                         let class_var = class_info.var.clone();
                         let sig = class_info
                             .methods
@@ -3931,6 +3958,7 @@ impl<'a> Lowerer<'a> {
                             let Some((ty_name, cv_subst)) =
                                 crate::types::infer::method_dispatch_key(
                                     self.env,
+                                    self.module,
                                     &class_name,
                                     &class_var,
                                     sig,
@@ -4198,6 +4226,7 @@ impl<'a> Lowerer<'a> {
                                     self.next_tyvar += 1;
                                     crate::types::infer::method_dispatch_key(
                                         self.env,
+                                        self.module,
                                         &class_name,
                                         &class_var,
                                         sig,
@@ -5844,7 +5873,10 @@ impl<'a> Lowerer<'a> {
     /// selector argument's concrete type.
     fn is_bare_nullary_method_ref(&self, e: &Expr, class_name: &str) -> bool {
         match e {
-            Expr::Ref(name, _) => self.env.is_nullary_method(class_name, name.as_str()),
+            Expr::Ref(name, _) => {
+                self.env
+                    .is_nullary_method(class_name, name.as_str(), self.module)
+            }
             _ => false,
         }
     }
@@ -6047,8 +6079,8 @@ impl<'a> Lowerer<'a> {
         };
         // Only a NAMED callee can be a class method.
         let callee = callee.as_ref().callee_ref_name()?;
-        let class_name = self.env.class_of_method(callee)?;
-        let class_info = self.env.typeclasses.get(&class_name)?;
+        let class_name = self.env.class_of_method(callee, self.module)?;
+        let class_info = self.class_of(&class_name)?;
         if class_info.arity == 0 {
             return None;
         }
@@ -6128,10 +6160,11 @@ impl<'a> Lowerer<'a> {
         // call. The first argument is probed in a sandbox (the instructions are
         // discarded), and the routing predicate is the SAME one inference uses
         // (`first_arg_solves_class_var`), so the passes cannot disagree.
-        if env.class_of_method(name).is_some() {
+        if env.class_of_method(name, self.module).is_some() {
             if let Some(first) = call_args.first() {
                 if let Some(ty) = self.peek_value_ty(first) {
-                    if crate::types::infer::first_arg_solves_class_var(env, name, &ty) {
+                    if crate::types::infer::first_arg_solves_class_var(env, self.module, name, &ty)
+                    {
                         return None;
                     }
                 }
@@ -6161,10 +6194,15 @@ impl<'a> Lowerer<'a> {
         if !constrained && !self.decls.contains_key(name) {
             return false;
         }
-        if constrained && self.env.class_of_method(name).is_some() {
+        if constrained && self.env.class_of_method(name, self.module).is_some() {
             if let Some(first) = args.first() {
                 if let Some(ty) = self.peek_value_ty(first) {
-                    return !crate::types::infer::first_arg_solves_class_var(self.env, name, &ty);
+                    return !crate::types::infer::first_arg_solves_class_var(
+                        self.env,
+                        self.module,
+                        name,
+                        &ty,
+                    );
                 }
             }
         }
@@ -6425,6 +6463,7 @@ impl<'a> Lowerer<'a> {
         }
         crate::types::infer::discharge_def_constraints(
             env,
+            self.module,
             name,
             decl.sig()
                 .expect("a constrained definition carries a signature"),
@@ -6618,10 +6657,11 @@ impl<'a> Lowerer<'a> {
         // none in the prelude): when the first argument's static type selects a
         // method instance, DECLINE the definition so the method path handles the
         // call.
-        if env.class_of_method(name).is_some() {
+        if env.class_of_method(name, self.module).is_some() {
             if let Some(first) = call_args.first() {
                 if let Some(ty) = self.peek_value_ty(first) {
-                    if crate::types::infer::first_arg_solves_class_var(env, name, &ty) {
+                    if crate::types::infer::first_arg_solves_class_var(env, self.module, name, &ty)
+                    {
                         return None;
                     }
                 }
@@ -6763,7 +6803,7 @@ impl<'a> Lowerer<'a> {
         // itself is not.
         let (params, _) = crate::types::ty::split_curried_params(param_tys.len(), &[], body);
         let param_names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
-        body_carries_class_demand(self.env, body, &param_names)
+        body_carries_class_demand(self.env, self.module, body, &param_names)
     }
 
     /// A fresh unification variable for signature-type conversion at a
@@ -6921,8 +6961,8 @@ impl<'a> Lowerer<'a> {
             && !captured
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
-            if let Some(class_name) = self.env.class_of_method(name) {
-                let class_info = self.env.typeclasses.get(&class_name).cloned().unwrap();
+            if let Some(class_name) = self.env.class_of_method(name, self.module) {
+                let class_info = self.class_of(&class_name).cloned().unwrap();
                 let class_var = class_info.var.clone();
                 let sig = class_info
                     .methods
@@ -6971,6 +7011,7 @@ impl<'a> Lowerer<'a> {
                     self.next_tyvar += 1;
                     let Some((ty_name, cv_subst)) = crate::types::infer::method_dispatch_key(
                         self.env,
+                        self.module,
                         &class_name,
                         &class_var,
                         sig,
@@ -7133,9 +7174,9 @@ impl<'a> Lowerer<'a> {
         name: &str,
         ty_name: &str,
     ) -> Option<(Vec<String>, Expr)> {
-        let (params, body) = match self.env.resolve_method(name, ty_name) {
+        let (params, body) = match self.env.resolve_method(name, ty_name, self.module) {
             Some((_, params, body)) => (params, body),
-            None => self.env.class_default(class_name, name)?,
+            None => self.env.class_default(class_name, name, self.module)?,
         };
         // (kernel-backed methods never reach here; see the `method_kernel`
         // guard at the call sites)
@@ -7229,9 +7270,7 @@ impl<'a> Lowerer<'a> {
         let param_tys = crate::types::infer::signature_param_tys_conv(
             self.env,
             &self
-                .env
-                .typeclasses
-                .get(class_name)
+                .class_of(class_name)
                 .map(|c| c.var.clone())
                 .unwrap_or_default(),
             &cv_subst,
@@ -7360,9 +7399,7 @@ impl<'a> Lowerer<'a> {
             return false;
         }
         let arity = self
-            .env
-            .typeclasses
-            .get(class_name)
+            .class_of(class_name)
             .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
             .map(|(_, s)| s.sig_arg_count())
             .unwrap_or(n_args);
@@ -7398,9 +7435,7 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let arity = self
-            .env
-            .typeclasses
-            .get(class_name)
+            .class_of(class_name)
             .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
             .map(|(_, s)| s.sig_arg_count())
             .unwrap_or(arg_regs.len());
@@ -7430,15 +7465,9 @@ impl<'a> Lowerer<'a> {
             callee = out;
             result = out;
         }
-        let cv = self
-            .env
-            .typeclasses
-            .get(class_name)
-            .map(|c| c.var.clone())?;
+        let cv = self.class_of(class_name).map(|c| c.var.clone())?;
         let sig = self
-            .env
-            .typeclasses
-            .get(class_name)
+            .class_of(class_name)
             .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
             .map(|(_, s)| s.clone())?;
         let vty = crate::types::infer::signature_param_and_result_tys_conv(
@@ -7488,7 +7517,7 @@ impl<'a> Lowerer<'a> {
         method: &str,
     ) -> Result<u32, String> {
         let Some((body_params, body)) =
-            crate::dicts::body_of(self.env, &plan.class, &plan.ty_key, method)
+            crate::dicts::body_of(self.env, self.module, &plan.class, &plan.ty_key, method)
         else {
             return Err(format!(
                 "no body and no class default for method `{method}`"
@@ -7505,9 +7534,7 @@ impl<'a> Lowerer<'a> {
         // λ-nest is peeled into the slot's parameters first, up to the method's
         // declared arity.
         let arity = self
-            .env
-            .typeclasses
-            .get(&plan.class)
+            .class_of(&plan.class)
             .and_then(|c| c.methods.iter().find(|(m, _)| m == method))
             .map(|(_, s)| s.sig_arg_count())
             .unwrap_or(body_params.len());
@@ -7523,9 +7550,7 @@ impl<'a> Lowerer<'a> {
         // (absent) call site.
         let (names, body) = self.fresh_method_params(&body_params, &body);
         let sig = self
-            .env
-            .typeclasses
-            .get(&plan.class)
+            .class_of(&plan.class)
             .and_then(|c| c.methods.iter().find(|(m, _)| m == method))
             .map(|(_, s)| s.clone());
         // Which substitution the method's own signature is typed under mirrors
@@ -9056,7 +9081,7 @@ impl<'a> Lowerer<'a> {
             || self.env.is_newtype(name)
             || self.env.newtype_of_ctor(name).is_some()
             || self.sum_ctor(name).is_some()
-            || self.env.class_of_method(name).is_some()
+            || self.env.class_of_method(name, self.module).is_some()
             || self.env.is_signature(name)
             // A class-constrained definition (`listArray`, `newArray`, …) is
             // specialized per CALL SITE at lowering, exactly like an inlined
@@ -9995,8 +10020,8 @@ impl<'a> Lowerer<'a> {
                 // A typeclass method call whose result constructor is statically
                 // known: resolve the instance via the class-var-applied argument
                 // (constructor classes) and inline the body.
-                if let Some(class_name) = self.env.class_of_method(name) {
-                    let class_info = self.env.typeclasses.get(&class_name).cloned().unwrap();
+                if let Some(class_name) = self.env.class_of_method(name, self.module) {
+                    let class_info = self.class_of(&class_name).cloned().unwrap();
                     let sig = class_info
                         .methods
                         .iter()
@@ -10013,7 +10038,8 @@ impl<'a> Lowerer<'a> {
                             let container_ctor =
                                 self.static_scrutinee_ctor_impl(args.get(container_idx)?, visited)?;
                             let ty_name = self.instance_type_of_ctor(&container_ctor)?;
-                            if let Some((_, params, body)) = self.env.resolve_method(name, &ty_name)
+                            if let Some((_, params, body)) =
+                                self.env.resolve_method(name, &ty_name, self.module)
                             {
                                 // β-substitute the call args into the body and
                                 // resolve the result's constructor.
@@ -11662,9 +11688,14 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
 /// to one is what makes an argument's type a call-site fact. A name that is not
 /// a parameter is typed by the program's own declarations, so the mention is
 /// self-solving.
-fn body_carries_class_demand(env: &TypeEnv, e: &Expr, params: &HashSet<String>) -> bool {
+fn body_carries_class_demand(
+    env: &TypeEnv,
+    module: crate::types::ty::ModuleId,
+    e: &Expr,
+    params: &HashSet<String>,
+) -> bool {
     if let Some((name, args)) = application_spine(e) {
-        if env.class_of_method(name).is_some() {
+        if env.class_of_method(name, module).is_some() {
             return true;
         }
         if env.constrained_sigs.contains_key(name) && mention_needs_a_site(env, name, &args, params)
@@ -11675,7 +11706,7 @@ fn body_carries_class_demand(env: &TypeEnv, e: &Expr, params: &HashSet<String>) 
         // its arguments (`listArray (Pair { … }) (map (\x -> x + 1.0) xs)`).
         return args
             .iter()
-            .any(|a| body_carries_class_demand(env, a, params));
+            .any(|a| body_carries_class_demand(env, module, a, params));
     }
     let mut kids: Vec<&Expr> = Vec::new();
     // Every child expression whose subtree can hold a demand.
@@ -11735,7 +11766,7 @@ fn body_carries_class_demand(env: &TypeEnv, e: &Expr, params: &HashSet<String>) 
         _ => {}
     }
     kids.into_iter()
-        .any(|k| body_carries_class_demand(env, k, params))
+        .any(|k| body_carries_class_demand(env, module, k, params))
 }
 
 /// A curried application flattened to its CALLEE NAME and all applied arguments
@@ -12229,7 +12260,7 @@ fn lower_module(
         .iter()
         .map(|((_, c), ty)| (c.clone(), ty.clone()))
         .collect();
-    let dict_plan = crate::dicts::plan(&tp.type_env, &mentioned)?;
+    let dict_plan = crate::dicts::plan(&tp.type_env, tp.module, &mentioned)?;
     let (dicts, dict_gaps) = lw.build_dict_descriptors(&dict_plan);
     lw.pending_dicts = dicts.clone();
 
@@ -12660,7 +12691,11 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
-            module: 0,
+            // The REAL program module: every name query lowering makes starts at
+            // the module the declarations came from, and module `0` does not
+            // exist — resolution walked an empty chain and the lookups recursed
+            // without progress.
+            module: typed.module,
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,

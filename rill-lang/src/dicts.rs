@@ -35,7 +35,7 @@ use crate::arena::KernelId;
 use crate::error::{CompileError, Span};
 use crate::ir::DictGap;
 use crate::kernels;
-use crate::types::ty::{InstanceInfo, TypeEnv, ValueTy};
+use crate::types::ty::{InstanceInfo, ModuleId, TypeEnv, ValueTy};
 
 /// How one method slot of a planned dictionary is provided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +107,12 @@ pub(crate) struct Plan {
 /// When neither exists, the pair has no registry identity at all — an abstract
 /// given-constraint witness (`C g`) or a type no instance declares. `None` then,
 /// so the caller reports a gap instead of inventing a key.
-pub(crate) fn instance_key(env: &TypeEnv, class: &str, ty: &ValueTy) -> Option<String> {
+pub(crate) fn instance_key(
+    env: &TypeEnv,
+    from: ModuleId,
+    class: &str,
+    ty: &ValueTy,
+) -> Option<String> {
     let by_ty = env.instances.get(class);
     let registered = |key: &str| by_ty.map(|m| m.contains_key(key)).unwrap_or(false);
     let full = crate::types::ty::value_type_key(env, ty);
@@ -131,7 +136,11 @@ pub(crate) fn instance_key(env: &TypeEnv, class: &str, ty: &ValueTy) -> Option<S
 /// recorded: `(class, concrete type)` for a call site, or `(class,
 /// ValueTy::Dict(g))` under a given constraint. Many call sites, one dictionary
 /// — duplicate pairs collapse to a single descriptor.
-pub(crate) fn plan(env: &TypeEnv, mentioned: &[(String, ValueTy)]) -> Result<Plan, CompileError> {
+pub(crate) fn plan(
+    env: &TypeEnv,
+    from: ModuleId,
+    mentioned: &[(String, ValueTy)],
+) -> Result<Plan, CompileError> {
     // A deterministic starting order: the evidence arrives from a hash map, so
     // its iteration order cannot decide the IR's dictionary layout.
     let mut seeds: Vec<(String, ValueTy)> = mentioned.to_vec();
@@ -147,6 +156,7 @@ pub(crate) fn plan(env: &TypeEnv, mentioned: &[(String, ValueTy)]) -> Result<Pla
     for (class, ty) in &seeds {
         visit(
             env,
+            from,
             class,
             ty,
             &mut order,
@@ -161,7 +171,7 @@ pub(crate) fn plan(env: &TypeEnv, mentioned: &[(String, ValueTy)]) -> Result<Pla
     // dangling superclass ref.
     let mut index: HashMap<(String, String), usize> = HashMap::new();
     for (class, ty) in &order {
-        let Some(ty_key) = instance_key(env, class, ty) else {
+        let Some(ty_key) = instance_key(env, from, class, ty) else {
             continue;
         };
         let Some(info) = env
@@ -172,10 +182,10 @@ pub(crate) fn plan(env: &TypeEnv, mentioned: &[(String, ValueTy)]) -> Result<Pla
         else {
             continue;
         };
-        let Some(class_info) = env.typeclasses.get(class.as_str()) else {
+        let Some(class_info) = env.class_of(class, from) else {
             continue;
         };
-        if let Some(reason) = unbuildable_reason(env, class, &ty_key, &info) {
+        if let Some(reason) = unbuildable_reason(env, from, class, &ty_key, &info) {
             plan.gaps.push(DictGap {
                 class: class.clone(),
                 ty_key: Some(ty_key),
@@ -188,7 +198,7 @@ pub(crate) fn plan(env: &TypeEnv, mentioned: &[(String, ValueTy)]) -> Result<Pla
         let mut supers = Vec::with_capacity(class_info.superclasses.len());
         let mut missing_super = None;
         for (sup, _var) in &class_info.superclasses {
-            match instance_key(env, sup, ty) {
+            match instance_key(env, from, sup, ty) {
                 Some(sup_key) if index.contains_key(&(sup.clone(), sup_key.clone())) => {
                     supers.push((sup.clone(), sup_key));
                 }
@@ -240,6 +250,7 @@ pub(crate) fn plan(env: &TypeEnv, mentioned: &[(String, ValueTy)]) -> Result<Pla
 /// would leave a dictionary without its superclass.
 fn visit(
     env: &TypeEnv,
+    from: ModuleId,
     class: &str,
     ty: &ValueTy,
     order: &mut Vec<(String, ValueTy)>,
@@ -261,7 +272,7 @@ fn visit(
             span: Span::new(0, 0),
         });
     }
-    let key = instance_key(env, class, ty);
+    let key = instance_key(env, from, class, ty);
     if let Some(key) = &key {
         if !seen.insert((class.to_string(), key.clone())) {
             return Ok(());
@@ -295,18 +306,17 @@ fn visit(
     };
     // A pair that cannot be built is still ORDERED, so its dependents are
     // rejected with a reason instead of silently getting an incomplete table.
-    let unbuildable = unbuildable_reason(env, class, &ty_key, &info);
+    let unbuildable = unbuildable_reason(env, from, class, &ty_key, &info);
     visiting.push(class.to_string());
     if unbuildable.is_none() {
         for (sup, _var) in env
-            .typeclasses
-            .get(class)
+            .class_of(class, from)
             .map(|c| c.superclasses.clone())
             .unwrap_or_default()
         {
             // A superclass constraint shares the class variable, so it
             // describes the SAME type as the subclass dictionary.
-            visit(env, &sup, ty, order, seen, visiting, gaps)?;
+            visit(env, from, &sup, ty, order, seen, visiting, gaps)?;
         }
     }
     visiting.pop();
@@ -322,6 +332,7 @@ fn visit(
 /// verbatim [`DictGap::reason`] so the report never claims more than is true.
 fn unbuildable_reason(
     env: &TypeEnv,
+    from: ModuleId,
     class: &str,
     ty_key: &str,
     info: &InstanceInfo,
@@ -341,14 +352,13 @@ fn unbuildable_reason(
         ));
     }
     let missing: Vec<String> = env
-        .typeclasses
-        .get(class)
+        .class_of(class, from)
         .map(|c| {
             c.methods
                 .iter()
                 .filter(|(method, _)| {
                     slot_kind(class, method, info) == SlotKind::Body
-                        && body_of(env, class, ty_key, method).is_none()
+                        && body_of(env, from, class, ty_key, method).is_none()
                 })
                 .map(|(method, _)| method.clone())
                 .collect()
@@ -384,6 +394,7 @@ fn slot_kind(class: &str, method: &str, info: &InstanceInfo) -> SlotKind {
 /// `instantiate_method` applies).
 pub(crate) fn body_of(
     env: &TypeEnv,
+    from: ModuleId,
     class: &str,
     ty_key: &str,
     method: &str,
@@ -397,7 +408,6 @@ pub(crate) fn body_of(
     {
         return Some(found);
     }
-    env.typeclasses
-        .get(class)
+    env.class_of(class, from)
         .and_then(|c| c.defaults.get(method).cloned())
 }

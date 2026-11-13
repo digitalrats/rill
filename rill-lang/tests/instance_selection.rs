@@ -151,7 +151,14 @@ fn the_matrix_has_the_rows_the_plan_names() {
     );
 }
 
-use rill_lang::types::ty::{Selected, TypeEnv, ValueTy};
+use rill_lang::types::ty::{ModuleId, Selected, TypeEnv, ValueTy};
+
+/// The widest reading scope `with_builtins` builds.
+fn top_scope(env: &TypeEnv) -> ModuleId {
+    env.module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the registry has a top prelude module")
+}
 
 /// Select for `fromInteger :: Integer -> a` given what is known about `a`.
 fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
@@ -163,7 +170,7 @@ fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
         .find(|(_, m)| m.name == "prelude")
         .map(|(id, _)| *id)
         .expect("the prelude module exists");
-    let info = env.typeclasses.get("Num").expect("Num exists");
+    let info = env.class_of("Num", top_scope(&env)).expect("Num exists");
     let sig = info
         .methods
         .iter()
@@ -218,7 +225,7 @@ fn a_class_with_several_instances_selects_by_argument() {
     // tested instances; `Eq` holds only its polymorphic `Ratio` head until a
     // derived instance is materialised.
     let env = TypeEnv::with_builtins();
-    let info = env.typeclasses.get("Num").expect("Num exists");
+    let info = env.class_of("Num", top_scope(&env)).expect("Num exists");
     let sig = info
         .methods
         .iter()
