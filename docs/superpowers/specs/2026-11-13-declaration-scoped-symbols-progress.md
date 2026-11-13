@@ -179,11 +179,37 @@ module itself (that self-import was the measured defect of the first attempt).
 
 | what | why it is not mechanical |
 |---|---|
-| `prelude_decls` | a FILTERED DUPLICATE of the prelude module's bodies (only `Eval`/`TypeAlias`/`Newtype`, without `main`). It exists because the prelude's bodies were not reachable per module when it was added; `ModuleInfo.bodies` now holds them. |
-| `foreign_sigs` | `Decl::Foreign`, keyed by name with no module. Written from a frame that HAS the module. |
-| `constrained_sigs` | `Decl::Eval` + signature. The comment at its write site already says it is kept only because «`TypeEnv` does not hold the program's `Decl`s» — which is no longer true. |
-| `program.decls` as a MERGED list | Inference and lowering still read one list that is Prelude-then-user. A module's bodies belong in `ModuleInfo.bodies`; `Main`'s too. An attempt to remove the merge reached 1557/110 and was reverted, but it produced the measurements above. |
+| `foreign_sigs` | `Decl::Foreign`, keyed by name with no module. Written from a frame that HAS the module — the same shape `constrained_sigs` had before it went. |
 | `buffer_ctors` | recorded as **OD-117**: a parallel flag set, with a separate arithmetic path, that duplicates what the instance mechanism already answers. Not this branch's work. |
+
+### Deleted in the second pass — `08bdd01`, `a38488e`
+
+- **`prelude_decls`** — a filtered duplicate of the Prelude module's bodies.
+  Replaced by `compiler_module_bodies()`, which walks the DECLARED dependency
+  graph (`Compiler` → `primitives` → `prelude` → …) and returns the value
+  definitions of each module in that order.
+- **`constrained_sigs`** — a name-keyed copy of signatures that the DECLARATION
+  already carries (`Decl::Eval { sig }`). Replaced by `constrained_sig(name,
+  from)` / `is_constrained(name, from)`, which resolve through the import chain.
+  Its own doc comment said it existed because «`TypeEnv` does not hold the
+  program's `Decl`s» — after `ModuleInfo::bodies` that was no longer true.
+- **the merged `program.decls`** — one vector holding several modules'
+  declarations. Replaced by `visible_bodies(from)` (what the module can see) and
+  `own_bodies(module)` (what it declares). Lowering's definition map and every
+  inference walk read the visible set, in import-chain order with the reader's
+  own bodies LAST.
+
+### Two defects the second pass exposed
+
+1. **`register_decls` registered NAMES but not BODIES.** A module whose names
+   resolved but whose declarations could not be read — so a `deriving` clause or
+   a constrained signature was unreachable. The bodies are now stored, stamped
+   with the module's id.
+2. **Lowering UNROLLED currying and then rejected the surplus.** `f a b` is
+   `(f a) b` (Haskell 2010 §4.3.3); there is no "too many arguments", the extras
+   apply to the RESULT. Two sites rejected it by arity. GHC 9.10.3 accepts
+   `f x = x` at two function arguments (`a := b -> b`, measured). Both now apply
+   the surplus to the result.
 
 **Gate at the end of this branch: 1628 passed / 39 failed, ZERO new.**
 
@@ -217,3 +243,13 @@ module itself (that self-import was the measured defect of the first attempt).
   that is what GHC reports — not "unknown identifier" and not "declared in
   multiple sum types". A method is a declared VALUE name, so a user
   `typeclass Show` collides with the Prelude's `show` instead of replacing it.
+- **A call is UNARY.** `f a b` IS `(f a) b` (Haskell 2010 §4.3.3), so "too many
+  arguments" is not a judgement the compiler may make: the surplus arguments
+  apply to the RESULT. GHC 9.10.3 accepts `f x = x` applied to two functions,
+  solving `a := b -> b` (measured). A site that unrolls currying and then
+  rejects a surplus is reporting a defect of its own.
+- **A table is deleted only after its readers move — and the readers are found
+  by DELETION.** Removing the field and letting `cargo build` enumerate the
+  call sites found 30+ readers of `instances` in one pass, with their exact
+  lines. That is faster and more complete than grepping for `.instances`, which
+  also matches comments.
