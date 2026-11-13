@@ -4002,7 +4002,13 @@ pub fn infer_program_with_entry(
     // module (the prelude included) reports WHICH two modules collided. It is
     // deliberately given a REAL name: an anonymous id keeps the resolver
     // working but makes every ambiguity diagnostic name a number.
-    let main_module = env.begin_named_module("Main");
+    // THE NAME COMES FROM THE HEADER. A source file IS a module (Haskell 2010
+    // §5.1) and its header NAMES it; a headerless file is `Main`. Registering
+    // every program as `Main` made `module Test where …` indistinguishable from
+    // the real `Main`, so two such modules could not be told apart — and a
+    // qualified name is the entity identity.
+    let module_name = program.module.clone().unwrap_or_else(|| "Main".to_string());
+    let main_module = env.begin_named_module(&module_name);
     env.register_decls_into(main_module, &user_decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the

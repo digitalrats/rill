@@ -5168,13 +5168,34 @@ impl TypeEnv {
         // An ID ALLOCATOR, not a "current module": the id it returns is the
         // caller's to hold in its own frame. Nothing here says which module is
         // being compiled — that is always a parameter.
+        // A MODULE NAME IDENTIFIES A MODULE. Two modules with one name make
+        // `<module>.<name>` ambiguous (measured: `TyCtxt::compile_module` named
+        // every module `<module>`, so two of them produced the SAME qualified
+        // name). A qualified name is the entity identity (Haskell 2010 §5.5.2),
+        // so the registry must not hand out two modules under one name.
+        //
+        // The placeholder names are the exception: they are diagnostics for an
+        // anonymous unit, never an identity. They are suffixed so they stay
+        // distinct without becoming meaningful.
+        let mut name = name.to_string();
+        if name.starts_with('<') && self.module_names.values().any(|n| *n == name) {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{name}#{n}");
+                if !self.module_names.values().any(|v| *v == candidate) {
+                    name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
         self.next_module = self.next_module.wrapping_add(1);
         let id = self.next_module;
-        self.module_names.insert(id, name.to_string());
+        self.module_names.insert(id, name.clone());
         self.modules.insert(
             id,
             ModuleInfo {
-                name: name.to_string(),
+                name,
                 imports: Vec::new(),
             },
         );
