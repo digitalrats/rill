@@ -2831,7 +2831,7 @@ fn freshen_placeholders(
 }
 
 fn wrapper_args_from_field(env: &TypeEnv, name: &str, field: &ValueTy) -> Vec<ValueTy> {
-    let Some(info) = env.newtypes.get(name) else {
+    let Some(info) = env.newtype_info(name) else {
         return Vec::new();
     };
     // Rebuild the field with each parameter as a distinguishable probe, then
@@ -6605,8 +6605,7 @@ fn bind_pattern(
                     .unwrap_or(ValueTy::Double);
                 let field_name = ctx
                     .env
-                    .newtypes
-                    .get(name)
+                    .newtype_info(name)
                     .map(|i| i.target_spelling())
                     .unwrap_or_default();
                 let inner = field_ty;
@@ -7164,9 +7163,7 @@ fn infer_expr_expected(
                 });
             }
             match &t.vty {
-                ValueTy::Con(name, args)
-                    if !ctx.env.newtypes.contains_key(&name.as_str(&ctx.env)) =>
-                {
+                ValueTy::Con(name, args) if !ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
                     match ctx.env.data_types.get(&name.as_str(&ctx.env)) {
                         // An OPAQUE type is a handle: it has no fields, and saying so
                         // is a different answer from "no field `x` here".
@@ -7205,17 +7202,14 @@ fn infer_expr_expected(
                 // and a data type share the one `Con` shape: without it every
                 // non-record `Con` (`Pair`) fell into this arm and reported
                 // "unknown newtype `Pair`".
-                ValueTy::Con(name, args)
-                    if ctx.env.newtypes.contains_key(&name.as_str(&ctx.env)) =>
-                {
+                ValueTy::Con(name, args) if ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
                     // A record-style newtype projects its single field, exactly
                     // like a record: `newtype Age = Age { unAge :: Int }` makes
                     // `a.unAge` the wrapped value, with the wrapper's parameters
                     // bound to `args`.
                     let info = ctx
                         .env
-                        .newtypes
-                        .get(&name.as_str(&ctx.env))
+                        .newtype_info(&name.as_str(&ctx.env))
                         .cloned()
                         .ok_or_else(|| CompileError::Type {
                             msg: format!("unknown newtype `{}`", ctx.env.name_of(*name)),
@@ -7368,7 +7362,7 @@ fn infer_expr_expected(
                         // newtype (`Box a`) must unify with any payload, not only
                         // with the monomorphic `Box`.
                         let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
-                        let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
+                        let arity = ctx.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
                         let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
                         Some(ValueTy::Con(ctx.env.intern(&wrapper), args))
                     }
@@ -7486,7 +7480,7 @@ fn infer_expr_expected(
                 // branch and skip sum totality entirely (measured:
                 // `case True of { True -> 1.0 }` compiled, so a `Bool`/`Maybe`
                 // match missing a constructor was silently accepted).
-                ValueTy::Con(nw, args) if ctx.env.newtypes.contains_key(&nw.as_str(&ctx.env)) => {
+                ValueTy::Con(nw, args) if ctx.env.is_newtype(&nw.as_str(&ctx.env)) => {
                     Some(ValueTy::Con(*nw, args.clone()))
                 }
                 ValueTy::Con(..) => None,
@@ -7497,7 +7491,7 @@ fn infer_expr_expected(
                             if let Some(wrapper) =
                                 ctx.env.newtype_of_ctor(name).map(|w| w.to_string())
                             {
-                                let arity = ctx.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
+                                let arity = ctx.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
                                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
                                 found = Some(ValueTy::Con(ctx.env.intern(&wrapper), args));
                                 break;
@@ -8439,7 +8433,7 @@ fn field_selector_scheme(ctx: &mut Ctx, name: &str) -> Option<ArrowTy> {
     // The record's type arguments: fresh variables, ONE per parameter, so the
     // result type and the argument type share them.
     let args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
-    let arg_ty = if ctx.env.newtypes.contains_key(&record) {
+    let arg_ty = if ctx.env.is_newtype(&record) {
         ValueTy::Con(ctx.env.intern(&record), args.clone())
     } else {
         ValueTy::Con(ctx.env.intern(&record), args.clone())

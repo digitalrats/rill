@@ -1138,7 +1138,7 @@ impl TypeEnv {
     /// parameter from every other type variable, so the position is read out of
     /// the DECLARATION rather than guessed from the argument order.
     pub fn newtype_args_from_field(&self, name: &str, field: &ValueTy) -> Vec<ValueTy> {
-        let Some(info) = self.newtypes.get(name) else {
+        let Some(info) = self.newtype_info(name) else {
             return Vec::new();
         };
         let probes: Vec<ValueTy> = (0..info.arity())
@@ -1232,9 +1232,9 @@ impl TypeEnv {
             }
         }
         // A record-style newtype has exactly one field, so its index is 0.
-        for (name, info) in &self.newtypes {
+        for (name, info) in self.newtype_entries() {
             if info.field.as_deref() == Some(field) {
-                return Some((name.clone(), 0, info.field_type(self)));
+                return Some((name, 0, info.field_type(self)));
             }
         }
         None
@@ -1256,9 +1256,8 @@ impl TypeEnv {
                 .count();
         }
         hits += self
-            .newtypes
-            .values()
-            .filter(|i| i.field.as_deref() == Some(field))
+            .newtype_entries()
+            .filter(|(_, i)| i.field.as_deref() == Some(field))
             .count();
         hits > 1
     }
@@ -1312,7 +1311,7 @@ impl TypeEnv {
     /// parameter. `args` shorter than the parameter list fills the rest from the
     /// `Var(k)` placeholder scheme.
     pub fn newtype_field_vty_with(&self, name: &str, args: &[ValueTy]) -> Option<ValueTy> {
-        let info = self.newtypes.get(name)?;
+        let info = self.newtype_info(name)?;
         // Bind each declared parameter to the caller's argument, defaulting to
         // its placeholder position.
         let mut bound: Vec<ValueTy> = Vec::with_capacity(info.tyvars.len());
@@ -1474,7 +1473,7 @@ pub struct TypeEnv {
     /// — `type Rational = Ratio Integer` is a constructor application.
 
     /// Newtype wrappers (wrapper name → its parameters, constructor and field).
-    pub newtypes: HashMap<String, NewtypeInfo>,
+
     /// Constructor name → wrapper name, for `newtype` declarations.
     ///
     /// A `data` constructor is found by scanning `data_types`; a newtype's
@@ -3096,17 +3095,7 @@ fn import_module(
             target,
             ..
         } = decl
-        {
-            env.newtypes.insert(
-                name.clone(),
-                crate::types::ty::NewtypeInfo {
-                    ctor: ctor.clone(),
-                    field: field.clone(),
-                    target: target.clone(),
-                    tyvars: tyvars.clone(),
-                },
-            );
-        }
+        {}
     }
     // Every type position in the fragment must have kind `*` (and every
     // instance head the class's kind). The prelude and the builtin catalog are
@@ -3625,7 +3614,6 @@ impl TypeEnv {
                         field: field.clone(),
                     };
                     self.bind(name, module, NameKind::Newtype(info.clone()))?;
-                    self.newtypes.insert(name.clone(), info);
                     // The constructor is a name in its own right, so record the
                     // reverse lookup every constructor resolver needs.
                     // The wrapper takes type arguments, so it has a kind: the
@@ -4355,7 +4343,7 @@ impl TypeEnv {
                 })
                 .map(|(n, _)| n.clone()),
         );
-        names.extend(self.newtypes.keys().cloned());
+        names.extend(self.newtype_entries().map(|(n, _)| n));
         for class in ["Eq", "Ord"] {
             let by_ty = self.instances.entry(class.to_string()).or_default();
             for n in &names {
@@ -5069,6 +5057,44 @@ impl TypeEnv {
         }
     }
 
+    /// The NEWTYPE `name` declares, from whichever module declares it.
+    ///
+    /// DERIVED from ownership: [`NameKind::Newtype`] carries the whole
+    /// [`NewtypeInfo`], so the `newtypes` map was the same fact twice
+    /// (measured: all 3 entries matched their `NameKind`).
+    ///
+    /// A NEWTYPE is a nominal type, so this is a NAME query, not a visibility
+    /// one: two modules may declare different types under one spelling, and the
+    /// caller that needs to know WHICH asks [`Self::resolve`] from its own
+    /// module.
+    pub fn newtype_info<'a>(&'a self, name: &'a str) -> Option<&'a NewtypeInfo> {
+        self.declarations_of(name).find_map(|b| match &b.kind {
+            NameKind::Newtype(info) => Some(info),
+            _ => None,
+        })
+    }
+
+    /// Whether `name` is declared as a newtype.
+    pub fn is_newtype(&self, name: &str) -> bool {
+        self.newtype_info(name).is_some()
+    }
+
+    /// Every declared newtype, `(name, info)`, in module order.
+    pub fn newtype_entries(&self) -> impl Iterator<Item = (String, &NewtypeInfo)> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter().flat_map(move |id| {
+            self.symbols
+                .get(&id)
+                .into_iter()
+                .flat_map(|syms| syms.declared.iter())
+                .filter_map(|(n, b)| match &b.kind {
+                    NameKind::Newtype(info) => Some((n.clone(), info)),
+                    _ => None,
+                })
+        })
+    }
+
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
         if let Some(scalar) = self.scalar_of(name) {
             return Some(TypeEntry::Scalar(scalar));
@@ -5088,7 +5114,7 @@ impl TypeEnv {
                 other => Some(TypeEntry::Alias(self.type_expr_spelling(other))),
             };
         }
-        if self.newtypes.contains_key(name) {
+        if self.is_newtype(name) {
             return Some(TypeEntry::Newtype);
         }
         if let Some(arity) = self.type_ctor_arity(name) {
@@ -5361,7 +5387,7 @@ impl TypeEnv {
         }
         // A newtype's arity is its parameter list, and a monomorphic one takes
         // none — the same 0 default a `data` declaration gets.
-        if let Some(info) = self.newtypes.get(name) {
+        if let Some(info) = self.newtype_info(name) {
             return Some(info.arity());
         }
         // A monomorphic declaration (`data Point`, `data World`) has arity 0.
@@ -5405,7 +5431,7 @@ impl TypeEnv {
             // becomes a kind, so no consumer can disagree with it.
             TypeEntry::Scalar(s) => Some(Kind::of_levity(s.levity)),
             TypeEntry::Newtype => Some(Kind::of_arity(
-                self.newtypes.get(name).map_or(0, |i| i.arity()),
+                self.newtype_info(name).map_or(0, |i| i.arity()),
             )),
             TypeEntry::Alias(target) => self.kind_of(&target),
             TypeEntry::TypeCtor { arity } => Some(Kind::of_arity(arity)),
@@ -5757,7 +5783,7 @@ impl TypeEnv {
     /// `Newtype` shape or a signature's `Box Double` would never meet the value
     /// its constructor built.
     pub fn ctor_application(&self, head: &str, args: Vec<ValueTy>) -> ValueTy {
-        if self.newtypes.contains_key(head) {
+        if self.is_newtype(head) {
             return ValueTy::Con(self.intern(head), args);
         }
         ValueTy::Con(self.intern(head), args)
@@ -6643,8 +6669,8 @@ impl TypeEnv {
             self.check_acyclic_name(name, &mut visiting)?;
         }
         visiting.clear();
-        for name in self.newtypes.keys() {
-            self.check_acyclic_newtype(name, &mut visiting)?;
+        for (name, _) in self.newtype_entries() {
+            self.check_acyclic_newtype(&name, &mut visiting)?;
         }
         Ok(())
     }

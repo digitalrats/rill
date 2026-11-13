@@ -2131,7 +2131,7 @@ impl<'a> Lowerer<'a> {
                 // "unknown newtype `Pair`"). A name that is NOT a newtype falls
                 // through to the ordinary projection below.
                 if let ValueTy::Con(nw, args) = &rec_vty {
-                    if let Some(info) = self.env.newtypes.get(&nw.as_str(&self.env)).cloned() {
+                    if let Some(info) = self.env.newtype_info(&nw.as_str(&self.env)).cloned() {
                         if info.field.as_deref() != Some(field.as_str()) {
                             return Err(CompileError::Type {
                                 msg: format!("no field `{field}` in `{}`", self.env.name_of(*nw)),
@@ -2314,7 +2314,7 @@ impl<'a> Lowerer<'a> {
                     arms.iter().find_map(|a| match a.pattern.strip_bang() {
                         Pattern::Ctor(name, _) if self.env.newtype_of_ctor(name).is_some() => {
                             let wrapper = self.env.newtype_of_ctor(name).unwrap().to_string();
-                            let arity = self.env.newtypes.get(&wrapper).map_or(0, |i| i.arity());
+                            let arity = self.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
                             let v = self.next_tyvar;
                             self.next_tyvar += arity as u32;
                             let args = (0..arity).map(|k| ValueTy::Var(v + k as u32)).collect();
@@ -2430,7 +2430,7 @@ impl<'a> Lowerer<'a> {
                         // with one means the arm set was not recognized as an
                         // unwrap, so the empty constructor list is the honest
                         // answer rather than "not a sum type".
-                        _ if self.env.newtypes.contains_key(n.as_str()) => Vec::new(),
+                        _ if self.env.is_newtype(n.as_str()) => Vec::new(),
                         _ => {
                             return Err(CompileError::Type {
                                 msg: format!("`{n}` is not a sum type"),
@@ -2736,7 +2736,7 @@ impl<'a> Lowerer<'a> {
                 // projection path.
                 if call_args.len() == 1
                     && !self.decls.contains_key(&name)
-                    && !self.env.newtypes.contains_key(&name)
+                    && !self.env.is_newtype(&name)
                     && !self.env.data_types.contains_key(&name)
                     && !self.env.field_is_ambiguous(&name)
                 {
@@ -2753,7 +2753,7 @@ impl<'a> Lowerer<'a> {
                         // adding one turned every record projection into an
                         // unwrap: `p.first` returned the whole `Pair` and
                         // `Pair.first`/`.second` silently aliased.
-                        let is_newtype = self.env.newtypes.contains_key(&_rec);
+                        let is_newtype = self.env.is_newtype(&_rec);
                         if is_newtype {
                             self.emit_value(ValueInstr::ValueUnwrap { dst, src: arg_reg });
                         } else {
@@ -8573,11 +8573,10 @@ impl<'a> Lowerer<'a> {
                 span,
             });
         }
-        if self.env.newtypes.contains_key(name) {
+        if self.env.is_newtype(name) {
             let ctor = self
                 .env
-                .newtypes
-                .get(name)
+                .newtype_info(name)
                 .map(|i| i.ctor.clone())
                 .unwrap_or_default();
             return Err(CompileError::Type {
@@ -8640,14 +8639,14 @@ impl<'a> Lowerer<'a> {
         // Only reached when no local, no definition and no builtin owns the
         // name, so an ordinary binding still shadows it.
         if !self.decls.contains_key(name)
-            && !self.env.newtypes.contains_key(name)
+            && !self.env.is_newtype(name)
             && !self.env.data_types.contains_key(name)
             && !self.env.field_is_ambiguous(name)
         {
             if let Some((rec_name, _idx, _fty)) = self.env.record_of_field(name) {
                 let arity = self.env.type_ctor_arity(&rec_name).unwrap_or(0);
                 let arg: ValueTy = if arity == 0 {
-                    if self.env.newtypes.contains_key(&rec_name) {
+                    if self.env.is_newtype(&rec_name) {
                         ValueTy::Con(self.env.intern(&rec_name), vec![])
                     } else {
                         ValueTy::Con(self.env.intern(&rec_name), vec![])
@@ -8663,7 +8662,7 @@ impl<'a> Lowerer<'a> {
                             ValueTy::Var(v)
                         })
                         .collect();
-                    if self.env.newtypes.contains_key(&rec_name) {
+                    if self.env.is_newtype(&rec_name) {
                         ValueTy::Con(self.env.intern(&rec_name), args)
                     } else {
                         ValueTy::Con(self.env.intern(&rec_name), args)
@@ -9050,7 +9049,7 @@ impl<'a> Lowerer<'a> {
             || name == crate::ir::RATIO_PERCENT_PRIMITIVE
             || name == crate::ir::GCD_PRIMITIVE
             || self.env.data_types.contains_key(name)
-            || self.env.newtypes.contains_key(name)
+            || self.env.is_newtype(name)
             || self.env.newtype_of_ctor(name).is_some()
             || self.sum_ctor(name).is_some()
             || self.env.class_of_method(name).is_some()
