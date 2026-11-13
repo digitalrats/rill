@@ -822,6 +822,30 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 self.bump();
                 let p = self.parse_pattern()?;
+                // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3). It is a
+                // constructor pattern on the pair type, which rill spells
+                // `Pair`; the components are the constructor's fields, so
+                // `\(x, y) -> x` and `f (x, y) = x` bind exactly what the
+                // `Pair` record's selectors would read.
+                if self.peek().tok == Tok::Comma {
+                    let mut items = vec![p];
+                    while self.peek().tok == Tok::Comma {
+                        self.bump();
+                        items.push(self.parse_pattern()?);
+                    }
+                    self.eat(&Tok::RParen)?;
+                    // `(a, b, c)` has no arity-3 constructor yet (OD-116), so a
+                    // longer tuple is the NESTED pair the expression form
+                    // already produces: `(a, b, c)` is `Pair (Pair a b) c`.
+                    let mut it = items.into_iter();
+                    let mut acc = it.next().expect("a tuple has at least one component");
+                    let second = it.next().expect("the comma guarantees two");
+                    acc = Pattern::Ctor("Pair".to_string(), vec![acc, second]);
+                    for rest in it {
+                        acc = Pattern::Ctor("Pair".to_string(), vec![acc, rest]);
+                    }
+                    return Ok(acc);
+                }
                 // `(x : xs)` — the INFIX constructor pattern, an ordinary match
                 // (GHC: `len (_ : xs)` is `case ds of { : _ xs -> … }`, NOT
                 // sugar). `:` is right-associative, so the tail is the next
@@ -866,6 +890,36 @@ impl<'a> Parser<'a> {
             .map(|p| p + 1)
             .unwrap_or(0);
         off - line_start
+    }
+
+    /// Parse one λ-parameter: the `Param` the λ binds, plus the PATTERN when
+    /// the parameter is not a bare variable.
+    ///
+    /// Haskell 2010 §3.3 gives a λ the form `\apat -> e`, so `\(x, y) -> …`
+    /// is legal and destructures. A variable parameter answers `None` — the
+    /// ordinary λ case — and a destructuring one answers `Some(pattern)` along
+    /// with the `$`-prefixed name the λ binds, which the caller turns into the
+    /// `case` the pattern denotes.
+    fn parse_lambda_param(&mut self) -> Result<(Param, Option<Pattern>), CompileError> {
+        let starts_pattern = matches!(
+            self.peek().tok,
+            Tok::LParen | Tok::LBracket | Tok::Int(_) | Tok::FractionalLit(..) | Tok::Str(_)
+        ) || matches!(&self.peek().tok, Tok::Ident(n) if n.chars().next().is_some_and(char::is_uppercase));
+        if !starts_pattern {
+            let param = self.parse_param()?;
+            return Ok((param, None));
+        }
+        let span = self.peek().span;
+        let pat = self.parse_apat()?;
+        // `$` cannot begin a source identifier, so the binding name is
+        // unreachable from the program text.
+        let name = format!("$\\{}", span.start);
+        let param = Param {
+            name,
+            span,
+            bang: false,
+        };
+        Ok((param, Some(pat)))
     }
 
     /// Parse one parameter: `x` or a bang parameter `!x`. The argument of a
@@ -1250,6 +1304,28 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 self.bump();
                 let p = self.parse_pattern()?;
+                // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3), the
+                // constructor pattern on the pair type. `f (x, y) = x` and
+                // `\(x, y) -> x` are the equation and lambda spellings of the
+                // same match.
+                if self.peek().tok == Tok::Comma {
+                    let mut items = vec![p];
+                    while self.peek().tok == Tok::Comma {
+                        self.bump();
+                        items.push(self.parse_pattern()?);
+                    }
+                    self.eat(&Tok::RParen)?;
+                    // Arity beyond 2 nests, the shape the expression form
+                    // already produces (`(a, b, c)` is `Pair (Pair a b) c`).
+                    let mut it = items.into_iter();
+                    let mut acc = it.next().expect("a tuple has a first component");
+                    let second = it.next().expect("a comma guarantees a second");
+                    acc = Pattern::Ctor("Pair".to_string(), vec![acc, second]);
+                    for rest in it {
+                        acc = Pattern::Ctor("Pair".to_string(), vec![acc, rest]);
+                    }
+                    return Ok(acc);
+                }
                 // `(x : xs)` — the INFIX constructor pattern. GHC treats it as an
                 // ordinary match (`case ds of { : _ xs -> … }`), not sugar.
                 if self.peek().tok == Tok::Colon {
@@ -2549,12 +2625,15 @@ impl<'a> Parser<'a> {
                 // expression aborted the compiler on a 2 MiB stack before
                 // desugaring even started. Each level's parameter is collected
                 // and its span recorded, then the chain is rebuilt outward.
-                let mut levels: Vec<(Param, Span)> = Vec::new();
+                let mut levels: Vec<(Param, Option<Pattern>, Span)> = Vec::new();
                 let mut start = t.span;
                 loop {
-                    let param = self.parse_param()?;
+                    // A λ-parameter is a PATTERN (Haskell 2010 §3.3: `\apat -> e`).
+                    // `\x -> e` binds a variable; `\(x, y) -> e` destructures,
+                    // which is the same match a `case` performs.
+                    let (param, pattern) = self.parse_lambda_param()?;
                     self.eat(&Tok::ThinArrow)?;
-                    levels.push((param, start));
+                    levels.push((param, pattern, start));
                     if self.peek().tok != Tok::Backslash {
                         break;
                     }
@@ -2562,12 +2641,35 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
                 let mut body = self.parse_expr(0, true)?;
-                for (param, level_span) in levels.into_iter().rev() {
+                for (param, pattern, level_span) in levels.into_iter().rev() {
                     let span = level_span.merge(body.span());
-                    body = Expr::Lambda {
-                        params: vec![param],
-                        body: Box::new(body),
-                        span,
+                    body = match pattern {
+                        // A variable parameter is the ordinary λ.
+                        None => Expr::Lambda {
+                            params: vec![param],
+                            body: Box::new(body),
+                            span,
+                        },
+                        // A DESTRUCTURING parameter is the `case` it denotes:
+                        // `\(x, y) -> e` is `\$p -> case $p of { (x, y) -> e }`.
+                        // The scrutinee name is `$`-prefixed so no source
+                        // identifier can capture it.
+                        Some(pat) => {
+                            let scrutinee = Expr::Ref(param.name.clone(), level_span);
+                            Expr::Lambda {
+                                params: vec![param.clone()],
+                                body: Box::new(Expr::Match {
+                                    scrutinee: Box::new(scrutinee),
+                                    arms: vec![crate::ast::MatchArm {
+                                        pattern: pat,
+                                        guards: vec![(None, body)],
+                                        span,
+                                    }],
+                                    span,
+                                }),
+                                span,
+                            }
+                        }
                     };
                 }
                 Ok(body)
