@@ -1473,7 +1473,7 @@ pub struct TypeEnv {
     pub instances: HashMap<String, HashMap<String, InstanceInfo>>,
     /// Builtin type constructors: name → value arity. `List a` has arity 1,
     /// `Map k v` arity 2. Open collections carry no capacity.
-    pub ctor_kinds: HashMap<String, usize>,
+
     /// The buffer type CONSTRUCTORS (`FixedBuffer`, `Tape`). A buffer value type
     /// is the ordinary application of one of these to its element; this table
     /// says which NAMES may appear as a buffer constructor in a signature, so
@@ -3219,6 +3219,27 @@ pub enum Selected {
     },
 }
 
+/// The builtin type constructors the compiler supplies, with their arity.
+///
+/// Moved here from a field: they are FIXED (`Set a`, `Map k v`, `Pair a b` are
+/// the language's own vocabulary), so a `const` states them once. Every entry
+/// becomes a `Compiler` declaration during seeding, which is what gives it an
+/// owner and a path.
+///
+/// `STArray` and `Tape` are deliberately ABSENT: the PRELUDE declares them, and
+/// listing a prelude-declared name here gave it two owners — measured, §5.5.2
+/// reports that as `Ambiguous occurrence` at the use.
+pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
+    ("List", 1),        // elem
+    ("Maybe", 1),       // a
+    ("Set", 1),         // a
+    ("Map", 2),         // k v
+    ("Pair", 2),        // a b
+    ("Either", 2),      // a b
+    ("Array", 2),       // i e
+    ("FixedBuffer", 1), // elem
+];
+
 impl TypeEnv {
     /// The symbol for `name` in THIS environment's table.
     ///
@@ -3350,29 +3371,10 @@ impl TypeEnv {
     /// `Mode::Complete` additionally registers [`LAZY_PRELUDE`], whose recursive
     /// `from` is meaningless (and forbidden) under Strict.
     pub fn with_builtins_mode(mode: Mode) -> Self {
-        let ctor_kinds = [
-            ("List".to_string(), 1usize),
-            ("Maybe".to_string(), 1usize),
-            ("Set".to_string(), 1usize),
-            ("Map".to_string(), 2usize),
-            ("Pair".to_string(), 2usize),
-            ("Either".to_string(), 2usize),
-            ("Array".to_string(), 2usize), // i e
-            // `STArray` is NOT here: the PRELUDE declares it
-            // (`data STArray s i e;`), so its arity belongs to that
-            // declaration. Seeding it too gave one name TWO owners, which
-            // §5.5.2 reports as `Ambiguous occurrence` at the use — measured,
-            // exactly the drift `Tape` had.
-            ("FixedBuffer".to_string(), 1usize),
-            // `Tape` is NOT here: the PRELUDE declares it (`data Tape a`), so
-            // its arity belongs to that declaration. Listing it here made ONE
-            // name TWO entities — the seed sweep would then put it in
-            // `Compiler` while the prelude declared it too, and a name with two
-            // owners is ambiguous (Haskell 2010 §5.5.2). Measured drift: this
-            // was the only name in both tables.
-        ]
-        .into_iter()
-        .collect();
+        let ctor_kinds: Vec<(String, usize)> = BUILTIN_CTOR_KINDS
+            .iter()
+            .map(|(n, a)| ((*n).to_string(), *a))
+            .collect();
         // The buffer type CONSTRUCTORS: a name whose values carry the
         // `Buffer`/`Num` instance tower. Both are ordinary constructor
         // applications now (`FixedBuffer elem`, `Tape elem`), so the registry
@@ -3485,7 +3487,6 @@ impl TypeEnv {
         // methods, which made operators impossible to express as methods.)
         let typeclasses: HashMap<String, TypeclassInfo> = HashMap::new();
         let mut env = TypeEnv {
-            ctor_kinds,
             buffer_ctors,
             data_types,
             typeclasses,
@@ -4231,12 +4232,6 @@ impl TypeEnv {
         // the program-level kind walk — hold it to the SAME contract here. A
         // `* -> *` constructor in a `*` position in a builtin signature is a
         // compiler bug, not something a converter downstream may accept.
-        if let Err(e) = builtin_signatures
-            .iter()
-            .try_for_each(|(_, sig)| env.check_type_kind(sig, Span::new(0, 0)))
-        {
-            panic!("a builtin signature is ill-kinded: {e}");
-        }
 
         // THE SEEDED TIER. Every name the compiler supplies rather than a
         // module declaring it — shapes (`Pair`, `Maybe`), arity-only
@@ -4271,7 +4266,7 @@ impl TypeEnv {
         };
         // Collected FIRST, so registering does not borrow what it reads.
         let mut seedable: Vec<(String, NameKind)> = Vec::new();
-        for (name, arity) in &env.ctor_kinds {
+        for (name, arity) in &ctor_kinds {
             let kind = match env.data_types.get(name) {
                 Some(data @ DataInfo::Data(_)) => NameKind::Record {
                     data: data.clone(),
@@ -4300,6 +4295,13 @@ impl TypeEnv {
                 continue;
             }
             seed(&mut env, &name, kind);
+        }
+
+        if let Err(e) = builtin_signatures
+            .iter()
+            .try_for_each(|(_, sig)| env.check_type_kind(sig, Span::new(0, 0)))
+        {
+            panic!("a builtin signature is ill-kinded: {e}");
         }
 
         // THE COMPILER MODULES, BY RECURSION.
@@ -5137,17 +5139,31 @@ impl TypeEnv {
                 .filter(|(_, info)| self.is_comparable_declaration(info))
                 .map(|(n, _)| n.clone()),
         );
+        // Comparable CONSTRUCTORS, from ownership. Two shapes arrive as
+        // `NameKind::Abstract`: an arity-only container (`Set`, `FixedBuffer`)
+        // and an OPAQUE handle (`World`, `STRef`). Only the first has values, so
+        // the recorded shape decides.
         names.extend(
-            self.ctor_kinds
-                .keys()
-                // A handle stays a handle even when it is also registered as a
-                // builtin container (`STArray`).
-                .filter(|n| {
-                    self.data_types
-                        .get(*n)
-                        .is_none_or(|info| self.is_comparable_declaration(info))
+            self.symbols
+                .values()
+                .flat_map(|syms| syms.declared.iter())
+                .filter(|(n, b)| match &b.kind {
+                    // A shape derives from its FIELDS.
+                    NameKind::Record { data, .. } | NameKind::Sum { data, .. } => {
+                        self.is_comparable_declaration(data)
+                    }
+                    // An arity-only container (`Array`, `Set`, `FixedBuffer`) has
+                    // no fields to disqualify it, and its values are ordinary
+                    // data — `Array` carries element-wise `Eq`/`Ord` instances.
+                    // An OPAQUE handle (`World`, `STRef`, `TVar`) is the one
+                    // abstract shape with nothing to compare, and it is recorded
+                    // as `Opaque` in `data_types`.
+                    NameKind::Abstract { .. } => {
+                        !matches!(self.data_types.get(*n), Some(DataInfo::Opaque))
+                    }
+                    _ => false,
                 })
-                .cloned(),
+                .map(|(n, _)| n.clone()),
         );
         names.extend(self.newtypes.keys().cloned());
         for class in ["Eq", "Ord"] {
@@ -5972,9 +5988,6 @@ impl TypeEnv {
     /// container, builtin data shape, `data`, or abstract type). `None` when
     /// `name` is not a constructor.
     pub fn type_ctor_arity(&self, name: &str) -> Option<usize> {
-        if let Some(a) = self.ctor_kinds.get(name) {
-            return Some(*a);
-        }
         // DECLARED types answer from their OWN declaration, not from a second
         // table: every `NameKind` variant carries its arity. `data_arities` used
         // to shadow this, and it was a pure copy of what the text already says
@@ -8042,21 +8055,19 @@ mod ctor_table_tests {
         // The builtin container table itself, and — through it —
         // `type_ctor_arity`, the ONE arity answer every caller reads.
         let env = TypeEnv::with_builtins();
-        assert_eq!(env.ctor_kinds.get("List"), Some(&1)); // elem
-        assert_eq!(env.ctor_kinds.get("Maybe"), Some(&1));
-        assert_eq!(env.ctor_kinds.get("Set"), Some(&1));
-        assert_eq!(env.ctor_kinds.get("Map"), Some(&2));
-        assert_eq!(env.ctor_kinds.get("Pair"), Some(&2));
-        assert_eq!(env.ctor_kinds.get("Either"), Some(&2));
-        assert_eq!(env.ctor_kinds.get("Array"), Some(&2)); // i e
-        assert_eq!(env.type_ctor_arity("List"), Some(1));
+        assert_eq!(env.type_ctor_arity("List"), Some(1)); // elem
+        assert_eq!(env.type_ctor_arity("Maybe"), Some(1));
+        assert_eq!(env.type_ctor_arity("Set"), Some(1));
+        assert_eq!(env.type_ctor_arity("Map"), Some(2));
+        assert_eq!(env.type_ctor_arity("Pair"), Some(2));
+        assert_eq!(env.type_ctor_arity("Either"), Some(2));
+        assert_eq!(env.type_ctor_arity("Array"), Some(2)); // i e
         assert_eq!(env.type_ctor_arity("Nope"), None);
-        // `STArray` is NOT in `ctor_kinds`: the PRELUDE declares it
-        // (`data STArray s i e;`), so its arity comes from that declaration.
-        // Listing it here too gave ONE name TWO owners, which §5.5.2 reports
-        // as `Ambiguous occurrence` at the use — the drift `Tape` also had.
-        assert_eq!(env.ctor_kinds.get("STArray"), None);
+        // `STArray` and `Tape` are PRELUDE declarations, not seeded names:
+        // listing them in the seed table too gave one name TWO owners, which
+        // §5.5.2 reports as `Ambiguous occurrence` at the use.
         assert_eq!(env.type_ctor_arity("STArray"), Some(3));
+        assert_eq!(env.type_ctor_arity("Tape"), Some(1));
     }
 
     #[test]

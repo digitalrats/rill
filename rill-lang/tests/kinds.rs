@@ -224,11 +224,7 @@ fn kind_and_arity_never_disagree() {
     }
     declared.sort();
     declared.dedup();
-    for (name, arity) in env
-        .ctor_kinds
-        .iter()
-        .chain(declared.iter().map(|(n, a)| (n, a)))
-    {
+    for (name, arity) in declared.iter().map(|(n, a)| (n, a)) {
         assert_eq!(
             env.kind_of(name),
             Some(Kind::of_arity(*arity)),
