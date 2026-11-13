@@ -1433,7 +1433,7 @@ pub struct TypeEnv {
     /// every instance and prefix, which silently changes superclass derivation
     /// (measured: one test failed when `lazy-prelude` was registered twice).
     /// The set makes a repeat import a no-op instead.
-    pub(crate) imported_modules: std::collections::HashSet<&'static str>,
+    pub(crate) imported_modules: std::collections::HashSet<String>,
     /// Predefined scalar/primitive types, in registration order: the ONE table
     /// that says `Int`, `Double`, `Bool`, `String`, `Buffer` and `()` are types.
     /// Seeded once by [`TypeEnv::with_builtins`] and extended by
@@ -2673,7 +2673,7 @@ pub struct Import {
     /// that needs an owned string, and it takes [`Source::File`] with it — see
     /// [`Import::name`]'s owned counterpart there rather than widening this
     /// list. Widening it would force every built-in name to allocate.
-    pub name: &'static str,
+    pub name: String,
     /// Where the module's text comes from.
     pub source: Source,
     /// The evaluation mode this import applies to: `None` for every mode,
@@ -2707,35 +2707,37 @@ impl Import {
 /// The entries are ordinary [`Import`]s — this list is what the compiler
 /// SUPPLIES, and that is the only sense in which they are implicit. GHC names
 /// the same mechanism `ImplicitPrelude` / `NoImplicitPrelude`.
-pub const IMPLICIT_IMPORTS: &[Import] = &[
-    Import {
-        name: "primitives",
-        source: Source::Embedded(PRIMITIVES),
-        imported_in: None,
-        only: None,
-    },
-    Import {
-        name: "prelude",
-        source: Source::Embedded(PRELUDE),
-        imported_in: None,
-        only: None,
-    },
-    Import {
-        name: "lazy-prelude",
-        source: Source::Embedded(LAZY_PRELUDE),
-        imported_in: Some(Mode::Complete),
-        // The ONE name this module exists to provide. Its terminator is
-        // private: an import list is what keeps `from` from arriving anywhere
-        // it was not asked for.
-        only: Some(&["from"]),
-    },
-    Import {
-        name: "foreign-catalog",
-        source: Source::Embedded(BUILTIN_FOREIGN_DECLS),
-        imported_in: None,
-        only: None,
-    },
-];
+pub fn implicit_imports() -> Vec<Import> {
+    vec![
+        Import {
+            name: "primitives".to_string(),
+            source: Source::Embedded(PRIMITIVES),
+            imported_in: None,
+            only: None,
+        },
+        Import {
+            name: "prelude".to_string(),
+            source: Source::Embedded(PRELUDE),
+            imported_in: None,
+            only: None,
+        },
+        Import {
+            name: "lazy-prelude".to_string(),
+            source: Source::Embedded(LAZY_PRELUDE),
+            imported_in: Some(Mode::Complete),
+            // The ONE name this module exists to provide. Its terminator is
+            // private: an import list is what keeps `from` from arriving anywhere
+            // it was not asked for.
+            only: Some(&["from"]),
+        },
+        Import {
+            name: "foreign-catalog".to_string(),
+            source: Source::Embedded(BUILTIN_FOREIGN_DECLS),
+            imported_in: None,
+            only: None,
+        },
+    ]
+}
 
 /// The Prelude additions that only a LAZY program may have.
 ///
@@ -3539,11 +3541,11 @@ impl TypeEnv {
         // module is ambient state — measured, that is what broke the earlier
         // attempt (550/1106 and 512/1144).
         let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
-        for import in IMPLICIT_IMPORTS {
+        for import in implicit_imports() {
             if !import.applies_to(mode) {
                 continue;
             }
-            match env.compile_embedded_module(import, mode, &mut typed_modules) {
+            match env.compile_embedded_module(&import, mode, &mut typed_modules) {
                 Ok(_) => {}
                 Err(e) => panic!(
                     "the compiler-owned module `{}` must compile: {e}",
@@ -5309,11 +5311,12 @@ impl TypeEnv {
         //    `Integer`. They must exist BEFORE this module begins, or the new
         //    module would see itself among them (measured: `prelude` imported
         //    `[1, 2]`, listing itself).
-        let upto = IMPLICIT_IMPORTS
+        let all_imports = implicit_imports();
+        let upto = all_imports
             .iter()
             .position(|d| d.name == import.name)
             .unwrap_or(0);
-        let deps: Vec<Import> = IMPLICIT_IMPORTS[..upto]
+        let deps: Vec<Import> = all_imports[..upto]
             .iter()
             .filter(|d| d.applies_to(mode))
             .cloned()
@@ -5324,13 +5327,13 @@ impl TypeEnv {
         }
 
         // 2. The frame, WITH the imports the recursion decided.
-        let id = self.begin_module_with_imports(import.name, &dep_ids);
-        self.imported_modules.insert(import.name);
+        let id = self.begin_module_with_imports(&import.name, &dep_ids);
+        self.imported_modules.insert(import.name.clone());
 
         // 3. Its own declarations into ITS OWN table.
         let decls = import_module(
             self,
-            import.name,
+            &import.name,
             id,
             text,
             import.source.allows_hash_names(),
@@ -8135,7 +8138,8 @@ mod module_import_tests {
     #[test]
     fn a_module_export_list_bounds_what_is_imported() {
         // `lazy-prelude` exports ONLY `from`: its terminator must not leak.
-        let lazy = IMPLICIT_IMPORTS
+        let imports = implicit_imports();
+        let lazy = imports
             .iter()
             .find(|m| m.name == "lazy-prelude")
             .expect("lazy-prelude is an implicit import");
@@ -8167,8 +8171,8 @@ mod module_import_tests {
         // double-register instances (which changes superclass derivation).
         let mut env = TypeEnv::with_builtins_mode(Mode::Strict);
         let instances_before: usize = env.instances.values().map(|m| m.len()).sum();
-        for module in IMPLICIT_IMPORTS {
-            if module.applies_to(Mode::Strict) && env.imported_modules.insert(module.name) {
+        for module in implicit_imports() {
+            if module.applies_to(Mode::Strict) && env.imported_modules.insert(module.name.clone()) {
                 // (the real loop calls `import_module` here)
             }
         }
@@ -8178,7 +8182,7 @@ mod module_import_tests {
             "a second pass over the import list must register nothing"
         );
         env.imported_modules.clear();
-        env.imported_modules.insert("prelude");
+        env.imported_modules.insert("prelude".to_string());
         assert_eq!(env.imported_modules.len(), 1);
     }
 }
