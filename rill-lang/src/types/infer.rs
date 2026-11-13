@@ -3944,6 +3944,11 @@ fn program_has_surface_sugar(program: &Module) -> bool {
             Expr::Record(fields, _) | Expr::MapLit(fields, _) => {
                 fields.iter().any(|(_, v)| expr_has_do(v))
             }
+            // A TUPLE's components are ordinary expressions, so a `do` inside
+            // one is surface sugar exactly like a `do` inside a record field.
+            // Missing this arm made `(do { … }, do { … })` reach inference
+            // undesugared ("`do` must be desugared before inference").
+            Expr::Tuple(items, _) => items.iter().any(expr_has_do),
             Expr::FieldProject { record, .. } => expr_has_do(record),
             Expr::FieldUpdate { record, value, .. } => expr_has_do(record) || expr_has_do(value),
             Expr::Match {

@@ -92,14 +92,19 @@ fn a_nested_region_owns_its_builtin() {
 /// got wrong and what makes a stale token unsafe under concurrency.
 #[test]
 fn region_ids_are_not_reused() {
-    // The observable form: 200 SEQUENTIAL sibling regions in one program. With
+    // The observable form: many SEQUENTIAL sibling regions in one program. With
     // id reuse the ids cycle 0,1,0,1…; with a monotonic counter they are all
     // distinct. Either way the program must run — the assertion that matters is
     // `next_region` never decreasing, which the source guarantees by never
     // resetting it except on `seat`.
+    //
+    // The count is bounded by the TUPLE arity: each region is one component of
+    // the probe tuple, and GHC 9.10.3 caps a tuple at 64 (measured:
+    // `A 200-tuple is too large for GHC (max size is 64)`), so 60 exercises
+    // the same counter while staying a legal program.
     let region = "runST (do { a <- newSTRef 1.0; readSTRef a })";
     let mut src = String::from("(");
-    for i in 0..200 {
+    for i in 0..60 {
         if i > 0 {
             src.push_str(", ");
         }
@@ -108,7 +113,7 @@ fn region_ids_are_not_reused() {
     src.push(')');
     assert!(
         runs(&src),
-        "200 sequential regions must all run: sequential siblings are the \
+        "60 sequential regions must all run: sequential siblings are the \
          shape a monotonic id counter has to survive"
     );
 }

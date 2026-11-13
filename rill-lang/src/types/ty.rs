@@ -3301,9 +3301,14 @@ pub enum Selected {
 /// `STArray` and `Tape` are deliberately ABSENT: the PRELUDE declares them, and
 /// listing a prelude-declared name here gave it two owners — measured, §5.5.2
 /// reports that as `Ambiguous occurrence` at the use.
-/// The HIGHEST tuple arity the language provides: Haskell 2010 §6.1.6 requires
-/// "at least 15", and every arity is a separate type constructor.
-pub const TUPLE_MAX_ARITY: usize = 15;
+/// The HIGHEST tuple arity the language provides.
+///
+/// Haskell 2010 §6.1.6 requires "at least 15"; GHC 9.10.3 provides exactly 64
+/// and answers `A 200-tuple is too large for GHC (max size is 64)` above that
+/// (measured). rill follows the reference implementation's ceiling, which
+/// satisfies the Report's floor, and every arity is a separate type
+/// constructor.
+pub const TUPLE_MAX_ARITY: usize = 64;
 
 /// The NAME of an `n`-ary tuple: `Tuple2`, `Tuple3`, … — the spelling
 /// `GHC.Tuple` uses, and the one the parser maps `(a, b)` and `(,,)` onto.

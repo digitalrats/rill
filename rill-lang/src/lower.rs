@@ -10179,19 +10179,44 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
+                // A VALUE LOCAL SHADOWS a top-level definition (Haskell 2010
+                // §4.4.3.3: a `where`/`let` binding and a λ-parameter bind
+                // tighter than the module's own), so the local ctor table is
+                // consulted FIRST. Asking `decls` first made a module-level
+                // `p = Point { … }` answer for a PRELUDE parameter also spelled
+                // `p` — the `bind` of `IO`/`ST` binds `p` to a `(state, value)`
+                // tuple — so a `case p of { (st, a) -> … }` was statically
+                // resolved to the arm for `Point`, which has no such arm
+                // ("match over `Point` has no matching arm"). Measured on
+                // `data Point = Point { x, y }; p = Point { … }; main = do { write
+                // (Just (show (p.x))) stdout; return () }`.
+                for scope in self.value_local_ctors.iter().rev() {
+                    if let Some(ctor) = scope.get(name) {
+                        return ctor.clone();
+                    }
+                }
+                // A name bound by the ENCLOSING λ (or a `let`) is NOT the
+                // module definition, even when `value_local_ctors` carries no
+                // constructor for it: the binding exists, its constructor is
+                // simply unknown. Answering through `decls` here read the
+                // PRELUDE's own parameter names against the user's module —
+                // measured: `IO`'s `bind` binds `p`, so a user
+                // `p = Point { … }` made every `case p of { (st, a) -> … }`
+                // resolve to `Point` ("match over `Point` has no matching
+                // arm"), while the SAME program with the binding named `pt`
+                // compiled.
+                if self
+                    .value_locals
+                    .iter()
+                    .any(|scope| scope.contains_key(name))
+                {
+                    return None;
+                }
                 if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
                     visited.insert(name.clone());
                     let r = self.static_scrutinee_ctor_impl(&body, visited);
                     visited.remove(name);
                     return r;
-                }
-                // A value local bound to a statically-known constructor (a
-                // method parameter bound to `Just 1.0`): a `match` over the
-                // param's `Ref` selects its arm at compile time.
-                for scope in self.value_local_ctors.iter().rev() {
-                    if let Some(ctor) = scope.get(name) {
-                        return ctor.clone();
-                    }
                 }
                 // A bare nullary constructor (`Nothing`, `Red`) is a complete
                 // sum value: its constructor is statically known even though it
