@@ -7,7 +7,9 @@
 use super::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 
-use super::ty::{ArrowTy, Block, DataInfo, Scheme, Subst, TypeEntry, TypeEnv, TypeVarId, ValueTy};
+use super::ty::{
+    ArrowTy, Block, DataInfo, ModuleId, Scheme, Subst, TypeEntry, TypeEnv, TypeVarId, ValueTy,
+};
 use super::unify::unify_value;
 use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
 use crate::error::{CompileError, Span};
@@ -149,7 +151,23 @@ pub(crate) struct Ctx {
     imported_names: HashSet<String>,
     locals: HashMap<String, ArrowTy>,
     /// The compile-time type environment (aliases, newtypes, data types).
+    ///
+    /// Holds EVERY module's tables. A symbol query must NOT read it directly:
+    /// the flat tables are keyed by SPELLING and shared, so a user `data Pair`
+    /// overwrites the `Compiler` module's entry and the already-typed prelude
+    /// bodies then project the user's fields (measured: `no field 'first' in
+    /// 'Pair'` at a PRELUDE span). Queries go through [`Self::data_of`] and
+    /// friends, which start at [`Self::module`] and descend the import chain.
     env: TypeEnv,
+    /// The module this context types — the FIRST component of every qualified
+    /// name it resolves.
+    ///
+    /// Not ambient state: a context types exactly one module, and the id is
+    /// fixed at construction by whoever began that module. It is the `<module>`
+    /// in `<module>.<name>`, which is the entity identity (Haskell 2010
+    /// §5.5.2), so it is what makes `Compiler.Pair` and `Main.Pair` two names
+    /// rather than one.
+    module: ModuleId,
     /// Recursion guard for typeclass method inlining: resolved
     /// (class, type, method) calls currently on the expansion path.
     method_lifting: HashSet<(String, String, String)>,
@@ -359,6 +377,37 @@ struct Residual {
 }
 
 impl Ctx {
+    // THE NAME ACCESSORS. Every symbol query goes through one of these, and
+    // each starts at `self.module` and descends the import chain. Reading
+    // `env.data_types` directly bypasses ownership and lets one module's
+    // `data Pair` answer another module's question — measured as
+    // `no field 'first' in 'Pair'` at a PRELUDE span.
+    //
+    // `resolve` reports `Ambiguous` when two DISTINCT modules declare the name
+    // (Haskell 2010 §5.5.2). A shape query folds that to `None`: "what is X's
+    // shape" has no answer when X is ambiguous, and the ambiguity itself is
+    // diagnosed where X is USED.
+
+    /// The declared DATA shape of `name`, as visible from this module.
+    pub(crate) fn data_of(&self, name: &str) -> Option<&DataInfo> {
+        self.env.data_of(name, self.module)
+    }
+
+    /// The declared NEWTYPE of `name`, as visible from this module.
+    pub(crate) fn newtype_of(&self, name: &str) -> Option<&super::ty::NewtypeInfo> {
+        self.env.newtype_of(name, self.module)
+    }
+
+    /// The declared CLASS of `name`, as visible from this module.
+    pub(crate) fn class_of(&self, name: &str) -> Option<&super::ty::TypeclassInfo> {
+        self.env.class_of(name, self.module)
+    }
+
+    /// The type-constructor ARITY of `name`, as visible from this module.
+    pub(crate) fn arity_of(&self, name: &str) -> Option<usize> {
+        self.env.arity_of(name, self.module)
+    }
+
     /// A context for compiling ONE module.
     ///
     /// Every fresh-per-module field is reset here and every accumulated field is
@@ -375,11 +424,12 @@ impl Ctx {
     /// constructor must not rely on.
     pub(crate) fn for_module(
         env: TypeEnv,
+        module: ModuleId,
         mode: Mode,
         schemes: &[(String, Scheme, Option<Expr>)],
         next: TypeVarId,
     ) -> Ctx {
-        Self::for_module_with_entry(env, mode, schemes, next, None)
+        Self::for_module_with_entry(env, module, mode, schemes, next, None)
     }
 
     /// [`Self::for_module`] for a program whose ENTRY is known.
@@ -393,6 +443,7 @@ impl Ctx {
     /// flowed in).
     pub(crate) fn for_module_with_entry(
         env: TypeEnv,
+        module: ModuleId,
         mode: Mode,
         schemes: &[(String, Scheme, Option<Expr>)],
         next: TypeVarId,
@@ -405,6 +456,7 @@ impl Ctx {
             imported_names: HashSet::new(),
             locals: HashMap::new(),
             env,
+            module,
             method_lifting: HashSet::new(),
             type_var_bindings: HashMap::new(),
             retry_inferred_decls: HashSet::new(),
@@ -3995,7 +4047,13 @@ pub fn infer_program_with_entry(
         // as user code (measured: removing this flag changed no test). The flag
         // stays only because the Prelude is typed on its own pass, outside an
         // instance body.
-        let mut pc = Ctx::for_module(env.clone(), mode, &[], 0);
+        let prelude_module = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "prelude")
+            .map(|(id, _)| *id)
+            .expect("the prelude is a compiled module");
+        let mut pc = Ctx::for_module(env.clone(), prelude_module, mode, &[], 0);
         pc.in_instance_body = true;
         infer_decl_group(&mut pc, &env.prelude_decls)?;
         // The Prelude is a MODULE, so its INSTANCE BODIES are typed by the very
@@ -4158,7 +4216,8 @@ pub fn infer_program_with_entry(
     let entry_name: Option<String> = Some("main".to_string())
         .filter(|_| is_main_module)
         .filter(|n| user_decls.iter().any(|d| d.name() == n));
-    let mut ctx = Ctx::for_module_with_entry(env, mode, &prelude_schemes, 0, entry_name);
+    let mut ctx =
+        Ctx::for_module_with_entry(env, main_module, mode, &prelude_schemes, 0, entry_name);
     // §4.5.1: run the module's declaration groups in DEPENDENCY order, then
     // close the module — discharge the constraints unification left, default the
     // rest (§4.5.5 Rule 2, at module completion), and re-resolve the schemes over
@@ -12515,6 +12574,14 @@ mod tests {
             imported_names: HashSet::new(),
             locals: HashMap::new(),
             env: TypeEnv::with_builtins(),
+            module: {
+                let e = TypeEnv::with_builtins();
+                e.modules
+                    .iter()
+                    .find(|(_, m)| m.name == "Compiler")
+                    .map(|(id, _)| *id)
+                    .unwrap_or(0)
+            },
             method_lifting: HashSet::new(),
             type_var_bindings: HashMap::new(),
             retry_inferred_decls: HashSet::new(),
@@ -12797,6 +12864,14 @@ mod tests {
                 imported_names: HashSet::new(),
                 locals: HashMap::new(),
                 env: TypeEnv::with_builtins(),
+                module: {
+                    let e = TypeEnv::with_builtins();
+                    e.modules
+                        .iter()
+                        .find(|(_, m)| m.name == "Compiler")
+                        .map(|(id, _)| *id)
+                        .unwrap_or(0)
+                },
                 method_lifting: HashSet::new(),
                 type_var_bindings: HashMap::new(),
                 retry_inferred_decls: HashSet::new(),
