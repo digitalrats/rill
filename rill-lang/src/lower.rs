@@ -3582,11 +3582,41 @@ impl<'a> Lowerer<'a> {
                             .list_type_args(&lt)
                             .and_then(|inner| inner.first().cloned())
                             .unwrap_or(ValueTy::Double);
-                        // The closure's RESULT type is not known here — only
-                        // its parameter. A free variable says that; it is NOT
-                        // `Void`, which would claim the closure returns unit
-                        // and then reject every element-returning closure.
-                        let ret = self.fresh_sig_var();
+                        // The closure's RESULT type comes from the CALL's own
+                        // expected type when there is one: `concat_map`'s result
+                        // IS the closure's return type (a `List a`), so an
+                        // expected `List (Tuple2 Integer Integer)` fixes the
+                        // closure's `a` to `Tuple2 Integer Integer`. Leaving it
+                        // free made the inner lambda's components independent
+                        // variables, so the result key collapsed to a bare
+                        // `List Tuple2` — measured, and that is what rejected
+                        // `indices` in `check_specialized_result`.
+                        //
+                        // With no expectation a free variable is the honest
+                        // answer; it is NOT `Void`, which would claim the
+                        // closure returns unit and reject every
+                        // element-returning closure.
+                        // `map :: (a -> b) -> List a -> List b` and
+                        // `concat_map :: (a -> List b) -> List a -> List b`:
+                        // the CLOSURE returns `b` for `map` but `List b` for
+                        // `concat_map`, while the CALL's result is `List b` in
+                        // both. Getting this backwards handed `map` an expected
+                        // `b` where its result is `List b`, so the inner tuple
+                        // lost its arguments.
+                        let ret = match (
+                            name,
+                            expected.and_then(|e| {
+                                self.env
+                                    .list_type_args(&e)
+                                    .and_then(|inner| inner.first().cloned())
+                            }),
+                        ) {
+                            ("map", Some(elem)) => elem,
+                            ("concat_map", Some(elem)) => {
+                                ValueTy::Con(self.env.intern("List"), vec![elem])
+                            }
+                            _ => self.fresh_sig_var(),
+                        };
                         let fexp = ValueTy::thunk(elem, ret);
                         let (fr, ft) = self.lower_value_expected(&call_args[0], Some(&fexp))?;
                         arg_regs.push(fr);
@@ -4319,6 +4349,7 @@ impl<'a> Lowerer<'a> {
                                     &class_name,
                                     name,
                                     ty_name.as_str(),
+                                    &cv_subst,
                                     &arg_regs,
                                 ) {
                                     return Ok(hit);
@@ -4437,11 +4468,12 @@ impl<'a> Lowerer<'a> {
                             // (`error "…"`, which is bottom of any type) only
                             // resolves through that expectation, exactly as it
                             // would in the method's own signature.
-                            let body_expected = expected.cloned().or(res_ty);
+                            let body_expected = expected.cloned().or(res_ty.clone());
                             let res = match body_expected.as_ref() {
                                 Some(t) => self.lower_value_expected(&body, Some(t)),
                                 None => self.lower_value(&body),
                             };
+                            if let Ok((_, tt)) = &res {}
                             self.value_locals.pop();
                             self.value_local_ctors.pop();
                             self.method_lifting.remove(&key);
@@ -4654,10 +4686,16 @@ impl<'a> Lowerer<'a> {
                         }
                         let snap = arg_regs.clone();
                         if surplus.is_empty() {
+                            // The container argument's concrete constructor IS
+                            // the solved class variable for a constructor class.
                             if let Some(hit) = self.try_dict_dispatch(
                                 &class_name,
                                 name,
                                 &ctor.as_str(&self.env),
+                                &crate::types::infer::ClassVarSubst::Ctor(
+                                    ctor.as_str(&self.env),
+                                    Vec::new(),
+                                ),
                                 &snap,
                             ) {
                                 return Ok(hit);
@@ -7455,6 +7493,7 @@ impl<'a> Lowerer<'a> {
         class_name: &str,
         name: &str,
         ty_name: &str,
+        cv_subst: &crate::types::infer::ClassVarSubst,
         arg_regs: &[usize],
     ) -> Option<(usize, ValueTy)> {
         if self.in_dict_slot {
@@ -7507,12 +7546,22 @@ impl<'a> Lowerer<'a> {
             .class_of(class_name)
             .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
             .map(|(_, s)| s.clone())?;
+        // The class variable's SOLVED TYPE, not the dispatch KEY: a key is a
+        // rendered spelling (`Tuple2 Integer Integer`) that no `TypeEntry`
+        // answers, so `vty_of_name` returned `None` and every such method's
+        // result fell back to `Double` — measured, a 2-D `range` produced
+        // `List Tuple2` (arguments dropped) and `check_specialized_result`
+        // rejected `indices` for it.
+        let solved = match cv_subst {
+            crate::types::infer::ClassVarSubst::Ty(t) => t.clone(),
+            // A constructor-class dispatch names the head; its applied form is
+            // the key when one exists, else the bare constructor.
+            _ => self.env.vty_of_name(ty_name).unwrap_or(ValueTy::Double),
+        };
         let vty = crate::types::infer::signature_param_and_result_tys_conv(
             self.env,
             &cv,
-            &crate::types::infer::ClassVarSubst::Ty(
-                self.env.vty_of_name(ty_name).unwrap_or(ValueTy::Double),
-            ),
+            &crate::types::infer::ClassVarSubst::Ty(solved),
             &sig,
             // A FRESH variable for every payload position — never `Double`.
             // Lowering has no substitution, so defaulting an open variable here

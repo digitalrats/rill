@@ -1916,16 +1916,16 @@ typeclass Arrow a where {
     first: a b c -> a (Tuple2 b d) (Tuple2 c d);
     compose: a b c -> a c d -> a b d;
     second: a b c -> a (Tuple2 d b) (Tuple2 d c) =
-        k (compose (compose (arr (\ p -> case p of { (a, b) -> Tuple2 (b) (a) })) (first k)) (arr (\ p -> case p of { (a, b) -> Tuple2 (b) (a) })));
+        k (compose (compose (arr (\ p -> case p of { (a, b) -> (b, a) })) (first k)) (arr (\ p -> case p of { (a, b) -> (b, a) })));
     both: a b c -> a d e -> a (Tuple2 b d) (Tuple2 c e) =
         f g (compose (first f) (second g));
     fan: a b c -> a b d -> a b (Tuple2 c d) =
-        f g (compose (arr (\ x -> Tuple2 (x) (x))) (both f g));
+        f g (compose (arr (\ x -> (x, x))) (both f g));
 }
 
 instance (Monad m) => Arrow (Kleisli m) where {
     arr f = Kleisli (\ x -> return (f x));
-    first k = Kleisli (\ p -> case p of { (a, b) -> k.unKleisli a >>= (\ z -> return (Tuple2 (z) (b))) });
+    first k = Kleisli (\ p -> case p of { (a, b) -> k.unKleisli a >>= (\ z -> return ((z, b))) });
     compose k1 k2 = Kleisli (\ x -> k1.unKleisli x >>= (\ y -> k2.unKleisli y));
 }
 
@@ -2410,13 +2410,13 @@ instance Functor Maybe where {
 --  `Monad`/`Applicative` instances in this prelude use these as their `fmap`;
 --  written out because a superclass instance is REQUIRED, not synthesised.
 instance Functor (ST s) where {
-    fmap g m = ST (\s -> case m of { ST run -> case run s of { p -> case p of { (st, a) -> Tuple2 (st) (g a) } } });
+    fmap g m = ST (\s -> case m of { ST run -> case run s of { p -> case p of { (st, a) -> (st, g a) } } });
 }
 instance Functor STM where {
-    fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> case p of { (st, a) -> Tuple2 (st) (g a) } } });
+    fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> case p of { (st, a) -> (st, g a) } } });
 }
 instance Functor IO where {
-    fmap g m = IO (\w -> case m of { IO run -> case run w of { p -> case p of { (st, a) -> Tuple2 (st) (g a) } } });
+    fmap g m = IO (\w -> case m of { IO run -> case run w of { p -> case p of { (st, a) -> (st, g a) } } });
 }
 
 --  The tower is EXPLICIT, as in GHC 9.10.3: `instance Monad T` REQUIRES
@@ -2445,20 +2445,20 @@ instance Monad List where {
 }
 
 instance Applicative (ST s) where {
-    pure x = ST (\s -> Tuple2 (s) (x));
-    (<*>) mf mx = ST (\s -> case mf of { ST runf -> case runf s of { p -> case p of { (st, f) -> case mx of { ST runx -> case runx st of { q -> case q of { (st2, a) -> Tuple2 (st2) (f a) } } } } } });
+    pure x = ST (\s -> (s, x));
+    (<*>) mf mx = ST (\s -> case mf of { ST runf -> case runf s of { p -> case p of { (st, f) -> case mx of { ST runx -> case runx st of { q -> case q of { (st2, a) -> (st2, f a) } } } } } });
 }
 instance Monad (ST s) where {
-    return x = ST (\s -> Tuple2 (s) (x));
+    return x = ST (\s -> (s, x));
     (>>=) act k = ST (\s -> case act of { ST run -> case run s of { p -> case p of { (st, a) -> case k a of { ST run2 -> run2 st } } } });
 };
 
 instance Applicative STM where {
-    pure x = STM (\s -> Tuple2 (s) (x));
-    (<*>) mf mx = STM (\s -> case mf of { STM runf -> case runf s of { p -> case p of { (st, f) -> case mx of { STM runx -> case runx st of { q -> case q of { (st2, a) -> Tuple2 (st2) (f a) } } } } } });
+    pure x = STM (\s -> (s, x));
+    (<*>) mf mx = STM (\s -> case mf of { STM runf -> case runf s of { p -> case p of { (st, f) -> case mx of { STM runx -> case runx st of { q -> case q of { (st2, a) -> (st2, f a) } } } } } });
 }
 instance Monad STM where {
-    return x = STM (\s -> Tuple2 (s) (x));
+    return x = STM (\s -> (s, x));
     (>>=) act k = STM (\s -> case act of { STM run -> case run s of { p -> case p of { (st, a) -> case k a of { STM run2 -> run2 st } } } });
 };
 
@@ -2472,12 +2472,12 @@ instance Applicative IO where {
     --  the pair WITHOUT running `act`. `(>>=)` still ran it by projecting
     --  `p.second`, but `(*>)` discards that component, so its action never ran:
     --  measured `(*>) a b` printed "b" and `do { a; b }` printed "ba".
-    pure x = IO (\w -> Tuple2 (w) (x));
-    (<*>) mf mx = IO (\w -> case mf of { IO runf -> case runf w of { p -> case p of { (st, f) -> case mx of { IO runx -> case runx st of { q -> case q of { (st2, a) -> Tuple2 (st2) (f a) } } } } } });
+    pure x = IO (\w -> (w, x));
+    (<*>) mf mx = IO (\w -> case mf of { IO runf -> case runf w of { p -> case p of { (st, f) -> case mx of { IO runx -> case runx st of { q -> case q of { (st2, a) -> (st2, f a) } } } } } });
     (*>) m k = IO (\w -> case m of { IO run -> case run w of { p -> case p of { (st, _) -> case k of { IO run2 -> run2 st } } } });
 }
 instance Monad IO where {
-    return x = IO (\w -> Tuple2 (w) (x));
+    return x = IO (\w -> (w, x));
     --  As GHC declares it: `(>>) = (*>)` and `(>>=) = bindIO`, with
     --  `bindIO (IO m) k = IO (\s -> case m s of (# new_s, a #) -> unIO (k a) new_s)`.
     (>>) m k = (*>) m k;
@@ -2567,7 +2567,7 @@ instance Ix Integer where {
 --  twice). `range` builds the grid with `concat_map`/`map` over two inclusive
 --  `listRange`s — no recursion, which strict mode bans.
 instance Ix (Tuple2 Int Int) where {
-    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> Tuple2 (i1) (i2)) (listRange (Tuple2 (lo2) (hi2)))) (listRange (Tuple2 (lo1) (hi1))) };
+    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> (i1, i2)) (listRange ((lo2, hi2)))) (listRange ((lo1, hi1))) };
     index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (i1 - lo1) * (hi2 - lo2 + 1) + (i2 - lo2) } };
     inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (lo1 <= i1) && (i1 <= hi1) && (lo2 <= i2) && (i2 <= hi2) } };
     rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> (hi1 - lo1 + 1) * (hi2 - lo2 + 1) };
@@ -2579,7 +2579,7 @@ instance Ix (Tuple2 Int Int) where {
 --  the count are `Int`s by the class's signatures, so they narrow through
 --  `fromInteger` (see the 1-D note); `range` is spelled out for the same reason.
 instance Ix (Tuple2 Integer Integer) where {
-    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> Tuple2 (i1) (i2)) (listRange (Tuple2 (lo2) (hi2)))) (listRange (Tuple2 (lo1) (hi1))) };
+    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> (i1, i2)) (listRange ((lo2, hi2)))) (listRange ((lo1, hi1))) };
     index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> fromInteger ((i1 - lo1) * (hi2 - lo2 + 1) + (i2 - lo2)) } };
     inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (lo1 <= i1) && (i1 <= hi1) && (lo2 <= i2) && (i2 <= hi2) } };
     rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> fromInteger ((hi1 - lo1 + 1) * (hi2 - lo2 + 1)) };
