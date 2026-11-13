@@ -876,7 +876,25 @@ impl Compiler {
                     data: DataInfo::Opaque,
                 },
             };
-            kinds.push(((*name).to_string(), kind));
+            kinds.push(((*name).to_string(), kind.clone()));
+            // Every CONSTRUCTOR is a name of its own, and it NAMES ITS OWNER.
+            // `Compiler` used to omit them, so `Just` resolved through the
+            // type's shape and `Just "x"` reported "`Maybe a` is not a
+            // function".
+            if let NameKind::Record { data, .. } = &kind {
+                for (index, c) in data.constructors().iter().enumerate() {
+                    if c.name == *name {
+                        continue;
+                    }
+                    kinds.push((
+                        c.name.clone(),
+                        NameKind::Constructor {
+                            of: (*name).to_string(),
+                            index,
+                        },
+                    ));
+                }
+            }
         }
         for (name, sig) in out {
             kinds.push((name, NameKind::Signature(sig)));

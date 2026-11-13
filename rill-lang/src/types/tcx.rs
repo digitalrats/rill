@@ -102,6 +102,21 @@ impl TyCtxt {
         // The frame this module compiles under: `TyCtxt` gives each module ONE
         // id, and registration and typing both use it.
         let module = self.env.begin_named_module("<module>");
+        // An incremental module is a module LIKE ANY OTHER, so it gets the same
+        // implicit imports: the prelude its mode selects (Haskell 2010 §5.6.1)
+        // and the FFI catalog. Without them the module saw only `prev.schemes` —
+        // the names it declares — so `Maybe`/`Just` (a `Compiler` declaration)
+        // read as unknown from here. That was invisible while readers consulted
+        // a shared `data_types` table, which held every module's shapes.
+        let implicit_prelude = match mode {
+            crate::mode::Mode::Complete => "lazy-prelude",
+            crate::mode::Mode::Strict => "prelude",
+        };
+        for name in [implicit_prelude, "foreign-catalog"] {
+            if let Some(id) = self.env.module_named(name) {
+                self.env.add_import(module, id);
+            }
+        }
         self.env.register_decls_into(module, decls)?;
         self.env.register_data_decls(module, decls)?;
         self.env.derive_eq_ord();

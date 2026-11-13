@@ -670,6 +670,9 @@ struct Lowerer<'a> {
     /// shapes) carried from inference — the single source of truth for name
     /// resolution in both infer and lower.
     env: &'a TypeEnv,
+    /// The module lowering compiles — the chain start for every name query,
+    /// exactly as in inference.
+    module: crate::types::ty::ModuleId,
     /// The two decisions the evaluator actually takes, derived from the program's
     /// `Mode` at the entry point.
     ///
@@ -815,6 +818,11 @@ fn is_local_function(d: &Decl) -> bool {
 }
 
 impl<'a> Lowerer<'a> {
+    /// The declared DATA shape of `name`, as visible from this module.
+    fn data_of(&self, name: &str) -> Option<&'a crate::types::ty::DataInfo> {
+        self.env.data_of(name, self.module)
+    }
+
     fn fresh_value_reg(&mut self) -> usize {
         let r = self.next_value_reg;
         self.next_value_reg += 1;
@@ -2192,7 +2200,7 @@ impl<'a> Lowerer<'a> {
                 };
                 // A record field belongs to the type's single constructor; a
                 // sum type has no selectors, so it has no field to project.
-                let ctors = match self.env.data_types.get(&rec_name.as_str(&self.env)) {
+                let ctors = match self.data_of(&rec_name.as_str(&self.env)) {
                     Some(DataInfo::Data(ctors)) => ctors.clone(),
                     _ => {
                         return Err(CompileError::Type {
@@ -2262,7 +2270,7 @@ impl<'a> Lowerer<'a> {
                 };
                 // A record field belongs to the type's single constructor; a
                 // sum type has no selectors, so it has no field to project.
-                let ctors = match self.env.data_types.get(&rec_name.as_str(&self.env)) {
+                let ctors = match self.data_of(&rec_name.as_str(&self.env)) {
                     Some(DataInfo::Data(ctors)) => ctors.clone(),
                     _ => {
                         return Err(CompileError::Type {
@@ -2414,7 +2422,7 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 };
                 let ctors: Vec<(String, Vec<ValueTy>)> = match &sum_name {
-                    Some(n) => match self.env.data_types.get(n) {
+                    Some(n) => match self.data_of(n) {
                         Some(info) => info
                             .constructors()
                             .iter()
@@ -2737,7 +2745,7 @@ impl<'a> Lowerer<'a> {
                 if call_args.len() == 1
                     && !self.decls.contains_key(&name)
                     && !self.env.is_newtype(&name)
-                    && !self.env.data_types.contains_key(&name)
+                    && !self.data_of(&name).is_some()
                     && !self.env.field_is_ambiguous(&name)
                 {
                     if let Some((_rec, idx, fty)) = self.env.record_of_field(&name) {
@@ -3610,21 +3618,16 @@ impl<'a> Lowerer<'a> {
                 // while the registry is keyed by `R` (Haskell 2010 §4.1.2), so
                 // asking `data_types` for the constructor name alone left the
                 // record literal unlowered inside a `do` block.
-                let record_ty: Option<String> = if self.env.data_types.contains_key(name)
-                    && self.env.ctor_is_record(name, name)
-                {
-                    // `data R = R { … }`: the constructor shares the type's name.
-                    Some(name.to_string())
-                } else {
-                    self.env
-                        .type_of_ctor(name)
-                        .filter(|t| self.env.ctor_is_record(t, name))
-                };
-                if let Some(info) = record_ty
-                    .as_deref()
-                    .and_then(|t| self.env.data_types.get(t))
-                    .cloned()
-                {
+                let record_ty: Option<String> =
+                    if self.data_of(name).is_some() && self.env.ctor_is_record(name, name) {
+                        // `data R = R { … }`: the constructor shares the type's name.
+                        Some(name.to_string())
+                    } else {
+                        self.env
+                            .type_of_ctor(name)
+                            .filter(|t| self.env.ctor_is_record(t, name))
+                    };
+                if let Some(info) = record_ty.as_deref().and_then(|t| self.data_of(t)).cloned() {
                     match info {
                         DataInfo::Data(ctors) => {
                             // The constructor's DECLARED position is its tag.
@@ -8567,7 +8570,7 @@ impl<'a> Lowerer<'a> {
         // A CONSTRUCTOR that shares its type's name (`data R = R { … }`) is a
         // value: the constructor arm below builds it. Only a name that is a
         // type and NOT a constructor is "a data type, not a value".
-        if self.env.data_types.contains_key(name) && self.env.type_of_ctor(name).is_none() {
+        if self.data_of(name).is_some() && self.env.type_of_ctor(name).is_none() {
             return Err(CompileError::Type {
                 msg: format!("`{name}` is a data type, not a value"),
                 span,
@@ -8640,7 +8643,7 @@ impl<'a> Lowerer<'a> {
         // name, so an ordinary binding still shadows it.
         if !self.decls.contains_key(name)
             && !self.env.is_newtype(name)
-            && !self.env.data_types.contains_key(name)
+            && !self.data_of(name).is_some()
             && !self.env.field_is_ambiguous(name)
         {
             if let Some((rec_name, _idx, _fty)) = self.env.record_of_field(name) {
@@ -9048,7 +9051,7 @@ impl<'a> Lowerer<'a> {
             || name == crate::ir::VALUE_FAULT_PRIMITIVE
             || name == crate::ir::RATIO_PERCENT_PRIMITIVE
             || name == crate::ir::GCD_PRIMITIVE
-            || self.env.data_types.contains_key(name)
+            || self.data_of(name).is_some()
             || self.env.is_newtype(name)
             || self.env.newtype_of_ctor(name).is_some()
             || self.sum_ctor(name).is_some()
@@ -10838,7 +10841,7 @@ impl<'a> Lowerer<'a> {
     /// (declared in multiple sum types — inference already rejected that).
     fn sum_ctor(&self, name: &str) -> Option<(String, usize, Vec<ValueTy>)> {
         let mut found: Option<(String, usize, Vec<ValueTy>)> = None;
-        for (tname, info) in &self.env.data_types {
+        for (tname, info) in self.env.data_entries() {
             for (idx, c) in info.constructors().iter().enumerate() {
                 if c.name == name {
                     if found.is_some() {
@@ -10860,7 +10863,7 @@ impl<'a> Lowerer<'a> {
     /// (`data T = C !Int`), so lowering forces that argument to WHNF at
     /// construction. Empty for non-sum or out-of-range lookups.
     fn ctor_payload_bangs(&self, sum_name: &str, ctor_idx: usize) -> Vec<bool> {
-        match self.env.data_types.get(sum_name) {
+        match self.data_of(sum_name) {
             Some(info) => info
                 .constructors()
                 .get(ctor_idx)
@@ -10980,7 +10983,7 @@ impl<'a> Lowerer<'a> {
                     if !visiting.insert(name.as_str(&self.env)) {
                         return 1;
                     }
-                    let s = match self.env.data_types.get(&name.as_str(&self.env)) {
+                    let s = match self.data_of(&name.as_str(&self.env)) {
                         // One rule for every declared type: the bound is 1 plus
                         // the LARGEST constructor's full field subtree, because
                         // which constructor runs is a runtime choice. A product
@@ -12164,6 +12167,7 @@ fn lower_module(
         value_locals: Vec::new(),
         value_local_ctors: Vec::new(),
         env: &tp.type_env,
+        module: tp.module,
         policy: mode.policy(),
         value_inline: HashSet::new(),
         method_lifting: HashSet::new(),
@@ -12655,6 +12659,7 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            module: 0,
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -12703,6 +12708,7 @@ mod tests {
     /// that `free_vars` must still handle correctly).
     fn lw<'a>(env: &'a TypeEnv, cafs: &'a HashSet<String>) -> Lowerer<'a> {
         Lowerer {
+            module: 0,
             literal_instances: HashMap::new(),
             decls: HashMap::new(),
             cafs,
@@ -13005,6 +13011,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
@@ -13036,6 +13043,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
@@ -13072,6 +13080,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
@@ -13115,6 +13124,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
             literal_instances: HashMap::new(),

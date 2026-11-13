@@ -27,6 +27,9 @@ pub struct TypedProgram {
     /// then the user's. Use [`main_decls`](Self::main_decls) for the source
     /// module's own top-level declarations.
     pub program: Module,
+    /// The module whose declarations this program carries — the START of every
+    /// name chain lowering resolves.
+    pub module: ModuleId,
     /// `module Main`'s own top-level declarations, before the Prelude is merged
     /// in.
     ///
@@ -391,6 +394,11 @@ impl Ctx {
     /// The declared DATA shape of `name`, as visible from this module.
     pub(crate) fn data_of(&self, name: &str) -> Option<&DataInfo> {
         self.env.data_of(name, self.module)
+    }
+
+    /// Whether `name` is itself a declared TYPE (not a constructor of one).
+    pub(crate) fn is_declared_type(&self, name: &str) -> bool {
+        self.env.is_declared_type(name, self.module)
     }
 
     /// The declared NEWTYPE of `name`, as visible from this module.
@@ -1417,10 +1425,10 @@ fn applied_result(ctx: &mut Ctx, vty: &ValueTy, n: usize) -> Option<ValueTy> {
 /// Names of sum types that declare a constructor with the given name.
 fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<String> {
     ctx.env
-        .data_types
-        .iter()
+        .data_entries()
+        .into_iter()
         .filter_map(|(tname, info)| match info {
-            info if info.constructor(ctor).is_some() => Some(tname.clone()),
+            info if info.constructor(ctor).is_some() => Some(tname),
             _ => None,
         })
         .collect()
@@ -1428,9 +1436,20 @@ fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<String> {
 
 /// The payload value types of `ctor` within the sum type `sum_name`.
 fn sum_ctor_payload(ctx: &Ctx, sum_name: &str, ctor: &str) -> Option<Vec<ValueTy>> {
+    ctx.data_of(sum_name)?
+        .fields_of(ctor)
+        .map(|fields| fields.iter().map(|f| f.ty.clone()).collect())
+}
+
+/// [`sum_ctor_payload`] for a constructor declared in `module`.
+fn sum_ctor_payload_from(
+    ctx: &Ctx,
+    sum_name: &str,
+    ctor: &str,
+    module: crate::types::ty::ModuleId,
+) -> Option<Vec<ValueTy>> {
     ctx.env
-        .data_types
-        .get(sum_name)?
+        .data_of(sum_name, module)?
         .fields_of(ctor)
         .map(|fields| fields.iter().map(|f| f.ty.clone()).collect())
 }
@@ -1463,9 +1482,17 @@ fn sum_ctor_payload(ctx: &Ctx, sum_name: &str, ctor: &str) -> Option<Vec<ValueTy
 /// `Var(1)` in place would make two independent uses (`x = C 1.0`, `y = C
 /// "s"`) alias one variable and conflict. Each surplus placeholder gets a
 /// FRESH var per instantiation instead, so the uses cannot alias.
-fn sum_ctor_scheme(ctx: &mut Ctx, sum_name: &str, ctor: &str) -> (Vec<ValueTy>, ValueTy) {
-    let payload = sum_ctor_payload(ctx, sum_name, ctor).unwrap_or_default();
-    let arity = ctx.env.type_ctor_arity(sum_name).unwrap_or(0);
+fn sum_ctor_scheme_from(
+    ctx: &mut Ctx,
+    sum_name: &str,
+    ctor: &str,
+    module: crate::types::ty::ModuleId,
+) -> (Vec<ValueTy>, ValueTy) {
+    let payload = sum_ctor_payload_from(ctx, sum_name, ctor, module).unwrap_or_default();
+    // The OWNER's arity, read in the OWNER's module: `Maybe` is a `Compiler`
+    // declaration, so asking from a module that merely imports it answered 0
+    // and `Just` typed as a non-function.
+    let arity = ctx.env.arity_of(sum_name, module).unwrap_or(0);
     let result_args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
     // One substitution list shared by every payload entry, so a placeholder
     // that appears twice in one constructor still means ONE type. Positions past
@@ -4124,12 +4151,21 @@ pub fn infer_program_with_entry(
     // OWNERSHIP exposed it — measured: `data_of("Pair", main)` was `None` while
     // `data_types` still held `Pair`, because `Main` imported nothing.
     let main_module = env.begin_named_module(&module_name);
+    // The program's IMPLICIT imports: the prelude its mode selects (Haskell
+    // 2010 §5.6.1) plus the compiler's FFI catalog, which supplies the foreign
+    // declarations every module may call (`smooth`, `eq_parametric`, …) and the
+    // record types their signatures name.
+    //
+    // They are imported rather than looked up in a shared table: a program that
+    // names `EqConfig` must SEE it, and visibility is what ownership means.
     let implicit_prelude = match program.mode {
         Mode::Complete => "lazy-prelude",
         Mode::Strict => "prelude",
     };
-    if let Some(prelude) = env.module_named(implicit_prelude) {
-        env.add_import(main_module, prelude);
+    for name in [implicit_prelude, "foreign-catalog"] {
+        if let Some(id) = env.module_named(name) {
+            env.add_import(main_module, id);
+        }
     }
     env.register_decls_into(main_module, &user_decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
@@ -4372,6 +4408,7 @@ pub fn infer_program_with_entry(
     };
     Ok(TypedProgram {
         program: program.clone(),
+        module: ctx.module,
         main_decls: user_decls,
         decl_schemes: ctx.decls.clone(),
         cafs,
@@ -6652,9 +6689,7 @@ fn bind_pattern(
                 // unknown to the matcher.
                 ValueTy::Con(n, _)
                     if ctx
-                        .env
-                        .data_types
-                        .get(&n.as_str(&ctx.env))
+                        .data_of(&n.as_str(&ctx.env))
                         .is_some_and(|i| !i.constructors().is_empty()) =>
                 {
                     n.as_str(&ctx.env)
@@ -6827,7 +6862,7 @@ fn check_exhaustive_sum(
     arms: &[MatchArm],
     span: Span,
 ) -> Result<(), CompileError> {
-    let ctors: Vec<String> = match ctx.env.data_types.get(sum_name) {
+    let ctors: Vec<String> = match ctx.data_of(sum_name) {
         Some(info) => info.constructors().iter().map(|c| c.name.clone()).collect(),
         _ => return Ok(()),
     };
@@ -7094,18 +7129,17 @@ fn infer_expr_expected(
             let wanted = expected.as_ref().map(|e| ctx.subst.resolve_value(e));
             if let Some(ValueTy::Con(name, cargs)) = wanted {
                 if cargs.is_empty() {
-                    let ctor_fields: Option<Vec<(String, ValueTy)>> =
-                        match ctx.env.data_types.get(&name.as_str(&ctx.env)) {
-                            Some(crate::types::ty::DataInfo::Data(ctors)) => {
-                                ctors.first().map(|c| {
-                                    c.fields
-                                        .iter()
-                                        .filter_map(|f| f.name.clone().map(|n| (n, f.ty.clone())))
-                                        .collect()
-                                })
-                            }
-                            _ => None,
-                        };
+                    let ctor_fields: Option<Vec<(String, ValueTy)>> = match ctx
+                        .data_of(&name.as_str(&ctx.env))
+                    {
+                        Some(crate::types::ty::DataInfo::Data(ctors)) => ctors.first().map(|c| {
+                            c.fields
+                                .iter()
+                                .filter_map(|f| f.name.clone().map(|n| (n, f.ty.clone())))
+                                .collect()
+                        }),
+                        _ => None,
+                    };
                     if let Some(declared) = ctor_fields {
                         for (fname, fty) in declared {
                             if let Some((_, e)) =
@@ -7160,9 +7194,9 @@ fn infer_expr_expected(
             // record stays deferred as before).
             let rec_candidates: Vec<String> = ctx
                 .env
-                .data_types
-                .iter()
-                .filter_map(|(n, info)| info.field_named(field).map(|_| n.clone()))
+                .data_entries()
+                .into_iter()
+                .filter_map(|(n, info)| info.field_named(field).map(|_| n))
                 .collect();
             let rec_expected = if rec_candidates.len() == 1 {
                 let rec_name = &rec_candidates[0];
@@ -7192,7 +7226,7 @@ fn infer_expr_expected(
             }
             match &t.vty {
                 ValueTy::Con(name, args) if !ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
-                    match ctx.env.data_types.get(&name.as_str(&ctx.env)) {
+                    match ctx.data_of(&name.as_str(&ctx.env)) {
                         // An OPAQUE type is a handle: it has no fields, and saying so
                         // is a different answer from "no field `x` here".
                         Some(DataInfo::Opaque) => Err(CompileError::Type {
@@ -7270,9 +7304,7 @@ fn infer_expr_expected(
                     // is called with a concrete argument (`reduce` β-reduces).
                     let field_ty = match &rec_expected {
                         Some(ValueTy::Con(name, args)) => ctx
-                            .env
-                            .data_types
-                            .get(&name.as_str(&ctx.env))
+                            .data_of(&name.as_str(&ctx.env))
                             .and_then(|info| info.field_named(field))
                             .map(|(_, ft)| {
                                 if args.is_empty() {
@@ -7313,19 +7345,14 @@ fn infer_expr_expected(
             }
             match &rt.vty {
                 ValueTy::Con(name, args) => {
-                    if matches!(
-                        ctx.env.data_types.get(&name.as_str(&ctx.env)),
-                        Some(DataInfo::Opaque)
-                    ) {
+                    if matches!(ctx.data_of(&name.as_str(&ctx.env)), Some(DataInfo::Opaque)) {
                         return Err(CompileError::Type {
                             msg: format!("opaque type `{}` has no fields", ctx.env.name_of(*name)),
                             span: *span,
                         });
                     }
                     let fty = ctx
-                        .env
-                        .data_types
-                        .get(&name.as_str(&ctx.env))
+                        .data_of(&name.as_str(&ctx.env))
                         .and_then(|info| info.field_named(field))
                         .map(|(_, f)| substitute_field_params(&f.ty, args));
                     let fty = match fty {
@@ -7469,10 +7496,7 @@ fn infer_expr_expected(
             // An opaque value has no constructors or fields to inspect: it
             // cannot be pattern-matched (`data W; f w = case w of { … }`).
             if let ValueTy::Con(name, _) = &resolved {
-                if matches!(
-                    ctx.env.data_types.get(&name.as_str(&ctx.env)),
-                    Some(DataInfo::Opaque)
-                ) {
+                if matches!(ctx.data_of(&name.as_str(&ctx.env)), Some(DataInfo::Opaque)) {
                     return Err(CompileError::Type {
                         msg: format!("opaque type `{}` cannot be matched", ctx.env.name_of(*name)),
                         span: *span,
@@ -8184,10 +8208,21 @@ fn infer_ref_expected(
 /// The original `infer_ref` body: resolve a named reference (data type, sum
 /// constructor, newtype, nullary constructor, method, builtin, decl, local).
 fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, CompileError> {
-    // Data-type names and constructors are checked before builtins/user decls:
-    // `Point` (record type) is a value channel; a bare sum constructor like
-    // `Circle` must be applied to its payload.
-    if let Some(info) = ctx.env.data_types.get(name) {
+    // A CONSTRUCTOR reference is handled FIRST: it is a value name, and
+    // `data_of` would answer with its OWNER's shape, which would make the
+    // constructor look like the type (`False` reported "is a sum type").
+    if let Some((owner, owner_module)) = ctx.env.constructor_owner_of(name, ctx.module) {
+        // The scheme is built from the OWNER's arity and the CONSTRUCTOR's
+        // payload, resolved from the module that DECLARED them: `Just` lives in
+        // `Compiler`, and looking it up from the reader's chain made its type
+        // unbuildable (`Maybe a` "is not a function").
+        let (params, ret) = sum_ctor_scheme_from(ctx, &owner, name, owner_module);
+        let what = format!("constructor `{name}`");
+        return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
+    }
+    // Data-type names are checked before builtins/user decls: `Point` (record
+    // type) is a value channel.
+    if let Some(info) = ctx.data_of(name) {
         match info {
             // A PRODUCT's type name doubles as its constructor ONLY when the
             // declaration actually names its constructor after the type
@@ -8210,7 +8245,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                 // type-check as the TYPE and then recurse without bound when the
                 // value was forced (measured: stack overflow on `main = z`),
                 // because the reference resolved back to itself.
-                let (params, ret) = sum_ctor_scheme(ctx, name, name);
+                let (params, ret) = sum_ctor_scheme_from(ctx, name, name, ctx.module);
                 let what = format!("constructor `{name}`");
                 return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
             }
@@ -8284,7 +8319,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                 span,
             });
         };
-        let (params, ret) = sum_ctor_scheme(ctx, &sum_name, name);
+        let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, ctx.module);
         let what = format!("constructor `{name}`");
         return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
     }
@@ -9871,7 +9906,11 @@ fn infer_apply_impl_inner(
     // keyed by `R` (Haskell 2010 §4.1.2). Falling back to `data_types.get(name)`
     // alone made a differently-named constructor unresolvable, and the record
     // literal typed as a function.
-    let data_name: Option<String> = if ctx.env.data_types.contains_key(name) {
+    // "Is `name` itself a TYPE?" — not "does it have a shape". A CONSTRUCTOR has
+    // its owner's shape (`data_of("False")` answers with `Bool`'s), so asking
+    // `data_of` here made `False` reach the type arm and report
+    // `cannot unify Bool with False`.
+    let data_name: Option<String> = if ctx.is_declared_type(name) {
         // Any name the registry knows as a DATA type reaches its own arm
         // below, which distinguishes a product from a sum from an OPAQUE
         // handle (`data World;`) and gives each its own wording.
@@ -9886,11 +9925,7 @@ fn infer_apply_impl_inner(
             .type_of_ctor(name)
             .filter(|t| ctx.env.ctor_is_record(t, name))
     };
-    if let Some(info) = data_name
-        .as_deref()
-        .and_then(|t| ctx.env.data_types.get(t))
-        .cloned()
-    {
+    if let Some(info) = data_name.as_deref().and_then(|t| ctx.data_of(t)).cloned() {
         match info {
             DataInfo::Data(ctors_all) => {
                 // Whether the constructor the program SPELLS is a record. A sum's
@@ -10230,7 +10265,7 @@ fn infer_apply_impl_inner(
         // parameters, so the argument binds the sum's parameter (`Just 5.0` is
         // `Maybe Double`, `Left 5.0` is `Either Double ?` — the match pin pads
         // the scrutinee to `arity`, so the arities must agree).
-        let (params, ret) = sum_ctor_scheme(ctx, &sum_name, name);
+        let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, ctx.module);
         let what = format!("constructor `{name}`");
         return apply_args_curried(ctx, &params, &ret, args, span, &what, ArgUnify::Exact);
     }

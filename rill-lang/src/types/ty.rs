@@ -3061,21 +3061,19 @@ fn import_module(
             // THAT constructor ALONE: a value-position reference requires
             // `ctors.len() == 1 && ctors[0].name == name`. Sharing the whole
             // shape made `main = False` report "`False` is a sum type".
-            let built = match &info {
-                DataInfo::Data(v) => v.clone(),
-                _ => Vec::new(),
-            };
-            for (i, c) in ctors.iter().enumerate() {
+            for (index, c) in ctors.iter().enumerate() {
                 if c.name == *name {
                     continue;
                 }
-                let own = DataInfo::Data(vec![built[i].clone()]);
+                // A constructor NAMES ITS OWNER. Giving it the type's `DataInfo`
+                // (in whole or in part) made it indistinguishable from the type
+                // it builds — measured as `cannot unify Bool with False`.
                 if let Err(e) = env.bind(
                     &c.name,
                     module,
-                    NameKind::Sum {
-                        data: own,
-                        arity: tyvars.len(),
+                    NameKind::Constructor {
+                        of: name.clone(),
+                        index,
                     },
                 ) {
                     panic!("compiler-owned prelude declares `{}` twice: {e}", c.name);
@@ -5107,6 +5105,60 @@ impl TypeEnv {
             NameKind::Newtype(info) => Some(info),
             _ => None,
         })
+    }
+
+    /// The TYPE a constructor builds, and the module that declares it.
+    pub fn constructor_owner_of(&self, name: &str, from: ModuleId) -> Option<(String, ModuleId)> {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Constructor { of, .. } => Some((of.clone(), b.module)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The TYPE a constructor builds, as visible from `from`.
+    pub fn constructor_owner(&self, name: &str, from: ModuleId) -> Option<String> {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                // ONLY `Constructor` marks a constructor. A `data Pair = Pair`
+                // is the TYPE, and its single constructor shares the spelling —
+                // treating that as a constructor made `EqConfig` resolve to
+                // itself instead of its shape.
+                NameKind::Constructor { of, .. } => Some(of.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `name` is a declared CONSTRUCTOR, as visible from `from`.
+    pub fn is_constructor(&self, name: &str, from: ModuleId) -> bool {
+        matches!(
+            self.resolve(name, NameSpace::Type, from),
+            Resolution::Declared(b) if matches!(b.kind, NameKind::Constructor { .. })
+        )
+    }
+
+    /// Whether `name` is itself a declared TYPE, as visible from `from`.
+    ///
+    /// Distinct from "has a shape": a CONSTRUCTOR answers `data_of` with its
+    /// OWNER's shape, so a caller asking this question must look at the
+    /// declaration's kind, not at the shape it resolves to.
+    pub fn is_declared_type(&self, name: &str, from: ModuleId) -> bool {
+        match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => matches!(
+                b.kind,
+                NameKind::Record { .. }
+                    | NameKind::Sum { .. }
+                    | NameKind::Abstract { .. }
+                    | NameKind::Newtype(_)
+                    | NameKind::Alias(_)
+                    | NameKind::Class(_)
+            ),
+            _ => false,
+        }
     }
 
     /// Whether `name` is declared as a newtype.
@@ -8103,15 +8155,15 @@ mod seeding_shape_tests {
     fn a_constructor_binding_carries_only_itself() {
         let env = TypeEnv::with_builtins();
         let binding = env.declarations_of("False").next().expect("False is bound");
-        let data = match &binding.kind {
-            NameKind::Sum { data, .. } | NameKind::Record { data, .. } => data,
-            other => panic!("expected a shape, got {other:?}"),
+        // A constructor NAMES ITS OWNER since the shape moved to the type: it is
+        // a value-space name with no shape of its own, so "carries only itself"
+        // is now stated by the binding kind.
+        let (of, index) = match &binding.kind {
+            NameKind::Constructor { of, index } => (of.clone(), *index),
+            other => panic!("expected a constructor binding, got {other:?}"),
         };
-        assert_eq!(
-            data.constructors().len(),
-            1,
-            "a constructor's own binding must not carry its siblings"
-        );
+        assert_eq!(of, "Bool", "`False` belongs to `Bool`");
+        assert_eq!(index, 0, "`False` is the first constructor");
     }
 }
 
