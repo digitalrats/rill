@@ -21,8 +21,62 @@ use std::collections::HashMap;
 
 use crate::types::symbol::Interner;
 use crate::types::ty::{
-    ConstructorField, ConstructorInfo, DataInfo, NameKind, ValueTy, BUILTIN_CTOR_KINDS,
+    ConstructorField, ConstructorInfo, DataInfo, Levity, NameKind, ValueTy, BUILTIN_CTOR_KINDS,
 };
+
+/// The four SCALAR types the language supplies.
+///
+/// `Int`, `Double`, `String` and `()` are the leaves every other type is built
+/// from. Their properties describe the type itself — what it denotes, its
+/// levity, whether FFI may take it, whether a buffer may hold it — so they live
+/// with the declaration rather than in a separate scalar registry.
+///
+/// `Integer` is deliberately ABSENT: it is `data Integer = IS Int# | …` in the
+/// PRIMITIVES text, a declared sum with an `Int#` payload, and registering it
+/// here too would give one name two types.
+pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
+    let lifted = |vty: ValueTy, ffi_scalar: bool, buffer_element: bool| NameKind::Scalar {
+        vty,
+        levity: Levity::Lifted,
+        ffi_scalar,
+        buffer_element,
+    };
+    let unlifted = |vty: ValueTy| NameKind::Scalar {
+        vty,
+        levity: Levity::Unlifted,
+        ffi_scalar: false,
+        buffer_element: false,
+    };
+    vec![
+        // The numeric leaves. `Double` is the one a buffer holds — the signal
+        // sample type the runtime materialises as `Value::Double`.
+        ("Int".to_string(), lifted(ValueTy::Int, true, false)),
+        ("Double".to_string(), lifted(ValueTy::Double, true, true)),
+        ("String".to_string(), lifted(ValueTy::String, true, false)),
+        // `()` is inhabited (Haskell 2010's `data Unit = ()`) but is not a value
+        // the host can pass through the FFI boundary.
+        ("()".to_string(), lifted(ValueTy::Unit, false, false)),
+        // `Buffer` is deliberately ABSENT: the PRELUDE declares it as a CLASS
+        // (`typeclass Buffer a`), and declaring it here too gave one name TWO
+        // owners — measured, §5.5.2 reports `Ambiguous occurrence 'Buffer'` at
+        // the use, which broke every buffer signature.
+        // The UNBOXED primitives. Their LEVITY is the load-bearing fact —
+        // GHC 9.10.3: `:kind Int#` is `TYPE IntRep` — so it is stated with the
+        // declaration, and every consumer asks the declaration.
+        (
+            "Int#".to_string(),
+            unlifted(ValueTy::Prim(names.intern("Int#"))),
+        ),
+        (
+            "Double#".to_string(),
+            unlifted(ValueTy::Prim(names.intern("Double#"))),
+        ),
+        (
+            "ByteArray#".to_string(),
+            unlifted(ValueTy::Prim(names.intern("ByteArray#"))),
+        ),
+    ]
+}
 
 /// The `Compiler` module's declarations, assembled.
 #[derive(Debug, Clone, Default)]
@@ -735,10 +789,20 @@ impl Compiler {
         // generator and what a buffer-returning `main` yields), so these are
         // written against `Buffer` rather than the `FixedBuffer Double` spelling
         // used inside `foreign` declarations.
+        // `Buffer` is a CLASS, not a type: a buffer value's type is the
+        // constructor application `FixedBuffer Double` (the class's instance is
+        // `instance Buffer (FixedBuffer Double)`). A signature naming `Buffer`
+        // as a type would be `unknown type name` — measured.
+        let buf = || {
+            crate::ast::TypeExpr::TApp(
+                "FixedBuffer".to_string(),
+                vec![crate::ast::TypeExpr::TName("Double".into())],
+            )
+        };
         out.push((
             "arrayFromBuffer".to_string(),
             crate::ast::TypeExpr::TFunc(
-                vec![tv("Buffer")],
+                vec![buf()],
                 Box::new(array(vec![tv("Int"), tv("Double")])),
             ),
         ));
@@ -746,7 +810,7 @@ impl Compiler {
             "bufferFromArray".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![array(vec![tv("Int"), tv("Double")])],
-                Box::new(tv("Buffer")),
+                Box::new(buf()),
             ),
         ));
         // The explicit `Double → Buffer` constructor. There is no implicit
@@ -755,7 +819,7 @@ impl Compiler {
         // `bufferFromArray`.
         out.push((
             "bufferFromDouble".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(tv("Buffer"))),
+            crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(buf())),
         ));
         // The two primitives the language-level array surface needs but the
         // flat storage layer cannot express:
@@ -789,15 +853,22 @@ impl Compiler {
         ));
 
         // Turn the vocabulary into KINDS, once, here.
+        let scalars = scalar_kinds(names);
         let mut kinds: Vec<(String, NameKind)> =
-            Vec::with_capacity(BUILTIN_CTOR_KINDS.len() + out.len());
+            Vec::with_capacity(BUILTIN_CTOR_KINDS.len() + out.len() + scalars.len());
+        for (name, kind) in scalars {
+            kinds.push((name, kind));
+        }
         for (name, arity) in BUILTIN_CTOR_KINDS {
             let kind = match data_types.get(*name) {
                 Some(data @ DataInfo::Data(_)) => NameKind::Record {
                     data: data.clone(),
                     arity: *arity,
                 },
-                _ => NameKind::Abstract { arity: *arity },
+                _ => NameKind::Abstract {
+                    arity: *arity,
+                    levity: Levity::Lifted,
+                },
             };
             kinds.push(((*name).to_string(), kind));
         }

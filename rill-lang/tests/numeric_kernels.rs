@@ -414,7 +414,7 @@ fn a_buffer_abs_reached_through_a_function_definition_is_the_same_block() {
     // bounds guard compare against the wrong length.
     let direct = run_block("abs (sine 440.0 0.5 0.0)");
     let via_def = run_block_with(
-        "g :: Buffer -> Buffer;\ng x = abs x;",
+        "g :: FixedBuffer Double -> FixedBuffer Double;\ng x = abs x;",
         "g (sine 440.0 0.5 0.0)",
     );
     assert_eq!(
@@ -427,18 +427,18 @@ fn a_buffer_abs_reached_through_a_function_definition_is_the_same_block() {
     }
     // The other two kernels have the same fragment-relative destination.
     let neg_def = run_block_with(
-        "g :: Buffer -> Buffer;\ng x = negate x;",
+        "g :: FixedBuffer Double -> FixedBuffer Double;\ng x = negate x;",
         "g (sine 440.0 0.5 0.0)",
     );
     assert_eq!(neg_def, run_block("negate (sine 440.0 0.5 0.0)"));
     let sg_def = run_block_with(
-        "g :: Buffer -> Buffer;\ng x = signum x;",
+        "g :: FixedBuffer Double -> FixedBuffer Double;\ng x = signum x;",
         "g (sine 440.0 0.5 0.0)",
     );
     assert_eq!(sg_def, run_block("signum (sine 440.0 0.5 0.0)"));
     // And the equality surface the reviewer's reproduction used must not panic.
     assert_eq!(
-        run_io("g :: Buffer -> Buffer;\ng x = abs x;\nmain = do { write (Just (show (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
+        run_io("g :: FixedBuffer Double -> FixedBuffer Double;\ng x = abs x;\nmain = do { write (Just (show (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
         "True"
     );
     assert_eq!(
@@ -460,11 +460,11 @@ fn a_buffer_from_integer_reached_through_a_function_definition_fills_its_own_blo
     // sample. Comparing through a `show (… == …)` would assert buffer
     // equality, which is answered by identity (open defect, Task 5b).
     let got = run_block_with(
-        "f :: Buffer -> Int -> Buffer;\nf b n = b + fromInteger n;\n",
+        "f :: FixedBuffer Double -> Int -> FixedBuffer Double;\nf b n = b + fromInteger n;\n",
         "f (square 0.0 1.0 0.0) 2",
     );
     let want = run_block_with(
-        "g :: Buffer -> Int -> Buffer;\ng b n = b + fromInteger n;\n",
+        "g :: FixedBuffer Double -> Int -> FixedBuffer Double;\ng b n = b + fromInteger n;\n",
         "(square 0.0 1.0 0.0) + fromInteger 2",
     );
     assert_eq!(

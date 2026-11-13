@@ -885,7 +885,7 @@ fn a_nullary_method_inside_a_buffer_operand_still_resolves() {
     rill_lang::register::register_foreign_generators(&mut ffi);
     let src = "module Test where\ntypeclass Zero a where { zero: a; }\n\
                instance Zero (FixedBuffer Double) where { zero = sine 440.0 0.5 0.0; }\n\
-               x :: Buffer = sine 440.0 0.5 0.0 + zero;\n\
+               x :: FixedBuffer Double = sine 440.0 0.5 0.0 + zero;\n\
                main = 0.0;";
     let ir = rill_lang::compile_eval::<f32, 256>(src, "x", Mode::Complete)
         .expect("a nullary method in a Buffer operand must resolve by the expected type");
@@ -907,7 +907,7 @@ fn a_literal_does_not_widen_into_a_buffer_parameter() {
     // Fractional (FixedBuffer Double)`). The shared rule used the operator path's
     // literal carve-out — a literal in a `Buffer` parameter position is that
     // buffer's constant — for EVERY application, so this compiled.
-    match infer_err("main = ((\\b -> b) 1.0) :: Buffer;")
+    match infer_err("main = ((\\b -> b) 1.0) :: FixedBuffer Double;")
         .expect("a literal must not widen into a Buffer parameter")
     {
         rill_lang::CompileError::Type { msg, .. } => assert!(
@@ -937,7 +937,7 @@ fn a_literal_at_a_builtin_buffer_parameter_is_that_buffers_constant() {
         "main",
         Mode::Strict,
     )
-    .expect("a literal at a Buffer parameter is that buffer's constant");
+    .expect("a literal at a buffer parameter is that buffer's constant");
     let mut world = WorldState::<f32, 256>::new(rill_lang::program::WorldConfig {
         ffi: Some(ffi),
         params: rill_core::Params::new(RATE),
@@ -952,7 +952,7 @@ fn a_literal_at_a_builtin_buffer_parameter_is_that_buffers_constant() {
     );
     // A NON-literal still does not widen into a `Buffer` parameter.
     assert!(
-        infer_err("main = ((\\b -> b) 1.0) :: Buffer;").is_some(),
+        infer_err("main = ((\\b -> b) 1.0) :: FixedBuffer Double;").is_some(),
         "a non-literal must not widen into a Buffer parameter"
     );
 }

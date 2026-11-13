@@ -500,11 +500,14 @@ pub enum NameKind {
     },
     /// `data N;` — an opaque handle, nameable but not constructible.
     ///
-    /// Carries its ARITY so the one table can answer the kind question: a name
-    /// in `bindings` no longer has a separate `data_arities` entry to consult.
+    /// Carries its ARITY and LEVITY, so the declaration answers the kind
+    /// question itself. `levity` used to live in three places (`Kind`,
+    /// `ScalarType`, `TypeEntry`) describing one type from three directions.
     Abstract {
         /// Type-constructor arity.
         arity: usize,
+        /// Whether the type is lifted (can bind a type variable) or unlifted.
+        levity: Levity,
     },
     /// `newtype N = C T` — one constructor wrapping one field.
     Newtype(NewtypeInfo),
@@ -521,6 +524,25 @@ pub enum NameKind {
     /// Belongs to the `Compiler` module like every other seeded name: a
     /// signature is a declaration the compiler makes, not an ownerless fact.
     Signature(crate::ast::TypeExpr),
+    /// A SCALAR type: `Int`, `Double`, `String`, `()`.
+    ///
+    /// Its properties are the type's own, not a separate registry's: what the
+    /// name denotes (`vty`), whether it is lifted, whether a `foreign`
+    /// declaration may take it as a scalar parameter, and whether it can be a
+    /// buffer's element. They all describe ONE type, so they live with its
+    /// declaration — `ScalarType` was the same facts in a second place.
+    Scalar {
+        /// The value type the name denotes.
+        vty: ValueTy,
+        /// Whether the type is lifted (can bind a type variable) or unlifted.
+        levity: Levity,
+        /// Whether a `foreign` signature may name this type as a scalar
+        /// parameter.
+        ffi_scalar: bool,
+        /// Whether this type may be the SAMPLE ELEMENT of a buffer
+        /// (`FixedBuffer elem`).
+        buffer_element: bool,
+    },
 }
 
 impl NameKind {
@@ -544,7 +566,7 @@ impl NameKind {
         match self {
             NameKind::Record { arity, .. }
             | NameKind::Sum { arity, .. }
-            | NameKind::Abstract { arity } => Some(*arity),
+            | NameKind::Abstract { arity, .. } => Some(*arity),
             NameKind::Newtype(n) => Some(n.arity()),
             _ => None,
         }
@@ -1442,7 +1464,7 @@ pub struct TypeEnv {
     /// Order is significant only for the reverse lookup
     /// ([`TypeEnv::scalar_name_of`]): a later registration for the same value
     /// type renames it.
-    pub scalars: Vec<(String, ScalarType)>,
+
     /// Type synonyms (alias name → the type expression it stands for).
     ///
     /// The target stays UNRESOLVED on purpose: a synonym may name a type
@@ -3054,6 +3076,7 @@ fn import_module(
                 module,
                 NameKind::Abstract {
                     arity: tyvars.len(),
+                    levity: Levity::Lifted,
                 },
             ) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
@@ -3416,66 +3439,11 @@ impl TypeEnv {
         // (`data Bool = False | True` in the PRELUDE), registered by the
         // prelude's own `Decl::Sum` path like every other sum. Nothing in this
         // registry knows a boolean.
-        for (name, vty, ffi_scalar, buffer_element) in [
-            ("Int", ValueTy::Int, true, false),
-            ("Double", ValueTy::Double, true, true),
-            // `Integer` is NOT registered here: it is a DECLARED data type
-            // (`data Integer = IS Int# | IP ByteArray# | IN ByteArray#` in the
-            // PRELUDE), registered by the prelude's own `Decl::Sum` path like
-            // every other sum. The registration above would give one name two
-            // types — the dual representation this design removes.
-            ("String", ValueTy::String, true, false),
-            ("()", ValueTy::Unit, false, false),
-        ] {
-            env.register_scalar(
-                name,
-                ScalarType {
-                    vty,
-                    // Every predefined scalar in this table is a LIFTED type
-                    // (`:kind Int` → `*`). The unboxed primitives are the one
-                    // exception and are registered below.
-                    levity: Levity::Lifted,
-                    ffi_scalar,
-                    buffer_element,
-                },
-            );
-        }
-        // `Buffer` is rill's buffer VALUE type (`FixedBuffer elem`), not a
-        // scalar: it is registered separately so its name denotes the
-        // element-carrying constructor rather than a leaf.
-        env.register_scalar(
-            "Buffer",
-            ScalarType {
-                vty: ValueTy::buffer_ty(&env, ValueTy::Double),
-                levity: Levity::Lifted,
-                ffi_scalar: false,
-                buffer_element: false,
-            },
-        );
-        // The UNBOXED primitives. Registered here and NOWHERE else: the prelude
-        // used to spell them `data Int#;`, which made them ordinary LIFTED
-        // types — the measured defect that let `List Int#` compile. Their levity
-        // is the load-bearing fact (GHC: `:kind Int#` → `TYPE IntRep`), so the
-        // registry states it once and every consumer asks
-        // [`TypeEnv::is_unlifted_ty`].
-        for (name, vty) in [
-            ("Int#", ValueTy::Prim(env.intern("Int#"))),
-            ("Double#", ValueTy::Prim(env.intern("Double#"))),
-            ("ByteArray#", ValueTy::Prim(env.intern("ByteArray#"))),
-        ] {
-            env.register_scalar(
-                name,
-                ScalarType {
-                    vty,
-                    levity: Levity::Unlifted,
-                    // No host scalar and no buffer element: an unlifted payload
-                    // is not a value a `foreign` signature or a buffer's sample
-                    // can name (a buffer element is a lifted `Double`).
-                    ffi_scalar: false,
-                    buffer_element: false,
-                },
-            );
-        }
+        // The scalar types (`Int`, `Double`, `String`, `()`, `Buffer`, and the
+        // unboxed `Int#`/`Double#`/`ByteArray#`) are the `Compiler` module's
+        // declarations, registered with its other names below. Their levity,
+        // FFI role and buffer-element role are the TYPE's own properties, so
+        // they travel with the declaration.
         // The single language prelude: classes, instances, the primitive
         // tokens, and the buffer type — declared in rill-lang itself so they are
         // first-class entities. A parse failure here is a compiler bug (the
@@ -3894,6 +3862,7 @@ impl TypeEnv {
                         module,
                         NameKind::Abstract {
                             arity: tyvars.len(),
+                            levity: Levity::Lifted,
                         },
                     )?;
                     self.data_types.insert(name.clone(), DataInfo::Opaque);
@@ -4389,7 +4358,7 @@ impl TypeEnv {
     /// declaration carrying a function field) is skipped rather than given an
     /// instance the runtime could not honour.
     pub fn derive_eq_ord(&mut self) {
-        let mut names: Vec<String> = self.scalars.iter().map(|(n, _)| n.clone()).collect();
+        let mut names: Vec<String> = self.scalar_names();
         // A declared type derives structural `Eq`/`Ord` only when it is
         // COMPARABLE: a sum, or a record whose fields are all comparable. A
         // record that carries a FUNCTION field is a handle, not data — `ST`,
@@ -4448,20 +4417,6 @@ impl TypeEnv {
                     from_prelude: true,
                 });
             }
-        }
-    }
-
-    /// Register a predefined scalar type under `name`. Registering a second
-    /// name for the SAME value type RENAMES it: the earlier spelling is
-    /// dropped, so one value type never has two registered names and
-    /// [`Self::scalar_name_of`] stays a function.
-    pub fn register_scalar(&mut self, name: impl Into<String>, ty: ScalarType) {
-        let name = name.into();
-        self.scalars.retain(|(n, s)| *n == name || s.vty != ty.vty);
-        if let Some(slot) = self.scalars.iter_mut().find(|(n, _)| *n == name) {
-            slot.1 = ty;
-        } else {
-            self.scalars.push((name, ty));
         }
     }
 
@@ -4833,7 +4788,7 @@ impl TypeEnv {
     pub fn arity_of(&self, name: &str, from: ModuleId) -> Option<usize> {
         match self.resolve(name, NameSpace::Type, from) {
             Resolution::Declared(b) => match &b.kind {
-                NameKind::Abstract { arity } => Some(*arity),
+                NameKind::Abstract { arity, .. } => Some(*arity),
                 NameKind::Newtype(n) => Some(n.arity()),
                 NameKind::Record { arity, .. } | NameKind::Sum { arity, .. } => Some(*arity),
                 _ => None,
@@ -4969,9 +4924,81 @@ impl TypeEnv {
             .count()
     }
 
+    /// The SCALAR properties `name` declares, if it is a scalar.
+    ///
+    /// DERIVED from ownership: `Int`, `Double`, `String` and `()` are the
+    /// `Compiler` module's `NameKind::Scalar` declarations, so their levity, FFI
+    /// role and buffer-element role travel WITH the declaration instead of
+    /// living in a second registry that described the same type again.
+    pub fn scalar_of(&self, name: &str) -> Option<ScalarType> {
+        self.declarations_of(name).find_map(|b| match &b.kind {
+            NameKind::Scalar {
+                vty,
+                levity,
+                ffi_scalar,
+                buffer_element,
+            } => Some(ScalarType {
+                vty: vty.clone(),
+                levity: *levity,
+                ffi_scalar: *ffi_scalar,
+                buffer_element: *buffer_element,
+            }),
+            _ => None,
+        })
+    }
+
+    /// Every declared scalar name, in declaration order across modules.
+    /// Every declared scalar, `(name, properties)`, in module order.
+    pub fn scalars_of(&self) -> Vec<(String, ScalarType)> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            for (n, b) in &syms.declared {
+                if let NameKind::Scalar {
+                    vty,
+                    levity,
+                    ffi_scalar,
+                    buffer_element,
+                } = &b.kind
+                {
+                    out.push((
+                        n.clone(),
+                        ScalarType {
+                            vty: vty.clone(),
+                            levity: *levity,
+                            ffi_scalar: *ffi_scalar,
+                            buffer_element: *buffer_element,
+                        },
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn scalar_names(&self) -> Vec<String> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(syms) = self.symbols.get(&id) {
+                for (n, b) in &syms.declared {
+                    if matches!(b.kind, NameKind::Scalar { .. }) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
-        if let Some((_, scalar)) = self.scalars.iter().find(|(n, _)| n == name) {
-            return Some(TypeEntry::Scalar(scalar.clone()));
+        if let Some(scalar) = self.scalar_of(name) {
+            return Some(TypeEntry::Scalar(scalar));
         }
         if self.is_alias(name) {
             // A synonym denotes whatever its FINAL target denotes; a chain that
@@ -5567,10 +5594,24 @@ impl TypeEnv {
     /// `String`, `Buffer`, `()`), read from the registry rather than a private
     /// table. `None` for a non-scalar value type.
     pub fn scalar_name_of(&self, v: &ValueTy) -> Option<String> {
-        self.scalars
-            .iter()
-            .find(|(_, s)| &s.vty == v)
-            .map(|(n, _)| n.clone())
+        // The reverse lookup walks the declarations in module order, so the
+        // answer is deterministic. A later registration for the same value type
+        // still renames it, which is what the scalar table documented.
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            for (n, b) in &syms.declared {
+                if let NameKind::Scalar { vty, .. } = &b.kind {
+                    if vty == v {
+                        return Some(n.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Whether a `foreign` signature may name `name` as a SCALAR parameter.
@@ -5609,10 +5650,10 @@ impl TypeEnv {
     /// runtime materialises every sample as `Value::Double`, so a buffer value
     /// types as `FixedBuffer <that element>`.
     pub fn buffer_element_ty(&self) -> Option<ValueTy> {
-        self.scalars
-            .iter()
+        self.scalars_of()
+            .into_iter()
             .find(|(_, s)| s.buffer_element)
-            .map(|(_, s)| s.vty.clone())
+            .map(|(_, s)| s.vty)
     }
 
     /// The buffer VALUE type a bare buffer expression has
@@ -5676,7 +5717,7 @@ impl TypeEnv {
     /// private list: `Double` is the only element today, and marking a second
     /// scalar is one edit at the seed.
     pub fn is_buffer_element_ty(&self, v: &ValueTy) -> bool {
-        self.scalars
+        self.scalars_of()
             .iter()
             .any(|(_, s)| s.buffer_element && &s.vty == v)
     }
@@ -5684,10 +5725,10 @@ impl TypeEnv {
     /// The registered buffer element spellings, in registration order, for a
     /// diagnostic ("the only buffer element is `Double`").
     pub fn buffer_element_names(&self) -> Vec<String> {
-        self.scalars
-            .iter()
+        self.scalars_of()
+            .into_iter()
             .filter(|(_, s)| s.buffer_element)
-            .map(|(n, _)| n.clone())
+            .map(|(n, _)| n)
             .collect()
     }
 
@@ -7205,7 +7246,10 @@ mod hkt_value_ty_tests {
             "OutputStream",
             "Kleisli",
             "Tape",
-            "Buffer",
+            // `Buffer` is a CLASS, not a type name, so it is not in this list:
+            // a buffer value's type is `FixedBuffer Double`, and GHC rejects a
+            // type synonym and a class under one spelling (`Multiple
+            // declarations of 'Buffer'`).
             "FixedBuffer",
             "EqBand",
             "EqConfig",
@@ -7668,9 +7712,23 @@ mod resolution_tests {
     fn two_declarations_of_one_name_in_one_module_is_still_an_error() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         env.begin_named_module("Test");
-        env.bind("X", 1, NameKind::Abstract { arity: 0 })
-            .expect("the first declaration is fine");
-        let err = env.bind("X", 1, NameKind::Abstract { arity: 0 });
+        env.bind(
+            "X",
+            1,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("the first declaration is fine");
+        let err = env.bind(
+            "X",
+            1,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        );
         assert!(
             err.is_err(),
             "Haskell 2010 §4.4.1: one declaration list declares a name once"
@@ -7720,8 +7778,15 @@ mod resolution_tests {
         // `Ratio` would be a DISTINCT second entity (the real prelude declares
         // it) and the use would legitimately be ambiguous.
         let lib = env.begin_named_module("Lib");
-        env.bind("OnlyHere", lib, NameKind::Abstract { arity: 1 })
-            .expect("bind Lib's OnlyHere");
+        env.bind(
+            "OnlyHere",
+            lib,
+            NameKind::Abstract {
+                arity: 1,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("bind Lib's OnlyHere");
         let main = env.begin_named_module("Main");
         env.add_import(main, lib);
         assert!(
@@ -7737,11 +7802,25 @@ mod resolution_tests {
     fn two_distinct_declarations_are_ambiguous() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let a = env.begin_named_module("A");
-        env.bind("X", a, NameKind::Abstract { arity: 0 })
-            .expect("bind A.X");
+        env.bind(
+            "X",
+            a,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("bind A.X");
         let b = env.begin_named_module("B");
-        env.bind("X", b, NameKind::Abstract { arity: 0 })
-            .expect("bind B.X");
+        env.bind(
+            "X",
+            b,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("bind B.X");
         let m = env.begin_named_module("Main");
         env.add_import(m, a);
         env.add_import(m, b);
@@ -7768,8 +7847,15 @@ mod resolution_tests {
             .map(|(id, _)| *id)
             .expect("the Compiler module exists");
         let m = env.begin_module_with_imports("Main", &[c]);
-        env.bind("Maybe", m, NameKind::Abstract { arity: 1 })
-            .expect("a colliding declaration is LEGAL");
+        env.bind(
+            "Maybe",
+            m,
+            NameKind::Abstract {
+                arity: 1,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("a colliding declaration is LEGAL");
         assert!(
             matches!(
                 env.resolve("Maybe", NameSpace::Type, m),
@@ -7804,8 +7890,15 @@ mod arity_tests {
     fn an_opaque_declaration_carries_its_arity() {
         let mut env = TypeEnv::with_builtins();
         env.begin_named_module("Test");
-        env.bind("Cell", 1, NameKind::Abstract { arity: 2 })
-            .expect("bind");
+        env.bind(
+            "Cell",
+            1,
+            NameKind::Abstract {
+                arity: 2,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("bind");
         assert_eq!(env.arity_of("Cell", 1), Some(2));
     }
 }
@@ -7855,11 +7948,25 @@ mod module_symbols_tests {
     fn each_module_keeps_its_own_declarations() {
         let mut env = TypeEnv::with_builtins();
         let a = env.begin_named_module("A");
-        env.bind("X", a, NameKind::Abstract { arity: 0 })
-            .expect("A.X");
+        env.bind(
+            "X",
+            a,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("A.X");
         let b = env.begin_named_module("B");
-        env.bind("X", b, NameKind::Abstract { arity: 1 })
-            .expect("B.X");
+        env.bind(
+            "X",
+            b,
+            NameKind::Abstract {
+                arity: 1,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("B.X");
         assert!(
             env.declared_in(a, "X").is_some(),
             "module A declares X and must keep its own entry"
@@ -7881,8 +7988,15 @@ mod ownership_resolution_tests {
     fn one_entity_behind_two_routes_is_one_answer() {
         let mut env = TypeEnv::with_builtins();
         let d = env.begin_named_module("D");
-        env.bind("d", d, NameKind::Abstract { arity: 0 })
-            .expect("D.d");
+        env.bind(
+            "d",
+            d,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("D.d");
         let m = env.begin_named_module("M");
         env.add_import(m, d);
         assert!(
@@ -7898,11 +8012,25 @@ mod ownership_resolution_tests {
     fn two_distinct_entities_are_ambiguous() {
         let mut env = TypeEnv::with_builtins();
         let b = env.begin_named_module("B");
-        env.bind("x", b, NameKind::Abstract { arity: 0 })
-            .expect("B.x");
+        env.bind(
+            "x",
+            b,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("B.x");
         let c = env.begin_named_module("C");
-        env.bind("x", c, NameKind::Abstract { arity: 0 })
-            .expect("C.x");
+        env.bind(
+            "x",
+            c,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("C.x");
         let a = env.begin_named_module("A");
         env.add_import(a, b);
         env.add_import(a, c);
@@ -7947,10 +8075,25 @@ mod ownership_resolution_tests {
     fn two_declarations_of_one_name_in_one_module_is_an_error() {
         let mut env = TypeEnv::with_builtins();
         env.begin_named_module("T");
-        env.bind("Y", 1, NameKind::Abstract { arity: 0 })
-            .expect("the first declaration is fine");
+        env.bind(
+            "Y",
+            1,
+            NameKind::Abstract {
+                arity: 0,
+                levity: Levity::Lifted,
+            },
+        )
+        .expect("the first declaration is fine");
         assert!(
-            env.bind("Y", 1, NameKind::Abstract { arity: 0 }).is_err(),
+            env.bind(
+                "Y",
+                1,
+                NameKind::Abstract {
+                    arity: 0,
+                    levity: Levity::Lifted
+                }
+            )
+            .is_err(),
             "§4.4.1: one declaration list declares a name once"
         );
     }

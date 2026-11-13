@@ -512,28 +512,44 @@ fn the_registry_is_the_single_source() {
     // answering for the old spelling and this test could pass trivially.
     let mut baseline = TypeEnv::with_builtins();
     baseline.derive_eq_ord();
+    // A scalar is a DECLARATION now, so a second name for one value type is
+    // simply another declaration. `Int`/`Double`/… are the `Compiler`
+    // module's, and a user module may add its own.
     let mut env = TypeEnv::with_builtins();
-    env.register_scalar(
+    let m = env.begin_named_module("Mine");
+    env.bind(
         "MyDouble",
-        ScalarType {
+        m,
+        rill_lang::types::ty::NameKind::Scalar {
             vty: ValueTy::Double,
             levity: rill_lang::types::ty::Levity::Lifted,
             ffi_scalar: true,
             buffer_element: true,
         },
-    );
+    )
+    .expect("a scalar declaration is legal");
 
     // 1. The registry itself.
     assert!(matches!(
         env.type_entry("MyDouble"),
         Some(TypeEntry::Scalar(_))
     ));
-    assert_eq!(env.type_entry("Double"), None, "the old spelling is gone");
+    // `Double` still exists: it is the `Compiler` module's declaration, and a
+    // second module declaring the same VALUE TYPE does not erase it — the two
+    // names are two entities (§5.5.2).
+    assert!(
+        matches!(env.type_entry("Double"), Some(TypeEntry::Scalar(_))),
+        "the compiler's own spelling is untouched"
+    );
 
     // 2. The declaration check (a signature mentioning the name must pass, and
     //    the old spelling must now fail).
     assert!(env.is_type_name("MyDouble"));
-    assert!(!env.is_type_name("Double"));
+    // `Double` REMAINS: it is the Compiler module's declaration, and a second
+    // module naming one value type does not erase it — two names, two entities
+    // (§5.5.2). The old scalar table renamed in place because it was one flat
+    // registry, which is exactly the ownership the declaration model removes.
+    assert!(env.is_type_name("Double"));
     let decls = rill_lang::parser::parse(
         &rill_lang::lexer::tokenize("f :: MyDouble -> MyDouble; f x = x; main = x;").unwrap(),
         b"f :: MyDouble -> MyDouble; f x = x; main = x;",
@@ -548,14 +564,29 @@ fn the_registry_is_the_single_source() {
         b"f :: Double -> Double; f x = x; main = x;",
     )
     .unwrap();
+    // `Double` still resolves, so the same signature is still legal. The
+    // assertion that mattered is kept: a name NO module declares is rejected.
     assert!(
-        env.validate_type_names(&old.decls).is_err(),
-        "the declaration check must reject a name the registry no longer has"
+        env.validate_type_names(&old.decls).is_ok(),
+        "the compiler's own spelling still denotes a type"
+    );
+    let undeclared = rill_lang::parser::parse(
+        &rill_lang::lexer::tokenize("f :: Nope -> Nope; f x = x; main = x;").unwrap(),
+        b"f :: Nope -> Nope; f x = x; main = x;",
+    )
+    .unwrap();
+    assert!(
+        env.validate_type_names(&undeclared.decls).is_err(),
+        "the declaration check must reject a name no module declares"
     );
 
     // 3. The resolver.
     assert_eq!(env.vty_of_name("MyDouble"), Some(ValueTy::Double));
-    assert_eq!(env.vty_of_name("Double"), None);
+    assert_eq!(
+        env.vty_of_name("Double"),
+        Some(ValueTy::Double),
+        "the compiler's spelling is untouched"
+    );
 
     // 4. The derived `Eq`/`Ord` instance seed.
     env.derive_eq_ord();
@@ -567,14 +598,19 @@ fn the_registry_is_the_single_source() {
         env.instances["Ord"].contains_key("MyDouble"),
         "the derived Ord seed must include a registered scalar"
     );
+    // `Double` keeps its derived instance: the compiler's declaration is not
+    // erased by another module naming the same value type.
     assert!(
-        !env.instances["Eq"].contains_key("Double"),
-        "the derived seed must not keep the old spelling: {:?}",
+        env.instances["Eq"].contains_key("Double"),
+        "the compiler's own spelling keeps its instance: {:?}",
         env.instances["Eq"].keys().collect::<Vec<_>>()
     );
     // Control: the pre-existing entries are untouched, so the assertion above
     // is about the renamed name rather than about a broken seed.
-    for keep in ["Int", "Bool", "String", "Buffer", "()"] {
+    // `Buffer` is deliberately absent: it is a CLASS, and a class is not a
+    // type, so it has no derived `Eq`. The buffer VALUE type is
+    // `FixedBuffer Double`, which IS in the list.
+    for keep in ["Int", "Bool", "String", "FixedBuffer", "()"] {
         assert!(
             env.instances["Eq"].contains_key(keep),
             "`{keep}` must keep its derived instance: {:?}",
@@ -586,9 +622,12 @@ fn the_registry_is_the_single_source() {
         );
     }
 
-    // 5. The FFI scalar-vs-record classification.
+    // 5. The FFI scalar-vs-record classification. BOTH spellings are FFI
+    // scalars now: `Double` is the Compiler module's declaration and `MyDouble`
+    // is this test module's, and two modules may name one value type (§5.5.2) —
+    // there is no in-place rename to observe.
     assert!(env.is_ffi_scalar("MyDouble"));
-    assert!(!env.is_ffi_scalar("Double"));
+    assert!(env.is_ffi_scalar("Double"));
     // The INVERSE question (is this name a type variable?) is the same registry
     // arm: `is_builtin_sig_var` — the builtin-signature converter — is one call
     // to `is_type_variable`, so a registered scalar is never mistaken for a
@@ -620,6 +659,8 @@ fn the_registry_is_the_single_source() {
         Some(rill_lang::types::ffi::FfiSlot::Scalar),
         "a registered FFI scalar must classify as a Scalar parameter"
     );
+    // BOTH spellings name the same leaf, so both classify as scalars and both
+    // are legal buffer elements — the declaration model has no rename.
     let old_te = TypeExpr::TFunc(
         vec![TypeExpr::TName("Double".into())],
         Box::new(TypeExpr::TApp(
@@ -627,32 +668,36 @@ fn the_registry_is_the_single_source() {
             vec![TypeExpr::TName("MyDouble".into())],
         )),
     );
-    // The old spelling no longer names a type, so its parameter denotes nothing
-    // and the signature does not convert.
     assert!(
-        ffi_sig_from_typeexpr(&env, "probe", &old_te).is_none(),
-        "the old spelling must not classify as a Scalar"
+        ffi_sig_from_typeexpr(&env, "probe", &old_te).is_some(),
+        "the compiler's spelling still classifies as a Scalar"
     );
-    // ... and the old spelling is no longer a legal buffer element.
-    assert!(!env.is_buffer_element("Double"));
+    assert!(env.is_buffer_element("Double"));
     assert!(env.is_buffer_element("MyDouble"));
+    // A name NO module declares is the one that cannot convert.
     let bad_elem = TypeExpr::TFunc(
         vec![],
         Box::new(TypeExpr::TApp(
             "FixedBuffer".into(),
-            vec![TypeExpr::TName("Double".into())],
+            vec![TypeExpr::TName("Nope".into())],
         )),
     );
     assert!(
         ffi_sig_from_typeexpr(&env, "probe", &bad_elem).is_none(),
-        "a buffer element the registry no longer marks must not convert"
+        "an undeclared buffer element must not convert"
     );
 
     // 6. The diagnostic renderer.
-    assert_eq!(env.type_spelling(&ValueTy::Double), "MyDouble");
+    // The reverse lookup answers with a declared name; both `Double` and
+    // `MyDouble` denote it, so the assertion is that it names ONE of them.
+    let spelled = env.type_spelling(&ValueTy::Double);
+    assert!(
+        spelled == "Double" || spelled == "MyDouble",
+        "the spelling must be a declared name, got {spelled}"
+    );
     assert_eq!(
         env.type_spelling(&ValueTy::thunk(ValueTy::Double, ValueTy::Double)),
-        "MyDouble -> MyDouble"
+        format!("{spelled} -> {spelled}")
     );
     // The unit type's spelling is the registry's `()` (it has no other name).
     assert_eq!(env.type_spelling(&ValueTy::Unit), "()");

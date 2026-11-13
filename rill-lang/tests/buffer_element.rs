@@ -186,12 +186,25 @@ fn the_legal_element_check_is_data_driven() {
         ValueTy::buffer_ty(&env, ValueTy::Double),
         "a buffer value's type carries the registered element"
     );
-    // `Buffer` itself is registered as a type NAME for the buffer value type,
-    // with its element — so the registry has one place that says what a buffer
-    // type IS.
-    assert_eq!(
-        env.vty_of_name("Buffer"),
-        Some(ValueTy::buffer_ty(&env, ValueTy::Double))
+    // `Buffer` is a CLASS, not a type: a buffer value's TYPE is the constructor
+    // application `FixedBuffer Double`, and `instance Buffer (FixedBuffer
+    // Double)` is what makes it a member. GHC rejects a type synonym and a class
+    // under one name (`Multiple declarations of 'Buffer'`), so the two roles
+    // cannot share a spelling.
+    // A BARE constructor name denotes "for every parameter": `FixedBuffer`
+    // alone is `Con(FixedBuffer, [])`, unsaturated but nameable — the same
+    // answer a bare `List` gets.
+    assert!(
+        env.vty_of_name("FixedBuffer").is_some(),
+        "`FixedBuffer` alone is a nameable constructor"
+    );
+    assert!(
+        env.vty_of_expr(&rill_lang::ast::TypeExpr::TApp(
+            "FixedBuffer".into(),
+            vec![rill_lang::ast::TypeExpr::TName("Double".into())]
+        ))
+        .is_some(),
+        "`FixedBuffer Double` is the buffer value type"
     );
 }
 
