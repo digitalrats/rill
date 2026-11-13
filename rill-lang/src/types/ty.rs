@@ -2585,6 +2585,14 @@ instance Ix (Pair Integer Integer) where {
     rangeSize b = fromInteger (((b.second).first - (b.first).first + 1) * ((b.second).second - (b.first).second + 1));
 }
 
+--  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
+--  A tuple has NO SELECTORS: `fst`/`snd` are ordinary functions that pattern
+--  match, and GHC answers `Variable not in scope: first` for a tuple field
+--  (measured). These two are the report's only tuple projections, for arity 2;
+--  a higher arity has none, and its components are reached by matching.
+fst (a, b) = a;
+snd (a, b) = b;
+
 --  --- Immutable arrays ------------------------------------------------------
 --  `bounds` and `elems` are plain definitions (not builtins): the ST read-backs
 --  `getBounds`/`getElems` are the mutable-handle counterparts and stay distinct.
