@@ -516,6 +516,11 @@ pub enum NameKind {
     /// stays in [`TypeEnv::ctor_kinds`], which is seeded by
     /// [`TypeEnv::with_builtins`] — a capability table, not a declaration.
     BuiltinCtor,
+    /// A compiler-supplied FUNCTION SIGNATURE (`runST`, `smooth`, …).
+    ///
+    /// Belongs to the `Compiler` module like every other seeded name: a
+    /// signature is a declaration the compiler makes, not an ownerless fact.
+    Signature(crate::ast::TypeExpr),
 }
 
 impl NameKind {
@@ -4202,15 +4207,21 @@ impl TypeEnv {
             panic!("a builtin signature is ill-kinded: {e}");
         }
 
-        // THE CAPABILITY TIER. Every name the compiler seeds rather than a
-        // module declaring it. Measured: not one of these has a `bindings`
-        // entry, which is exactly why a module may shadow it — there is no
-        // second entity for §5.5.2 to call ambiguous.
-        // DISJOINT by construction: a capability exists BECAUSE no module
-        // declares the name. Measured: the two tables overlapped on `Tape`
-        // (and `STArray`), which is exactly the arity drift this tier removes —
-        // there must be ONE answer per name.
+        // THE SEEDED TIER. Every name the compiler supplies rather than a
+        // module declaring it — shapes (`Pair`, `Maybe`), arity-only
+        // constructors (`Set`, `Map`), opaque handles (`STRef`, `World`) and
+        // builtin signatures (`runST`).
+        //
+        // DISJOINT by construction: a name is seeded only when NO module
+        // declares it, so a user `data Pair` adds a SECOND entity instead of
+        // replacing this one (measured: the two tables overlapped on `Tape`).
+        //
+        // Each seeded name is recorded TWICE from one source below: as the
+        // `Compiler` module's declaration (its OWNER, and therefore its path)
+        // and as a capability view. The view is derived in the same loop, so
+        // the two can never disagree about which names are seeded.
         let declared = |n: &str| env.bindings.contains_key(n);
+        let mut seeded: Vec<(String, NameKind, Capability)> = Vec::new();
         for (name, arity) in &env.ctor_kinds {
             if declared(name) {
                 continue;
@@ -4218,46 +4229,83 @@ impl TypeEnv {
             // A shape carries its constructors; an arity-only name has none.
             // Measured: `data_types` has `Pair`/`Maybe`/`List`/`Either`/
             // `STArray` but NOT `Set`/`Map`/`Array`/`FixedBuffer`.
-            let capability = match env.data_types.get(name) {
-                Some(data) => Capability::Shape {
-                    arity: *arity,
-                    data: data.clone(),
-                },
-                None => Capability::Arity { arity: *arity },
+            let (kind, cap) = match env.data_types.get(name) {
+                Some(data @ DataInfo::Data(_)) => (
+                    NameKind::Record {
+                        data: data.clone(),
+                        arity: *arity,
+                    },
+                    Capability::Shape {
+                        arity: *arity,
+                        data: data.clone(),
+                    },
+                ),
+                _ => (
+                    NameKind::Abstract { arity: *arity },
+                    Capability::Arity { arity: *arity },
+                ),
             };
-            env.capabilities.insert(name.clone(), capability);
+            seeded.push((name.clone(), kind, cap));
         }
         // The opaque seeded handles live in `data_types` as `Opaque`; their
         // arity is in `data_arities` ONLY when it is non-zero (`World` and
         // `STState` have none — measured). Sweeping `data_arities` therefore
-        // missed both, and a reader moved off the flat table would have found
-        // them gone. The sweep is over `data_types`, which is where the handles
-        // actually live, and a missing arity entry means arity 0.
-        // `STArray` appears in BOTH `data_types` and `ctor_kinds` (measured
-        // drift); `ctor_kinds` already answered for it above, so this must not
-        // overwrite that answer.
+        // missed both, and a reader would have found them gone. The sweep is
+        // over `data_types`, which is where the handles actually live, and a
+        // missing arity entry means arity 0.
         for (name, data) in &env.data_types {
-            if declared(name) || env.capabilities.contains_key(name) {
+            if declared(name) || seeded.iter().any(|(n, _, _)| n == name) {
                 continue;
             }
             if matches!(data, DataInfo::Opaque) {
                 let arity = env.data_arities.get(name).copied().unwrap_or(0);
-                env.capabilities.insert(
+                seeded.push((
                     name.clone(),
+                    NameKind::Abstract { arity },
                     Capability::Opaque {
                         arity,
                         data: DataInfo::Opaque,
                     },
-                );
+                ));
             }
         }
         // Seeded function signatures.
         for (name, sig) in &env.builtin_sigs {
-            if declared(name) {
+            if declared(name) || seeded.iter().any(|(n, _, _)| n == name) {
                 continue;
             }
-            env.capabilities
-                .insert(name.clone(), Capability::Signature { sig: sig.clone() });
+            seeded.push((
+                name.clone(),
+                NameKind::Signature(sig.clone()),
+                Capability::Signature { sig: sig.clone() },
+            ));
+        }
+
+        // THE `Compiler` MODULE. Every seeded name becomes a DECLARATION of one
+        // module, exactly as GHC's Prelude re-exports `GHC.Types` (the human's
+        // measurement: "Prelude imports the service module GHC"). This is what
+        // gives `Pair`, `Maybe`, `Int` and the rest a PATH — `<module>.<name>`
+        // is the entity identity (Haskell 2010 §5.5.2), and an entity with no
+        // owner has no identity to compare across a unit boundary.
+        //
+        // §5.5.2 then makes the USE ambiguous when a module declares one of
+        // these names too, which is what GHC 9.10.3 measures.
+        let compiler_module = env.begin_named_module("Compiler");
+        for (name, kind, cap) in seeded {
+            env.bind(&name, compiler_module, kind)
+                .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
+            env.capabilities.insert(name, cap);
+        }
+        // Every other module implicitly imports it, the way every Haskell module
+        // imports the Prelude without writing `import Prelude`.
+        let others: Vec<ModuleId> = env
+            .modules
+            .keys()
+            .copied()
+            .filter(|id| *id != compiler_module)
+            .collect();
+        for id in others {
+            env.add_import(id, compiler_module);
         }
 
         env
@@ -8145,10 +8193,32 @@ mod capability_tests {
             "Pair is a seeded shape with arity 2, got {:?}",
             env.capabilities.get("Pair")
         );
+        // The seeded tier is DECLARED — by the `Compiler` module — so that it
+        // has an OWNER and therefore a PATH (`Compiler.Pair`). An ownerless
+        // name cannot be compared across a compilation-unit boundary, and
+        // `<module>.<name>` is the entity identity (Haskell 2010 §5.5.2).
         assert_eq!(
             env.binding_count("Pair"),
-            0,
-            "a capability is not a module declaration"
+            1,
+            "a seeded name is the Compiler module's declaration"
+        );
+        let compiler = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "Compiler")
+            .map(|(id, _)| *id)
+            .expect("the Compiler module exists");
+        assert!(
+            env.declared_in(compiler, "Pair").is_some(),
+            "the seeded name belongs to Compiler, got modules {:?}",
+            env.modules.values().map(|m| &m.name).collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(
+                env.resolve("Pair", NameSpace::Type, compiler),
+                Resolution::Declared(_)
+            ),
+            "so it RESOLVES as a declaration, not as an ownerless capability"
         );
     }
 
@@ -8464,17 +8534,42 @@ mod capability_tier_tests {
     #[test]
     fn the_capability_tier_is_disjoint_from_declarations() {
         let env = TypeEnv::with_builtins();
-        let mut overlaps: Vec<String> = env
+        let compiler = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "Compiler")
+            .map(|(id, _)| *id)
+            .expect("the Compiler module exists");
+        // The invariant, restated for the owning design: every capability is a
+        // `Compiler` declaration, and NO USER module declares a capability's
+        // name. The second half is what keeps a user `data Pair` a SECOND
+        // entity (§5.5.2 ambiguity) instead of a replacement.
+        let mut user_owned: Vec<String> = env
             .capabilities
             .keys()
-            .filter(|k| env.bindings.contains_key(*k))
+            .filter(|k| {
+                env.symbols
+                    .iter()
+                    .any(|(id, syms)| *id != compiler && syms.declared.contains_key(*k))
+            })
             .cloned()
             .collect();
-        overlaps.sort();
+        user_owned.sort();
         assert!(
-            overlaps.is_empty(),
-            "a capability is a name NO module declares; measured overlap was \
-             STArray and Tape (the arity drift this tier removes), got {overlaps:?}"
+            user_owned.is_empty(),
+            "a capability is seeded ONLY because no module declares it; \
+             measured overlap was STArray and Tape (the arity drift this tier \
+             removes), got {user_owned:?}"
+        );
+        let not_declared: Vec<String> = env
+            .capabilities
+            .keys()
+            .filter(|k| env.declared_in(compiler, k).is_none())
+            .cloned()
+            .collect();
+        assert!(
+            not_declared.is_empty(),
+            "every seeded name is a Compiler declaration so it has a path, got {not_declared:?}"
         );
     }
 

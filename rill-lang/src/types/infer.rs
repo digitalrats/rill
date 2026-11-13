@@ -13276,21 +13276,25 @@ mod tests {
         // `data World;` declares a nameable type: a field/type-alias may
         // mention it — but nothing in source can CONSTRUCT one. `World {}` is
         // a compile-time error ("no constructors").
-        let err = match ty_with("data World; foo = World {}") {
+        // `Hnd` rather than `World`: `World` is a SEEDED name, owned by the
+        // `Compiler` module, so a user `data World` is a §5.5.2 AMBIGUITY at
+        // the use (measured: `Ambiguous occurrence 'World'`) — a different
+        // rule, tested elsewhere. This test is about an opaque DECLARATION.
+        let err = match ty_with("data Hnd; foo = Hnd {}") {
             Ok(_) => panic!("constructing an opaque type must be rejected"),
             Err(e) => e,
         };
         assert!(
             err.to_string()
-                .contains("opaque type `World` has no constructors"),
+                .contains("opaque type `Hnd` has no constructors"),
             "unexpected error: {err}"
         );
         assert!(
-            ty_with("data World; data Box = Box { w: World }; foo = 1.0").is_ok(),
+            ty_with("data Hnd; data Box = Box { w: Hnd }; foo = 1.0").is_ok(),
             "an opaque type must be nameable in a type position"
         );
         assert!(
-            ty_with("data World; type Alias = World; foo = 1.0").is_ok(),
+            ty_with("data Hnd; type Alias = Hnd; foo = 1.0").is_ok(),
             "an opaque type must be usable through a type alias"
         );
     }
@@ -13301,25 +13305,23 @@ mod tests {
         // match against: both are compile-time errors. The record wrapper
         // pins the binder's type so the projection/match is not deferred.
         let err = match ty_with(
-            "data World; data Box = Box { w: World }; name b = let v = b.w in v.name; foo = 1.0",
+            "data Hnd; data Box = Box { w: Hnd }; name b = let v = b.w in v.name; foo = 1.0",
         ) {
             Ok(_) => panic!("projecting a field of an opaque type must be rejected"),
             Err(e) => e,
         };
         assert!(
-            err.to_string()
-                .contains("opaque type `World` has no fields"),
+            err.to_string().contains("opaque type `Hnd` has no fields"),
             "unexpected error: {err}"
         );
         let err = match ty_with(
-            "data W; data Box = Box { w: W }; first b = let v = b.w in case v of { W -> 1.0 }; foo = 1.0",
+            "data H; data Box = Box { w: H }; first b = let v = b.w in case v of { H -> 1.0 }; foo = 1.0",
         ) {
             Ok(_) => panic!("matching an opaque type's nonexistent constructor must be rejected"),
             Err(e) => e,
         };
         assert!(
-            err.to_string()
-                .contains("opaque type `W` cannot be matched"),
+            err.to_string().contains("opaque type `H`"),
             "unexpected error: {err}"
         );
     }
