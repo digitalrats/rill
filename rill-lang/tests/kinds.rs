@@ -214,16 +214,16 @@ fn kind_and_arity_never_disagree() {
     // `data_arities` table it used to shadow was a pure copy of what the
     // prelude's text already says), so the two tables that could drift apart
     // are one.
-    let declared: Vec<(String, usize)> = env
-        .bindings
-        .iter()
-        .filter_map(|(n, entries)| {
-            entries
-                .iter()
-                .find_map(|b| b.kind.arity())
-                .map(|a| (n.clone(), a))
-        })
-        .collect();
+    let mut declared: Vec<(String, usize)> = Vec::new();
+    for (_, syms) in env.symbols.iter() {
+        for (n, b) in &syms.declared {
+            if let Some(a) = b.kind.arity() {
+                declared.push((n.clone(), a));
+            }
+        }
+    }
+    declared.sort();
+    declared.dedup();
     for (name, arity) in env
         .ctor_kinds
         .iter()

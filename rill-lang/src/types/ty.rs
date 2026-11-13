@@ -1363,7 +1363,7 @@ pub struct TypeEnv {
     /// The per-kind tables below (`data_types`, `newtypes`, `type_aliases`, …)
     /// are DERIVED views kept for the queries that read them; each is written
     /// only by [`TypeEnv::bind`], so they cannot disagree with this table.
-    pub bindings: HashMap<String, Vec<NameBinding>>,
+
     /// The module currently being registered. Advanced by
     /// [`TypeEnv::begin_module`], which the registration paths call once per
     /// module so a binding records where it came from.
@@ -4212,7 +4212,13 @@ impl TypeEnv {
         // `Compiler` module's declaration (its OWNER, and therefore its path)
         // and as a capability view. The view is derived in the same loop, so
         // the two can never disagree about which names are seeded.
-        let declared = |n: &str| env.bindings.contains_key(n);
+        // "Does any module already declare this?" — asked of the OWNER tables,
+        // which are the only store.
+        let declared = |n: &str| {
+            env.symbols
+                .values()
+                .any(|syms| syms.declared.contains_key(n))
+        };
         let mut seeded: Vec<(String, NameKind)> = Vec::new();
         for (name, arity) in &env.ctor_kinds {
             if declared(name) {
@@ -5439,10 +5445,13 @@ impl TypeEnv {
     ) -> Result<(), CompileError> {
         // The module is the FRAME the caller is compiling, never ambient state.
         let space = kind.space();
-        let entries = self.bindings.entry(name.to_string()).or_default();
-        if entries
-            .iter()
-            .any(|b| b.module == module && b.space == space)
+        // Duplicate check in the OWNER's own table: one module declaring a name
+        // twice is an error (§4.4.1), two modules declaring it is not (the
+        // ambiguity belongs to the USE, §5.5.2).
+        if self
+            .symbols
+            .get(&module)
+            .is_some_and(|syms| syms.declared.get(name).is_some_and(|b| b.space == space))
         {
             return Err(CompileError::Type {
                 msg: format!("Multiple declarations of `{name}`"),
@@ -5454,14 +5463,14 @@ impl TypeEnv {
             space,
             kind,
         };
-        // The OWNER copy: this module's own table. Written in parallel while the
-        // flat tables still serve readers.
+        // THE OWNER TABLE IS THE ONLY STORE. There is no second, flat table to
+        // keep in step: a declaration lives in its module's `symbols`, and every
+        // query reads it back through `declarations_of`.
         self.symbols
             .entry(module)
             .or_default()
             .declared
-            .insert(name.to_string(), binding.clone());
-        entries.push(binding);
+            .insert(name.to_string(), binding);
         Ok(())
     }
 
@@ -5546,7 +5555,28 @@ impl TypeEnv {
     /// 0 is unknown, 1 is an ordinary name, 2 or more is a collision (see
     /// [`Self::type_is_ambiguous`]).
     pub fn binding_count(&self, name: &str) -> usize {
-        self.bindings.get(name).map_or(0, |v| v.len())
+        self.declarations_of(name).count()
+    }
+
+    /// Every binding of `name`, from EVERY module's OWN table.
+    ///
+    /// The ownership structure is the ONE store: `symbols[m].declared` is what
+    /// module `m` declares, so this walks the modules and collects the hits.
+    /// Sorted by module id, so the answer does not depend on hash order — the
+    /// same program must report the same ambiguity twice.
+    pub fn declarations_of<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a NameBinding> + 'a {
+        let mut ids: Vec<ModuleId> = self
+            .symbols
+            .iter()
+            .filter(|(_, syms)| syms.declared.contains_key(name))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .filter_map(move |id| self.symbols.get(&id)?.declared.get(name))
     }
 
     /// Whether more than one module declares the TYPE `name`.
@@ -5566,10 +5596,7 @@ impl TypeEnv {
         &'a self,
         name: &'a str,
     ) -> impl Iterator<Item = &'a NameBinding> + 'a {
-        self.bindings
-            .get(name)
-            .into_iter()
-            .flatten()
+        self.declarations_of(name)
             .filter(|b| b.space == NameSpace::Type)
     }
 
@@ -5579,9 +5606,10 @@ impl TypeEnv {
     /// An ambiguous name is deliberately not resolved: picking one of two
     /// modules' declarations would be a guess, and GHC's answer is an error at
     /// the use.
-    pub fn resolve_type(&self, name: &str) -> Option<&NameKind> {
-        let entries: &[NameBinding] = self.bindings.get(name)?;
-        let mut type_entries = entries.iter().filter(|b| b.space == NameSpace::Type);
+    pub fn resolve_type<'a>(&'a self, name: &'a str) -> Option<&'a NameKind> {
+        let mut type_entries = self
+            .declarations_of(name)
+            .filter(|b| b.space == NameSpace::Type);
         let first = type_entries.next()?;
         if type_entries.next().is_some() {
             return None;
@@ -5879,11 +5907,7 @@ impl TypeEnv {
         // to shadow this, and it was a pure copy of what the text already says
         // (measured: all 11 entries were declared by `PRELUDE`/`PRIMITIVES` and
         // every one agreed with its `NameKind`).
-        if let Some(arity) = self
-            .bindings
-            .get(name)
-            .and_then(|entries| entries.iter().find_map(|b| b.kind.arity()))
-        {
+        if let Some(arity) = self.declarations_of(name).find_map(|b| b.kind.arity()) {
             return Some(arity);
         }
         // A newtype's arity is its parameter list, and a monomorphic one takes
@@ -8453,10 +8477,9 @@ mod seeding_shape_tests {
         // attribution defect Task 5 fixes (measured: it is module 1,
         // `primitives`, because registration ran before `begin_named_module`).
         let kind = env
-            .bindings
-            .get("Bool")
-            .and_then(|bs| bs.first())
+            .declarations_of("Bool")
             .map(|b| &b.kind)
+            .next()
             .expect("Bool is declared");
         assert!(
             matches!(kind, NameKind::Sum { .. }),
@@ -8467,11 +8490,7 @@ mod seeding_shape_tests {
     #[test]
     fn a_constructor_binding_carries_only_itself() {
         let env = TypeEnv::with_builtins();
-        let binding = env
-            .bindings
-            .get("False")
-            .and_then(|bs| bs.first())
-            .expect("False is bound");
+        let binding = env.declarations_of("False").next().expect("False is bound");
         let data = match &binding.kind {
             NameKind::Sum { data, .. } | NameKind::Record { data, .. } => data,
             other => panic!("expected a shape, got {other:?}"),
