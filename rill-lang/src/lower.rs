@@ -462,7 +462,7 @@ fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
 /// expected type — it would pin an unrelated type at the argument. Concrete
 /// entries are what make a literal take the declared parameter's track.
 fn builtin_param_tys(env: &TypeEnv, name: &str) -> Vec<ValueTy> {
-    let Some(sig) = env.builtin_sigs.get(name) else {
+    let Some(sig) = env.signature(name) else {
         return Vec::new();
     };
     let mut vars: HashMap<String, ValueTy> = HashMap::new();
@@ -2890,7 +2890,7 @@ impl<'a> Lowerer<'a> {
                 // call into `\ $pK -> … f supplied… $pK` reuses the closure
                 // machinery for arity, partial application and re-application;
                 // `$`-prefixed names cannot collide with a source identifier.
-                if let Some(sig) = self.env.builtin_sigs.get(name) {
+                if let Some(sig) = self.env.signature(name) {
                     let declared = sig.arg_types().len();
                     if !call_args.is_empty() && call_args.len() < declared {
                         return self.lower_under_applied(name, call_args, declared, *span);
@@ -9054,7 +9054,7 @@ impl<'a> Lowerer<'a> {
             || self.env.newtype_of_ctor(name).is_some()
             || self.sum_ctor(name).is_some()
             || self.env.class_of_method(name).is_some()
-            || self.env.builtin_sigs.contains_key(name)
+            || self.env.is_signature(name)
             // A class-constrained definition (`listArray`, `newArray`, …) is
             // specialized per CALL SITE at lowering, exactly like an inlined
             // top-level decl: it has no standalone value, so it must never be

@@ -1498,7 +1498,7 @@ pub struct TypeEnv {
     /// (the FFI signature conversion rejects `forall`) and from typeclass
     /// methods (these are ordinary functions, not instance-dispatched): a
     /// `forall`-bound argument makes the callee's application rank-N.
-    pub builtin_sigs: HashMap<String, crate::ast::TypeExpr>,
+
     /// Names the COMPILER seeds — not module declarations.
     ///
     /// Ownerless and globally visible, therefore shadowable: a module declaring
@@ -3590,7 +3590,8 @@ impl TypeEnv {
         // hits its `other` arm on `forall`, and it is not instance-dispatched).
         // The `ST s a` type is declared in `PRELUDE`; rank-N application
         // of the signature lives in `infer_apply_impl`.
-        env.builtin_sigs.insert(
+        let mut builtin_signatures: Vec<(String, crate::ast::TypeExpr)> = Vec::new();
+        builtin_signatures.push((
             "runST".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![crate::ast::TypeExpr::TForall(
@@ -3605,7 +3606,7 @@ impl TypeEnv {
                 )],
                 Box::new(crate::ast::TypeExpr::TName("a".into())),
             ),
-        );
+        ));
         // STM: `atomically :: STM a -> IO a` and `retry :: STM a`.
         //
         // Note the ABSENCE of a phantom region parameter, unlike `STRef s a`.
@@ -3623,17 +3624,17 @@ impl TypeEnv {
             |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("STM".to_string(), args);
         let io =
             |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("IO".to_string(), args);
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "atomically".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![stm(vec![crate::ast::TypeExpr::TName("a".into())])],
                 Box::new(forall_a(io(vec![crate::ast::TypeExpr::TName("a".into())]))),
             ),
-        );
+        ));
         // `retry` is a NULLARY signature: a bare reference is a zero-argument
         // call returning the result (`STM a`), matching GHC's `retry :: STM a`
         // written as a value.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "retry".to_string(),
             // PROTOTYPE: a monomorphic `STM Unit`. The polymorphic
             // `forall a. STM a` needs the nullary-reference path in
@@ -3643,9 +3644,9 @@ impl TypeEnv {
                 vec![],
                 Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
             ),
-        );
+        ));
         // `orElse :: STM a -> STM a -> STM a` — try the first, else the second.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "orElse".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![
@@ -3660,7 +3661,7 @@ impl TypeEnv {
                 ],
                 Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
             ),
-        );
+        ));
         // `smooth :: FixedBuffer Double -> Double -> Double -> FixedBuffer Double`.
         //
         // A CURRIED signature, not a ternary opcode: three arguments is sugar
@@ -3668,7 +3669,7 @@ impl TypeEnv {
         // ordinary partial applications that yield functions. The sample rate
         // is the third PARAMETER — the smoother reads no ambient world state,
         // exactly as a Haskell function sees nothing but its arguments.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "smooth".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![
@@ -3684,36 +3685,36 @@ impl TypeEnv {
                     vec![crate::ast::TypeExpr::TName("Double".into())],
                 )),
             ),
-        );
+        ));
         // `forkIO :: IO () -> IO ()` — the action runs later, in its own region.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "forkIO".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![io(vec![crate::ast::TypeExpr::TName("()".into())])],
                 Box::new(io(vec![crate::ast::TypeExpr::TName("()".into())])),
             ),
-        );
+        ));
         // STM primitives. The prototype is monomorphic in `Double` for the same
         // reason `retry` is: the nullary/polymorphic reference path would need
         // to look through `TForall`, which this step does not change.
         let tv = |n: &str| crate::ast::TypeExpr::TName(n.to_string());
         let tvty = crate::ast::TypeExpr::TApp("TVar".to_string(), vec![tv("Double")]);
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "newTVar".to_string(),
             crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(stm(vec![tvty.clone()]))),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "readTVar".to_string(),
             crate::ast::TypeExpr::TFunc(vec![tvty.clone()], Box::new(stm(vec![tv("Double")]))),
-        );
+        ));
         // `writeTVar :: TVar a -> a -> STM ()`. Returns UNIT, not the value:
         // GHC 9.10.3 measures `writeTVar t 42 >> readTVar t` as `42`, and the
         // bind's result comes from the READ — a non-unit write result would make
         // `do { writeTVar …; readTVar … }` type as the wrong payload.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "writeTVar".to_string(),
             crate::ast::TypeExpr::TFunc(vec![tvty, tv("Double")], Box::new(stm(vec![tv("()")]))),
-        );
+        ));
         // The ST cell primitives. Their signatures are `TForall`-bound over the
         // region phantom `s` (and the element type `a`): the ordinary
         // builtin-sig path instantiates each bound var to a fresh inference
@@ -3733,7 +3734,7 @@ impl TypeEnv {
         let forall_s = |inner: crate::ast::TypeExpr| {
             crate::ast::TypeExpr::TForall(vec!["s".to_string()], Box::new(inner))
         };
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "newSTRef".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3742,8 +3743,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), stref(vec![tv("s"), tv("a")])])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "readSTRef".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3752,8 +3753,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), tv("a")])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "writeSTRef".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3762,8 +3763,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "modifySTRef".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3775,7 +3776,7 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
-        );
+        ));
         // The STArray primitives. Flat, type-agnostic operations mirroring the
         // STRef family: every flat size and offset is computed by the LANGUAGE
         // (the `Ix` class lands in a later task), so there is no `Ix i =>`
@@ -3799,7 +3800,7 @@ impl TypeEnv {
             |arg: crate::ast::TypeExpr| crate::ast::TypeExpr::TApp("List".to_string(), vec![arg]);
         let arr_ie = || crate::ast::TypeExpr::TApp("Array".to_string(), vec![tv("i"), tv("e")]);
         let sa_ie = || starray(vec![tv("s"), tv("i"), tv("e")]);
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "newArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3808,8 +3809,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), sa_ie()])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "readArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3818,8 +3819,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), tv("e")])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "writeArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3828,8 +3829,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "modifyArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3842,8 +3843,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "getBounds".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3852,8 +3853,8 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), pair_of(vec![tv("i"), tv("i")])])),
                 )),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "getElems".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3862,14 +3863,14 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), list_of(tv("e"))])),
                 )),
             ),
-        );
+        ));
         // `newArrayFromListFlat` — the strict `newListArray` allocation:
         //
         //   newArrayFromListFlat :: Pair i i -> Int -> List e -> ST s (STArray s i e)
         //
         // The `Int` is the language-computed `rangeSize`; the interpreter
         // compares it with the list length and faults on a mismatch.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "newArrayFromListFlat".to_string(),
             crate::ast::TypeExpr::TForall(
                 vec!["s".to_string()],
@@ -3878,7 +3879,7 @@ impl TypeEnv {
                     Box::new(st(vec![tv("s"), sa_ie()])),
                 )),
             ),
-        );
+        ));
         // `runSTArray` — the freeze. Its signature is the rank-N shape of
         // `runST` with the region's payload pinned to an `STArray`:
         //
@@ -3888,7 +3889,7 @@ impl TypeEnv {
         // the body's `s` cannot escape into `Array i e`. The rank-2 application
         // itself lives in `infer_apply_impl` (mirroring `runST`); this entry is
         // the signature of record and the shape the application detects.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "runSTArray".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![crate::ast::TypeExpr::TForall(
@@ -3897,7 +3898,7 @@ impl TypeEnv {
                 )],
                 Box::new(arr_ie()),
             ),
-        );
+        ));
         // IO / io-streams primitives. `IO` is the state-threading monad
         // declared in `PRELUDE` (`IO a = { unIO: World -> Pair World a }`);
         // `()` is `ValueTy::Unit` (`TName "()"` resolves to it in
@@ -3933,7 +3934,7 @@ impl TypeEnv {
         let stream = |name: &str, arg: crate::ast::TypeExpr| {
             crate::ast::TypeExpr::TApp(name.to_string(), vec![arg])
         };
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "fromList".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![crate::ast::TypeExpr::TApp(
@@ -3942,8 +3943,8 @@ impl TypeEnv {
                 )],
                 Box::new(io(stream("InputStream", tv("a")))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "toList".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![stream("InputStream", tv("a"))],
@@ -3952,8 +3953,8 @@ impl TypeEnv {
                     vec![tv("a")],
                 ))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "write".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![
@@ -3962,22 +3963,22 @@ impl TypeEnv {
                 ],
                 Box::new(io(tv("()"))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "stdout".to_string(),
             crate::ast::TypeExpr::TFunc(vec![], Box::new(stream("OutputStream", tv("String")))),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "stderr".to_string(),
             crate::ast::TypeExpr::TFunc(vec![], Box::new(stream("OutputStream", tv("String")))),
-        );
+        ));
         // The console input: line-oriented `String` text (rill has no
         // `ByteString`), realized against the runner's injected console lines.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "stdin".to_string(),
             crate::ast::TypeExpr::TFunc(vec![], Box::new(stream("InputStream", tv("String")))),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "read".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![stream("InputStream", tv("a"))],
@@ -3986,22 +3987,22 @@ impl TypeEnv {
                     vec![tv("a")],
                 ))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "atEnd".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![stream("InputStream", tv("a"))],
                 Box::new(io(tv("Bool"))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "unread".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![tv("a"), stream("InputStream", tv("a"))],
                 Box::new(io(tv("()"))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "connect".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![
@@ -4010,8 +4011,8 @@ impl TypeEnv {
                 ],
                 Box::new(io(tv("()"))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "makeInputStream".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![io(crate::ast::TypeExpr::TApp(
@@ -4020,8 +4021,8 @@ impl TypeEnv {
                 ))],
                 Box::new(io(stream("InputStream", tv("a")))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "makeOutputStream".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![crate::ast::TypeExpr::TFunc(
@@ -4033,7 +4034,7 @@ impl TypeEnv {
                 )],
                 Box::new(io(stream("OutputStream", tv("a")))),
             )),
-        );
+        ));
         // `%` and `gcd` are NOT builtin_sigs entries: both are ordinary,
         // SHADOWABLE Haskell 2010 Prelude bindings, so each is a PRELUDE
         // DEFINITION over a reserved kernel (`__ratio_percent`, `__gcd`). A
@@ -4092,42 +4093,42 @@ impl TypeEnv {
         let arr_ie = || array(vec![tv("i"), tv("e")]);
         // `List (Pair i e)`: the index-typed (cell, value) association list.
         let assocs_ie = || list(pair(vec![tv("i"), tv("e")]));
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "arrayFromList".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![pair(vec![tv("i"), tv("i")]), list(tv("e"))],
                 Box::new(arr_ie()),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "arrayBounds".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![arr_ie()],
                 Box::new(pair(vec![tv("i"), tv("i")])),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "arrayElems".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![arr_ie()],
                 Box::new(list(tv("e"))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "arrayIndexFlat".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![arr_ie(), tv("Int")],
                 Box::new(tv("e")),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "arrayUpdate".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![arr_ie(), assocs_ie()],
                 Box::new(arr_ie()),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "arrayAccum".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![
@@ -4143,14 +4144,14 @@ impl TypeEnv {
                 ],
                 Box::new(arr_ie()),
             )),
-        );
+        ));
         // Index-typed construction ops (the M8 shape): `arrayFromAssocs` takes
         // an index-typed `List (Pair i e)` association list whose offsets are
         // resolved against the construction bounds by the interpreter;
         // `arraySeed` fills every position with one value. Both are
         // UNCONSTRAINED like their siblings — the language decls carry the
         // `Ix i =>` context.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "arrayFromAssocs".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![
@@ -4159,42 +4160,42 @@ impl TypeEnv {
                 ],
                 Box::new(arr_ie()),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "arraySeed".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![pair(vec![tv("i"), tv("i")]), tv("e")],
                 Box::new(arr_ie()),
             )),
-        );
+        ));
         // Buffer bridge: concrete over the `Int`-indexed `Double` array the
         // `FixedBuffer Double` maps to. The value-level type of a signal buffer is
         // `Buffer` (that is what the FFI apply path produces for a fully applied
         // generator and what a buffer-returning `main` yields), so these are
         // written against `Buffer` rather than the `FixedBuffer Double` spelling
         // used inside `foreign` declarations.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "arrayFromBuffer".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![tv("Buffer")],
                 Box::new(array(vec![tv("Int"), tv("Double")])),
             ),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "bufferFromArray".to_string(),
             crate::ast::TypeExpr::TFunc(
                 vec![array(vec![tv("Int"), tv("Double")])],
                 Box::new(tv("Buffer")),
             ),
-        );
+        ));
         // The explicit `Double → Buffer` constructor. There is no implicit
         // widening in either direction (OD-69): a scalar reaches a buffer
         // parameter only through this name, exactly as an array does through
         // `bufferFromArray`.
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "bufferFromDouble".to_string(),
             crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(tv("Buffer"))),
-        );
+        ));
         // The two primitives the language-level array surface needs but the
         // flat storage layer cannot express:
         //
@@ -4205,7 +4206,7 @@ impl TypeEnv {
         // recursion and there is no `enumFromTo`), so `Ix.range` builds on it.
         // `arrayFromListChecked` is `arrayFromList` plus the strict length check
         // behind `listArray` (and `newArrayFromListFlat` is its ST twin).
-        env.builtin_sigs.insert(
+        builtin_signatures.push((
             "listRange".to_string(),
             // `listRange : (i, i) -> List i` over the INTEGRAL index types the
             // `Ix` instances use: an `Int` pair and an `Integer` pair are the
@@ -4217,23 +4218,22 @@ impl TypeEnv {
                 vec![pair(vec![tv("i"), tv("i")])],
                 Box::new(list(tv("i"))),
             )),
-        );
-        env.builtin_sigs.insert(
+        ));
+        builtin_signatures.push((
             "arrayFromListChecked".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![pair(vec![tv("i"), tv("i")]), tv("Int"), list(tv("e"))],
                 Box::new(arr_ie()),
             )),
-        );
+        ));
 
         // The `builtin_sigs` catalog is assembled in Rust, so it never passes
         // the program-level kind walk — hold it to the SAME contract here. A
         // `* -> *` constructor in a `*` position in a builtin signature is a
         // compiler bug, not something a converter downstream may accept.
-        if let Err(e) = env
-            .builtin_sigs
-            .values()
-            .try_for_each(|sig| env.check_type_kind(sig, Span::new(0, 0)))
+        if let Err(e) = builtin_signatures
+            .iter()
+            .try_for_each(|(_, sig)| env.check_type_kind(sig, Span::new(0, 0)))
         {
             panic!("a builtin signature is ill-kinded: {e}");
         }
@@ -4251,21 +4251,27 @@ impl TypeEnv {
         // `Compiler` module's declaration (its OWNER, and therefore its path)
         // and as a capability view. The view is derived in the same loop, so
         // the two can never disagree about which names are seeded.
-        // "Does any module already declare this?" — asked of the OWNER tables,
-        // which are the only store.
-        let declared = |n: &str| {
-            env.symbols
-                .values()
-                .any(|syms| syms.declared.contains_key(n))
+        // THE `Compiler` MODULE, and every seeded name is ITS declaration.
+        //
+        // This is the whole seeding step: one module, filled from the tables the
+        // compiler assembles in Rust (`ctor_kinds`, `data_types`, the builtin
+        // signatures). There is no `seeded` buffer and no `declared` guard,
+        // because there is nothing to filter — measured, the guard skipped ZERO
+        // names once `Compiler` is created FIRST: every other module is
+        // compiled after it, so none of them can already own a seeded name.
+        //
+        // Giving these names an owner is what makes `<module>.<name>` an
+        // identity (Haskell 2010 §5.5.2): a user `data Pair` is then a SECOND
+        // entity, and the USE is `Ambiguous occurrence`, exactly as GHC 9.10.3
+        // reports it.
+        let compiler_module = env.begin_named_module("Compiler");
+        let mut seed = |env: &mut TypeEnv, name: &str, kind: NameKind| {
+            env.bind(name, compiler_module, kind)
+                .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
         };
-        let mut seeded: Vec<(String, NameKind)> = Vec::new();
+        // Collected FIRST, so registering does not borrow what it reads.
+        let mut seedable: Vec<(String, NameKind)> = Vec::new();
         for (name, arity) in &env.ctor_kinds {
-            if declared(name) {
-                continue;
-            }
-            // A shape carries its constructors; an arity-only name has none.
-            // Measured: `data_types` has `Pair`/`Maybe`/`List`/`Either`/
-            // `STArray` but NOT `Set`/`Map`/`Array`/`FixedBuffer`.
             let kind = match env.data_types.get(name) {
                 Some(data @ DataInfo::Data(_)) => NameKind::Record {
                     data: data.clone(),
@@ -4273,67 +4279,52 @@ impl TypeEnv {
                 },
                 _ => NameKind::Abstract { arity: *arity },
             };
-            seeded.push((name.clone(), kind));
+            seedable.push((name.clone(), kind));
         }
-        // An opaque handle that NO module declares (the seeded tier). Its arity
-        // is whatever the declaration-like entry says, and a handle with no
-        // parameters takes none.
         for (name, data) in &env.data_types {
-            if declared(name) || seeded.iter().any(|(n, _)| n == name) {
+            if !matches!(data, DataInfo::Opaque) {
                 continue;
             }
-            if matches!(data, DataInfo::Opaque) {
-                let arity = env.type_ctor_arity(name).unwrap_or(0);
-                seeded.push((name.clone(), NameKind::Abstract { arity }));
-            }
+            let arity = env.type_ctor_arity(name).unwrap_or(0);
+            seedable.push((name.clone(), NameKind::Abstract { arity }));
         }
-        // Seeded function signatures.
-        for (name, sig) in &env.builtin_sigs {
-            if declared(name) || seeded.iter().any(|(n, _)| n == name) {
+        for (name, sig) in &builtin_signatures {
+            seedable.push((name.clone(), NameKind::Signature(sig.clone())));
+        }
+        for (name, kind) in seedable {
+            // A name a module already declares is NOT seeded: it belongs to that
+            // module. Measured, this skips nothing when `Compiler` is created
+            // first — it is a correctness guard for a caller that creates it
+            // later, not the masking filter the old pipeline used.
+            if env.symbols.values().any(|s| s.declared.contains_key(&name)) {
                 continue;
             }
-            seeded.push((name.clone(), NameKind::Signature(sig.clone())));
+            seed(&mut env, &name, kind);
         }
 
-        // THE `Compiler` MODULE. Every seeded name becomes a DECLARATION of one
-        // module, exactly as GHC's Prelude re-exports `GHC.Types` (the human's
-        // measurement: "Prelude imports the service module GHC"). This is what
-        // gives `Pair`, `Maybe`, `Int` and the rest a PATH — `<module>.<name>`
-        // is the entity identity (Haskell 2010 §5.5.2), and an entity with no
-        // owner has no identity to compare across a unit boundary.
+        // THE COMPILER MODULES, BY RECURSION.
         //
-        // §5.5.2 then makes the USE ambiguous when a module declares one of
-        // these names too, which is what GHC 9.10.3 measures.
-        let compiler_module = env.begin_named_module("Compiler");
-        for (name, kind) in seeded {
-            env.bind(&name, compiler_module, kind)
-                .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
-        }
-        // Every other module implicitly imports it, the way every Haskell module
-        // imports the Prelude without writing `import Prelude`.
-        let others: Vec<ModuleId> = env
-            .modules
-            .keys()
-            .copied()
-            .filter(|id| *id != compiler_module)
-            .collect();
-        for id in others {
-            env.add_import(id, compiler_module);
+        // One entry point — the LAST module in the chain — and the recursion
+        // does the rest: `foreign-catalog` asks for `prelude`, which asks for
+        // `primitives`, which asks for `Compiler`. That is the same rule every
+        // user module follows, so the order is the dependency graph's, not a
+        // list's: no module is compiled before something it needs.
+        //
+        // `Compiler` already exists (above), so the recursion stops there.
+        let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
+        let root = implicit_imports()
+            .into_iter()
+            .filter(|i| i.applies_to(mode))
+            .last();
+        if let Some(root) = root {
+            if let Err(e) = env.compile_embedded_module(&root, mode, &mut typed_modules) {
+                panic!(
+                    "the compiler-owned module `{}` must compile: {e}",
+                    root.name
+                );
+            }
         }
 
-        let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
-        for import in implicit_imports() {
-            if !import.applies_to(mode) {
-                continue;
-            }
-            match env.compile_embedded_module(&import, mode, &mut typed_modules) {
-                Ok(_) => {}
-                Err(e) => panic!(
-                    "the compiler-owned module `{}` must compile: {e}",
-                    import.name
-                ),
-            }
-        }
         env
     }
 
@@ -5660,6 +5651,23 @@ impl TypeEnv {
     /// identity between a synonym and its target is recorded ONCE — in the
     /// binding of the module that declares it. Modules are visited in id order,
     /// so the answer never depends on hash order.
+    /// The declared SIGNATURE of `name`, from whichever module declares it.
+    ///
+    /// DERIVED from ownership: a seeded signature (`runST`) is a `Compiler`
+    /// declaration carrying [`NameKind::Signature`], so `builtin_sigs` was the
+    /// same fact twice (measured: all 46 entries matched their `NameKind`).
+    pub fn signature<'a>(&'a self, name: &'a str) -> Option<&'a TypeExpr> {
+        self.declarations_of(name).find_map(|b| match &b.kind {
+            NameKind::Signature(sig) => Some(sig),
+            _ => None,
+        })
+    }
+
+    /// Whether `name` declares a signature.
+    pub fn is_signature(&self, name: &str) -> bool {
+        self.signature(name).is_some()
+    }
+
     pub fn alias_target<'a>(&'a self, name: &'a str) -> Option<&'a TypeExpr> {
         self.declarations_of(name).find_map(|b| match &b.kind {
             NameKind::Alias(t) => Some(t),
@@ -7792,9 +7800,8 @@ mod builtin_array_sig_tests {
         let env = TypeEnv::with_builtins();
         for name in ["arrayFromAssocs", "arraySeed"] {
             let sig = env
-                .builtin_sigs
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} must be in the builtin sig table"));
+                .signature(name)
+                .unwrap_or_else(|| panic!("{name} must be declared as a signature"));
             let args = tfunc_args(sig);
             assert_eq!(args.len(), 2, "{name} takes (bounds, init/assocs)");
             // Arg 0 is the bounds pair `Pair i i`.
@@ -7806,8 +7813,7 @@ mod builtin_array_sig_tests {
         }
         // arrayFromAssocs's second argument is the index-typed assoc list.
         let sig = env
-            .builtin_sigs
-            .get("arrayFromAssocs")
+            .signature("arrayFromAssocs")
             .expect("arrayFromAssocs sig");
         let args = tfunc_args(sig);
         assert!(
@@ -7831,9 +7837,8 @@ mod builtin_array_sig_tests {
         let env = TypeEnv::with_builtins();
         for name in ["arrayUpdate", "arrayAccum"] {
             let sig = env
-                .builtin_sigs
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} must be in the builtin sig table"));
+                .signature(name)
+                .unwrap_or_else(|| panic!("{name} must be declared as a signature"));
             let args = tfunc_args(sig);
             let assoc_idx = if name == "arrayUpdate" { 1 } else { 2 };
             assert!(

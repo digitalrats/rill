@@ -8369,8 +8369,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // A NULLARY builtin signature (`stdout : () -> OutputStream String`):
     // a bare reference is a zero-argument call, returning the signature's
     // result. (`write` takes arguments, so it only appears as Apply.)
-    if let Some(crate::ast::TypeExpr::TFunc(params, ret)) = ctx.env.builtin_sigs.get(name).cloned()
-    {
+    if let Some(crate::ast::TypeExpr::TFunc(params, ret)) = ctx.env.signature(name).cloned() {
         if params.is_empty() {
             let v = type_expr_to_vty(ctx, &ret)?;
             return Ok(ArrowTy::value_channel(v));
@@ -9519,7 +9518,7 @@ fn infer_apply_impl_inner(
     let is_runst = matches!(
         crate::ir::effect_op_of(name),
         Some(crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray)
-    ) && ctx.env.builtin_sigs.get(name).is_some_and(|sig| {
+    ) && ctx.env.signature(name).is_some_and(|sig| {
         matches!(
             sig,
             crate::ast::TypeExpr::TFunc(args, _)
@@ -9702,7 +9701,7 @@ fn infer_apply_impl_inner(
     // and STArray effects included: `newSTRef`, `getBounds`, `getElems`, …) is a
     // PERMANENTLY RESERVED identifier that shadows a user definition of the same
     // name. Lowering reserves exactly the same set; the two must stay in step.
-    let builtin_sig = ctx.env.builtin_sigs.get(name).cloned().map(|sig| {
+    let builtin_sig = ctx.env.signature(name).cloned().map(|sig| {
         let mut binders = Vec::new();
         collect_forall_binders(&sig, &mut binders);
         let inner = match sig {
