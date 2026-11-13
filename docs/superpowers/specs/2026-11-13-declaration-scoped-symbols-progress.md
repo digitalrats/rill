@@ -125,44 +125,67 @@ stays on `TypeEnv`.
 
 ## What is left, and why it is not mechanical
 
-Five tables remain:
+### Deleted so far — nine tables
 
-| table | reads | readers outside `ty.rs` |
-|---|---|---|
-| `ctor_kinds` | 11 | 0 |
-| `data_types` | 55 | 33 |
-| `typeclasses` | 45 | 34 |
-| `instances` | 52 | 31 |
-| `newtypes` | 32 | 20 |
+`capabilities`, `data_arities`, `bindings`, `newtype_ctors`, `type_aliases`,
+`builtin_sigs`, `ctor_kinds`, `scalars`, `newtypes`, and then `data_types`
+(`2a2c4c9`) and `typeclasses` (`34c82f4`) and `instances` (`748bb38`).
 
-`ctor_kinds` LOOKS like the next easy one (all reads inside `ty.rs`, 8 entries,
-all agreeing with `NameKind`). Three attempts failed, and the reason is recorded
-here so the next attempt starts from the measurement instead of repeating it:
+Each was deleted only after its readers moved, and every step ended at
+**1628 passed / 39 failed, zero new** — the SET of failing test names compared
+against `/tmp/opencode/wt_base_names.txt`, never a count.
 
-1. **355/1312** — the builtin-signature kind check ran BEFORE the seeding, so
-   `Pair` had no arity yet and `Pair i i` was `too many arguments`. The check
-   must follow the registration.
-2. **1621/46** — routing `Foreign` through `bind` made `sine` ambiguous with the
-   FFI catalog.
-3. **1622/45** — `derive_eq_ord` takes comparable CONSTRUCTORS. Two shapes
-   reach it as `NameKind::Abstract`: an arity-only container (`Set`,
-   `FixedBuffer`) and an OPAQUE handle (`World`, `STRef`). Only the first has
-   values. The recorded shape in `data_types` is what distinguishes them.
+### The ruling that unlocked `data_types`
 
-So `ctor_kinds` is not a duplicate: it is the JOINT between the 8 Rust-declared
-types and three subsystems (`type_ctor_arity`, `derive_eq_ord`, the seed loop),
-each needing its own answer.
+Root cause of every earlier attempt: a `module: u32` field on a flat table is an
+ANNOTATION, not OWNERSHIP. A table can say which module declared a name and
+still let any reader consult it. The fix was not "add the module id" but "the
+only store is the module's own table, and every query is a resolution over the
+import chain".
 
-The remaining five all need the same thing, which is the next real step:
+Consequences, each measured:
 
-```
-Ctx { own: ModuleSymbols, deps: Vec<ModuleSymbols> }
-```
+- A constructor NAMES ITS OWNER (`NameKind::Constructor { of, index }`). Giving it
+  the type's `DataInfo` made `data_of("False")` answer with a type shape, which
+  produced `cannot unify Bool with False`.
+- A reader must resolve arity IN THE OWNER'S MODULE (`arity_of(name, owner)`),
+  not from its own chain.
+- Scans ("which type has field `x`") go over `data_entries_from(from)` — the
+  visible modules — not over every module in the registry.
+- `visible_modules(from)` returns the IMPORT CHAIN order, a module's own
+  declarations LAST, so a caller folding with last-wins gives its own definition
+  precedence. Sorting by id interleaved them and picked the wrong body.
 
-`Ctx` currently holds `env: TypeEnv` — EVERY module — so a reader cannot ask
-"what is visible from MY module" without a `module` field. With `own` + `deps`
-the reader asks its own context, and the four tables with outside readers become
-derivable.
+### `deriving` is an explicit stage — `748bb38`
+
+`derive_eq_ord` used to give EVERY comparable declared type a structural
+`Eq`/`Ord`. That is a divergence, measured on GHC 9.10.3: `data MyB = Off | On`
+with `Off < On` is `No instance for (Ord MyB)`; with `deriving (Eq, Ord)` it
+compiles. rill accepted the first form — a test (`type_ctor_app::user_sum_orders_
+by_tag`) encoded the divergence and was corrected to the standard value.
+
+The stage now has exactly three sources, each recording the module that OWNS the
+resulting instance: the compiler's own vocabulary (scalars and builtin
+containers), the Prelude's clauses, and a user `deriving` clause. Without a
+clause a declared type gets nothing.
+
+`deriving` also exposed a defect of its own: `begin_named_module` gave a module
+NO implicit imports, although the comment beside `implicit_imports()` claimed
+every module needs the library. `Test` therefore could not see `prelude`, and
+`Eq Bool` was invisible. The import is now added at CREATION, never including the
+module itself (that self-import was the measured defect of the first attempt).
+
+### Still open
+
+| what | why it is not mechanical |
+|---|---|
+| `prelude_decls` | a FILTERED DUPLICATE of the prelude module's bodies (only `Eval`/`TypeAlias`/`Newtype`, without `main`). It exists because the prelude's bodies were not reachable per module when it was added; `ModuleInfo.bodies` now holds them. |
+| `foreign_sigs` | `Decl::Foreign`, keyed by name with no module. Written from a frame that HAS the module. |
+| `constrained_sigs` | `Decl::Eval` + signature. The comment at its write site already says it is kept only because «`TypeEnv` does not hold the program's `Decl`s» — which is no longer true. |
+| `program.decls` as a MERGED list | Inference and lowering still read one list that is Prelude-then-user. A module's bodies belong in `ModuleInfo.bodies`; `Main`'s too. An attempt to remove the merge reached 1557/110 and was reverted, but it produced the measurements above. |
+| `buffer_ctors` | recorded as **OD-117**: a parallel flag set, with a separate arithmetic path, that duplicates what the instance mechanism already answers. Not this branch's work. |
+
+**Gate at the end of this branch: 1628 passed / 39 failed, ZERO new.**
 
 ## Rulings (do not re-litigate)
 
@@ -179,3 +202,18 @@ derivable.
 - Diagnostics must be deterministic: `declarations_of` sorts by module id, and
   `validate_instances` sorts its keys, because an unsorted `HashMap` walk
   reported a different defect per run (measured: 9 distinct orders in 12 passes).
+- A DERIVED instance belongs to the module that declares the TYPE, exactly like a
+  written `instance` belongs to the module that writes it. `derive_eq_ord`
+  therefore records `(name, owner)` and inserts into the owner's table, and it is
+  IDEMPOTENT because it runs once per compiled module.
+- `deriving` is required by Haskell 2010 §4.3.3, measured on GHC 9.10.3. A test
+  that needs a structural `Eq`/`Ord` for a USER type must write the clause; a
+  test that omits it is asserting a divergence from the standard.
+- A module gets the implicit library (`Compiler`, `primitives`, `prelude`,
+  `foreign-catalog`) AT CREATION, never itself. Both halves were measured
+  defects: without the import `Test` could not see `prelude`; with a scan that
+  runs after insertion, `prelude` imported its own id.
+- When a name is declared by two modules the USE is `Ambiguous` (§5.5.2), and
+  that is what GHC reports — not "unknown identifier" and not "declared in
+  multiple sum types". A method is a declared VALUE name, so a user
+  `typeclass Show` collides with the Prelude's `show` instead of replacing it.
