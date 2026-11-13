@@ -3916,7 +3916,7 @@ pub fn infer_program_with_entry(
     // is the list Strict mode's recursion check inspects: the Prelude is
     // trusted library code, so a recursive prelude decl such as `from` must not
     // make every Strict-mode program fail.
-    let user_decls: Vec<crate::ast::Decl> = program.decls.clone();
+    let mut user_decls: Vec<crate::ast::Decl> = program.decls.clone();
     // The Prelude's VALUE definitions (`&&`, `||`, `gcd`, `++`, the array
     // accessors, … — 36 in Strict mode, 37 in Complete) are typed HERE, in their
     // own module context, BEFORE the user's `data` declarations register. The
@@ -4015,6 +4015,17 @@ pub fn infer_program_with_entry(
     // typed between the two phases so a user `data` cannot shadow a builtin
     // record its bodies use (see `TypeEnv::register_data_decls`).
     env.register_data_decls(main_module, &program.decls)?;
+    // STAMP THE OWNING MODULE. The parser ran before this environment existed,
+    // so every declaration carries a placeholder id. Registration is the first
+    // point that knows the real one, which makes this the right place to record
+    // it: `<module>.<name>` is the entity identity (Haskell 2010 §5.5.2), and an
+    // identity that is a constant for every declaration is not an identity.
+    for d in program.decls.iter_mut() {
+        d.set_module(main_module);
+    }
+    for d in user_decls.iter_mut() {
+        d.set_module(main_module);
+    }
 
     // Reject recursive data types / newtypes: v1 guarantees acyclic value
     // graphs at compile time (the `strict` contract), keeping the arena

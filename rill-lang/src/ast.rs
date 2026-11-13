@@ -988,6 +988,32 @@ impl Decl {
     /// Haskell 2010 §5.5.2 identifies an entity by its origin, so a name is
     /// meaningful only together with the module that declared it. This is NOT a
     /// comparison key: [`Self`]'s `PartialEq` is structural.
+    /// Record the module that OWNS this declaration.
+    ///
+    /// The parser cannot know it: the whole-program path parses a source file
+    /// before the type environment exists, so every declaration is stamped with
+    /// a placeholder. The registration path DOES know the id (it just allocated
+    /// it), and stamping it here is what makes `<module>.<name>` a usable
+    /// identity instead of a constant.
+    ///
+    /// Deliberately not part of `PartialEq`: the id is provenance, not
+    /// structure, so two textually identical declarations in different modules
+    /// still compare equal.
+    pub fn set_module(&mut self, id: ModuleId) {
+        match self {
+            Decl::Eval { module, .. }
+            | Decl::Equations { module, .. }
+            | Decl::Signature { module, .. }
+            | Decl::Data { module, .. }
+            | Decl::Abstract { module, .. }
+            | Decl::TypeAlias { module, .. }
+            | Decl::Newtype { module, .. }
+            | Decl::Typeclass { module, .. }
+            | Decl::Instance { module, .. }
+            | Decl::Foreign { module, .. } => *module = id,
+        }
+    }
+
     pub fn module(&self) -> ModuleId {
         match self {
             Decl::Eval { module, .. }
