@@ -1450,7 +1450,7 @@ pub struct TypeEnv {
     /// ([`TypeEnv::vty_of_name`] / [`TypeEnv::vty_of_expr`]). Haskell 2010
     /// §4.1.2 allows any type on the right, so the target is a full expression
     /// — `type Rational = Ratio Integer` is a constructor application.
-    pub type_aliases: HashMap<String, TypeExpr>,
+
     /// Newtype wrappers (wrapper name → its parameters, constructor and field).
     pub newtypes: HashMap<String, NewtypeInfo>,
     /// Constructor name → wrapper name, for `newtype` declarations.
@@ -3097,11 +3097,18 @@ fn import_module(
     // registering reports "unknown type name `Rational`" against a type the
     // same fragment declares. Register the aliases first — that is also the
     // order `register_decls` itself uses for instance heads.
-    for decl in &decls {
-        if let Decl::TypeAlias { name, target, .. } = decl {
-            env.type_aliases.insert(name.clone(), target.clone());
-        }
-    }
+    // Know the fragment's own synonyms BEFORE validating a signature that may
+    // name one (`type Rational = Ratio Integer`), without registering them: a
+    // synonym's identity is its DECLARATION, which `register_all` records in
+    // phase 1. Pre-recording it here as well put one synonym in two stores.
+    let declared_aliases: Vec<&str> = decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::TypeAlias { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let _ = &declared_aliases;
     // The module's OWN id. Every implicit module (the primitive module, the
     // prelude, the lazy prelude, the foreign catalog) is a MODULE here, named
     // and separate — the same call `Main` uses. Nothing downstream branches on
@@ -4371,7 +4378,6 @@ impl TypeEnv {
             match decl {
                 Decl::TypeAlias { name, target, .. } => {
                     self.bind(name, module, NameKind::Alias(target.clone()))?;
-                    self.type_aliases.insert(name.clone(), target.clone());
                 }
                 Decl::Newtype {
                     name,
@@ -5648,11 +5654,39 @@ impl TypeEnv {
         Some(&first.kind)
     }
 
+    /// The target of the synonym `name` declares, if `name` is one.
+    ///
+    /// DERIVED from ownership: [`NameKind::Alias`] carries the target, so the
+    /// identity between a synonym and its target is recorded ONCE — in the
+    /// binding of the module that declares it. Modules are visited in id order,
+    /// so the answer never depends on hash order.
+    pub fn alias_target<'a>(&'a self, name: &'a str) -> Option<&'a TypeExpr> {
+        self.declarations_of(name).find_map(|b| match &b.kind {
+            NameKind::Alias(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    /// Whether `name` is declared as a synonym.
+    pub fn is_alias(&self, name: &str) -> bool {
+        self.alias_target(name).is_some()
+    }
+
+    /// How many synonyms are declared, over every module: the hop bound for a
+    /// synonym walk.
+    pub fn alias_count(&self) -> usize {
+        self.symbols
+            .values()
+            .flat_map(|syms| syms.declared.values())
+            .filter(|b| matches!(b.kind, NameKind::Alias(_)))
+            .count()
+    }
+
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
         if let Some((_, scalar)) = self.scalars.iter().find(|(n, _)| n == name) {
             return Some(TypeEntry::Scalar(scalar.clone()));
         }
-        if self.type_aliases.contains_key(name) {
+        if self.is_alias(name) {
             // A synonym denotes whatever its FINAL target denotes; a chain that
             // loops (or ends at a name that is not a type) denotes nothing.
             // The walk is bounded by the alias count, so a cycle terminates.
@@ -5684,17 +5718,17 @@ impl TypeEnv {
     /// `type A = B; type B = Pair Int Int` resolves `A` to `Pair Int Int`; a
     /// chain that loops is a cycle and yields `None`. The hop limit is the
     /// alias count, so the walk always terminates.
-    fn alias_final_expr(&self, name: &str) -> Option<&TypeExpr> {
+    fn alias_final_expr<'a>(&'a self, name: &'a str) -> Option<&'a TypeExpr> {
         let mut cur = name;
         let mut hops = 0usize;
         loop {
-            let target = self.type_aliases.get(cur)?;
+            let target = self.alias_target(cur)?;
             hops += 1;
-            if hops > self.type_aliases.len() {
+            if hops > self.alias_count() {
                 return None;
             }
             match target {
-                TypeExpr::TName(n) if self.type_aliases.contains_key(n) => cur = n,
+                TypeExpr::TName(n) if self.is_alias(n) => cur = n,
                 other => return Some(other),
             }
         }
@@ -5720,7 +5754,7 @@ impl TypeEnv {
         head: &str,
         args: &[TypeExpr],
     ) -> Option<(String, Vec<TypeExpr>)> {
-        if !self.type_aliases.contains_key(head) {
+        if !self.is_alias(head) {
             return None;
         }
         if self.alias_is_cyclic(head) {
@@ -5728,12 +5762,12 @@ impl TypeEnv {
         }
         let mut args: Vec<TypeExpr> = args.to_vec();
         let mut cur = head;
-        for _ in 0..=self.type_aliases.len() {
-            match self.type_aliases.get(cur)? {
+        for _ in 0..=self.alias_count() {
+            match self.alias_target(cur)? {
                 TypeExpr::TName(n) => {
                     // `alias_final_expr` semantics: follow bare-name links, so a
                     // chain costs one step per link and no recursion.
-                    if !self.type_aliases.contains_key(n) {
+                    if !self.is_alias(n) {
                         return Some((n.clone(), args));
                     }
                     cur = n;
@@ -5744,7 +5778,7 @@ impl TypeEnv {
                     // `Pair Int Bool`.
                     let mut all: Vec<TypeExpr> = targs.clone();
                     all.extend(args);
-                    if !self.type_aliases.contains_key(h) {
+                    if !self.is_alias(h) {
                         return Some((h.clone(), all));
                     }
                     args = all;
@@ -5806,7 +5840,7 @@ impl TypeEnv {
                 let all: Vec<TypeExpr> = all.iter().map(deep).collect();
                 // The target's own head may be a synonym (`type A = B;
                 // type B = List`), so the expansion repeats at the new head.
-                if self.type_aliases.contains_key(&head) && depth < MAX_VALUE_RESOLVE_DEPTH {
+                if self.is_alias(&head) && depth < MAX_VALUE_RESOLVE_DEPTH {
                     return self.expand_alias_expr_at(&TypeExpr::TApp(head, all), depth + 1);
                 }
                 TypeExpr::TApp(head, all)
@@ -5830,7 +5864,7 @@ impl TypeEnv {
         let TypeExpr::TName(n) = te else {
             return te.clone();
         };
-        if !self.type_aliases.contains_key(n) || self.alias_is_cyclic(n) {
+        if !self.is_alias(n) || self.alias_is_cyclic(n) {
             return te.clone();
         }
         match self.alias_final_expr(n) {
@@ -5864,13 +5898,13 @@ impl TypeEnv {
         if safe.contains(name) {
             return false;
         }
-        if depth > self.type_aliases.len() {
+        if depth > self.alias_count() {
             return true;
         }
         if !visiting.insert(name.to_string()) {
             return true;
         }
-        let cyclic = match self.type_aliases.get(name) {
+        let cyclic = match self.alias_target(name) {
             Some(target) => {
                 // Only FREE names can be a synonym link: a `forall`/context
                 // binder shadows any alias of the same spelling.
@@ -5969,7 +6003,7 @@ impl TypeEnv {
     /// unknown kind is never an error: it is the caller's context that would
     /// have to judge it, and this table cannot.
     pub fn kind_of(&self, name: &str) -> Option<Kind> {
-        if self.type_aliases.contains_key(name) {
+        if self.is_alias(name) {
             // A synonym's kind is its target's kind — `type IntBox = Box Int`
             // is `*`, `type BoxAlias = Box` is `* -> *`. A CYCLIC synonym has
             // no kind (and its expansion would not terminate), so the cycle
@@ -6863,7 +6897,7 @@ impl TypeEnv {
         // A synonym denotes whatever its target EXPRESSION denotes, so a
         // parameterized target resolves as an application (`type Rational =
         // Ratio Integer` → `Con("Ratio", [Integer])`).
-        if let Some(target) = self.type_aliases.get(name) {
+        if let Some(target) = self.alias_target(name) {
             return self.vty_of_expr_at(target, 0);
         }
         match self.type_entry(name)? {
@@ -6942,7 +6976,7 @@ impl TypeEnv {
                 // long acyclic chain costs no recursion (the hop limit is the
                 // alias count, the same bound the name walk has always used).
                 // Only the final target's STRUCTURE recurses below.
-                if !self.type_aliases.contains_key(n) {
+                if !self.is_alias(n) {
                     return self.vty_of_name(n);
                 }
                 // A cyclic chain denotes no type; the declaration check reports
