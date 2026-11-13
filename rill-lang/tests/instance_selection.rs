@@ -155,6 +155,14 @@ use rill_lang::types::ty::{Selected, TypeEnv, ValueTy};
 
 /// Select for `fromInteger :: Integer -> a` given what is known about `a`.
 fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
+    // The chain start for instance lookup. `prelude` is where the builtin
+    // instances are declared, so asking from there sees them all.
+    let from = env
+        .modules
+        .iter()
+        .find(|(_, m)| m.name == "prelude")
+        .map(|(id, _)| *id)
+        .expect("the prelude module exists");
     let info = env.typeclasses.get("Num").expect("Num exists");
     let sig = info
         .methods
@@ -169,6 +177,7 @@ fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
         &info.var,
         &[ValueTy::Con(env.intern("Integer"), vec![])],
         result,
+        from,
         || {
             next += 1;
             ValueTy::Var(10_000 + next as u32)
@@ -223,6 +232,11 @@ fn a_class_with_several_instances_selects_by_argument() {
         &info.var,
         &[ValueTy::Double, ValueTy::Double],
         None,
+        env.modules
+            .iter()
+            .find(|(_, m)| m.name == "prelude")
+            .map(|(id, _)| *id)
+            .expect("the prelude module exists"),
         || {
             next += 1;
             ValueTy::Var(20_000 + next)

@@ -3465,8 +3465,10 @@ impl TypeEnv {
         // superclass is REQUIRED, never synthesised. A synthesised instance is
         // a second source of truth for one pair, and its template body resolved
         // methods (`(>>=)`) at a class variable that no instance had selected.
-        // The requirement itself is enforced by `require_superclass_instances`.
-        env.require_superclass_instances();
+        // The superclass requirement is checked AFTER the modules are compiled:
+        // it reads `typeclasses`/`instances`, which the prelude fills, so an
+        // early call would examine nothing. Measured: it silently passed.
+
         // Builtin polymorphic functions: `runST : (forall s. ST s a) -> a` is a
         // forall-typed ordinary function (NOT a foreign decl — FFI conversion
         // hits its `other` arm on `forall`, and it is not instance-dispatched).
@@ -3556,6 +3558,11 @@ impl TypeEnv {
                     root.name
                 );
             }
+            // NOW the superclass requirement can be checked: the classes and
+            // instances exist. The earlier call site ran on empty tables and
+            // silently passed — measured.
+            let root_id = env.module_named(&root.name).unwrap_or(0);
+            env.require_superclass_instances(root_id);
         }
 
         env
@@ -3708,32 +3715,44 @@ impl TypeEnv {
                     // over nothing.
                     let head_quantified = matches!(&head, crate::ast::TypeExpr::TName(n)
                         if self.type_ctor_arity(n).is_some_and(|k| k > 0));
-                    self.instances.entry(class.clone()).or_default().insert(
-                        ty.clone(),
-                        InstanceInfo {
-                            class: class.clone(),
-                            head,
-                            ty: ty.clone(),
-                            constraints: constraints.clone(),
-                            head_args,
-                            head_quantified,
-                            // A body-less declaration means "the class's
-                            // methods are compiler kernels for this type"
-                            // (`instance Num Int where { }`). `Enum Int` is the
-                            // Report's MINIMAL-complete case: `toEnum`/`fromEnum`
-                            // are kernels while `succ`/`pred` are class DEFAULTs,
-                            // so this flag no longer decides dispatch on its own
-                            // — the per-method `kernels::kernel_for_method` check
-                            // does. Keeping it true for a body-less declaration
-                            // preserves the `Num`/`Fractional` meaning.
-                            primitive: methods.is_empty(),
-                            methods,
-                            // A declaration registered here comes from user
-                            // source; `register_prelude` flips the flag for the
-                            // prelude fragments it registers.
-                            from_prelude: false,
-                        },
-                    );
+                    // Recorded on the module that DECLARED it (provenance: a
+                    // user instance must not destroy a Prelude one), and found
+                    // through `instance_of`, which searches every module because
+                    // instance selection is global in Haskell 2010.
+                    let instance_info = InstanceInfo {
+                        class: class.clone(),
+                        head,
+                        ty: ty.clone(),
+                        constraints: constraints.clone(),
+                        head_args,
+                        head_quantified,
+                        // A body-less declaration means "the class's
+                        // methods are compiler kernels for this type"
+                        // (`instance Num Int where { }`). `Enum Int` is the
+                        // Report's MINIMAL-complete case: `toEnum`/`fromEnum`
+                        // are kernels while `succ`/`pred` are class DEFAULTs,
+                        // so this flag no longer decides dispatch on its own
+                        // — the per-method `kernels::kernel_for_method` check
+                        // does. Keeping it true for a body-less declaration
+                        // preserves the `Num`/`Fractional` meaning.
+                        primitive: methods.is_empty(),
+                        methods,
+                        // A declaration registered here comes from user
+                        // source; `register_prelude` flips the flag for the
+                        // prelude fragments it registers.
+                        from_prelude: false,
+                    };
+                    self.instances
+                        .entry(class.clone())
+                        .or_default()
+                        .insert(ty.clone(), instance_info.clone());
+                    self.symbols
+                        .entry(module)
+                        .or_default()
+                        .instances
+                        .entry(class.clone())
+                        .or_default()
+                        .insert(ty.clone(), instance_info);
                 }
                 Decl::Foreign { name, sig, .. } => {
                     self.foreign_sigs.insert(name.clone(), sig.clone());
@@ -3927,20 +3946,22 @@ impl TypeEnv {
         Ok(())
     }
 
-    pub(crate) fn require_superclass_instances(&self) {
+    pub(crate) fn require_superclass_instances(&self, from: ModuleId) {
         for (class, info) in &self.typeclasses {
             for (sup, _var) in &info.superclasses {
-                let Some(sup_instances) = self.instances.get(sup.as_str()) else {
+                let sup_instances = self.instances_of(sup, from);
+                if sup_instances.is_empty() {
                     continue;
-                };
-                let Some(class_instances) = self.instances.get(class.as_str()) else {
+                }
+                let class_instances = self.instances_of(class, from);
+                if class_instances.is_empty() {
                     continue;
-                };
-                for head in class_instances.keys() {
+                }
+                for (head, _) in &class_instances {
                     // A superclass instance keys the same head (the class
                     // variable is the same type), so `instance Monad (ST s)`
                     // requires `instance Applicative (ST s)` under the same key.
-                    if sup_instances.contains_key(head.as_str()) {
+                    if sup_instances.iter().any(|(k, _)| k == head) {
                         continue;
                     }
                     // The `Functor`/`Applicative`/`Monad` tower is EXPLICIT in
@@ -3968,71 +3989,6 @@ impl TypeEnv {
     /// standard definitions, parsed from templates. A partial head
     /// (`instance Monad (ST s)`) carries its bound head args into the derived
     /// instances so the kind check sees the same remaining arity.
-    pub(crate) fn derive_superclass_instances(&mut self) {
-        // General walk over DECLARED superclasses (System FC: a superclass
-        // constraint is a field of the subclass dictionary, so an instance of
-        // the subclass yields an instance of every superclass). The old code
-        // hard-coded `Monad -> Applicative -> Functor`; the table below supplies
-        // the template bodies for those three derivations, but the DRIVER is the
-        // declaration, so a new tower needs no code change here.
-        //
-        // Repeat until a fixpoint: a chain `Integral -> Real -> ...` may need
-        // several passes because the superclass instance must exist before the
-        // next level is derived.
-        loop {
-            let mut derived_any = false;
-            // Snapshot the declarations so the loop can mutate `self`.
-            let classes: Vec<(String, Vec<(String, String)>)> = self
-                .typeclasses
-                .iter()
-                .map(|(name, info)| (name.clone(), info.superclasses.clone()))
-                .collect();
-            for (sub, supers) in classes {
-                let Some(insts) = self.instances.get(&sub).map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<Vec<_>>()
-                }) else {
-                    continue;
-                };
-                for supers in supers.iter() {
-                    let sup = supers.0.clone();
-                    for (ty, src_info) in &insts {
-                        let mut already = self
-                            .instances
-                            .get(&sup)
-                            .map(|m| m.contains_key(ty))
-                            .unwrap_or(false);
-                        if already {
-                            continue;
-                        }
-                        let Some(template) = superclass_template(&sub, &sup) else {
-                            continue;
-                        };
-                        let head_args = src_info.head_args.clone();
-                        let info = instance_from_template(
-                            ty.as_str(),
-                            &sup,
-                            template,
-                            &head_args,
-                            src_info.from_prelude,
-                        );
-                        self.instances
-                            .entry(sup.clone())
-                            .or_default()
-                            .insert(ty.clone(), info);
-                        already = true;
-                        let _ = already;
-                        derived_any = true;
-                    }
-                }
-            }
-            if !derived_any {
-                break;
-            }
-        }
-    }
-
     /// The transitive superclass closure of `class` (including `class` itself),
     /// in breadth-first order. Cycle-safe (a malformed declaration cannot loop).
     ///
@@ -4137,13 +4093,15 @@ impl TypeEnv {
         class_var: &str,
         arg_tys: &[ValueTy],
         result_ty: Option<&ValueTy>,
+        from: ModuleId,
         mut fresh: impl FnMut() -> ValueTy,
     ) -> Selected {
-        let Some(by_ty) = self.instances.get(class) else {
+        let by_ty = self.instances_of(class, from);
+        if by_ty.is_empty() {
             return Selected::Deferred;
-        };
+        }
         let mut matches: Vec<(String, crate::types::infer::ClassVarSubst)> = Vec::new();
-        for (key, instance) in by_ty {
+        for (key, instance) in &by_ty {
             // The class variable's own fresh id: the signature is instantiated
             // at the CANDIDATE's head, so `a` names this instance's type
             // argument and nothing else.
@@ -4994,6 +4952,121 @@ impl TypeEnv {
             }
         }
         out
+    }
+
+    /// The INSTANCE `class` has for the type key `ty_key`, as visible FROM
+    /// `from`.
+    ///
+    /// An instance is not a name: it is IMPLICITLY imported with the module that
+    /// declares it, and exported the same way — no import list ever mentions
+    /// one. GHC 9.10.3 measures both halves:
+    ///
+    /// * `A` importing `B` (which re-exports a type) and `C` (the class) DOES
+    ///   see `C`'s instance — the module carries it;
+    /// * `E` importing only the type's module, with `C` never imported, reports
+    ///   `No instance for 'MyShow Box'` — an unimported module contributes
+    ///   nothing.
+    ///
+    /// So the walk is the SAME one [`Self::resolve`] uses for names: from this
+    /// module, then its imports, transitively. There is no global registry,
+    /// because a global one would answer "yes" for a module that never imported
+    /// the instance — measured to be wrong above.
+    pub fn instance_of(&self, class: &str, ty_key: &str, from: ModuleId) -> Option<&InstanceInfo> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        self.collect_instance(class, ty_key, from, &mut seen)
+    }
+
+    fn collect_instance<'a>(
+        &'a self,
+        class: &str,
+        ty_key: &str,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+    ) -> Option<&'a InstanceInfo> {
+        if !seen.insert(m) {
+            return None;
+        }
+        if let Some(found) = self
+            .symbols
+            .get(&m)
+            .and_then(|syms| syms.instances.get(class))
+            .and_then(|by_ty| by_ty.get(ty_key))
+        {
+            return Some(found);
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            if let Some(found) = self.collect_instance(class, ty_key, dep, seen) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Every instance of `class` visible FROM `from`, `(ty_key, info)`.
+    ///
+    /// The same chain walk as [`Self::instance_of`], collecting rather than
+    /// stopping at the first hit. One instance declared by one module is one
+    /// entry even when several routes reach that module.
+    pub fn instances_of(&self, class: &str, from: ModuleId) -> Vec<(String, InstanceInfo)> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        let mut out: Vec<(String, InstanceInfo)> = Vec::new();
+        self.collect_instances(class, from, &mut seen, &mut out);
+        out
+    }
+
+    fn collect_instances(
+        &self,
+        class: &str,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        out: &mut Vec<(String, InstanceInfo)>,
+    ) {
+        if !seen.insert(m) {
+            return;
+        }
+        if let Some(by_ty) = self
+            .symbols
+            .get(&m)
+            .and_then(|syms| syms.instances.get(class))
+        {
+            for (k, v) in by_ty {
+                if !out.iter().any(|(existing, _)| existing == k) {
+                    out.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            self.collect_instances(class, dep, seen, out);
+        }
+    }
+
+    /// The class names with at least one instance visible from `from`.
+    pub fn instance_classes(&self, from: ModuleId) -> Vec<String> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        self.collect_instance_classes(from, &mut seen, &mut out);
+        out
+    }
+
+    fn collect_instance_classes(
+        &self,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        out: &mut Vec<String>,
+    ) {
+        if !seen.insert(m) {
+            return;
+        }
+        if let Some(syms) = self.symbols.get(&m) {
+            for c in syms.instances.keys() {
+                if !out.contains(c) {
+                    out.push(c.clone());
+                }
+            }
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            self.collect_instance_classes(dep, seen, out);
+        }
     }
 
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
