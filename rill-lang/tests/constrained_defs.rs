@@ -78,10 +78,13 @@ fn constrained_def_registers_without_eager_body_inference() {
     // body was DEFERRED, not inferred.
     let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Pair Int Int) 0.0;");
     let env = env_of(&src);
+    let from = env
+        .module_named("Test")
+        .or_else(|| env.module_named("<registered>"))
+        .expect("the program module is registered");
     let sig = env
-        .constrained_sigs
-        .get("mk")
-        .expect("a `=>` definition must register in `constrained_sigs`");
+        .constrained_sig("mk", from)
+        .expect("a `=>` definition is a DECLARED constrained name");
     // The registry holds the signature and nothing else: the definition stays the
     // single record of its body and parameters, which are the body's own leading
     // λ-nest. What is asserted here is that the registration KEPT the class
@@ -105,14 +108,17 @@ fn unconstrained_defs_do_not_register_as_constrained() {
     // USER's plain def did not join them.
     let src = "g x = x + 1.0;\nmain = g 1.0;";
     let env = env_of(src);
+    let from = env
+        .module_named("Test")
+        .or_else(|| env.module_named("<registered>"))
+        .expect("the program module is registered");
     assert!(
-        !env.constrained_sigs.contains_key("g"),
-        "a plain signature is inferred eagerly and must not be deferred; present: {:?}",
-        env.constrained_sigs.keys().collect::<Vec<_>>()
+        !env.is_constrained("g", from),
+        "a plain signature is inferred eagerly and must not be deferred"
     );
     assert!(
-        env.constrained_sigs.contains_key("listArray"),
-        "the standard prelude's array surface is registered as constrained"
+        env.is_constrained("listArray", from),
+        "the standard prelude's array surface is a constrained definition"
     );
 }
 

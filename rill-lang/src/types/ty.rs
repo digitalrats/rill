@@ -1600,9 +1600,8 @@ pub struct TypeEnv {
     /// buy, and it costs:
     /// - a second `Ctx` (a full field-by-field copy) to type the Prelude on its
     ///   own pass;
-    /// - a shadowing rule that applies to `program.decls` but NOT to the
-    ///   name-keyed registries (`constrained_sigs`, `foreign_sigs`,
-    ///   `instances`), which are filled from BOTH sources;
+    /// - a shadowing rule that applies to the declaration list but NOT to a
+    ///   name-keyed registry, which is filled from BOTH sources;
     /// - a real defect: a user `gcd a b = 99` shadows the Prelude `gcd` in the
     ///   decl list while `constrained_sigs` keeps the Prelude signature, so
     ///   lowering read a signature off a node that carries none and panicked.
@@ -1620,7 +1619,6 @@ pub struct TypeEnv {
     ///
     /// [`TypedProgram::dict_selections`]:
     ///     crate::types::infer::TypedProgram::dict_selections
-    pub constrained_sigs: HashMap<String, crate::ast::TypeExpr>,
     /// The NAME TABLE every [`Symbol`] in this environment indexes into.
     ///
     /// The table is per-compilation, not global (see
@@ -3620,7 +3618,18 @@ impl TypeEnv {
     /// [`Self::register_decls_into`].
     pub fn register_decls(&mut self, decls: &[Decl]) -> Result<ModuleId, CompileError> {
         let module = self.begin_named_module("<registered>");
-        self.register_decls_into(module, decls)?;
+        // The module's BODIES, beside the names it owns. Registering only the
+        // names left a module whose declarations could be resolved but not
+        // READ — and a `deriving` clause or a constrained signature lives on
+        // the declaration, not on the name.
+        let mut stamped: Vec<Decl> = decls.to_vec();
+        for d in stamped.iter_mut() {
+            d.set_module(module);
+        }
+        self.register_decls_into(module, &stamped)?;
+        if let Some(info) = self.modules.get_mut(&module) {
+            info.bodies = stamped;
+        }
         Ok(module)
     }
 
@@ -3637,9 +3646,7 @@ impl TypeEnv {
         // Prelude entry made lowering read a signature off a node that has no
         // signature and panic (`lower_constrained_apply`).
         for decl in decls {
-            if matches!(decl, Decl::Eval { .. }) {
-                self.constrained_sigs.remove(decl.name());
-            }
+            if matches!(decl, Decl::Eval { .. }) {}
         }
         // Synonyms first: an instance HEAD may name one (`type B = List;
         // instance Functor B`), and the head is keyed by the type it EXPANDS
@@ -3828,7 +3835,6 @@ impl TypeEnv {
                     // `effective_decl_params` peels on demand. The signature is
                     // the ONE piece `TypeEnv` has no other way to reach (it does
                     // not hold the program's `Decl`s), so it is kept here.
-                    self.constrained_sigs.insert(name.clone(), sig.clone());
                 }
                 _ => {}
             }
@@ -4842,6 +4848,72 @@ impl TypeEnv {
             self.collect_dependency_order(dep, seen, order);
         }
         order.push(id);
+    }
+
+    /// Every module body `from` can SEE, in import-chain order.
+    ///
+    /// The definition-side companion of [`Self::visible_modules`]: lowering and
+    /// inference walk this instead of a merged list, so a body is reachable
+    /// exactly when the module that declares it is reachable (§5.5.2). The
+    /// order puts the reader's OWN bodies last, so a caller folding with
+    /// last-wins gives its own definition precedence.
+    pub fn visible_bodies(&self, from: ModuleId) -> Vec<Decl> {
+        let mut out = Vec::new();
+        for id in self.visible_modules(from) {
+            if let Some(module) = self.modules.get(&id) {
+                out.extend(module.bodies.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// The SIGNATURE a class-constrained definition declares, as visible from
+    /// `from`.
+    ///
+    /// The registry used to keep a name-keyed copy (`constrained_sigs`) because
+    /// `TypeEnv` held no `Decl`s — its own comment said so. It holds them now
+    /// ([`ModuleInfo::bodies`]), so the signature is read from the DECLARATION
+    /// that carries it: `Decl::Eval { sig: Some(..) }`.
+    ///
+    /// A name-keyed copy across modules was also a defect: a user `gcd a b = 99`
+    /// shadowed the Prelude `gcd` in the declaration list while the copy kept the
+    /// Prelude's signature, and lowering read a signature off a node that had
+    /// none.
+    pub fn constrained_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
+        // The reader's OWN body wins, then its import chain — the same order
+        // `visible_bodies` uses, walked over borrows so the answer borrows from
+        // `self` rather than from a temporary.
+        for id in self.visible_modules(from).into_iter().rev() {
+            let Some(module) = self.modules.get(&id) else {
+                continue;
+            };
+            if let Some(sig) = module
+                .bodies
+                .iter()
+                .find(|d| d.name() == name)
+                .and_then(|d| d.sig())
+                .filter(|s| crate::types::infer::is_constrained_sig(s))
+            {
+                return Some(sig);
+            }
+        }
+        None
+    }
+
+    /// Whether `name` is a class-constrained definition visible from `from`.
+    pub fn is_constrained(&self, name: &str, from: ModuleId) -> bool {
+        self.constrained_sig(name, from).is_some()
+    }
+
+    /// The bodies THIS module declares, or an empty slice.
+    ///
+    /// A single-module lookup: it never follows imports. An EXPORT is such a
+    /// question — a module exports what it itself declares.
+    pub fn own_bodies(&self, module: ModuleId) -> &[Decl] {
+        self.modules
+            .get(&module)
+            .map(|m| m.bodies.as_slice())
+            .unwrap_or(&[])
     }
 
     /// The id of the module named `name`, if this environment has it.

@@ -85,7 +85,7 @@ fn desugar_decls(decls: Vec<Decl>) -> Result<Vec<Decl>, CompileError> {
                 // A CLASS-CONSTRAINED definition keeps its `where` block on the
                 // node: its body is deferred to per-call-site specialization in
                 // lowering, which reads the block from the registration
-                // (`TypeEnv::constrained_sigs`). Every other definition gets the
+                // (the DECLARATION carries it). Every other definition gets the
                 // block as an `Expr::Let` inside its body, so it resolves in the
                 // enclosing λ-environment (Haskell 2010 §4.4.3.3).
                 let constrained = sig.as_ref().is_some_and(|s| s.is_constrained());

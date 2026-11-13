@@ -4922,16 +4922,15 @@ impl<'a> Lowerer<'a> {
                                 Some(params) => (params, ret_tys),
                                 None => pin_ret_head_types(&arg_tys, &ret_tys, expected),
                             };
-                        if call_args.len() > arg_tys.len() {
-                            return Err(CompileError::Type {
-                                msg: format!(
-                                    "`{name}` expects {} argument(s), got {}",
-                                    arg_tys.len(),
-                                    call_args.len()
-                                ),
-                                span: *span,
-                            });
-                        }
+                        // SURPLUS arguments apply to the RESULT. Haskell 2010
+                        // §4.3.3: `f a b` IS `(f a) b`, so there is no such
+                        // thing as "too many arguments" — the extra ones are
+                        // applications of whatever `f a` returns. `f x = x`
+                        // applied to two functions solves `a := b -> b` and
+                        // GHC 9.10.3 accepts it (measured). This arm only walks
+                        // up to the declaration's own parameters; the surplus
+                        // falls through to the curried application below, which
+                        // asks the RESULT's type.
                         let mut arg_regs = Vec::with_capacity(call_args.len());
                         for (i, a) in call_args.iter().enumerate() {
                             // Thread the callee's parameter type as the
@@ -6138,7 +6137,7 @@ impl<'a> Lowerer<'a> {
         let env = self.env;
         // The definition IS the record: no separate `ConstrainedDef` copy exists
         // any more, so body and parameters come from the AST on demand.
-        if !env.constrained_sigs.contains_key(name) {
+        if !env.is_constrained(name, self.module) {
             return None;
         }
         let decl = self.decls.get(name)?.clone();
@@ -6188,7 +6187,7 @@ impl<'a> Lowerer<'a> {
         {
             return true;
         }
-        let constrained = self.env.constrained_sigs.contains_key(name);
+        let constrained = self.env.is_constrained(name, self.module);
         if !constrained && !self.decls.contains_key(name) {
             return false;
         }
@@ -6270,8 +6269,8 @@ impl<'a> Lowerer<'a> {
         // the signature off the node panicked here for exactly that program.
         let sig = decl
             .sig()
-            .or_else(|| self.env.constrained_sigs.get(name))
-            .expect("a constrained definition carries a signature in the registry");
+            .or_else(|| self.env.constrained_sig(name, self.module))
+            .expect("a constrained definition carries its signature");
         let (arg_tes, _ret_te) = crate::types::infer::sig_func_parts(sig);
         // The parameters and the list they are peeled from come from the AST:
         // `Decl::Eval` already carries them as its body's leading λ-nest.
@@ -6368,11 +6367,11 @@ impl<'a> Lowerer<'a> {
         // Prelude §6.4.2 makes `gcd` an ordinary binding) and used to panic here.
         let sig = decl
             .sig()
-            .or_else(|| env.constrained_sigs.get(name))
+            .or_else(|| env.constrained_sig(name, self.module))
             .expect("a constrained definition carries a signature in the registry");
         let (arg_tes, ret_te) = crate::types::infer::sig_func_parts(sig);
         // The definition's parameters, peeled from its body's leading λ-nest on
-        // demand (there is no stored copy — see `TypeEnv::constrained_sigs`).
+        // demand (there is no stored copy — the DECLARATION carries it).
         let (decl_params, unpeeled_body) = crate::types::infer::effective_decl_params(decl);
         // Pass 1: lower the arguments and solve the signature's type variables
         // from their static types.
@@ -6464,6 +6463,7 @@ impl<'a> Lowerer<'a> {
             self.module,
             name,
             decl.sig()
+                .or_else(|| self.env.constrained_sig(name, self.module))
                 .expect("a constrained definition carries a signature"),
             &bindings,
             span,
@@ -6584,7 +6584,7 @@ impl<'a> Lowerer<'a> {
         // Class-constrained decls are specialized by the constrained site (which
         // runs first in the `Apply` arm); a decl sharing a name with a method or
         // runtime primitive there must never reach this site twice.
-        if env.constrained_sigs.contains_key(name) {
+        if env.is_constrained(name, self.module) {
             return None;
         }
         let decl = self.decls.get(name)?.clone();
@@ -6695,16 +6695,15 @@ impl<'a> Lowerer<'a> {
         // lambdas are peeled off.
         let (params, uncurried_body) =
             crate::types::ty::split_curried_params(param_tys.len(), &[], decl_body);
-        if call_args.len() > params.len() {
-            return Err(CompileError::Type {
-                msg: format!(
-                    "`{name}` expects {} argument(s), got {}",
-                    params.len(),
-                    call_args.len()
-                ),
-                span,
-            });
-        }
+        // SURPLUS arguments apply to the RESULT (Haskell 2010 §4.3.3: `f a b`
+        // is `(f a) b`), so there is no "too many arguments" — the extras are
+        // applications of whatever the definition returns. Only the first
+        // `params.len()` are the declaration's own.
+        let (call_args, surplus): (&[Expr], &[Expr]) = if call_args.len() > params.len() {
+            call_args.split_at(params.len())
+        } else {
+            (call_args, &[])
+        };
         // A call site's expectation reaches the arguments by UNIFYING the
         // callee's SCHEME (`a -> a` pins both sides of one bind), which is the
         // same rule the ordinary application path applies. The structural
@@ -6759,7 +6758,33 @@ impl<'a> Lowerer<'a> {
         };
         self.value_locals.pop();
         self.value_local_ctors.pop();
-        res
+        // Apply the SURPLUS arguments to the RESULT, one unary application at a
+        // time — `f a b` is `(f a) b`, so a surplus `b` is an application of
+        // whatever `f a` returns. GHC 9.10.3 accepts `f x = x` at two function
+        // arguments by solving `a := b -> b` (measured).
+        let (mut reg, mut ty) = res?;
+        for extra in surplus {
+            let (arg_reg, arg_ty) = self.lower_value(extra)?;
+            let callee_ty = ty.clone();
+            let (arg_tys, ret_ty): (Vec<ValueTy>, ValueTy) = match &callee_ty {
+                ValueTy::Thunk(a, r) => (vec![(**a).clone()], (**r).clone()),
+                other => (Vec::new(), other.clone()),
+            };
+            // A surplus argument against a non-function result is the ordinary
+            // "not a function" error; here the type is an unresolved variable, so
+            // the argument's own type instantiates it.
+            let param = arg_tys.first().cloned().unwrap_or(arg_ty);
+            let arg_reg = if matches!(param, ValueTy::Double) {
+                arg_reg
+            } else {
+                arg_reg
+            };
+            let dst = self.fresh_value_reg();
+            self.emit_call(dst, reg, vec![arg_reg]);
+            reg = dst;
+            ty = ret_ty;
+        }
+        Ok((reg, ty))
     }
 
     /// Whether `name` is a DEFERRED signature-less curried definition — one
@@ -6781,7 +6806,7 @@ impl<'a> Lowerer<'a> {
     /// λ-nest the CURRYING pass produced — `f x y = …`, arity ≥ 2 — has
     /// per-call-site parameter shapes to recover.
     fn is_deferred_sigless_def(&self, name: &str) -> bool {
-        if self.env.constrained_sigs.contains_key(name) {
+        if self.env.is_constrained(name, self.module) {
             return false;
         }
         let Some(Decl::Eval { body, sig, .. }) = self.decls.get(name) else {
@@ -6880,7 +6905,7 @@ impl<'a> Lowerer<'a> {
                 };
                 is_concrete_ty(&e)
             });
-        if self.env.constrained_sigs.contains_key(name)
+        if self.env.is_constrained(name, self.module)
             && !position_solves
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
@@ -6896,7 +6921,7 @@ impl<'a> Lowerer<'a> {
         // same way a call site does. Only a NULLARY definition reaches this
         // (a reference carries no arguments, so a definition with parameters is
         // a partial application and keeps its function value).
-        if self.env.constrained_sigs.contains_key(name) && position_solves {
+        if self.env.is_constrained(name, self.module) && position_solves {
             // A NULLARY constrained definition has no parameter λ at all.
             let nullary = self
                 .decls
@@ -6960,7 +6985,10 @@ impl<'a> Lowerer<'a> {
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
             if let Some(class_name) = self.env.class_of_method(name, self.module) {
-                let class_info = self.class_of(&class_name).cloned().unwrap();
+                // Read at the OWNER: `class_of_method` names a declared class, and a
+                // user `class Arrow` collides with the Prelude's at every use
+                // while still having exactly one owner.
+                let class_info = self.class_info_of(&class_name);
                 let class_var = class_info.var.clone();
                 let sig = class_info
                     .methods
@@ -9085,7 +9113,7 @@ impl<'a> Lowerer<'a> {
             // captured as one. Without this a `do`-block continuation lambda
             // captured `writeArray`/`modifyArray` as closures and the
             // specialized application was then shadowed by the capture.
-            || self.env.constrained_sigs.contains_key(name)
+            || self.env.is_constrained(name, self.module)
     }
 
     /// Record a name that appears in callee position of an application as a
@@ -9120,7 +9148,7 @@ impl<'a> Lowerer<'a> {
         // lowering: it has no standalone value, so it is never a capture —
         // not even in complete mode (where ordinary decls are captured as
         // shared self-cells for recursion).
-        if self.env.constrained_sigs.contains_key(name) {
+        if self.env.is_constrained(name, self.module) {
             return;
         }
         // A DECLARATION that carries no expression body (`data`, `newtype`,
@@ -10017,7 +10045,10 @@ impl<'a> Lowerer<'a> {
                 // known: resolve the instance via the class-var-applied argument
                 // (constructor classes) and inline the body.
                 if let Some(class_name) = self.env.class_of_method(name, self.module) {
-                    let class_info = self.class_of(&class_name).cloned().unwrap();
+                    // Read at the OWNER: `class_of_method` names a declared class, and a
+                    // user `class Arrow` collides with the Prelude's at every use
+                    // while still having exactly one owner.
+                    let class_info = self.class_info_of(&class_name);
                     let sig = class_info
                         .methods
                         .iter()
@@ -11694,7 +11725,8 @@ fn body_carries_class_demand(
         if env.class_of_method(name, module).is_some() {
             return true;
         }
-        if env.constrained_sigs.contains_key(name) && mention_needs_a_site(env, name, &args, params)
+        if env.is_constrained(name, module)
+            && mention_needs_a_site(env, module, name, &args, params)
         {
             return true;
         }
@@ -11798,11 +11830,12 @@ fn application_spine(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
 /// the type and the call site has to supply it.
 fn mention_needs_a_site(
     env: &TypeEnv,
+    module: crate::types::ty::ModuleId,
     name: &str,
     args: &[&Expr],
     params: &HashSet<String>,
 ) -> bool {
-    let Some(sig) = env.constrained_sigs.get(name) else {
+    let Some(sig) = env.constrained_sig(name, module) else {
         return false;
     };
     for var in signature_constraint_vars(sig) {
@@ -12122,28 +12155,32 @@ fn lower_module(
     // that is `main` (Haskell 2010 §5.1); for the value surface it is the probe
     // the caller appended. The check names the export, so a caller that asked
     // for something absent learns which name is missing.
+    // An export belongs to THIS module: it must be one of the module's OWN
+    // bodies, not something it merely imports.
+    let own_bodies = tp.type_env.own_bodies(tp.module);
     for export in exports {
-        if !program.decls.iter().any(|d| d.name() == export) {
+        if !own_bodies.iter().any(|d| d.name() == export) {
             return Err(CompileError::Unsupported(format!(
                 "exported name `{export}` is not a declaration of this module"
             )));
         }
     }
 
-    // Definition lookup for the whole body walk. `program.decls` is the MERGED
-    // top-level list inference settled on: Prelude definitions first, the user's
-    // after, with any Prelude definition the user SHADOWS already dropped (see
-    // `types::infer::merge_prelude_decls`). Building the map in that order makes
-    // last-wins the deliberate expression of the shadowing rule rather than an
-    // accident of insertion order — but the rule itself is enforced upstream,
-    // so a shadowed Prelude body can never reach this map and be executed
-    // against the scheme inference gave the user's name.
+    // Definition lookup for the whole body walk: every body the program module
+    // can SEE, in import-chain order (its own last).
     //
-    // Only `Decl::Eval` names are unique in the merged list (declaration kinds
+    // There is no merged list. A definition is owned by exactly one module, so
+    // the lookup is `resolve` for the NAME and that module's body — the shape
+    // inference already uses. A user `++` is `Main`'s body and the Prelude's
+    // stands behind it; a module that did not import the Prelude could not
+    // inline it at all.
+    //
+    // Only `Decl::Eval` names are unique across the chain (declaration kinds
     // such as `instance` deliberately repeat their class name), so the guard
     // below scopes the uniqueness check to value definitions.
+    let visible_bodies = tp.type_env.visible_bodies(tp.module);
     let mut decls: HashMap<String, Decl> = HashMap::new();
-    for d in &program.decls {
+    for d in &visible_bodies {
         decls.insert(d.name().to_string(), d.clone());
         for wd in d.where_decls() {
             decls.insert(wd.name().to_string(), wd.clone());

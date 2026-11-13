@@ -4082,15 +4082,13 @@ pub fn infer_program_with_entry(
         // Carry the TYPED Prelude forward: only the schemes and bodies survive,
         // because the schemes were formed against the builtin env and are
         // quantified. The Prelude's substitution dies with `pc` — measured safe.
-        let out = pc.into_module_out();
-        if !prelude_decls.is_empty() {
-            let mut all_defs: Vec<crate::ast::Decl> =
-                Vec::with_capacity(program.decls.len() + prelude_decls.len());
-            all_defs.extend(prelude_decls.iter().cloned());
-            all_defs.extend(program.decls.iter().cloned());
-            program.decls = all_defs;
-        }
-        Some(out)
+        // NO MERGE. The Prelude's bodies stay in the Prelude's module and the
+        // user's stay in `Main`; a reader walks what the module can SEE
+        // (`visible_bodies`), which is the same import chain every name query
+        // uses. The merged list was the last flat table in the pipeline: one
+        // vector holding several modules' declarations, so a Reader could reach
+        // a body it never imported.
+        Some(pc.into_module_out())
     } else {
         None
     };
@@ -4283,8 +4281,8 @@ pub fn infer_program_with_entry(
     // time rather than leaving them to rot silently.
     validate_instances(&mut ctx)?;
 
-    let cafs = program
-        .decls
+    let visible_bodies = ctx.env.visible_bodies(ctx.module);
+    let cafs = visible_bodies
         .iter()
         .filter_map(|decl| match decl {
             Decl::Eval { name, .. } => ctx
@@ -4304,7 +4302,7 @@ pub fn infer_program_with_entry(
     // constrained it to (an unconstrained parameter stays a structural `Var`,
     // which lowering treats as an untyped scalar).
     let mut fn_param_tys: HashMap<String, Vec<ValueTy>> = HashMap::new();
-    for decl in &program.decls {
+    for decl in &visible_bodies {
         if let Decl::Eval { name, .. } = decl {
             // A definition with parameters (`f x = …`, which IS `f = \x -> …`
             // — Haskell 2010 §4.4.3.1) carries them in its scheme. Its scheme is
@@ -4335,7 +4333,7 @@ pub fn infer_program_with_entry(
     // fibs` — `fibs` still being compiled) resolves its static type (List)
     // instead of the Double fallback.
     let mut shared_cell_result_tys: HashMap<String, ValueTy> = HashMap::new();
-    for decl in &program.decls {
+    for decl in &visible_bodies {
         // Shared-cell decls: named λ-parameter functions (Anchor) and local
         // definitions whose body is not a lambda literal (a self-recursive CAF
         // like `fibs = cons … fibs …`). Collecting every such decl is harmless —
@@ -4393,11 +4391,22 @@ pub fn infer_program_with_entry(
         }
         p
     };
+    // EVERY visible definition's scheme: the compiler modules' first, the
+    // program's after, so the program's own body wins a name it shares. The
+    // merged list used to supply this by concatenation; the schemes come from
+    // the modules that own them.
+    let mut all_schemes: HashMap<String, Scheme> = HashMap::new();
+    for (name, scheme, _body) in &prelude_schemes {
+        all_schemes.insert(name.clone(), scheme.clone());
+    }
+    for (name, scheme) in ctx.decls.iter() {
+        all_schemes.insert(name.clone(), scheme.clone());
+    }
     Ok(TypedProgram {
         program: program.clone(),
         module: ctx.module,
         main_decls: user_decls,
-        decl_schemes: ctx.decls.clone(),
+        decl_schemes: all_schemes,
         cafs,
         type_env: ctx.env,
         fn_param_tys,
@@ -9224,7 +9233,7 @@ fn method_shadowed_by_decl(ctx: &mut Ctx, name: &str, args: &[Expr]) -> bool {
     if ctx.locals.contains_key(name) {
         return true;
     }
-    let constrained = ctx.env.constrained_sigs.contains_key(name);
+    let constrained = ctx.env.is_constrained(name, ctx.module);
     if !constrained && !ctx.decls.contains_key(name) {
         return false;
     }
@@ -11562,7 +11571,7 @@ fn infer_apply_impl_inner(
     // body's GIVEN constraint witnesses the METHOD's class-var pattern, the call
     // is the method, not the definition.
     if !ctx.locals.contains_key(name) {
-        if let Some(sig) = ctx.env.constrained_sigs.get(name).cloned() {
+        if let Some(sig) = ctx.env.constrained_sig(name, ctx.module).cloned() {
             let routes_to_method = args.first().is_some_and(|first| {
                 ctx.env.class_of_method(name, ctx.module).is_some()
                     && probe_first_arg_solves_class_var(ctx, name, first)
@@ -13058,9 +13067,11 @@ mod tests {
         let mut env = TypeEnv::with_builtins();
         env.register_decls(std::slice::from_ref(&decl))
             .expect("the probe declaration must register");
+        let probe_module = env
+            .module_named("<registered>")
+            .expect("the probe module was registered");
         let sig = env
-            .constrained_sigs
-            .get("mk")
+            .constrained_sig("mk", probe_module)
             .expect("a forall-wrapped class context must register as constrained");
         // The registry holds the SIGNATURE; the λ-parameter comes from the
         // definition's own body on demand. Both must agree on the arity.
