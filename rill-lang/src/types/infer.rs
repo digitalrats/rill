@@ -3828,7 +3828,18 @@ pub fn infer_module(program: &Module, mode: Mode) -> Result<TypedProgram, Compil
 /// to all bodies. `mode` is carried onto the returned [`TypedProgram`]; the
 /// strict/complete distinction gates later pipeline stages (reduce, lower).
 pub fn infer_program_with(program: &Module, mode: Mode) -> Result<TypedProgram, CompileError> {
-    infer_program_with_entry(program, mode)
+    // The EFFECTIVE mode is the one the program carries: a `{-# MODE … #-}`
+    // pragma wins over the API's choice, and the API's choice fills the gap
+    // (the same rule `apply_api_mode` states for the source pipeline). Without
+    // this, calling this function directly left `program.mode` at its default
+    // while `mode` said otherwise — measured: a Complete program built a
+    // Strict environment, so `lazy-prelude` was never compiled and every name
+    // behind it was unreachable.
+    let mut program = program.clone();
+    if !program.mode_explicit {
+        program.mode = mode;
+    }
+    infer_program_with_entry(&program, program.mode)
 }
 
 /// Names of definitions that take part in a static call cycle, direct or
@@ -4102,7 +4113,24 @@ pub fn infer_program_with_entry(
     // the real `Main`, so two such modules could not be told apart — and a
     // qualified name is the entity identity.
     let module_name = program.module.clone().unwrap_or_else(|| "Main".to_string());
+    // THE PROGRAM MODULE IMPORTS THE PRELUDE, implicitly — exactly as GHC gives
+    // every module `import Prelude` without writing it (Haskell 2010 §5.6.1).
+    // `lazy-prelude` under Complete, `prelude` under Strict; either one imports
+    // `primitives` and `Compiler`, so the chain supplies the rest.
+    //
+    // It used to get an EMPTY import list, which was invisible while readers
+    // consulted the shared `data_types` table: the table held every module's
+    // shapes, so `Main` found `Pair` without any route. Reading through
+    // OWNERSHIP exposed it — measured: `data_of("Pair", main)` was `None` while
+    // `data_types` still held `Pair`, because `Main` imported nothing.
     let main_module = env.begin_named_module(&module_name);
+    let implicit_prelude = match program.mode {
+        Mode::Complete => "lazy-prelude",
+        Mode::Strict => "prelude",
+    };
+    if let Some(prelude) = env.module_named(implicit_prelude) {
+        env.add_import(main_module, prelude);
+    }
     env.register_decls_into(main_module, &user_decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the
