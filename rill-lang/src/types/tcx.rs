@@ -23,9 +23,9 @@
 //! # Shape today
 //!
 //! The name table is [`TypeEnv::names`]. There is no second table here: a
-//! `ValueTy` is STORED inside the environment (`data_types`, `newtypes`,
-//! `scalars`, `decl_schemes`, …), so whoever reads one through the environment
-//! must be able to resolve its `Symbol` with the same object. A table sitting
+//! `ValueTy` is STORED inside the environment (in the per-module symbol tables,
+//! `decl_schemes`, …), so whoever reads one through the environment must be able
+//! to resolve its `Symbol` with the same object. A table sitting
 //! beside the environment would split the ids in two — the defect this whole
 //! change exists to remove — so the context owns the environment and delegates.
 

@@ -51,17 +51,25 @@ fn err(src: &str) -> String {
 #[test]
 fn the_list_type_declares_its_two_constructors() {
     let env = rill_lang::types::ty::TypeEnv::with_builtins_mode(rill_lang::mode::Mode::Complete);
+    // `List` is declared by the compiler's vocabulary, so the question needs a
+    // module that IMPORTS it. `with_builtins` stops at the prelude chain — the
+    // program module (`Main`) exists only once a program is compiled — so the
+    // widest scope it builds is `lazy-prelude`, which reaches `Compiler`.
+    let main = env
+        .module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the compiler registry has a top prelude module");
     assert!(
-        env.is_declared_data("List"),
+        env.is_declared_data("List", main),
         "`List` must be a declared data type (GHC: `data List a = [] | a : [a]`)"
     );
     assert_eq!(
-        env.type_of_ctor("[]"),
+        env.type_of_ctor("[]", main),
         Some("List".to_string()),
         "`[]` is `List`'s nullary constructor"
     );
     assert_eq!(
-        env.type_of_ctor(":"),
+        env.type_of_ctor(":", main),
         Some("List".to_string()),
         "`:` is `List`'s binary constructor"
     );

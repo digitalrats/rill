@@ -3,7 +3,13 @@ pub mod common;
 
 use common::*;
 use rill_lang::ffi::ForeignRegistry;
-use rill_lang::types::ty::{TypeEnv, ValueTy};
+use rill_lang::types::ty::{ModuleId, TypeEnv, ValueTy};
+
+/// The module a hand-built foreign signature is declared in: the FFI catalog.
+fn catalog(env: &TypeEnv) -> ModuleId {
+    env.module_named("foreign-catalog")
+        .expect("the FFI catalog exists")
+}
 
 #[test]
 fn signal_prelude_registers_fixedbuffer_and_buffer() {
@@ -130,7 +136,7 @@ fn foreign_sig_describes_signal_and_scalar_params() {
         )),
     );
     let env = TypeEnv::with_builtins();
-    let sig = ffi_sig_from_typeexpr(&env, "biquad", &te).expect("FFI sig");
+    let sig = ffi_sig_from_typeexpr(&env, "biquad", &te, catalog(&env)).expect("FFI sig");
     // `biquad` is the LOWPASS variant by identity now, so it takes
     // (cutoff, q, gain_db, input) — the filter type is no longer a parameter.
     assert_eq!(sig.params.len(), 4);
@@ -176,7 +182,8 @@ fn foreign_sig_from_parser_flat_curried_form() {
         })
         .expect(r"foreign biquad not found");
     let env = TypeEnv::with_builtins();
-    let ffi = ffi_sig_from_typeexpr(&env, "biquad", sig).expect("FFI sig from parser output");
+    let ffi = ffi_sig_from_typeexpr(&env, "biquad", sig, catalog(&env))
+        .expect("FFI sig from parser output");
     assert_eq!(ffi.params.len(), 5);
     assert_eq!(
         ffi.roles(&env),
@@ -577,18 +584,21 @@ fn combinator_sugar_lowers_positionally() {
 #[test]
 fn builtin_catalog_registers_record_data_types() {
     // The record types the catalog's record-param builtin (`eq_parametric`)
-    // needs register as `data` declarations — Task 4's record-param lowering
-    // reads them from `TypeEnv::data_types`.
+    // needs register as `data` declarations, owned by the module that declares
+    // them. The shape is read through OWNERSHIP: `data_of` from the catalog.
     let env = TypeEnv::with_builtins();
+    let catalog = env
+        .module_named("foreign-catalog")
+        .expect("the FFI catalog exists");
     for name in ["EqBand", "EqConfig"] {
         assert!(
-            env.data_types.contains_key(name),
+            env.data_of(name, catalog).is_some(),
             "catalog data type `{name}` must be registered"
         );
     }
     // `EqConfig = { bands: List EqBand }` — the `List EqBand` field must survive
     // the phase-2 value-type conversion as an App of the nested record name.
-    match env.data_types.get("EqConfig") {
+    match env.data_of("EqConfig", catalog) {
         Some(rill_lang::types::ty::DataInfo::Data(ctors)) => {
             let ctor = ctors.first().expect("a product declares one constructor");
             assert_eq!(ctor.fields.len(), 1);
@@ -621,6 +631,7 @@ fn ffi_sig_param_names_filled_from_catalog_table() {
             vec![f("Double"), f("Double"), f("Double")],
             Box::new(out.clone()),
         ),
+        catalog(&env),
     )
     .expect("sine FFI sig");
     assert_eq!(sig.param_names, vec!["freq", "amp", "phase"]);
@@ -634,6 +645,7 @@ fn ffi_sig_param_names_filled_from_catalog_table() {
             vec![f("Double"), f("Double"), f("Double"), fb("FixedBuffer")],
             Box::new(out.clone()),
         ),
+        catalog(&env),
     )
     .expect("biquad FFI sig");
     assert_eq!(sig.param_names, vec!["cutoff", "q", "gain_db"]);
@@ -642,6 +654,7 @@ fn ffi_sig_param_names_filled_from_catalog_table() {
         &env,
         "eq_parametric",
         &TypeExpr::TFunc(vec![f("EqConfig"), fb("FixedBuffer")], Box::new(out)),
+        catalog(&env),
     )
     .expect("eq_parametric FFI sig");
     // eq_parametric's record config has no scalar display names — the record
@@ -669,7 +682,7 @@ fn ffi_sig_param_names_fallback_to_index_for_unknown() {
         )),
     );
     let env = TypeEnv::with_builtins();
-    let sig = ffi_sig_from_typeexpr(&env, "not_a_catalog_builtin", &te).unwrap();
+    let sig = ffi_sig_from_typeexpr(&env, "not_a_catalog_builtin", &te, catalog(&env)).unwrap();
     assert_eq!(sig.param_names, vec!["param0", "param1"]);
 }
 
@@ -681,7 +694,7 @@ fn ffi_record_schema_bandlist_field() {
     use rill_lang::types::ffi::{ffi_record_schema, FfiScalar};
 
     let env = TypeEnv::with_builtins();
-    let eq = ffi_record_schema(&env, "EqConfig").expect("EqConfig schema");
+    let eq = ffi_record_schema(&env, "EqConfig", catalog(&env)).expect("EqConfig schema");
     assert_eq!(eq.fields.len(), 1);
     let (fname, fscalar, fdefault) = &eq.fields[0];
     assert_eq!(*fname, "bands");
@@ -692,7 +705,7 @@ fn ffi_record_schema_bandlist_field() {
     assert_eq!(band_ty, "EqBand");
     assert!(fdefault.is_none());
     // The band schema itself flattens with its legacy defaults.
-    let band = ffi_record_schema(&env, "EqBand").expect("EqBand schema");
+    let band = ffi_record_schema(&env, "EqBand", catalog(&env)).expect("EqBand schema");
     assert_eq!(
         band.fields,
         vec![
@@ -824,7 +837,7 @@ fn foreign_param_names_never_fallback_to_index_for_catalog() {
     let env = TypeEnv::with_builtins();
     let mut scalar_builtins = 0usize;
     for (name, te) in &env.foreign_sigs {
-        let Some(sig) = ffi_sig_from_typeexpr(&env, name, te) else {
+        let Some(sig) = ffi_sig_from_typeexpr(&env, name, te, catalog(&env)) else {
             continue;
         };
         let n_scalar = sig

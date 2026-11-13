@@ -34,7 +34,11 @@ pub enum FfiSlot {
 /// type the FFI layer can return, while `FixedBuffer Double` is. The check is
 /// the same one a PARAMETER gets, so a result cannot be more permissive than an
 /// argument.
-fn validate_result_typeexpr(env: &TypeEnv, te: &TypeExpr) -> Option<()> {
+fn validate_result_typeexpr(
+    env: &TypeEnv,
+    te: &TypeExpr,
+    _module: crate::types::ty::ModuleId,
+) -> Option<()> {
     let expanded = env.expand_alias_expr(te);
     // A result must be a buffer the host can produce, which is exactly: a
     // `FixedBuffer elem` whose element the registry marks.
@@ -64,12 +68,20 @@ pub struct FfiSig {
     /// catalog-backed name table ([`foreign_param_names`]); a name absent from
     /// the table falls back to index names (`param0`, `param1`, …).
     pub param_names: Vec<String>,
+    /// The module that declared this signature.
+    ///
+    /// A signature is a declaration like any other, so the names in its
+    /// parameter types resolve from where it was WRITTEN — not from the caller.
+    /// Keeping the module here is what lets [`Self::role_of`] answer without a
+    /// caller-supplied scope: a `Tape` parameter declared in the FFI catalog is
+    /// the catalog's `Tape`, whoever asks.
+    pub module: crate::types::ty::ModuleId,
 }
 
 impl FfiSig {
     /// The boundary ROLE of the parameter at `index`.
     pub fn role_of(&self, env: &TypeEnv, index: usize) -> Option<FfiSlot> {
-        role_of_vty(env, self.params.get(index)?)
+        role_of_vty(env, self.params.get(index)?, self.module)
     }
 
     /// The role of every parameter, in declaration order.
@@ -94,13 +106,19 @@ impl FfiSig {
 /// * anything else — a unit, a function type, or a constructor APPLIED to
 ///   arguments such as a `Tape` handle — has no role, because nothing at a call
 ///   site produces one.
-pub fn role_of_vty(env: &TypeEnv, ty: &ValueTy) -> Option<FfiSlot> {
+pub fn role_of_vty(
+    env: &TypeEnv,
+    ty: &ValueTy,
+    from: crate::types::ty::ModuleId,
+) -> Option<FfiSlot> {
     if ty.is_buffer(env) {
         return Some(FfiSlot::Buffer);
     }
     match ty {
         ValueTy::Int | ValueTy::Double | ValueTy::String => Some(FfiSlot::Scalar),
-        ValueTy::Con(name, args) if args.is_empty() && env.is_declared_data(&name.as_str(&env)) => {
+        ValueTy::Con(name, args)
+            if args.is_empty() && env.is_declared_data(&name.as_str(&env), from) =>
+        {
             Some(FfiSlot::Record)
         }
         _ => None,
@@ -216,17 +234,21 @@ pub fn foreign_param_names(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Read a record type's scalar fields from `TypeEnv::data_types`, converting
+/// Read a record type's scalar fields through [`TypeEnv::data_of`], converting
 /// `ValueTy::Double` → [`FfiScalar::Double`] and `ValueTy::Int` →
 /// [`FfiScalar::Int`]. A `List`-typed field of band records (`bands: List
 /// EqBand`) becomes [`FfiScalar::BandList`] carrying the band record type
 /// name. Defaults come from [`foreign_record_defaults`] (the legacy
 /// `RecordField::default` values). Returns `None` when the type is not a
 /// declared record.
-pub fn ffi_record_schema(env: &TypeEnv, type_name: &str) -> Option<FfiRecordSchema> {
+pub fn ffi_record_schema(
+    env: &TypeEnv,
+    type_name: &str,
+    module: crate::types::ty::ModuleId,
+) -> Option<FfiRecordSchema> {
     // A record is the single-constructor case of the ONE data shape; a sum type
     // has no selectors, so it has no record schema.
-    let ctor = env.data_types.get(type_name)?.sole_constructor()?;
+    let ctor = env.data_of(type_name, module)?.sole_constructor()?;
     let mut out = Vec::new();
     for field in &ctor.fields {
         let name = field.name.as_ref()?;
@@ -278,7 +300,12 @@ pub fn ffi_record_schema(env: &TypeEnv, type_name: &str) -> Option<FfiRecordSche
 /// The result type must be one `FixedBuffer` channel with a legal element.
 /// Returns `None` for a malformed signature (non-carried, unsupported result,
 /// or a wrong element).
-pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option<FfiSig> {
+pub fn ffi_sig_from_typeexpr(
+    env: &TypeEnv,
+    name: &str,
+    te: &TypeExpr,
+    module: crate::types::ty::ModuleId,
+) -> Option<FfiSig> {
     // Unroll the carried arrows into a flat param list.
     let mut params = Vec::new();
     let mut ret = te;
@@ -288,13 +315,14 @@ pub fn ffi_sig_from_typeexpr(env: &TypeEnv, name: &str, te: &TypeExpr) -> Option
                 // The parser's carried arrows are flat (`a -> b -> c -> r` →
                 // `TFunc([a,b,c], r)`); a nested one-arg TFunc also unrolls here.
                 for a in args {
-                    params.push(param_vty(env, a)?);
+                    params.push(param_vty(env, a, module)?);
                 }
                 ret = r;
             }
             _other => {
-                validate_result_typeexpr(env, _other)?;
+                validate_result_typeexpr(env, _other, module)?;
                 return Some(FfiSig {
+                    module,
                     param_names: param_names_for(name, &params),
                     ret: {
                         // The carried arrows are done; `ret` now names the
@@ -347,7 +375,7 @@ fn param_names_for(name: &str, params: &[ValueTy]) -> Vec<String> {
 /// where it is written, not at every call site. A BUFFER parameter
 /// (`FixedBuffer elem`) separately keeps its element checked, so a wrong
 /// element is rejected by the same walk.
-fn param_vty(env: &TypeEnv, te: &TypeExpr) -> Option<ValueTy> {
+fn param_vty(env: &TypeEnv, te: &TypeExpr, module: crate::types::ty::ModuleId) -> Option<ValueTy> {
     // A synonym is TRANSPARENT: `type B = FixedBuffer Double` names a buffer
     // exactly as the target does.
     let expanded = env.expand_alias_expr(te);
@@ -362,6 +390,6 @@ fn param_vty(env: &TypeEnv, te: &TypeExpr) -> Option<ValueTy> {
             return None;
         }
     }
-    role_of_vty(env, &vty)?;
+    role_of_vty(env, &vty, module)?;
     Some(vty)
 }

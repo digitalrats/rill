@@ -2059,9 +2059,9 @@ impl<'a> Lowerer<'a> {
                 // unaffected — the expected is only a hint).
                 let rec_candidates: Vec<String> = self
                     .env
-                    .data_types
-                    .iter()
-                    .filter_map(|(n, info)| info.field_named(field).map(|_| n.clone()))
+                    .data_entries_from(self.module)
+                    .into_iter()
+                    .filter_map(|(n, info)| info.field_named(field).map(|_| n))
                     .collect();
                 let rec_expected: Option<ValueTy> = if rec_candidates.len() == 1 {
                     // `type_ctor_arity` is the ONE arity answer: it covers a
@@ -2092,9 +2092,7 @@ impl<'a> Lowerer<'a> {
                 let rec_expected = match (&rec_expected, expected) {
                     (Some(ValueTy::Con(rname, rargs)), Some(exp)) => {
                         let fty = self
-                            .env
-                            .data_types
-                            .get(&rname.as_str(&self.env))
+                            .data_of(&rname.as_str(&self.env))
                             .and_then(|info| info.field_named(field))
                             .map(|(_, f)| f.ty.clone());
                         let bound = fty.and_then(|ft| {
@@ -2162,7 +2160,7 @@ impl<'a> Lowerer<'a> {
                 // `\r -> r.x` therefore reaches this arm with an unresolved
                 // record, where the projection must still resolve.
                 if matches!(&rec_vty, ValueTy::Var(_)) {
-                    if let Some((_rec, idx, fty)) = self.env.record_of_field(field) {
+                    if let Some((_rec, idx, fty)) = self.env.record_of_field(field, self.module) {
                         let dst = self.fresh_value_reg();
                         self.emit_value(ValueInstr::ValueProject {
                             dst,
@@ -2746,9 +2744,9 @@ impl<'a> Lowerer<'a> {
                     && !self.decls.contains_key(&name)
                     && !self.env.is_newtype(&name)
                     && !self.data_of(&name).is_some()
-                    && !self.env.field_is_ambiguous(&name)
+                    && !self.env.field_is_ambiguous(&name, self.module)
                 {
-                    if let Some((_rec, idx, fty)) = self.env.record_of_field(&name) {
+                    if let Some((_rec, idx, fty)) = self.env.record_of_field(&name, self.module) {
                         let (arg_reg, arg_vty) = self.lower_value(&call_args[0])?;
                         let dst = self.fresh_value_reg();
                         // A record-style NEWTYPE has one field and no slot:
@@ -3618,15 +3616,16 @@ impl<'a> Lowerer<'a> {
                 // while the registry is keyed by `R` (Haskell 2010 §4.1.2), so
                 // asking `data_types` for the constructor name alone left the
                 // record literal unlowered inside a `do` block.
-                let record_ty: Option<String> =
-                    if self.data_of(name).is_some() && self.env.ctor_is_record(name, name) {
-                        // `data R = R { … }`: the constructor shares the type's name.
-                        Some(name.to_string())
-                    } else {
-                        self.env
-                            .type_of_ctor(name)
-                            .filter(|t| self.env.ctor_is_record(t, name))
-                    };
+                let record_ty: Option<String> = if self.data_of(name).is_some()
+                    && self.env.ctor_is_record(name, name, self.module)
+                {
+                    // `data R = R { … }`: the constructor shares the type's name.
+                    Some(name.to_string())
+                } else {
+                    self.env
+                        .type_of_ctor(name, self.module)
+                        .filter(|t| self.env.ctor_is_record(t, name, self.module))
+                };
                 if let Some(info) = record_ty.as_deref().and_then(|t| self.data_of(t)).cloned() {
                     match info {
                         DataInfo::Data(ctors) => {
@@ -3762,7 +3761,7 @@ impl<'a> Lowerer<'a> {
                             // `data R = Mk { x }` makes `Mk { x: 1 }` an `R`.
                             let type_name = self
                                 .env
-                                .type_of_ctor(&name)
+                                .type_of_ctor(&name, self.module)
                                 .unwrap_or_else(|| name.to_string());
                             let ret = match rec_args {
                                 Some(a) if !a.is_empty() => {
@@ -4698,7 +4697,7 @@ impl<'a> Lowerer<'a> {
                 // The `Algorithm` stays a pure function over its baked params.
                 if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
                     if let Some(sig) =
-                        crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig)
+                        crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
                     {
                         let mut param_values = Vec::new();
                         let mut param_bindings = Vec::new();
@@ -8530,7 +8529,9 @@ impl<'a> Lowerer<'a> {
             return Ok((dst, ty));
         }
         if let Some(fsig) = self.env.foreign_sigs.get(name).cloned() {
-            if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig) {
+            if let Some(sig) =
+                crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
+            {
                 // NO "are all parameters buffers" test. A scalar parameter is
                 // ORDINARY partial application (`onepole 200.0 0.7` of
                 // `Double -> Double -> Buffer -> Buffer`), which the shared
@@ -8570,7 +8571,7 @@ impl<'a> Lowerer<'a> {
         // A CONSTRUCTOR that shares its type's name (`data R = R { … }`) is a
         // value: the constructor arm below builds it. Only a name that is a
         // type and NOT a constructor is "a data type, not a value".
-        if self.data_of(name).is_some() && self.env.type_of_ctor(name).is_none() {
+        if self.data_of(name).is_some() && self.env.type_of_ctor(name, self.module).is_none() {
             return Err(CompileError::Type {
                 msg: format!("`{name}` is a data type, not a value"),
                 span,
@@ -8644,9 +8645,9 @@ impl<'a> Lowerer<'a> {
         if !self.decls.contains_key(name)
             && !self.env.is_newtype(name)
             && !self.data_of(name).is_some()
-            && !self.env.field_is_ambiguous(name)
+            && !self.env.field_is_ambiguous(name, self.module)
         {
-            if let Some((rec_name, _idx, _fty)) = self.env.record_of_field(name) {
+            if let Some((rec_name, _idx, _fty)) = self.env.record_of_field(name, self.module) {
                 let arity = self.env.type_ctor_arity(&rec_name).unwrap_or(0);
                 let arg: ValueTy = if arity == 0 {
                     if self.env.is_newtype(&rec_name) {
@@ -10346,10 +10347,10 @@ impl<'a> Lowerer<'a> {
             };
             let per_ctor: Vec<String> = self
                 .env
-                .data_types
-                .iter()
+                .data_entries_from(self.module)
+                .into_iter()
                 .filter_map(|(tname, info)| match info {
-                    info if info.constructor(ctor).is_some() => Some(tname.clone()),
+                    info if info.constructor(ctor).is_some() => Some(tname),
                     _ => None,
                 })
                 .collect();
@@ -10841,7 +10842,7 @@ impl<'a> Lowerer<'a> {
     /// (declared in multiple sum types — inference already rejected that).
     fn sum_ctor(&self, name: &str) -> Option<(String, usize, Vec<ValueTy>)> {
         let mut found: Option<(String, usize, Vec<ValueTy>)> = None;
-        for (tname, info) in self.env.data_entries() {
+        for (tname, info) in self.env.data_entries_from(self.module) {
             for (idx, c) in info.constructors().iter().enumerate() {
                 if c.name == name {
                     if found.is_some() {
@@ -11142,12 +11143,11 @@ impl<'a> Lowerer<'a> {
         let Expr::Record(fields, field_span) = arg else {
             unreachable!("resolve_record_arg returns only a Record")
         };
-        let schema = crate::types::ffi::ffi_record_schema(self.env, rec_ty).ok_or_else(|| {
-            CompileError::Type {
+        let schema = crate::types::ffi::ffi_record_schema(self.env, rec_ty, self.module)
+            .ok_or_else(|| CompileError::Type {
                 msg: format!("unknown record type `{rec_ty}` for foreign `{name}`"),
                 span: arg.span(),
-            }
-        })?;
+            })?;
         let mut field_values: HashMap<&str, f64> = HashMap::new();
         for (field_name, field_expr) in fields {
             if let Some(val) = self.caf_const(field_expr) {
@@ -11171,13 +11171,14 @@ impl<'a> Lowerer<'a> {
                         .map(|(_, e)| e)
                         .cloned();
                     if let Some(Expr::ListLit(elems, _)) = field_expr {
-                        let band_schema = crate::types::ffi::ffi_record_schema(self.env, band_ty)
-                            .ok_or_else(|| CompileError::Type {
-                            msg: format!(
-                                "unknown band record type `{band_ty}` for foreign `{name}`"
-                            ),
-                            span: *field_span,
-                        })?;
+                        let band_schema =
+                            crate::types::ffi::ffi_record_schema(self.env, band_ty, self.module)
+                                .ok_or_else(|| CompileError::Type {
+                                    msg: format!(
+                                        "unknown band record type `{band_ty}` for foreign `{name}`"
+                                    ),
+                                    span: *field_span,
+                                })?;
                         for elem in elems {
                             let Expr::Record(band_fields, _) = elem else {
                                 return Err(CompileError::Type {

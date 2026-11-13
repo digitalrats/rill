@@ -14,7 +14,15 @@ use common::*;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::register;
 use rill_lang::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};
-use rill_lang::types::ty::{TypeEnv, ValueTy};
+use rill_lang::types::ty::{ModuleId, TypeEnv, ValueTy};
+
+/// The module a hand-built foreign signature is declared in: the FFI catalog,
+/// which is what a program imports implicitly. A signature's parameter names
+/// resolve from where it was WRITTEN, not from the caller.
+fn catalog(env: &TypeEnv) -> ModuleId {
+    env.module_named("foreign-catalog")
+        .expect("the FFI catalog exists")
+}
 
 /// Compile + run a whole-buffer program and return the run's samples.
 fn run_buffer(src: &str) -> Vec<f32> {
@@ -272,6 +280,7 @@ fn ffi_distinguishes_buffer_elements() {
             &env,
             "probe",
             &TypeExpr::TFunc(vec![param], Box::new(buf("Double"))),
+            catalog(&env),
         )
     };
 
@@ -301,7 +310,8 @@ fn ffi_distinguishes_buffer_elements() {
         ffi_sig_from_typeexpr(
             &env,
             "probe",
-            &TypeExpr::TFunc(vec![], Box::new(buf("Int")))
+            &TypeExpr::TFunc(vec![], Box::new(buf("Int"))),
+            catalog(&env),
         )
         .is_none(),
         "a wrong-element RESULT must be rejected"
@@ -312,7 +322,8 @@ fn ffi_distinguishes_buffer_elements() {
         ffi_sig_from_typeexpr(
             &env,
             "probe",
-            &TypeExpr::TFunc(vec![tape], Box::new(buf("Double")))
+            &TypeExpr::TFunc(vec![tape], Box::new(buf("Double"))),
+            catalog(&env),
         )
         .is_none(),
         "a wrong-element `Tape` must be rejected"
@@ -326,6 +337,7 @@ fn ffi_distinguishes_buffer_elements() {
             &env,
             "probe",
             &TypeExpr::TFunc(vec![good_tape], Box::new(buf("Double"))),
+            catalog(&env),
         )
         .is_none(),
         "a `Tape` parameter has no boundary role, so the signature is rejected"

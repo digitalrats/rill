@@ -372,7 +372,7 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
         let prog = parse(&toks, src.as_bytes()).unwrap();
         let typed = rill_lang::types::infer::infer_module(&prog, Mode::Strict)
             .expect("the record declarations must typecheck");
-        rill_lang::types::ffi::ffi_record_schema(&typed.type_env, "Cfg")
+        rill_lang::types::ffi::ffi_record_schema(&typed.type_env, "Cfg", typed.module)
             .expect("the record schema must be readable")
     };
 
@@ -413,7 +413,15 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
         let env = TypeEnv::with_builtins();
         prog.decls.iter().find_map(|d| match d {
             rill_lang::ast::Decl::Foreign { name, sig, .. } if name == "merge" => {
-                Some(ffi_sig_from_typeexpr(&env, "merge", sig))
+                // The signature is declared HERE, so its parameter names
+                // resolve from this module: the FFI catalog is what a program
+                // implicitly imports, and `sig` is read in that scope.
+                Some(ffi_sig_from_typeexpr(
+                    &env,
+                    "merge",
+                    sig,
+                    env.module_named("foreign-catalog").expect("the catalog"),
+                ))
             }
             _ => None,
         })

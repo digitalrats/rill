@@ -128,6 +128,14 @@ fn no_lifted_value_exists_without_its_constructor() {
     // The positive side: the one type already built the GHC way stays that way,
     // and its constructor is the model the `Int`/`Double` work must copy (OD-64).
     let env = rill_lang::types::ty::TypeEnv::with_builtins_mode(rill_lang::mode::Mode::Complete);
+    // `Integer` is declared by `primitives`, so the question needs a module that
+    // imports it. `with_builtins` stops at the prelude chain — the program
+    // module (`Main`) exists only once a program is compiled — so the widest
+    // scope it builds is `lazy-prelude`, which reaches `primitives`.
+    let main = env
+        .module_named("lazy-prelude")
+        .or_else(|| env.module_named("prelude"))
+        .expect("the compiler registry has a top prelude module");
     assert_eq!(
         env.vty_of_name("Integer"),
         Some(rill_lang::types::ty::ValueTy::Con(
@@ -137,7 +145,7 @@ fn no_lifted_value_exists_without_its_constructor() {
         "`Integer` is a declared data type"
     );
     assert_eq!(
-        env.type_of_ctor("IS"),
+        env.type_of_ctor("IS", main),
         Some("Integer".to_string()),
         "`IS` is `Integer`'s constructor"
     );

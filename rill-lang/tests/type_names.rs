@@ -455,8 +455,13 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
         vec![TypeExpr::TName("E".into()), TypeExpr::TName("B".into())],
         Box::new(TypeExpr::TApp("B".into(), vec![])),
     );
-    let sig = ffi_sig_from_typeexpr(&env, "probe", &sig_te)
-        .expect("a synonym must not hide a signal signature");
+    let sig = ffi_sig_from_typeexpr(
+        &env,
+        "probe",
+        &sig_te,
+        env.module_named("foreign-catalog").expect("catalog"),
+    )
+    .expect("a synonym must not hide a signal signature");
     assert_eq!(
         sig.params,
         vec![ValueTy::Double, ValueTy::buffer_ty(&env, ValueTy::Double)],
@@ -648,7 +653,13 @@ fn the_registry_is_the_single_source() {
             vec![TypeExpr::TName("MyDouble".into())],
         )),
     );
-    let sig = ffi_sig_from_typeexpr(&env, "probe", &te).expect("FFI sig");
+    let sig = ffi_sig_from_typeexpr(
+        &env,
+        "probe",
+        &te,
+        env.module_named("foreign-catalog").expect("catalog"),
+    )
+    .expect("FFI sig");
     assert_eq!(
         sig.params,
         vec![ValueTy::Double],
@@ -669,7 +680,13 @@ fn the_registry_is_the_single_source() {
         )),
     );
     assert!(
-        ffi_sig_from_typeexpr(&env, "probe", &old_te).is_some(),
+        ffi_sig_from_typeexpr(
+            &env,
+            "probe",
+            &old_te,
+            env.module_named("foreign-catalog").expect("catalog")
+        )
+        .is_some(),
         "the compiler's spelling still classifies as a Scalar"
     );
     assert!(env.is_buffer_element("Double"));
@@ -683,7 +700,13 @@ fn the_registry_is_the_single_source() {
         )),
     );
     assert!(
-        ffi_sig_from_typeexpr(&env, "probe", &bad_elem).is_none(),
+        ffi_sig_from_typeexpr(
+            &env,
+            "probe",
+            &bad_elem,
+            env.module_named("foreign-catalog").expect("catalog")
+        )
+        .is_none(),
         "an undeclared buffer element must not convert"
     );
 

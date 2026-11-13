@@ -869,11 +869,17 @@ impl Compiler {
                     arity: *arity,
                     levity: Levity::Lifted,
                     data: data.clone(),
+                    // The compiler's own vocabulary names CONTAINERS: `Set`,
+                    // `Array`, `FixedBuffer` have no constructors to write down
+                    // but their values are ordinary data, so they derive
+                    // `Eq`/`Ord`. A source `data World;` is the handle case.
+                    handle: false,
                 },
                 None => NameKind::Abstract {
                     arity: *arity,
                     levity: Levity::Lifted,
                     data: DataInfo::Opaque,
+                    handle: false,
                 },
             };
             kinds.push(((*name).to_string(), kind.clone()));

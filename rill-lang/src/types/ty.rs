@@ -508,9 +508,22 @@ pub enum NameKind {
         arity: usize,
         /// Whether the type is lifted (can bind a type variable) or unlifted.
         levity: Levity,
-        /// The SHAPE: `DataInfo::Opaque` for a handle (`World`, `STRef`), or
-        /// the constructors of a name the compiler supplies without text.
+        /// The SHAPE the name carries.
+        ///
+        /// Two quite different declarations arrive here. A HANDLE
+        /// (`data World;`, `data STRef s a;`) has `DataInfo::Opaque`: values
+        /// exist only through compiler-supplied primitives, and it derives no
+        /// `Eq`/`Ord`. An arity-only CONTAINER the compiler supplies (`Set`,
+        /// `Array`, `FixedBuffer`) also has no constructors to write down, yet
+        /// its values are ordinary comparable data.
+        ///
+        /// The shape alone cannot tell them apart — both are `Opaque` — so the
+        /// difference is recorded beside it. It used to be read off "was this
+        /// name written into the flat `data_types` table", which conflated the
+        /// two and cost `Array`/`FixedBuffer` their derived instances.
         data: DataInfo,
+        /// Whether the shape is a HANDLE (`true`) or a value CARRIER (`false`).
+        handle: bool,
     },
     /// `newtype N = C T` — one constructor wrapping one field.
     Newtype(NewtypeInfo),
@@ -1199,18 +1212,22 @@ impl TypeEnv {
     ///
     /// Returns `None` when no declared constructor has that name, and also when
     /// the name is AMBIGUOUS (declared by two modules).
-    pub fn type_of_ctor(&self, ctor: &str) -> Option<String> {
-        let mut found: Option<String> = None;
-        for (tname, info) in &self.data_types {
-            if !info.constructors().iter().any(|c| c.name == ctor) {
-                continue;
-            }
-            if found.is_some() {
-                return None;
-            }
-            found = Some(tname.clone());
+    pub fn type_of_ctor(&self, ctor: &str, from: ModuleId) -> Option<String> {
+        match self.resolve(ctor, NameSpace::Type, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Constructor { of, .. } => Some(of.clone()),
+                // `data R = R { … }` declares ONE name twice: the TYPE owns the
+                // spelling and the constructor that shares it is spelled the
+                // same. That name is its own type.
+                NameKind::Record { data, .. } | NameKind::Sum { data, .. }
+                    if data.constructors().iter().any(|c| c.name == ctor) =>
+                {
+                    Some(ctor.to_string())
+                }
+                _ => None,
+            },
+            _ => None,
         }
-        found
     }
 
     /// Whether a declared type is a RECORD: its single constructor names its
@@ -1219,39 +1236,41 @@ impl TypeEnv {
     /// Whether the CONSTRUCTOR `ctor` of type `ty` is a record (its fields have
     /// names). A sum's constructors differ (`data R = S | R { num }`), so the
     /// question is per constructor, never per type.
-    pub fn ctor_is_record(&self, ty: &str, ctor: &str) -> bool {
-        self.data_types
-            .get(ty)
+    pub fn ctor_is_record(&self, ty: &str, ctor: &str, from: ModuleId) -> bool {
+        self.data_of(ty, from)
             .and_then(|i| i.constructors().iter().find(|c| c.name == ctor))
             .is_some_and(|c| c.fields.iter().any(|f| f.name.is_some()))
     }
 
-    pub fn is_record_shape(&self, ty: &str) -> bool {
-        match self.data_types.get(ty) {
-            Some(info) => info
-                .constructors()
+    pub fn is_record_shape(&self, ty: &str, from: ModuleId) -> bool {
+        self.data_of(ty, from).is_some_and(|info| {
+            info.constructors()
                 .first()
-                .is_some_and(|c| c.fields.iter().any(|f| f.name.is_some())),
-            None => false,
-        }
+                .is_some_and(|c| c.fields.iter().any(|f| f.name.is_some()))
+        })
     }
 
-    pub fn record_of_field(&self, field: &str) -> Option<(String, usize, ValueTy)> {
+    pub fn record_of_field(&self, field: &str, from: ModuleId) -> Option<(String, usize, ValueTy)> {
         // `data` records first: a declared type's fields are positional, and the
         // index is what the projection instruction reads.
-        for (name, info) in &self.data_types {
+        //
+        // The scan is over the VISIBLE modules, not the whole registry: a
+        // selector is usable only when the record that declares it is
+        // reachable, and scanning further afield silently resolved field names
+        // the reader never imported.
+        for (name, info) in self.data_entries_from(from) {
             for ctor in info.constructors() {
                 if let Some(idx) = ctor
                     .fields
                     .iter()
                     .position(|f| f.name.as_deref() == Some(field))
                 {
-                    return Some((name.clone(), idx, ctor.fields[idx].ty.clone()));
+                    return Some((name, idx, ctor.fields[idx].ty.clone()));
                 }
             }
         }
         // A record-style newtype has exactly one field, so its index is 0.
-        for (name, info) in self.newtype_entries() {
+        for (name, info) in self.newtype_entries_from(from) {
             if info.field.as_deref() == Some(field) {
                 return Some((name, 0, info.field_type(self)));
             }
@@ -1265,9 +1284,9 @@ impl TypeEnv {
     /// 'x'`), so a program cannot reach this state through the standard; the
     /// query exists so the selector path can refuse to guess rather than pick
     /// one of them.
-    pub fn field_is_ambiguous(&self, field: &str) -> bool {
+    pub fn field_is_ambiguous(&self, field: &str, from: ModuleId) -> bool {
         let mut hits = 0usize;
-        for info in self.data_types.values() {
+        for (_, info) in self.data_entries_from(from) {
             hits += info
                 .constructors()
                 .iter()
@@ -1275,7 +1294,7 @@ impl TypeEnv {
                 .count();
         }
         hits += self
-            .newtype_entries()
+            .newtype_entries_from(from)
             .filter(|(_, i)| i.field.as_deref() == Some(field))
             .count();
         hits > 1
@@ -1500,8 +1519,6 @@ pub struct TypeEnv {
     /// `newtype N a = MkN a`), so the lookup needs its own index rather than
     /// assuming the constructor is spelled like the type.
 
-    /// Data type declarations: name → shape.
-    pub data_types: HashMap<String, DataInfo>,
     /// Typeclass declarations: class name → method dictionary.
     pub typeclasses: HashMap<String, TypeclassInfo>,
     /// Instances grouped by class, then by bound type name.
@@ -3079,7 +3096,6 @@ fn import_module(
                     panic!("compiler-owned prelude declares `{}` twice: {e}", c.name);
                 }
             }
-            env.data_types.insert(name.clone(), info);
             if !tyvars.is_empty() {}
         }
         if let Decl::Abstract { name, tyvars, .. } = decl {
@@ -3094,11 +3110,11 @@ fn import_module(
                     arity: tyvars.len(),
                     levity: Levity::Lifted,
                     data: DataInfo::Opaque,
+                    handle: true,
                 },
             ) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
             }
-            env.data_types.insert(name.clone(), DataInfo::Opaque);
             if !tyvars.is_empty() {}
         }
         // A NEWTYPE is a type too, so its name must be known before the name
@@ -3431,7 +3447,6 @@ impl TypeEnv {
         let mut env = TypeEnv {
             buffer_ctors,
             // The shapes live with the names that own them.
-            data_types: crate::types::compiler::Compiler::shapes(&names),
             typeclasses,
             names,
             ..TypeEnv::default()
@@ -3872,8 +3887,6 @@ impl TypeEnv {
                             },
                         )?;
                     }
-                    self.data_types
-                        .insert(name.clone(), DataInfo::Data(ctors_ty));
                     if !tyvars.is_empty() {}
                 }
                 Decl::Abstract { name, tyvars, .. } => {
@@ -3888,9 +3901,9 @@ impl TypeEnv {
                             arity: tyvars.len(),
                             levity: Levity::Lifted,
                             data: DataInfo::Opaque,
+                            handle: true,
                         },
                     )?;
-                    self.data_types.insert(name.clone(), DataInfo::Opaque);
                     if !tyvars.is_empty() {}
                 }
                 _ => {}
@@ -4329,12 +4342,10 @@ impl TypeEnv {
         // `ST`, `IO` and `Kleisli` all wrap a function or a region token, so
         // ordering them is meaningless (and `IO`/`ST` would order two unrelated
         // computations). `DataInfo::Opaque` is excluded for the same reason.
-        names.extend(
-            self.data_types
-                .iter()
-                .filter(|(_, info)| self.is_comparable_declaration(info))
-                .map(|(n, _)| n.clone()),
-        );
+        // DECLARED shapes come from OWNERSHIP alone. This used to scan the flat
+        // `data_types` table FIRST and then the module tables, so every
+        // comparable type was listed twice — a symptom of the table being a
+        // second source of truth rather than an index.
         // Comparable CONSTRUCTORS, from ownership. Two shapes arrive as
         // `NameKind::Abstract`: an arity-only container (`Set`, `FixedBuffer`)
         // and an OPAQUE handle (`World`, `STRef`). Only the first has values, so
@@ -4351,12 +4362,12 @@ impl TypeEnv {
                     // An arity-only container (`Array`, `Set`, `FixedBuffer`) has
                     // no fields to disqualify it, and its values are ordinary
                     // data — `Array` carries element-wise `Eq`/`Ord` instances.
-                    // An OPAQUE handle (`World`, `STRef`, `TVar`) is the one
-                    // abstract shape with nothing to compare, and it is recorded
-                    // as `Opaque` in `data_types`.
-                    NameKind::Abstract { .. } => {
-                        !matches!(self.data_types.get(*n), Some(DataInfo::Opaque))
-                    }
+                    // A HANDLE (`World`, `STRef`, `TVar`) is the one abstract
+                    // shape with nothing to compare, and the binding says which
+                    // it is. This used to be read off the flat table, which made
+                    // every compiler-supplied container look like a handle and
+                    // cost `Array`/`FixedBuffer` their derived instances.
+                    NameKind::Abstract { handle, .. } => !*handle,
                     _ => false,
                 })
                 .map(|(n, _)| n.clone()),
@@ -4735,6 +4746,41 @@ impl TypeEnv {
                 }),
             _ => None,
         }
+    }
+
+    /// The declared DATA shape `name` has in the module that DECLARES it.
+    ///
+    /// A single-module lookup: it never follows imports. Used when a caller
+    /// already knows the owner and must read the owner's own declaration, which
+    /// is how a constructor's shape and an acyclicity walk are resolved.
+    pub fn data_of_owned(&self, name: &str, module: ModuleId) -> Option<&DataInfo> {
+        match &self.symbols.get(&module)?.declared.get(name)?.kind {
+            NameKind::Record { data: d, .. }
+            | NameKind::Sum { data: d, .. }
+            | NameKind::Abstract { data: d, .. } => Some(d),
+            _ => None,
+        }
+    }
+
+    /// The module that DECLARES `name`, with its binding.
+    ///
+    /// The lookup is by construction unambiguous — a name declared by two
+    /// modules has no single owner — so it answers `None` in that case rather
+    /// than picking one. Only registry-wide integrity checks ask this; a name
+    /// query on behalf of a module goes through [`Self::resolve`].
+    fn declaring_module_of(&self, name: &str) -> Option<(ModuleId, &NameBinding)> {
+        let mut found: Option<(ModuleId, &NameBinding)> = None;
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(b) = self.symbols[&id].declared.get(name) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((id, b));
+            }
+        }
+        found
     }
 
     /// The declared NEWTYPE `name` denotes when read from `from`.
@@ -5193,6 +5239,86 @@ impl TypeEnv {
         out
     }
 
+    /// The modules whose declarations `from` can see: itself and, transitively,
+    /// everything it imports.
+    ///
+    /// This is the SCOPE of a name query — the same set [`Self::resolve`] walks
+    /// — returned as ids so a SCAN ("which type has field `x`") consults exactly
+    /// the modules the reader can name. Scanning every module in the registry
+    /// instead is the shared table in disguise: it answers with a declaration
+    /// the reader never imported, which made two unrelated modules' records look
+    /// ambiguous to a third that imported neither.
+    ///
+    /// Sorted by id, which is allocation order, so a scan's result does not
+    /// depend on hash iteration order.
+    pub fn visible_modules(&self, from: ModuleId) -> Vec<ModuleId> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        let mut order: Vec<ModuleId> = Vec::new();
+        self.collect_visible(from, &mut seen, &mut order);
+        order.sort_unstable();
+        order
+    }
+
+    /// Depth-first collection of the visible modules, `seen` guarding a cycle.
+    fn collect_visible(
+        &self,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        order: &mut Vec<ModuleId>,
+    ) {
+        if !seen.insert(m) {
+            return;
+        }
+        order.push(m);
+        for dep in self.imports_of(m).iter().copied() {
+            self.collect_visible(dep, seen, order);
+        }
+    }
+
+    /// Every declared DATA TYPE shape `(name, info)` that `from` can see.
+    ///
+    /// CONSTRUCTORS are excluded: a constructor names its owner, it is not a
+    /// type with a shape of its own. Scans ("which type has field `x`") ask
+    /// this; a lookup by name asks [`Self::data_of`], which follows a
+    /// constructor to its owner.
+    pub fn data_entries_from(&self, from: ModuleId) -> Vec<(String, DataInfo)> {
+        let mut out = Vec::new();
+        for id in self.visible_modules(from) {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            let mut names: Vec<&String> = syms.declared.keys().collect();
+            names.sort();
+            for n in names {
+                let data = match &syms.declared[n].kind {
+                    NameKind::Record { data, .. }
+                    | NameKind::Sum { data, .. }
+                    | NameKind::Abstract { data, .. } => data,
+                    _ => continue,
+                };
+                out.push((n.clone(), data.clone()));
+            }
+        }
+        out
+    }
+
+    /// Every declared newtype `(name, info)` that `from` can see.
+    pub fn newtype_entries_from(
+        &self,
+        from: ModuleId,
+    ) -> impl Iterator<Item = (String, &NewtypeInfo)> {
+        self.visible_modules(from).into_iter().flat_map(move |id| {
+            self.symbols
+                .get(&id)
+                .into_iter()
+                .flat_map(|syms| syms.declared.iter())
+                .filter_map(|(n, b)| match &b.kind {
+                    NameKind::Newtype(info) => Some((n.clone(), info)),
+                    _ => None,
+                })
+        })
+    }
+
     /// Every declared newtype, `(name, info)`, in module order.
     pub fn newtype_entries(&self) -> impl Iterator<Item = (String, &NewtypeInfo)> {
         let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
@@ -5505,7 +5631,15 @@ impl TypeEnv {
             return Some(info.arity());
         }
         // A monomorphic declaration (`data Point`, `data World`) has arity 0.
-        self.data_types.get(name).map(|_| 0)
+        // Decided from the NAME's own binding, never a second lookup table.
+        self.declarations_of(name)
+            .any(|b| {
+                matches!(
+                    b.kind,
+                    NameKind::Record { .. } | NameKind::Sum { .. } | NameKind::Abstract { .. }
+                )
+            })
+            .then_some(0)
     }
 
     /// The KIND of a type-level name — the ONE place that answers "what is
@@ -5911,8 +6045,17 @@ impl TypeEnv {
     /// callers ask it to validate an instance head or to describe an FFI
     /// parameter. It never picks a type REPRESENTATION — every constructor
     /// application is the one [`ValueTy::Con`] shape.
-    pub fn is_declared_data(&self, name: &str) -> bool {
-        self.data_types.contains_key(name)
+    pub fn is_declared_data(&self, name: &str, from: ModuleId) -> bool {
+        matches!(
+            self.resolve(name, NameSpace::Type, from),
+            Resolution::Declared(b)
+                if matches!(
+                    b.kind,
+                    NameKind::Record { .. }
+                        | NameKind::Sum { .. }
+                        | NameKind::Abstract { .. }
+                )
+        )
     }
 
     /// Whether `name` is a buffer type CONSTRUCTOR — a name whose values carry
@@ -6778,9 +6921,27 @@ impl TypeEnv {
     /// arena-capacity bound (`subtree_size`) is exact and RC is sound
     /// (spec §9.1, the `strict` contract).
     pub fn check_acyclic(&self) -> Result<(), CompileError> {
+        // A REGISTRY-WIDE integrity check: every declaration in every module,
+        // not the ones one reader can see. `data_types` used to be that list; it
+        // is now walked off the owner tables, module by module, in id order so
+        // the first cycle reported does not depend on hash order.
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
         let mut visiting = HashSet::new();
-        for name in self.data_types.keys() {
-            self.check_acyclic_name(name, &mut visiting)?;
+        for id in ids {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            let mut names: Vec<&String> = syms.declared.keys().collect();
+            names.sort();
+            for name in names {
+                if matches!(
+                    syms.declared[name].kind,
+                    NameKind::Record { .. } | NameKind::Sum { .. }
+                ) {
+                    self.check_acyclic_name(id, name, &mut visiting)?;
+                }
+            }
         }
         visiting.clear();
         for (name, _) in self.newtype_entries() {
@@ -6791,6 +6952,7 @@ impl TypeEnv {
 
     fn check_acyclic_name(
         &self,
+        module: ModuleId,
         name: &str,
         visiting: &mut HashSet<String>,
     ) -> Result<(), CompileError> {
@@ -6815,16 +6977,20 @@ impl TypeEnv {
                 span: Span::new(0, 0),
             });
         }
-        if let Some(info) = self.data_types.get(name) {
+        if let Some(info) = self.data_of_owned(name, module) {
             for field in info.constructors().iter().flat_map(|c| c.fields.iter()) {
-                match &field.ty {
-                    ValueTy::Con(inner, _) => {
-                        self.check_acyclic_name(&inner.as_str(self), visiting)?
+                if let ValueTy::Con(inner, _) = &field.ty {
+                    // A field names a type, which may live in ANY module; the
+                    // walk continues in whichever module declares it.
+                    let inner = inner.as_str(self);
+                    match self.declaring_module_of(&inner) {
+                        Some((owner, b))
+                            if matches!(b.kind, NameKind::Record { .. } | NameKind::Sum { .. }) =>
+                        {
+                            self.check_acyclic_name(owner, &inner, visiting)?
+                        }
+                        _ => self.check_acyclic_newtype(&inner, visiting)?,
                     }
-                    ValueTy::Con(inner, _) => {
-                        self.check_acyclic_newtype(&inner.as_str(self), visiting)?
-                    }
-                    _ => {}
                 }
             }
         }
@@ -6848,7 +7014,17 @@ impl TypeEnv {
         let res = match self.newtype_field_vty(name, &[]) {
             Some(inner) => match inner {
                 ValueTy::Con(data_name, _) => {
-                    self.check_acyclic_name(&data_name.as_str(self), visiting)
+                    // The inner type may live in another module; the walk goes to
+                    // whichever module declares it.
+                    let inner = data_name.as_str(self);
+                    match self.declaring_module_of(&inner) {
+                        Some((owner, b))
+                            if matches!(b.kind, NameKind::Record { .. } | NameKind::Sum { .. }) =>
+                        {
+                            self.check_acyclic_name(owner, &inner, visiting)
+                        }
+                        _ => self.check_acyclic_newtype(&inner, visiting),
+                    }
                 }
                 ValueTy::Con(nw_name, _) => {
                     self.check_acyclic_newtype(&nw_name.as_str(self), visiting)
@@ -7623,44 +7799,42 @@ mod ctor_table_tests {
 mod eq_ord_tests {
     use super::*;
 
+    /// The WIDEST reading scope the compiler's own registry builds.
+    ///
+    /// `with_builtins` compiles a chain of real modules and stops there — the
+    /// program module (`Main`, Haskell 2010 §5.1) is created only when a
+    /// program is compiled. `lazy-prelude` sits at the top of that chain and
+    /// imports `prelude`, which imports `primitives` and `Compiler`, so it can
+    /// name everything a program's implicit import reaches.
+    fn top_scope(env: &TypeEnv) -> ModuleId {
+        env.module_named("lazy-prelude")
+            .or_else(|| env.module_named("prelude"))
+            .expect("the compiler registry has a top prelude module")
+    }
+
     #[test]
     fn builtin_eq_ord_registered_and_derived() {
         let mut env = TypeEnv::with_builtins();
-        env.data_types.insert(
-            "Point".to_string(),
-            DataInfo::Data(vec![ConstructorInfo {
-                name: "Point".to_string(),
-                fields: vec![ConstructorField {
-                    name: Some("x".to_string()),
-                    ty: ValueTy::Double,
-                    strict: false,
-                }],
-            }]),
-        );
-        env.data_types.insert(
-            "List".to_string(),
-            DataInfo::Data(vec![
-                ConstructorInfo {
-                    name: "Cons".to_string(),
-                    fields: vec![
-                        ConstructorField {
-                            name: None,
-                            ty: ValueTy::Var(1),
-                            strict: false,
-                        },
-                        ConstructorField {
-                            name: None,
-                            ty: ValueTy::Var(2),
-                            strict: false,
-                        },
-                    ],
-                },
-                ConstructorInfo {
-                    name: "Nil".to_string(),
-                    fields: vec![],
-                },
-            ]),
-        );
+        // A declaration is OWNED, so the test declares its own record in its own
+        // module instead of writing a flat table. `List` comes from the prelude's
+        // text, and `derive_eq_ord` must cover it without a second declaration.
+        let test_mod = env.begin_named_module("EqOrdTest");
+        env.bind(
+            "Point",
+            test_mod,
+            NameKind::Record {
+                data: DataInfo::Data(vec![ConstructorInfo {
+                    name: "Point".to_string(),
+                    fields: vec![ConstructorField {
+                        name: Some("x".to_string()),
+                        ty: ValueTy::Double,
+                        strict: false,
+                    }],
+                }]),
+                arity: 0,
+            },
+        )
+        .expect("Point binds");
         env.derive_eq_ord();
         assert!(env.typeclasses.contains_key("Eq"));
         assert!(env.typeclasses.contains_key("Ord"));
@@ -7681,6 +7855,7 @@ mod eq_ord_tests {
         // `Eq`/`Ord` for such a type, so the seed must skip it. Every name here
         // is `DataInfo::Opaque` in the prelude.
         let mut env = TypeEnv::with_builtins();
+        let main = top_scope(&env);
         env.derive_eq_ord();
         for handle in [
             "World",
@@ -7691,7 +7866,7 @@ mod eq_ord_tests {
             "OutputStream",
         ] {
             assert!(
-                matches!(env.data_types.get(handle), Some(DataInfo::Opaque)),
+                matches!(env.data_of(handle, main), Some(DataInfo::Opaque)),
                 "`{handle}` must be an opaque declaration for this test to mean anything"
             );
             assert!(
@@ -7705,14 +7880,12 @@ mod eq_ord_tests {
         }
         // Control: a RECORD and a SUM still derive, so the exclusion is about
         // the declaration's shape and not about dropping data types wholesale.
+        let catalog = env.module_named("foreign-catalog").expect("the catalog");
         assert!(matches!(
-            env.data_types.get("EqBand"),
+            env.data_of("EqBand", catalog),
             Some(DataInfo::Data(_))
         ));
-        assert!(matches!(
-            env.data_types.get("Bool"),
-            Some(DataInfo::Data(_))
-        ));
+        assert!(matches!(env.data_of("Bool", main), Some(DataInfo::Data(_))));
         assert!(env.instances["Eq"].contains_key("EqBand"));
         assert!(env.instances["Ord"].contains_key("Bool"));
     }
@@ -7939,6 +8112,7 @@ mod resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("the first declaration is fine");
@@ -7949,6 +8123,7 @@ mod resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         );
         assert!(
@@ -8007,6 +8182,7 @@ mod resolution_tests {
                 arity: 1,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("bind Lib's OnlyHere");
@@ -8032,6 +8208,7 @@ mod resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("bind A.X");
@@ -8043,6 +8220,7 @@ mod resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("bind B.X");
@@ -8079,6 +8257,7 @@ mod resolution_tests {
                 arity: 1,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("a colliding declaration is LEGAL");
@@ -8123,6 +8302,7 @@ mod arity_tests {
                 arity: 2,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("bind");
@@ -8182,6 +8362,7 @@ mod module_symbols_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("A.X");
@@ -8193,6 +8374,7 @@ mod module_symbols_tests {
                 arity: 1,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("B.X");
@@ -8224,6 +8406,7 @@ mod ownership_resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("D.d");
@@ -8249,6 +8432,7 @@ mod ownership_resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("B.x");
@@ -8260,6 +8444,7 @@ mod ownership_resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("C.x");
@@ -8314,6 +8499,7 @@ mod ownership_resolution_tests {
                 arity: 0,
                 levity: Levity::Lifted,
                 data: DataInfo::Opaque,
+                handle: true,
             },
         )
         .expect("the first declaration is fine");
@@ -8325,6 +8511,7 @@ mod ownership_resolution_tests {
                     arity: 0,
                     levity: Levity::Lifted,
                     data: DataInfo::Opaque,
+                    handle: true,
                 }
             )
             .is_err(),

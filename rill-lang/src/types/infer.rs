@@ -381,10 +381,10 @@ struct Residual {
 
 impl Ctx {
     // THE NAME ACCESSORS. Every symbol query goes through one of these, and
-    // each starts at `self.module` and descends the import chain. Reading
-    // `env.data_types` directly bypasses ownership and lets one module's
-    // `data Pair` answer another module's question — measured as
-    // `no field 'first' in 'Pair'` at a PRELUDE span.
+    // each starts at `self.module` and descends the import chain. A flat shape
+    // table bypasses ownership and lets one module's `data Pair` answer another
+    // module's question — measured as `no field 'first' in 'Pair'` at a PRELUDE
+    // span, which is why no such table exists.
     //
     // `resolve` reports `Ambiguous` when two DISTINCT modules declare the name
     // (Haskell 2010 §5.5.2). A shape query folds that to `None`: "what is X's
@@ -1425,7 +1425,7 @@ fn applied_result(ctx: &mut Ctx, vty: &ValueTy, n: usize) -> Option<ValueTy> {
 /// Names of sum types that declare a constructor with the given name.
 fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<String> {
     ctx.env
-        .data_entries()
+        .data_entries_from(ctx.module)
         .into_iter()
         .filter_map(|(tname, info)| match info {
             info if info.constructor(ctor).is_some() => Some(tname),
@@ -6637,7 +6637,7 @@ fn bind_pattern(
             // A NEWTYPE constructor is not a sum constructor: `newtype N = P`
             // has exactly one constructor, so matching it is an unconditional
             // UNWRAP, not a tag comparison. Resolving it through
-            // `sum_types_with_ctor` (which scans `data_types` only) made
+            // `sum_types_with_ctor` (which scans declared data shapes) made
             // `case w of { N q -> … }` report `unknown constructor`, while the
             // SAME constructor worked in expression position (`N x`), where the
             // resolver consults `newtypes`. One constructor, one question — ask
@@ -7194,7 +7194,7 @@ fn infer_expr_expected(
             // record stays deferred as before).
             let rec_candidates: Vec<String> = ctx
                 .env
-                .data_entries()
+                .data_entries_from(ctx.module)
                 .into_iter()
                 .filter_map(|(n, info)| info.field_named(field).map(|_| n))
                 .collect();
@@ -7407,7 +7407,7 @@ fn infer_expr_expected(
             // Maybe`) before the chain's arguments infer, so the instance bodies'
             // `return`/`bind` resolve against the concrete monad.
             // A NEWTYPE arm has no SUM to derive (`sum_types_with_ctor` scans
-            // `data_types` only), so the pre-expected type is the wrapper. This
+            // declared data shapes), so the pre-expected type is the wrapper. This
             // is what lets an unsigned `f (Hz q) = …` infer its scrutinee
             // instead of failing before the Newtype arm can run.
             let pre_newtype: Option<ValueTy> =
@@ -7508,7 +7508,9 @@ fn infer_expr_expected(
             // constructors decide. That is a question about the constructor
             // (`is_declared_data`), not about the type's shape.
             let scrutinee_sum = match &resolved {
-                ValueTy::Con(name, _) if ctx.env.is_declared_data(&name.as_str(&ctx.env)) => {
+                ValueTy::Con(name, _)
+                    if ctx.env.is_declared_data(&name.as_str(&ctx.env), ctx.module) =>
+                {
                     Some(name.as_str(&ctx.env))
                 }
                 _ => None,
@@ -8403,7 +8405,9 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // Foreign (FFI) declaration: type through the language-side signature. A bare
     // ref is valid when every param is a signal channel (no scalar params yet).
     if let Some(fsig) = ctx.env.foreign_sigs.get(name).cloned() {
-        if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig) {
+        if let Some(sig) =
+            crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, ctx.module)
+        {
             if sig
                 .roles(&ctx.env)
                 .iter()
@@ -8488,10 +8492,10 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
 /// declaration itself (`Multiple declarations of 'x'`), so guessing here would
 /// hide a declaration error rather than express the standard.
 fn field_selector_scheme(ctx: &mut Ctx, name: &str) -> Option<ArrowTy> {
-    if ctx.env.field_is_ambiguous(name) {
+    if ctx.env.field_is_ambiguous(name, ctx.module) {
         return None;
     }
-    let (record, _idx, field_ty) = ctx.env.record_of_field(name)?;
+    let (record, _idx, field_ty) = ctx.env.record_of_field(name, ctx.module)?;
     let arity = ctx.env.type_ctor_arity(&record).unwrap_or(0);
     // The record's type arguments: fresh variables, ONE per parameter, so the
     // result type and the argument type share them.
@@ -9922,8 +9926,8 @@ fn infer_apply_impl_inner(
         // demand a record literal. The question is per CONSTRUCTOR: a sum's
         // siblings differ (`data R = A Int | B { y }`).
         ctx.env
-            .type_of_ctor(name)
-            .filter(|t| ctx.env.ctor_is_record(t, name))
+            .type_of_ctor(name, ctx.module)
+            .filter(|t| ctx.env.ctor_is_record(t, name, ctx.module))
     };
     if let Some(info) = data_name.as_deref().and_then(|t| ctx.data_of(t)).cloned() {
         match info {
@@ -11437,7 +11441,9 @@ fn infer_apply_impl_inner(
     // buffer at args[0], the constant at args[1]). The arity is the DECLARED
     // count: a signature has no variadic tail.
     if let Some(fsig) = ctx.env.foreign_sigs.get(name).cloned() {
-        if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig) {
+        if let Some(sig) =
+            crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, ctx.module)
+        {
             // A foreign signature is an ordinary arrow: applying FEWER
             // arguments than it declares is PARTIAL APPLICATION (Haskell 2010
             // §4.3.3), and the result is the remaining arrow. There is no
@@ -12750,7 +12756,7 @@ mod tests {
         )
         .unwrap();
         // Both declarations are the ONE data shape; only one has named fields.
-        match t.type_env.data_types.get("T") {
+        match t.type_env.data_of("T", t.module) {
             Some(DataInfo::Data(ctors)) => {
                 assert_eq!(ctors.len(), 1);
                 assert_eq!(ctors[0].name, "C");
@@ -12761,7 +12767,7 @@ mod tests {
             }
             other => panic!("expected one constructor for T, got {other:?}"),
         }
-        match t.type_env.data_types.get("P") {
+        match t.type_env.data_of("P", t.module) {
             Some(DataInfo::Data(ctors)) => {
                 assert_eq!(ctors.len(), 1);
                 let f = &ctors[0].fields;

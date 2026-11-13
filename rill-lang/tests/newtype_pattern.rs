@@ -5,7 +5,7 @@
 //! expression position but `case w of { N q -> … }` reported `unknown
 //! constructor`. The cause was two name resolvers reading different tables —
 //! the expression path consults `env.newtypes`, the pattern path scanned
-//! `env.data_types` only. These pins lock the pattern half on both the
+//! declared data shapes only. These pins lock the pattern half on both the
 //! inference and the lowering side, and keep the sum path untouched.
 
 use rill_lang::ffi::ForeignRegistry;
