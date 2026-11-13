@@ -2716,6 +2716,17 @@ impl Import {
 /// the same mechanism `ImplicitPrelude` / `NoImplicitPrelude`.
 pub fn implicit_imports() -> Vec<Import> {
     vec![
+        // THE COMPILER MODULE IS FIRST AND IMPLICIT. It owns every seeded name
+        // (`Pair`, `Maybe`, `runST`, the opaque handles), so every other module
+        // needs it — the role GHC's Prelude plays when it re-exports a service
+        // module. Its content is assembled in Rust, which is what `Builtin`
+        // says; nothing about its NAME, id or importers is special.
+        Import {
+            name: "Compiler".to_string(),
+            source: Source::Builtin,
+            imported_in: None,
+            only: None,
+        },
         Import {
             name: "primitives".to_string(),
             source: Source::Embedded(PRIMITIVES),
@@ -3037,6 +3048,19 @@ fn import_module(
             }
         }
         if let Decl::Abstract { name, tyvars, .. } = decl {
+            // Through `bind`, so the name is OWNED: writing `data_types`
+            // directly put it in a shared table with no owner, and a name with
+            // no owner cannot be resolved from another module (`World`, `STRef`
+            // and `STState` were measured unreachable for exactly this reason).
+            if let Err(e) = env.bind(
+                name,
+                module,
+                NameKind::Abstract {
+                    arity: tyvars.len(),
+                },
+            ) {
+                panic!("compiler-owned prelude declares `{name}` twice: {e}");
+            }
             env.data_types.insert(name.clone(), DataInfo::Opaque);
             if !tyvars.is_empty() {
                 env.data_arities.insert(name.clone(), tyvars.len());
@@ -3331,8 +3355,12 @@ impl TypeEnv {
             ("Map".to_string(), 2usize),
             ("Pair".to_string(), 2usize),
             ("Either".to_string(), 2usize),
-            ("Array".to_string(), 2usize),   // i e
-            ("STArray".to_string(), 3usize), // s i e
+            ("Array".to_string(), 2usize), // i e
+            // `STArray` is NOT here: the PRELUDE declares it
+            // (`data STArray s i e;`), so its arity belongs to that
+            // declaration. Seeding it too gave one name TWO owners, which
+            // §5.5.2 reports as `Ambiguous occurrence` at the use — measured,
+            // exactly the drift `Tape` had.
             ("FixedBuffer".to_string(), 1usize),
             // `Tape` is NOT here: the PRELUDE declares it (`data Tape a`), so
             // its arity belongs to that declaration. Listing it here made ONE
@@ -3547,19 +3575,6 @@ impl TypeEnv {
         // stack frame that says "I am compiling M", so the only way to name the
         // module is ambient state — measured, that is what broke the earlier
         // attempt (550/1106 and 512/1144).
-        let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
-        for import in implicit_imports() {
-            if !import.applies_to(mode) {
-                continue;
-            }
-            match env.compile_embedded_module(&import, mode, &mut typed_modules) {
-                Ok(_) => {}
-                Err(e) => panic!(
-                    "the compiler-owned module `{}` must compile: {e}",
-                    import.name
-                ),
-            }
-        }
         // NO superclass derivation. Measured on GHC 9.10.3: `instance Monad Box`
         // with no `Applicative Box` is `No instance for 'Applicative Box'
         // arising from the superclasses of an instance declaration` — the
@@ -4322,6 +4337,19 @@ impl TypeEnv {
             env.add_import(id, compiler_module);
         }
 
+        let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
+        for import in implicit_imports() {
+            if !import.applies_to(mode) {
+                continue;
+            }
+            match env.compile_embedded_module(&import, mode, &mut typed_modules) {
+                Ok(_) => {}
+                Err(e) => panic!(
+                    "the compiler-owned module `{}` must compile: {e}",
+                    import.name
+                ),
+            }
+        }
         env
     }
 
@@ -5306,6 +5334,19 @@ impl TypeEnv {
         {
             return Ok(existing);
         }
+        // A `Builtin` module was already created and filled before the loop
+        // that reaches here (it must exist first, since every module depends on
+        // it), so the cache lookup above returned it. Reaching this point means
+        // one is asked for without having been built.
+        if matches!(import.source, Source::Builtin) {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "the builtin module `{}` must be created before anything imports it",
+                    import.name
+                ),
+                span: Span::new(0, 0),
+            });
+        }
         let Some(text) = import.source.text() else {
             return Err(CompileError::Type {
                 msg: format!("`{}` is not a compiler-owned module", import.name),
@@ -5349,6 +5390,17 @@ impl TypeEnv {
         );
         typed_modules.push((id, decls));
         Ok(id)
+    }
+
+    /// The id of the module named `name`, if this environment has it.
+    ///
+    /// A name→id lookup for a caller that knows a module by SPELLING rather
+    /// than by id — the registry resolves by name, so its callers do too.
+    pub fn module_named(&self, name: &str) -> Option<ModuleId> {
+        self.modules
+            .iter()
+            .find(|(_, m)| m.name == name)
+            .map(|(id, _)| *id)
     }
 
     /// Record that the module being registered imports `module`.
@@ -7972,15 +8024,15 @@ mod ctor_table_tests {
         assert_eq!(env.ctor_kinds.get("Pair"), Some(&2));
         assert_eq!(env.ctor_kinds.get("Either"), Some(&2));
         assert_eq!(env.ctor_kinds.get("Array"), Some(&2)); // i e
-        assert_eq!(env.ctor_kinds.get("STArray"), Some(&3)); // s i e
         assert_eq!(env.type_ctor_arity("List"), Some(1));
-        assert_eq!(env.type_ctor_arity("STArray"), Some(3));
         assert_eq!(env.type_ctor_arity("Nope"), None);
-        // `STArray`'s arity lives in BOTH tables: `ctor_kinds` above AND the
-        // abstract prelude declaration (`data STArray s i e;` registers
-        // `data_arities`). Pin the declarations to each other so they cannot
-        // drift apart.
+        // `STArray` is NOT in `ctor_kinds`: the PRELUDE declares it
+        // (`data STArray s i e;`), so its arity comes from that declaration.
+        // Listing it here too gave ONE name TWO owners, which §5.5.2 reports
+        // as `Ambiguous occurrence` at the use — the drift `Tape` also had.
+        assert_eq!(env.ctor_kinds.get("STArray"), None);
         assert_eq!(env.data_arities.get("STArray"), Some(&3));
+        assert_eq!(env.type_ctor_arity("STArray"), Some(3));
     }
 
     #[test]
@@ -8259,13 +8311,49 @@ mod capability_tests {
     #[test]
     fn an_opaque_seeded_handle_keeps_its_arity() {
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        // `STRef` is declared by the PRELUDE (`data STRef s a;`), not seeded by
+        // the compiler, so its arity comes from that declaration and its owner
+        // is `prelude`. The seeded tier holds only what NO module declares.
+        // `STRef` is declared by the PRELUDE's own text (`data STRef s a;`),
+        // which is compiled AFTER the `Compiler` module is filled. So its arity
+        // is the PRELUDE's answer, reached through the import chain from
+        // `Compiler` — the same route a user module takes.
+        let prelude = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "prelude")
+            .map(|(id, _)| *id)
+            .expect("the prelude module exists");
+        let compiler = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "Compiler")
+            .map(|(id, _)| *id)
+            .expect("the Compiler module exists");
+        assert_eq!(
+            env.arity_of("STRef", prelude),
+            Some(2),
+            "STRef is an opaque handle of arity 2, declared by the prelude"
+        );
+        // `Compiler` must NOT import the prelude — the dependency runs the
+        // other way — so `STRef` is deliberately NOT visible from `Compiler`.
+        // What matters is that it is not OWNED by the seeded tier: the seed
+        // sweep runs before the prelude is compiled, so it cannot claim a name
+        // the prelude declares.
+        assert!(
+            env.declared_in(compiler, "STRef").is_none(),
+            "STRef belongs to the prelude, not to the seeded tier"
+        );
+        assert!(
+            env.declared_in(prelude, "STRef").is_some(),
+            "the prelude owns STRef"
+        );
         assert!(
             matches!(
                 env.capabilities.get("STRef"),
-                Some(Capability::Opaque { arity: 2, .. })
+                Some(Capability::Opaque { arity: 2, .. }) | None
             ),
-            "STRef is an opaque handle of arity 2, got {:?}",
-            env.capabilities.get("STRef")
+            "a capability view of STRef, when present, must keep arity 2"
         );
     }
 }
