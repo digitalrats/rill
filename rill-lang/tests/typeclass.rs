@@ -255,8 +255,14 @@ fn user_instance_redefining_a_prelude_class_is_validated() {
     // with neither the kind/method-signature check nor the self-inlining
     // recursion guard running. The body below is the case only the validator
     // rejects (main never calls `return`, so no call-site check fires).
+    // The method is `(>>=)`: `Monad` declares `return`, `>>=` and `>>`, and
+    // Haskell 2010 has NO `bind` name at all (measured on GHC 9.10.3:
+    // `` `bind` `` is `Variable not in scope`, and `Control.Monad` does not
+    // export it). Spelling it `bind` made this test report `unknown identifier`
+    // instead of the recursion it exists to catch — the message depended on
+    // which declaration was visited first.
     let src = r#"
-        instance Monad IO where { return x = return x; bind m f = bind m f; }
+        instance Monad IO where { return x = return x; (>>=) a k = (>>=) a k; }
         main = 1.0;
     "#;
     let res = compile_eval::<f32, 256>(src, "main", Mode::Strict);

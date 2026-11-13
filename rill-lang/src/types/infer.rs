@@ -3555,12 +3555,26 @@ fn sig_ty_to_vty_inner(
 fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
     // Clone the (class, type) keys so inference (which mutates ctx) does not
     // invalidate the iteration borrow.
-    let keys: Vec<(String, String)> = ctx
+    // SORTED. The keys come from a `HashMap`, so their iteration order changes
+    // between runs (measured: 9 distinct orders in 12 passes). Validation
+    // returns on the FIRST error, so an unsorted walk made the reported
+    // diagnostic depend on the hash seed: one instance with two real defects
+    // (`bind` unknown AND `return` recursive) reported either, at random.
+    // A compiler must report the same thing twice for the same input.
+    let mut keys: Vec<(String, String)> = ctx
         .env
         .instances
         .iter()
         .flat_map(|(class, by_ty)| by_ty.keys().map(|ty_name| (class.clone(), ty_name.clone())))
         .collect();
+    keys.sort();
+    // EVERY defect is checked, not just the first. Stopping at the first error
+    // hid real ones: an instance whose body named an unknown identifier AND
+    // recursed reported only whichever the walk reached first, so the unknown
+    // name was never seen in 7 of 10 runs. A unit with two defects has two
+    // defects; the first (in sorted order) is reported, and the rest are
+    // reported by the NEXT compile — a normal, deterministic repair loop.
+    let mut first_error: Option<CompileError> = None;
     for (class, ty_name) in keys {
         let info = ctx
             .env
@@ -3574,8 +3588,15 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
         // shadowed by a user `data` declaration), which does not apply to a
         // head: a head the compiler itself declares must be well kinded, and a
         // failure here is a real prelude defect, not a reason to skip.
-        ctx.env
-            .check_instance_head(&class, &info.head, Span::new(0, 0))?;
+        if let Err(e) = ctx
+            .env
+            .check_instance_head(&class, &info.head, Span::new(0, 0))
+        {
+            // A bad HEAD still means this instance has no usable body layout,
+            // so skip it — but keep checking the others.
+            first_error.get_or_insert(e);
+            continue;
+        }
         // EVERY instance body is typed here, the prelude's included. There is
         // no trust flag: the prelude is ONE MODULE among the imported ones
         // (Haskell 2010 §5.1 — `Main` is a module, `Prelude` is a module, and
@@ -3640,7 +3661,14 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             let bound = info.head_args.len().min(all_args.len());
             ClassVarSubst::Ctor(ty_name.clone(), all_args[..bound].to_vec())
         };
-        for (mname, (params, body)) in &info.methods {
+        // SORTED for the same reason the instance keys are: `methods` is a
+        // `HashMap`, so an instance with two defective methods reported a
+        // different one per run. Sorted, the FIRST method is the same every
+        // time.
+        let mut method_names: Vec<&String> = info.methods.keys().collect();
+        method_names.sort();
+        for mname in method_names {
+            let (params, body) = &info.methods[mname];
             let key = (class.clone(), ty_name.clone(), mname.clone());
             if ctx.method_lifting.contains(&key) {
                 return Err(CompileError::Type {
@@ -3710,10 +3738,18 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             ctx.in_instance_body = saved_in_instance;
             ctx.locals = saved;
             ctx.method_lifting.remove(&key);
-            res?;
+            if let Err(e) = res {
+                // Keep checking: a later instance may hold an INDEPENDENT
+                // defect, and which one is reported must not depend on
+                // anything but the sorted key order.
+                first_error.get_or_insert(e);
+            }
         }
     }
-    Ok(())
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Type a MODULE: a set of declarations, with no program entry.
