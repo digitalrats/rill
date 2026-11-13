@@ -1247,7 +1247,39 @@ impl TypeEnv {
     /// query every constructor resolver asks instead of assuming the
     /// constructor is spelled like the type.
     pub fn newtype_of_ctor(&self, name: &str) -> Option<&str> {
-        self.newtype_ctors.get(name).map(|s| s.as_str())
+        // DERIVED, not a second table: a newtype's `NewtypeInfo` already carries
+        // its constructor name, so the reverse map was a copy that could drift
+        // (measured: it was written on every newtype registration and never
+        // disagreed — because it was the same fact twice).
+        //
+        // Sorted by module id so the answer does not depend on hash order.
+        let mut ids: Vec<ModuleId> = self
+            .symbols
+            .iter()
+            .filter(|(_, syms)| {
+                syms.declared
+                    .values()
+                    .any(|b| matches!(&b.kind, NameKind::Newtype(n) if n.ctor == name))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            // The answer is the WRAPPER's name (`N` in `newtype N a = MkN a`),
+            // not the constructor's: every caller wants the type the constructor
+            // builds. That is the declared NAME, which is the map's key.
+            for (declared, b) in &syms.declared {
+                if let NameKind::Newtype(n) = &b.kind {
+                    if n.ctor == name {
+                        return Some(declared.as_str());
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn newtype_field_vty(&self, name: &str, args: &[ValueTy]) -> Option<ValueTy> {
@@ -1427,7 +1459,7 @@ pub struct TypeEnv {
     /// constructor is now a SEPARATE name (`newtype Box a = Box a`, or even
     /// `newtype N a = MkN a`), so the lookup needs its own index rather than
     /// assuming the constructor is spelled like the type.
-    pub newtype_ctors: HashMap<String, String>,
+
     /// Data type declarations: name → shape.
     pub data_types: HashMap<String, DataInfo>,
     /// Typeclass declarations: class name → method dictionary.
@@ -4359,7 +4391,6 @@ impl TypeEnv {
                     self.newtypes.insert(name.clone(), info);
                     // The constructor is a name in its own right, so record the
                     // reverse lookup every constructor resolver needs.
-                    self.newtype_ctors.insert(ctor.clone(), name.clone());
                     // The wrapper takes type arguments, so it has a kind: the
                     // same ONE arity answer every other constructor uses.
                     if !tyvars.is_empty() {}
