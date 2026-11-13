@@ -2618,13 +2618,20 @@ __prelude_end = ();
 /// its types `Int#`, `Double#`, `ByteArray#` because it belongs to the
 /// COMPILER, while a user module may not — Haskell 2010 §2.2 makes `#` a
 /// symbol, so `Int#` is not an identifier there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Text the compiler carries. Its owner is the compiler, so it may use the
     /// primitive `#` spelling.
     Embedded(&'static str),
+    /// A module whose declarations are ASSEMBLED in Rust rather than parsed
+    /// from text (`Compiler`, which owns every seeded name).
+    ///
+    /// It is an ordinary module in every other respect: it has a name, an id,
+    /// its own symbol table, and other modules import it. Only its SOURCE
+    /// differs, which is why the registry can treat it like any other entry.
+    Builtin,
     /// A file on disk: the user's module, which may NOT spell `Int#`.
-    File,
+    File(std::path::PathBuf),
 }
 
 impl Source {
@@ -2632,7 +2639,7 @@ impl Source {
     pub fn text(&self) -> Option<&'static str> {
         match self {
             Source::Embedded(text) => Some(text),
-            Source::File => None,
+            Source::Builtin | Source::File(_) => None,
         }
     }
 
