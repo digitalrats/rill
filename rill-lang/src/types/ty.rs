@@ -3325,7 +3325,12 @@ impl TypeEnv {
             ("Array".to_string(), 2usize),   // i e
             ("STArray".to_string(), 3usize), // s i e
             ("FixedBuffer".to_string(), 1usize),
-            ("Tape".to_string(), 1usize),
+            // `Tape` is NOT here: the PRELUDE declares it (`data Tape a`), so
+            // its arity belongs to that declaration. Listing it here made ONE
+            // name TWO entities — the seed sweep would then put it in
+            // `Compiler` while the prelude declared it too, and a name with two
+            // owners is ambiguous (Haskell 2010 §5.5.2). Measured drift: this
+            // was the only name in both tables.
         ]
         .into_iter()
         .collect();
