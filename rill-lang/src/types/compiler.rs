@@ -865,9 +865,15 @@ impl Compiler {
                     data: data.clone(),
                     arity: *arity,
                 },
-                _ => NameKind::Abstract {
+                Some(data) => NameKind::Abstract {
                     arity: *arity,
                     levity: Levity::Lifted,
+                    data: data.clone(),
+                },
+                None => NameKind::Abstract {
+                    arity: *arity,
+                    levity: Levity::Lifted,
+                    data: DataInfo::Opaque,
                 },
             };
             kinds.push(((*name).to_string(), kind));

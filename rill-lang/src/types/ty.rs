@@ -508,6 +508,9 @@ pub enum NameKind {
         arity: usize,
         /// Whether the type is lifted (can bind a type variable) or unlifted.
         levity: Levity,
+        /// The SHAPE: `DataInfo::Opaque` for a handle (`World`, `STRef`), or
+        /// the constructors of a name the compiler supplies without text.
+        data: DataInfo,
     },
     /// `newtype N = C T` — one constructor wrapping one field.
     Newtype(NewtypeInfo),
@@ -519,6 +522,22 @@ pub enum NameKind {
     /// stays in [`TypeEnv::ctor_kinds`], which is seeded by
     /// [`TypeEnv::with_builtins`] — a capability table, not a declaration.
     BuiltinCtor,
+    /// A DATA CONSTRUCTOR (`Just`, `Mk`, `False`).
+    ///
+    /// A constructor is a name in the VALUE space, not a type: it has no kind of
+    /// its own. Binding it as a `Sum`/`Record` carrying the WHOLE declaration's
+    /// shape made `data_of("False")` answer with a type shape, and a reader
+    /// could not tell a constructor from the type it belongs to — measured as
+    /// `cannot unify Bool with False`.
+    ///
+    /// The owning type is recorded as a NAME (`of`), which resolves in the
+    /// owning module, plus the constructor's index in that declaration.
+    Constructor {
+        /// The type this constructor builds, as spelled in its declaration.
+        of: String,
+        /// Index in the owning declaration's constructor list.
+        index: usize,
+    },
     /// A compiler-supplied FUNCTION SIGNATURE (`runST`, `smooth`, …).
     ///
     /// Belongs to the `Compiler` module like every other seeded name: a
@@ -3076,6 +3095,7 @@ fn import_module(
                 NameKind::Abstract {
                     arity: tyvars.len(),
                     levity: Levity::Lifted,
+                    data: DataInfo::Opaque,
                 },
             ) {
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
@@ -3838,22 +3858,21 @@ impl TypeEnv {
                     // makes `Mk` usable in expressions and patterns, and two
                     // declarations using one constructor name collide
                     // (`Multiple declarations of 'Mk'`, measured on GHC).
-                    for c in ctors {
+                    for (index, c) in ctors.iter().enumerate() {
                         if c.name == *name {
                             continue;
                         }
-                        let k = if c.is_record {
-                            NameKind::Record {
-                                data: DataInfo::Data(ctors_ty.clone()),
-                                arity: tyvars.len(),
-                            }
-                        } else {
-                            NameKind::Sum {
-                                data: DataInfo::Data(ctors_ty.clone()),
-                                arity: tyvars.len(),
-                            }
-                        };
-                        self.bind(&c.name, module, k)?;
+                        // A constructor names its OWNER, not a copy of its shape:
+                        // it is a value-space name, so giving it the type's
+                        // `DataInfo` made it indistinguishable from the type.
+                        self.bind(
+                            &c.name,
+                            module,
+                            NameKind::Constructor {
+                                of: name.clone(),
+                                index,
+                            },
+                        )?;
                     }
                     self.data_types
                         .insert(name.clone(), DataInfo::Data(ctors_ty));
@@ -3870,6 +3889,7 @@ impl TypeEnv {
                         NameKind::Abstract {
                             arity: tyvars.len(),
                             levity: Levity::Lifted,
+                            data: DataInfo::Opaque,
                         },
                     )?;
                     self.data_types.insert(name.clone(), DataInfo::Opaque);
@@ -4695,11 +4715,26 @@ impl TypeEnv {
     /// `None` for a capability with no shape (`Set`, `Map`) — a name can be a
     /// type constructor with nothing for `DataInfo` to hold.
     pub fn data_of(&self, name: &str, from: ModuleId) -> Option<&DataInfo> {
-        match self.resolve(name, NameSpace::Type, from) {
-            Resolution::Declared(b) => match &b.kind {
-                NameKind::Record { data: d, .. } | NameKind::Sum { data: d, .. } => Some(d),
-                _ => None,
-            },
+        let binding = match self.resolve(name, NameSpace::Type, from) {
+            Resolution::Declared(b) => b,
+            _ => return None,
+        };
+        match &binding.kind {
+            NameKind::Record { data: d, .. } | NameKind::Sum { data: d, .. } => Some(d),
+            NameKind::Abstract { data: d, .. } => Some(d),
+            // A CONSTRUCTOR answers with the shape of the type it BUILDS,
+            // resolved in the module that declared it. It is a value-space name,
+            // so it carries no shape of its own.
+            NameKind::Constructor { of, .. } => self
+                .symbols
+                .get(&binding.module)
+                .and_then(|syms| syms.declared.get(of))
+                .and_then(|b| match &b.kind {
+                    NameKind::Record { data: d, .. }
+                    | NameKind::Sum { data: d, .. }
+                    | NameKind::Abstract { data: d, .. } => Some(d),
+                    _ => None,
+                }),
             _ => None,
         }
     }
@@ -5077,6 +5112,33 @@ impl TypeEnv {
     /// Whether `name` is declared as a newtype.
     pub fn is_newtype(&self, name: &str) -> bool {
         self.newtype_info(name).is_some()
+    }
+
+    /// Every declared DATA TYPE shape, `(name, info)`, in module order.
+    ///
+    /// CONSTRUCTORS are excluded: a constructor names its owner, it is not a
+    /// type with a shape of its own. Scans ("which type has field `x`") ask
+    /// this; a lookup by name asks [`Self::data_of`], which follows a
+    /// constructor to its owner.
+    pub fn data_entries(&self) -> Vec<(String, DataInfo)> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            for (n, b) in &syms.declared {
+                let data = match &b.kind {
+                    NameKind::Record { data, .. }
+                    | NameKind::Sum { data, .. }
+                    | NameKind::Abstract { data, .. } => data,
+                    _ => continue,
+                };
+                out.push((n.clone(), data.clone()));
+            }
+        }
+        out
     }
 
     /// Every declared newtype, `(name, info)`, in module order.
@@ -7733,7 +7795,14 @@ mod seeded_tier_tests {
             Some(1),
             "`Set a` takes one argument"
         );
-        assert!(env.data_of("Set", c).is_none(), "Set has no shape to carry");
+        // `Set` carries `DataInfo::Opaque`: it is nameable and has no
+        // constructors, which is exactly what `Opaque` says. Before the shape
+        // moved into `NameKind::Abstract` this answered `None`, and a reader
+        // could not tell "no such type" from "a type with nothing to build".
+        assert!(
+            matches!(env.data_of("Set", c), Some(DataInfo::Opaque)),
+            "Set has an OPAQUE shape: nameable, not constructible"
+        );
     }
 
     #[test]
@@ -7817,6 +7886,7 @@ mod resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("the first declaration is fine");
@@ -7826,6 +7896,7 @@ mod resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         );
         assert!(
@@ -7883,6 +7954,7 @@ mod resolution_tests {
             NameKind::Abstract {
                 arity: 1,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("bind Lib's OnlyHere");
@@ -7907,6 +7979,7 @@ mod resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("bind A.X");
@@ -7917,6 +7990,7 @@ mod resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("bind B.X");
@@ -7952,6 +8026,7 @@ mod resolution_tests {
             NameKind::Abstract {
                 arity: 1,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("a colliding declaration is LEGAL");
@@ -7995,6 +8070,7 @@ mod arity_tests {
             NameKind::Abstract {
                 arity: 2,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("bind");
@@ -8053,6 +8129,7 @@ mod module_symbols_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("A.X");
@@ -8063,6 +8140,7 @@ mod module_symbols_tests {
             NameKind::Abstract {
                 arity: 1,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("B.X");
@@ -8093,6 +8171,7 @@ mod ownership_resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("D.d");
@@ -8117,6 +8196,7 @@ mod ownership_resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("B.x");
@@ -8127,6 +8207,7 @@ mod ownership_resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("C.x");
@@ -8180,6 +8261,7 @@ mod ownership_resolution_tests {
             NameKind::Abstract {
                 arity: 0,
                 levity: Levity::Lifted,
+                data: DataInfo::Opaque,
             },
         )
         .expect("the first declaration is fine");
@@ -8189,7 +8271,8 @@ mod ownership_resolution_tests {
                 1,
                 NameKind::Abstract {
                     arity: 0,
-                    levity: Levity::Lifted
+                    levity: Levity::Lifted,
+                    data: DataInfo::Opaque,
                 }
             )
             .is_err(),
