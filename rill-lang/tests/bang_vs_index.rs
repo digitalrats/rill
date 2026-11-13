@@ -61,10 +61,8 @@ fn compile_err(src: &str) -> String {
 fn bang_is_the_array_accessor() {
     // `a ! 1` is the ELEMENT at offset 1, not an `Ix` offset.
     assert_eq!(
-        run(
-            "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
-             main = do { write (Just (show ((a ! 1) :: Double))) stdout; return () };"
-        ),
+        run("a = listArray ((0, 2)) [10.0, 20.0, 30.0];\n\
+             main = do { write (Just (show ((a ! 1) :: Double))) stdout; return () };"),
         "20.0"
     );
 }
@@ -74,11 +72,11 @@ fn index_is_the_offset_method() {
     // GHC: `index (0,2) 1` is 1 and `index (5,9) 7` is 2 — OFFSETS, so the
     // second proves it is not an element lookup.
     assert_eq!(
-        run("main = do { write (Just (show ((index (Pair { first: 0, second: 2 }) 1) :: Int))) stdout; return () };"),
+        run("main = do { write (Just (show ((index ((0, 2)) 1) :: Int))) stdout; return () };"),
         "1"
     );
     assert_eq!(
-        run("main = do { write (Just (show ((index (Pair { first: 5, second: 9 }) 7) :: Int))) stdout; return () };"),
+        run("main = do { write (Just (show ((index ((5, 9)) 7) :: Int))) stdout; return () };"),
         "2"
     );
 }
@@ -87,10 +85,10 @@ fn index_is_the_offset_method() {
 fn a_literal_index_does_not_collapse_the_array_parameters() {
     // The regression Task 7 hit: an unsolved `Array i e` let the element type
     // bind to the index type. A 2-D array with a literal index is the shape
-    // that exposed it — the element is a Double and the index a `Pair Int Int`.
+    // that exposed it — the element is a Double and the index a `Tuple2 Int Int`.
     assert_eq!(
-        run("a = listArray (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 1 } }) [1.0, 2.0, 3.0, 4.0];\n\
-             main = do { write (Just (show ((a ! Pair { first: 1, second: 0 }) :: Double))) stdout; return () };"),
+        run("a = listArray (((0, 0), (1, 1))) [1.0, 2.0, 3.0, 4.0];\n\
+             main = do { write (Just (show ((a ! (1, 0)) :: Double))) stdout; return () };"),
         "3.0"
     );
 }
@@ -116,9 +114,9 @@ fn a_numeric_bang_is_not_an_index() {
 fn prefix_bang_is_the_same_function_as_infix_bang() {
     // System FC: `a ! i` IS `(!) a i` — no operator node.
     for src in [
-        "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
+        "a = listArray ((0, 2)) [10.0, 20.0, 30.0];\n\
          main = do { write (Just (show ((a ! 1) :: Double))) stdout; return () };",
-        "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
+        "a = listArray ((0, 2)) [10.0, 20.0, 30.0];\n\
          main = do { write (Just (show (((!) a 1) :: Double))) stdout; return () };",
     ] {
         assert_eq!(run(src), "20.0", "source:\n{src}");
@@ -129,11 +127,9 @@ fn prefix_bang_is_the_same_function_as_infix_bang() {
 fn a_bang_section_reads_the_same_cell() {
     // `(! 1)` is `\x -> x ! 1` (Haskell 2010 §3.5), the same function again.
     assert_eq!(
-        run(
-            "a = listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0];\n\
+        run("a = listArray ((0, 2)) [10.0, 20.0, 30.0];\n\
              at1 = (! 1);\n\
-             main = do { write (Just (show ((at1 a) :: Double))) stdout; return () };"
-        ),
+             main = do { write (Just (show ((at1 a) :: Double))) stdout; return () };"),
         "20.0"
     );
 }
@@ -148,7 +144,7 @@ fn a_self_solving_constrained_definition_is_usable_as_a_value() {
     // variable; taking a reference to it needs no call site. GHC: legal
     // Haskell 2010, and `length (snd (g 1.0 [2.0, 3.0]))` is `2`.
     assert_eq!(
-        run("mk p xs = Pair { first: p, second: elems (listArray (Pair { first: 0, second: 1 }) xs) };\ng = mk;\nmain = do { write (Just (show ((length ((g 1.0 [2.0, 3.0]).second)) :: Int))) stdout; return () };"),
+        run("mk p xs = (p, elems (listArray ((0, 1)) xs));\ng = mk;\nmain = do { write (Just (show ((length (snd (g 1.0 [2.0, 3.0]))) :: Int))) stdout; return () };"),
         "2"
     );
 }
@@ -162,7 +158,7 @@ fn an_accessor_still_needs_its_call_site() {
     // refused. The expectation below was flipped from a rejection to the value
     // GHC produces.
     assert_eq!(
-        run("at a i = a ! i;\ng = at;\nmain = do { write (Just (show ((g (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1) :: Double))) stdout; return () };"),
+        run("at a i = a ! i;\ng = at;\nmain = do { write (Just (show ((g (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1) :: Double))) stdout; return () };"),
         "2.0"
     );
 }
@@ -186,10 +182,9 @@ fn index_does_not_read_array_elements() {
     // because `index :: Ix a => (a, a) -> a -> Int` demands a PAIR-shaped index
     // whatever `a` turns out to be. Asserting an `Ix` message here pinned rill's
     // older, divergent wording.
-    let err =
-        compile_err("main = index (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1;");
+    let err = compile_err("main = index (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;");
     assert!(
-        err.contains("Array") && err.contains("Pair"),
-        "`index` on an `Array` must fail as a Pair-vs-Array mismatch (GHC's wording), got: {err}"
+        err.contains("Array") && err.contains("Tuple2"),
+        "`index` on an `Array` must fail as a Tuple2-vs-Array mismatch (GHC's wording), got: {err}"
     );
 }

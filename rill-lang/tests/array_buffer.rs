@@ -72,7 +72,7 @@ fn output(prog: &WorldState<f32, 256>) -> Value {
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
         Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
-        other => panic!("expected a Pair record, got {other:?}"),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
     };
     (
         prog.arena().get(fields[0]).expect("first resolves").clone(),
@@ -149,7 +149,7 @@ fn array_from_buffer_indexes_both_bounds_through_the_accessor() {
     // `! 0` and `! 255` are the two ends of the bridged array; both must equal
     // the corresponding block samples.
     let direct = run_buffer("main = sine 440.0 0.5 0.0;");
-    let prog = run("main = (\\ b -> Pair { first: (arrayFromBuffer b) ! 0, \
+    let prog = run("main = (\\ b -> Tuple2 { first: (arrayFromBuffer b) ! 0, \
           second: (arrayFromBuffer b) ! 255 }) (sine 440.0 0.5 0.0);");
     let (first, last) = pair_values(&prog, &output(&prog));
     assert_eq!(first, Value::Double(f64::from(direct[0])));
@@ -166,9 +166,7 @@ fn buffer_from_array_writes_the_elements_and_zero_pads_the_rest() {
     // remaining 253 are zeroed so the block is deterministic. This is the
     // documented T7 behaviour, asserted through `listArray` (the language
     // constructor) rather than the flat primitive.
-    let got = run_buffer(
-        "main = bufferFromArray (listArray (Pair { first: 0, second: 2 }) [1.5, -2.5, 3.25]);",
-    );
+    let got = run_buffer("main = bufferFromArray (listArray ((0, 2)) [1.5, -2.5, 3.25]);");
     assert_eq!(&got[..3], &[1.5, -2.5, 3.25], "the array fills the head");
     assert!(
         got[3..].iter().all(|s| *s == 0.0),
@@ -184,7 +182,7 @@ fn buffer_from_array_rejects_an_array_longer_than_the_buffer() {
     // surface, so the fault surfaces from the bridge itself.
     let elems: Vec<String> = (0..300).map(|i| format!("{i}.0")).collect();
     let msg = fault(&format!(
-        "main = bufferFromArray (listArray (Pair {{ first: 0, second: 299 }}) [{}]);",
+        "main = bufferFromArray (listArray ((0, 299)) [{}]);",
         elems.join(", ")
     ));
     assert!(
@@ -212,8 +210,9 @@ fn array_round_trip_returns_the_array_padded_to_the_block_length() {
     // the original elements at the head and zeros after them. This pins the
     // documented block-length contract end to end (it is NOT a shape-preserving
     // round trip, and pretending otherwise would hide the padding).
-    let elems =
-        run_elems("main = elems (arrayFromBuffer (bufferFromArray (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0])));");
+    let elems = run_elems(
+        "main = elems (arrayFromBuffer (bufferFromArray (listArray ((0, 2)) [1.0, 2.0, 3.0])));",
+    );
     assert_eq!(elems.len(), BLOCK, "the block length, not the array length");
     assert_eq!(&elems[..3], &[1.0, 2.0, 3.0], "the head survives");
     assert!(

@@ -95,7 +95,7 @@ impl Compiler {
         // `List`'s spine is the arena's, so its shape must carry the symbol this
         // interner issues — the caller passes the environment's own table.
         let list_sym = names.intern("List");
-        HashMap::from([
+        let mut shapes = HashMap::from([
             // `data List a = [] | a : [a]` (Haskell 2010 §3.7). The ARENA has a
             // dedicated lazy spine for it (`Value::Cons`/`Value::Nil`), because
             // the tail is a thunk: that is what makes infinite lists
@@ -144,24 +144,6 @@ impl Compiler {
                 ]),
             ),
             (
-                "Pair".to_string(),
-                DataInfo::Data(vec![ConstructorInfo {
-                    name: "Pair".to_string(),
-                    fields: vec![
-                        ConstructorField {
-                            name: Some("first".to_string()),
-                            ty: ValueTy::Var(1),
-                            strict: false,
-                        },
-                        ConstructorField {
-                            name: Some("second".to_string()),
-                            ty: ValueTy::Var(2),
-                            strict: false,
-                        },
-                    ],
-                }]),
-            ),
-            (
                 "Either".to_string(),
                 DataInfo::Data(vec![
                     ConstructorInfo {
@@ -182,7 +164,28 @@ impl Compiler {
                     },
                 ]),
             ),
-        ])
+        ]);
+        // The TUPLE family (Haskell 2010 §6.1.6): each arity is its own type
+        // constructor, its fields are positional, and arity 2 answers `Tuple2`
+        // exactly as `(a, b)` does. There are NO selectors — GHC answers
+        // `Variable not in scope: first` for `first (1, 2)` (measured); `fst`
+        // and `snd` are ordinary Prelude functions over a pattern, and a higher
+        // arity's components are reached by matching.
+        for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
+            let name = crate::types::ty::tuple_name(arity);
+            let fields = (1..=arity)
+                .map(|i| ConstructorField {
+                    name: None,
+                    ty: ValueTy::Var(i as u32),
+                    strict: false,
+                })
+                .collect();
+            shapes.insert(
+                name.clone(),
+                DataInfo::Data(vec![ConstructorInfo { name, fields }]),
+            );
+        }
+        shapes
     }
 
     /// The signatures this module declares, for the kind contract.
@@ -409,8 +412,9 @@ impl Compiler {
         let starray = |args: Vec<crate::ast::TypeExpr>| {
             crate::ast::TypeExpr::TApp("STArray".to_string(), args)
         };
-        let pair_of =
-            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("Pair".to_string(), args);
+        let pair_of = |args: Vec<crate::ast::TypeExpr>| {
+            crate::ast::TypeExpr::TApp("Tuple2".to_string(), args)
+        };
         let list_of =
             |arg: crate::ast::TypeExpr| crate::ast::TypeExpr::TApp("List".to_string(), vec![arg]);
         let arr_ie = || crate::ast::TypeExpr::TApp("Array".to_string(), vec![tv("i"), tv("e")]);
@@ -701,8 +705,9 @@ impl Compiler {
         };
         let array =
             |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("Array".to_string(), args);
-        let pair =
-            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("Pair".to_string(), args);
+        let pair = |args: Vec<crate::ast::TypeExpr>| {
+            crate::ast::TypeExpr::TApp("Tuple2".to_string(), args)
+        };
         let list =
             |arg: crate::ast::TypeExpr| crate::ast::TypeExpr::TApp("List".to_string(), vec![arg]);
         let arr_ie = || array(vec![tv("i"), tv("e")]);
@@ -859,8 +864,17 @@ impl Compiler {
         for (name, kind) in scalars {
             kinds.push((name, kind));
         }
-        for (name, arity) in BUILTIN_CTOR_KINDS {
-            let kind = match data_types.get(*name) {
+        // The tuple family above arity 2 is generated (see
+        // `TypeEnv::tuple_ctor_kinds`), not listed in `BUILTIN_CTOR_KINDS`.
+        let tuple_extras = crate::types::ty::tuple_ctor_kinds().collect::<Vec<_>>();
+        for (name, arity) in BUILTIN_CTOR_KINDS
+            .iter()
+            .map(|(n, a)| ((*n).to_string(), *a))
+            .chain(tuple_extras)
+        {
+            let name = &name;
+            let arity = &arity;
+            let kind = match data_types.get(name.as_str()) {
                 Some(data @ DataInfo::Data(_)) => NameKind::Record {
                     data: data.clone(),
                     arity: *arity,

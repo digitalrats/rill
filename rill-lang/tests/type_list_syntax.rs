@@ -1,5 +1,5 @@
 //! Haskell 2010 §3.7 built-in type syntax: `[t]` for `List t`, `(t1, t2)` for
-//! `Pair t1 t2`, and `[]` for the bare list type constructor.
+//! `Tuple2 t1 t2`, and `[]` for the bare list type constructor.
 //!
 //! The syntax is DESUGARED at parse time into the nominal application the rest
 //! of the compiler already understands — `[t]` → `TApp("List", [t])`, `[]` →
@@ -85,7 +85,7 @@ fn tuple_syntax_still_desugars_to_pair() {
     // pinned here so both sugar forms are proved against the same target.
     assert_eq!(
         sig_of("f :: (Int, Double) -> Int; f x = 1; main = 1.0;", "f"),
-        sig_of("f :: Pair Int Double -> Int; f x = 1; main = 1.0;", "f")
+        sig_of("f :: Tuple2 Int Double -> Int; f x = 1; main = 1.0;", "f")
     );
 }
 
@@ -104,7 +104,7 @@ fn nested_forms_fall_out_of_one_rule() {
     assert_eq!(
         sig_of("f :: (Int, [Double]) -> Int; f x = 1; main = 1.0;", "f"),
         sig_of(
-            "f :: Pair Int (List Double) -> Int; f x = 1; main = 1.0;",
+            "f :: Tuple2 Int (List Double) -> Int; f x = 1; main = 1.0;",
             "f"
         )
     );
@@ -293,15 +293,15 @@ fn renderer_prints_the_source_spelling() {
 
 #[test]
 fn renderer_keeps_the_nominal_spelling_for_a_partial_application() {
-    // `Pair Int` / `List` are not fully applied, so they have no sugar
+    // `Tuple2 Int` / `List` are not fully applied, so they have no sugar
     // spelling; the nominal name is the only form that names them (and it is
     // what a kind diagnostic must quote).
-    let src = "f a b :: Pair Int -> List -> Int = 1;\nmain = 1.0;";
+    let src = "f a b :: Tuple2 Int -> List -> Int = 1;\nmain = 1.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
     let out = render(&prog).unwrap();
     assert!(
-        out.contains("(Pair Int -> List -> Int)"),
+        out.contains("(Tuple2 Int -> List -> Int)"),
         "a partial application keeps its nominal spelling: {out}"
     );
 }
@@ -329,7 +329,7 @@ fn diagnostics_quote_the_source_spelling() {
         Err(msg) => msg,
     };
     assert!(
-        msg.contains("(Int, Double)") && !msg.contains("Pair Int Double"),
+        msg.contains("(Int, Double)") && !msg.contains("Tuple2 Int Double"),
         "the diagnostic must spell the tuple type `(Int, Double)`: {msg}"
     );
 }
@@ -476,7 +476,7 @@ fn nominal_spellings_behave_exactly_as_before() {
     // `instance Monoid List` still kind-checks.
     for src in [
         "f :: List Int -> Int; f x = 1; main = 1.0;",
-        "f :: Pair Int Double -> Int; f x = 1; main = 1.0;",
+        "f :: Tuple2 Int Double -> Int; f x = 1; main = 1.0;",
         "f :: Maybe (List Int) -> Int; f x = 1; main = 1.0;",
     ] {
         assert!(
@@ -487,7 +487,7 @@ fn nominal_spellings_behave_exactly_as_before() {
     }
     for src in [
         "f :: List -> Int; f x = 1; main = 1.0;",
-        "f :: Pair Int -> Int; f x = 1; main = 1.0;",
+        "f :: Tuple2 Int -> Int; f x = 1; main = 1.0;",
     ] {
         match try_compile(src) {
             Ok(()) => panic!("a partially applied constructor is still a kind error: {src}"),

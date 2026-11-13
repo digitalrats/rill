@@ -781,19 +781,19 @@ fn seat_builds_one_dictionary_per_descriptor_in_order() {
 #[test]
 fn a_dictionary_and_its_instance_agree_on_the_type() {
     // `ty_key` is the instance registry's own identity, so a dictionary can
-    // never describe a type its instance does not. `Pair Int Int` is the sharp
-    // case: the full applied spelling, not the bare `Pair` head.
+    // never describe a type its instance does not. `Tuple2 Int Int` is the sharp
+    // case: the full applied spelling, not the bare `Tuple2` head.
     let decls = r#"
 typeclass Size a where { size: a -> Int; }
 instance Size Int where { size x = 1; }
-instance Size (Pair Int Int) where { size p = 2; }
-on_pair p :: Pair Int Int -> Int = size p;
+instance Size (Tuple2 Int Int) where { size p = 2; }
+on_pair p :: Tuple2 Int Int -> Int = size p;
 on_int x :: Int -> Int = size x;
 "#;
-    let src = format!("{decls}\nmain = on_pair (Pair {{ first: 1, second: 2 }}) + on_int 5;");
+    let src = format!("{decls}\nmain = on_pair ((1, 2)) + on_int 5;");
     let ir = ir_of(&src);
     assert!(
-        has(&ir, "Size", "Pair Int Int"),
+        has(&ir, "Size", "Tuple2 Int Int"),
         "a concrete instance head keys by its FULL applied type, table = {:?}",
         table(&ir)
     );
@@ -802,7 +802,7 @@ on_int x :: Int -> Int = size x;
         "`Size Int` must be present, table = {:?}",
         table(&ir)
     );
-    // Exactly those two: the bare `Pair` head must not appear as a third.
+    // Exactly those two: the bare `Tuple2` head must not appear as a third.
     let size_keys: Vec<String> = ir
         .dicts
         .iter()
@@ -814,8 +814,7 @@ on_int x :: Int -> Int = size x;
         2,
         "one dictionary per distinct instance key, not per spelling; got {size_keys:?}"
     );
-    let world = eval(decls, "on_pair (Pair { first: 1, second: 2 }) + on_int 5")
-        .expect("the program must run");
+    let world = eval(decls, "on_pair ((1, 2)) + on_int 5").expect("the program must run");
     assert_eq!(world.dict_consistency(), Vec::<String>::new());
     assert_eq!(
         out_value(&world),

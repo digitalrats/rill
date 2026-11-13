@@ -61,11 +61,11 @@ fn fault(src: &str) -> String {
     }
 }
 
-/// The two field VALUES of a `Pair` record output, resolved through the arena.
+/// The two field VALUES of a `Tuple2` record output, resolved through the arena.
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
         Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
-        other => panic!("expected a Pair record, got {other:?}"),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
     };
     (
         prog.arena().get(fields[0]).expect("first resolves").clone(),
@@ -87,7 +87,7 @@ fn array_parts(v: &Value) -> (ArenaRef, Vec<ArenaRef>) {
 /// A three-element mutable array expression inside a region body: bounds
 /// `0..=2`, flat size 3, all elements initialized to `init`.
 fn new_array_0_to_2(init: &str) -> String {
-    format!("newArrayFlat (Pair {{ first: 0, second: 2 }}) 3 {init}")
+    format!("newArrayFlat ((0, 2)) 3 {init}")
 }
 
 #[test]
@@ -99,10 +99,10 @@ fn starray_read_write_modify_inside_a_region() {
     // stay a lazy thunk in the value track.
     let new = new_array_0_to_2("0.0");
     let src = format!(
-        "{{-# MODE complete #-}}\nmain = Pair {{ \
-           first: runST (do {{ a <- {new}; writeArrayFlat a 1 42.0; readArrayFlat a 1 }}), \
-           second: runST (do {{ a <- {new}; modifyArrayFlat a 2 (\\x -> x + 1.0); readArrayFlat a 2 }}) \
-         }};"
+        "{{-# MODE complete #-}}\nmain = ( \
+           runST (do {{ a <- {new}; writeArrayFlat a 1 42.0; readArrayFlat a 1 }}), \
+           runST (do {{ a <- {new}; modifyArrayFlat a 2 (\\x -> x + 1.0); readArrayFlat a 2 }}) \
+         );"
     );
     let (prog, v) = run(&src);
     let (written, modified) = pair_values(&prog, &v);
@@ -127,11 +127,8 @@ fn starray_bounds_and_elems_read_the_whole_cell() {
            writeArrayFlat a 1 9.0; \
            b <- getBounds a; \
            es <- getElems a; \
-           return (Pair {{ \
-             first: Pair {{ first: b.first, second: b.second }}, \
-             second: Pair {{ first: length es, \
-                            second: arrayIndexFlat (arrayFromList (Pair {{ first: 0, second: 2 }}) es) 1 }} \
-           }}) \
+           return ((fst b, snd b), \
+             (length es, arrayIndexFlat (arrayFromList ((0, 2)) es) 1)) \
          }});",
         new_array_0_to_2("7.0")
     );
@@ -190,7 +187,7 @@ fn frozen_array_is_usable_after_the_region_closes() {
     // `arrayIndexFlat`) exactly like an `arrayFromList` array — proof that the
     // freeze produced a first-class value, not a dangling handle.
     let src = format!(
-        "{{-# MODE complete #-}}\nmain = (\\arr -> Pair {{ first: length arr, second: arrayIndexFlat arr 2 }}) (runSTArray (do {{ \
+        "{{-# MODE complete #-}}\nmain = (\\arr -> (length arr, arrayIndexFlat arr 2)) (runSTArray (do {{ \
            a <- {}; \
            writeArrayFlat a 2 30.0; \
            return a \
@@ -318,7 +315,7 @@ fn starray_negative_flat_size_is_a_clean_fault() {
     // instead of an allocation attempt. The region binds the handle (so the
     // result is a plain element, not an array escaping its region) and the
     // allocation is what faults.
-    let src = "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat (Pair { first: 0, second: 0 }) -1 1.0; readArrayFlat a 0 });";
+    let src = "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat ((0, 0)) -1 1.0; readArrayFlat a 0 });";
     let msg = fault(src);
     assert!(
         msg.contains("newArrayFlat") && msg.contains("negative"),
@@ -333,7 +330,7 @@ fn starray_size_beyond_the_arena_capacity_is_a_clean_fault() {
     // clean fault instead of a long futile allocation loop (or an OOM-ish
     // failure part-way through).
     let src = "{-# MODE complete #-}\nmain = runST (do { \
-               a <- newArrayFlat (Pair { first: 0, second: 999999 }) 1000000 1.0; \
+               a <- newArrayFlat ((0, 999999)) 1000000 1.0; \
                readArrayFlat a 0 \
              });";
     let msg = fault(src);
@@ -352,9 +349,9 @@ fn wrong_kind_handles_are_rejected_at_compile_time() {
     // the type-level separation that makes them unreachable.
     for src in [
         // `getBounds` on an `STRef`.
-        "{-# MODE complete #-}\nmain = runST (do { r <- newSTRef 0.0; b <- getBounds r; b.first });",
+        "{-# MODE complete #-}\nmain = runST (do { r <- newSTRef 0.0; b <- getBounds r; fst b });",
         // `readSTRef` on an `STArray`.
-        "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 0.0; x <- readSTRef a; x });",
+        "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat ((0, 2)) 3 0.0; x <- readSTRef a; x });",
     ] {
         let err = match compile_eval::<f32, 256>(src, "main", Mode::Strict) {
             Ok(_) => panic!("a mis-kinded handle must be a compile error: {src}"),
@@ -376,8 +373,8 @@ fn a_fractional_flat_offset_is_rejected_at_compile_time() {
     // truncated; the language already refuses it statically, so the interpreter
     // check is defensive (unit-tested in `forced_i64_accepts_int_and_integral_float_only`).
     for src in [
-        "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 0.0; readArrayFlat a 1.5 });",
-        "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat (Pair { first: 0, second: 2 }) 3.0 0.0; readArrayFlat a 0 });",
+        "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat ((0, 2)) 3 0.0; readArrayFlat a 1.5 });",
+        "{-# MODE complete #-}\nmain = runST (do { a <- newArrayFlat ((0, 2)) 3.0 0.0; readArrayFlat a 0 });",
     ] {
         let err = match compile_eval::<f32, 256>(src, "main", Mode::Strict) {
             Ok(_) => panic!("a Double flat size/offset must be a compile error: {src}"),

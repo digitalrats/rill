@@ -14,11 +14,11 @@
 //! The probe class `ProbeIx` is a purpose-built stand-in that stays OUT of the
 //! prelude's way: the real `Ix` class (with `range`/`index`/`inRange`/
 //! `rangeSize`) now ships in `CATEGORY_PRELUDE` with its `Int` and
-//! `Pair Int Int` instances, so a probe class of that name (or a probe method
+//! `Tuple2 Int Int` instances, so a probe class of that name (or a probe method
 //! named `rangeSize`) would collide with real machinery — and a method name
 //! declared by two classes is deliberately ambiguous. Its method takes a
-//! `Pair`-shaped index, so the class variable is only recoverable by unifying
-//! the method's parameter pattern (`Pair i i`) against the concrete index
+//! `Tuple2`-shaped index, so the class variable is only recoverable by unifying
+//! the method's parameter pattern (`Tuple2 i i`) against the concrete index
 //! type.
 pub mod common;
 
@@ -29,18 +29,18 @@ use rill_lang::mode::Mode;
 use rill_lang::types::infer::infer_module;
 use rill_lang::types::ty::TypeEnv;
 
-/// Probe index class: `Int` (1-D) and `Pair Int Int` (2-D) instances. Each
+/// Probe index class: `Int` (1-D) and `Tuple2 Int Int` (2-D) instances. Each
 /// instance's `probeSize` returns a distinct marker so the test can tell which
 /// one a call site specialized to.
 const PROBE_IX: &str = r#"
-    typeclass ProbeIx i where { probeSize: Pair i i -> Double; }
+    typeclass ProbeIx i where { probeSize: Tuple2 i i -> Double; }
     instance ProbeIx Int where { probeSize b = 1.0; }
-    instance ProbeIx (Pair Int Int) where { probeSize b = 2.0; }
+    instance ProbeIx (Tuple2 Int Int) where { probeSize b = 2.0; }
 "#;
 
 /// A constrained definition whose body calls the `ProbeIx` method: it can only be
 /// typed AFTER a call site solves `i`.
-const PROBE_DEF: &str = "mk p v :: ProbeIx i => Pair i i -> Double -> Double = probeSize p;\n";
+const PROBE_DEF: &str = "mk p v :: ProbeIx i => Tuple2 i i -> Double -> Double = probeSize p;\n";
 
 /// Infer `src` and return its type environment.
 fn env_of(src: &str) -> TypeEnv {
@@ -76,7 +76,7 @@ fn constrained_def_registers_without_eager_body_inference() {
     // class variable: eagerly typing it would bind `p` to `Double` and fail
     // (`no instance of ProbeIx for Double`). A successful load therefore proves the
     // body was DEFERRED, not inferred.
-    let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Pair Int Int) 0.0;");
+    let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Tuple2 Int Int) 0.0;");
     let env = env_of(&src);
     let from = env
         .module_named("Test")
@@ -127,20 +127,20 @@ fn call_site_specializes_the_body_to_the_index_instance() {
     // The index type is written out because the literals alone are
     // `Num`-polymorphic: `i` would stay unsolved (GHC reports the same
     // ambiguity), so the annotation is what makes the choice a compile-time one.
-    let one_d = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Pair Int Int) 0.0;");
+    let one_d = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Tuple2 Int Int) 0.0;");
     assert_eq!(
         run(&one_d),
         1.0,
-        "`Pair Int Int` must solve `i := Int` and take the `ProbeIx Int` body"
+        "`Tuple2 Int Int` must solve `i := Int` and take the `ProbeIx Int` body"
     );
 
     let two_d = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (((0,0),(2,2)) :: Pair (Pair Int Int) (Pair Int Int)) 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (((0,0),(2,2)) :: Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)) 0.0;"
     );
     assert_eq!(
         run(&two_d),
         2.0,
-        "a nested `Pair` index must solve `i := Pair Int Int` and take its body"
+        "a nested `Tuple2` index must solve `i := Tuple2 Int Int` and take its body"
     );
 }
 
@@ -151,8 +151,8 @@ fn every_call_site_specializes_independently() {
     // Two call sites, two index types, one definition. Both index types are
     // annotated: the literal pair alone leaves `i` open at each site.
     let src = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Pair Int Int) 0.0 \
-         + mk (((0,0),(2,2)) :: Pair (Pair Int Int) (Pair Int Int)) 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((0,9) :: Tuple2 Int Int) 0.0 \
+         + mk (((0,0),(2,2)) :: Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)) 0.0;"
     );
     assert_eq!(run(&src), 3.0);
 }
@@ -164,7 +164,7 @@ fn non_instanced_index_type_is_a_compile_error() {
     // (never fall back to a runtime dictionary).
     // Annotated, so the failure is the MISSING INSTANCE and not an unsolved
     // class variable — exactly the error GHC reports for this source.
-    let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((true,false) :: Pair Bool Bool) 0.0;");
+    let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk ((true,false) :: Tuple2 Bool Bool) 0.0;");
     let err = match compile_eval::<f32, 256>(&src, "main", Mode::Strict) {
         Ok(_) => panic!("`ProbeIx Bool` has no instance, so the program must not compile"),
         Err(e) => e,
@@ -201,11 +201,12 @@ fn partial_application_specializes_and_applies_later() {
     //
     // Partial application is bound at top level: a `let`-bound function value
     // is not yet supported by the v1 lowering (same for plain definitions).
-    let src = format!("{PROBE_IX}\n{PROBE_DEF}\np1 = mk ((0,9) :: Pair Int Int);\nmain = p1 0.0;");
+    let src =
+        format!("{PROBE_IX}\n{PROBE_DEF}\np1 = mk ((0,9) :: Tuple2 Int Int);\nmain = p1 0.0;");
     assert_eq!(run(&src), 1.0);
 
     let src_2d = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\np1 = mk (((0,0),(2,2)) :: Pair (Pair Int Int) (Pair Int Int));\nmain = p1 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\np1 = mk (((0,0),(2,2)) :: Tuple2 (Tuple2 Int Int) (Tuple2 Int Int));\nmain = p1 0.0;"
     );
     assert_eq!(run(&src_2d), 2.0);
 }
@@ -215,7 +216,7 @@ fn where_block_of_a_constrained_def_is_in_scope() {
     // A `where`-binding of the definition is visible in the (deferred) body and
     // is inlined at its use site — the same scoping plain definitions have.
     let src = format!(
-        "{PROBE_IX}\nmk p v :: ProbeIx i => Pair i i -> Double -> Double = probeSize p + off where {{ off = 0.5; }};\nmain = mk ((0,9) :: Pair Int Int) 0.0;"
+        "{PROBE_IX}\nmk p v :: ProbeIx i => Tuple2 i i -> Double -> Double = probeSize p + off where {{ off = 0.5; }};\nmain = mk ((0,9) :: Tuple2 Int Int) 0.0;"
     );
     assert_eq!(run(&src), 1.5);
 }
@@ -233,12 +234,12 @@ fn constrained_def_can_call_another_constrained_def() {
     // The `listArray` → index-helper chain shape: an outer constrained
     // definition delegates to an inner one. Each call site specializes BOTH,
     // and the class variable solved by the outermost argument flows through the
-    // inner call (its argument is the outer definition's `Pair i i` parameter).
+    // inner call (its argument is the outer definition's `Tuple2 i i` parameter).
     let src = format!(
         "{PROBE_IX}\n\
-         inner p :: ProbeIx i => Pair i i -> Double = probeSize p;\n\
-         outer q :: ProbeIx i => Pair i i -> Double = inner q;\n\
-         main = outer ((0,9) :: Pair Int Int) + outer (((0,0),(2,2)) :: Pair (Pair Int Int) (Pair Int Int));"
+         inner p :: ProbeIx i => Tuple2 i i -> Double = probeSize p;\n\
+         outer q :: ProbeIx i => Tuple2 i i -> Double = inner q;\n\
+         main = outer ((0,9) :: Tuple2 Int Int) + outer (((0,0),(2,2)) :: Tuple2 (Tuple2 Int Int) (Tuple2 Int Int));"
     );
     assert_eq!(run(&src), 3.0);
 }
@@ -289,7 +290,7 @@ fn specialized_body_result_must_match_the_signature() {
     // site exists. This is stronger than the old per-specialization check in
     // lowering: the mismatch is now a plain inference error naming both types.
     let src = format!(
-        "{PROBE_IX}\nmk p :: ProbeIx i => Pair i i -> Double = \"nope\";\nmain = mk (0,9);"
+        "{PROBE_IX}\nmk p :: ProbeIx i => Tuple2 i i -> Double = \"nope\";\nmain = mk (0,9);"
     );
     let msg = compile_err(&src);
     assert!(
@@ -305,7 +306,7 @@ fn recursive_constrained_def_is_a_compile_error() {
     // so it is diagnosed. Direct self-recursion is caught by the general
     // fragment-recursion check, which runs before lowering.
     let src =
-        format!("{PROBE_IX}\nmk p :: ProbeIx i => Pair i i -> Double = mk p;\nmain = mk (0,9);");
+        format!("{PROBE_IX}\nmk p :: ProbeIx i => Tuple2 i i -> Double = mk p;\nmain = mk (0,9);");
     let msg = compile_err(&src);
     assert!(
         msg.contains("recursive function call: `mk` calls itself"),
@@ -324,7 +325,7 @@ fn self_recursion_through_a_where_binding_is_a_compile_error() {
     // reports it directly instead of leaving it to lowering's specialization
     // guard. Either way the program must not compile.
     let src = format!(
-        "{PROBE_IX}\nmk p :: ProbeIx i => Pair i i -> Double = g p where {{ g x = mk x; }};\nmain = mk ((0,9) :: Pair Int Int);"
+        "{PROBE_IX}\nmk p :: ProbeIx i => Tuple2 i i -> Double = g p where {{ g x = mk x; }};\nmain = mk ((0,9) :: Tuple2 Int Int);"
     );
     let msg = compile_err(&src);
     assert!(

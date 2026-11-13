@@ -54,17 +54,17 @@ fn fault(src: &str) -> String {
     }
 }
 
-/// The two field refs of a `Pair` record output.
+/// The two field refs of a `Tuple2` record output.
 fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
     match v {
         Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => {
             (fields[0], fields[1])
         }
-        other => panic!("expected a Pair record, got {other:?}"),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
     }
 }
 
-/// The two field VALUES of a `Pair` record output, resolved through the arena.
+/// The two field VALUES of a `Tuple2` record output, resolved through the arena.
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let (a, b) = pair_refs(v);
     (
@@ -90,7 +90,7 @@ fn list_floats_at(prog: &WorldState<f32, 256>, start: rill_lang::arena::ArenaRef
 
 /// A one-dimensional array expression with bounds `0..=2` and elements
 /// `[10.0, 20.0, 30.0]`.
-const ARR_0_TO_2: &str = "(arrayFromList (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0])";
+const ARR_0_TO_2: &str = "(arrayFromList ((0, 2)) [10.0, 20.0, 30.0])";
 
 /// Run a buffer-bridge program against the foreign generator registry (the
 /// `square` generator is an FFI builtin) and return its live block.
@@ -127,10 +127,8 @@ fn buffer_fault(src: &str) -> String {
 #[test]
 fn array_from_list_bounds_and_elems_read_back() {
     // Build an array and read both halves back through the primitives: the
-    // bounds are the stored `Pair i i` value, the elems the flat `List e`.
-    let src = format!(
-        "main = (\\arr -> Pair {{ first: arrayBounds arr, second: arrayElems arr }}) {ARR_0_TO_2};"
-    );
+    // bounds are the stored `Tuple2 i i` value, the elems the flat `List e`.
+    let src = format!("main = (\\arr -> (arrayBounds arr, arrayElems arr)) {ARR_0_TO_2};");
     let prog = run(&src);
 
     let out = output(&prog);
@@ -177,7 +175,7 @@ fn array_seed_fills_every_position_with_the_same_value() {
     // `arraySeed bounds init` is the M8 construction helper behind
     // `accumArray`: every position receives the seed. Reading the flat elems
     // back shows N copies of the seed.
-    let src = "main = arrayElems (arraySeed (Pair { first: 0, second: 2 }) 7.0);";
+    let src = "main = arrayElems (arraySeed ((0, 2)) 7.0);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -188,7 +186,7 @@ fn array_seed_fills_every_position_with_the_same_value() {
 #[test]
 fn array_seed_on_a_matrix_shape_seeds_every_cell() {
     // 2-D bounds `((0,0),(1,1))` — a 2x2 grid, row-major: four cells.
-    let src = "main = arrayElems (arraySeed (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 1 } }) 2.5);";
+    let src = "main = arrayElems (arraySeed (((0, 0), (1, 1))) 2.5);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -199,13 +197,13 @@ fn array_seed_on_a_matrix_shape_seeds_every_cell() {
 #[test]
 fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
     // `lo > hi` is a VALID EMPTY array (Q3): zero elements, no fault.
-    let src = "main = arrayElems (arraySeed (Pair { first: 0, second: -1 }) 1.0);";
+    let src = "main = arrayElems (arraySeed ((0, -1)) 1.0);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
         vec![]
     );
-    let src = "main = arrayBounds (arraySeed (Pair { first: 0, second: -1 }) 1.0);";
+    let src = "main = arrayBounds (arraySeed ((0, -1)) 1.0);";
     let prog = run(src);
     let (lo, hi) = pair_values(&prog, &output(&prog));
     assert_eq!(integral(&prog, &lo), 0);
@@ -215,7 +213,7 @@ fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
 #[test]
 fn array_seed_rejects_an_unsupported_index_type() {
     // Double bounds are not a prelude index shape: a clean fault (Q1).
-    let src = "main = arraySeed (Pair { first: 0.5, second: 2.0 }) 1.0;";
+    let src = "main = arraySeed ((0.5, 2.0)) 1.0;";
     let msg = fault(src);
     assert!(
         msg.contains("arraySeed") && msg.contains("unsupported index type"),
@@ -228,7 +226,7 @@ fn array_from_assocs_unlisted_positions_are_faulting_holes() {
     // M8: unlisted positions of an `arrayFromAssocs` array are ONE shared lazy
     // hole. A fold forces every element, so hitting an unlisted position
     // latches the clean "undefined array element" fault (GHC's `undefined`).
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs (Pair { first: 0, second: 3 }) [Pair { first: 0, second: 1.5 }, Pair { first: 2, second: 3.5 }]));";
+    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs ((0, 3)) [(0, 1.5), (2, 3.5)]));";
     let msg = fault(src);
     assert!(
         msg.contains("array: undefined array element"),
@@ -241,7 +239,7 @@ fn array_from_assocs_length_does_not_force_holes() {
     // `length`/`arrayElems` read the element list WITHOUT forcing elements, so
     // an array full of holes still reports its flat size (the hole mechanism
     // only bites when a value is demanded).
-    let src = "main = length (arrayElems (arrayFromAssocs (Pair { first: 0, second: 3 }) [Pair { first: 0, second: 1.5 }, Pair { first: 2, second: 3.5 }]));";
+    let src = "main = length (arrayElems (arrayFromAssocs ((0, 3)) [(0, 1.5), (2, 3.5)]));";
     assert_eq!(run_value_output(src), Value::Int(4));
 }
 
@@ -249,7 +247,7 @@ fn array_from_assocs_length_does_not_force_holes() {
 fn array_from_assocs_last_association_for_a_cell_wins() {
     // The assocs are overlaid in order; a repeated index leaves the LAST value
     // (like `arrayUpdate`'s duplicate-offset rule, but index-typed).
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs (Pair { first: 0, second: 1 }) [Pair { first: 0, second: 1.0 }, Pair { first: 0, second: 7.0 }, Pair { first: 1, second: 5.0 }]));";
+    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs ((0, 1)) [(0, 1.0), (0, 7.0), (1, 5.0)]));";
     let prog = run(src);
     assert_eq!(run_value_output(src), Value::Double(12.0));
     let _ = prog;
@@ -260,7 +258,7 @@ fn array_from_assocs_resolves_2d_cells_against_the_stored_bounds() {
     // Bounds `((1,2),(2,3))`: a 2x2 grid (rows 1-2, cols 2-3), row-major.
     // Cells resolve to offsets (1,2)->0, (1,3)->1, (2,2)->2, (2,3)->3; the
     // fold of all four listed values is 5.0+11.0+13.0+9.0 = 38.0.
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs (Pair { first: Pair { first: 1, second: 2 }, second: Pair { first: 2, second: 3 } }) [Pair { first: Pair { first: 1, second: 2 }, second: 5.0 }, Pair { first: Pair { first: 1, second: 3 }, second: 11.0 }, Pair { first: Pair { first: 2, second: 2 }, second: 13.0 }, Pair { first: Pair { first: 2, second: 3 }, second: 9.0 }]));";
+    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs (((1, 2), (2, 3))) [((1, 2), 5.0), ((1, 3), 11.0), ((2, 2), 13.0), ((2, 3), 9.0)]));";
     assert_eq!(run_value_output(src), Value::Double(38.0));
 }
 
@@ -269,7 +267,7 @@ fn array_from_assocs_rejects_an_out_of_rectangle_cell() {
     // Bounds `((0,0),(2,1))` (3x2): cell (0,2) has a FLAT offset (2) inside the
     // 6-slot buffer, but column 2 exceeds the bounded rectangle — the
     // rectangle check fires before any flat-offset arithmetic (Q3).
-    let src = "main = arrayElems (arrayFromAssocs (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 2, second: 1 } }) [Pair { first: Pair { first: 0, second: 2 }, second: 1.0 }]);";
+    let src = "main = arrayElems (arrayFromAssocs (((0, 0), (2, 1))) [((0, 2), 1.0)]);";
     let msg = fault(src);
     assert!(
         msg.contains("arrayFromAssocs") && msg.contains("out of range"),
@@ -282,7 +280,7 @@ fn array_from_assocs_rejects_an_unsupported_index_type() {
     // Double bounds are not a prelude index shape: a clean fault (Q1). The
     // assoc list carries the same Double index so the program type-checks and
     // the FAULT is a runtime one, not a compile-time type error.
-    let src = "main = arrayFromAssocs (Pair { first: 0.5, second: 2.0 }) [Pair { first: 0.5, second: 1.0 }];";
+    let src = "main = arrayFromAssocs ((0.5, 2.0)) [(0.5, 1.0)];";
     let msg = fault(src);
     assert!(
         msg.contains("arrayFromAssocs") && msg.contains("unsupported index type"),
@@ -294,9 +292,10 @@ fn array_from_assocs_rejects_an_unsupported_index_type() {
 fn array_from_assocs_on_inverted_bounds_is_a_valid_empty_array() {
     // (0,-1) is the canonical empty range: zero elements, no fault. The empty
     // assocs list is built by mapping over an inverted `range` — a typed empty
-    // `List (Pair Int Double)` (the bare `[]` literal defaults to `List Double`
-    // and cannot unify with `List (Pair Int e)`).
-    let src = "main = arrayElems (arrayFromAssocs (Pair { first: 0, second: -1 }) (map (\\i -> Pair { first: i, second: 0.0 }) (range (Pair { first: 1, second: 0 }))));";
+    // `List (Tuple2 Int Double)` (the bare `[]` literal defaults to `List Double`
+    // and cannot unify with `List (Tuple2 Int e)`).
+    let src =
+        "main = arrayElems (arrayFromAssocs ((0, -1)) (map (\\i -> (i, 0.0)) (range ((1, 0)))));";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -309,7 +308,7 @@ fn array_from_assocs_wide_range_with_few_assocs_builds_cheaply() {
     // One shared hole claimed by thousands of slots: no per-slot arena
     // allocation, so a wide unlisted range builds without exhaustion and the
     // listed cells are still addressable by flat footprint.
-    let src = "main = length (arrayElems (arrayFromAssocs (Pair { first: 0, second: 999 }) [Pair { first: 999, second: 3.5 }]));";
+    let src = "main = length (arrayElems (arrayFromAssocs ((0, 999)) [(999, 3.5)]));";
     assert_eq!(run_value_output(src), Value::Int(1000));
 }
 
@@ -318,7 +317,7 @@ fn array_update_returns_a_new_array_and_leaves_the_original_unchanged() {
     // The updated array is observed FIRST, the original SECOND: an in-place
     // update would leak the new element into the original's read.
     let src = format!(
-        "main = (\\arr -> Pair {{ first: arrayElems (arrayUpdate arr [Pair {{ first: 1, second: 99.0 }}]), second: arrayElems arr }}) {ARR_0_TO_2};"
+        "main = (\\arr -> (arrayElems (arrayUpdate arr [(1, 99.0)]), arrayElems arr)) {ARR_0_TO_2};"
     );
     let prog = run(&src);
 
@@ -339,7 +338,7 @@ fn array_update_returns_a_new_array_and_leaves_the_original_unchanged() {
 #[test]
 fn array_accum_returns_a_new_array_and_leaves_the_original_unchanged() {
     let src = format!(
-        "main = (\\arr -> Pair {{ first: arrayElems (arrayAccum arr (\\a -> \\b -> a + b) [Pair {{ first: 1, second: 5.0 }}]), second: arrayElems arr }}) {ARR_0_TO_2};"
+        "main = (\\arr -> (arrayElems (arrayAccum arr (\\a -> \\b -> a + b) [(1, 5.0)]), arrayElems arr)) {ARR_0_TO_2};"
     );
     let prog = run(&src);
 
@@ -359,9 +358,7 @@ fn array_accum_returns_a_new_array_and_leaves_the_original_unchanged() {
 
 #[test]
 fn array_update_out_of_range_is_a_clean_fault() {
-    let src = format!(
-        "main = arrayElems (arrayUpdate {ARR_0_TO_2} [Pair {{ first: 7, second: 99.0 }}]);"
-    );
+    let src = format!("main = arrayElems (arrayUpdate {ARR_0_TO_2} [(7, 99.0)]);");
     let msg = fault(&src);
     assert!(
         msg.contains("arrayUpdate") && msg.contains("out of range"),
@@ -371,9 +368,8 @@ fn array_update_out_of_range_is_a_clean_fault() {
 
 #[test]
 fn array_accum_out_of_range_is_a_clean_fault() {
-    let src = format!(
-        "main = arrayElems (arrayAccum {ARR_0_TO_2} (\\a -> \\b -> a + b) [Pair {{ first: 5, second: 1.0 }}]);"
-    );
+    let src =
+        format!("main = arrayElems (arrayAccum {ARR_0_TO_2} (\\a -> \\b -> a + b) [(5, 1.0)]);");
     let msg = fault(&src);
     assert!(
         msg.contains("arrayAccum") && msg.contains("out of range"),
@@ -384,9 +380,7 @@ fn array_accum_out_of_range_is_a_clean_fault() {
 #[test]
 fn array_update_keeps_the_last_association_for_a_duplicate_offset() {
     // Two associations target the same flat offset: the last one wins.
-    let src = format!(
-        "main = arrayElems (arrayUpdate {ARR_0_TO_2} [Pair {{ first: 1, second: 99.0 }}, Pair {{ first: 1, second: 77.0 }}]);"
-    );
+    let src = format!("main = arrayElems (arrayUpdate {ARR_0_TO_2} [(1, 99.0), (1, 77.0)]);");
     let prog = run(&src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -401,7 +395,7 @@ fn array_update_resolves_associations_against_non_unit_lower_bounds() {
     // the interpreter against the shape — index 3 in `(2,4)` is offset 1, so
     // the second element (20.0) is replaced, not the fourth.
     let src =
-        "main = arrayElems (arrayUpdate (arrayFromList (Pair { first: 2, second: 4 }) [10.0, 20.0, 30.0]) [Pair { first: 3, second: 99.0 }]);";
+        "main = arrayElems (arrayUpdate (arrayFromList ((2, 4)) [10.0, 20.0, 30.0]) [(3, 99.0)]);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -415,7 +409,7 @@ fn array_update_rejects_an_out_of_rectangle_cell_even_with_an_in_range_flat() {
     // Bounds ((0,0),(2,1)) — a 3x2 grid, 6 elements. The cell (0,2) has flat
     // offset 2, which is INSIDE the 6-element storage, but column 2 is outside
     // the rectangle: the bounds-shape check fires first (Q3).
-    let src = "main = arrayElems (arrayUpdate (arrayFromList (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 2, second: 1 } }) [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) [Pair { first: Pair { first: 0, second: 2 }, second: 99.0 }]);";
+    let src = "main = arrayElems (arrayUpdate (arrayFromList (((0, 0), (2, 1))) [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) [((0, 2), 99.0)]);";
     let msg = fault(src);
     assert!(
         msg.contains("arrayUpdate") && msg.contains("out of range"),
@@ -431,8 +425,8 @@ fn array_from_list_accepts_a_cons_built_list() {
     // reported a fault; that was honest but still a divergence, so it is now
     // implemented.
     let src = "{-# MODE complete #-}\n\
-               main = Pair { first: length (arrayFromList (Pair { first: 0, second: 2 }) (1.0 : 2.0 : [])), \
-                             second: arrayIndexFlat (arrayFromList (Pair { first: 0, second: 1 }) (1.0 : 2.0 : [])) 1 };";
+               main = Tuple2 { first: length (arrayFromList ((0, 2)) (1.0 : 2.0 : [])), \
+                             second: arrayIndexFlat (arrayFromList ((0, 1)) (1.0 : 2.0 : [])) 1 };";
     let (len, second) = pair_values(&run(src), &output(&run(src)));
     assert_eq!(len, Value::Int(2), "the cons chain contributes 2 elements");
     assert_eq!(second, Value::Double(2.0), "element 1 is 2.0");
@@ -443,9 +437,8 @@ fn empty_array_has_the_empty_range_bounds_and_no_elements() {
     // The empty-array shape is `(lo, hi) = (0, -1)` — the conventional empty
     // range — with zero elements. Reading and indexing it are both defined
     // (indexing latches the clean fault).
-    let empty = "(arrayFromList (Pair { first: 0, second: -1 }) [])";
-    let src =
-        format!("main = (\\arr -> Pair {{ first: arrayBounds arr, second: length arr }}) {empty};");
+    let empty = "(arrayFromList ((0, -1)) [])";
+    let src = format!("main = (\\arr -> (arrayBounds arr, length arr)) {empty};");
     let prog = run(&src);
     let (bounds, len) = pair_values(&prog, &output(&prog));
     let (lo, hi) = pair_values(&prog, &bounds);
@@ -470,9 +463,7 @@ fn empty_array_has_the_empty_range_bounds_and_no_elements() {
 fn buffer_from_array_zero_pads_a_short_array() {
     // A three-element array bridged into a buffer fills the FIRST three samples
     // of the live block and zeroes the rest, so the output is deterministic.
-    let got = run_buffer(
-        "main = bufferFromArray (arrayFromList (Pair { first: 0, second: 2 }) [1.5, 2.5, 3.5]);",
-    );
+    let got = run_buffer("main = bufferFromArray (arrayFromList ((0, 2)) [1.5, 2.5, 3.5]);");
     assert_eq!(&got[..3], &[1.5, 2.5, 3.5], "the array fills the head");
     assert!(
         got[3..].iter().all(|s| *s == 0.0),
@@ -487,7 +478,7 @@ fn buffer_from_array_rejects_an_array_longer_than_the_buffer() {
     // a silent truncation.
     let elems: Vec<String> = (0..300).map(|i| format!("{i}.0")).collect();
     let src = format!(
-        "main = bufferFromArray (arrayFromList (Pair {{ first: 0, second: 299 }}) [{}]);",
+        "main = bufferFromArray (arrayFromList ((0, 299)) [{}]);",
         elems.join(", ")
     );
     let msg = buffer_fault(&src);

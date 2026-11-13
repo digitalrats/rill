@@ -38,7 +38,7 @@ fn stref_read_write_modify_roundtrip() {
 fn two_runst_regions_are_isolated() {
     // Each `runST` allocates a FRESH region: the two cells never share state,
     // so the pair holds each region's own initial value.
-    let src = "{-# MODE complete #-}\nmain = Pair { first: runST (do { r <- newSTRef 1.0; readSTRef r }), second: runST (do { r <- newSTRef 2.0; readSTRef r }) };";
+    let src = "{-# MODE complete #-}\nmain = (runST (do { r <- newSTRef 1.0; readSTRef r }), runST (do { r <- newSTRef 2.0; readSTRef r }));";
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -48,9 +48,9 @@ fn two_runst_regions_are_isolated() {
     let v = prog.result().unwrap();
     let fields = match prog.arena().get(v).unwrap() {
         Value::Record(fields) | Value::Sum(_, fields) => fields.clone(),
-        other => panic!("expected the Pair record, got {other:?}"),
+        other => panic!("expected the Tuple2 record, got {other:?}"),
     };
-    assert_eq!(fields.len(), 2, "the Pair must have two fields");
+    assert_eq!(fields.len(), 2, "the Tuple2 must have two fields");
     let first = prog.arena().get(fields[0]).unwrap().clone();
     let second = prog.arena().get(fields[1]).unwrap().clone();
     assert_eq!(first, Value::Double(1.0), "region A kept its own cell");
@@ -106,7 +106,7 @@ fn runst_forces_a_thunk_argument() {
     // unbound.) A top-level `let` would be inlined by `reduce` and never reach
     // this path, which is why the body lives in an instance method.
     let v = run_value_output(
-        "{-# MODE complete #-}\ntypeclass Hold a where { hold: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST { unST: \\t -> Pair { first: t, second: x } } in act); }\nmain = hold (5.0 :: Double);",
+        "{-# MODE complete #-}\ntypeclass Hold a where { hold: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST { unST: \\t -> (t, x) } in act); }\nmain = hold (5.0 :: Double);",
     );
     assert_eq!(v, Value::Double(5.0));
 }

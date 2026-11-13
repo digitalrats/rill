@@ -333,7 +333,7 @@ fn render_type_expr(t: &TypeExpr, buf: &mut String) {
 ///
 /// Haskell 2010 §3.7 spells these two constructors with bracket/comma syntax;
 /// the parser desugars that syntax to the nominal application
-/// (`TApp("List", [t])`, `TApp("Pair", [a, b])`), so printing the nominal form
+/// (`TApp("List", [t])`, `TApp("Tuple2", [a, b])`), so printing the nominal form
 /// back would show a spelling nobody writes. A PARTIALLY applied constructor
 /// (`Pair a`, `List`) has no source spelling and returns `false`, keeping the
 /// nominal form the diag must still be able to name.
@@ -350,7 +350,7 @@ fn render_builtin_type_sugar(
             buf.push(']');
             true
         }
-        ("Pair", [first, second]) => {
+        ("Tuple2", [first, second]) => {
             buf.push('(');
             render_arg(first, buf);
             buf.push_str(", ");
@@ -414,7 +414,7 @@ fn is_builtin_type_sugar(t: &TypeExpr) -> bool {
     matches!(
         t,
         TypeExpr::TApp(head, args)
-            if matches!((head.as_str(), args.len()), ("List", 1) | ("Pair", 2))
+            if matches!((head.as_str(), args.len()), ("List", 1) | ("Tuple2", 2))
     )
 }
 
@@ -480,6 +480,17 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
         // `do` never reaches this pass: the desugaring pass eliminates it. The
         // arm is unreachable-by-construction and says so rather than silently
         // treating a block as something else.
+        Expr::Tuple(items, _) => {
+            buf.push('(');
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                render_expr(it, buf, 0)?;
+            }
+            buf.push(')');
+            Ok(())
+        }
         Expr::Do { .. } => Err(CompileError::Unsupported(
             "`do` must be desugared before this pass".to_string(),
         )),
@@ -1141,18 +1152,18 @@ mod tests {
         // silently stops resolving.
         let env = crate::types::ty::TypeEnv::with_builtins();
         let nested_in_arg = TypeExpr::TApp(
-            "Pair".into(),
+            "Tuple2".into(),
             vec![
                 TypeExpr::TApp("List".into(), vec![TypeExpr::TName("Int".into())]),
                 TypeExpr::TName("Int".into()),
             ],
         );
         let nested_in_arg2 = TypeExpr::TApp(
-            "Pair".into(),
+            "Tuple2".into(),
             vec![
                 TypeExpr::TName("Int".into()),
                 TypeExpr::TApp(
-                    "Pair".into(),
+                    "Tuple2".into(),
                     vec![TypeExpr::TName("Int".into()), TypeExpr::TName("Int".into())],
                 ),
             ],
@@ -1165,8 +1176,11 @@ mod tests {
                 "registry and dispatch must spell {te:?} identically"
             );
         }
-        assert_eq!(render_type_key(&nested_in_arg), "Pair (List Int) Int");
-        assert_eq!(render_type_key(&nested_in_arg2), "Pair Int (Pair Int Int)");
+        assert_eq!(render_type_key(&nested_in_arg), "Tuple2 (List Int) Int");
+        assert_eq!(
+            render_type_key(&nested_in_arg2),
+            "Tuple2 Int (Tuple2 Int Int)"
+        );
     }
 
     #[test]
@@ -1195,8 +1209,8 @@ mod tests {
         // A single-constraint context renders unparenthesized (`C v => T`) and
         // survives render → parse → render. The built-in list/tuple
         // constructors render in their SOURCE spelling (`[e]`, `(i, i)`), which
-        // re-parses to the same `TApp("List"/"Pair")` tree.
-        let dsl = roundtrip_main("main :: Ix i => Pair i i -> List e -> Array i e = g;");
+        // re-parses to the same `TApp("List"/"Tuple2")` tree.
+        let dsl = roundtrip_main("main :: Ix i => (i, i) -> List e -> Array i e = g;");
         assert_eq!(dsl, "main :: Ix i => ((i, i) -> [e] -> Array i e) = g");
     }
 

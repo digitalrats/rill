@@ -1,5 +1,5 @@
-//! The reference DEMO for `Data.Array`: 2x2 and 3x3 `Array (Pair Int Int) Double`
-//! matrices, addressed by `Pair Int Int` cells.
+//! The reference DEMO for `Data.Array`: 2x2 and 3x3 `Array (Tuple2 Int Int) Double`
+//! matrices, addressed by `Tuple2 Int Int` cells.
 //!
 //! Every assertion pins an actual VALUE, not just a shape: the matrices are the
 //! canonical `[[1,2],[3,4]]` and `1..=9` grids, so a reader can check the demo by
@@ -109,7 +109,7 @@ fn output(prog: &WorldState<f32, 256>) -> Value {
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
         Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
-        other => panic!("expected a Pair record, got {other:?}"),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
     };
     (
         prog.arena().get(fields[0]).expect("first resolves").clone(),
@@ -165,22 +165,17 @@ fn assoc_pairs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)>
 
 /// A 0-origin 2-D bounds expression `((0,0),(rows-1,cols-1))`.
 fn bounds(rows: i64, cols: i64) -> String {
-    format!(
-        "(Pair {{ first: Pair {{ first: 0, second: 0 }}, \
-          second: Pair {{ first: {}, second: {} }} }})",
-        rows - 1,
-        cols - 1
-    )
+    format!("(((0, 0), ({}, {})))", rows - 1, cols - 1)
 }
 
-/// A `Pair Int Int` cell literal.
+/// A `Tuple2 Int Int` cell literal.
 fn cell(i: i64, j: i64) -> String {
-    format!("(Pair {{ first: {i}, second: {j} }})")
+    format!("({i}, {j})")
 }
 
 /// A `(cell, value)` association literal.
 fn assoc(i: i64, j: i64, v: f64) -> String {
-    format!("Pair {{ first: {}, second: {v:?} }}", cell(i, j))
+    format!("({}, {v:?})", cell(i, j))
 }
 
 /// A row-major `listArray` of a `rows x cols` matrix.
@@ -205,7 +200,7 @@ fn m3() -> String {
 /// list (`f a b c ! d` would read `c ! d` as the third argument).
 fn transpose_expr(m: &str, size: i64) -> String {
     format!(
-        "(ixmap {} (\\ p -> Pair {{ first: p.second, second: p.first }}) {m})",
+        "(ixmap {} (\\ p -> (snd p, fst p)) {m})",
         bounds(size, size)
     )
 }

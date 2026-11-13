@@ -178,7 +178,7 @@ fn a_colliding_newtype_does_not_merge_with_the_old_data_shape() {
     //
     // GHC accepts the DECLARATION (measured) and reports the use, so the USE is
     // what this pins: a signature that mentions `ST` must say ambiguous.
-    let decl = "newtype ST s a = ST (STState -> Pair STState a);\n";
+    let decl = "newtype ST s a = ST (STState -> Tuple2 STState a);\n";
     assert!(
         err(decl).is_empty(),
         "declaring a colliding newtype is legal on its own (GHC accepts it)"

@@ -70,10 +70,10 @@ fn a_newtype_takes_type_parameters() {
 #[test]
 fn a_newtype_takes_two_type_parameters() {
     assert_eq!(
-        run("newtype P a b = MkP (Pair a b);\n\
+        run("newtype P a b = MkP (Tuple2 a b);\n\
              fst_ :: P Double Double -> Double;\n\
-             fst_ p = case p of { MkP q -> q.first };\n\
-             main = do { write (Just (show (fst_ (MkP (Pair { first: 4.0, second: 5.0 }))))) stdout; return () };"),
+             fst_ p = case p of { MkP q -> fst q };\n\
+             main = do { write (Just (show (fst_ (MkP ((4.0, 5.0)))))) stdout; return () };"),
         "4.0",
         "a two-parameter newtype must resolve both parameters"
     );

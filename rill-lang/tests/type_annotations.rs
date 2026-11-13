@@ -246,7 +246,7 @@ fn int_index_position_stays_int() {
     // path and removes none.
     let plain = run_value(
         "{-# MODE complete #-}\nmain = runST (do { \
-           a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 7.0; \
+           a <- newArrayFlat ((0, 2)) 3 7.0; \
            readArrayFlat a 1 \
          });",
     );
@@ -258,7 +258,7 @@ fn int_index_position_stays_int() {
 
     let annotated = run_value(
         "{-# MODE complete #-}\nmain = runST (do { \
-           a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 7.0; \
+           a <- newArrayFlat ((0, 2)) 3 7.0; \
            readArrayFlat a (1 :: Int) \
          });",
     );
@@ -280,7 +280,7 @@ fn int_index_position_rejects_a_float_offset() {
     // type checker can reject that, and only an `Int` position rejects it.
     let msg = compile_err(
         "{-# MODE complete #-}\nk :: Double = 1.0;\nmain = runST (do { \
-           a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 7.0; \
+           a <- newArrayFlat ((0, 2)) 3 7.0; \
            readArrayFlat a k \
          });",
     );
@@ -293,7 +293,7 @@ fn int_index_position_rejects_a_float_offset() {
     // 1, so the rejection above is the offset's type and not the shape.
     let int_key = run_value(
         "{-# MODE complete #-}\nk :: Int = 1;\nmain = runST (do { \
-           a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 7.0; \
+           a <- newArrayFlat ((0, 2)) 3 7.0; \
            readArrayFlat a k \
          });",
     );

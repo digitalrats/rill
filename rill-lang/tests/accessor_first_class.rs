@@ -4,7 +4,7 @@
 //!
 //! Today the specialized lowering does not exist: the accessor body reaches
 //! the `Ix` typeclass dispatch with an unsolved index var and dies in lowering
-//! with `no instance of `Ix` for type `Pair` and no default for `inRange``.
+//! with `no instance of `Ix` for type `Tuple2` and no default for `inRange``.
 //! The first six tests pin the target behavior (Task 2's per-call-site
 //! specialization made them pass); the last two pin Task 3: the definition's
 //! SCHEME must carry the retry-recovered λ-parameter types (so a
@@ -43,11 +43,11 @@ fn run_num(src: &str) -> f64 {
 #[test]
 fn signature_less_array_accessor_reads_a_cell_in_strict() {
     // park10: today this dies in lowering with
-    // "no instance of `Ix` for type `Pair` and no default for `inRange`": the
+    // "no instance of `Ix` for type `Tuple2` and no default for `inRange`": the
     // λ-body's `a ! i` reaches the `index`/`Ix` dispatch with `i` unsolved.
     // Target: the accessor specializes per call site and reads the cell.
     let src = "at a i = a ! i;\n\
-                main = at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1;";
+                main = at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;";
     assert_eq!(run_num(src), 2.0);
 }
 
@@ -60,7 +60,7 @@ fn signature_less_st_accessor_reads_a_cell_in_strict() {
     // strict shape compile and read the cell. (The complete-mode variant still
     // stack-overflows in lowering — a separately-tracked latent bug.)
     let src = "readAt st i = readArray st i;\n\
-               main = runST (do { a <- newArrayFlat (Pair { first: 0, second: 2 }) 3 1.0; readAt a 1 });";
+               main = runST (do { a <- newArrayFlat ((0, 2)) 3 1.0; readAt a 1 });";
     assert_eq!(run_num(src), 1.0);
 }
 
@@ -69,7 +69,7 @@ fn signature_less_array_accessor_reads_a_cell_in_complete() {
     // Same accessor under `Mode::Complete` (the mode region/ST programs use).
     let (decls, expr) = (
         "at a i = a ! i;",
-        "at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1",
+        "at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1",
     );
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_mode::<256>(decls, expr, ffi, Mode::Complete).unwrap();
@@ -82,15 +82,15 @@ fn signature_less_array_accessor_reads_a_cell_in_complete() {
 
 #[test]
 fn signature_less_accessor_works_with_a_2d_index_pair() {
-    // The specialized body must discharge `Ix (Pair Int Int)` like the prelude
+    // The specialized body must discharge `Ix (Tuple2 Int Int)` like the prelude
     // accessor does for the annotated case (array_immutable's 2-D spell): the
     // accessor reads the center cell of a 3x3 row-major matrix through a
-    // `Pair` index.
+    // `Tuple2` index.
     let src = "at a i = a ! i;\n\
-                main = at (listArray (Pair { first: Pair { first: 0, second: 0 }, \
-                                                  second: Pair { first: 2, second: 2 } }) \
+                main = at (listArray (Tuple2 { first: (0, 0), \
+                                                  second: (2, 2) }) \
                            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]) \
-                           (Pair { first: 1, second: 1 });";
+                           ((1, 1));";
     assert_eq!(run_num(src), 5.0);
 }
 
@@ -143,7 +143,7 @@ fn mixed_structured_and_unbound_params_recover_independently() {
     // fully-unbound params). Task 2's specialization already covers this
     // mixed-arity call site.
     let src = "atk a k = a ! k;\n\
-                main = atk (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1;";
+                main = atk (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;";
     assert_eq!(run_num(src), 2.0);
 }
 
@@ -166,7 +166,7 @@ fn bare_ref_to_a_signature_less_accessor_is_a_compile_error() {
     // call site at which the body's index class variable could be solved.
     // Report it like a class-constrained def (`cannot use … without applying
     // it`) instead of lowering the absent body against an unsolved variable
-    // and surfacing a misleading `no instance of `Ix` for type `Pair``.
+    // and surfacing a misleading `no instance of `Ix` for type `Tuple2``.
     let (decls, expr) = ("at a i = a ! i;\ng = at;", "g");
     let ffi = ForeignRegistry::<f32>::new();
     let msg = match eval_with(decls, expr, ffi) {
@@ -193,7 +193,7 @@ fn render_accessor_def_is_idempotent() {
     // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
     let src = "module Test where\n\
                at a i = a ! i;\n\
-               main = at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1;";
+               main = at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let program = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&program, program.mode).unwrap();
@@ -270,7 +270,7 @@ fn recursive_signature_less_accessor_is_a_compile_error() {
     // shape keeps `i` on the class-variable track and lands in lowering.
     let (decls, expr) = (
         "at a i = if 0.0 == (a ! i) then a ! i else at a i;",
-        "at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1",
+        "at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1",
     );
     let ffi = ForeignRegistry::<f32>::new();
     let msg = match eval_with(decls, expr, ffi) {

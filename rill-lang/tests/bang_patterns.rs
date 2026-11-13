@@ -246,14 +246,14 @@ fn the_bang_marker_and_the_infix_index_operator_stay_distinct() {
     // the count asserted below.
     let src = "{-# MODE strict #-}\n\
                at !a i :: Array Int Double -> Int -> Double = a ! i;\n\
-               main = at (listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]) 1";
+               main = at (listArray ((0, 2)) [10.0, 20.0, 30.0]) 1";
     assert_eq!(run_strict(src).unwrap(), 20.0);
     // The same definition in the lazy mode, where the call goes through the
     // closure fragment instead of the strict inline path.
     assert_eq!(
         run(
             "{-# MODE complete #-}\nat !a i :: Array Int Double -> Int -> Double = a ! i;\n\
-             main = at (listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]) 2"
+             main = at (listArray ((0, 2)) [10.0, 20.0, 30.0]) 2"
         )
         .unwrap(),
         30.0
@@ -270,16 +270,16 @@ fn the_bang_marker_and_the_infix_index_operator_stay_distinct() {
     assert!(
         force_count(
             "at !a i :: Array Int Double -> Int -> Double = a ! i;\n\
-             main = at (listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]) 1"
+             main = at (listArray ((0, 2)) [10.0, 20.0, 30.0]) 1"
         ) >= 1,
         "the signature must not cost the bang parameter its force"
     );
     // A non-array witness of the same class: a signature-typed bang parameter
-    // whose body projects a record field. Inlining again lost the `Pair` type.
+    // whose body projects a record field. Inlining again lost the `Tuple2` type.
     assert_eq!(
         run(
-            "f !p q :: Pair Int Double -> Double -> Double = p.second + q;\n\
-             main = f (Pair { first: 1, second: 2.0 }) 3.0"
+            "f !p q :: Tuple2 Int Double -> Double -> Double = snd p + q;\n\
+             main = f ((1, 2.0)) 3.0"
         )
         .unwrap(),
         5.0

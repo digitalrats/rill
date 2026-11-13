@@ -150,8 +150,8 @@ mod fold_takes_an_operator {
         // exactly that — the Core is `foldl … (+ $dNum) (IS 0#) …`, an `Integer`.
         // The assertion therefore reads the value integrally instead of pinning
         // the `Int` track.
-        let world = eval("", "fold (+) 0 (listRange (Pair { first: 0, second: 3 }))")
-            .expect("the source must compile and run");
+        let world =
+            eval("", "fold (+) 0 (listRange ((0, 3)))").expect("the source must compile and run");
         assert_eq!(integral(&world, &out_value(&world)), 6);
     }
 

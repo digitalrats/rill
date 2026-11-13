@@ -38,13 +38,13 @@ fn an_ffi_builtin_returns_one_buffer() {
 
 #[test]
 fn a_pair_of_buffers_is_one_value_and_lowers_through_the_pair_type() {
-    // `Pair (FixedBuffer a) (FixedBuffer b)` is ONE value of a `Pair` type, not
+    // `Tuple2 (FixedBuffer a) (FixedBuffer b)` is ONE value of a `Tuple2` type, not
     // two returned results — which is why no "output channel count" survives.
     use rill_lang::{ffi::ForeignRegistry, register};
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let src = "f :: FixedBuffer Double -> Pair (FixedBuffer Double) (FixedBuffer Double);\n\
-               f x = Pair { first: x, second: x };";
+    let src = "f :: FixedBuffer Double -> Tuple2 (FixedBuffer Double) (FixedBuffer Double);\n\
+               f x = (x, x);";
     let w = eval_with(src, "f (sine 440.0 0.5 0.0)", ffi).expect("a pair of buffers is one value");
     assert!(w.result().is_some());
 }

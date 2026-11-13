@@ -1,12 +1,12 @@
-//! Head-arg-aware instance matching: `C Int`, `C (Pair Int Int)` and
-//! `C (Pair Int (Pair Int Int))` coexist as distinct instances and dispatch by
+//! Head-arg-aware instance matching: `C Int`, `C (Tuple2 Int Int)` and
+//! `C (Tuple2 Int (Tuple2 Int Int))` coexist as distinct instances and dispatch by
 //! the FULL applied type, not by the selector's head constructor.
 //!
 //! The probe class `C` mirrors the shape of the standard prelude's `Ix` (whose
-//! `Int` and `Pair Int Int` instances now ship with the language) without
-//! colliding with it: its method takes a `Pair`-shaped index, so the class
+//! `Int` and `Tuple2 Int Int` instances now ship with the language) without
+//! colliding with it: its method takes a `Tuple2`-shaped index, so the class
 //! variable is only recoverable by unifying the method's parameter pattern
-//! (`Pair a a`) against the concrete argument type.
+//! (`Tuple2 a a`) against the concrete argument type.
 pub mod common;
 
 use common::*;
@@ -43,13 +43,13 @@ fn run(src: &str) -> f64 {
     }
 }
 
-/// Three instances of one probe class whose heads share a `Pair` prefix — the
+/// Three instances of one probe class whose heads share a `Tuple2` prefix — the
 /// exact collision the head-name dispatch cannot resolve.
 const THREE_INDEX_INSTANCES: &str = r#"
-    typeclass C a where { size: Pair a a -> Double; }
+    typeclass C a where { size: Tuple2 a a -> Double; }
     instance C Int where { size p = 1.0; }
-    instance C (Pair Int Int) where { size p = 2.0; }
-    instance C (Pair Int (Pair Int Int)) where { size p = 3.0; }
+    instance C (Tuple2 Int Int) where { size p = 2.0; }
+    instance C (Tuple2 Int (Tuple2 Int Int)) where { size p = 3.0; }
 "#;
 
 #[test]
@@ -63,7 +63,7 @@ fn instance_heads_register_under_distinct_full_type_keys() {
     let from = env
         .module_named("Test")
         .expect("the program module is registered");
-    for key in ["Int", "Pair Int Int", "Pair Int (Pair Int Int)"] {
+    for key in ["Int", "Tuple2 Int Int", "Tuple2 Int (Tuple2 Int Int)"] {
         assert!(
             env.instance_of("C", key, from).is_some(),
             "instance `C {key}` must register under its full applied index type; \
@@ -79,7 +79,7 @@ fn instance_heads_register_under_distinct_full_type_keys() {
 #[test]
 fn resolve_method_uses_the_full_applied_type_as_key() {
     // The registry lookup is by the FULL type: the nested instance's body is
-    // reachable even though its head constructor (`Pair`) is shared with the
+    // reachable even though its head constructor (`Tuple2`) is shared with the
     // 2-D instance.
     let src = format!("module Test where\n{THREE_INDEX_INSTANCES}\n main = 0.0;");
     let env = env_of(&src);
@@ -89,14 +89,14 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
         .module_named("Test")
         .expect("the program module is registered");
     let (_, _, body) = env
-        .resolve_method("size", "Pair Int (Pair Int Int)", from)
+        .resolve_method("size", "Tuple2 Int (Tuple2 Int Int)", from)
         .expect("nested instance resolves by its full type");
     assert!(
         matches!(&body, Expr::FractionalLit(_, t, _) if t == "3.0"),
         "expected the 3-D instance body, got {body:?}"
     );
     let (_, _, body) = env
-        .resolve_method("size", "Pair Int Int", from)
+        .resolve_method("size", "Tuple2 Int Int", from)
         .expect("2-D instance resolves by its full type");
     assert!(
         matches!(&body, Expr::FractionalLit(_, t, _) if t == "2.0"),
@@ -106,30 +106,30 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
 
 #[test]
 fn dispatch_solves_class_var_from_pair_shaped_index() {
-    // `size` takes one `Pair a a` selector. The class variable is not the
-    // selector's head (`Pair`) — it is the type UNIFIED into `a`:
-    //   (0,9)                  :: Pair Int Int                → a := Int
-    //   ((0,0),(2,2))          :: Pair (Pair Int Int) (Pair Int Int)
-    //                                                          → a := Pair Int Int
+    // `size` takes one `Tuple2 a a` selector. The class variable is not the
+    // selector's head (`Tuple2`) — it is the type UNIFIED into `a`:
+    //   (0,9)                  :: Tuple2 Int Int                → a := Int
+    //   ((0,0),(2,2))          :: Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)
+    //                                                          → a := Tuple2 Int Int
     // Annotations are REQUIRED here: without them the call is ambiguous in both
-    // GHC 9.10.3 and rill (two instances accept a `Pair`-shaped argument).
+    // GHC 9.10.3 and rill (two instances accept a `Tuple2`-shaped argument).
     let one_d = format!("{THREE_INDEX_INSTANCES}\n main = size ((0 :: Int), (9 :: Int));");
     assert_eq!(run(&one_d), 1.0, "`C Int` must take `size (0,9)`");
 
     let two_d = format!(
-        "{THREE_INDEX_INSTANCES}\n main = size (((0,0) :: Pair Int Int), ((2,2) :: Pair Int Int));"
+        "{THREE_INDEX_INSTANCES}\n main = size (((0,0) :: Tuple2 Int Int), ((2,2) :: Tuple2 Int Int));"
     );
     assert_eq!(
         run(&two_d),
         2.0,
-        "`C (Pair Int Int)` must take `size ((0,0),(2,2))`"
+        "`C (Tuple2 Int Int)` must take `size ((0,0),(2,2))`"
     );
 
-    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size (((0,(0,0)) :: Pair Int (Pair Int Int)), ((9,(9,9)) :: Pair Int (Pair Int Int)));");
+    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size (((0,(0,0)) :: Tuple2 Int (Tuple2 Int Int)), ((9,(9,9)) :: Tuple2 Int (Tuple2 Int Int)));");
     assert_eq!(
         run(&three_d),
         3.0,
-        "`C (Pair Int (Pair Int Int))` must take the nested index"
+        "`C (Tuple2 Int (Tuple2 Int Int))` must take the nested index"
     );
 }
 
@@ -137,46 +137,46 @@ fn dispatch_solves_class_var_from_pair_shaped_index() {
 fn dispatch_nullary_method_ref_with_applied_head() {
     // A bare reference to a result-directed method (`empty: a`) carries no
     // argument to select on: the expected result type does. For an applied-head
-    // instance that type is `Pair Int Int`, so lowering must key by the FULL
-    // type — keying by the head name alone (`Pair`) names no instance.
+    // instance that type is `Tuple2 Int Int`, so lowering must key by the FULL
+    // type — keying by the head name alone (`Tuple2`) names no instance.
     //
     // The record field pins the expected type (a plain user signature of a
-    // record type reaches lowering as a bare `Pair`, and an unused parameter is
+    // record type reaches lowering as a bare `Tuple2`, and an unused parameter is
     // never lowered, so both would hide the dispatch).
     let src = r#"
         typeclass C a where { empty: a; }
-        instance C (Pair Int Int) where { empty = (0,9); }
-        data Holder = Holder { h: Pair Int Int };
-        sum2 p = p.first + p.second;
+        instance C (Tuple2 Int Int) where { empty = (0,9); }
+        data Holder = Holder { h: Tuple2 Int Int };
+        sum2 p = fst p + snd p;
         main = sum2 (Holder { h: empty }).h;
     "#;
-    assert_eq!(run(src), 9.0, "`empty` must resolve `C (Pair Int Int)`");
+    assert_eq!(run(src), 9.0, "`empty` must resolve `C (Tuple2 Int Int)`");
 }
 
 #[test]
 fn dispatch_selects_the_class_var_argument_when_it_is_not_first() {
-    // `pick`'s class-var argument is the SECOND one (`Pair a a`); the `Double`
+    // `pick`'s class-var argument is the SECOND one (`Tuple2 a a`); the `Double`
     // at 0 says nothing about the instance. Selecting on the first argument
-    // would unify `Pair a a` against `Double`, fail, and fall back to the wrong
+    // would unify `Tuple2 a a` against `Double`, fail, and fall back to the wrong
     // head — the Haskell-2010-natural `index: Array a -> i -> a` shape.
     let src = r#"
-        typeclass Pick a where { pick: Double -> Pair a a -> Double; }
+        typeclass Pick a where { pick: Double -> Tuple2 a a -> Double; }
         instance Pick Int where { pick b p = 1.0; }
-        instance Pick (Pair Int Int) where { pick b p = 2.0; }
+        instance Pick (Tuple2 Int Int) where { pick b p = 2.0; }
     "#;
     assert_eq!(
         run(&format!(
             "{src}\n main = pick 1.0 ((0 :: Int), (9 :: Int));"
         )),
         1.0,
-        "`Pair Int Int` must solve the class variable to `Int`"
+        "`Tuple2 Int Int` must solve the class variable to `Int`"
     );
     assert_eq!(
         run(&format!(
-            "{src}\n main = pick 1.0 (((0,0) :: Pair Int Int), ((2,2) :: Pair Int Int));"
+            "{src}\n main = pick 1.0 (((0,0) :: Tuple2 Int Int), ((2,2) :: Tuple2 Int Int));"
         )),
         2.0,
-        "the nested index must select `Pick (Pair Int Int)`"
+        "the nested index must select `Pick (Tuple2 Int Int)`"
     );
 }
 

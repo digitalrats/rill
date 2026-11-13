@@ -51,19 +51,13 @@ fn a_product_pattern_binds_every_field_in_order() {
 
 #[test]
 fn a_pair_pattern_binds_both_halves() {
-    // `Pair` is an ordinary declared product — the same rule applies.
+    // `Tuple2` is an ordinary declared product — the same rule applies.
     assert_eq!(
-        value_of(
-            "",
-            "case (Pair { first: 1.0, second: 2.0 }) of { Pair a b -> a + b }"
-        ),
+        value_of("", "case ((1.0, 2.0)) of { Tuple2 a b -> a + b }"),
         "Some(Double(3.0))"
     );
     assert_eq!(
-        value_of(
-            "f (Pair a b) = a + b;",
-            "f (Pair { first: 3.0, second: 4.0 })"
-        ),
+        value_of("f (Tuple2 a b) = a + b;", "f ((3.0, 4.0))"),
         "Some(Double(7.0))"
     );
 }

@@ -54,21 +54,21 @@ fn bump_over_list_is_compile_time_inlined() {
 
 #[test]
 fn kind_mismatch_is_compile_error() {
-    // The dead `instance BumpF Pair` must be rejected by the KIND CHECK in
-    // validate_instances: `BumpF` binds a `* -> *` constructor, `Pair` is
+    // The dead `instance BumpF Tuple2` must be rejected by the KIND CHECK in
+    // validate_instances: `BumpF` binds a `* -> *` constructor, `Tuple2` is
     // `* -> * -> *`. GHC's message is a kind mismatch, so the assertion pins
     // the KIND vocabulary rather than a bare arity count (an arity-worded
     // check would satisfy the older assertion without ever naming a kind).
     let src = r#"
         typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
-        instance BumpF Pair where { bump g p = p; }
+        instance BumpF Tuple2 where { bump g p = p; }
         main = 1.0;
     "#;
     let res = compile_eval::<f32, 256>(src, "main", Mode::Strict);
-    let msg = format!("{}", res.err().expect("`BumpF Pair` must be rejected"));
+    let msg = format!("{}", res.err().expect("`BumpF Tuple2` must be rejected"));
     assert!(
         msg.contains("`BumpF` expects a type constructor of kind `* -> *`")
-            && msg.contains("`Pair` has kind `* -> * -> *`"),
+            && msg.contains("`Tuple2` has kind `* -> * -> *`"),
         "expected GHC's kind mismatch, got: {msg}"
     );
 }

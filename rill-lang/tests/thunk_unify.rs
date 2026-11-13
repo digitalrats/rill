@@ -52,8 +52,8 @@ fn fragment_call_with_record_construction_still_works() {
     // Exercises ValueConstructRecord (Vec payload) inside a fragment call —
     // the instruction must not be mis-remapped when base is threaded.
     let src = r"{-# MODE complete #-}
-mk = \x -> Pair { first: x, second: x };
-main = case (head ((mk [1.0, 2.0]).first)) of { Nothing -> 0.0; Just x -> x };";
+mk = \x -> (x, x);
+main = case (head (fst (mk [1.0, 2.0]))) of { Nothing -> 0.0; Just x -> x };";
     match run_complete(src) {
         rill_lang::arena::Value32::Double(x) => assert_eq!(x, 1.0),
         other => panic!("expected Double(1.0), got {other:?}"),

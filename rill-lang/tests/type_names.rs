@@ -369,17 +369,17 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
         Some(ValueTy::Con(env.intern("List"), vec![ValueTy::Int]))
     );
 
-    // A synonym of a PARTIALLY APPLIED target is `* -> *` too (`type F = Pair
+    // A synonym of a PARTIALLY APPLIED target is `* -> *` too (`type F = Tuple2
     // Int`), and applying it appends to the spine — so the argument lands in
     // the SECOND position.
-    let env = env_of("type F = Pair Int;");
+    let env = env_of("type F = Tuple2 Int;");
     assert_eq!(
         env.vty_of_expr(&TypeExpr::TApp(
             "F".into(),
             vec![TypeExpr::TName("Bool".into())]
         )),
         Some(ValueTy::Con(
-            env.intern("Pair"),
+            env.intern("Tuple2"),
             vec![ValueTy::Int, ValueTy::bool_ty(&env)]
         ))
     );
@@ -735,7 +735,7 @@ fn a_synonym_target_is_still_a_type_position() {
     // undeclared name is unknown, and an OVER-application has no kind at all
     // (GHC: `Expected kind '* -> k0', but 'Maybe Int' has kind '*'`).
     //
-    // A target that is merely UNSATURATED (`type A = List`, `type A = Pair
+    // A target that is merely UNSATURATED (`type A = List`, `type A = Tuple2
     // Int`) is LEGAL — GHC 9.10.3 accepts `type B = []` — so it is not tested
     // here; see `a_synonym_may_name_a_higher_kinded_constructor`.
     let err = compile_err("type A = a; main = 1.0;");
@@ -772,11 +772,11 @@ fn a_synonym_chain_through_an_alias_resolves() {
 #[test]
 fn an_expansion_cycle_through_nesting_is_a_clean_error() {
     // A cycle does not have to be a bare name chain: `type A = Int -> A` and
-    // `type A = Pair Int A` both expand forever. Both are diagnostics with a
+    // `type A = Tuple2 Int A` both expand forever. Both are diagnostics with a
     // span, and neither hangs nor overflows the stack.
     for src in [
         "type A = Int -> A; main = 1.0;",
-        "type A = Pair Int A; main = 1.0;",
+        "type A = Tuple2 Int A; main = 1.0;",
         "type A = B; type B = C; type C = Box A; data Box a = Box { v: a }; main = 1.0;",
     ] {
         let err = compile_err(src);

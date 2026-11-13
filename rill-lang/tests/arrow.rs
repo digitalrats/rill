@@ -53,7 +53,7 @@ fn compiles_with_deep_stack(src: &str) -> bool {
 
 #[test]
 fn value_tuple_is_pair() {
-    // `(1.0, 2.0)` in value position is a `Pair { first, second }`.
+    // `(1.0, 2.0)` in value position is a `Tuple2 { first, second }`.
     let prog = run("main = (1.0, 2.0);");
     match prog.arena().get(prog.result().unwrap()).unwrap() {
         rill_lang::arena::Value::Record(fields) | rill_lang::arena::Value::Sum(_, fields) => {
@@ -67,15 +67,15 @@ fn value_tuple_is_pair() {
                 &rill_lang::arena::Value::Double(2.0)
             );
         }
-        other => panic!("expected Pair Record, got {other:?}"),
+        other => panic!("expected Tuple2 Record, got {other:?}"),
     }
 }
 
 #[test]
 fn value_tuple_field_projection_is_first() {
-    // `.first` on a value tuple forces the Pair into a value-consuming
+    // `.first` on a value tuple forces the Tuple2 into a value-consuming
     // position: `(1.0, 2.0).first` yields `Double(1.0)`.
-    let prog = run("main = (1.0, 2.0).first;");
+    let prog = run("main = (\\ (a, _) -> a) (1.0, 2.0);");
     assert_eq!(out_float(&prog), 1.0);
 }
 
@@ -88,7 +88,7 @@ fn mixed_value_signal_tuple_is_error() {
 
 #[test]
 fn tuple_type_desugars_to_pair() {
-    // `(Double, Double)` in type position is sugar for `Pair Double Double`.
+    // `(Double, Double)` in type position is sugar for `Tuple2 Double Double`.
     // Compilation alone proves the typeclass signature parses and resolves —
     // `main` is a trivial 1.0.
     let src = r#"
@@ -273,16 +273,16 @@ fn arrow_default_both_composes() {
     // the method_lifting recursion guard must only fire on BODY re-entry.
     let src = r"
         apply k x = let u = k.unKleisli in u x;
-        main = case (apply (both (arr (\x -> x + 1.0)) (arr (\y -> y * 2.0))) (Pair { first: 3.0, second: 4.0 })) of {
-            Just v -> v.first; Nothing -> 0.0;
+        main = case (apply (both (arr (\x -> x + 1.0)) (arr (\y -> y * 2.0))) ((3.0, 4.0))) of {
+            Just v -> fst v; Nothing -> 0.0;
         };
     ";
     // PRIMARY bar: `both` must COMPILE — before the recursion-guard fix this
     // fails with "recursive typeclass method `compose` for type `Kleisli`"
     // (the key was held while `second g`'s default body re-entered `compose`).
     //
-    // NOTE: the program passes a `Pair` input and projects `.first` because
-    // Arrow `both` maps a PAIR (`a (Pair b d) (Pair c e)`); the older Double
+    // NOTE: the program passes a `Tuple2` input and projects `.first` because
+    // Arrow `both` maps a PAIR (`a (Tuple2 b d) (Tuple2 c e)`); the older Double
     // input only compiled by accident (a placeholder-variable leak in record
     // projections left the arrow's input type unconstrained). The compile bar
     // is the default-chain typecheck, not the scaffold.
@@ -305,10 +305,10 @@ fn arrow_default_fan_composes() {
     let src = r"
         apply k x = let u = k.unKleisli in u x;
         main = case (apply (fan (arr (\x -> x + 1.0)) (arr (\y -> y * 2.0))) 3.0) of {
-            Just v -> v.first; Nothing -> 0.0;
+            Just v -> fst v; Nothing -> 0.0;
         };
     ";
-    // `fan` maps a scalar to a PAIR (`a b (Pair c d)`), so the input is a
+    // `fan` maps a scalar to a PAIR (`a b (Tuple2 c d)`), so the input is a
     // Double (`3.0`) and the result projects `.first`.
     assert!(
         compiles_with_deep_stack(src),

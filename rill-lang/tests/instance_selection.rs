@@ -28,7 +28,7 @@ const ONE_INSTANCE: &str = "typeclass C a where { c: a -> String; }\n\
 /// An empty `Array Integer Integer` — the case where the structurally derived
 /// `Eq Array` (keyed by the bare HEAD) answers a fully applied request.
 const EMPTY_ARRAY: &str = "a :: Array Integer Integer;\n\
-                           a = array (Pair { first: 0, second: 0 }) (list);";
+                           a = array ((0, 0)) (list);";
 
 /// The frozen matrix. Measured on `970c885`; `true` means the program typechecks.
 ///
@@ -403,17 +403,19 @@ fn an_int_argument_does_not_satisfy_a_double_parameter() {
 fn a_signature_less_definition_still_serves_several_numeric_types() {
     // The reason the removed rule existed: the body's `+` must GENERALISE to
     // `Num a => …` rather than defaulting to a concrete type.
-    let sum2 = "sum2 p = p.first + p.second;\n";
+    let sum2 = "sum2 p = fst p + snd p;\n";
     assert_eq!(
-        run(&format!("{sum2}main = do {{ write (Just (show ((sum2 (Pair {{ first: 1, second: 2 }})) :: Int))) stdout; return () }};")),
+        run(&format!(
+            "{sum2}main = do {{ write (Just (show ((sum2 ((1, 2))) :: Int))) stdout; return () }};"
+        )),
         "3"
     );
     assert_eq!(
-        run(&format!("{sum2}main = do {{ write (Just (show ((sum2 (Pair {{ first: 1.5, second: 2.5 }})) :: Double))) stdout; return () }};")),
+        run(&format!("{sum2}main = do {{ write (Just (show ((sum2 ((1.5, 2.5))) :: Double))) stdout; return () }};")),
         "4.0"
     );
     assert_eq!(
-        run(&format!("{sum2}main = do {{ write (Just (show (sum2 (Pair {{ first: (1::Integer), second: (2::Integer) }})))) stdout; return () }};")),
+        run(&format!("{sum2}main = do {{ write (Just (show (sum2 (((1::Integer), (2::Integer)))))) stdout; return () }};")),
         "3"
     );
 }

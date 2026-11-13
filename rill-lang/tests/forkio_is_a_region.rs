@@ -5,7 +5,7 @@
 //!
 //! # Why a region and not a world
 //!
-//! `IO a` is `{ unIO: World -> Pair World a }`, the same shape as `ST s a`. A
+//! `IO a` is `{ unIO: World -> Tuple2 World a }`, the same shape as `ST s a`. A
 //! `WorldState` holds one arena, one page pool and `Rc`-counted instances, so it
 //! is not `Send` and cannot be moved to another thread. A region CAN be entered
 //! and left on the same world, which is exactly what a fork needs here: the

@@ -1045,7 +1045,7 @@ fn a_class_method_demand_inside_a_kernel_argument_is_seen() {
     // applied; when it does not, the body is lowered as an ordinary value and
     // dies in the `Ix` dispatch with an opaque missing-default message.
     rejects_with(
-        "at a i = gcd (a ! i) (16 :: Integer);\ng = at;\nmain = do { write (Just (show (g (listArray (Pair { first: 0, second: 2 }) [(8 :: Integer), (8 :: Integer), (3 :: Integer)]) 1))) stdout; return () };",
+        "at a i = gcd (a ! i) (16 :: Integer);\ng = at;\nmain = do { write (Just (show (g (listArray ((0, 2)) [(8 :: Integer), (8 :: Integer), (3 :: Integer)]) 1))) stdout; return () };",
         "cannot use class-constrained definition `at` without applying it",
     );
 }

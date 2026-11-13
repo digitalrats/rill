@@ -42,14 +42,15 @@ fn from_integer_defers_at_an_unknown_expectation() {
     );
 }
 
-/// OD-81: a user `data Pair` plus a `do` block is legal (Haskell 2010 §4.2.1
+/// OD-81: a user `data Tuple2` plus a `do` block is legal (Haskell 2010 §4.2.1
 /// lets any declaration shadow an imported one).
 #[test]
 fn a_user_data_pair_coexists_with_do_blocks() {
-    let e = err("data Pair = MyPair Double;\nmain = do { write (Just \"x\") stdout; return () };");
+    let e =
+        err("data Tuple2 = MyPair Double;\nmain = do { write (Just \"x\") stdout; return () };");
     assert!(
         e.is_empty(),
-        "GHC accepts a user `data Pair` with `do`; got: {e:?}"
+        "GHC accepts a user `data Tuple2` with `do`; got: {e:?}"
     );
 }
 

@@ -160,7 +160,7 @@ fn is_concrete_ty(v: &ValueTy) -> bool {
 /// Derive a record's concrete type ARGUMENTS from its lowered field types when
 /// no expected type supplied them: a record literal `(0,9)` (`Pair { first: 0,
 /// second: 9 }`) in an ordinary argument position has no expected type, so
-/// without this it would lower to a bare `Data("Pair", [])` and a head-arg-aware
+/// without this it would lower to a bare `Data("Tuple2", [])` and a head-arg-aware
 /// class dispatch could not tell `C Int` from `C (Pair Int Int)`.
 ///
 /// Each type-parameter placeholder in a declared field type (`Pair`'s
@@ -1454,7 +1454,7 @@ impl<'a> Lowerer<'a> {
         } else if matches!(op, ValueEffectOp::ReadArrayFlat) {
             elem
         } else if matches!(op, ValueEffectOp::GetArrayBounds) {
-            ValueTy::Con(self.env.intern("Pair"), vec![index.clone(), index])
+            ValueTy::Con(self.env.intern("Tuple2"), vec![index.clone(), index])
         } else if matches!(op, ValueEffectOp::GetArrayElems) {
             ValueTy::Con(self.env.intern("List"), vec![elem])
         } else {
@@ -5307,6 +5307,24 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok((dst, ValueTy::String))
             }
+            // A TUPLE value: one record construction naming the constructor its
+            // arity selects — `(a, b, c)` is `Tuple3 a b c` (Haskell 2010
+            // §6.1.6, where each arity is its own type constructor). The fields
+            // are positional, so the value is `ValueConstructRecord` in source
+            // order.
+            Expr::Tuple(items, _) => {
+                let mut regs = Vec::with_capacity(items.len());
+                let mut tys = Vec::with_capacity(items.len());
+                for it in items {
+                    let (r, t) = self.lower_value(it)?;
+                    regs.push(r);
+                    tys.push(t);
+                }
+                let name = crate::types::ty::tuple_name(items.len());
+                let dst = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstructRecord { dst, fields: regs });
+                Ok((dst, ValueTy::Con(self.env.intern(&name), tys)))
+            }
             Expr::ListLit(elems, _) => {
                 // `[]` is `Nil` — the only empty-list representation.
                 if elems.is_empty() {
@@ -5799,7 +5817,7 @@ impl<'a> Lowerer<'a> {
             "arrayBounds" => {
                 let index = self.env.array_index_ty(args.first());
                 Ok(ValueTy::Con(
-                    self.env.intern("Pair"),
+                    self.env.intern("Tuple2"),
                     vec![index.clone(), index],
                 ))
             }
@@ -9290,6 +9308,11 @@ impl<'a> Lowerer<'a> {
                     self.free_vars_impl(fe, bound, out, seen);
                 }
             }
+            Expr::Tuple(items, _) => {
+                for it in items {
+                    self.free_vars_impl(it, bound, out, seen);
+                }
+            }
             Expr::FieldProject { record, .. } => self.free_vars_impl(record, bound, out, seen),
             Expr::FieldUpdate { record, value, .. } => {
                 self.free_vars_impl(record, bound, out, seen);
@@ -10971,7 +10994,7 @@ impl<'a> Lowerer<'a> {
                         .map(|t| self.subtree_size_impl(t, visiting))
                         .unwrap_or(1)
                 }
-                "Pair" => {
+                "Tuple2" => {
                     1 + args
                         .iter()
                         .map(|t| self.subtree_size_impl(t, visiting))
@@ -11447,6 +11470,10 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
+        Expr::Tuple(items, span) => Expr::Tuple(
+            items.iter().map(|i| rename_bound(i, renames)).collect(),
+            *span,
+        ),
         Expr::Record(fields, span) => Expr::Record(
             fields
                 .iter()
@@ -11666,6 +11693,11 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Record(fields, _) => {
             for (_, f) in fields {
                 collect_decl_ref_names(f, out);
+            }
+        }
+        Expr::Tuple(items, _) => {
+            for it in items {
+                collect_decl_ref_names(it, out);
             }
         }
         Expr::ListLit(elems, _) => {
@@ -13446,7 +13478,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         );
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
-                env.intern("Pair"),
+                env.intern("Tuple2"),
                 vec![ValueTy::Double, ValueTy::Int]
             )),
             3
@@ -13466,7 +13498,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         // phantom `s` has no runtime representation, so `runST` consumes the
         // `ST` value and runs its region.
         let ir = ir_of(
-            "{-# MODE complete #-}\nmodule Test where\nentry = runST (ST (\\t -> Pair { first: t, second: 1.0 }));",
+            "{-# MODE complete #-}\nmodule Test where\nentry = runST (ST (\\t -> (t, 1.0)));",
         );
         assert!(
             has_instr(&ir, |i| matches!(

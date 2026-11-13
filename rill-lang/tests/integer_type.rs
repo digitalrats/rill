@@ -562,25 +562,25 @@ fn an_integer_pattern_literal_takes_the_scrutinee_type_in_both_modes() {
 
 #[test]
 fn a_record_field_literal_takes_the_declared_field_type_in_both_modes() {
-    // `p :: Pair Double Double` declares `first: Double`, so `9223372036854775808`
+    // `p :: Tuple2 Double Double` declares `first: Double`, so `9223372036854775808`
     // is `fromInteger` at `Double`. Before this fix the field received no
     // expected type (the caller's `expected` only reached the constructor for a
     // `Con` head), so the literal stayed on the `Int` track and printed the
     // low-64-bit truncation `-9.223372036854776e18` — a WRONG VALUE, not an
     // error. `123456789012345678901234567890` printed `-4.362896299872286e18`.
     assert_both_modes(
-        "p :: Pair Double Double;\np = Pair { first: 9223372036854775808, second: 1.0 };\nmain = do { write (Just (show (p.first :: Double))) stdout; return () };",
+        "p :: Tuple2 Double Double;\np = (9223372036854775808, 1.0);\nmain = do { write (Just (show (fst p :: Double))) stdout; return () };",
         "9.223372036854776e18",
         "9.223372036854776e18",
     );
     assert_both_modes(
-        "p :: Pair Double Double;\np = Pair { first: 123456789012345678901234567890, second: 1.0 };\nmain = do { write (Just (show (p.first :: Double))) stdout; return () };",
+        "p :: Tuple2 Double Double;\np = (123456789012345678901234567890, 1.0);\nmain = do { write (Just (show (fst p :: Double))) stdout; return () };",
         "1.2345678901234568e29",
         "1.2345678901234568e29",
     );
     // Control: an in-range field is unchanged in both modes.
     assert_both_modes(
-        "p :: Pair Double Double;\np = Pair { first: 2, second: 1.0 };\nmain = do { write (Just (show (p.first :: Double))) stdout; return () };",
+        "p :: Tuple2 Double Double;\np = (2, 1.0);\nmain = do { write (Just (show (fst p :: Double))) stdout; return () };",
         "2.0",
         "2.0",
     );

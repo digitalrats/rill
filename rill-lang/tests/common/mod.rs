@@ -97,7 +97,7 @@ pub fn buffers(world: &WorldState<f32, 256>, dst: &mut [f32]) -> bool {
 /// An integral value as `i64`, whichever numeric track the compiler chose.
 ///
 /// An unconstrained bounds literal defaults by `default (Integer, Double)`,
-/// whose FIRST entry is `Integer` — so `listArray (Pair 0 2) xs` stores
+/// whose FIRST entry is `Integer` — so `listArray (Tuple2 0 2) xs` stores
 /// `Integer` bounds, exactly as GHC 9.10.3 types
 /// `listArray (0,2) [...]` as `Array Integer e` (measured). `Int` and
 /// `Integer` are the SAME number on every bounds either can express, so a test

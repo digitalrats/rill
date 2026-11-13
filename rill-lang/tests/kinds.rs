@@ -1,7 +1,7 @@
 //! K1–K2: kinds are REAL, and checked wherever a type is required.
 //!
 //! Haskell 2010 §4.1: a type expression in a type position must have kind `*`.
-//! A `* -> *` constructor used there (`f :: List -> Int`, `f :: Pair Int ->
+//! A `* -> *` constructor used there (`f :: List -> Int`, `f :: Tuple2 Int ->
 //! Int`) is an error, exactly as GHC 9.10.3 reports:
 //!
 //! ```text
@@ -67,7 +67,7 @@ fn partially_applied_pair_in_a_signature_is_a_kind_error() {
     // GHC: `Expecting one more argument to '(,) Int'; Expected a type, but
     // '(,) Int' has kind '* -> *'`.
     assert_kind_error(
-        "f :: Pair Int -> Int; f x = 1; main = 1.0;",
+        "f :: Tuple2 Int -> Int; f x = 1; main = 1.0;",
         "* -> *",
         "1 more argument",
     );
@@ -104,10 +104,10 @@ fn bare_fixedbuffer_in_a_signature_is_a_kind_error() {
 
 #[test]
 fn a_bare_binary_constructor_reports_two_missing_arguments() {
-    // The count comes from the KIND, not from a fixed message: `Pair` alone is
+    // The count comes from the KIND, not from a fixed message: `Tuple2` alone is
     // `* -> * -> *`, so GHC says "Expecting two more arguments".
     assert_kind_error(
-        "f :: Pair -> Int; f x = 1; main = 1.0;",
+        "f :: Tuple2 -> Int; f x = 1; main = 1.0;",
         "* -> * -> *",
         "2 more arguments",
     );
@@ -151,9 +151,9 @@ fn an_expression_annotation_is_kind_checked() {
 
 #[test]
 fn an_over_applied_constructor_has_no_kind() {
-    // `Pair Int Double Int`: `Pair` accepts exactly two arguments. GHC rejects
+    // `Tuple2 Int Double Int`: `Tuple2` accepts exactly two arguments. GHC rejects
     // the head's over-application rather than the whole application's kind.
-    match try_compile("f :: Pair Int Double Int -> Int; f x = 1; main = 1.0;") {
+    match try_compile("f :: Tuple2 Int Double Int -> Int; f x = 1; main = 1.0;") {
         Ok(()) => panic!("an over-applied constructor must be rejected"),
         Err(msg) => assert!(
             msg.contains("too many arguments") && msg.contains("* -> * -> *"),
@@ -167,7 +167,7 @@ fn well_kinded_types_still_compile() {
     // No behaviour change for well-kinded programs: the saturated forms are
     // exactly what the registry's arities accept.
     for src in [
-        "f :: Pair Int Double -> Int; f x = 1; main = 1.0;",
+        "f :: Tuple2 Int Double -> Int; f x = 1; main = 1.0;",
         "f :: List Double -> Int; f x = 1; main = 1.0;",
         "f :: Maybe Double -> Int; f x = 1; main = 1.0;",
         "f :: FixedBuffer Double -> Int; f x = 1; main = 1.0;",
@@ -198,7 +198,7 @@ fn kind_of_is_a_projection_of_the_registry_arity() {
     assert_eq!(env.kind_of("List"), Some(Kind::of_arity(1)));
     assert_eq!(env.kind_of("Maybe"), Some(Kind::of_arity(1)));
     assert_eq!(env.kind_of("FixedBuffer"), Some(Kind::of_arity(1)));
-    assert_eq!(env.kind_of("Pair"), Some(Kind::of_arity(2)));
+    assert_eq!(env.kind_of("Tuple2"), Some(Kind::of_arity(2)));
     assert_eq!(env.kind_of("Array"), Some(Kind::of_arity(2)));
     assert_eq!(env.kind_of("STArray"), Some(Kind::of_arity(3)));
     // A prelude `data` declaration with parameters, from `data_arities`.
@@ -260,20 +260,20 @@ fn kind_spelling_is_the_haskell_shape() {
 
 #[test]
 fn a_binary_constructor_for_a_unary_class_is_a_kind_error() {
-    // `BumpF f` binds a `* -> *` constructor; `Pair` is `* -> * -> *`.
+    // `BumpF f` binds a `* -> *` constructor; `Tuple2` is `* -> * -> *`.
     //
     // The class is `BumpF`, not `Functor`: a module that imports the Prelude
     // cannot also declare `Functor` — GHC 9.10.3 reports `Ambiguous occurrence`
     // — and this test is about the KIND rule, not about the collision.
     match try_compile(
         "typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }\n\
-         instance BumpF Pair where { bump g p = p; }\n\
+         instance BumpF Tuple2 where { bump g p = p; }\n\
          main = 1.0;",
     ) {
-        Ok(()) => panic!("`instance BumpF Pair` must be a kind error"),
+        Ok(()) => panic!("`instance BumpF Tuple2` must be a kind error"),
         Err(msg) => assert!(
             msg.contains("`BumpF` expects a type constructor of kind `* -> *`")
-                && msg.contains("`Pair` has kind `* -> * -> *`"),
+                && msg.contains("`Tuple2` has kind `* -> * -> *`"),
             "expected a kind mismatch, got: {msg}"
         ),
     }
@@ -298,14 +298,14 @@ fn a_type_for_a_constructor_class_is_a_kind_error() {
 
 #[test]
 fn a_partially_applied_head_has_the_remaining_kind() {
-    // `instance Functor (Pair Int)` = GHC's `instance Functor ((,) Int)`: one
+    // `instance Functor (Tuple2 Int)` = GHC's `instance Functor ((,) Int)`: one
     // argument is bound, so the head is `* -> *` — exactly `Functor`'s kind —
     // and must pass the KIND check.
     //
     // Proved at the checker level: DISPATCH to a head whose bound argument is a
-    // concrete type (`Pair Int`) is a separate, still-open concern (the
+    // concrete type (`Tuple2 Int`) is a separate, still-open concern (the
     // instance registry keys it by its full spelling while method dispatch
-    // resolves `Pair`), so a source-level assertion here would test the
+    // resolves `Tuple2`), so a source-level assertion here would test the
     // dispatcher, not the kind rule this task owns.
     let env = TypeEnv::with_builtins();
     let mut env = env;
@@ -321,34 +321,34 @@ fn a_partially_applied_head_has_the_remaining_kind() {
         .expect("the test class registers");
     env.check_instance_head(
         "KindsF",
-        &TypeExpr::TApp("Pair".into(), vec![TypeExpr::TName("Int".into())]),
+        &TypeExpr::TApp("Tuple2".into(), vec![TypeExpr::TName("Int".into())]),
         from,
         rill_lang::error::Span::new(0, 0),
     )
-    .expect("`Pair Int` is `* -> *`, so `instance KindsF (Pair Int)` kind-checks");
+    .expect("`Tuple2 Int` is `* -> *`, so `instance KindsF (Tuple2 Int)` kind-checks");
 
-    // The same head with the arg left abstract (`Pair a`) is also `* -> *`.
+    // The same head with the arg left abstract (`Tuple2 a`) is also `* -> *`.
     env.check_instance_head(
         "KindsF",
-        &TypeExpr::TApp("Pair".into(), vec![TypeExpr::TName("a".into())]),
+        &TypeExpr::TApp("Tuple2".into(), vec![TypeExpr::TName("a".into())]),
         from,
         rill_lang::error::Span::new(0, 0),
     )
-    .expect("`Pair a` is `* -> *`");
+    .expect("`Tuple2 a` is `* -> *`");
 
     // And the over-applied form is still rejected.
     assert!(
         env.check_instance_head(
             "KindsF",
             &TypeExpr::TApp(
-                "Pair".into(),
+                "Tuple2".into(),
                 vec![TypeExpr::TName("Int".into()), TypeExpr::TName("Int".into())],
             ),
             from,
             rill_lang::error::Span::new(0, 0),
         )
         .is_err(),
-        "`Pair Int Int` is `*`, not `* -> *`"
+        "`Tuple2 Int Int` is `*`, not `* -> *`"
     );
 }
 
@@ -389,7 +389,7 @@ fn the_prelude_loads_with_every_head_kind_checked() {
         ("Num", "FixedBuffer Double"),
         ("Buffer", "FixedBuffer Double"),
         ("Ix", "Int"),
-        ("Ix", "Pair Int Int"),
+        ("Ix", "Tuple2 Int Int"),
         ("Arrow", "Kleisli"),
     ] {
         let from = top_scope(&env);
@@ -441,10 +441,10 @@ fn a_variable_headed_instance_kind_checks() {
     )
     .expect("`instance Monoid List` must kind-check as `Monoid [a]`");
 
-    // A head whose argument is a variable is NOT an over-application: `Pair a
-    // b` is `*`, so a type-variable class accepts it (`instance C (Pair a b)`).
+    // A head whose argument is a variable is NOT an over-application: `Tuple2 a
+    // b` is `*`, so a type-variable class accepts it (`instance C (Tuple2 a b)`).
     let pair_head = TypeExpr::TApp(
-        "Pair".into(),
+        "Tuple2".into(),
         vec![TypeExpr::TName("a".into()), TypeExpr::TName("b".into())],
     );
     env.check_instance_head(
@@ -453,7 +453,7 @@ fn a_variable_headed_instance_kind_checks() {
         from,
         rill_lang::error::Span::new(0, 0),
     )
-    .expect("`instance Monoid (Pair a b)` must kind-check");
+    .expect("`instance Monoid (Tuple2 a b)` must kind-check");
 }
 
 #[test]

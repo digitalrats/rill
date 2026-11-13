@@ -3663,10 +3663,42 @@ fn array_shape<T: Transcendental, const BUF: usize>(
     ) {
         return Ok(ArrayShape::Dim1 { lo, hi });
     }
+    {
+        let kind0 = world.arena.get(f0).map(|v| {
+            format!(
+                "{}",
+                match v {
+                    Value::Record(f) => format!("Record/{}", f.len()),
+                    Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
+                    Value::Int(i) => format!("Int({i})"),
+                    other => format!("OTHER-{other:?}").chars().take(20).collect(),
+                }
+            )
+        });
+        let kind1 = world.arena.get(f1).map(|v| {
+            format!(
+                "{}",
+                match v {
+                    Value::Record(f) => format!("Record/{}", f.len()),
+                    Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
+                    Value::Int(i) => format!("Int({i})"),
+                    other => format!("OTHER-{other:?}").chars().take(20).collect(),
+                }
+            )
+        });
+    }
     match (world.arena.get(f0), world.arena.get(f1)) {
+        // A `Pair` is a product — constructor 0 of its type — so it may arrive
+        // as a TAGLESS `Record` or as a `Sum(0, …)`, INDEPENDENTLY on each side.
+        // Every combination is spelled out: the tuple whose fields are
+        // positional (`Tuple2`) is built as a `Record`, so `(Record, Record)`
+        // is the ORDINARY 2-D bounds shape now. Omitting it made every 2-D
+        // `update`/`accum` fault with "unsupported index type" while 1-D and
+        // `listArray` kept working.
         (Some(Value::Sum(_, lf)), Some(Value::Sum(_, hf)))
         | (Some(Value::Record(lf)), Some(Value::Sum(_, hf)))
         | (Some(Value::Sum(_, lf)), Some(Value::Record(hf)))
+        | (Some(Value::Record(lf)), Some(Value::Record(hf)))
             if lf.len() == 2 && hf.len() == 2 =>
         {
             // Copy the four nested field refs out of the borrow, then resolve.

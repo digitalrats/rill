@@ -19,7 +19,7 @@ fn program(src: &str) -> rill_lang::ast::Module {
 
 #[test]
 fn single_constraint_signature_roundtrips() {
-    let src = r#"listArray lo hi :: Ix i => Pair i i -> List e -> Array i e = hi;
+    let src = r#"listArray lo hi :: Ix i => Tuple2 i i -> List e -> Array i e = hi;
 main = 1.0;"#;
     let first = render(&program(src)).unwrap();
     assert!(
@@ -34,7 +34,7 @@ main = 1.0;"#;
 
 #[test]
 fn multi_constraint_signature_roundtrips() {
-    let src = r#"ixmap a b :: (Ix i, Ix j) => Pair i i -> Pair j j -> Double = a;
+    let src = r#"ixmap a b :: (Ix i, Ix j) => Tuple2 i i -> Tuple2 j j -> Double = a;
 main = 1.0;"#;
     let first = render(&program(src)).unwrap();
     assert!(
@@ -115,7 +115,7 @@ fn bare_named_fn_into_function_shaped_param_names_the_annotation() {
     // mismatch. The diagnostic must name the callee and point at annotating
     // the parameter's type (or wrapping the ref in a lambda).
     let src = r#"f p = p;
-main = ixmap (Pair { first: 0, second: 2 }) f (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]);"#;
+main = ixmap ((0, 2)) f (listArray ((0, 2)) [1.0, 2.0, 3.0]);"#;
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -137,7 +137,7 @@ main = ixmap (Pair { first: 0, second: 2 }) f (listArray (Pair { first: 0, secon
     // The lambda-literal workaround the message recommends still compiles and
     // runs: the diagnostic must not fire on a real function value.
     let ok = r#"f p = p;
-main = ixmap (Pair { first: 0, second: 2 }) (\x -> x) (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]);"#;
+main = ixmap ((0, 2)) (\x -> x) (listArray ((0, 2)) [1.0, 2.0, 3.0]);"#;
     let (ok_defs, ok_expr) = ok
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");

@@ -108,11 +108,11 @@ fn fault(src: &str) -> String {
     })
 }
 
-/// The two field VALUES of a `Pair` record, resolved through the arena.
+/// The two field VALUES of a `Tuple2` record, resolved through the arena.
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
         Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
-        other => panic!("expected a Pair record, got {other:?}"),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
     };
     (
         prog.arena().get(fields[0]).expect("first resolves").clone(),
@@ -175,10 +175,7 @@ fn vector(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
 /// A 2-D bounds expression `((r1, c1), (r2, c2))`, parenthesized so it stays
 /// one argument in a juxtaposition application.
 fn b2(r1: i64, c1: i64, r2: i64, c2: i64) -> String {
-    format!(
-        "(Pair {{ first: Pair {{ first: {r1}, second: {c1} }}, \
-          second: Pair {{ first: {r2}, second: {c2} }} }})"
-    )
+    format!("((({r1}, {c1}), ({r2}, {c2})))")
 }
 
 /// A bounds expression for the 3x3 matrix `M3`.
@@ -194,18 +191,18 @@ fn m3() -> String {
     )
 }
 
-/// A `Pair Int Int` cell literal.
+/// A `Tuple2 Int Int` cell literal.
 fn cell(i: i64, j: i64) -> String {
-    format!("(Pair {{ first: {i}, second: {j} }})")
+    format!("({i}, {j})")
 }
 
-/// A `(cell, value)` association literal in the surface's `Pair i e` shape.
+/// A `(cell, value)` association literal in the surface's `Tuple2 i e` shape.
 ///
 /// The value is formatted with `Debug` so it always carries a decimal point
 /// (`10.0`, not `10`): an integer-looking literal would type as `Int` and a
-/// `List (Pair i Double)` association list would not unify.
+/// `List (Tuple2 i Double)` association list would not unify.
 fn assoc(i: i64, j: i64, v: f64) -> String {
-    format!("Pair {{ first: {}, second: {v:?} }}", cell(i, j))
+    format!("({}, {v:?})", cell(i, j))
 }
 
 /// Run `src` and return its `Double` value output.
@@ -223,7 +220,7 @@ fn float_of(src: &str) -> f64 {
 
 #[test]
 fn bang_out_of_range_is_a_clean_fault_not_a_panic() {
-    let arr = "(listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0])";
+    let arr = "(listArray ((0, 2)) [10.0, 20.0, 30.0])";
     // Above the upper bound and below the lower bound: both are out of range.
     for i in ["3", "-1"] {
         let msg = fault(&format!("main = {arr} ! {i};"));
@@ -238,7 +235,7 @@ fn bang_out_of_range_is_a_clean_fault_not_a_panic() {
 fn the_prefix_accessor_faults_out_of_range_like_bang() {
     // `(!) a i` is the SAME function as `a ! i` (System FC: an infix operator
     // is its function form), so it must reject the same offsets.
-    let arr = "(listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0])";
+    let arr = "(listArray ((0, 2)) [10.0, 20.0, 30.0])";
     for i in ["3", "-1"] {
         let msg = fault(&format!("main = (!) {arr} {i};"));
         assert!(
@@ -252,7 +249,7 @@ fn the_prefix_accessor_faults_out_of_range_like_bang() {
 fn bang_out_of_range_below_a_non_zero_origin_is_a_clean_fault() {
     // Bounds 2..=4: the offsets of 1 and 5 are -1 and 3, both outside the
     // stored element range. The origin must not turn them into in-range reads.
-    let arr = "(listArray (Pair { first: 2, second: 4 }) [10.0, 20.0, 30.0])";
+    let arr = "(listArray ((2, 4)) [10.0, 20.0, 30.0])";
     for i in ["1", "5"] {
         let msg = fault(&format!("main = {arr} ! {i};"));
         assert!(
@@ -280,7 +277,7 @@ fn two_dimensional_bang_out_of_range_is_a_clean_fault() {
 #[test]
 fn two_dimensional_prefix_accessor_faults_out_of_range_like_bang() {
     // `(!)` is `!`'s function form, so it must reject the same cells — for both
-    // a `Pair Int Int` index and a column overflow.
+    // a `Tuple2 Int Int` index and a column overflow.
     let msg = fault(&format!("main = (!) {} {};", m3(), cell(0, 3)));
     assert!(
         msg.contains("out of range"),
@@ -462,8 +459,8 @@ fn update_leaves_the_source_matrix_unchanged() {
     // The updated array is read FIRST and the original SECOND: an in-place
     // update would leak the new value into the original's read.
     let src = format!(
-        "main = (\\arr -> Pair {{ first: (update arr [{}]) ! {}, \
-          second: arr ! {} }}) {};",
+        "main = (\\arr -> ((update arr [{}]) ! {}, \
+          arr ! {})) {};",
         assoc(1, 1, 99.0),
         cell(1, 1),
         cell(1, 1),
@@ -527,7 +524,7 @@ fn array_builds_a_matrix_with_undefined_holes_for_unlisted_cells() {
     );
     // Bounds read back; the listed cells read their values through `!`.
     let src = format!(
-        "main = (\\a -> Pair {{ first: arrayBounds a, second: Pair {{ first: a ! {}, second: a ! {} }} }}) ({arr});",
+        "main = (\\a -> (arrayBounds a, (a ! {}, a ! {}))) ({arr});",
         cell(0, 1),
         cell(1, 2)
     );
@@ -562,7 +559,7 @@ fn ixmap_transposes_a_three_by_two_matrix() {
     // orientation, so an accidentally-symmetric implementation cannot pass
     // both.
     let src = format!(
-        "main = ixmap {} (\\ p -> Pair {{ first: p.second, second: p.first }}) \
+        "main = ixmap {} (\\ p -> (snd p, fst p)) \
          (listArray {} [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);",
         b2(0, 0, 1, 2),
         b2(0, 0, 2, 1)
@@ -583,11 +580,11 @@ fn ixmap_with_shifted_bounds_reaches_the_source_cells_through_both_origins() {
     // different origins are in play at once.
     //
     // The map stays a pure projection on purpose: arithmetic on a record
-    // projection inside a λ-literal is not typeable today (`p.second - k` has
+    // projection inside a λ-literal is not typeable today (`snd p - k` has
     // no Int operand to pin the literal), which is a general inference
     // limitation unrelated to arrays.
     let src = format!(
-        "main = ixmap {} (\\ p -> Pair {{ first: p.second, second: p.first }}) \
+        "main = ixmap {} (\\ p -> (snd p, fst p)) \
          (listArray {} [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);",
         b2(2, 1, 4, 2),
         b2(1, 2, 2, 4)
@@ -601,7 +598,7 @@ fn ixmap_with_shifted_bounds_reaches_the_source_cells_through_both_origins() {
 #[test]
 fn ixmap_faults_when_the_index_map_leaves_the_source_bounds() {
     let msg = fault(&format!(
-        "main = ixmap {} (\\ p -> Pair {{ first: 0, second: 3 }}) {};",
+        "main = ixmap {} (\\ p -> (0, 3)) {};",
         b2(0, 0, 0, 0),
         m3()
     ));
@@ -618,11 +615,7 @@ fn a_reindexed_matrix_is_indexable_and_remappable_without_a_binding() {
     // nests — the inner call is the outer call's ARGUMENT, not a recursive
     // reference to the definition being expanded — so neither may be rejected
     // as a "recursive class-constrained definition".
-    let transposed = format!(
-        "(ixmap {} (\\ p -> Pair {{ first: p.second, second: p.first }}) {})",
-        m3_bounds(),
-        m3()
-    );
+    let transposed = format!("(ixmap {} (\\ p -> (snd p, fst p)) {})", m3_bounds(), m3());
     // Transposed (1,0) is the source's (0,1) = 2.0.
     let value = with_output(
         &format!("main = {transposed} ! {};", cell(1, 0)),
@@ -636,8 +629,8 @@ fn a_reindexed_matrix_is_indexable_and_remappable_without_a_binding() {
     // `transpose . transpose` is the identity, read without ever binding the
     // intermediate array to a name.
     let twice = format!(
-        "(ixmap {b} (\\ p -> Pair {{ first: p.second, second: p.first }}) \
-         (ixmap {b} (\\ p -> Pair {{ first: p.second, second: p.first }}) {m}))",
+        "(ixmap {b} (\\ p -> (snd p, fst p)) \
+         (ixmap {b} (\\ p -> (snd p, fst p)) {m}))",
         b = m3_bounds(),
         m = m3()
     );
@@ -654,10 +647,10 @@ fn a_reindexed_matrix_is_indexable_and_remappable_without_a_binding() {
 fn vector_update_and_accum_preserve_the_declared_origin() {
     // Non-zero origin: the offsets are relative to `2`, so cell 2 is the first
     // stored element and cell 4 the last.
-    let arr = "(listArray (Pair { first: 2, second: 4 }) [10.0, 20.0, 30.0])";
+    let arr = "(listArray ((2, 4)) [10.0, 20.0, 30.0])";
     let (prog, v) = run(&format!(
-        "main = accum (\\ a -> \\ b -> a + b) (update {arr} [Pair {{ first: 4, second: 1.0 }}]) \
-           [Pair {{ first: 4, second: 30.0 }}];"
+        "main = accum (\\ a -> \\ b -> a + b) (update {arr} [(4, 1.0)]) \
+           [(4, 30.0)];"
     ));
     let (values, (low, high)) = vector(&prog, &v);
     assert_eq!((low, high), (2, 4), "the origin survives both operations");
@@ -692,7 +685,7 @@ fn the_accessor_composes_inside_a_larger_expression() {
 #[test]
 fn an_array_passes_through_a_function_as_a_value() {
     // Arrays are ordinary first-class values: a λ may take one and index it.
-    // The parameter is typed `Array (Pair Int Int) Double` by the ARGUMENT, so
+    // The parameter is typed `Array (Tuple2 Int Int) Double` by the ARGUMENT, so
     // the accessor inside the body dispatches to the array definition rather
     // than to a numeric fallback.
     let src = format!("main = (\\ m -> m ! {}) {};", cell(1, 2), m3());
@@ -744,24 +737,24 @@ fn the_accessor_feeds_a_condition() {
 // methods in the language, so a USER instance with trivial bodies runs and
 // computes the offsets; CONSTRUCTION (`array` = `arrayFromAssocs`) resolves the
 // bounds shape in the INTERPRETER, which only knows the two prelude index
-// shapes (`Int`, `Pair Int Int`) — so a custom index type faults cleanly
+// shapes (`Int`, `Tuple2 Int Int`) — so a custom index type faults cleanly
 // ("unsupported index type") instead of being flattened.
 #[test]
 fn q1_user_ix_instances_keep_reads_working_but_array_construction_faults() {
-    // A user `Ix (Pair Int (Pair Int Int))` with deliberately trivial bodies.
+    // A user `Ix (Tuple2 Int (Tuple2 Int Int))` with deliberately trivial bodies.
     // The read is driven entirely by these bodies: `listArray` takes its size
     // from `rangeSize` (1) and `!` takes its offset from `index` (0) through
     // `checkedOffset` — never from the interpreter's shape table.
     let ix = r#"
-        instance Ix (Pair Int (Pair Int Int)) where {
-            range b = [b.first];
+        instance Ix (Tuple2 Int (Tuple2 Int Int)) where {
+            range b = [fst b];
             index b i = 0;
             inRange b i = true;
             rangeSize b = 1;
         }
     "#;
-    let bounds = "Pair { first: Pair { first: 0, second: Pair { first: 0, second: 0 } }, second: Pair { first: 0, second: Pair { first: 0, second: 0 } } }";
-    let index = "Pair { first: 0, second: Pair { first: 0, second: 0 } }";
+    let bounds = "((0, (0, 0)), (0, (0, 0)))";
+    let index = "(0, (0, 0))";
 
     // Read: `listArray bounds [7.5]` demands `rangeSize bounds` == 1 element,
     // then `! index` reads flat offset `index bounds index` == 0 -> 7.5.
@@ -777,7 +770,7 @@ fn q1_user_ix_instances_keep_reads_working_but_array_construction_faults() {
     // Construction: the very same index type is out of the interpreter's shape
     // table, so `array` faults cleanly instead of flattening the custom index.
     let msg = fault(&format!(
-        "{ix}\nbounds_ref = {bounds};\nmain = array bounds_ref [Pair {{ first: {index}, second: 9.0 }}];"
+        "{ix}\nbounds_ref = {bounds};\nmain = array bounds_ref [({index}, 9.0)];"
     ));
     assert!(
         msg.contains("arrayFromAssocs") && msg.contains("unsupported index type"),

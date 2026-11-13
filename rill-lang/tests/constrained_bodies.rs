@@ -49,9 +49,9 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
 
 #[test]
 fn a_constrained_scheme_carries_its_constraint() {
-    // `mk :: Ix i => Pair i i -> Int` is a class-constrained definition: its
+    // `mk :: Ix i => Tuple2 i i -> Int` is a class-constrained definition: its
     // scheme must carry the class context as `(class, type variable)`.
-    let src = "mk p :: Ix i => Pair i i -> Int = rangeSize p;\nunused = 0.0;";
+    let src = "mk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nunused = 0.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
     let typed = infer_module(&prog, Mode::Strict).expect("a constrained signature must typecheck");
@@ -67,7 +67,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     assert_eq!(class, "Ix", "the constraint names its class");
     // The recorded id must be a variable of the SCHEME's own type (not a
     // dangling id from a throwaway conversion): the class variable `i` appears
-    // in `Pair i i` and is quantified by the scheme.
+    // in `Tuple2 i i` and is quantified by the scheme.
     assert!(
         scheme.vars.contains(var),
         "the constraint's variable {:?} must be quantified by the scheme (vars {:?})",
@@ -92,7 +92,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     // order, each paired with its OWN variable (two constraints must not
     // collapse onto one variable id).
     let multi =
-        "module Test where\ntwo p q :: (Ix i, Ix j) => Pair i i -> Pair j j -> Int = rangeSize p;\nmain = 0.0;";
+        "module Test where\ntwo p q :: (Ix i, Ix j) => Tuple2 i i -> Tuple2 j j -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(multi).unwrap();
     let prog = parse(&toks, multi.as_bytes()).unwrap();
     let typed =
@@ -114,7 +114,7 @@ fn a_constrained_scheme_carries_its_constraint() {
         first, second,
         "each constraint keeps its own type variable ({first} vs {second})"
     );
-    // `b : Pair i i` pins the first; `j` appears only in the SECOND argument,
+    // `b : Tuple2 i i` pins the first; `j` appears only in the SECOND argument,
     // so it is a distinct variable the type still mentions.
     assert!(mentions_var(&scheme.ty.vty, first));
     assert!(mentions_var(&scheme.ty.vty, second));
@@ -122,7 +122,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     // The `forall`-wrapped spelling (`forall i. Ix i => …`, Haskell 2010)
     // carries the same constraint — the context sits under the binder.
     let foralled =
-        "module Test where\nmk2 p :: forall i. Ix i => Pair i i -> Int = rangeSize p;\nmain = 0.0;";
+        "module Test where\nmk2 p :: forall i. Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(foralled).unwrap();
     let prog = parse(&toks, foralled.as_bytes()).unwrap();
     let typed = infer_module(&prog, Mode::Strict).expect("a forall-wrapped context must typecheck");
@@ -234,7 +234,7 @@ fn dict_has_no_data_interpretation() {
         ValueTy::String,
         ValueTy::buffer_ty(&env, ValueTy::Double),
         ValueTy::Unit,
-        ValueTy::Con(env.intern("Pair"), vec![]),
+        ValueTy::Con(env.intern("Tuple2"), vec![]),
         ValueTy::Con(env.intern("Wrap"), vec![]),
         ValueTy::Con(env.intern("List"), vec![]),
         ValueTy::thunk(ValueTy::Double, ValueTy::Int),
@@ -266,8 +266,8 @@ fn dict_has_no_data_interpretation() {
 // Task 3: a constrained definition's body IS typed, once, under a GIVEN
 // constraint (design §3.0).
 //
-// `mk p :: Ix i => Pair i i -> Int = rangeSize p` is the judgement
-// `Ix i => Pair i i -> Int`: `i` is ASSUMED, not solved. The body is therefore
+// `mk p :: Ix i => Tuple2 i i -> Int = rangeSize p` is the judgement
+// `Ix i => Tuple2 i i -> Int`: `i` is ASSUMED, not solved. The body is therefore
 // type-checked at LOAD for every `i`, and each method call inside it resolves
 // against the GIVEN (abstract) dictionary. A concrete type with no instance is
 // still a COMPILE error — but at the call site that supplies it.
@@ -317,7 +317,7 @@ fn a_constrained_body_is_type_checked() {
     // Before Task 3 the body was skipped entirely (`infer_def_body` returned the
     // signature's result), so this program compiled.
     let msg = type_err(
-        "module Test where\nmk p :: Ix i => Pair i i -> Int = \"not an Int\";\nmain = 0.0;",
+        "module Test where\nmk p :: Ix i => Tuple2 i i -> Int = \"not an Int\";\nmain = 0.0;",
     );
     assert!(
         msg.contains("String") && msg.contains("Int"),
@@ -327,7 +327,7 @@ fn a_constrained_body_is_type_checked() {
     // A body naming an unknown function is rejected too — the body is really
     // walked, not merely result-checked.
     let msg = type_err(
-        "module Test where\nmk p :: Ix i => Pair i i -> Int = missing_helper p;\nmain = 0.0;",
+        "module Test where\nmk p :: Ix i => Tuple2 i i -> Int = missing_helper p;\nmain = 0.0;",
     );
     assert!(
         msg.contains("missing_helper"),
@@ -337,7 +337,7 @@ fn a_constrained_body_is_type_checked() {
     // The NEGATIVE control: the same shape, well typed, is accepted — so the
     // rejections above come from the body's content, not from constrained
     // bodies being untypeable in general.
-    typed("module Test where\nmk p :: Ix i => Pair i i -> Int = rangeSize p;\nmain = 0.0;");
+    typed("module Test where\nmk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = 0.0;");
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn no_instance_is_still_a_compile_error() {
     // The body is typed once, so the constraint is discharged at each CALL SITE.
     // A concrete index type with no instance cannot supply the dictionary and
     // must fail at compile time — never fall back to a runtime lookup.
-    let src = "mk p :: Ix i => Pair i i -> Int = rangeSize p;\nprobe = mk (Pair { first: true, second: false });";
+    let src = "mk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nprobe = mk ((true, false));";
     let msg = type_err(src);
     assert!(
         msg.contains("no instance of `Ix` for type `Bool`"),
@@ -448,16 +448,14 @@ fn no_instance_is_still_a_compile_error() {
 
     // The same definition applied at a type that DOES have an instance
     // typechecks, so the error above is the missing instance and nothing else.
-    typed(
-        "mk p :: Ix i => Pair i i -> Int = rangeSize p;\nmain = mk (Pair { first: 0, second: 9 });",
-    );
+    typed("mk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = mk ((0, 9));");
 }
 
 #[test]
 fn an_ix_body_still_compiles() {
     // The prelude's array surface is written as constrained definitions; every
     // one of them must still typecheck now that its body is actually inferred.
-    let body = "x = (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) ! 1;";
+    let body = "x = (listArray ((0, 2)) [1.0, 2.0, 3.0]) ! 1;";
     let toks = tokenize(body).unwrap();
     let prog = parse(&toks, body.as_bytes()).unwrap();
     infer_module(&prog, Mode::Strict)
@@ -466,10 +464,7 @@ fn an_ix_body_still_compiles() {
     // ... and they still RUN. The value exercises `listArray` (whose body calls
     // the GIVEN `rangeSize`) and the accessor `(!)` (whose body calls the GIVEN
     // `inRange` and `index`, the latter being the `Ix` METHOD).
-    let (decls, expr) = (
-        "",
-        "(listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) ! 1",
-    );
+    let (decls, expr) = ("", "(listArray ((0, 2)) [1.0, 2.0, 3.0]) ! 1");
     let world = eval_with(decls, expr, rill_lang::ffi::ForeignRegistry::<f32>::new())
         .expect("the array helpers must keep working end to end");
     let v = world

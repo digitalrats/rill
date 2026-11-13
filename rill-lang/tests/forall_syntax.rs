@@ -133,15 +133,15 @@ fn forall_two_arg_method_compiles() {
 
 #[test]
 fn forall_with_class_context_parses_and_discharges() {
-    // `forall i. Ix i => Pair i i -> i -> Int` — the quantified spelling of a
+    // `forall i. Ix i => Tuple2 i i -> i -> Int` — the quantified spelling of a
     // class context (Haskell 2010), the same shape the unquantified
-    // `constrained_signatures.rs` suites exercise. `Ix` and its `Int`/`Pair
+    // `constrained_signatures.rs` suites exercise. `Ix` and its `Int`/`Tuple2
     // Int Int` instances ship in the prelude. A class context after the
     // binder was previously a parse error: `parse_forall_type` parsed only a
     // bare type expression after the `.`, so the `Ix i =>` context made the
     // parser fail on the `=>`.
     let src = r#"
-        off b ix :: forall i. Ix i => Pair i i -> i -> Int = index b ix;
+        off b ix :: forall i. Ix i => Tuple2 i i -> i -> Int = index b ix;
         main = off (0, 9) 9;
     "#;
     // The call discharges the prelude `Ix Int` instance: `index b i = i -

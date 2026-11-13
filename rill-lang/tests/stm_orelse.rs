@@ -9,7 +9,7 @@
 //! # The shape bug this settled
 //!
 //! `orElse` is an STM EFFECT, so like every STM effect it must yield a VALUE and
-//! let the shared tail wrap it in `Pair(next_state, value)`. It originally
+//! let the shared tail wrap it in `Tuple2(next_state, value)`. It originally
 //! returned the branch's PAIR straight through, so the tail wrapped a pair inside
 //! another pair and `atomically` read the wrong field — `orElse (return 3.0) …`
 //! failed with "thunk body produced no result" while the retry path happened to

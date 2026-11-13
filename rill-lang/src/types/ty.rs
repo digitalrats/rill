@@ -955,7 +955,7 @@ pub struct InstanceInfo {
     ///
     /// This cannot be recovered from `head` + `head_args` (measured, and the
     /// reason OD-67 blocked the dispatch rewrite): a bare head (`TName("List")`)
-    /// and a fully concrete one (`TApp("Pair",[Int,Int])`) both have
+    /// and a fully concrete one (`TApp("Tuple2",[Int,Int])`) both have
     /// `head_args == []`, so the ONLY difference is the SHAPE of `head`, which
     /// no pass can read as "for all a". Consequences of guessing instead,
     /// measured earlier: giving a bare head `type_ctor_arity` fresh variables
@@ -1903,29 +1903,29 @@ typeclass Enum a where {
 --  standard prelude, and every offset they compute is an `Int`,
 --  so the flat array primitives only ever see integers.
 typeclass Ix i where {
-    range: Pair i i -> List i;
-    index: Pair i i -> i -> Int;
-    inRange: Pair i i -> i -> Bool;
-    rangeSize: Pair i i -> Int;
+    range: Tuple2 i i -> List i;
+    index: Tuple2 i i -> i -> Int;
+    inRange: Tuple2 i i -> i -> Bool;
+    rangeSize: Tuple2 i i -> Int;
 }
 
 data Kleisli m a b = Kleisli { unKleisli: a -> m b };
 
 typeclass Arrow a where {
     arr: (b -> c) -> a b c;
-    first: a b c -> a (Pair b d) (Pair c d);
+    first: a b c -> a (Tuple2 b d) (Tuple2 c d);
     compose: a b c -> a c d -> a b d;
-    second: a b c -> a (Pair d b) (Pair d c) =
-        k (compose (compose (arr (\ p -> Pair { first: p.second, second: p.first })) (first k)) (arr (\ p -> Pair { first: p.second, second: p.first })));
-    both: a b c -> a d e -> a (Pair b d) (Pair c e) =
+    second: a b c -> a (Tuple2 d b) (Tuple2 d c) =
+        k (compose (compose (arr (\ p -> case p of { (a, b) -> Tuple2 (b) (a) })) (first k)) (arr (\ p -> case p of { (a, b) -> Tuple2 (b) (a) })));
+    both: a b c -> a d e -> a (Tuple2 b d) (Tuple2 c e) =
         f g (compose (first f) (second g));
-    fan: a b c -> a b d -> a b (Pair c d) =
-        f g (compose (arr (\ x -> Pair { first: x, second: x })) (both f g));
+    fan: a b c -> a b d -> a b (Tuple2 c d) =
+        f g (compose (arr (\ x -> Tuple2 (x) (x))) (both f g));
 }
 
 instance (Monad m) => Arrow (Kleisli m) where {
     arr f = Kleisli (\ x -> return (f x));
-    first k = Kleisli (\ p -> k.unKleisli p.first >>= (\ z -> return (Pair { first: z, second: p.second })));
+    first k = Kleisli (\ p -> case p of { (a, b) -> k.unKleisli a >>= (\ z -> return (Tuple2 (z) (b))) });
     compose k1 k2 = Kleisli (\ x -> k1.unKleisli x >>= (\ y -> k2.unKleisli y));
 }
 
@@ -2052,7 +2052,7 @@ instance Real Integer where { }
 --
 --  Every method below is therefore spelled out, and each one is
 --  SELF-CONTAINED: no instance body dispatches a sibling method of its own
---  class, the same reason `Ix (Pair Int Int)` inlines its arithmetic.
+--  class, the same reason `Ix (Tuple2 Int Int)` inlines its arithmetic.
 instance Eq (Ratio a) where {
     (==) x y = x.__ratioNum * y.__ratioDen == y.__ratioNum * x.__ratioDen;
     (/=) x y = if x.__ratioNum * y.__ratioDen == y.__ratioNum * x.__ratioDen then False else True;
@@ -2365,7 +2365,7 @@ data STArray s i e;
 --  GHC has none, and a record field would make the monad's own bodies project a
 --  field whose type mentions the class variable, which cannot be resolved where
 --  the dictionary is built.
-newtype ST s a = ST (STState -> Pair STState a);
+newtype ST s a = ST (STState -> Tuple2 STState a);
 --  The unwrapping FUNCTION `runST` already names is the region runner below;
 --  these two are the plain projections the monad bodies need (GHC spells them
 --  by pattern-matching the newtype directly, which rill also allows — the
@@ -2377,12 +2377,12 @@ data TVar a;
 -- phantom region parameter: `atomically` is the only way to run one, and a
 -- `TVar` is shared across threads by design, so there is nothing to isolate.
 --  A newtype with a positional field, like `ST` (GHC: `newtype STM a`).
-newtype STM a = STM (STState -> Pair STState a);
+newtype STM a = STM (STState -> Tuple2 STState a);
 -- The state-threading IO monad: `IO a` is an action from the real-world token
 -- to the advanced token AND the result. The runner supplies `realWorld`; the
 -- `World` token itself is an opaque value only the runtime holds.
 --  A newtype with a positional field, like `ST` (GHC: `newtype IO a`).
-newtype IO a = IO (World -> Pair World a);
+newtype IO a = IO (World -> Tuple2 World a);
 -- Opaque stream handles: only runtime effects create them, so no program text
 -- can construct, project, or match one (`fromList`/`stdout` are values/effects
 -- that yield a handle).
@@ -2410,13 +2410,13 @@ instance Functor Maybe where {
 --  `Monad`/`Applicative` instances in this prelude use these as their `fmap`;
 --  written out because a superclass instance is REQUIRED, not synthesised.
 instance Functor (ST s) where {
-    fmap g m = ST (\s -> case m of { ST run -> case run s of { p -> Pair { first: p.first, second: g p.second } } });
+    fmap g m = ST (\s -> case m of { ST run -> case run s of { p -> case p of { (st, a) -> Tuple2 (st) (g a) } } });
 }
 instance Functor STM where {
-    fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> Pair { first: p.first, second: g p.second } } });
+    fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> case p of { (st, a) -> Tuple2 (st) (g a) } } });
 }
 instance Functor IO where {
-    fmap g m = IO (\w -> case m of { IO run -> case run w of { p -> Pair { first: p.first, second: g p.second } } });
+    fmap g m = IO (\w -> case m of { IO run -> case run w of { p -> case p of { (st, a) -> Tuple2 (st) (g a) } } });
 }
 
 --  The tower is EXPLICIT, as in GHC 9.10.3: `instance Monad T` REQUIRES
@@ -2445,21 +2445,21 @@ instance Monad List where {
 }
 
 instance Applicative (ST s) where {
-    pure x = ST (\s -> Pair { first: s, second: x });
-    (<*>) mf mx = ST (\s -> case mf of { ST runf -> case runf s of { p -> case mx of { ST runx -> case runx p.first of { q -> Pair { first: q.first, second: p.second q.second } } } } });
+    pure x = ST (\s -> Tuple2 (s) (x));
+    (<*>) mf mx = ST (\s -> case mf of { ST runf -> case runf s of { p -> case p of { (st, f) -> case mx of { ST runx -> case runx st of { q -> case q of { (st2, a) -> Tuple2 (st2) (f a) } } } } } });
 }
 instance Monad (ST s) where {
-    return x = ST (\s -> Pair { first: s, second: x });
-    (>>=) act k = ST (\s -> case act of { ST run -> case run s of { p -> case k p.second of { ST run2 -> run2 p.first } } });
+    return x = ST (\s -> Tuple2 (s) (x));
+    (>>=) act k = ST (\s -> case act of { ST run -> case run s of { p -> case p of { (st, a) -> case k a of { ST run2 -> run2 st } } } });
 };
 
 instance Applicative STM where {
-    pure x = STM (\s -> Pair { first: s, second: x });
-    (<*>) mf mx = STM (\s -> case mf of { STM runf -> case runf s of { p -> case mx of { STM runx -> case runx p.first of { q -> Pair { first: q.first, second: p.second q.second } } } } });
+    pure x = STM (\s -> Tuple2 (s) (x));
+    (<*>) mf mx = STM (\s -> case mf of { STM runf -> case runf s of { p -> case p of { (st, f) -> case mx of { STM runx -> case runx st of { q -> case q of { (st2, a) -> Tuple2 (st2) (f a) } } } } } });
 }
 instance Monad STM where {
-    return x = STM (\s -> Pair { first: s, second: x });
-    (>>=) act k = STM (\s -> case act of { STM run -> case run s of { p -> case k p.second of { STM run2 -> run2 p.first } } });
+    return x = STM (\s -> Tuple2 (s) (x));
+    (>>=) act k = STM (\s -> case act of { STM run -> case run s of { p -> case p of { (st, a) -> case k a of { STM run2 -> run2 st } } } });
 };
 
 instance Applicative IO where {
@@ -2467,21 +2467,21 @@ instance Applicative IO where {
     --      pure = returnIO; (*>) = thenIO; (<*>) = ap; liftA2 = liftM2
     --      returnIO x = IO (\s -> (# s, x #))
     --      thenIO (IO m) k = IO (\s -> case m s of (# new_s, _ #) -> unIO k new_s)
-    --  Every body below is a STRICT `case` on the action's Pair, never a `let`:
+    --  Every body below is a STRICT `case` on the action's Tuple2, never a `let`:
     --  a `let` is lazy, so `let p = case act of { IO run -> run w } in …` binds
     --  the pair WITHOUT running `act`. `(>>=)` still ran it by projecting
     --  `p.second`, but `(*>)` discards that component, so its action never ran:
     --  measured `(*>) a b` printed "b" and `do { a; b }` printed "ba".
-    pure x = IO (\w -> Pair { first: w, second: x });
-    (<*>) mf mx = IO (\w -> case mf of { IO runf -> case runf w of { p -> case mx of { IO runx -> case runx p.first of { q -> Pair { first: q.first, second: p.second q.second } } } } });
-    (*>) m k = IO (\w -> case m of { IO run -> case run w of { p -> case k of { IO run2 -> run2 p.first } } });
+    pure x = IO (\w -> Tuple2 (w) (x));
+    (<*>) mf mx = IO (\w -> case mf of { IO runf -> case runf w of { p -> case p of { (st, f) -> case mx of { IO runx -> case runx st of { q -> case q of { (st2, a) -> Tuple2 (st2) (f a) } } } } } });
+    (*>) m k = IO (\w -> case m of { IO run -> case run w of { p -> case p of { (st, _) -> case k of { IO run2 -> run2 st } } } });
 }
 instance Monad IO where {
-    return x = IO (\w -> Pair { first: w, second: x });
+    return x = IO (\w -> Tuple2 (w) (x));
     --  As GHC declares it: `(>>) = (*>)` and `(>>=) = bindIO`, with
     --  `bindIO (IO m) k = IO (\s -> case m s of (# new_s, a #) -> unIO (k a) new_s)`.
     (>>) m k = (*>) m k;
-    (>>=) act k = IO (\w -> case act of { IO run -> case run w of { p -> case k p.second of { IO run2 -> run2 p.first } } });
+    (>>=) act k = IO (\w -> case act of { IO run -> case run w of { p -> case p of { (st, a) -> case k a of { IO run2 -> run2 st } } } });
 };
 
 --  ---------------------------------------------------------------------------
@@ -2494,7 +2494,7 @@ instance Monad IO where {
 --
 --  OFFSETS for construction/update/accum (`arrayFromAssocs`, `arrayUpdate`,
 --  `arrayAccum`) are now resolved BY THE PRIMITIVES against the stored bounds
---  for the two prelude index shapes (`Int`, `Pair Int Int`) — a structural
+--  for the two prelude index shapes (`Int`, `Tuple2 Int Int`) — a structural
 --  limitation: building an array over a user-defined index type faults
 --  "unsupported index type". READS stay language-side, through
 --  `checkedOffset`/`(!)`, so user `Ix` instances keep working for `!`
@@ -2533,9 +2533,9 @@ instance Monad IO where {
 --  enumeration, so counting it would be circular in spirit.
 instance Ix Int where {
     range b = listRange b;
-    index b i = i - b.first;
-    inRange b i = (b.first <= i) && (i <= b.second);
-    rangeSize b = b.second - b.first + 1;
+    index b i = case b of { (lo, _) -> i - lo };
+    inRange b i = case b of { (lo, hi) -> (lo <= i) && (i <= hi) };
+    rangeSize b = case b of { (lo, hi) -> hi - lo + 1 };
 }
 --  The standard `Ix Integer` instance (Haskell 2010 §Data.Ix). It is not
 --  decoration: `default (Integer, Double)` — the list `Ix Integer` shares with
@@ -2545,7 +2545,7 @@ instance Ix Int where {
 --  equations as `Ix Int`; the element track follows the bounds operand.
 instance Ix Integer where {
     range b = listRange b;
-    -- `index : Pair i i -> i -> Int` and `rangeSize : (i, i) -> Int` are `Int`s
+    -- `index : Tuple2 i i -> i -> Int` and `rangeSize : (i, i) -> Int` are `Int`s
     -- by the CLASS's own signatures, while the arithmetic here is `Integer`. GHC
     -- derives both with `fromIntegral` from `Integral Integer`; rill has no
     -- `Integral`, and `fromInteger :: Integer -> Int` is the same narrowing (it
@@ -2555,34 +2555,34 @@ instance Ix Integer where {
     -- class cannot resolve the second dispatch (there is one dictionary being
     -- built), so `range b` is written out as `listRange b` and the bound test as
     -- the field comparison it is.
-    index b i = fromInteger (i - b.first);
-    inRange b i = (b.first <= i) && (i <= b.second);
-    rangeSize b = fromInteger (b.second - b.first + 1);
+    index b i = case b of { (lo, _) -> fromInteger (i - lo) };
+    inRange b i = case b of { (lo, hi) -> (lo <= i) && (i <= hi) };
+    rangeSize b = case b of { (lo, hi) -> fromInteger (hi - lo + 1) };
 }
 
---  2-D indices, row-major over `Pair Int Int`. The instance is SELF-CONTAINED on
+--  2-D indices, row-major over `Tuple2 Int Int`. The instance is SELF-CONTAINED on
 --  purpose: the per-coordinate arithmetic is inlined instead of dispatching the
 --  `Ix Int` sibling method, so an instance body never depends on instance
 --  resolution of its own class (the same class variable would have to be solved
 --  twice). `range` builds the grid with `concat_map`/`map` over two inclusive
 --  `listRange`s — no recursion, which strict mode bans.
-instance Ix (Pair Int Int) where {
-    range b = concat_map (\ i1 -> map (\ i2 -> Pair { first: i1, second: i2 }) (listRange (Pair { first: (b.first).second, second: (b.second).second }))) (listRange (Pair { first: (b.first).first, second: (b.second).first }));
-    index b i = (i.first - (b.first).first) * ((b.second).second - (b.first).second + 1) + (i.second - (b.first).second);
-    inRange b i = ((b.first).first <= i.first) && (i.first <= (b.second).first) && ((b.first).second <= i.second) && (i.second <= (b.second).second);
-    rangeSize b = ((b.second).first - (b.first).first + 1) * ((b.second).second - (b.first).second + 1);
+instance Ix (Tuple2 Int Int) where {
+    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> Tuple2 (i1) (i2)) (listRange (Tuple2 (lo2) (hi2)))) (listRange (Tuple2 (lo1) (hi1))) };
+    index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (i1 - lo1) * (hi2 - lo2 + 1) + (i2 - lo2) } };
+    inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (lo1 <= i1) && (i1 <= hi1) && (lo2 <= i2) && (i2 <= hi2) } };
+    rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> (hi1 - lo1 + 1) * (hi2 - lo2 + 1) };
 }
 
 --  The 2-D `Integer` counterpart, for the same reason as the 1-D one:
 --  `default (Integer, Double)` sends an unconstrained bounds pair to `Integer`,
---  and a `Pair Integer Integer` index must then have its instance. The offset and
+--  and a `Tuple2 Integer Integer` index must then have its instance. The offset and
 --  the count are `Int`s by the class's signatures, so they narrow through
 --  `fromInteger` (see the 1-D note); `range` is spelled out for the same reason.
-instance Ix (Pair Integer Integer) where {
-    range b = concat_map (\ i1 -> map (\ i2 -> Pair { first: i1, second: i2 }) (listRange (Pair { first: (b.first).second, second: (b.second).second }))) (listRange (Pair { first: (b.first).first, second: (b.second).first }));
-    index b i = fromInteger ((i.first - (b.first).first) * ((b.second).second - (b.first).second + 1) + (i.second - (b.first).second));
-    inRange b i = ((b.first).first <= i.first) && (i.first <= (b.second).first) && ((b.first).second <= i.second) && (i.second <= (b.second).second);
-    rangeSize b = fromInteger (((b.second).first - (b.first).first + 1) * ((b.second).second - (b.first).second + 1));
+instance Ix (Tuple2 Integer Integer) where {
+    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> Tuple2 (i1) (i2)) (listRange (Tuple2 (lo2) (hi2)))) (listRange (Tuple2 (lo1) (hi1))) };
+    index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> fromInteger ((i1 - lo1) * (hi2 - lo2 + 1) + (i2 - lo2)) } };
+    inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (lo1 <= i1) && (i1 <= hi1) && (lo2 <= i2) && (i2 <= hi2) } };
+    rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> fromInteger ((hi1 - lo1 + 1) * (hi2 - lo2 + 1)) };
 }
 
 --  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
@@ -2599,18 +2599,18 @@ snd (a, b) = b;
 
 --  Both carry EXPLICIT signatures: without one the inferred parameter type is
 --  the numeric fallback, so `arrayBounds` inside the body saw a non-array and
---  typed the bounds as a flat `Pair Int Int` (right by accident for 1-D, wrong
+--  typed the bounds as a flat `Tuple2 Int Int` (right by accident for 1-D, wrong
 --  for a nested index). With the signature the index type is a signature
 --  variable, which never solves an `Ix` instance — a caller that indexes with
 --  `bounds a` therefore routes to the array definition, never to a bogus
 --  `Ix Int` method.
-bounds a :: Array i e -> Pair i i = arrayBounds a;
+bounds a :: Array i e -> Tuple2 i i = arrayBounds a;
 elems a :: Array i e -> List e = arrayElems a;
 
 --  TWO NAMES, TWO ROLES — exactly GHC's split:
 --
 --      (!)   :: Ix i => Array i e -> i -> e   -- the accessor (element)
---      index :: Ix a => Pair a a -> a -> Int  -- the `Ix` METHOD (offset)
+--      index :: Ix a => Tuple2 a a -> a -> Int  -- the `Ix` METHOD (offset)
 --
 --  They used to share the name `index`, so a call had to GUESS which one was
 --  meant from its first argument's type. That guess degenerates whenever the
@@ -2632,53 +2632,53 @@ elems a :: Array i e -> List e = arrayElems a;
 --  compute the in-range offset `3` and silently read the next row's first
 --  element — a wrapped read the storage layer cannot detect, because a flat
 --  offset carries no information about the cell it came from.
-checkedOffset b ix :: Ix i => Pair i i -> i -> Int = if inRange b ix then index b ix else -1;
+checkedOffset b ix :: Ix i => Tuple2 i i -> i -> Int = if inRange b ix then index b ix else -1;
 
 --  Lenient constructor (GHC-faithful): a list SHORTER than `rangeSize` pads
 --  the tail with the shared lazy hole (forcing it faults "array: undefined
 --  array element"); a list LONGER than `rangeSize` is silently truncated.
 --  `arrayFromListChecked` carries the pre-computed size to the interpreter,
 --  which pads or truncates.
-listArray b es :: Ix i => Pair i i -> List e -> Array i e = arrayFromListChecked b (rangeSize b) es;
+listArray b es :: Ix i => Tuple2 i i -> List e -> Array i e = arrayFromListChecked b (rangeSize b) es;
 
 --  `array assocs`: every unlisted position is ONE SHARED lazy hole whose
 --  FORCE latches the clean fault "array: undefined array element" (GHC's
 --  `undefined` for unlisted positions — not a `0.0` fill). Associations are
 --  applied in order; a repeated index leaves the last value. The interpreter
 --  resolves the index-typed associations against the construction bounds for
---  the two prelude index shapes (`Int`, `Pair Int Int`).
-array b xs :: Ix i => Pair i i -> List (Pair i e) -> Array i e = arrayFromAssocs b xs;
+--  the two prelude index shapes (`Int`, `Tuple2 Int Int`).
+array b xs :: Ix i => Tuple2 i i -> List (Tuple2 i e) -> Array i e = arrayFromAssocs b xs;
 
 --  `accumArray f init assocs`: seed every position with `init`, then fold the
 --  associations in order (`f old new`). `arraySeed` fills all positions, so
 --  an `accumArray` has no holes.
-accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Pair i i -> List (Pair i e) -> Array i e
+accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> List (Tuple2 i e) -> Array i e
                           = arrayAccum (arraySeed b init) f xs;
 
 --  `(//)` — apply (index, value) associations, last wins, source untouched.
-update a xs :: Ix i => Array i e -> List (Pair i e) -> Array i e = arrayUpdate a xs;
+update a xs :: Ix i => Array i e -> List (Tuple2 i e) -> Array i e = arrayUpdate a xs;
 
 --  `accum f` — fold associations into an existing array.
-accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> List (Pair i e) -> Array i e = arrayAccum a f xs;
+accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> List (Tuple2 i e) -> Array i e = arrayAccum a f xs;
 
 indices a :: Ix i => Array i e -> List i = range (arrayBounds a);
 
-assocs a :: Ix i => Array i e -> List (Pair i e) = map (\ ix -> Pair { first: ix, second: a ! ix }) (indices a);
+assocs a :: Ix i => Array i e -> List (Tuple2 i e) = map (\ ix -> Tuple2 (ix) (a ! ix)) (indices a);
 
---  `ixmap b f a`: reindex — the result is indexed by `Pair i i`, and position
+--  `ixmap b f a`: reindex — the result is indexed by `Tuple2 i i`, and position
 --  `ix` takes `a`'s element at `f ix`. TWO `Ix` instances are in play, one per
 --  index type.
-ixmap b f a :: (Ix i, Ix j) => Pair i i -> (i -> j) -> Array j e -> Array i e = arrayFromList b (map (\ ix -> a ! (f ix)) (range b));
+ixmap b f a :: (Ix i, Ix j) => Tuple2 i i -> (i -> j) -> Array j e -> Array i e = arrayFromList b (map (\ ix -> a ! (f ix)) (range b));
 
 --  --- Mutable arrays (ST) ---------------------------------------------------
 --  The wrappers compute the flat offset with `Ix.index` on the handle's own
 --  bounds (`getBounds`) and then call the corresponding `…Flat` effect.
 
-newArray b e :: Ix i => Pair i i -> e -> ST s (STArray s i e) = newArrayFlat b (rangeSize b) e;
+newArray b e :: Ix i => Tuple2 i i -> e -> ST s (STArray s i e) = newArrayFlat b (rangeSize b) e;
 
 --  Lenient, like `listArray`: a short list pads the tail with the shared lazy
 --  hole; a long list is silently truncated to `rangeSize`.
-newListArray b es :: Ix i => Pair i i -> List e -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
+newListArray b es :: Ix i => Tuple2 i i -> List e -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
 
 readArray arr ix :: Ix i => STArray s i e -> i -> ST s e = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
 
@@ -3301,16 +3301,36 @@ pub enum Selected {
 /// `STArray` and `Tape` are deliberately ABSENT: the PRELUDE declares them, and
 /// listing a prelude-declared name here gave it two owners — measured, §5.5.2
 /// reports that as `Ambiguous occurrence` at the use.
+/// The HIGHEST tuple arity the language provides: Haskell 2010 §6.1.6 requires
+/// "at least 15", and every arity is a separate type constructor.
+pub const TUPLE_MAX_ARITY: usize = 15;
+
+/// The NAME of an `n`-ary tuple: `Tuple2`, `Tuple3`, … — the spelling
+/// `GHC.Tuple` uses, and the one the parser maps `(a, b)` and `(,,)` onto.
+pub fn tuple_name(arity: usize) -> String {
+    format!("Tuple{arity}")
+}
+
 pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     ("List", 1),        // elem
     ("Maybe", 1),       // a
     ("Set", 1),         // a
     ("Map", 2),         // k v
-    ("Pair", 2),        // a b
+    ("Tuple2", 2),      // a b — the TUPLE family continues below
     ("Either", 2),      // a b
     ("Array", 2),       // i e
     ("FixedBuffer", 1), // elem
 ];
+
+/// The tuple type constructors ABOVE arity 2: `Tuple3`, … `Tuple15`.
+///
+/// Kept out of [`BUILTIN_CTOR_KINDS`] because that table is a fixed array and
+/// the arity family is generated, but they are the same KIND of name: each
+/// arity is an independent type constructor (Haskell 2010 §6.1.6), not a
+/// synonym for a nested pair.
+pub fn tuple_ctor_kinds() -> impl Iterator<Item = (String, usize)> {
+    (3..=TUPLE_MAX_ARITY).map(|arity| (tuple_name(arity), arity))
+}
 
 impl TypeEnv {
     /// The symbol for `name` in THIS environment's table.
@@ -3402,11 +3422,13 @@ impl TypeEnv {
     /// unresolved parameter as `Double` would drift from the runtime value.
     pub fn pair_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
         // `Pair` reaches this helper in BOTH flavours: a record literal lowers to
-        // `Data("Pair", …)` while an inferred/parameter type is `App("Pair", …)`.
+        // `Data("Tuple2", …)` while an inferred/parameter type is `App("Tuple2", …)`.
         // Matching only `App` silently degraded a 2-D bound (`Pair (Pair Int Int)
         // (Pair Int Int)`) to a flat `Int` index.
         match t {
-            Some(ValueTy::Con(name, inner)) if name.is(self, "Pair") => {
+            Some(ValueTy::Con(name, inner))
+                if name.is(self, crate::types::ty::tuple_name(2).as_str()) =>
+            {
                 inner.first().cloned().unwrap_or(ValueTy::Int)
             }
             _ => ValueTy::Int,
@@ -3419,7 +3441,9 @@ impl TypeEnv {
     /// value side of the pair).
     pub fn pair_second_ty(&self, t: Option<&ValueTy>) -> ValueTy {
         match t {
-            Some(ValueTy::Con(name, inner)) if name.is(self, "Pair") => {
+            Some(ValueTy::Con(name, inner))
+                if name.is(self, crate::types::ty::tuple_name(2).as_str()) =>
+            {
                 inner.get(1).cloned().unwrap_or(ValueTy::Int)
             }
             _ => ValueTy::Int,
@@ -3443,10 +3467,13 @@ impl TypeEnv {
     /// `Mode::Complete` additionally registers [`LAZY_PRELUDE`], whose recursive
     /// `from` is meaningless (and forbidden) under Strict.
     pub fn with_builtins_mode(mode: Mode) -> Self {
-        let ctor_kinds: Vec<(String, usize)> = BUILTIN_CTOR_KINDS
+        let mut ctor_kinds: Vec<(String, usize)> = BUILTIN_CTOR_KINDS
             .iter()
             .map(|(n, a)| ((*n).to_string(), *a))
             .collect();
+        // The rest of the tuple family: `Tuple3` … `Tuple15` (Haskell 2010
+        // §6.1.6 — every arity is its own type constructor).
+        ctor_kinds.extend(tuple_ctor_kinds());
         // The buffer type CONSTRUCTORS: a name whose values carry the
         // `Buffer`/`Num` instance tower. Both are ordinary constructor
         // applications now (`FixedBuffer elem`, `Tape elem`), so the registry
@@ -5862,7 +5889,7 @@ impl TypeEnv {
     }
 
     /// The application an expression denotes with a synonym HEAD expanded:
-    /// `L Int` → `("List", [Int])`, `F Bool` → `("Pair", [Int, Bool])`.
+    /// `L Int` → `("List", [Int])`, `F Bool` → `("Tuple2", [Int, Bool])`.
     ///
     /// Every converter ([`Self::type_expr_kind`], [`Self::vty_of_expr_at`], and
     /// the inference converters) goes through this, so a synonym head can never
@@ -6947,6 +6974,12 @@ impl TypeEnv {
                 }
                 Ok(())
             }
+            Expr::Tuple(items, _) => {
+                for it in items {
+                    self.validate_body_type_names(it, tyvars, from)?;
+                }
+                Ok(())
+            }
             Expr::ListLit(elems, _) => {
                 for el in elems {
                     self.validate_body_type_names(el, tyvars, from)?;
@@ -7229,7 +7262,7 @@ impl TypeEnv {
     ) -> Option<String> {
         match (head, args) {
             ("List", [elem]) => Some(format!("[{}]", self.type_spelling_named(elem, names))),
-            ("Pair", [first, second]) => Some(format!(
+            ("Tuple2", [first, second]) => Some(format!(
                 "({}, {})",
                 self.type_spelling_named(first, names),
                 self.type_spelling_named(second, names)
@@ -7988,7 +8021,7 @@ mod builtin_array_sig_tests {
             // Arg 0 is the bounds pair `Pair i i`.
             assert!(
                 matches!(&args[0], crate::ast::TypeExpr::TApp(n, inner)
-                    if n == "Pair" && inner.len() == 2),
+                    if n == "Tuple2" && inner.len() == 2),
                 "{name}: first argument must be the `Pair i i` bounds"
             );
         }
@@ -8003,7 +8036,7 @@ mod builtin_array_sig_tests {
                 crate::ast::TypeExpr::TApp(n, inner)
                     if n.as_str() == "List" && inner.len() == 1
                         && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
-                            if p == "Pair" && el.len() == 2)
+                            if p == "Tuple2" && el.len() == 2)
             ),
             "arrayFromAssocs: second argument must be `List (Pair i e)`, got {:?}",
             args[1]
@@ -8028,7 +8061,7 @@ mod builtin_array_sig_tests {
                     crate::ast::TypeExpr::TApp(n, inner)
                         if n.as_str() == "List" && inner.len() == 1
                             && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
-                                if p == "Pair" && el.len() == 2
+                                if p == "Tuple2" && el.len() == 2
                                     && !matches!(&el[0], crate::ast::TypeExpr::TName(t)
                                         if t == "Int"))
                 ),
@@ -8189,10 +8222,10 @@ mod hkt_value_ty_tests {
         );
         // `f a b` (two args) against a Pair (two slots) matches.
         let pat2 = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(1), ValueTy::Var(2)]);
-        let concrete2 = ValueTy::Con(env.intern("Pair"), vec![ValueTy::Double, ValueTy::Int]);
+        let concrete2 = ValueTy::Con(env.intern("Tuple2"), vec![ValueTy::Double, ValueTy::Int]);
         assert_eq!(
             env.match_ctor_pattern("f", &pat2, &concrete2, &mut subst),
-            Some("Pair".to_string())
+            Some("Tuple2".to_string())
         );
     }
 }
@@ -8237,7 +8270,7 @@ mod ctor_table_tests {
         assert_eq!(env.type_ctor_arity("Maybe"), Some(1));
         assert_eq!(env.type_ctor_arity("Set"), Some(1));
         assert_eq!(env.type_ctor_arity("Map"), Some(2));
-        assert_eq!(env.type_ctor_arity("Pair"), Some(2));
+        assert_eq!(env.type_ctor_arity("Tuple2"), Some(2));
         assert_eq!(env.type_ctor_arity("Either"), Some(2));
         assert_eq!(env.type_ctor_arity("Array"), Some(2)); // i e
         assert_eq!(env.type_ctor_arity("Nope"), None);
@@ -8262,9 +8295,9 @@ mod ctor_table_tests {
         // former `instance_head_arity` helper is gone — one answer, not two.
         let env = TypeEnv::with_builtins();
         // `Pair a` — total 2, one bound ⇒ `* -> *` remaining.
-        assert_eq!(env.kind_of("Pair"), Some(Kind::of_arity(2)));
+        assert_eq!(env.kind_of("Tuple2"), Some(Kind::of_arity(2)));
         assert_eq!(
-            env.kind_of("Pair").and_then(|k| k.applied_to(1)),
+            env.kind_of("Tuple2").and_then(|k| k.applied_to(1)),
             Some(Kind::of_arity(1))
         );
         // `List a` — total 1, one bound ⇒ fully applied (`*`).
@@ -8517,14 +8550,14 @@ mod seeded_tier_tests {
         // compared across a compilation-unit boundary, and `<module>.<name>` is
         // the entity identity (Haskell 2010 §5.5.2).
         assert!(
-            env.declared_in(c, "Pair").is_some(),
+            env.declared_in(c, "Tuple2").is_some(),
             "`Pair` belongs to Compiler, got modules {:?}",
             env.modules.values().map(|m| &m.name).collect::<Vec<_>>()
         );
-        assert_eq!(env.arity_of("Pair", c), Some(2), "`Pair a b` takes two");
+        assert_eq!(env.arity_of("Tuple2", c), Some(2), "`Pair a b` takes two");
         assert!(
             matches!(
-                env.resolve("Pair", NameSpace::Type, c),
+                env.resolve("Tuple2", NameSpace::Type, c),
                 Resolution::Declared(_)
             ),
             "and it RESOLVES as a declaration, not as an ownerless tier"
@@ -8668,7 +8701,7 @@ mod resolution_tests {
             .expect("the Compiler module exists");
         let m = env.begin_module_with_imports("Test", &[c]);
         env.bind(
-            "Pair",
+            "Tuple2",
             m,
             NameKind::Record {
                 data: DataInfo::Data(vec![]),
@@ -8678,7 +8711,7 @@ mod resolution_tests {
         .expect("bind a user Pair");
         assert!(
             matches!(
-                env.resolve("Pair", NameSpace::Type, m),
+                env.resolve("Tuple2", NameSpace::Type, m),
                 Resolution::Ambiguous(_)
             ),
             "`Compiler.Pair` and `Test.Pair` are two entities, so the use is ambiguous"
@@ -8991,7 +9024,7 @@ mod ownership_resolution_tests {
             .expect("the Compiler module exists");
         let m = env.begin_module_with_imports("M", &[c]);
         env.bind(
-            "Pair",
+            "Tuple2",
             m,
             NameKind::Record {
                 data: DataInfo::Data(vec![]),
@@ -9001,7 +9034,7 @@ mod ownership_resolution_tests {
         .expect("M.Pair");
         assert!(
             matches!(
-                env.resolve("Pair", NameSpace::Type, m),
+                env.resolve("Tuple2", NameSpace::Type, m),
                 Resolution::Ambiguous(_)
             ),
             "the seeded name belongs to Compiler, so a second declaration is ambiguous"

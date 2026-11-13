@@ -2,8 +2,8 @@
 //! region rules.
 //!
 //! ```haskell
-//! data IO a = IO { unIO: World   -> Pair World   a }
-//! data ST s a = ST { unST: STState -> Pair STState a }
+//! data IO a = IO { unIO: World   -> Tuple2 World   a }
+//! data ST s a = ST { unST: STState -> Tuple2 STState a }
 //! ```
 //!
 //! One shape, one set of rules: entering a computation enters a REGION, and
@@ -174,7 +174,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
 
     for src in [
         r#"main = do { write (Just "a") stdout; return (42.5 :: Double) };"#,
-        r#"main = do { write (Just "a") stdout; return (listArray (Pair {first:0, second:2}) [1.0,2.0,3.0]) };"#,
+        r#"main = do { write (Just "a") stdout; return (listArray ((0, 2)) [1.0,2.0,3.0]) };"#,
         r#"main = do { write (Just "a") stdout; return [1.0,2.0,3.0] };"#,
         r#"main = do { write (Just "a") stdout; return (concat_map (\x -> cons x (list)) [1.0,2.0]) };"#,
     ] {

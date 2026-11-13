@@ -51,10 +51,10 @@ fn a_filter_output_is_a_buffer_value_in_the_arena() {
 
 #[test]
 fn two_buffers_can_be_combined_as_one_pair_result() {
-    // A `Pair` of buffers is ONE value: the result count is a property of the
+    // A `Tuple2` of buffers is ONE value: the result count is a property of the
     // TYPE, never a channel count.
-    let src = "split :: FixedBuffer Double -> Pair (FixedBuffer Double) (FixedBuffer Double);\n\
-               split x = Pair { first: x, second: x };";
+    let src = "split :: FixedBuffer Double -> Tuple2 (FixedBuffer Double) (FixedBuffer Double);\n\
+               split x = (x, x);";
     let w = eval_with(src, "split (sine 440.0 0.5 0.0)", ffi())
         .expect("a pair of buffers is one value");
     let r = w.result().expect("one result");

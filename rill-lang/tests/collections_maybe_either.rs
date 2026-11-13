@@ -1,4 +1,4 @@
-//! Maybe/Pair/Either as builtin data types; nullary constructor support.
+//! Maybe/Tuple2/Either as builtin data types; nullary constructor support.
 pub mod common;
 
 use common::*;
@@ -39,7 +39,7 @@ fn user_nullary_constructors_work() {
 
 #[test]
 fn pair_projection_and_either() {
-    let prog = run("p = Pair { first: 2.0, second: 3.0 }; main = p.first;");
+    let prog = run("p = (2.0, 3.0); main = fst p;");
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -49,9 +49,9 @@ fn pair_projection_and_either() {
 
 #[test]
 fn pair_heterogeneous_fields() {
-    let prog = run("p = Pair { first: 1.0, second: 2 }; main = p.second;");
+    let prog = run("p = (1.0, 2); main = snd p;");
     let v = prog.result().unwrap();
-    // `p.second : Integer` — heterogeneous Pair fields must typecheck, and an
+    // `p.second : Integer` — heterogeneous Tuple2 fields must typecheck, and an
     // unconstrained literal defaults along `default (Integer, Double)` to
     // `Integer` (GHC 9.10.3 measures `p :: (Double, Integer)`).
     assert_eq!(integral(&prog, prog.arena().get(v).unwrap()), 2);
@@ -105,9 +105,7 @@ fn lookup_key_via_let_binding_is_not_statically_misjudged() {
 
 #[test]
 fn match_builtin_sum_with_compound_payload_projects() {
-    let prog = run(
-        r"main = case (Just (Pair { first: 1.0, second: 2.0 })) of { Just p -> p.first; Nothing -> 0.0; };",
-    );
+    let prog = run(r"main = case (Just ((1.0, 2.0))) of { Just p -> fst p; Nothing -> 0.0; };");
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),

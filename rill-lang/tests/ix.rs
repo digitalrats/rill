@@ -1,5 +1,5 @@
 //! Data.Array language surface (Task 9): the `Ix` typeclass with its `Int` and
-//! `Pair Int Int` instances, and the constrained immutable/ST array vocabulary
+//! `Tuple2 Int Int` instances, and the constrained immutable/ST array vocabulary
 //! built on the flat storage primitives (Tasks 7-8).
 //!
 //! Every offset/range computation happens in the LANGUAGE (`Ix` instance
@@ -102,11 +102,11 @@ fn fault(src: &str) -> String {
     }
 }
 
-/// The two field VALUES of a `Pair` record output, resolved through the arena.
+/// The two field VALUES of a `Tuple2` record output, resolved through the arena.
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
         Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
-        other => panic!("expected a Pair record, got {other:?}"),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
     };
     (
         prog.arena().get(fields[0]).expect("first resolves").clone(),
@@ -117,7 +117,7 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     )
 }
 
-/// The two field REFS of a `Pair` record value.
+/// The two field REFS of a `Tuple2` record value.
 ///
 /// A cloned `Value` cannot name its arena slot, so a test that needs to walk a
 /// field as a LIST must take the ref rather than the clone.
@@ -126,7 +126,7 @@ fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
         Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => {
             (fields[0], fields[1])
         }
-        other => panic!("expected a Pair record, got {other:?}"),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
     }
 }
 
@@ -192,11 +192,11 @@ fn array_1d(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
     (values, (lo, hi))
 }
 
-/// A `Pair Int Int` bound-shape expression, PARENTHESIZED so it stays one
-/// argument in a juxtaposition application (`range (Pair { … })` — an
-/// unparenthesized record literal would split into `range Pair { … }`).
+/// A `Tuple2 Int Int` bound-shape expression, PARENTHESIZED so it stays one
+/// argument in a juxtaposition application (`range (Tuple2 { … })` — an
+/// unparenthesized record literal would split into `range Tuple2 { … }`).
 fn bounds(lo: i64, hi: i64) -> String {
-    format!("(Pair {{ first: {lo}, second: {hi} }})")
+    format!("({lo}, {hi})")
 }
 
 // ---------------------------------------------------------------------------
@@ -229,19 +229,10 @@ fn ix_int_range_is_the_empty_list_for_the_canonical_empty_bounds() {
 #[test]
 fn ix_int_index_is_the_offset_from_the_lower_bound() {
     // `index (0,2) 1` is 1 by the METHOD, not the array accessor.
-    assert_eq!(
-        run("main = index (Pair { first: 0, second: 2 }) 1;").1,
-        Value::Int(1)
-    );
-    assert_eq!(
-        run("main = index (Pair { first: 3, second: 9 }) 5;").1,
-        Value::Int(2)
-    );
+    assert_eq!(run("main = index ((0, 2)) 1;").1, Value::Int(1));
+    assert_eq!(run("main = index ((3, 9)) 5;").1, Value::Int(2));
     // A negative lower bound shifts the offset by the same amount.
-    assert_eq!(
-        run("main = index (Pair { first: -2, second: 3 }) 1;").1,
-        Value::Int(3)
-    );
+    assert_eq!(run("main = index ((-2, 3)) 1;").1, Value::Int(3));
 }
 
 #[test]
@@ -275,24 +266,21 @@ fn ix_int_range_size_is_the_inclusive_span() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. `Ix (Pair Int Int)` — row-major
+// 2. `Ix (Tuple2 Int Int)` — row-major
 // ---------------------------------------------------------------------------
 
 #[test]
 fn ix_pair_index_is_row_major() {
-    let b = "(Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 2 } })";
+    let b = "(((0, 0), (1, 2)))";
     // A 2x3 grid: (i1,j1) -> i1 * 3 + j1.
     for (i1, i2, want) in [(0, 0, 0), (0, 2, 2), (1, 0, 3), (1, 1, 4), (1, 2, 5)] {
-        let src = format!("main = index {b} (Pair {{ first: {i1}, second: {i2} }});");
+        let src = format!("main = index {b} ({i1}, {i2});");
         assert_eq!(run(&src).1, Value::Int(want), "index ({i1},{i2})");
     }
     // A non-zero origin shifts the whole grid.
-    let b = "(Pair { first: Pair { first: 1, second: 2 }, second: Pair { first: 2, second: 4 } })";
+    let b = "(((1, 2), (2, 4)))";
     assert_eq!(
-        run(&format!(
-            "main = index {b} (Pair {{ first: 2, second: 4 }});"
-        ))
-        .1,
+        run(&format!("main = index {b} ((2, 4));")).1,
         Value::Int(5),
         "(2-1)*3 + (4-2) = 5"
     );
@@ -301,19 +289,19 @@ fn ix_pair_index_is_row_major() {
 #[test]
 fn ix_pair_range_size_is_the_product_of_the_spans() {
     assert_eq!(
-        run("main = rangeSize ((Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 2 } }));").1,
+        run("main = rangeSize ((((0, 0), (1, 2))));").1,
         Value::Int(6)
     );
     // An empty dimension makes the whole range empty.
     assert_eq!(
-        run("main = rangeSize ((Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: -1 } }));").1,
+        run("main = rangeSize ((((0, 0), (1, -1))));").1,
         Value::Int(0)
     );
 }
 
 #[test]
 fn ix_pair_range_is_row_major_and_empty_for_an_empty_dimension() {
-    let src = "main = range ((Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 1 } }));";
+    let src = "main = range ((((0, 0), (1, 1))));";
     let (prog, v) = run(src);
     let _ = &v;
     let cells: Vec<(i64, i64)> = list_elems(&prog, prog.result().expect("no result"))
@@ -326,7 +314,7 @@ fn ix_pair_range_is_row_major_and_empty_for_an_empty_dimension() {
         .collect();
     assert_eq!(cells, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
 
-    let empty = "main = range ((Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 0, second: -1 } }));";
+    let empty = "main = range ((((0, 0), (0, -1))));";
     let (prog, v) = run(empty);
     assert!(
         list_ints(&prog, &v).is_empty(),
@@ -336,7 +324,7 @@ fn ix_pair_range_is_row_major_and_empty_for_an_empty_dimension() {
 
 #[test]
 fn ix_pair_in_range_checks_both_dimensions() {
-    let b = "(Pair { first: Pair { first: 0, second: 1 }, second: Pair { first: 1, second: 2 } })";
+    let b = "(((0, 1), (1, 2)))";
     for (i1, i2, want) in [
         (0, 1, true),
         (1, 2, true),
@@ -344,7 +332,7 @@ fn ix_pair_in_range_checks_both_dimensions() {
         (2, 1, false),
         (1, 3, false),
     ] {
-        let src = format!("main = inRange {b} (Pair {{ first: {i1}, second: {i2} }});");
+        let src = format!("main = inRange {b} ({i1}, {i2});");
         assert_eq!(run(&src).1, Value::bool(want), "inRange ({i1},{i2})");
     }
 }
@@ -355,11 +343,8 @@ fn ix_pair_in_range_checks_both_dimensions() {
 
 #[test]
 fn index_is_the_ix_offset_method_only() {
-    // `index` is `Ix`'s offset method. A `Pair` bounds value yields an offset.
-    assert_eq!(
-        run("main = index (Pair { first: 0, second: 2 }) 1;").1,
-        Value::Int(1)
-    );
+    // `index` is `Ix`'s offset method. A `Tuple2` bounds value yields an offset.
+    assert_eq!(run("main = index ((0, 2)) 1;").1, Value::Int(1));
     // An ARRAY is not an `Ix` index type: `index` applied to one is a type
     // error. The two roles are separate names now, so nothing guesses.
     //
@@ -368,7 +353,7 @@ fn index_is_the_ix_offset_method_only() {
     // `Ix` instance:
     //   Couldn't match expected type: (a0, a0)
     //            with actual type: Array i0 Int
-    let arr = "listArray (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]";
+    let arr = "listArray ((0, 2)) [10.0, 20.0, 30.0]";
     let msg = match eval_with("", &format!("index ({arr}) 1"), ForeignRegistry::new()) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("`index` over an Array must be a type error, not a read"),
@@ -383,10 +368,10 @@ fn index_is_the_ix_offset_method_only() {
 fn bang_is_the_array_accessor() {
     // The accessor is `!` — an ELEMENT, whose body reaches the `Ix` METHOD
     // through `checkedOffset` for its offset.
-    let src = "main = (arrayFromList (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]) ! 1;";
+    let src = "main = (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) ! 1;";
     assert_eq!(run(src).1, Value::Double(20.0));
     // The prefix spelling is the same function.
-    let src = "main = (!) (arrayFromList (Pair { first: 0, second: 2 }) [10.0, 20.0, 30.0]) 1;";
+    let src = "main = (!) (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) 1;";
     assert_eq!(run(src).1, Value::Double(20.0));
 }
 
@@ -396,15 +381,15 @@ fn bang_reaches_the_array_accessor_through_an_ix_computed_offset() {
     // chain stays on the Int track: the offset is `0 - (-1) = 1`, so the
     // element is the middle one — and `arrayIndexFlat` requires a real
     // `Value::Int` offset, so a Double offset would fault instead.
-    let src = "main = (arrayFromList (Pair { first: -1, second: 1 }) [10.0, 20.0, 30.0]) ! 0;";
+    let src = "main = (arrayFromList ((-1, 1)) [10.0, 20.0, 30.0]) ! 0;";
     assert_eq!(run(src).1, Value::Double(20.0));
 }
 
 #[test]
 fn two_dimensional_bang_indexes_row_major() {
     let src = "main = (listArray \
-                 (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 2 } }) \
-                 [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) ! Pair { first: 1, second: 2 };";
+                 (((0, 0), (1, 2))) \
+                 [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) ! (1, 2);";
     assert_eq!(run(src).1, Value::Double(6.0));
 }
 
@@ -426,7 +411,7 @@ fn list_array_truncates_extras_past_an_empty_range() {
     // `(0,-1)` is the canonical empty range (rangeSize 0): a single element is
     // an extra and is silently dropped, yielding an empty array (GHC-faithful
     // — GHC's `newArray# 0# arrEleBottom` writes nothing).
-    let src = "main = listArray (Pair { first: 0, second: -1 }) [0.0];";
+    let src = "main = listArray ((0, -1)) [0.0];";
     let (prog, v) = run(src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, -1));
@@ -441,7 +426,7 @@ fn list_array_pads_a_short_list_with_faulting_holes() {
     // fault. Listed positions read through `!`; only forcing the hole
     // faults.
     let arr = format!("listArray {} [1.0, 2.0]", bounds(0, 2));
-    let src = format!("main = (\\a -> Pair {{ first: a ! 0, second: a ! 1 }}) ({arr});");
+    let src = format!("main = (\\a -> (a ! 0, a ! 1)) ({arr});");
     let (prog, v) = run(&src);
     let (c0, c1) = pair_values(&prog, &v);
     assert_eq!(c0, Value::Double(1.0));
@@ -476,14 +461,9 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
     // elements — a shared lazy callable that latches the clean "array:
     // undefined array element" fault when forced (GHC's `undefined`), not a
     // `0.0` fill.
-    let arr = format!(
-        "array {} [Pair {{ first: 0, second: 1.5 }}, Pair {{ first: 2, second: 3.5 }}]",
-        bounds(0, 3)
-    );
+    let arr = format!("array {} [(0, 1.5), (2, 3.5)]", bounds(0, 3));
     // Listed positions read their values through `!`; the bounds read back.
-    let src = format!(
-        "main = (\\a -> Pair {{ first: arrayBounds a, second: Pair {{ first: a ! 0, second: a ! 2 }} }}) ({arr});"
-    );
+    let src = format!("main = (\\a -> (arrayBounds a, (a ! 0, a ! 2))) ({arr});");
     let (prog, v) = run(&src);
     let (b, cells) = pair_values(&prog, &v);
     let (lo, hi) = pair_values(&prog, &b);
@@ -508,7 +488,7 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
 fn accum_array_folds_the_assocs_over_the_initial_value() {
     let src = format!(
         "main = accumArray (\\ a -> \\ b -> a + b) 0.0 {} \
-           [Pair {{ first: 0, second: 1.0 }}, Pair {{ first: 0, second: 2.0 }}, Pair {{ first: 2, second: 5.0 }}];",
+           [(0, 1.0), (0, 2.0), (2, 5.0)];",
         bounds(0, 2)
     );
     let (prog, v) = run(&src);
@@ -520,7 +500,7 @@ fn accum_array_folds_the_assocs_over_the_initial_value() {
 #[test]
 fn bounds_and_elems_are_direct_reads_of_a_list_array() {
     let src = format!(
-        "main = (\\ a -> Pair {{ first: bounds a, second: elems a }}) (listArray {} [7.0, 8.0]);",
+        "main = (\\ a -> (bounds a, elems a)) (listArray {} [7.0, 8.0]);",
         bounds(-1, 0)
     );
     let (prog, v) = run(&src);
@@ -567,7 +547,7 @@ fn assocs_pairs_each_index_with_its_element() {
     assert_eq!(observed, vec![(0, 10.0), (1, 20.0), (2, 30.0)]);
 }
 
-/// The cell indices of a `List (Pair Int Int)` value.
+/// The cell indices of a `List (Tuple2 Int Int)` value.
 fn list_cells(prog: &WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
     let _ = v;
     let elems = list_elems(prog, prog.result().expect("no result"));
@@ -581,7 +561,7 @@ fn list_cells(prog: &WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// The cell indices of a `List (Pair (Pair Int Int) e)` value, with their `e`
+/// The cell indices of a `List (Tuple2 (Tuple2 Int Int) e)` value, with their `e`
 /// payloads resolved through the arena.
 fn list_cell_assocs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)> {
     let _ = v;
@@ -608,7 +588,7 @@ fn two_dimensional_indices_are_the_row_major_grid() {
     // array the whole grid, last coordinate fastest (the same order `Ix.index`
     // flattens to and `listArray` stores in).
     let src = "main = indices (listArray \
-                 (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 2 } }) \
+                 (((0, 0), (1, 2))) \
                  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);";
     let (prog, v) = run(src);
     assert_eq!(
@@ -619,7 +599,7 @@ fn two_dimensional_indices_are_the_row_major_grid() {
 
     // A non-zero origin shifts every cell: (1,2)..(2,4) is still 2x3.
     let shifted = "main = indices (listArray \
-                     (Pair { first: Pair { first: 1, second: 2 }, second: Pair { first: 2, second: 4 } }) \
+                     (((1, 2), (2, 4))) \
                      [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);";
     let (prog, v) = run(shifted);
     assert_eq!(
@@ -635,7 +615,7 @@ fn two_dimensional_assocs_pairs_each_cell_with_its_row_major_element() {
     // the (i * cols + j)-th stored element, so the pairing is exactly the
     // order `listArray` took the elements in.
     let src = "main = assocs (listArray \
-                 (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 2 } }) \
+                 (((0, 0), (1, 2))) \
                  [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);";
     let (prog, v) = run(src);
     assert_eq!(
@@ -654,7 +634,7 @@ fn two_dimensional_assocs_pairs_each_cell_with_its_row_major_element() {
     // Non-zero origin: the cells carry the declared origin, the values stay in
     // storage order.
     let shifted = "main = assocs (listArray \
-                     (Pair { first: Pair { first: 1, second: 2 }, second: Pair { first: 2, second: 4 } }) \
+                     (((1, 2), (2, 4))) \
                      [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);";
     let (prog, v) = run(shifted);
     assert_eq!(
@@ -674,7 +654,7 @@ fn two_dimensional_assocs_pairs_each_cell_with_its_row_major_element() {
 fn update_replaces_the_selected_positions_only() {
     let src = format!(
         "main = update (listArray {} [1.0, 2.0, 3.0]) \
-           [Pair {{ first: 0, second: 9.0 }}, Pair {{ first: 2, second: 7.0 }}];",
+           [(0, 9.0), (2, 7.0)];",
         bounds(0, 2)
     );
     let (prog, v) = run(&src);
@@ -687,7 +667,7 @@ fn update_replaces_the_selected_positions_only() {
 fn accum_folds_into_an_existing_array() {
     let src = format!(
         "main = accum (\\ a -> \\ b -> a + b) (listArray {} [1.0, 2.0, 3.0]) \
-           [Pair {{ first: 1, second: 5.0 }}, Pair {{ first: 1, second: 6.0 }}];",
+           [(1, 5.0), (1, 6.0)];",
         bounds(0, 2)
     );
     let (prog, v) = run(&src);
@@ -701,13 +681,13 @@ fn ixmap_transposes_a_two_by_three_matrix() {
     //
     // The swap is an anonymous lambda whose parameter is typed by the
     // signature's FUNCTION-shaped parameter `(i -> j)`: the new bounds fix
-    // `i := Pair Int Int` before the lambda argument is typed, so `p.second`
+    // `i := Tuple2 Int Int` before the lambda argument is typed, so `p.second`
     // projects a record instead of the scalar default.
     let src = "main = ixmap \
-                 (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 2, second: 1 } }) \
-                 (\\ p -> Pair { first: p.second, second: p.first }) \
+                 (((0, 0), (2, 1))) \
+                 (\\ p -> (snd p, fst p)) \
                  (listArray \
-                   (Pair { first: Pair { first: 0, second: 0 }, second: Pair { first: 1, second: 2 } }) \
+                   (((0, 0), (1, 2))) \
                    [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);";
     // Compile, run and extract on a grown-stack thread: debug-build lowering
     // recurses once per nested call, and an `ixmap` over an array built by a
@@ -758,7 +738,7 @@ fn ixmap_transposes_a_two_by_three_matrix() {
 fn st_new_array_read_write_modify_through_ix_offsets() {
     let src = "{-# MODE complete #-}\n\
         main = runSTArray (do {\n\
-            a <- newArray (Pair { first: 0, second: 2 }) 1.0; \
+            a <- newArray ((0, 2)) 1.0; \
             writeArray a 1 5.0; \
             modifyArray a 2 (\\ x -> x + 10.0); \
             return a });";
@@ -773,7 +753,7 @@ fn st_read_array_reaches_the_written_element() {
     // `readArray` computes the offset from `getBounds` + `Ix.index`.
     let src = "{-# MODE complete #-}\n\
         main = runST (do {\n\
-            a <- newArray (Pair { first: -1, second: 1 }) 0.0; \
+            a <- newArray ((-1, 1)) 0.0; \
             writeArray a 0 42.0; \
             readArray a 0 });";
     assert_eq!(run(src).1, Value::Double(42.0));
@@ -797,9 +777,7 @@ fn st_new_list_array_pads_a_short_list_with_faulting_holes() {
     // fault. Reads through `!` surface the padded slot unforced; only forcing
     // it faults (a fold over `arrayElems` forces every element).
     let arr = format!("runSTArray (newListArray {} [1.0, 2.0])", bounds(0, 2));
-    let src = format!(
-        "{{-# MODE complete #-}}\nmain = (\\a -> Pair {{ first: a ! 0, second: a ! 1 }}) ({arr});"
-    );
+    let src = format!("{{-# MODE complete #-}}\nmain = (\\a -> (a ! 0, a ! 1)) ({arr});");
     let (prog, v) = run(&src);
     let (c0, c1) = pair_values(&prog, &v);
     assert_eq!(c0, Value::Double(1.0));
@@ -835,7 +813,7 @@ fn st_new_list_array_truncates_extras_past_an_empty_range() {
     // an extra and is silently dropped, yielding an empty frozen array
     // (GHC-faithful — GHC's `newArray# 0# arrEleBottom` writes nothing).
     let src = "{-# MODE complete #-}\n\
-        main = runSTArray (newListArray (Pair { first: 0, second: -1 }) [0.0]);";
+        main = runSTArray (newListArray ((0, -1)) [0.0]);";
     let (prog, v) = run(src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, -1));
@@ -847,9 +825,9 @@ fn frozen_array_is_immutable_after_the_region_closes() {
     // The frozen result feeds the immutable accessor, and a second read sees
     // the same element — the region's mutations cannot leak through.
     let src = "{-# MODE complete #-}\n\
-        main = (\\ arr -> Pair { first: arr ! 1, second: arr ! 1 }) \
+        main = (\\ arr -> (arr ! 1, arr ! 1)) \
             (runSTArray (do {\n\
-                a <- newListArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]; \
+                a <- newListArray ((0, 2)) [1.0, 2.0, 3.0]; \
                 writeArray a 1 99.0; \
                 return a }));";
     let (prog, v) = run(src);
@@ -869,7 +847,7 @@ fn array_from_buffer_round_trips_through_buffer_from_array() {
     // generator is a FOREIGN builtin, so the program compiles against the
     // generator registry (the same fixture Task 7's bridge tests use).
     let src = "{-# MODE complete #-}\n\
-        main = (\\ arr -> Pair { first: length arr, second: bufferFromArray arr }) \
+        main = (\\ arr -> (length arr, bufferFromArray arr)) \
             (arrayFromBuffer (sine 440.0 0.5 0.0));";
     let (prog, v) = buffer_program(src);
     let (len, _buf) = pair_values(&prog, &v);

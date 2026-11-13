@@ -11,8 +11,6 @@ use crate::mode::Mode;
 enum InfixOp {
     /// `:` — list cons (right-associative).
     Cons,
-    /// `,` — value tuple (Pair).
-    Par,
     Add,
     Sub,
     Mul,
@@ -81,7 +79,6 @@ impl InfixOp {
             InfixOp::CmpLe => "<=",
             InfixOp::CmpGe => ">=",
             InfixOp::Cons => "cons",
-            InfixOp::Par => "Pair",
             InfixOp::Index => "!",
             InfixOp::AppendList => "++",
             InfixOp::AppendSemigroup => "<>",
@@ -224,10 +221,12 @@ fn infix_binding_power(t: &Tok) -> Option<(InfixOp, u8, u8)> {
         Tok::Gt => (InfixOp::CmpGt, 5, 6),
         Tok::Le => (InfixOp::CmpLe, 5, 6),
         Tok::Ge => (InfixOp::CmpGe, 5, 6),
-        // `,` — rill's value-tuple combinator, not a Haskell operator. Kept at
-        // its historical level, which stays looser than every arithmetic
-        // operator.
-        Tok::Comma => (InfixOp::Par, 9, 10),
+        // `,` is deliberately ABSENT: it is NOT an operator in Haskell 2010.
+        // GHC 9.10.3 answers `parse error on input ','` for `x = 1, 2`
+        // (measured), so a comma may appear only inside tuple syntax, where the
+        // enclosing parenthesis is visible. Treating it as an operator is what
+        // collapsed `((0, 0), (2, 2))` into one `Tuple3`: the operator loop
+        // cannot see the `)` that ended the inner group.
         // `+ -` — `infixl 6`.
         Tok::Plus => (InfixOp::Add, 11, 12),
         Tok::Minus => (InfixOp::Sub, 11, 12),
@@ -316,18 +315,6 @@ fn infix_op_from_name(name: &str) -> Option<InfixOp> {
 /// section's body is byte-identical to the parenthesized infix spelling.
 fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr) -> Expr {
     let span = lhs.span().merge(rhs.span());
-    // `,` is not an operator in Haskell 2010 — it is tuple syntax. rill spells
-    // its value tuple `a , b` as `Pair { first: a, second: b }`.
-    if op == InfixOp::Par {
-        return Expr::apply(
-            "Pair",
-            vec![Expr::Record(
-                vec![("first".to_string(), lhs), ("second".to_string(), rhs)],
-                span,
-            )],
-            span,
-        );
-    }
     // Every remaining operand-taking operator is a NAME applied to both
     // operands — `a + b` IS `(+) a b` (System FC: there is no operator node in
     // the core). `+ - * /` are the `Num`/`Fractional` methods and `== /= < <=
@@ -834,17 +821,18 @@ impl<'a> Parser<'a> {
                         items.push(self.parse_pattern()?);
                     }
                     self.eat(&Tok::RParen)?;
-                    // `(a, b, c)` has no arity-3 constructor yet (OD-116), so a
-                    // longer tuple is the NESTED pair the expression form
-                    // already produces: `(a, b, c)` is `Pair (Pair a b) c`.
-                    let mut it = items.into_iter();
-                    let mut acc = it.next().expect("a tuple has at least one component");
-                    let second = it.next().expect("the comma guarantees two");
-                    acc = Pattern::Ctor("Pair".to_string(), vec![acc, second]);
-                    for rest in it {
-                        acc = Pattern::Ctor("Pair".to_string(), vec![acc, rest]);
+                    // Each arity is its OWN constructor (Haskell 2010 §6.1.6),
+                    // so `(a, b, c)` is `Tuple3 a b c`, never a nested pair.
+                    let arity = items.len();
+                    if arity > crate::types::ty::TUPLE_MAX_ARITY {
+                        return Err(self.error(&format!(
+                            "a tuple pattern may have at most {} components (Haskell 2010 \
+                             §6.1.6 requires an arity of at least 15 and rill provides no \
+                             constructor above it); this one has {arity}",
+                            crate::types::ty::TUPLE_MAX_ARITY
+                        )));
                     }
-                    return Ok(acc);
+                    return Ok(Pattern::Ctor(crate::types::ty::tuple_name(arity), items));
                 }
                 // `(x : xs)` — the INFIX constructor pattern, an ordinary match
                 // (GHC: `len (_ : xs)` is `case ds of { : _ xs -> … }`, NOT
@@ -1315,16 +1303,18 @@ impl<'a> Parser<'a> {
                         items.push(self.parse_pattern()?);
                     }
                     self.eat(&Tok::RParen)?;
-                    // Arity beyond 2 nests, the shape the expression form
-                    // already produces (`(a, b, c)` is `Pair (Pair a b) c`).
-                    let mut it = items.into_iter();
-                    let mut acc = it.next().expect("a tuple has a first component");
-                    let second = it.next().expect("a comma guarantees a second");
-                    acc = Pattern::Ctor("Pair".to_string(), vec![acc, second]);
-                    for rest in it {
-                        acc = Pattern::Ctor("Pair".to_string(), vec![acc, rest]);
+                    // Each arity is its OWN constructor (Haskell 2010 §6.1.6),
+                    // so `(a, b, c)` is `Tuple3 a b c`, never a nested pair.
+                    let arity = items.len();
+                    if arity > crate::types::ty::TUPLE_MAX_ARITY {
+                        return Err(self.error(&format!(
+                            "a tuple pattern may have at most {} components (Haskell 2010 \
+                             §6.1.6 requires an arity of at least 15 and rill provides no \
+                             constructor above it); this one has {arity}",
+                            crate::types::ty::TUPLE_MAX_ARITY
+                        )));
                     }
-                    return Ok(acc);
+                    return Ok(Pattern::Ctor(crate::types::ty::tuple_name(arity), items));
                 }
                 // `(x : xs)` — the INFIX constructor pattern. GHC treats it as an
                 // ordinary match (`case ds of { : _ xs -> … }`), not sugar.
@@ -1725,7 +1715,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse the inside of a `(…)` type grouping: a single grouped type
-    /// expression, or `(b, d)` tuple sugar desugared to `TApp("Pair", [b, d])`.
+    /// expression, or `(b, d)` tuple sugar desugared to `TApp("Tuple2", [b, d])`.
     /// Only the binary tuple is supported. The opening `LParen` must already be
     /// consumed; this eats the closing `RParen`.
     fn parse_paren_type(&mut self) -> Result<TypeExpr, CompileError> {
@@ -1742,13 +1732,24 @@ impl<'a> Parser<'a> {
             let mut items = vec![first];
             while self.peek().tok == Tok::Comma {
                 self.bump();
-                items.push(self.parse_type_single()?);
+                items.push(self.parse_type_expr()?);
             }
-            if items.len() != 2 {
-                return Err(self.error("tuples in types are binary (use Pair)"));
+            // Each arity is a separate type constructor (Haskell 2010 §6.1.6),
+            // so `(a, b, c)` is `Tuple3 a b c` — not a nested pair.
+            if items.len() > crate::types::ty::TUPLE_MAX_ARITY {
+                return Err(self.error(&format!(
+                    "a tuple type may have at most {} components (Haskell 2010 §6.1.6 \
+                     requires an arity of at least 15 and rill provides no constructor \
+                     above it); this one has {}",
+                    crate::types::ty::TUPLE_MAX_ARITY,
+                    items.len()
+                )));
             }
             self.eat(&Tok::RParen)?;
-            return Ok(TypeExpr::TApp("Pair".into(), items));
+            return Ok(TypeExpr::TApp(
+                crate::types::ty::tuple_name(items.len()),
+                items,
+            ));
         }
         self.eat(&Tok::RParen)?;
         Ok(first)
@@ -2414,9 +2415,6 @@ impl<'a> Parser<'a> {
         self.brace_atom_licensed = licensed;
         let mut lhs = self.parse_prefix(no_comma)?;
         while let Some((op, l_bp, r_bp)) = infix_binding_power(&self.peek().tok) {
-            if no_comma && op == InfixOp::Par {
-                break;
-            }
             if l_bp < min_bp {
                 break;
             }
@@ -3079,6 +3077,35 @@ impl<'a> Parser<'a> {
                     return self.finish_section(start, param, body, arg_list);
                 }
                 let inner = self.parse_expr(0, false)?;
+                // `(a, b, c)` — a TUPLE literal (Haskell 2010 §3.4). The comma
+                // chain is assembled HERE, at the only place that can see the
+                // closing `)`, never in the operator loop: a comma is not an
+                // operator (GHC: `parse error on input ','` for `x = 1, 2`), and
+                // an operator-level chain merged the two components of
+                // `((0, 0), (2, 2))` into one three-component tuple because the
+                // loop could not see the `)` that ended the inner group.
+                let inner = if self.peek().tok == Tok::Comma {
+                    let mut items = vec![inner];
+                    while self.peek().tok == Tok::Comma {
+                        self.bump();
+                        items.push(self.parse_expr(0, true)?);
+                    }
+                    if items.len() > crate::types::ty::TUPLE_MAX_ARITY {
+                        return Err(CompileError::Parse {
+                            msg: format!(
+                                "a tuple may have at most {} components (Haskell 2010 \
+                                 §6.1.6 requires an arity of at least 15 and rill \
+                                 provides no constructor above it); this one has {}",
+                                crate::types::ty::TUPLE_MAX_ARITY,
+                                items.len()
+                            ),
+                            span: self.span_from(start),
+                        });
+                    }
+                    Expr::Tuple(items, self.span_from(start))
+                } else {
+                    inner
+                };
                 self.eat(&Tok::RParen)?;
                 if self.peek().tok == Tok::Dot {
                     self.parse_field(inner, start)
@@ -3568,26 +3595,19 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_binds_tighter_than_comma() {
-        // `1.0 * 2.0 , 3.0` — `*` binds tighter than the `,` tuple operator:
-        // the outer form is `Pair { first: (1.0 * 2.0), second: 3.0 }`.
-        match body("main = 1.0 * 2.0 , 3.0") {
-            Expr::Apply { callee, args, .. } => {
-                let name = callee_name_or_panic(callee.as_ref());
-                assert_eq!(name, "Pair");
-                assert_eq!(args.len(), 1);
-                if let Expr::Record(fields, _) = &args[0] {
-                    assert_eq!(fields.len(), 2);
-                    assert!(
-                        matches!(curry_head(&fields[0].1), Some(("*", args)) if args.len() == 2)
-                    );
-                    assert!(is_fl(&fields[1].1, "3.0"));
-                } else {
-                    panic!("expected Pair record, got {other:?}", other = args[0]);
-                }
-            }
-            other => panic!("expected Pair, got {other:?}"),
-        }
+    fn comma_is_not_an_operator() {
+        // A comma outside tuple syntax is a PARSE ERROR — it is not an operator
+        // in Haskell 2010. Measured on GHC 9.10.3: `x = 1, 2` reports
+        // `parse error on input ','`. rill used to carry `,` in its operator
+        // table, which is what collapsed `((0, 0), (2, 2))` into one
+        // three-component tuple: the operator loop cannot see the `)` that
+        // closed the inner group.
+        let src = "main = 1.0, 2.0";
+        let toks = crate::lexer::tokenize(src).expect("the source lexes");
+        assert!(
+            crate::parser::parse(&toks, src.as_bytes()).is_err(),
+            "a bare comma outside tuple syntax must not parse"
+        );
     }
 
     #[test]
@@ -3840,22 +3860,46 @@ mod tests {
 
     #[test]
     fn grouping_paren_comma_is_tuple() {
-        // `(1.0 , 2.0)` — inside grouping parens the `,` is the tuple operator,
-        // producing a `Pair { first, second }` construction.
-        match body("main = (1.0 , 2.0)") {
-            Expr::Apply { callee, args, .. } => {
-                let name = callee_name_or_panic(callee.as_ref());
-                assert_eq!(name, "Pair");
-                assert_eq!(args.len(), 1);
-                if let Expr::Record(fields, _) = &args[0] {
-                    assert_eq!(fields.len(), 2);
-                    assert_eq!(fields[0].0, "first");
-                    assert_eq!(fields[1].0, "second");
-                } else {
-                    panic!("expected Pair record, got {other:?}", other = args[0]);
+        // `(1.0, 2.0)` is tuple SYNTAX (Haskell 2010 §3.4), not an operator
+        // application. The node keeps the components in source order; the
+        // arity names the constructor, and the fields are positional.
+        match body("main = (1.0, 2.0)") {
+            Expr::Tuple(items, _) => {
+                assert_eq!(items.len(), 2);
+                assert!(is_fl(&items[0], "1.0"));
+                assert!(is_fl(&items[1], "2.0"));
+            }
+            other => panic!("expected a tuple literal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_nested_tuple_is_not_flattened() {
+        // The bug this pins: `((0, 0), (2, 2))` collapsed into THREE components
+        // because the comma chain lived in the operator loop and could not see
+        // the `)` that ended the inner group. Each arity is its own type
+        // constructor (§6.1.6), so the outer tuple has exactly two.
+        match body("main = ((0, 0), (2, 2))") {
+            Expr::Tuple(items, _) => {
+                assert_eq!(items.len(), 2, "the outer tuple has two components");
+                for it in items {
+                    match it {
+                        Expr::Tuple(inner, _) => assert_eq!(inner.len(), 2),
+                        other => panic!("expected a nested tuple, got {other:?}"),
+                    }
                 }
             }
-            other => panic!("expected Pair, got {other:?}"),
+            other => panic!("expected a tuple literal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tuple_arity_names_its_own_constructor() {
+        // `(a, b, c)` is `Tuple3 a b c` — NOT a nested pair (`Tuple2 (Tuple2 a b) c`).
+        // Each arity is a separate type constructor in Haskell 2010 §6.1.6.
+        match body("main = (1.0, 2.0, 3.0)") {
+            Expr::Tuple(items, _) => assert_eq!(items.len(), 3),
+            other => panic!("expected a 3-tuple, got {other:?}"),
         }
     }
 
@@ -4407,7 +4451,7 @@ mod tests {
 
     #[test]
     fn tuple_type_desugars_to_pair() {
-        // `(Double, Double)` in type position must desugar to `TApp("Pair", …)` —
+        // `(Double, Double)` in type position must desugar to `TApp("Tuple2", …)` —
         // typeclass decls store the raw TypeExpr (no resolution), so compilation
         // alone cannot catch a wrong desugar target.
         let p = prog("typeclass T a where { m: a (Double, Double) -> Double; }; main = 1.0");
@@ -4419,7 +4463,7 @@ mod tests {
                         vec![TypeExpr::TApp(
                             "a".into(),
                             vec![TypeExpr::TApp(
-                                "Pair".into(),
+                                "Tuple2".into(),
                                 vec![
                                     TypeExpr::TName("Double".into()),
                                     TypeExpr::TName("Double".into())
@@ -4446,7 +4490,7 @@ mod tests {
     #[test]
     fn parses_single_constraint_signature_context() {
         // Haskell 2010: `f : C v => T` — one constraint, no parentheses.
-        let sig = eval_sig("f :: Ix i => Pair i i -> List e -> Array i e = f; main = 1.0");
+        let sig = eval_sig("f :: Ix i => (i, i) -> List e -> Array i e = f; main = 1.0");
         match &sig {
             TypeExpr::TConstrained(constraints, body) => {
                 assert_eq!(constraints, &vec![("Ix".to_string(), "i".to_string())]);
@@ -4456,7 +4500,7 @@ mod tests {
                         assert_eq!(
                             args[0],
                             TypeExpr::TApp(
-                                "Pair".into(),
+                                "Tuple2".into(),
                                 vec![TypeExpr::TName("i".into()), TypeExpr::TName("i".into())]
                             )
                         );
@@ -4476,7 +4520,7 @@ mod tests {
     fn parses_parenthesized_constraint_list_signature_context() {
         // `(C v, C v) => T` — a comma-separated constraint list.
         let sig =
-            eval_sig("ixmap :: (Ix i, Ix j) => Pair i i -> Pair j j -> Double = ixmap; main = 1.0");
+            eval_sig("ixmap :: (Ix i, Ix j) => (i, i) -> (j, j) -> Double = ixmap; main = 1.0");
         match &sig {
             TypeExpr::TConstrained(constraints, body) => {
                 assert_eq!(

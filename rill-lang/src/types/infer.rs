@@ -158,7 +158,7 @@ pub(crate) struct Ctx {
     /// the flat tables are keyed by SPELLING and shared, so a user `data Pair`
     /// overwrites the `Compiler` module's entry and the already-typed prelude
     /// bodies then project the user's fields (measured: `no field 'first' in
-    /// 'Pair'` at a PRELUDE span). Queries go through [`Self::data_of`] and
+    /// 'Tuple2'` at a PRELUDE span). Queries go through [`Self::data_of`] and
     /// friends, which start at [`Self::module`] and descend the import chain.
     env: TypeEnv,
     /// The module this context types — the FIRST component of every qualified
@@ -382,7 +382,7 @@ impl Ctx {
     // THE NAME ACCESSORS. Every symbol query goes through one of these, and
     // each starts at `self.module` and descends the import chain. A flat shape
     // table bypasses ownership and lets one module's `data Pair` answer another
-    // module's question — measured as `no field 'first' in 'Pair'` at a PRELUDE
+    // module's question — measured as `no field 'first' in 'Tuple2'` at a PRELUDE
     // span, which is why no such table exists.
     //
     // `resolve` reports `Ambiguous` when two DISTINCT modules declare the name
@@ -1873,6 +1873,11 @@ fn collect_static_calls(
         Expr::Record(fields, _) => {
             for (_, fe) in fields {
                 collect_static_calls(fe, src, bound, nodes, out);
+            }
+        }
+        Expr::Tuple(items, _) => {
+            for it in items {
+                collect_static_calls(it, src, bound, nodes, out);
             }
         }
         Expr::ListLit(elems, _) => {
@@ -3507,7 +3512,7 @@ pub(crate) fn bind_sig_type_vars(
 }
 
 /// Convert a signature type expression into a value type with the call-site
-/// class-variable bindings substituted (`Pair i i` + `i := Int` → `App("Pair",
+/// class-variable bindings substituted (`Pair i i` + `i := Int` → `App("Tuple2",
 /// [Int, Int])`). Variables the call site did not solve become fresh
 /// unification variables, shared by name through `vars`.
 pub(crate) fn sig_ty_to_vty(
@@ -4121,7 +4126,7 @@ pub fn infer_program_with_entry(
     // It used to get an EMPTY import list, which was invisible while readers
     // consulted the shared `data_types` table: the table held every module's
     // shapes, so `Main` found `Pair` without any route. Reading through
-    // OWNERSHIP exposed it — measured: `data_of("Pair", main)` was `None` while
+    // OWNERSHIP exposed it — measured: `data_of("Tuple2", main)` was `None` while
     // `data_types` still held `Pair`, because `Main` imported nothing.
     let main_module = env.begin_named_module(&module_name);
     // The program's IMPLICIT imports: the prelude its mode selects (Haskell
@@ -7029,6 +7034,38 @@ fn infer_expr_expected(
             return Err(CompileError::Unsupported(format!(
                 "`do` must be desugared before inference ({span:?})"
             )));
+        }
+        Expr::Tuple(items, _) => {
+            // The EXPECTED type is threaded into each component. An expected
+            // `Tuple2 i i` therefore makes both components the SAME type, which
+            // is what `Ix`'s `rangeSize : Tuple2 i i -> Int` requires: without
+            // it, `rangeSize ((0, 2))` typed the components as two unrelated
+            // variables, so the instance key was `Tuple2` with no arguments and
+            // the call reported "no instance of `Ix` for type `Tuple2`" for a
+            // pair whose elements are both `Int`.
+            let expected_args: Option<Vec<ValueTy>> = match expected {
+                Some(ValueTy::Con(n, args))
+                    if n.is(&ctx.env, crate::types::ty::tuple_name(items.len()).as_str())
+                        && args.len() == items.len() =>
+                {
+                    Some(args.clone())
+                }
+                _ => None,
+            };
+            let mut args = Vec::with_capacity(items.len());
+            for (i, it) in items.iter().enumerate() {
+                let exp = expected_args.as_ref().map(|a| a[i].clone());
+                let vty = match exp {
+                    Some(e) => infer_expr_expected(ctx, it, Some(e))?.vty,
+                    None => infer_expr(ctx, it)?.vty,
+                };
+                args.push(vty);
+            }
+            let name = crate::types::ty::tuple_name(items.len());
+            Ok(ArrowTy::value_channel(ValueTy::Con(
+                ctx.env.intern(&name),
+                args,
+            )))
         }
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
@@ -10395,7 +10432,29 @@ fn infer_apply_impl_inner(
                         ctx.subst = subst_mark;
                         ctx.next.set(next_mark);
                         ctx.residual.truncate(residual_mark);
-                        require_context_witness(ctx, &class_name, &at, span)?;
+                        // A STRUCTURALLY OPEN probe is not evidence: `rangeSize
+                        // ((0, 2))` has a bounds pair whose COMPONENT type only
+                        // the shared class variable names, so the pair's key is
+                        // `Tuple2` with no arguments and no instance can match it
+                        // yet. That is the ordinary mid-inference state (Haskell
+                        // 2010 §4.3.4) and the residual below is what settles it
+                        // (stages 2-3 default `i` to `Integer`, exactly as GHC
+                        // does). Rejecting here reported "no instance of `Ix` for
+                        // type `Tuple2`" for a pair of Ints.
+                        //
+                        // A BARE variable is different evidence and is still
+                        // checked: `f :: a -> a -> Bool; f x y = x < y` has the
+                        // signature's abstract `a` in the selector slot, and the
+                        // witness check is exactly what reports the missing
+                        // `Ord a` there.
+                        let open_structure = matches!(
+                            &at,
+                            ValueTy::Con(_, args)
+                                if args.iter().any(|a| contains_unresolved(a, &ctx.subst))
+                        );
+                        if !open_structure {
+                            require_context_witness(ctx, &class_name, &at, span)?;
+                        }
                     }
                 } else if args.is_empty() && expected.is_none() {
                     // A NULLARY method (`mempty`, `fromInteger` with no operand
@@ -12725,7 +12784,7 @@ mod tests {
         let expected_shape =
             |ret: TypeExpr| TypeExpr::TFunc(vec![TypeExpr::TName("Double".into())], Box::new(ret));
         let pair_of_var = TypeExpr::TApp(
-            "Pair".into(),
+            "Tuple2".into(),
             vec![TypeExpr::TName("a".into()), TypeExpr::TName("a".into())],
         );
         assert!(
@@ -13031,7 +13090,7 @@ mod tests {
                 vec![("Ix".into(), "i".into())],
                 Box::new(TypeExpr::TFunc(
                     vec![TypeExpr::TApp(
-                        "Pair".into(),
+                        "Tuple2".into(),
                         vec![TypeExpr::TName("i".into()), TypeExpr::TName("i".into())],
                     )],
                     Box::new(TypeExpr::TName("Double".into())),
@@ -13394,7 +13453,7 @@ mod tests {
         match &t.decl_schemes["foo"].ty.vty {
             ValueTy::Thunk(_, ret) => match ret.as_ref() {
                 ValueTy::Con(name, _) => {
-                    assert_eq!(name.as_str(&t.type_env), "Pair");
+                    assert_eq!(name.as_str(&t.type_env), "Tuple2");
                 }
                 other => panic!("expected Pair result, got {other:?}"),
             },

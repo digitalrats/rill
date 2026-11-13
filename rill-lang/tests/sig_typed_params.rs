@@ -99,7 +99,7 @@ fn signature_less_accessor_call_names_the_missing_annotation() {
     // is a λ-nest), so it types as a bare `Thunk([],[])`: the structured
     // parameter type `a : Array i e` is recovered from the constrained `index`
     // inside the λ-body but never reaches the scheme. A call with a bound
-    // pair — `at (0, 9) 9` — reports an opaque `cannot unify Pair … with Array`
+    // pair — `at (0, 9) 9` — reports an opaque `cannot unify Tuple2 … with Array`
     // instead of pointing at the cause. The diagnostic must name `at` and
     // suggest annotating the parameter's type.
     let (decls, expr) = ("at a i = a ! i;", "at (0, 9) 9");
@@ -120,6 +120,6 @@ fn signature_less_accessor_call_names_the_missing_annotation() {
     // The advice is actionable: the same accessor with a signature compiles
     // and reads the array element.
     let src = "at a i :: Array Int Double -> Int -> Double = a ! i;\n\
-               main = at (listArray (Pair { first: 0, second: 2 }) [1.0, 2.0, 3.0]) 1;";
+               main = at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;";
     assert_eq!(run_value(src), Value::Double(2.0));
 }
