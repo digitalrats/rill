@@ -425,8 +425,8 @@ fn array_from_list_accepts_a_cons_built_list() {
     // reported a fault; that was honest but still a divergence, so it is now
     // implemented.
     let src = "{-# MODE complete #-}\n\
-               main = Tuple2 { first: length (arrayFromList ((0, 2)) (1.0 : 2.0 : [])), \
-                             second: arrayIndexFlat (arrayFromList ((0, 1)) (1.0 : 2.0 : [])) 1 };";
+               main = (length (arrayFromList ((0, 2)) (1.0 : 2.0 : [])), \
+                             arrayIndexFlat (arrayFromList ((0, 1)) (1.0 : 2.0 : [])) 1);";
     let (len, second) = pair_values(&run(src), &output(&run(src)));
     assert_eq!(len, Value::Int(2), "the cons chain contributes 2 elements");
     assert_eq!(second, Value::Double(2.0), "element 1 is 2.0");

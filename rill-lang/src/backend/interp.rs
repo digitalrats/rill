@@ -3005,9 +3005,17 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             world.value_regs[*dst + base] = b.and_then(|v| alloc_owned(ir, world, v));
         }
         ValueInstr::ValueSetError => {
-            world.value_error = Some(ProcessError::processing(
+            // FIRST fault wins. A `None` operand is the shape a FAULTED value
+            // already has (`latch_fault` leaves the register unset), so the arm
+            // that failed to match is a CONSEQUENCE of the real cause — an
+            // earlier `newArrayFlat: negative flat size`, say. Overwriting it
+            // here replaced that cause with a symptom, which is what a test
+            // asserting the cause then saw.
+            latch_fault(
+                ir,
+                world,
                 "match is non-exhaustive at runtime (no arm matched)",
-            ));
+            );
         }
         ValueInstr::ValueFault { dst, src } => {
             // `error msg` (Haskell 2010 §9.1): the value track's only

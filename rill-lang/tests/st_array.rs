@@ -127,7 +127,7 @@ fn starray_bounds_and_elems_read_the_whole_cell() {
            writeArrayFlat a 1 9.0; \
            b <- getBounds a; \
            es <- getElems a; \
-           return ((fst b, snd b), \
+           return (b, \
              (length es, arrayIndexFlat (arrayFromList ((0, 2)) es) 1)) \
          }});",
         new_array_0_to_2("7.0")

@@ -149,8 +149,8 @@ fn array_from_buffer_indexes_both_bounds_through_the_accessor() {
     // `! 0` and `! 255` are the two ends of the bridged array; both must equal
     // the corresponding block samples.
     let direct = run_buffer("main = sine 440.0 0.5 0.0;");
-    let prog = run("main = (\\ b -> Tuple2 { first: (arrayFromBuffer b) ! 0, \
-          second: (arrayFromBuffer b) ! 255 }) (sine 440.0 0.5 0.0);");
+    let prog = run("main = (\\ b -> ((arrayFromBuffer b) ! 0, \
+          (arrayFromBuffer b) ! 255)) (sine 440.0 0.5 0.0);");
     let (first, last) = pair_values(&prog, &output(&prog));
     assert_eq!(first, Value::Double(f64::from(direct[0])));
     assert_eq!(last, Value::Double(f64::from(direct[BLOCK - 1])));
