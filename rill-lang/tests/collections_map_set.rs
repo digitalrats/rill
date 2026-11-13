@@ -131,7 +131,9 @@ fn newtype_key_has_derived_ord() {
     // spec §2.5 derives Eq/Ord for newtypes by their inner: a Map keyed by Hz
     // must compile (the runtime value_cmp unwraps newtypes).
     let prog = run(
-        "newtype Hz = Hz Double; k = Hz 440.0; m = insert k 1.0 (empty_map); main = length [1.0];",
+        // `deriving (Eq, Ord)` is required: a Map key needs `Ord`, and GHC
+        // derives one only when the declaration asks (Haskell 2010 §4.3.3).
+        "newtype Hz = Hz Double deriving (Eq, Ord); k = Hz 440.0; m = insert k 1.0 (empty_map); main = length [1.0];",
     );
     let v = prog.result().unwrap();
     assert_eq!(

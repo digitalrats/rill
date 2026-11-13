@@ -113,8 +113,7 @@ pub(crate) fn instance_key(
     class: &str,
     ty: &ValueTy,
 ) -> Option<String> {
-    let by_ty = env.instances.get(class);
-    let registered = |key: &str| by_ty.map(|m| m.contains_key(key)).unwrap_or(false);
+    let registered = |key: &str| env.instance_of(class, key, from).is_some();
     let full = crate::types::ty::value_type_key(env, ty);
     if let Some(key) = &full {
         if registered(key) {
@@ -174,12 +173,7 @@ pub(crate) fn plan(
         let Some(ty_key) = instance_key(env, from, class, ty) else {
             continue;
         };
-        let Some(info) = env
-            .instances
-            .get(class.as_str())
-            .and_then(|m| m.get(ty_key.as_str()))
-            .cloned()
-        else {
+        let Some(info) = env.instance_of(class, ty_key.as_str(), from).cloned() else {
             continue;
         };
         let Some(class_info) = env.class_of(class, from) else {
@@ -296,12 +290,9 @@ fn visit(
         });
         return Ok(());
     };
-    let Some(info) = env
-        .instances
-        .get(class)
-        .and_then(|m| m.get(ty_key.as_str()))
-        .cloned()
-    else {
+    // Through OWNERSHIP: the instance has to be reachable from this module
+    // (§5.5.2), which is the same answer `instance_key` just gave.
+    let Some(info) = env.instance_of(class, ty_key.as_str(), from).cloned() else {
         return Ok(());
     };
     // A pair that cannot be built is still ORDERED, so its dependents are
@@ -400,9 +391,7 @@ pub(crate) fn body_of(
     method: &str,
 ) -> Option<(Vec<String>, crate::ast::Expr)> {
     if let Some(found) = env
-        .instances
-        .get(class)
-        .and_then(|m| m.get(ty_key))
+        .instance_of(class, ty_key, from)
         .and_then(|i| i.methods.get(method))
         .cloned()
     {

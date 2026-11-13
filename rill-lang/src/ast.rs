@@ -831,6 +831,16 @@ pub enum Decl {
         /// for a sum. Each carries its own field list, so a record constructor
         /// and a positional one may share a declaration (Haskell 2010 §4.1.2).
         ctors: Vec<Constructor>,
+        /// The classes named in a `deriving` clause, in source order.
+        ///
+        /// EMPTY BY DEFAULT, and that is the standard's point: Haskell 2010
+        /// §4.3.3 gives a declared type an instance of a derivable class ONLY
+        /// when the declaration says `deriving`. Measured on GHC 9.10.3:
+        /// `data P = P Double` with `P 1.0 == P 2.0` is `No instance for
+        /// (Eq P)`; `data P = P Double deriving Eq` accepts it. `rill` used to
+        /// give every comparable type a structural `Eq`/`Ord` unconditionally,
+        /// which made the first program compile where GHC rejects it.
+        deriving: Vec<String>,
         /// Span.
         span: Span,
     },
@@ -896,6 +906,11 @@ pub enum Decl {
         /// The field's name for a record declaration
         /// (`newtype Age = Age { unAge :: Int }`), `None` for a positional one.
         field: Option<String>,
+        /// The classes named in a `deriving` clause, in source order.
+        ///
+        /// Haskell 2010 §4.3.3 gives a newtype a derived instance only when the
+        /// declaration asks, exactly as it does for `data`.
+        deriving: Vec<String>,
         /// Span.
         span: Span,
     },

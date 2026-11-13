@@ -4217,7 +4217,13 @@ impl<'a> Lowerer<'a> {
                                         ["Integer", "Double"]
                                             .into_iter()
                                             .filter_map(|n| self.env.vty_of_name(n))
-                                            .find(|t| self.env.instance_exists(&class_name, t))
+                                            .find(|t| {
+                                                self.env.instance_exists(
+                                                    &class_name,
+                                                    t,
+                                                    self.module,
+                                                )
+                                            })
                                             .unwrap_or(ValueTy::Double)
                                     } else {
                                         arg_vty.clone()
@@ -4489,11 +4495,11 @@ impl<'a> Lowerer<'a> {
                         // the remaining class-var slots freshened.
                         let container_expected: Option<ValueTy> = match &expected {
                             Some(ValueTy::Con(c, args)) => {
-                                let inst = self
-                                    .env
-                                    .instances
-                                    .get(&class_name)
-                                    .and_then(|by_ty| by_ty.get(&c.as_str(&self.env)));
+                                let inst = self.env.instance_of(
+                                    &class_name,
+                                    &c.as_str(&self.env),
+                                    self.module,
+                                );
                                 match inst {
                                     Some(i) => {
                                         let head_len = i.head_args.len();
@@ -4604,6 +4610,7 @@ impl<'a> Lowerer<'a> {
                         // by the monad.
                         crate::types::infer::prepend_instance_head_args(
                             self.env,
+                            self.module,
                             &class_name,
                             &mut param_tys,
                             &ctor.as_str(&self.env),
@@ -5635,10 +5642,8 @@ impl<'a> Lowerer<'a> {
                 Some(name) => {
                     let has = self
                         .env
-                        .instances
-                        .get("Ord")
-                        .map(|by_ty| by_ty.contains_key(name.as_str()))
-                        .unwrap_or(false);
+                        .instance_of("Ord", name.as_str(), self.module)
+                        .is_some();
                     if has {
                         Ok(())
                     } else {
@@ -5898,12 +5903,7 @@ impl<'a> Lowerer<'a> {
         container_vty: &ValueTy,
         span: Span,
     ) -> Result<(Vec<String>, Vec<(String, String)>), CompileError> {
-        let inst = self
-            .env
-            .instances
-            .get(class_name)
-            .and_then(|by_ty| by_ty.get(ctor))
-            .cloned();
+        let inst = self.env.instance_of(class_name, ctor, self.module).cloned();
         let (head_args, constraints) = match &inst {
             Some(i) => (i.head_args.clone(), i.constraints.clone()),
             None => (vec![], vec![]),
@@ -5942,12 +5942,10 @@ impl<'a> Lowerer<'a> {
                     })?;
             let tname = self.env.type_name_of_vty(&bound);
             if let Some(tname) = tname {
-                if !self
+                if self
                     .env
-                    .instances
-                    .get(cclass.as_str())
-                    .map(|m| m.contains_key(tname.as_str()))
-                    .unwrap_or(false)
+                    .instance_of(cclass.as_str(), tname.as_str(), self.module)
+                    .is_none()
                 {
                     return Err(CompileError::Type {
                         msg: format!(
@@ -7336,10 +7334,10 @@ impl<'a> Lowerer<'a> {
     /// compiler kernels rather than source equations (the numeric primitives,
     /// the buffer arithmetic instances, the structural `Eq`/`Ord`).
     fn is_primitive_instance(&self, class_name: &str, ty_name: &str) -> bool {
+        // Through OWNERSHIP: a module can only use an instance its import chain
+        // declares (§5.5.2). The flat table was a second copy of exactly this.
         self.env
-            .instances
-            .get(class_name)
-            .and_then(|m| m.get(ty_name))
+            .instance_of(class_name, ty_name, self.module)
             .map(|i| i.primitive)
             .unwrap_or(false)
     }
@@ -7783,12 +7781,10 @@ impl<'a> Lowerer<'a> {
         }
         let key = crate::types::ty::value_type_key(self.env, &evidence)
             .or_else(|| self.env.type_name_of_vty(&evidence))?;
-        if !self
+        if self
             .env
-            .instances
-            .get(class_name)
-            .map(|by_ty| by_ty.contains_key(key.as_str()))
-            .unwrap_or(false)
+            .instance_of(class_name, key.as_str(), self.module)
+            .is_none()
         {
             return None;
         }
@@ -7901,7 +7897,7 @@ impl<'a> Lowerer<'a> {
             ValueTy::Thunk(_, ret) => ret.as_ref().clone(),
             other => other.clone(),
         };
-        if !is_concrete_ty(&exp) || !self.env.instance_exists(class_name, &exp) {
+        if !is_concrete_ty(&exp) || !self.env.instance_exists(class_name, &exp, self.module) {
             return (ty_name.to_string(), cv_subst);
         }
         let Some(key) = crate::types::ty::value_type_key(self.env, &exp)

@@ -1252,10 +1252,8 @@ fn require_context_witness(
             .flatten()
             .any(|key| {
                 ctx.env
-                    .instances
-                    .get(class_name)
-                    .map(|m| m.contains_key(key.as_str()))
-                    .unwrap_or(false)
+                    .instance_of(class_name, key.as_str(), ctx.module)
+                    .is_some()
             });
         if !registered {
             let shown = head.or(full);
@@ -2158,12 +2156,7 @@ fn bind_constraint_instance(
     container_vty: &ValueTy,
     span: Span,
 ) -> Result<(Vec<String>, Vec<(String, String)>), CompileError> {
-    let inst = ctx
-        .env
-        .instances
-        .get(class_name)
-        .and_then(|by_ty| by_ty.get(ctor))
-        .cloned();
+    let inst = ctx.env.instance_of(class_name, ctor, ctx.module).cloned();
     let (head_args, constraints) = match &inst {
         Some(i) => (i.head_args.clone(), i.constraints.clone()),
         None => (vec![], vec![]),
@@ -2205,15 +2198,13 @@ fn bind_constraint_instance(
         let full = crate::types::ty::value_type_key(&ctx.env, &resolved);
         let head = ctx.env.type_name_of_vty(&resolved);
         if let Some(shown) = full.clone().or_else(|| head.clone()) {
-            let registered = ctx
-                .env
-                .instances
-                .get(cclass.as_str())
-                .map(|m| {
-                    arity == 0 && full.as_deref().is_some_and(|f| m.contains_key(f))
-                        || head.as_deref().is_some_and(|h| m.contains_key(h))
-                })
-                .unwrap_or(false);
+            let registered = (arity == 0
+                && full
+                    .as_deref()
+                    .is_some_and(|f| ctx.env.instance_of(cclass, f, ctx.module).is_some()))
+                || head
+                    .as_deref()
+                    .is_some_and(|h| ctx.env.instance_of(cclass, h, ctx.module).is_some());
             if !registered && (arity == 0 || head.is_some()) {
                 return Err(CompileError::Type {
                     msg: format!(
@@ -2396,11 +2387,7 @@ pub(crate) fn method_dispatch_key(
             });
         if let Some(solved) = solved {
             if let Some(key) = crate::types::ty::value_type_key(env, &solved) {
-                let registered = env
-                    .instances
-                    .get(class_name)
-                    .map(|by_ty| by_ty.contains_key(key.as_str()))
-                    .unwrap_or(false);
+                let registered = env.instance_of(class_name, key.as_str(), from).is_some();
                 if registered {
                     return Some((key, ClassVarSubst::Ty(solved)));
                 }
@@ -2420,12 +2407,7 @@ pub(crate) fn method_dispatch_key(
             // solved type would type the parameter as `Con("Array", [])` and
             // reject the real argument.
             if let Some(head) = env.type_name_of_vty(&solved) {
-                if env
-                    .instances
-                    .get(class_name)
-                    .map(|by_ty| by_ty.contains_key(head.as_str()))
-                    .unwrap_or(false)
-                {
+                if env.instance_of(class_name, head.as_str(), from).is_some() {
                     return Some((head, ClassVarSubst::Ty(solved)));
                 }
             }
@@ -2438,9 +2420,7 @@ pub(crate) fn method_dispatch_key(
     let lead: Vec<ValueTy> = match selector_ty {
         ValueTy::Con(_, args) => {
             let n = env
-                .instances
-                .get(class_name)
-                .and_then(|m| m.get(head.as_str()))
+                .instance_of(class_name, head.as_str(), from)
                 .map(|i| i.head_args.len())
                 .unwrap_or(0);
             args.iter().take(n).cloned().collect()
@@ -2530,10 +2510,7 @@ pub(crate) fn first_arg_solves_class_var(
     let Some(key) = key else {
         return false;
     };
-    env.instances
-        .get(&class_name)
-        .map(|by_ty| by_ty.contains_key(key.as_str()))
-        .unwrap_or(false)
+    env.instance_of(&class_name, key.as_str(), from).is_some()
 }
 
 /// Convert a typeclass method signature's curried argument types into concrete
@@ -2903,6 +2880,7 @@ fn field_at_var(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<Valu
 /// `compose (arr f) (arr g)`) resolves `return` by the concrete monad.
 pub(crate) fn prepend_instance_head_args(
     env: &TypeEnv,
+    from: ModuleId,
     class_name: &str,
     param_tys: &mut [ValueTy],
     ctor: &str,
@@ -2910,9 +2888,7 @@ pub(crate) fn prepend_instance_head_args(
     mut fresh: impl FnMut() -> ValueTy,
 ) {
     let head_args = env
-        .instances
-        .get(class_name)
-        .and_then(|by_ty| by_ty.get(ctor))
+        .instance_of(class_name, ctor, from)
         .map(|i| i.head_args.clone())
         .unwrap_or_default();
     if head_args.is_empty() {
@@ -2944,7 +2920,7 @@ pub(crate) fn prepend_instance_head_args(
 /// The caller restores `ctx.given` to the returned value afterwards.
 fn set_instance_given(ctx: &mut Ctx, class: &str, ctor: &str) -> Vec<GivenVar> {
     let saved = ctx.given.clone();
-    let constraints = instance_constraints(&ctx.env, class, ctor);
+    let constraints = instance_constraints(&ctx.env, ctx.module, class, ctor);
     for (cclass, cvar) in constraints {
         let Some(bound) = ctx.type_var_bindings.get(&cvar).cloned() else {
             continue;
@@ -3085,6 +3061,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     let mut param_tys = signature_param_tys(ctx, class_var, &cv_subst, sig);
     prepend_instance_head_args(
         &ctx.env,
+        ctx.module,
         class_name,
         &mut param_tys,
         ty_name,
@@ -3144,10 +3121,13 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
 /// Haskell 2010 §4.3.2: an instance's bodies are typed in the instance's own
 /// context, so each declared constraint is a GIVEN inside them. Empty for an
 /// ordinary monomorphic instance.
-fn instance_constraints(env: &TypeEnv, class: &str, ctor: &str) -> Vec<(String, String)> {
-    env.instances
-        .get(class)
-        .and_then(|by_ty| by_ty.get(ctor))
+fn instance_constraints(
+    env: &TypeEnv,
+    from: ModuleId,
+    class: &str,
+    ctor: &str,
+) -> Vec<(String, String)> {
+    env.instance_of(class, ctor, from)
         .map(|i| i.constraints.clone())
         .unwrap_or_default()
 }
@@ -3446,10 +3426,10 @@ pub(crate) fn discharge_def_constraints(
         // tried, and a match on either is a match.
         let head_key = env.type_name_of_vty(bound);
         let registered = suppliers.iter().any(|c| {
-            env.instances.get(*c).is_some_and(|m| {
-                m.contains_key(key.as_str())
-                    || head_key.as_deref().is_some_and(|h| m.contains_key(h))
-            })
+            env.instance_of(c, key.as_str(), from).is_some()
+                || head_key
+                    .as_deref()
+                    .is_some_and(|h| env.instance_of(c, h, from).is_some())
         });
         if !registered {
             return Err(CompileError::Type {
@@ -3637,10 +3617,13 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
     // diagnostic depend on the hash seed: one instance with two real defects
     // (`bind` unknown AND `return` recursive) reported either, at random.
     // A compiler must report the same thing twice for the same input.
+    // EVERY module's instances: this is a registry-wide integrity walk, not a
+    // reader-scoped query.
     let mut keys: Vec<(String, String)> = ctx
         .env
-        .instances
-        .iter()
+        .symbols
+        .values()
+        .flat_map(|syms| syms.instances.iter())
         .flat_map(|(class, by_ty)| by_ty.keys().map(|ty_name| (class.clone(), ty_name.clone())))
         .collect();
     keys.sort();
@@ -3654,10 +3637,10 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
     for (class, ty_name) in keys {
         let info = ctx
             .env
-            .instances
-            .get(class.as_str())
-            .and_then(|by_ty| by_ty.get(ty_name.as_str()))
-            .cloned()
+            .instances_of(class.as_str(), ctx.module)
+            .into_iter()
+            .find(|(k, _)| k == ty_name.as_str())
+            .map(|(_, i)| i)
             .unwrap();
         // Kind check the HEAD — for EVERY instance, prelude ones included. The
         // trust flag below is about BODIES (a prelude body's field names can be
@@ -4158,6 +4141,17 @@ pub fn infer_program_with_entry(
         if let Some(id) = env.module_named(name) {
             env.add_import(main_module, id);
         }
+    }
+    // The program module's BODIES: what `Main` itself declares.
+    //
+    // A `deriving` clause is read from the DECLARATION, so the declaration has
+    // to be reachable from the module that wrote it — the same ownership the
+    // symbols table records, applied to the declaration itself.
+    for d in user_decls.iter_mut() {
+        d.set_module(main_module);
+    }
+    if let Some(module) = env.modules.get_mut(&main_module) {
+        module.bodies = user_decls.clone();
     }
     env.register_decls_into(main_module, &user_decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
@@ -5827,9 +5821,8 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                 if contains_unresolved(&concrete, &ctx.subst) {
                     let head_admits = ctx.env.type_name_of_vty(&concrete).is_some_and(|head| {
                         ctx.env
-                            .instances
-                            .get(&r.class)
-                            .is_some_and(|by_ty| by_ty.contains_key(head.as_str()))
+                            .instance_of(&r.class, head.as_str(), ctx.module)
+                            .is_some()
                     });
                     if head_admits {
                         kept.push(r);
@@ -5844,7 +5837,7 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                         span: r.span,
                     });
                 }
-                if !ctx.env.instance_exists(&r.class, &concrete) {
+                if !ctx.env.instance_exists(&r.class, &concrete, ctx.module) {
                     return Err(CompileError::Type {
                         msg: format!(
                             "no instance of `{}` for type `{}`",
@@ -6053,7 +6046,7 @@ fn default_residuals(
                 .find(|cand| match ctx.env.vty_of_name(cand) {
                     Some(ty) => classes
                         .iter()
-                        .all(|(c, _, _)| ctx.env.instance_exists(c, &ty)),
+                        .all(|(c, _, _)| ctx.env.instance_exists(c, &ty, ctx.module)),
                     None => false,
                 });
         let Some(cand) = chosen else {
@@ -7974,9 +7967,7 @@ fn infer_ref_expected(
                 );
                 if ctx
                     .env
-                    .instances
-                    .get(class_name.as_str())
-                    .and_then(|m| m.get(ty_name.as_str()))
+                    .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
                     .map(|i| i.primitive)
                     .unwrap_or(false)
                 {
@@ -8067,9 +8058,7 @@ fn infer_ref_expected(
                     // Primitive instance used as a value: kernel-backed.
                     if ctx
                         .env
-                        .instances
-                        .get(class_name.as_str())
-                        .and_then(|m| m.get(ty_name.as_str()))
+                        .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
                         .map(|i| i.primitive)
                         .unwrap_or(false)
                     {
@@ -10580,9 +10569,7 @@ fn infer_apply_impl_inner(
                 // already declares.
                 let is_primitive = ctx
                     .env
-                    .instances
-                    .get(class_name.as_str())
-                    .and_then(|m| m.get(ty_name.as_str()))
+                    .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
                     .map(|i| i.primitive)
                     .unwrap_or(false);
                 if is_primitive {
@@ -10718,9 +10705,7 @@ fn infer_apply_impl_inner(
                     .and_then(|exp| method_value_dispatch_env(&ctx.env, exp))
                     .map(|(ty, _)| {
                         ctx.env
-                            .instances
-                            .get(class_name.as_str())
-                            .and_then(|m| m.get(ty.as_str()))
+                            .instance_of(class_name.as_str(), ty.as_str(), ctx.module)
                             .map(|i| i.primitive)
                             .unwrap_or(false)
                     })
@@ -10929,10 +10914,8 @@ fn infer_apply_impl_inner(
                 let dispatch = dispatch.filter(|(ty_name, cv_subst)| {
                     let registered = ctx
                         .env
-                        .instances
-                        .get(class_name.as_str())
-                        .map(|m| m.contains_key(ty_name.as_str()))
-                        .unwrap_or(false);
+                        .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
+                        .is_some();
                     if registered {
                         return true;
                     }
@@ -11029,9 +11012,7 @@ fn infer_apply_impl_inner(
                 // inference needs only the method signature.
                 let is_primitive = ctx
                     .env
-                    .instances
-                    .get(class_name.as_str())
-                    .and_then(|m| m.get(ty_name.as_str()))
+                    .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
                     .map(|i| i.primitive)
                     .unwrap_or(false);
                 if is_primitive {
@@ -11237,9 +11218,7 @@ fn infer_apply_impl_inner(
                 Some(ValueTy::Con(c, args)) => {
                     let inst = ctx
                         .env
-                        .instances
-                        .get(&class_name)
-                        .and_then(|m| m.get(&c.as_str(&ctx.env)));
+                        .instance_of(&class_name, &c.as_str(&ctx.env), ctx.module);
                     match inst {
                         Some(i) => {
                             let head_len = i.head_args.len();
@@ -11388,6 +11367,7 @@ fn infer_apply_impl_inner(
             // monad.
             prepend_instance_head_args(
                 &ctx.env,
+                ctx.module,
                 &class_name,
                 &mut param_tys,
                 &ctor,
@@ -11404,6 +11384,7 @@ fn infer_apply_impl_inner(
             let body_expected = result_ty.map(|mut rt| {
                 prepend_instance_head_args(
                     &ctx.env,
+                    ctx.module,
                     &class_name,
                     std::slice::from_mut(&mut rt),
                     &ctor,
@@ -12157,10 +12138,8 @@ fn infer_collection_call(
             Some(name) => {
                 let has = ctx
                     .env
-                    .instances
-                    .get("Ord")
-                    .map(|by_ty| by_ty.contains_key(name.as_str()))
-                    .unwrap_or(false);
+                    .instance_of("Ord", name.as_str(), ctx.module)
+                    .is_some();
                 if has {
                     Ok(())
                 } else {

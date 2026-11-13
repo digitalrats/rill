@@ -311,22 +311,25 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     let mut env = env;
     // The class is declared HERE, and its heads are checked in this module.
     let from = env.begin_named_module("KindsTest");
-    let src = "typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }";
+    // `KindsF`, not `Functor`: a module that imports the Prelude cannot also
+    // declare `Functor` (GHC 9.10.3: `Ambiguous occurrence`). This test is
+    // about the KIND rule, not about the collision.
+    let src = "typeclass KindsF f where { kfmap: (a -> b) -> f a -> f b; }";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     env.register_decls_into(from, &prog.decls)
         .expect("the test class registers");
     env.check_instance_head(
-        "Functor",
+        "KindsF",
         &TypeExpr::TApp("Pair".into(), vec![TypeExpr::TName("Int".into())]),
         from,
         rill_lang::error::Span::new(0, 0),
     )
-    .expect("`Pair Int` is `* -> *`, so `instance Functor (Pair Int)` kind-checks");
+    .expect("`Pair Int` is `* -> *`, so `instance KindsF (Pair Int)` kind-checks");
 
     // The same head with the arg left abstract (`Pair a`) is also `* -> *`.
     env.check_instance_head(
-        "Functor",
+        "KindsF",
         &TypeExpr::TApp("Pair".into(), vec![TypeExpr::TName("a".into())]),
         from,
         rill_lang::error::Span::new(0, 0),
@@ -336,7 +339,7 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     // And the over-applied form is still rejected.
     assert!(
         env.check_instance_head(
-            "Functor",
+            "KindsF",
             &TypeExpr::TApp(
                 "Pair".into(),
                 vec![TypeExpr::TName("Int".into()), TypeExpr::TName("Int".into())],
@@ -389,11 +392,11 @@ fn the_prelude_loads_with_every_head_kind_checked() {
         ("Ix", "Pair Int Int"),
         ("Arrow", "Kleisli"),
     ] {
+        let from = top_scope(&env);
         let info = env
-            .instances
-            .get(class)
-            .and_then(|by_ty| by_ty.get(ty))
+            .instance_of(class, ty, from)
             .unwrap_or_else(|| panic!("the prelude must declare `instance {class} {ty}`"));
+        let info = &info.clone();
         env.check_instance_head(
             class,
             &info.head,

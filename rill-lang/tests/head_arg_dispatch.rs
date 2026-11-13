@@ -60,13 +60,18 @@ fn instance_heads_register_under_distinct_full_type_keys() {
     // reports the same. Dispatch is pinned separately, on ANNOTATED calls.
     let src = format!("module Test where\n{THREE_INDEX_INSTANCES}\n main = 0.0;");
     let env = env_of(&src);
-    let by_ty = env.instances.get("C").expect("class C is registered");
+    let from = env
+        .module_named("Test")
+        .expect("the program module is registered");
     for key in ["Int", "Pair Int Int", "Pair Int (Pair Int Int)"] {
         assert!(
-            by_ty.contains_key(key),
+            env.instance_of("C", key, from).is_some(),
             "instance `C {key}` must register under its full applied index type; \
              keys present: {:?}",
-            by_ty.keys().collect::<Vec<_>>()
+            env.instances_of("C", from)
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>()
         );
     }
 }

@@ -75,6 +75,9 @@ pub enum Tok {
     KwIn,
     /// `data` keyword — product or sum type declaration.
     KwData,
+    /// `deriving` keyword — asks for a derived instance (Haskell 2010 §4.3.3:
+    /// `data P = P Double deriving Eq`).
+    KwDeriving,
     /// `type` keyword — type synonym declaration.
     KwType,
     /// `newtype` keyword — distinct wrapper type declaration.
@@ -797,6 +800,12 @@ pub fn tokenize_with(src: &str, allow_hash_names: bool) -> Result<Vec<Token>, Co
                 "let" if !followed_by_paren => Tok::KwLet,
                 "in" if !followed_by_paren => Tok::KwIn,
                 "data" if !followed_by_paren => Tok::KwData,
+                // `deriving` has NO call-guard, unlike `data`/`where`: it is a
+                // declaration keyword with no expression form, and the
+                // parenthesized spelling `deriving (Eq, Ord)` puts a `(` right
+                // after it — the guard would turn the keyword into a plain
+                // identifier and the clause into a type.
+                "deriving" => Tok::KwDeriving,
                 "type" if !followed_by_paren => Tok::KwType,
                 "newtype" if !followed_by_paren => Tok::KwNewtype,
                 // `typeclass` is a DECLARATION keyword only: the

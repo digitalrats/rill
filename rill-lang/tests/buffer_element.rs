@@ -358,18 +358,18 @@ fn the_prelude_instances_name_the_legal_element() {
     // builder. A variable-headed head would advertise an instance for every
     // element while the element is checked.
     let env = TypeEnv::with_builtins();
+    let from = catalog(&env);
     for class in ["Num", "Buffer"] {
-        let by_ty = env.instances.get(class).expect("class registered");
         assert!(
-            by_ty.contains_key("FixedBuffer Double"),
+            env.instance_of(class, "FixedBuffer Double", from).is_some(),
             "`instance {class} (FixedBuffer Double)` must register"
         );
         assert!(
-            by_ty.contains_key("Tape Double"),
+            env.instance_of(class, "Tape Double", from).is_some(),
             "`instance {class} (Tape Double)` must register"
         );
         assert!(
-            !by_ty.contains_key("FixedBuffer"),
+            env.instance_of(class, "FixedBuffer", from).is_none(),
             "no variable-headed `instance {class} (FixedBuffer a)` key may exist"
         );
     }

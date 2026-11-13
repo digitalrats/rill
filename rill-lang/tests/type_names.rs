@@ -595,34 +595,36 @@ fn the_registry_is_the_single_source() {
 
     // 4. The derived `Eq`/`Ord` instance seed.
     env.derive_eq_ord();
+    // Read from the module that DECLARED each type: `MyDouble` is `Mine`'s,
+    // `Double` is the `Compiler`'s.
     assert!(
-        env.instances["Eq"].contains_key("MyDouble"),
+        env.instance_of("Eq", "MyDouble", m).is_some(),
         "the derived Eq seed must include a registered scalar"
     );
     assert!(
-        env.instances["Ord"].contains_key("MyDouble"),
+        env.instance_of("Ord", "MyDouble", m).is_some(),
         "the derived Ord seed must include a registered scalar"
     );
-    // `Double` keeps its derived instance: the compiler's declaration is not
-    // erased by another module naming the same value type.
     assert!(
-        env.instances["Eq"].contains_key("Double"),
-        "the compiler's own spelling keeps its instance: {:?}",
-        env.instances["Eq"].keys().collect::<Vec<_>>()
+        env.instance_of("Eq", "Double", m).is_some(),
+        "the compiler's own spelling keeps its instance"
     );
     // Control: the pre-existing entries are untouched, so the assertion above
     // is about the renamed name rather than about a broken seed.
     // `Buffer` is deliberately absent: it is a CLASS, and a class is not a
     // type, so it has no derived `Eq`. The buffer VALUE type is
     // `FixedBuffer Double`, which IS in the list.
+    let has = |e: &TypeEnv, n: &str| {
+        let from = e
+            .module_named("lazy-prelude")
+            .or_else(|| e.module_named("prelude"))
+            .expect("the registry has a top prelude module");
+        e.instance_of("Eq", n, from).is_some()
+    };
     for keep in ["Int", "Bool", "String", "FixedBuffer", "()"] {
+        assert!(has(&env, keep), "`{keep}` must keep its derived instance");
         assert!(
-            env.instances["Eq"].contains_key(keep),
-            "`{keep}` must keep its derived instance: {:?}",
-            env.instances["Eq"].keys().collect::<Vec<_>>()
-        );
-        assert!(
-            baseline.instances["Eq"].contains_key(keep),
+            has(&baseline, keep),
             "control: the unmodified environment derives `{keep}` too"
         );
     }

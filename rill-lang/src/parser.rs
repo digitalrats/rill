@@ -1573,13 +1573,51 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        // `deriving Eq` / `deriving (Eq, Ord)` — Haskell 2010 §4.3.3. The
+        // clause is OPTIONAL and its absence is meaningful: without it the
+        // declaration gets no derived instances, which is what GHC reports
+        // (`No instance for (Eq P)`).
+        let deriving = self.parse_deriving_clause()?;
         Ok(Decl::Data {
             module: self.module_id,
             name,
             tyvars,
             ctors,
+            deriving,
             span: self.span_from(start),
         })
+    }
+
+    /// Parse an optional `deriving` clause: `deriving Eq` (one class, no
+    /// parentheses) or `deriving (Eq, Ord)` (a parenthesized list).
+    ///
+    /// Returns an EMPTY list when the clause is absent, which is how a caller
+    /// tells "no deriving written" from "deriving of nothing" — Haskell 2010
+    /// §4.3.3 makes the clause optional, and its absence means no derived
+    /// instances at all.
+    fn parse_deriving_clause(&mut self) -> Result<Vec<String>, CompileError> {
+        if self.peek().tok != Tok::KwDeriving {
+            return Ok(Vec::new());
+        }
+        self.bump();
+        let mut classes = Vec::new();
+        if self.peek().tok == Tok::LParen {
+            self.bump();
+            while self.peek().tok != Tok::RParen {
+                let (c, _) = self.expect_ident()?;
+                classes.push(c);
+                if self.peek().tok == Tok::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.eat(&Tok::RParen)?;
+        } else {
+            let (c, _) = self.expect_ident()?;
+            classes.push(c);
+        }
+        Ok(classes)
     }
 
     /// Parse `{ f1: T1, f2: T2 }` — a record constructor's fields. The opening
@@ -1962,6 +2000,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket) {
             return Err(self.error("a newtype constructor must have exactly one field"));
         }
+        let deriving = self.parse_deriving_clause()?;
         Ok(Decl::Newtype {
             module: self.module_id,
             name,
@@ -1969,6 +2008,7 @@ impl<'a> Parser<'a> {
             ctor,
             field: field_name,
             target,
+            deriving,
             span: self.span_from(start),
         })
     }

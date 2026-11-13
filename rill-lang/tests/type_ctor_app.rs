@@ -71,7 +71,9 @@ fn false_is_less_than_true() {
 
 #[test]
 fn user_sum_orders_by_tag() {
-    let decls = "data MyB = Off | On;";
+    // `deriving (Eq, Ord)` is REQUIRED by Haskell 2010 §4.3.3: without it
+    // GHC 9.10.3 reports `No instance for (Ord MyB)` for `Off < On`.
+    let decls = "data MyB = Off | On deriving (Eq, Ord);";
     assert!(is_true(decls, "Off < On"));
     // The mirror, so a rule that answered `True` unconditionally fails.
     assert!(is_false(decls, "On < Off"));
@@ -81,7 +83,8 @@ fn user_sum_orders_by_tag() {
 
 #[test]
 fn parameterized_sum_payload_equality() {
-    let decls = "data Opt a = Some a | None;";
+    // `deriving Eq` is required (GHC: `No instance for (Eq (Opt a))`).
+    let decls = "data Opt a = Some a | None deriving (Eq, Ord);";
     assert!(is_true(decls, "Some 1.0 == Some 1.0"));
     // A different payload is a different value — the payload really is
     // compared, not ignored.
@@ -92,7 +95,8 @@ fn parameterized_sum_payload_equality() {
 
 #[test]
 fn parameterized_sum_payload_ordering() {
-    let decls = "data Opt a = Some a | None;";
+    // `deriving Eq` is required (GHC: `No instance for (Eq (Opt a))`).
+    let decls = "data Opt a = Some a | None deriving (Eq, Ord);";
     // Same tag: the payload decides.
     assert!(is_true(decls, "Some 1.0 < Some 2.0"));
     assert!(is_false(decls, "Some 2.0 < Some 1.0"));

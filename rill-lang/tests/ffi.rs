@@ -22,16 +22,11 @@ fn signal_prelude_registers_fixedbuffer_and_buffer() {
     assert_eq!(env.type_ctor_arity("FixedBuffer"), Some(1));
     assert!(env.is_buffer_ctor("FixedBuffer"));
     assert!(env.class_of("Buffer", catalog(&env)).is_some());
+    let from = catalog(&env);
     assert!(env
-        .instances
-        .get("Buffer")
-        .unwrap()
-        .contains_key("FixedBuffer Double"));
-    assert!(!env
-        .instances
-        .get("Buffer")
-        .unwrap()
-        .contains_key("FixedBuffer"));
+        .instance_of("Buffer", "FixedBuffer Double", from)
+        .is_some());
+    assert!(env.instance_of("Buffer", "FixedBuffer", from).is_none());
 }
 
 #[test]

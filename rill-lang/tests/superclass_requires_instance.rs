@@ -76,11 +76,15 @@ fn the_prelude_tower_is_explicit_not_derived() {
     use rill_lang::types::ty::TypeEnv;
     let env = TypeEnv::with_builtins_mode(rill_lang::mode::Mode::Complete);
     for c in ["Functor", "Applicative", "Monad"] {
+        let from = env
+            .module_named("lazy-prelude")
+            .or_else(|| env.module_named("prelude"))
+            .expect("the registry has a top prelude module");
         let mut ks: Vec<String> = env
-            .instances
-            .get(c)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
+            .instances_of(c, from)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         ks.sort();
         assert_eq!(
             ks,

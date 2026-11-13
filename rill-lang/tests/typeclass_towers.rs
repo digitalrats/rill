@@ -104,15 +104,14 @@ fn existing_monad_superclass_derivation_still_works() {
     // The general walk must reproduce the old hard-coded behaviour: an
     // `instance Monad T` yields `Applicative T` and `Functor T`.
     let env = env();
-    let applicative = env.instances.get("Applicative").expect("derived");
-    let functor = env.instances.get("Functor").expect("derived");
+    let from = top_scope(&env);
     for ty in ["Maybe", "List", "IO"] {
         assert!(
-            applicative.contains_key(ty),
+            env.instance_of("Applicative", ty, from).is_some(),
             "Applicative {ty} must be derived from Monad {ty}"
         );
         assert!(
-            functor.contains_key(ty),
+            env.instance_of("Functor", ty, from).is_some(),
             "Functor {ty} must be derived from Monad {ty}"
         );
     }

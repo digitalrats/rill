@@ -666,6 +666,18 @@ pub struct ModuleInfo {
     /// Modules this one sees. One entity reachable through several of these is
     /// still ONE entity (Haskell 2010 §5.5.2).
     pub imports: Vec<ModuleId>,
+    /// The DECLARATIONS this module contributes.
+    ///
+    /// The module's own half of its contents, beside the names it owns
+    /// ([`ModuleSymbols`]): a name says WHAT a module declares, this says what
+    /// that declaration IS. A `deriving` clause is read from here, because the
+    /// clause belongs to the declaration and the declaration belongs to ONE
+    /// module.
+    ///
+    /// It is a FIELD of the module, never a list beside it: a body has one
+    /// OWNER, and a flat list would let a reader reach a declaration it never
+    /// imported.
+    pub bodies: Vec<Decl>,
 }
 
 /// What a name denotes when read from a particular module.
@@ -1539,13 +1551,6 @@ pub struct TypeEnv {
     /// `newtype N a = MkN a`), so the lookup needs its own index rather than
     /// assuming the constructor is spelled like the type.
 
-    /// Instances grouped by class, then by bound type name.
-    ///
-    /// An entry carries its declaration's provenance in
-    /// [`InstanceInfo::from_prelude`]: a user `instance` replaces a prelude
-    /// entry wholesale, so the trust flag must travel with the declaration
-    /// rather than with the key.
-    pub instances: HashMap<String, HashMap<String, InstanceInfo>>,
     /// Builtin type constructors: name → value arity. `List a` has arity 1,
     /// `Map k v` arity 2. Open collections carry no capacity.
 
@@ -3204,10 +3209,14 @@ fn import_module(
     // key replaces this entry with its own `from_prelude: false`.
     for decl in &decls {
         if let Decl::Instance { class, ty, .. } = decl {
+            // The OWNER's table is the only store, so the flag is set there.
+            // The fragment being registered is the module it was parsed for.
             if let Some(info) = env
-                .instances
-                .get_mut(class.as_str())
-                .and_then(|by_ty| by_ty.get_mut(ty.as_str()))
+                .symbols
+                .values_mut()
+                .filter_map(|syms| syms.instances.get_mut(class.as_str()))
+                .filter_map(|by_ty| by_ty.get_mut(ty.as_str()))
+                .next()
             {
                 info.from_prelude = true;
             }
@@ -3794,10 +3803,6 @@ impl TypeEnv {
                         // prelude fragments it registers.
                         from_prelude: false,
                     };
-                    self.instances
-                        .entry(class.clone())
-                        .or_default()
-                        .insert(ty.clone(), instance_info.clone());
                     self.symbols
                         .entry(module)
                         .or_default()
@@ -3976,11 +3981,7 @@ impl TypeEnv {
                 if !matches!(sup.as_str(), "Functor" | "Applicative") {
                     continue;
                 }
-                if self
-                    .instances
-                    .get(sup.as_str())
-                    .is_some_and(|m| m.contains_key(ty.as_str()))
-                {
+                if self.instance_of(sup.as_str(), ty.as_str(), from).is_some() {
                     continue;
                 }
                 return Err(CompileError::Type {
@@ -4370,65 +4371,214 @@ impl TypeEnv {
     /// registered. A type that cannot be compared (an opaque handle, or a
     /// declaration carrying a function field) is skipped rather than given an
     /// instance the runtime could not honour.
+    /// Derive the `Eq`/`Ord` instances a COMPILATION is entitled to.
+    ///
+    /// This is an explicit STAGE, and it has exactly three sources, each with
+    /// the module that owns the resulting instance:
+    ///
+    /// 1. **The compiler's own vocabulary** — the scalars (`Double`, `Int`, …)
+    ///    and the builtin containers (`List`, `Maybe`, `Array`, …). These are
+    ///    library types the compiler supplies, and GHC's own `Prelude`/`base`
+    ///    declare the corresponding instances, so rill gives them theirs
+    ///    unconditionally. Owner: the module that DECLARES the type.
+    /// 2. **The Prelude's `deriving` clauses** — `data Bool = False | True`
+    ///    followed by `deriving (Eq, Ord)` in `PRELUDE`. Owner: `prelude`.
+    /// 3. **A user `deriving` clause** — Haskell 2010 §4.3.3. WITHOUT one, a
+    ///    declared type gets NO derived instance, which is what GHC 9.10.3
+    ///    reports: `data P = P Double` with `P 1.0 == P 2.0` is
+    ///    `No instance for (Eq P)`.
+    ///
+    /// A type that cannot be compared (an opaque handle, or a declaration
+    /// carrying a function field) is skipped even when asked: GHC rejects
+    /// `deriving Ord` for a function-valued field rather than promising a
+    /// comparison the runtime could not honour.
+    ///
+    /// IDEMPOTENT: a pair that already has its marker in its owner's table is
+    /// left alone, because this runs once per compiled module and once per
+    /// test that asks.
     pub fn derive_eq_ord(&mut self) {
-        let mut names: Vec<String> = self.scalar_names();
-        // A declared type derives structural `Eq`/`Ord` only when it is
-        // COMPARABLE: a sum, or a record whose fields are all comparable. A
-        // record that carries a FUNCTION field is a handle, not data — `ST`,
-        // `ST`, `IO` and `Kleisli` all wrap a function or a region token, so
-        // ordering them is meaningless (and `IO`/`ST` would order two unrelated
-        // computations). `DataInfo::Opaque` is excluded for the same reason.
-        // DECLARED shapes come from OWNERSHIP alone. This used to scan the flat
-        // `data_types` table FIRST and then the module tables, so every
-        // comparable type was listed twice — a symptom of the table being a
-        // second source of truth rather than an index.
-        // Comparable CONSTRUCTORS, from ownership. Two shapes arrive as
-        // `NameKind::Abstract`: an arity-only container (`Set`, `FixedBuffer`)
-        // and an OPAQUE handle (`World`, `STRef`). Only the first has values, so
-        // the recorded shape decides.
-        names.extend(
-            self.symbols
-                .values()
-                .flat_map(|syms| syms.declared.iter())
-                .filter(|(_n, b)| match &b.kind {
-                    // A shape derives from its FIELDS.
+        // (name, owner). The owner is what makes the instance VISIBLE to a
+        // reader whose import chain reaches that module (§5.5.2).
+        let mut asked: Vec<(String, ModuleId)> = Vec::new();
+
+        // Source 1: the compiler's vocabulary — scalars and builtin containers.
+        for n in self.scalar_names() {
+            if let Some((owner, _)) = self.declaring_module_of(&n) {
+                asked.push((n, owner));
+            }
+        }
+        for (n, owner) in self.compiler_supplied_types() {
+            asked.push((n, owner));
+        }
+
+        // Sources 2 and 3: an explicit `deriving` clause, wherever it was
+        // written. The clause is the ONLY route for a declared type.
+        for (name, class, owner) in self.deriving_clauses() {
+            // A `data` type's comparability is its FIELDS; a NEWTYPE's is its
+            // single field's. Both are the same judgement about comparable
+            // contents, and GHC refuses a derivation it could not honour
+            // (a function-valued field is not comparable).
+            let comparable = match self.data_of_owned(&name, owner) {
+                Some(data) => self.is_comparable_declaration(data),
+                // A newtype carries `NewtypeInfo`, not `DataInfo`; its field
+                // type is already validated where the wrapper registers.
+                None => self.newtype_info(&name).is_some(),
+            };
+            if !comparable {
+                continue;
+            }
+            asked.push((name, owner));
+            let _ = class;
+        }
+
+        // The classes a derived instance may be for come from the clauses, so a
+        // user `deriving Show` does not silently gain `Ord`.
+        for (name, owner) in asked {
+            for class in self.derivable_classes_for(&name, owner) {
+                self.insert_derived(&name, owner, &class);
+            }
+        }
+    }
+
+    /// The types the COMPILER supplies, with their owning modules.
+    ///
+    /// These are the builtin containers and the arity-only shapes the
+    /// `Compiler` module assembles in Rust (`List`, `Maybe`, `Array`,
+    /// `FixedBuffer`, `Set`, `Map`, `Pair`, `Either`, `Tape`, …). A type is
+    /// included when its shape can be compared: an arity-only container's values
+    /// are ordinary data, while a HANDLE (`World`, `STRef`, `TVar`) has nothing
+    /// to compare and is excluded by the `handle` flag on its binding.
+    fn compiler_supplied_types(&self) -> Vec<(String, ModuleId)> {
+        // EVERY module the compiler itself carries — `Compiler`, `primitives`,
+        // `prelude`, `lazy-prelude`, `foreign-catalog` — not `Compiler` alone.
+        // `Bool` is a `prelude` declaration and `Integer` a `primitives` one, so
+        // restricting this to `Compiler` dropped their derived instances
+        // (measured: `True == False` reported `no instance of Eq for Bool`).
+        let mut out = Vec::new();
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(name) = self.module_names.get(&id) else {
+                continue;
+            };
+            if !implicit_imports().iter().any(|i| i.name == *name) {
+                continue;
+            }
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            let mut names: Vec<&String> = syms.declared.keys().collect();
+            names.sort();
+            for n in names {
+                let comparable = match &syms.declared[n].kind {
                     NameKind::Record { data, .. } | NameKind::Sum { data, .. } => {
                         self.is_comparable_declaration(data)
                     }
-                    // An arity-only container (`Array`, `Set`, `FixedBuffer`) has
-                    // no fields to disqualify it, and its values are ordinary
-                    // data — `Array` carries element-wise `Eq`/`Ord` instances.
-                    // A HANDLE (`World`, `STRef`, `TVar`) is the one abstract
-                    // shape with nothing to compare, and the binding says which
-                    // it is. This used to be read off the flat table, which made
-                    // every compiler-supplied container look like a handle and
-                    // cost `Array`/`FixedBuffer` their derived instances.
                     NameKind::Abstract { handle, .. } => !*handle,
                     _ => false,
-                })
-                .map(|(n, _)| n.clone()),
-        );
-        names.extend(self.newtype_entries().map(|(n, _)| n));
-        for class in ["Eq", "Ord"] {
-            let by_ty = self.instances.entry(class.to_string()).or_default();
-            for n in &names {
-                by_ty.entry(n.clone()).or_insert_with(|| InstanceInfo {
-                    class: class.to_string(),
-                    head: crate::ast::TypeExpr::TName(n.clone()),
-                    ty: n.clone(),
-                    constraints: vec![], // derived marker — no constraint list
-                    head_args: vec![],   // derived marker — full application
-                    // `derive_eq_ord` keys ONE concrete type (`Eq Int`), so the
-                    // head never quantifies.
-                    head_quantified: false,
-                    methods: HashMap::new(), // derived marker — empty body
-                    // Structural comparison is a compiler kernel.
-                    primitive: true,
-                    // Compiler-derived structural marker: no body to validate.
-                    from_prelude: true,
-                });
+                };
+                if comparable {
+                    out.push((n.clone(), id));
+                }
             }
         }
+        out
+    }
+
+    /// Every `deriving` clause in the registry: `(type, class, owner module)`.
+    ///
+    /// The clause is read from the DECLARATION, so a type derived in one module
+    /// cannot pick up a class another module asked for.
+    fn deriving_clauses(&self) -> Vec<(String, String, ModuleId)> {
+        let mut out = Vec::new();
+        for (owner, bodies) in self.module_bodies_for_deriving() {
+            for decl in bodies {
+                // `data` and `newtype` both carry a clause (Haskell 2010 §4.3.3).
+                let (name, deriving) = match decl {
+                    Decl::Data { name, deriving, .. } => (name, deriving),
+                    Decl::Newtype { name, deriving, .. } => (name, deriving),
+                    _ => continue,
+                };
+                for class in deriving {
+                    out.push((name.clone(), class.clone(), owner));
+                }
+            }
+        }
+        out
+    }
+
+    /// The classes a derived instance is allowed for `name` in `owner`.
+    ///
+    /// A type gets `Eq`/`Ord` when it ASKS for them — by being compiler-supplied
+    /// (source 1) or by naming them in a `deriving` clause. Nothing else.
+    fn derivable_classes_for(&self, name: &str, owner: ModuleId) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let compiler_supplied = self
+            .symbols
+            .get(&owner)
+            .and_then(|_| self.module_names.get(&owner))
+            .is_some_and(|n| implicit_imports().iter().any(|i| i.name == *n));
+        if compiler_supplied || self.scalar_names().contains(&name.to_string()) {
+            out.push("Eq".to_string());
+            out.push("Ord".to_string());
+        }
+        for (tname, class, towner) in self.deriving_clauses() {
+            if tname == name && towner == owner && !out.contains(&class) {
+                out.push(class);
+            }
+        }
+        out
+    }
+
+    /// Record one derived instance in its OWNER's table.
+    fn insert_derived(&mut self, name: &str, owner: ModuleId, class: &str) {
+        let already = self
+            .symbols
+            .get(&owner)
+            .and_then(|syms| syms.instances.get(class))
+            .is_some_and(|by_ty| by_ty.contains_key(name));
+        if already {
+            return;
+        }
+        self.symbols
+            .entry(owner)
+            .or_default()
+            .instances
+            .entry(class.to_string())
+            .or_default()
+            .entry(name.to_string())
+            .or_insert_with(|| InstanceInfo {
+                class: class.to_string(),
+                head: crate::ast::TypeExpr::TName(name.to_string()),
+                ty: name.to_string(),
+                constraints: vec![], // derived marker — no constraint list
+                head_args: vec![],   // derived marker — full application
+                head_quantified: false,
+                methods: HashMap::new(), // derived marker — empty body
+                primitive: true,
+                from_prelude: true,
+            });
+    }
+
+    /// The `(module, bodies)` pairs a `deriving` clause may be read from.
+    ///
+    /// The Prelude's own text first (it is the one library whose clauses the
+    /// compiler carries), then every module's recorded declarations. There is
+    /// no flat DEFINITION table: a clause is read from the module that wrote it.
+    fn module_bodies_for_deriving(&self) -> Vec<(ModuleId, Vec<Decl>)> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| {
+                let bodies = self
+                    .modules
+                    .get(&id)
+                    .map(|m| m.bodies.clone())
+                    .unwrap_or_default();
+                (id, bodies)
+            })
+            .filter(|(_, b)| !b.is_empty())
+            .collect()
     }
 
     /// The registry entry for a type-level NAME — the single answer to "what
@@ -4499,9 +4649,41 @@ impl TypeEnv {
             ModuleInfo {
                 name,
                 imports: Vec::new(),
+                bodies: Vec::new(),
             },
         );
         self.symbols.insert(id, ModuleSymbols::default());
+        // A MODULE SEES THE IMPLICIT LIBRARY, always — Haskell 2010 §5.6.1:
+        // every module gets `import Prelude` without writing it. Here the
+        // compiler's own modules (`Compiler`, `primitives`, `prelude`,
+        // `foreign-catalog`) are that library.
+        //
+        // Added HERE, at creation, because this is the only point where "this
+        // module exists" and "the library exists" are both true; a module
+        // created later sees more of it. Two rules, both from measured defects:
+        //
+        //   * NEVER ITSELF — the earlier auto-fill scanned every registered
+        //     module AFTER inserting this one, so `prelude` imported its own id.
+        //   * ONLY WHAT ALREADY EXISTS — `Compiler` is created first and imports
+        //     nothing; `prelude` picks up `Compiler` and `primitives`.
+        //
+        // `add_import` is idempotent, so a caller that also records the declared
+        // dependency graph cannot disagree with this.
+        let implicit: Vec<ModuleId> = {
+            let mut ids: Vec<ModuleId> = self
+                .modules
+                .iter()
+                .filter(|(other, m)| {
+                    **other != id && implicit_imports().iter().any(|i| i.name == m.name)
+                })
+                .map(|(other, _)| *other)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        for dep in implicit {
+            self.add_import(id, dep);
+        }
         id
     }
 
@@ -4600,6 +4782,10 @@ impl TypeEnv {
             import.source.allows_hash_names(),
             import.only,
         );
+        // The module's BODIES, beside the names it owns.
+        if let Some(module) = self.modules.get_mut(&id) {
+            module.bodies = decls.clone();
+        }
         typed_modules.push((id, decls));
         Ok(id)
     }
@@ -6698,17 +6884,14 @@ impl TypeEnv {
     /// keys `Eq Array`, which answers every `Array i e`). The fallback is the
     /// same one [`crate::types::infer::method_dispatch_key`] applies, so an
     /// instance this says exists is one dispatch can actually select.
-    pub(crate) fn instance_exists(&self, class: &str, ty: &ValueTy) -> bool {
-        let Some(by_ty) = self.instances.get(class) else {
-            return false;
-        };
+    pub(crate) fn instance_exists(&self, class: &str, ty: &ValueTy, from: ModuleId) -> bool {
         if let Some(key) = value_type_key(self, ty) {
-            if by_ty.contains_key(key.as_str()) {
+            if self.instance_of(class, key.as_str(), from).is_some() {
                 return true;
             }
         }
         match self.type_name_of_vty(ty) {
-            Some(head) => by_ty.contains_key(head.as_str()),
+            Some(head) => self.instance_of(class, head.as_str(), from).is_some(),
             None => false,
         }
     }
@@ -7180,11 +7363,10 @@ impl TypeEnv {
         from: ModuleId,
     ) -> Option<(String, Vec<String>, Expr)> {
         if let Some(cname) = self.class_of_method(method, from) {
-            if let Some(instance) = self
-                .instances
-                .get(cname.as_str())
-                .and_then(|by_ty| by_ty.get(ty_name))
-            {
+            // The instance is read through OWNERSHIP: a module can only use an
+            // instance its import chain declares (§5.5.2), and the flat table
+            // was a second copy of exactly this.
+            if let Some(instance) = self.instance_of(cname.as_str(), ty_name, from) {
                 if let Some((params, body)) = instance.methods.get(method).cloned() {
                     return Some((cname, params, body));
                 }
@@ -7979,18 +8161,36 @@ mod eq_ord_tests {
             },
         )
         .expect("Point binds");
+        // A type derives `Eq`/`Ord` only when its DECLARATION asks (Haskell 2010
+        // §4.3.3), so the clause is part of the module's bodies.
+        env.modules
+            .get_mut(&test_mod)
+            .expect("the test module exists")
+            .bodies
+            .push(Decl::Data {
+                module: test_mod,
+                name: "Point".to_string(),
+                tyvars: vec![],
+                ctors: vec![],
+                deriving: vec!["Eq".to_string(), "Ord".to_string()],
+                span: Span::new(0, 0),
+            });
         env.derive_eq_ord();
         let main = top_scope(&env);
         assert!(env.class_of("Eq", main).is_some());
         assert!(env.class_of("Ord", main).is_some());
-        let by_ty = &env.instances["Ord"];
-        assert!(by_ty.contains_key("Double"));
-        assert!(by_ty.contains_key("Int"));
-        assert!(by_ty.contains_key("Bool"));
-        assert!(by_ty.contains_key("String"));
-        assert!(by_ty.contains_key("Point"));
-        assert!(by_ty.contains_key("List"));
-        assert!(!by_ty.contains_key("Thunk"), "Thunk has no derived Ord");
+        // Read through OWNERSHIP: each type's instance lives in the module that
+        // declares the type, and `top_scope` reaches all of them.
+        let ord = |n: &str| env.instance_of("Ord", n, main).is_some();
+        assert!(ord("Double"));
+        assert!(ord("Int"));
+        assert!(ord("Bool"));
+        assert!(ord("String"));
+        // `Point` is `EqOrdTest`'s declaration, so its instance is read from
+        // there — that is what ownership means.
+        assert!(env.instance_of("Ord", "Point", test_mod).is_some());
+        assert!(ord("List"));
+        assert!(!ord("Thunk"), "Thunk has no derived Ord");
     }
 
     #[test]
@@ -8015,11 +8215,11 @@ mod eq_ord_tests {
                 "`{handle}` must be an opaque declaration for this test to mean anything"
             );
             assert!(
-                !env.instances["Eq"].contains_key(handle),
+                env.instance_of("Eq", handle, main).is_none(),
                 "`{handle}` is a handle: no derived Eq"
             );
             assert!(
-                !env.instances["Ord"].contains_key(handle),
+                env.instance_of("Ord", handle, main).is_none(),
                 "`{handle}` is a handle: no derived Ord"
             );
         }
@@ -8031,8 +8231,8 @@ mod eq_ord_tests {
             Some(DataInfo::Data(_))
         ));
         assert!(matches!(env.data_of("Bool", main), Some(DataInfo::Data(_))));
-        assert!(env.instances["Eq"].contains_key("EqBand"));
-        assert!(env.instances["Ord"].contains_key("Bool"));
+        assert!(env.instance_of("Eq", "EqBand", catalog).is_some());
+        assert!(env.instance_of("Ord", "Bool", main).is_some());
     }
 
     #[test]
@@ -8041,24 +8241,33 @@ mod eq_ord_tests {
         // `instance Ord World` (however unusual) or a hand-written instance for
         // a comparable type must survive `derive_eq_ord`.
         let mut env = TypeEnv::with_builtins();
-        env.instances.entry("Ord".to_string()).or_default().insert(
-            "Double".to_string(),
-            InstanceInfo {
-                class: "Ord".to_string(),
-                head: crate::ast::TypeExpr::TName("Double".to_string()),
-                ty: "Double".to_string(),
-                constraints: vec![],
-                head_args: vec![],
-                // One concrete type, never a quantified head.
-                head_quantified: false,
-                methods: HashMap::new(),
-                primitive: false,
-                from_prelude: false,
-            },
-        );
+        let compiler = env.module_named("Compiler").expect("the Compiler module");
+        env.symbols
+            .entry(compiler)
+            .or_default()
+            .instances
+            .entry("Ord".to_string())
+            .or_default()
+            .insert(
+                "Double".to_string(),
+                InstanceInfo {
+                    class: "Ord".to_string(),
+                    head: crate::ast::TypeExpr::TName("Double".to_string()),
+                    ty: "Double".to_string(),
+                    constraints: vec![],
+                    head_args: vec![],
+                    // One concrete type, never a quantified head.
+                    head_quantified: false,
+                    methods: HashMap::new(),
+                    primitive: false,
+                    from_prelude: false,
+                },
+            );
         env.derive_eq_ord();
         assert!(
-            !env.instances["Ord"]["Double"].primitive,
+            !env.instance_of("Ord", "Double", compiler)
+                .expect("the explicit instance is still there")
+                .primitive,
             "the explicit instance must not be replaced by the derived marker"
         );
     }
@@ -8103,13 +8312,19 @@ mod module_import_tests {
         // The environment records what it imported, so a repeat import cannot
         // double-register instances (which changes superclass derivation).
         let mut env = TypeEnv::with_builtins_mode(Mode::Strict);
-        let instances_before: usize = env.instances.values().map(|m| m.len()).sum();
+        let count = |e: &TypeEnv| -> usize {
+            e.symbols
+                .values()
+                .map(|syms| syms.instances.values().map(|m| m.len()).sum::<usize>())
+                .sum()
+        };
+        let instances_before: usize = count(&env);
         for module in implicit_imports() {
             if module.applies_to(Mode::Strict) && env.imported_modules.insert(module.name.clone()) {
                 // (the real loop calls `import_module` here)
             }
         }
-        let instances_after: usize = env.instances.values().map(|m| m.len()).sum();
+        let instances_after: usize = count(&env);
         assert_eq!(
             instances_before, instances_after,
             "a second pass over the import list must register nothing"
