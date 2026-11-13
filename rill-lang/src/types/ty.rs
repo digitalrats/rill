@@ -5313,24 +5313,25 @@ impl TypeEnv {
             });
         };
 
-        // 1. The DEPENDENCIES first (the recursion): a module imports the ones
-        //    that precede it, which is what gives `PRELUDE` a route to
-        //    `Integer`. They must exist BEFORE this module begins, or the new
-        //    module would see itself among them (measured: `prelude` imported
-        //    `[1, 2]`, listing itself).
-        let all_imports = implicit_imports();
-        let upto = all_imports
-            .iter()
-            .position(|d| d.name == import.name)
-            .unwrap_or(0);
-        let deps: Vec<Import> = all_imports[..upto]
-            .iter()
-            .filter(|d| d.applies_to(mode))
-            .cloned()
-            .collect();
+        // 1. The DEPENDENCIES first, as the module DECLARES them.
+        //
+        //    Not "everything listed before me": a module used to import whatever
+        //    happened to precede it in `IMPLICIT_IMPORTS`, so the order of that
+        //    list carried meaning and a module could not say what it needed.
+        //    `builtin_dependencies` states the graph, and the registry walks it.
+        let deps = crate::types::registry::builtin_dependencies(&import.name);
         let mut dep_ids: Vec<ModuleId> = Vec::new();
-        for dep in &deps {
-            dep_ids.push(self.compile_embedded_module(dep, mode, typed_modules)?);
+        for dep_name in &deps {
+            let Some(dep) = implicit_imports()
+                .into_iter()
+                .find(|d| d.name == *dep_name && d.applies_to(mode))
+            else {
+                continue;
+            };
+            let id = self.compile_embedded_module(&dep, mode, typed_modules)?;
+            if !dep_ids.contains(&id) {
+                dep_ids.push(id);
+            }
         }
 
         // 2. The frame, WITH the imports the recursion decided.
