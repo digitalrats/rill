@@ -2663,7 +2663,7 @@ accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> List (Tuple2 i e) -> Arr
 
 indices a :: Ix i => Array i e -> List i = range (arrayBounds a);
 
-assocs a :: Ix i => Array i e -> List (Tuple2 i e) = map (\ ix -> Tuple2 (ix) (a ! ix)) (indices a);
+assocs a :: Ix i => Array i e -> List (Tuple2 i e) = map (\ ix -> (ix, a ! ix)) (indices a);
 
 --  `ixmap b f a`: reindex — the result is indexed by `Tuple2 i i`, and position
 --  `ix` takes `a`'s element at `f ix`. TWO `Ix` instances are in play, one per
