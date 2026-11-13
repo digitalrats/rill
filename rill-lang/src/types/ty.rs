@@ -533,6 +533,22 @@ impl NameKind {
     pub fn space(&self) -> NameSpace {
         NameSpace::Type
     }
+
+    /// The type-argument arity this declaration has, when it declares a TYPE.
+    ///
+    /// The ONE projection the kind system needs, so no second table can drift
+    /// from the declaration: `data Pair a b` answers 2 because it SAYS `a b`.
+    /// Non-type declarations (`Alias`, `Class`, `Signature`) answer `None` —
+    /// their arity is not a kind.
+    pub fn arity(&self) -> Option<usize> {
+        match self {
+            NameKind::Record { arity, .. }
+            | NameKind::Sum { arity, .. }
+            | NameKind::Abstract { arity } => Some(*arity),
+            NameKind::Newtype(n) => Some(n.arity()),
+            _ => None,
+        }
+    }
 }
 
 /// ONE module's declaration of ONE name.
@@ -1490,7 +1506,7 @@ pub struct TypeEnv {
     /// the kind a constructor has ([`Self::kind_of`]). It is therefore part of
     /// a name's KIND, not a representation choice: a parameterized sum records
     /// its parameters here exactly like a parameterized record.
-    pub data_arities: HashMap<String, usize>,
+
     /// Foreign function declarations: name → declared `TypeExpr` signature.
     /// The language-side contract for Rust-implemented builtins (SP-3a FFI layer).
     pub foreign_sigs: HashMap<String, crate::ast::TypeExpr>,
@@ -3043,9 +3059,7 @@ fn import_module(
                 }
             }
             env.data_types.insert(name.clone(), info);
-            if !tyvars.is_empty() {
-                env.data_arities.insert(name.clone(), tyvars.len());
-            }
+            if !tyvars.is_empty() {}
         }
         if let Decl::Abstract { name, tyvars, .. } = decl {
             // Through `bind`, so the name is OWNED: writing `data_types`
@@ -3062,9 +3076,7 @@ fn import_module(
                 panic!("compiler-owned prelude declares `{name}` twice: {e}");
             }
             env.data_types.insert(name.clone(), DataInfo::Opaque);
-            if !tyvars.is_empty() {
-                env.data_arities.insert(name.clone(), tyvars.len());
-            }
+            if !tyvars.is_empty() {}
         }
         // A NEWTYPE is a type too, so its name must be known before the name
         // walk below. `ST`/`STM`/`IO` are newtypes (GHC declares them that way),
@@ -4276,18 +4288,15 @@ impl TypeEnv {
             };
             seeded.push((name.clone(), kind, cap));
         }
-        // The opaque seeded handles live in `data_types` as `Opaque`; their
-        // arity is in `data_arities` ONLY when it is non-zero (`World` and
-        // `STState` have none — measured). Sweeping `data_arities` therefore
-        // missed both, and a reader would have found them gone. The sweep is
-        // over `data_types`, which is where the handles actually live, and a
-        // missing arity entry means arity 0.
+        // An opaque handle that NO module declares (the seeded tier). Its arity
+        // is whatever the declaration-like entry says, and a handle with no
+        // parameters takes none.
         for (name, data) in &env.data_types {
             if declared(name) || seeded.iter().any(|(n, _, _)| n == name) {
                 continue;
             }
             if matches!(data, DataInfo::Opaque) {
-                let arity = env.data_arities.get(name).copied().unwrap_or(0);
+                let arity = env.type_ctor_arity(name).unwrap_or(0);
                 seeded.push((
                     name.clone(),
                     NameKind::Abstract { arity },
@@ -4417,9 +4426,7 @@ impl TypeEnv {
                     self.newtype_ctors.insert(ctor.clone(), name.clone());
                     // The wrapper takes type arguments, so it has a kind: the
                     // same ONE arity answer every other constructor uses.
-                    if !tyvars.is_empty() {
-                        self.data_arities.insert(name.clone(), tyvars.len());
-                    }
+                    if !tyvars.is_empty() {}
                 }
                 _ => {}
             }
@@ -4646,9 +4653,7 @@ impl TypeEnv {
                     }
                     self.data_types
                         .insert(name.clone(), DataInfo::Data(ctors_ty));
-                    if !tyvars.is_empty() {
-                        self.data_arities.insert(name.clone(), tyvars.len());
-                    }
+                    if !tyvars.is_empty() {}
                 }
                 Decl::Abstract { name, tyvars, .. } => {
                     // Opaque types register exactly like records for NAME
@@ -4663,9 +4668,7 @@ impl TypeEnv {
                         },
                     )?;
                     self.data_types.insert(name.clone(), DataInfo::Opaque);
-                    if !tyvars.is_empty() {
-                        self.data_arities.insert(name.clone(), tyvars.len());
-                    }
+                    if !tyvars.is_empty() {}
                 }
                 _ => {}
             }
@@ -5952,8 +5955,17 @@ impl TypeEnv {
         if let Some(a) = self.ctor_kinds.get(name) {
             return Some(*a);
         }
-        if let Some(a) = self.data_arities.get(name) {
-            return Some(*a);
+        // DECLARED types answer from their OWN declaration, not from a second
+        // table: every `NameKind` variant carries its arity. `data_arities` used
+        // to shadow this, and it was a pure copy of what the text already says
+        // (measured: all 11 entries were declared by `PRELUDE`/`PRIMITIVES` and
+        // every one agreed with its `NameKind`).
+        if let Some(arity) = self
+            .bindings
+            .get(name)
+            .and_then(|entries| entries.iter().find_map(|b| b.kind.arity()))
+        {
+            return Some(arity);
         }
         // A newtype's arity is its parameter list, and a monomorphic one takes
         // none — the same 0 default a `data` declaration gets.
@@ -8031,7 +8043,6 @@ mod ctor_table_tests {
         // Listing it here too gave ONE name TWO owners, which §5.5.2 reports
         // as `Ambiguous occurrence` at the use — the drift `Tape` also had.
         assert_eq!(env.ctor_kinds.get("STArray"), None);
-        assert_eq!(env.data_arities.get("STArray"), Some(&3));
         assert_eq!(env.type_ctor_arity("STArray"), Some(3));
     }
 

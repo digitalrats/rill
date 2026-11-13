@@ -209,7 +209,26 @@ fn kind_and_arity_never_disagree() {
     // registry records an arity for, `kind_of` reports exactly that arity.
     let env = TypeEnv::with_builtins();
     let mut checked = 0;
-    for (name, arity) in env.ctor_kinds.iter().chain(env.data_arities.iter()) {
+    // EVERY name the registry carries an arity for is checked against ONE
+    // source. `NameKind` now answers for every DECLARED type (measured: the
+    // `data_arities` table it used to shadow was a pure copy of what the
+    // prelude's text already says), so the two tables that could drift apart
+    // are one.
+    let declared: Vec<(String, usize)> = env
+        .bindings
+        .iter()
+        .filter_map(|(n, entries)| {
+            entries
+                .iter()
+                .find_map(|b| b.kind.arity())
+                .map(|a| (n.clone(), a))
+        })
+        .collect();
+    for (name, arity) in env
+        .ctor_kinds
+        .iter()
+        .chain(declared.iter().map(|(n, a)| (n, a)))
+    {
         assert_eq!(
             env.kind_of(name),
             Some(Kind::of_arity(*arity)),
