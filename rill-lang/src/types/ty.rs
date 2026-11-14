@@ -3102,6 +3102,50 @@ fn instance_from_template(
     }
 }
 
+/// The `i`-th type parameter of a generated tuple instance, as the name a
+/// signature spells it by.
+///
+/// A plain `a`-family name: the template is PARSED, so the spelling has to be a
+/// source identifier the lexer accepts. `$` (which lowering uses for its own
+/// generated bindings) is rejected by the lexer — measured: `unexpected
+/// character `$``. A user cannot collide with it because the template's scope
+/// is the instance head alone.
+fn placeholder_name(i: usize) -> String {
+    const NAMES: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s", "t", "u", "v", "w", "x", "y", "z",
+    ];
+    // Above 26 parameters a numbered tail keeps the names distinct.
+    match NAMES.get(i.saturating_sub(1)) {
+        Some(n) => n.to_string(),
+        None => format!("t{i}"),
+    }
+}
+
+/// The `show` body for a TUPLE of `arity` components.
+///
+/// GHC 9.10.3 renders `show (1,2)` as `"(1,2)"` and `show (1,2,3)` as
+/// `"(1,2,3)"` — a parenthesised, comma-separated list with NO spaces
+/// (measured). The body is that shape written in the language: `show` each
+/// component and join with `","`, which is what makes the instance recursive
+/// over the components' own `Show` instances.
+fn tuple_show_body(arity: usize) -> String {
+    let pats: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
+    let shown: Vec<String> = pats.iter().map(|p| format!("show {p}")).collect();
+    // `(concat_string "(" (concat_string (show $t1) (concat_string "," (… ")"))))`
+    // Each step WRAPS its second argument in parentheses: `concat_string` is a
+    // two-argument function, so a bare call there would apply its own result.
+    let mut expr = String::from("\")\"");
+    for (i, p) in shown.iter().enumerate().rev() {
+        if i + 1 < shown.len() {
+            expr = format!("(concat_string \",\" {expr})");
+        }
+        expr = format!("(concat_string ({p}) {expr})");
+    }
+    expr = format!("(concat_string \"(\" {expr})");
+    format!("show p = case p of {{ ({}) -> {expr} }};", pats.join(", "))
+}
+
 /// Who wrote a module's declarations. The ONLY thing this decides is the
 /// provenance flag [`InstanceInfo::from_prelude`] and whether a registration
 /// failure is a user compile error or a compiler-bug panic — never how the
@@ -4616,6 +4660,51 @@ impl TypeEnv {
             for class in self.derivable_classes_for(&name, owner) {
                 self.insert_derived(&name, owner, &class);
             }
+        }
+
+        self.derive_tuple_show();
+    }
+
+    /// Give every TUPLE arity its `Show` instance.
+    ///
+    /// Haskell 2010 §6.1.6 requires `Show (a, b)` — GHC 9.10.3 renders
+    /// `show (1,2)` as `"(1,2)"`, with NO space after the comma (measured).
+    /// The `Eq`/`Ord` derivations above cover tuples already, because those
+    /// dispatch to a KERNEL (`kernels.rs`: `("Eq", "==")`, `("Ord", "compare")`)
+    /// and a kernel needs no body. `Show` has no such kernel — `show` for a
+    /// tuple must CALL `show` on each component — so the instance needs a real
+    /// body, and a marker with `methods: {}` would dispatch to nothing.
+    ///
+    /// The body is GENERATED, one per arity, and registered through the same
+    /// `instance_from_template` a derived template uses. Generating it rather
+    /// than writing 192 declarations in the Prelude's text is what keeps the
+    /// arity table in ONE place — `TUPLE_MAX_ARITY` — instead of a list a
+    /// reader has to trust.
+    fn derive_tuple_show(&mut self) {
+        for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
+            let ty = crate::types::ty::tuple_name(arity);
+            let Some((owner, _)) = self.declaring_module_of(&ty) else {
+                continue;
+            };
+            // Already declared (a program may supply its own) — leave it.
+            if self
+                .symbols
+                .get(&owner)
+                .and_then(|s| s.instances.get("Show"))
+                .is_some_and(|by_ty| by_ty.contains_key(&ty))
+            {
+                continue;
+            }
+            let head_args: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
+            let bodies = tuple_show_body(arity);
+            let info = instance_from_template(&ty, "Show", &bodies, &head_args, true);
+            self.symbols
+                .entry(owner)
+                .or_default()
+                .instances
+                .entry("Show".to_string())
+                .or_default()
+                .insert(ty, info);
         }
     }
 
