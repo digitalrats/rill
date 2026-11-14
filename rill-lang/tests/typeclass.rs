@@ -594,8 +594,18 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
         "an unconstrained `let` literal defaults to `Integer` (Report §4.3.4)"
     );
     // A genuinely polymorphic binding is untouched by the channel.
+    //
+    // The `main` must be an `IO` action: `main = f 1.0 + 0.0` is REJECTED by
+    // GHC 9.10.3 with `No instance for 'Fractional (IO t0)'`, because `main`'s
+    // type is fixed to `IO t` by the entry contract and the `+` would have to
+    // run on it. The binding is what is under test, so it is placed in an `IO`
+    // statement whose value is discarded — the same polymorphism, a legal shape.
     assert!(
-        infer("f :: a -> a;\nf x = let y = x in y;\nmain = f 1.0 + 0.0;").is_ok(),
+        infer(
+            "f :: a -> a;\nf x = let y = x in y;\n\
+             main = do { write (Just (show (f 1.0))) stdout; return () };"
+        )
+        .is_ok(),
         "a polymorphic `let` binding must keep working"
     );
     // The `Ratio` case that motivated the channel: `signum` spells its field
@@ -940,8 +950,22 @@ fn a_literal_does_not_widen_into_a_buffer_parameter() {
     }
     // The operator path's carve-out stays: a literal operand of a Buffer
     // operator IS that buffer's constant.
+    //
+    // Measured through `compile_eval` with the generators registered, which is
+    // the path a real program takes: `infer_err` above runs BARE inference with
+    // no FFI table, so `sine` is not in scope there and the call fails as
+    // "FixedBuffer Double vs IO a" for a reason that has nothing to do with the
+    // carve-out. Asserting the carve-out through that helper would pin the
+    // helper's blind spot, not the rule.
+    let mut ffi = ForeignRegistry::<f32>::new();
+    rill_lang::register::register_foreign_generators(&mut ffi);
     assert!(
-        infer_err("main = sine 440.0 0.5 0.0 * 0.5;").is_none(),
+        rill_lang::compile_eval::<f32, 256>(
+            "main = sine 440.0 0.5 0.0 * 0.5;",
+            "main",
+            Mode::Strict
+        )
+        .is_ok(),
         "a literal operand of a Buffer operator must still be accepted"
     );
 }

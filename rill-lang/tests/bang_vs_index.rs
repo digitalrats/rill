@@ -184,7 +184,10 @@ fn index_does_not_read_array_elements() {
     // older, divergent wording.
     let err = compile_err("main = index (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;");
     assert!(
-        err.contains("Array") && err.contains("Tuple2"),
-        "`index` on an `Array` must fail as a Tuple2-vs-Array mismatch (GHC's wording), got: {err}"
+        err.contains("Array") && err.contains("(a, a)"),
+        "`index` on an `Array` must fail as a pair-vs-Array mismatch in the \
+         REPORT's own spelling — GHC 9.10.3 says `Couldn't match expected type \
+         (a0, a0) with actual type Array i0 Double`, so the pair is written \
+         `(a, a)`, not `Tuple2` — got: {err}"
     );
 }

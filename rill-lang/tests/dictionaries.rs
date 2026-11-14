@@ -379,19 +379,21 @@ main = add 1.0 2.0;
     let mut classes: Vec<String> = ir.dicts.iter().map(|d| d.class.clone()).collect();
     classes.sort();
     classes.dedup();
-    // The program mentions the three classes through the DEFINITIONS and, in
-    // addition, `Fractional` through its `1.0`/`2.0` literals. A fractional
-    // literal IS a `fromRational` application (Haskell 2010 §6.4.1), so its
-    // class belongs in the table exactly like any method's — it is no longer
-    // exempt (the exemption is what this list used to encode).
+    // ONLY the three classes the definitions mention. `Fractional` is NOT here,
+    // because these literals are at a PROVEN `Double` position: `add`'s declared
+    // parameter types fix their type, so each is a direct constant.
+    //
+    // The rule is narrower than "a `Double` literal never needs `Fractional`" —
+    // measured on GHC 9.10.3, both directions:
+    //   * `add :: Double -> Double -> Double; add a b = a + b; main = print (add 1.0 2.0)`
+    //     → `+ $fNumDouble (D# 1.0##) (D# 2.0##)`, ZERO `Fractional` references;
+    //   * `f :: Fractional a => a; f = 1.0` → `fromRational $fFractionalDouble (:% 1 1)`,
+    //     i.e. `Fractional` IS used when the target is a VARIABLE.
+    // The polymorphic half is pinned by
+    // `a_polymorphic_literal_target_needs_fractional` below.
     assert_eq!(
         classes,
-        vec![
-            "Eq".to_string(),
-            "Fractional".to_string(),
-            "Num".to_string(),
-            "Ord".to_string()
-        ],
+        vec!["Eq".to_string(), "Num".to_string(), "Ord".to_string()],
         "the table must hold exactly the mentioned classes plus their \
          superclasses (`Ord` holds `Eq`; `Num` holds nothing); table = {:?}",
         table(&ir)
@@ -427,16 +429,51 @@ main = add 1.0 2.0;
         "add 1.0 2.0",
     )
     .expect("the program must run");
-    // `Num Double` plus `Fractional Double`, because the literals `1.0`/`2.0`
-    // are `fromRational` applications (Haskell 2010 §6.4.1) and so mention
-    // `Fractional` like any other method call. `Num` itself still has no
-    // superclasses, which is what the `num_only` assertions above check.
+    // ONE dictionary: `Num Double`, from `+`. The `1.0`/`2.0` operands do NOT
+    // add `Fractional`, because `add`'s declared `Double` parameters fix their
+    // type. Measured on GHC 9.10.3: the same program emits `D# 1.0##` with no
+    // `fromRational`.
     assert_eq!(
         world.dicts_len(),
-        2,
-        "`Num` (from `+`) and `Fractional` (from the literals); `Num` has no superclasses"
+        1,
+        "only `Num` (from `+`); a literal at a PROVEN `Double` position is a constant"
     );
     assert_eq!(world.dict_consistency(), Vec::<String>::new());
+}
+
+#[test]
+fn a_polymorphic_literal_target_needs_fractional() {
+    // The boundary of the rule above: a literal whose target is a VARIABLE is
+    // `fromRational`, so `Fractional` IS demanded. Measured on GHC 9.10.3
+    // (`-ddump-ds`):
+    //
+    //   f :: Fractional a => a; f = 1.0
+    //   → fromRational $fFractionalDouble (:% (IS 1#) (IS 1#))
+    //
+    // ... and `f :: Num a => a; f = 1.0` is REJECTED there:
+    // `Could not deduce 'Fractional a' arising from the literal '1.0'`.
+    //
+    // So neither "a literal never needs `Fractional`" nor "it always does" is
+    // the rule; what decides is whether the position already fixed the type.
+    let ir = ir_of("f :: Fractional a => a;\nf = 1.0;\nmain = f :: Double;");
+    assert!(
+        has(&ir, "Fractional", "Double"),
+        "a literal at a polymorphic target is `fromRational`, so `Fractional \
+         Double` must be planned; table = {:?}",
+        table(&ir)
+    );
+    // The `Num`-only context is refused, which is the same judgement seen from
+    // the other side: `Fractional` cannot be conjured from a `Num` context.
+    assert!(
+        compile_eval::<f32, 256>(
+            "f :: Num a => a;\nf = 1.0;\nmain = f :: Double;",
+            "main",
+            Mode::Strict
+        )
+        .is_err(),
+        "GHC rejects `f :: Num a => a; f = 1.0`; a literal at a variable target \
+         needs `Fractional`, which `Num` does not provide"
+    );
 }
 
 #[test]
@@ -1146,14 +1183,12 @@ main = f 2.0;
     );
     let mut classes: Vec<&str> = ir.dicts.iter().map(|d| d.class.as_str()).collect();
     classes.sort_unstable();
-    // `Num`/`Fractional` come from the literal operands: a numeric literal is
-    // `fromInteger`/`fromRational`, so it mentions its class like any method.
-    assert_eq!(
-        classes,
-        vec!["A", "B", "C", "Fractional", "Num"],
-        "table = {:?}",
-        table(&ir)
-    );
+    // ONLY the tower's own classes. `Num`/`Fractional` are absent because the
+    // literal sits at a PROVEN `Double` position (`f`'s declared parameter
+    // type), so it is a constant: GHC 9.10.3 emits `D# 2.0##` for `f 2.0` here
+    // with no `Fractional` reference. A polymorphic target would differ — see
+    // `a_polymorphic_literal_target_needs_fractional`.
+    assert_eq!(classes, vec!["A", "B", "C"], "table = {:?}", table(&ir));
     let pos = |class: &str| ir.dicts.iter().position(|d| d.class == class).unwrap();
     assert!(pos("A") < pos("B"), "`B` holds `A`");
     assert!(pos("B") < pos("C"), "`C` holds `B`");

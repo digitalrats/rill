@@ -35,15 +35,27 @@ fn percent_is_usable_as_a_first_class_value() {
     );
 }
 
-/// OD-30: a definition with no declared parameter type must still reject an
-/// argument it cannot serve. GHC: `Couldn't match expected type 'Double' with
-/// actual type 'Bool'`.
+/// OD-30: a definition with no declared parameter type is GENERALISED, so any
+/// argument type is acceptable. GHC 9.10.3 measures `f x = x; print (f True)`
+/// as compiling and printing `True` — the parameter is `a`, not `Double`.
+///
+/// This test previously asserted the opposite (`GHC rejects show (f True)`),
+/// which was wrong: the rejection belongs to a MONOMORPHIC parameter. The
+/// monomorphic control below is what keeps the assertion meaningful.
 #[test]
-fn a_guessed_parameter_rejects_a_bool_argument() {
+fn a_guessed_parameter_is_generalised_and_accepts_any_argument() {
     let e = err("f x = x;\nmain = do { write (Just (show (f True))) stdout; return () };");
     assert!(
+        e.is_empty(),
+        "GHC accepts `f x = x` at `Bool` (prints `True`); got: {e:?}"
+    );
+    // The control: a MONOMORPHIC parameter type does reject the wrong argument,
+    // which is GHC's `Couldn't match expected type 'Double' with actual type
+    // 'Bool'`. Without this, the assertion above could pass for the wrong reason.
+    let e = err("f x :: Double -> Double = x;\nmain = do { write (Just (show (f True))) stdout; return () };");
+    assert!(
         !e.is_empty(),
-        "GHC rejects `show (f True)`; rill accepted it"
+        "a declared `Double` parameter must reject `True`; got no error"
     );
 }
 

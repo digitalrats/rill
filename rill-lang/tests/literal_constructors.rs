@@ -185,16 +185,13 @@ fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
         run("main = do { write (Just (show ((fromInteger 5 :: Integer) + (fromInteger 6 :: Integer)))) stdout; return () };"),
         "11"
     );
-    // The SAME sum without that annotation is REJECTED, which is the same defect
-    // in its other spelling (OD-61). Pinned as a rejection, not silently avoided:
-    // step 2 must turn this into `11`.
-    let err = check(
-        "main = do { write (Just (show (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };",
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("fromInteger") && err.contains("Num"),
-        "the unannotated sum must fail at the transformer, got: {err}"
+    // The SAME sum WITHOUT an annotation is ACCEPTED and gives `11`: OD-61 is
+    // closed, so the transformer defers at an unknown expectation instead of
+    // aborting. GHC 9.10.3 prints `11` for the same program.
+    assert_eq!(
+        run("main = do { write (Just (show (fromInteger (5 :: Integer) + fromInteger (6 :: Integer)))) stdout; return () };"),
+        "11",
+        "the transformer defers at an unknown expectation (OD-61 closed)"
     );
     // ... and it ABORTS at an unknown expectation, where GHC answers 1. Step 2
     // replaces the method-site abort with a residual (spec §1.6); this assertion
