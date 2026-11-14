@@ -61,8 +61,8 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             ty: ty.clone(),
             span: *span,
         },
-        Expr::Apply { callee, args, span } => {
-            let reduced_args: Vec<Expr> = args.iter().map(|a| substitute(a, subst)).collect();
+        Expr::Apply { callee, span, .. } => {
+            let reduced_args: Vec<Expr> = e.args().iter().map(|a| substitute(a, subst)).collect();
             // A parameter applied by name (`f g = g 1.0`) substitutes to a
             // function EXPRESSION in callee position. Keeping the original name
             // would leave the binder dangling — the reduced body called a `g`
@@ -389,9 +389,9 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
         Expr::Neg(inner, _) => f(inner),
         Expr::Annot { expr, .. } => f(expr),
         Expr::Lambda { body, .. } => f(body),
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, .. } => {
             f(callee);
-            for a in args {
+            for a in e.args() {
                 f(a);
             }
         }
@@ -461,8 +461,8 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
 
 pub(crate) fn expr_nodes(e: &Expr) -> usize {
     match e {
-        Expr::Apply { callee, args, .. } => {
-            1 + expr_nodes(callee) + args.iter().map(expr_nodes).sum::<usize>()
+        Expr::Apply { callee, .. } => {
+            1 + expr_nodes(callee) + e.args().iter().map(expr_nodes).sum::<usize>()
         }
         Expr::Lambda { body, .. } => 1 + expr_nodes(body),
         Expr::Let { decls, body, .. } => {
@@ -547,8 +547,8 @@ fn needs_caller_type(decl: &Decl) -> bool {
                     !d.is_type_declaration() && matches!(d.body(), Expr::FieldProject { .. })
                 }) || field_bound_let(body)
             }
-            Expr::Apply { callee, args, .. } => {
-                field_bound_let(callee) || args.iter().any(field_bound_let)
+            Expr::Apply { callee, .. } => {
+                field_bound_let(callee) || e.args().iter().any(field_bound_let)
             }
             Expr::Lambda { body, .. } => field_bound_let(body),
             Expr::If {
@@ -759,8 +759,9 @@ fn reduce_expr(
                 e.clone()
             }
         }
-        Expr::Apply { callee, args, span } => {
-            let reduced_args: Vec<Expr> = args
+        Expr::Apply { callee, span, .. } => {
+            let reduced_args: Vec<Expr> = e
+                .args()
                 .iter()
                 .map(|a| reduce_expr(a, ctx, cafs, reducing, mode))
                 .collect();
@@ -831,22 +832,14 @@ fn reduce_expr(
             // is solved at this call site during lowering, which β-substitutes
             // the body with the parameter bindings in scope.
             if ctx.get(name).is_some_and(is_constrained_decl) {
-                return Expr::Apply {
-                    callee: callee.clone(),
-                    args: reduced_args,
-                    span: *span,
-                };
+                return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
             // Closure-valued applications (`add2 = adder 2.0`) are runtime
             // dispatches on closure values: leave the Apply in place so
             // lowering emits a `ValueCallFunc`. β-reducing a closure body would
             // drop the applied arguments.
             if is_closure_def(ctx, name, &mut HashSet::new()) {
-                return Expr::Apply {
-                    callee: callee.clone(),
-                    args: reduced_args,
-                    span: *span,
-                };
+                return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
             // Complete mode is lazy by default (no bang patterns): EVERY call
             // to a definition that binds parameters suspends as a thunk —
@@ -860,21 +853,13 @@ fn reduce_expr(
                     .get(name)
                     .is_some_and(|d| !d.is_type_declaration() && d.arity() > 0)
             {
-                return Expr::Apply {
-                    callee: callee.clone(),
-                    args: reduced_args,
-                    span: *span,
-                };
+                return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
             if let Some(decl) = ctx.get(name) {
                 if decl.is_type_declaration() {
                     // Type declarations aren't signal definitions — keep the
                     // application as-is rather than inlining a sentinel body.
-                    Expr::Apply {
-                        callee: callee.clone(),
-                        args: reduced_args,
-                        span: *span,
-                    }
+                    Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
                 } else if has_bang_param(decl) {
                     // A bang parameter forces its argument on entry. Inlining
                     // the body would drop that force (the argument may be
@@ -883,20 +868,12 @@ fn reduce_expr(
                     // only path that knows the definition's parameter types
                     // (a bang parameter keeps its signature type instead of the
                     // scalar default).
-                    Expr::Apply {
-                        callee: callee.clone(),
-                        args: reduced_args,
-                        span: *span,
-                    }
+                    Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
                 } else if reducing.contains(name) {
                     // Recursion (complete mode): a call to a decl currently on
                     // the β-reduction path. Leave the Apply for lowering to
                     // suspend as a lazy thunk — inlining would recurse forever.
-                    Expr::Apply {
-                        callee: callee.clone(),
-                        args: reduced_args,
-                        span: *span,
-                    }
+                    Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
                 } else if !is_inlinable(decl) {
                     // Inlining is BOUNDED, like GHC's `-fmax-inline-*`. A body
                     // past the threshold stays a call: the closure path
@@ -904,11 +881,7 @@ fn reduce_expr(
                     // every call site (measured: an unbounded reducer expanded
                     // `instance Monad IO`'s `bind` once per `do` statement, five
                     // fragments each).
-                    Expr::Apply {
-                        callee: callee.clone(),
-                        args: reduced_args,
-                        span: *span,
-                    }
+                    Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
                 } else if needs_caller_type(decl) {
                     // The body contains a field-bound `let` (`apply k x = let u
                     // = k.unKleisli in u x`). Its projection is typed only by the
@@ -918,22 +891,14 @@ fn reduce_expr(
                     // expected type is not concrete` on the Kleisli arrow tower.
                     // Keep the call; lowering dispatches it with the expectation
                     // in hand.
-                    Expr::Apply {
-                        callee: callee.clone(),
-                        args: reduced_args,
-                        span: *span,
-                    }
+                    Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
                 } else if is_self_recursive(decl) {
                     // A SELF-referential definition can never be inlined: the
                     // substituted body re-creates the very call being reduced,
                     // and the `reducing` guard is released between steps, so the
                     // expansion restarts instead of terminating (OD-72). Leave
                     // the call for lowering, which suspends it as a lazy thunk.
-                    Expr::Apply {
-                        callee: callee.clone(),
-                        args: reduced_args,
-                        span: *span,
-                    }
+                    Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
                 } else {
                     // β-reduce: substitute args for the definition's leading
                     // λ-parameters
@@ -1013,11 +978,7 @@ fn reduce_expr(
                 }
             } else {
                 // Builtin, math, or unknown — leave as-is
-                Expr::Apply {
-                    callee: callee.clone(),
-                    args: reduced_args,
-                    span: *span,
-                }
+                Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
             }
         }
         // A kernel application: never a user definition, so never inlined — its
@@ -1326,8 +1287,9 @@ mod tests {
     fn contains_name(e: &Expr, name: &str) -> bool {
         match e {
             Expr::Ref(n, _) => n == name,
-            Expr::Apply { callee, args, .. } => {
-                contains_name(callee.as_ref(), name) || args.iter().any(|a| contains_name(a, name))
+            Expr::Apply { callee, .. } => {
+                contains_name(callee.as_ref(), name)
+                    || e.args().iter().any(|a| contains_name(a, name))
             }
             Expr::Neg(i, _) => contains_name(i.as_ref(), name),
             Expr::Annot { expr, .. } => contains_name(expr.as_ref(), name),
@@ -1348,11 +1310,11 @@ mod tests {
         // Flatten a name-based application chain to `(name, [args])`.
         fn head(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
             match e {
-                Expr::Apply { callee, args, .. } => match callee.as_ref() {
-                    Expr::Ref(n, _) => Some((n.as_str(), args.iter().collect())),
+                Expr::Apply { callee, .. } => match callee.as_ref() {
+                    Expr::Ref(n, _) => Some((n.as_str(), e.args().iter().collect())),
                     _ => {
                         let (n, mut all) = head(callee)?;
-                        all.extend(args.iter());
+                        all.extend(e.args().iter());
                         Some((n, all))
                     }
                 },

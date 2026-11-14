@@ -7256,9 +7256,9 @@ impl TypeEnv {
                 self.validate_body_type_names(body, tyvars, from)
             }
             Expr::Lambda { body, .. } => self.validate_body_type_names(body, tyvars, from),
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, .. } => {
                 self.validate_body_type_names(callee, tyvars, from)?;
-                for a in args {
+                for a in e.args() {
                     self.validate_body_type_names(a, tyvars, from)?;
                 }
                 Ok(())

@@ -518,7 +518,8 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             render_ref_name(name, buf);
             Ok(())
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, .. } => {
+            let args = expr.args();
             // A two-operand operator application — in either the direct shape
             // (`Apply{Ref(op), [a, b]}`) or the curried chain the parser builds
             // for the written infix spelling and for `(+) a b` inside an

@@ -1737,9 +1737,9 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
             }
             collect_let_decls(body, out);
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, .. } => {
             collect_let_decls(callee, out);
-            for a in args {
+            for a in e.args() {
                 collect_let_decls(a, out);
             }
         }
@@ -1844,7 +1844,7 @@ fn collect_static_calls(
             }
             collect_static_calls(result, src, bound, nodes, out);
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, .. } => {
             // Only a NAMED callee is a call edge; an expression callee (a
             // projection, a lambda) calls into the graph through whichever
             // name its own subtree mentions, which the walk below records.
@@ -1854,7 +1854,7 @@ fn collect_static_calls(
                 }
             }
             collect_static_calls(callee, src, bound, nodes, out);
-            for a in args {
+            for a in e.args() {
                 collect_static_calls(a, src, bound, nodes, out);
             }
         }
@@ -4021,7 +4021,7 @@ fn program_has_surface_sugar(program: &Module) -> bool {
     fn expr_has_do(e: &Expr) -> bool {
         match e {
             Expr::Do { .. } => true,
-            Expr::Apply { callee, args, .. } => expr_has_do(callee) || args.iter().any(expr_has_do),
+            Expr::Apply { callee, .. } => expr_has_do(callee) || e.args().iter().any(expr_has_do),
             Expr::Neg(inner, _) => expr_has_do(inner),
             Expr::Annot { expr, .. } => expr_has_do(expr),
             Expr::Let { decls, body, .. } => decls.iter().any(decl_has_do) || expr_has_do(body),
@@ -5293,9 +5293,9 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Ref(name, _) => {
             out.insert(name.to_string());
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, .. } => {
             collect_ref_names(callee, out);
-            for a in args {
+            for a in e.args() {
                 collect_ref_names(a, out);
             }
         }
@@ -7298,14 +7298,14 @@ fn infer_expr_expected(
             unify_value(&ctx.env, &inner.vty, &ann, &mut ctx.subst, *span)?;
             Ok(ArrowTy::value(ctx.subst.resolve_value(&ann)))
         }
-        Expr::Apply { callee, args, span } => match callee.as_ref() {
+        Expr::Apply { callee, span, .. } => match callee.as_ref() {
             // A named callee keeps the name-dispatched rule (builtin signature,
             // class method, user scheme, kernel fallback).
-            Expr::Ref(name, _) => infer_apply_expected(ctx, name, args, *span, expected),
+            Expr::Ref(name, _) => infer_apply_expected(ctx, name, e.args(), *span, expected),
             // Any other callee (a projection, a lambda, an application result)
             // has no name to dispatch on: infer the callee as a function value
             // and apply its type.
-            _ => infer_apply_expr(ctx, callee, args, *span, expected),
+            _ => infer_apply_expr(ctx, callee, e.args(), *span, expected),
         },
         // A Prelude-internal kernel, bound at parse time. Its typing rule lives
         // in [`infer_kernel`], shared with the name-based fallback, so this node
@@ -9152,9 +9152,9 @@ fn infer_chain_over_named(
 fn uncurry_name_chain(e: &Expr) -> Option<(String, Vec<&Expr>)> {
     match e {
         Expr::Ref(name, _) => Some((name.clone(), Vec::new())),
-        Expr::Apply { callee, args, .. } if args.len() == 1 => {
+        Expr::Apply { callee, .. } if e.args().len() == 1 => {
             let (name, mut chain) = uncurry_name_chain(callee)?;
-            chain.push(&args[0]);
+            chain.push(&e.args()[0]);
             Some((name, chain))
         }
         _ => None,
