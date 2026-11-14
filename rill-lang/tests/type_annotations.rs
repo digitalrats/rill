@@ -144,16 +144,17 @@ fn annotation_ast_groups_the_application_inside() {
         "the annotation is `Int`"
     );
     match expr.as_ref() {
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, arg, .. } => {
             assert!(
                 matches!(callee.as_ref(), Expr::Ref(n, _) if n == "f"),
                 "the annotated expression is the application `f x`; callee = {callee:?}"
             );
-            assert_eq!(args.len(), 1, "the application keeps its one argument");
+            // One argument is the node's TYPE now, so there is no length to
+            // assert: the pattern binds exactly one by construction.
             assert!(
-                matches!(&args[0], Expr::Ref(n, _) if n == "x"),
+                matches!(arg.as_ref(), Expr::Ref(n, _) if n == "x"),
                 "the argument is the bare `x`, not `x :: Int`: got {:?}",
-                args[0]
+                arg
             );
         }
         other => panic!("the annotated side must be the application `f x`, got {other:?}"),

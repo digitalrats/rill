@@ -22,14 +22,11 @@ use rill_lang::{lexer::tokenize, parser::parse};
 
 fn walk(e: &Expr, bad: &mut Vec<String>) {
     match e {
-        Expr::Apply { callee, args, .. } => {
-            if args.is_empty() {
-                bad.push(format!("{callee:?}"));
-            }
+        Expr::Apply { callee, arg, .. } => {
+            // `args.is_empty()` is UNREPRESENTABLE now — the field is a single
+            // `Box<Expr>` — so this walk only recurses.
             walk(callee, bad);
-            for a in args {
-                walk(a, bad);
-            }
+            walk(arg, bad);
         }
         Expr::Lambda { body, .. } => walk(body, bad),
         Expr::Let { decls, body, .. } => {

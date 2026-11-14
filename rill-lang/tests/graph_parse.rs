@@ -29,21 +29,22 @@ fn parses_main_simple() {
     let prg = parse_str("main = sine 440.0 0.5").unwrap();
     let main = prg.main_decl().unwrap();
     // The unary core curries a multi-argument application into a right-nested
-    // chain of single-argument `ApplyExpr` nodes:
-    // `sine 440.0 0.5` => `Apply(Apply(Ref sine, [440.0]), [0.5])`.
+    // chain of single-argument `Apply` nodes:
+    // `sine 440.0 0.5` => `Apply(Apply(Ref sine, 440.0), 0.5)`.
+    //
+    // One argument per node is the NODE'S TYPE, so the assertion is about the
+    // SPINE's depth: two nested applications rooted at `sine`.
     assert!(
         matches!(
             main.body(),
-            Expr::Apply { callee, args, .. }
-                if args.len() == 1
-                    && matches!(
-                        callee.as_ref(),
-                        Expr::Apply { callee, args, .. }
-                            if args.len() == 1
-                                && matches!(callee.as_ref(), Expr::Ref(n, _) if n == "sine")
-                    )
+            Expr::Apply { callee, .. }
+                if matches!(
+                    callee.as_ref(),
+                    Expr::Apply { callee, .. }
+                        if matches!(callee.as_ref(), Expr::Ref(n, _) if n == "sine")
+                )
         ),
-        "expected a curried ApplyExpr chain rooted at `sine`"
+        "expected a curried Apply chain rooted at `sine`"
     );
 }
 

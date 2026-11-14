@@ -655,11 +655,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                             body: Box::new(tail),
                             span,
                         };
-                        tail = Expr::Apply {
-                            callee: Box::new(Expr::apply(">>=", vec![action], span)),
-                            args: vec![lam],
-                            span,
-                        };
+                        tail = Expr::apply_chain(">>=", vec![action, lam], span);
                         continue;
                     }
                     DoStmt::Stmt(e) => {
@@ -668,11 +664,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                         // CURRIED, matching how the parser emits every other
                         // application.
                         let action = desugar_expr(*e)?;
-                        tail = Expr::Apply {
-                            callee: Box::new(Expr::apply(">>", vec![action], span)),
-                            args: vec![tail],
-                            span,
-                        };
+                        tail = Expr::apply_chain(">>", vec![action, tail], span);
                         continue;
                     }
                     DoStmt::Let(name, e) => {
@@ -704,9 +696,9 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             body: Box::new(desugar_expr(*body)?),
             span,
         },
-        Expr::Apply { callee, args, span } => Expr::Apply {
+        Expr::Apply { callee, arg, span } => Expr::Apply {
             callee: Box::new(desugar_expr(*callee)?),
-            args: desugar_exprs(args)?,
+            arg: Box::new(desugar_expr(*arg)?),
             span,
         },
         // A kernel node is already core (the parser binds it): only its

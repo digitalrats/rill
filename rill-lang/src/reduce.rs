@@ -61,8 +61,8 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             ty: ty.clone(),
             span: *span,
         },
-        Expr::Apply { callee, span, .. } => {
-            let reduced_args: Vec<Expr> = e.args().iter().map(|a| substitute(a, subst)).collect();
+        Expr::Apply { callee, arg, span } => {
+            let reduced_arg = substitute(arg, subst);
             // A parameter applied by name (`f g = g 1.0`) substitutes to a
             // function EXPRESSION in callee position. Keeping the original name
             // would leave the binder dangling — the reduced body called a `g`
@@ -80,7 +80,7 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             };
             Expr::Apply {
                 callee: Box::new(new_callee),
-                args: reduced_args,
+                arg: Box::new(reduced_arg),
                 span: *span,
             }
         }
@@ -822,11 +822,11 @@ fn reduce_expr(
             // consume, a call result) is an opaque closure application the
             // runtime dispatches, so it is left in place.
             let Expr::Ref(name, _) = callee.as_ref() else {
-                return Expr::Apply {
-                    callee: Box::new(reduce_expr(callee, ctx, cafs, reducing, mode)),
-                    args: reduced_args,
-                    span: *span,
-                };
+                return Expr::apply_to(
+                    reduce_expr(callee, ctx, cafs, reducing, mode),
+                    reduced_args,
+                    *span,
+                );
             };
             // A class-constrained definition keeps its call: the class variable
             // is solved at this call site during lowering, which β-substitutes
@@ -945,23 +945,20 @@ fn reduce_expr(
                     // (`double 21.0`), not dropped. In v1 func values are
                     // named references only, so the inlined body is always a
                     // `Ref`; any other shape falls back to the pre-fix inline.
+                    // The leftover arguments are re-applied one `App` at a
+                    // time, so `apply_to` builds the chain.
                     let wrapped = if reduced_args.len() > np {
+                        let leftover = reduced_args[np..].to_vec();
                         match inlined {
-                            Expr::Ref(inner_name, _) => Expr::Apply {
-                                callee: Box::new(Expr::Ref(inner_name, *span)),
-                                args: reduced_args[np..].to_vec(),
-                                span: *span,
-                            },
+                            Expr::Ref(inner_name, _) => {
+                                Expr::apply_to(Expr::Ref(inner_name, *span), leftover, *span)
+                            }
                             // A nullary func-value decl whose body is not a `Ref`
                             // (a field projection, a lambda, an application
                             // chain): re-apply the leftover arguments to the
                             // inlined callee so they are not dropped
                             // (`let u = k.f in u x`).
-                            other => Expr::Apply {
-                                callee: Box::new(other),
-                                args: reduced_args[np..].to_vec(),
-                                span: *span,
-                            },
+                            other => Expr::apply_to(other, leftover, *span),
                         }
                     } else {
                         inlined

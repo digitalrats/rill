@@ -2972,7 +2972,7 @@ impl<'a> Lowerer<'a> {
             },
             Expr::Apply {
                 callee: callee_expr,
-                args: call_args,
+                arg,
                 span,
             } => {
                 // Re-associate a curried chain (`((f a) b)`, what the parser
@@ -3013,12 +3013,29 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
+                // THE ARGUMENT LIST IS THE SPINE'S.
+                //
+                // A node carries exactly one argument, so a multi-argument
+                // source call is a chain `Apply(Apply(f, a), b)` and the list
+                // every name-dispatched arm below needs (builtin signature,
+                // class method, user scheme, constructor, FFI) comes from
+                // flattening that chain. `uncurry_apply_chain` is that read for
+                // a NAMED head; a non-name callee has no name to dispatch on, so
+                // it keeps the one application it is.
                 let (name, call_args): (String, Vec<Expr>) = match uncurry_apply_chain(e) {
                     Some((name, all_args)) => (name, all_args),
                     None => match callee_expr.as_ref().callee_ref_name() {
-                        Some(name) => (name.to_string(), call_args.to_vec()),
+                        Some(name) => (
+                            name.to_string(),
+                            e.flatten_apply().1.into_iter().cloned().collect(),
+                        ),
                         None => {
-                            return self.lower_apply_value(callee_expr, call_args, expected, *span)
+                            return self.lower_apply_value(
+                                callee_expr,
+                                std::slice::from_ref(arg),
+                                expected,
+                                *span,
+                            );
                         }
                     },
                 };
@@ -3083,7 +3100,8 @@ impl<'a> Lowerer<'a> {
                 });
                 if let Some(arity) = method_arity {
                     if call_args.len() > arity && arity > 0 {
-                        let head = Expr::apply(name.clone(), call_args[..arity].to_vec(), *span);
+                        let head =
+                            Expr::apply_chain(name.clone(), call_args[..arity].to_vec(), *span);
                         let (mut reg, ty) = self.lower_value_expected(&head, expected)?;
                         for extra in &call_args[arity..] {
                             let ar = self.lower_lazy_arg(extra)?;
@@ -4416,7 +4434,7 @@ impl<'a> Lowerer<'a> {
                                     for l in &lambdas {
                                         args.push(Expr::Ref(l.clone(), *span));
                                     }
-                                    let mut expr = Expr::apply(name.to_string(), args, *span);
+                                    let mut expr = Expr::apply_chain(name.to_string(), args, *span);
                                     for l in lambdas.iter().rev() {
                                         expr = Expr::Lambda {
                                             params: vec![Param {
@@ -6404,7 +6422,7 @@ impl<'a> Lowerer<'a> {
         let names: Vec<String> = (call_args.len()..arity).map(|i| format!("$p{i}")).collect();
         let mut args = call_args.to_vec();
         args.extend(names.iter().map(|p| Expr::Ref(p.clone(), span)));
-        let mut lam = Expr::apply(name.to_string(), args, span);
+        let mut lam = Expr::apply_chain(name.to_string(), args, span);
         for p in names.into_iter().rev() {
             lam = Expr::Lambda {
                 params: vec![Param {
@@ -6469,7 +6487,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut args = under;
         args.extend(call_args.iter().cloned());
-        let inlined = Expr::apply(self.under_applied_method_name(name)?, args, span);
+        let inlined = Expr::apply_chain(self.under_applied_method_name(name)?, args, span);
         Some(self.lower_value_expected(&inlined, expected))
     }
 
@@ -8131,7 +8149,7 @@ impl<'a> Lowerer<'a> {
             let lhs = Expr::Ref(a.clone(), span);
             let rhs = Expr::Ref(b.clone(), span);
             // Rebuild the operator call the kernel understands.
-            let call = Expr::apply(name.to_string(), vec![lhs, rhs], span);
+            let call = Expr::apply_chain(name.to_string(), vec![lhs, rhs], span);
             let lam = Expr::Lambda {
                 params: vec![Param {
                     name: a,
@@ -9403,7 +9421,7 @@ impl<'a> Lowerer<'a> {
         let b = "$op_b".to_string();
         let lhs = Expr::Ref(a.clone(), span);
         let rhs = Expr::Ref(b.clone(), span);
-        let arith = Expr::apply(op.to_string(), vec![lhs, rhs], span);
+        let arith = Expr::apply_chain(op.to_string(), vec![lhs, rhs], span);
         let inner = Expr::Lambda {
             params: vec![Param {
                 name: b,
@@ -9612,7 +9630,7 @@ impl<'a> Lowerer<'a> {
             // arity, partial application and dispatch already live there. The
             // `$`-prefixed parameters cannot collide with a source identifier.
             let names: Vec<String> = (0..payload.len()).map(|i| format!("$ctor_p{i}")).collect();
-            let construct = Expr::apply(
+            let construct = Expr::apply_chain(
                 name.to_string(),
                 names.iter().map(|p| Expr::Ref(p.clone(), span)).collect(),
                 span,
@@ -12410,7 +12428,7 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             Some(fresh) => Expr::Ref(fresh.clone(), *span),
             None => e.clone(),
         },
-        Expr::Apply { callee, args, span } => {
+        Expr::Apply { callee, arg, span } => {
             // Substituting a METHOD PARAMETER's name: it can appear as the
             // callee of an application, or as a bare reference. Both are the
             // same node family now, so one arm covers them.
@@ -12423,7 +12441,7 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             };
             Expr::Apply {
                 callee: Box::new(new_callee),
-                args: args.iter().map(|a| rename_bound(a, renames)).collect(),
+                arg: Box::new(rename_bound(arg, renames)),
                 span: *span,
             }
         }
@@ -12616,16 +12634,14 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Ref(n, _) => {
             out.insert(n.clone());
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, arg, .. } => {
             // A NAMED callee is a reference to a definition (the graph edge);
             // any other callee may still mention names in its own subtree.
             if let Expr::Ref(n, _) = callee.as_ref() {
                 out.insert(n.clone());
             }
             collect_decl_ref_names(callee, out);
-            for a in args {
-                collect_decl_ref_names(a, out);
-            }
+            collect_decl_ref_names(arg, out);
         }
         // A kernel has NO callee name — that is what makes it
         // interception-proof — but its ARGUMENTS are ordinary expressions that
@@ -12749,9 +12765,9 @@ fn body_carries_class_demand(
         | Expr::FractionalLit(..)
         | Expr::Void(..)
         | Expr::Str(..) => {}
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply { callee, arg, .. } => {
             kids.push(callee.as_ref());
-            kids.extend(args.iter());
+            kids.push(arg.as_ref());
         }
         Expr::Kernel { args, .. } => kids.extend(args.iter()),
         Expr::Neg(inner, _) => kids.push(inner),
@@ -12812,9 +12828,9 @@ fn application_spine(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
     fn walk<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) -> Option<&'a str> {
         match e {
             Expr::Ref(name, _) => Some(name.as_str()),
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 let name = walk(callee, out)?;
-                out.extend(args.iter());
+                out.push(arg.as_ref());
                 Some(name)
             }
             _ => None,

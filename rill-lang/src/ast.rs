@@ -232,8 +232,14 @@ pub enum Expr {
     Apply {
         /// The callee: `Ref(name)` for a named call, any expression otherwise.
         callee: Box<Expr>,
-        /// Argument expressions — always at least one.
-        args: Vec<Expr>,
+        /// The ONE argument.
+        ///
+        /// Application is curried (Haskell 2010 §4.3.3), so a node carries
+        /// exactly one argument and a multi-argument source form is a SPINE of
+        /// these nodes. The arity is therefore in the TYPE: an empty or
+        /// five-element application is not a shape this node can have, so no
+        /// pass has to decide what one would mean.
+        arg: Box<Expr>,
         /// Full span of the application.
         span: Span,
     },
@@ -509,15 +515,18 @@ impl Kernel {
 }
 
 impl Expr {
-    /// A named application: `name arg1 arg2 …`, as
-    /// `Apply { callee: Ref(name), args }`.
+    /// A named application of ONE argument: `Apply { callee: Ref(name), arg }`.
     ///
     /// The ONE constructor for a named call, so no caller can build an
     /// application whose callee is a name in some other shape.
-    pub fn apply(name: impl Into<String>, args: Vec<Expr>, span: Span) -> Expr {
+    ///
+    /// A source form with several arguments is a CHAIN, not one node (Haskell
+    /// 2010 §4.3.3) — use [`Self::apply_chain`], which is the only place a
+    /// multi-argument spelling becomes nodes.
+    pub fn apply(name: impl Into<String>, arg: Expr, span: Span) -> Expr {
         Expr::Apply {
             callee: Box::new(Expr::Ref(name.into(), span)),
-            args,
+            arg: Box::new(arg),
             span,
         }
     }
@@ -525,22 +534,31 @@ impl Expr {
     /// A named application of SEVERAL arguments, as the curried chain
     /// `f a b` ≡ `((f a) b)`.
     ///
-    /// The one place a multi-argument source form becomes nodes, and it produces
-    /// one [`Expr::Apply`] per argument. An EMPTY list is a bare reference
-    /// (Haskell 2010 has no zero-argument application), which is why the result
-    /// is an `Expr` and not an `Apply` field.
+    /// Produces one [`Expr::Apply`] per argument. An EMPTY list is a bare
+    /// reference (Haskell 2010 has no zero-argument application), which is why
+    /// the result is an `Expr` and not an `Apply` field.
     pub fn apply_chain(name: impl Into<String>, args: Vec<Expr>, span: Span) -> Expr {
         let name: String = name.into();
         let mut it = args.into_iter();
         let Some(first) = it.next() else {
             return Expr::Ref(name, span);
         };
-        let mut chain = Expr::apply(name, vec![first], span);
+        let mut chain = Expr::apply(name, first, span);
         for a in it {
+            // THE SPAN OF A LINK IS ITS OWN ARGUMENT'S, not the whole
+            // expression's. Inference records what a POSITION is by the span it
+            // was visited at, and the outer `Apply` of a chain IS the
+            // application of that last argument — so `f a b`'s outer node is
+            // spanned at `b`. Giving every link the whole expression's span made
+            // a later lookup miss: measured on `readArray a 1`, where the
+            // recorded `Ix` selection for `index b ix` was keyed at the argument
+            // and the node carried the call's span instead, so the `Ix`
+            // instance was never found ("no instance of `Ix` for type `Tuple2`").
+            let arg_span = a.span();
             chain = Expr::Apply {
                 callee: Box::new(chain),
-                args: vec![a],
-                span,
+                arg: Box::new(a),
+                span: arg_span,
             };
         }
         chain
@@ -557,42 +575,38 @@ impl Expr {
         };
         let mut chain = Expr::Apply {
             callee: Box::new(callee),
-            args: vec![first],
+            arg: Box::new(first),
             span,
         };
         for a in it {
+            // A link's span is its own argument's, for the same reason as
+            // [`Self::apply_chain`].
+            let arg_span = a.span();
             chain = Expr::Apply {
                 callee: Box::new(chain),
-                args: vec![a],
-                span,
+                arg: Box::new(a),
+                span: arg_span,
             };
         }
         chain
     }
 
     /// The ONE argument of an application.
-    ///
-    /// An application is curried (Haskell 2010 §4.3.3), so a node carries
-    /// exactly one argument and a multi-argument source form is a spine of
-    /// these nodes. This is the ONE accessor for it: every pass that used to
-    /// index `args[0]` reads the argument HERE, so the representation can change
-    /// in one place.
     pub fn arg(&self) -> Option<&Expr> {
         match self {
-            Expr::Apply { args, .. } => args.first(),
+            Expr::Apply { arg, .. } => Some(arg.as_ref()),
             _ => None,
         }
     }
 
-    /// All arguments of an application, for a pass that WALKS them.
+    /// The arguments of an application, as a slice, for a pass that WALKS them.
     ///
     /// A walker does not care that an application is unary — it visits the
-    /// arguments the node has. This accessor is the slice form so the walkers
-    /// keep their `for a in e.args()` shape when the field becomes a single
-    /// `Box` (the accessor then answers `std::slice::from_ref`).
+    /// arguments the node has. The slice has exactly one element for an
+    /// application and is empty for every other node.
     pub fn args(&self) -> &[Expr] {
         match self {
-            Expr::Apply { args, .. } => args,
+            Expr::Apply { arg, .. } => std::slice::from_ref(arg.as_ref()),
             _ => &[],
         }
     }
@@ -638,13 +652,8 @@ impl Expr {
     pub fn flatten_apply(&self) -> (&Expr, Vec<&Expr>) {
         let mut args: Vec<&Expr> = Vec::new();
         let mut head = self;
-        while let Expr::Apply {
-            callee,
-            args: node_args,
-            ..
-        } = head
-        {
-            args.extend(node_args.iter());
+        while let Expr::Apply { callee, arg, .. } = head {
+            args.push(arg.as_ref());
             head = callee.as_ref();
         }
         // The loop collected the INNERMOST argument first; a spine

@@ -326,7 +326,7 @@ fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr) -> Expr {
     let name = op
         .method_name()
         .expect("every remaining infix operator is a named application");
-    Expr::apply(name.to_string(), vec![lhs, rhs], span)
+    Expr::apply_chain(name.to_string(), vec![lhs, rhs], span)
 }
 
 /// The parameter name a section lambda binds.
@@ -760,11 +760,7 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_atom(true)?);
             }
             let span = self.span_from(start);
-            return Ok(Expr::Apply {
-                callee: Box::new(callee),
-                args,
-                span,
-            });
+            return Ok(Expr::apply_to(callee, args, span));
         }
         Ok(callee)
     }
@@ -2526,7 +2522,7 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::Backtick)?;
                 let rhs = self.parse_expr(r_bp, no_comma)?;
                 let span = lhs.span().merge(rhs.span());
-                lhs = Expr::apply(name, vec![lhs, rhs], span);
+                lhs = Expr::apply_chain(name, vec![lhs, rhs], span);
                 continue;
             }
             let rhs = self.parse_expr(r_bp, no_comma)?;
@@ -2784,11 +2780,7 @@ impl<'a> Parser<'a> {
                             args.push(self.parse_atom(true)?);
                         }
                         let span = self.span_from(start);
-                        Ok(Expr::Apply {
-                            callee: Box::new(proj),
-                            args,
-                            span,
-                        })
+                        Ok(Expr::apply_to(proj, args, span))
                     } else {
                         Ok(proj)
                     }
@@ -2806,7 +2798,7 @@ impl<'a> Parser<'a> {
                     // instead of leaving it to the reader.
                     debug_assert!(!args.is_empty(), "Apply requires at least one argument");
                     let span = t.span.merge(args.last().unwrap().span());
-                    Ok(Expr::apply(name, args, span))
+                    Ok(Expr::apply_chain(name, args, span))
                 } else {
                     Ok(Expr::Ref(name, t.span))
                 }
@@ -3125,11 +3117,7 @@ impl<'a> Parser<'a> {
                             args.push(self.parse_atom(true)?);
                         }
                         let span = self.span_from(start);
-                        return Ok(Expr::Apply {
-                            callee: Box::new(callee),
-                            args,
-                            span,
-                        });
+                        return Ok(Expr::apply_to(callee, args, span));
                     }
                     return Ok(callee);
                 }
@@ -3172,11 +3160,7 @@ impl<'a> Parser<'a> {
                         args.push(self.parse_atom(true)?);
                     }
                     self.eat(&Tok::RParen)?;
-                    return Ok(Expr::Apply {
-                        callee: Box::new(callee),
-                        args,
-                        span: self.span_from(start),
-                    });
+                    return Ok(Expr::apply_to(callee, args, self.span_from(start)));
                 }
                 let start = t.span.start;
                 // `(expr op)` — a LEFT section (Haskell 2010 §3.5): `(e op)` ≡
@@ -3241,11 +3225,7 @@ impl<'a> Parser<'a> {
                         args.push(self.parse_atom(true)?);
                     }
                     let span = self.span_from(start);
-                    Ok(Expr::Apply {
-                        callee: Box::new(inner),
-                        args,
-                        span,
-                    })
+                    Ok(Expr::apply_to(inner, args, span))
                 } else {
                     Ok(inner)
                 }
@@ -3417,60 +3397,39 @@ fn curry_decls_in(decls: &mut Vec<Decl>) {
 /// a property of the AST rather than a list every pass must remember to copy.
 fn curry_expr(e: &mut Expr) {
     match e {
-        Expr::Apply { callee, args, span } => {
-            curry_expr(callee);
-            for a in args.iter_mut() {
-                curry_expr(a);
-            }
-            // Bind the kernel BEFORE the currying rewrite below: after it the
-            // callee is a `Ref` in a single-argument `Apply` chain, which
-            // `reduce`'s β-reduction is free to resolve against a user
-            // definition of the same spelling (that is exactly the Critical this
-            // node closes). A kernel's callee is a name by construction, so a
-            // non-`Ref` callee can never match.
-            let callee_name = match callee.as_ref() {
-                Expr::Ref(name, _) => Some(name.clone()),
+        Expr::Apply { span, .. } => {
+            let span = *span;
+            // THE KERNEL BINDING READS THE SPINE, BEFORE ANY RECURSION.
+            //
+            // A kernel is the ONE genuinely n-ary application form: its payload
+            // is a fixed operation signature, so `__gcd a b` must become
+            // `Kernel { Gcd, [a, b] }` — the whole argument list in one node.
+            //
+            // The arguments are NOT a field of this node any more (an
+            // application carries exactly one), so the list is the SPINE's:
+            // `f a b` is `Apply(Apply(Ref f, a), b)` and `flatten_apply` reads
+            // `[a, b]`. Asking the head rather than this node's callee is also
+            // what makes the OUTERMOST node the only match — a walk that
+            // recursed first would bind a one-argument kernel to the INNER node
+            // and then apply `b` to its result (measured: "`__gcd` expects 2
+            // argument(s), got 1").
+            let kernel = match e.flatten_apply() {
+                (Expr::Ref(name, _), _) => Kernel::from_reserved_spelling(name),
                 _ => None,
             };
-            if let Some(kernel) = callee_name
-                .as_deref()
-                .and_then(Kernel::from_reserved_spelling)
-            {
-                *e = Expr::Kernel {
-                    kernel,
-                    args: std::mem::take(args),
-                    span: *span,
-                };
+            if let Some(kernel) = kernel {
+                let mut args: Vec<Expr> = e.flatten_apply().1.into_iter().cloned().collect();
+                // Each argument may itself carry a kernel application.
+                for a in args.iter_mut() {
+                    curry_expr(a);
+                }
+                *e = Expr::Kernel { kernel, args, span };
                 return;
             }
-            // `f a b` IS `((f a) b)` (Haskell 2010 §4.4.3.1): one argument per
-            // node, so the execution system's single-argument application is the
-            // AST's own shape.
-            //
-            // ONLY a NAMED callee is curried. A function-EXPRESSION callee
-            // (`(\y -> y) 1.0 2.0`) keeps its arguments on ONE node, because the
-            // application rule must see them together: splitting it types the
-            // inner `(\y -> y) 1.0` first, so an over-application is reported as
-            // whatever the lambda's result happens to be instead of the arity
-            // error the source deserves (`expression expects 1 argument(s), got
-            // 2`). `reduce` and `lower` then apply a function expression's
-            // arguments one at a time, so the runtime shape is unchanged.
-            if args.len() > 1 {
-                let head = callee.clone();
-                let sp = *span;
-                let mut chain = Expr::Apply {
-                    callee: head,
-                    args: vec![args[0].clone()],
-                    span: sp,
-                };
-                for a in args.iter().skip(1) {
-                    chain = Expr::Apply {
-                        callee: Box::new(chain),
-                        args: vec![a.clone()],
-                        span: a.span(),
-                    };
-                }
-                *e = chain;
+            // Not a kernel spelling: recurse into the callee and the argument.
+            if let Expr::Apply { callee, arg, .. } = e {
+                curry_expr(callee);
+                curry_expr(arg);
             }
         }
         Expr::Neg(inner, _) => curry_expr(inner),
@@ -3559,11 +3518,11 @@ mod tests {
     /// names the head, and anything else is walked further down.
     fn curry_head(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
         match e {
-            Expr::Apply { callee, args, .. } => match callee.as_ref() {
-                Expr::Ref(name, _) => Some((name.as_str(), args.iter().collect())),
+            Expr::Apply { callee, arg, .. } => match callee.as_ref() {
+                Expr::Ref(name, _) => Some((name.as_str(), vec![arg.as_ref()])),
                 _ => {
                     let (name, mut collected) = curry_head(callee)?;
-                    collected.extend(args.iter());
+                    collected.push(arg.as_ref());
                     Some((name, collected))
                 }
             },
@@ -4077,10 +4036,9 @@ mod tests {
         )
         .unwrap();
         match p.main_decl().unwrap().body() {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "f");
-                assert_eq!(args.len(), 1);
             }
             other => panic!("expected Apply, got {other:?}"),
         }
@@ -4258,11 +4216,10 @@ mod tests {
     #[test]
     fn parse_simple_record() {
         match body("main = mixer { channels: 3 }") {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
-                assert_eq!(args.len(), 1);
-                match &args[0] {
+                match arg.as_ref() {
                     Expr::Record(fields, _) => {
                         assert_eq!(fields.len(), 1);
                         assert_eq!(fields[0].0, "channels");
@@ -4278,10 +4235,10 @@ mod tests {
     #[test]
     fn parse_nested_record() {
         match body("main = mixer { ch: { vol: 0.8 } }") {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
-                match &args[0] {
+                match arg.as_ref() {
                     Expr::Record(fields, _) => {
                         assert_eq!(fields.len(), 1);
                         assert_eq!(fields[0].0, "ch");
@@ -4303,10 +4260,10 @@ mod tests {
     #[test]
     fn parse_empty_record() {
         match body("main = mixer { }") {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
-                match &args[0] {
+                match arg.as_ref() {
                     Expr::Record(fields, _) => {
                         assert_eq!(fields.len(), 0);
                     }
@@ -4320,10 +4277,10 @@ mod tests {
     #[test]
     fn parse_multi_field_record() {
         match body("main = mixer { channels: 3, gain: 0.8 }") {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
-                match &args[0] {
+                match arg.as_ref() {
                     Expr::Record(fields, _) => {
                         assert_eq!(fields.len(), 2);
                         assert_eq!(fields[0].0, "channels");
@@ -4339,10 +4296,10 @@ mod tests {
     #[test]
     fn parse_record_with_trailing_comma() {
         match body("main = mixer { channels: 3, }") {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "mixer");
-                match &args[0] {
+                match arg.as_ref() {
                     Expr::Record(fields, _) => {
                         assert_eq!(fields.len(), 1);
                     }
@@ -4902,11 +4859,10 @@ mod tests {
     fn parses_field_access_as_argument() {
         let p = prog("main = f p.x");
         match p.main_decl().unwrap().body() {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "f");
-                assert_eq!(args.len(), 1);
-                assert!(matches!(&args[0], Expr::FieldProject { .. }));
+                assert!(matches!(arg.as_ref(), Expr::FieldProject { .. }));
             }
             other => panic!("expected Apply, got {other:?}"),
         }
