@@ -751,6 +751,19 @@ pub struct ModuleInfo {
     /// OWNER, and a flat list would let a reader reach a declaration it never
     /// imported.
     pub bodies: Vec<Decl>,
+    /// The RESOLVED type of every expression this module typed, keyed by its
+    /// source span.
+    ///
+    /// Beside `bodies` because it is the same kind of fact: what this MODULE
+    /// contributed. It survives the module for the reason the schemes do — it is
+    /// already resolved, so it does not depend on the substitution that produced
+    /// it — and it used to be dropped, which is why a Prelude body had no entry
+    /// (measured: the Prelude resolved 440 span→type entries and
+    /// `into_module_out` returned none of them).
+    ///
+    /// Keys are source spans, so entries from different modules cannot collide:
+    /// each module is its own text.
+    pub value_tys: std::collections::HashMap<(usize, usize), ValueTy>,
 }
 
 /// What a name denotes when read from a particular module.
@@ -4816,6 +4829,7 @@ impl TypeEnv {
                 name,
                 imports: Vec::new(),
                 bodies: Vec::new(),
+                value_tys: std::collections::HashMap::new(),
             },
         );
         self.symbols.insert(id, ModuleSymbols::default());
@@ -5115,6 +5129,44 @@ impl TypeEnv {
             Decl::Foreign { sig, .. } => Some(sig),
             _ => None,
         })
+    }
+
+    /// The RESOLVED type of the expression at `span`, read through the import
+    /// chain from `from`.
+    ///
+    /// The recursive getter over [`ModuleInfo::value_tys`]: this module first,
+    /// then its imports depth-first — the same order every other name query uses
+    /// ([`Self::resolve`], [`Self::visible_bodies`], [`Self::data_of`]), so a
+    /// module-level definition's body is reachable exactly like a user
+    /// definition's. A Prelude body is not special: it lives in a module, and a
+    /// module's resolved types are readable.
+    ///
+    /// Spans are per-source, so at most one module can answer a given span; the
+    /// walk is a lookup, not a merge.
+    pub fn value_ty_at(&self, span: (usize, usize), from: ModuleId) -> Option<&ValueTy> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        self.value_ty_at_in(span, from, &mut seen)
+    }
+
+    fn value_ty_at_in(
+        &self,
+        span: (usize, usize),
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+    ) -> Option<&ValueTy> {
+        if !seen.insert(m) {
+            return None;
+        }
+        let module = self.modules.get(&m)?;
+        if let Some(t) = module.value_tys.get(&span) {
+            return Some(t);
+        }
+        for dep in &module.imports {
+            if let Some(t) = self.value_ty_at_in(span, *dep, seen) {
+                return Some(t);
+            }
+        }
+        None
     }
 
     /// The bodies THIS module declares, or an empty slice.

@@ -567,6 +567,7 @@ impl Ctx {
         crate::types::tcx::ModuleOut {
             schemes,
             next: self.next.get(),
+            value_tys: self.value_tys,
         }
     }
 
@@ -4192,7 +4193,14 @@ pub fn infer_program_with_entry(
         // uses. The merged list was the last flat table in the pipeline: one
         // vector holding several modules' declarations, so a Reader could reach
         // a body it never imported.
-        Some(pc.into_module_out())
+        // Keep what this module RESOLVED, on the module itself. A module is a
+        // module: its span→type record is readable by whoever can see it,
+        // through `TypeEnv::value_ty_at`'s import walk.
+        let prelude_module_out = pc.into_module_out();
+        if let Some(m) = env.modules.get_mut(&prelude_module) {
+            m.value_tys = prelude_module_out.value_tys.clone();
+        }
+        Some(prelude_module_out)
     } else {
         None
     };
@@ -4274,6 +4282,14 @@ pub fn infer_program_with_entry(
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the
     // ambiguity when the name is used (rule 2).
+    // The Prelude's span→type record, KEPT. A module is a module: what it
+    // resolved is what the next one reads, and dropping it is why a Prelude
+    // body's λ had no entry (measured: 440 entries resolved, none returned).
+    // The keys are source spans, so they cannot collide with the program's.
+    let prelude_value_tys: HashMap<(usize, usize), ValueTy> = prelude_out
+        .as_ref()
+        .map(|out| out.value_tys.clone())
+        .unwrap_or_default();
     let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> =
         prelude_out.map(|out| out.schemes).unwrap_or_default();
     // STAMP THE OWNING MODULE. The parser ran before this environment existed,
@@ -4526,13 +4542,20 @@ pub fn infer_program_with_entry(
     for (name, scheme) in ctx.decls.iter() {
         all_schemes.insert(name.clone(), scheme.clone());
     }
+    // The PROGRAM's entries live on ITS module, beside its bodies: a reader
+    // reaches them the way it reaches the Prelude's (`value_ty_at`'s import
+    // walk), and nothing is special-cased by "is this the prelude".
+    let mut env = ctx.env;
+    if let Some(m) = env.modules.get_mut(&ctx.module) {
+        m.value_tys = ctx.value_tys.clone();
+    }
     Ok(TypedProgram {
         program: program.clone(),
         module: ctx.module,
         main_decls: user_decls,
         decl_schemes: all_schemes,
         cafs,
-        type_env: ctx.env,
+        type_env: env,
         fn_param_tys,
         shared_cell_result_tys,
         runst_payload_tys: ctx.runst_payload_tys.clone(),
@@ -4540,7 +4563,17 @@ pub fn infer_program_with_entry(
         dict_selections: ctx.dict_selections.clone(),
         literal_tys,
         literal_instances: ctx.literal_instances.clone(),
-        value_tys: ctx.value_tys.clone(),
+        // The PROGRAM's own entries are stored on ITS module (below), so every
+        // reader reaches them the way it reaches the Prelude's; this map is the
+        // flat projection lowering keeps for convenience.
+        // The PROGRAM's entries first, then the Prelude's: a span belongs to
+        // one source, so the two sets are disjoint and the order only decides
+        // which wins if that ever changes.
+        value_tys: {
+            let mut all = prelude_value_tys;
+            all.extend(ctx.value_tys.clone());
+            all
+        },
         decl_param_tys: ctx.decl_param_tys.clone(),
     })
 }

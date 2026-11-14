@@ -181,6 +181,7 @@ pub fn module_info(name: &str, imports: Vec<ModuleId>) -> ModuleInfo {
         name: name.to_string(),
         imports,
         bodies: Vec::new(),
+        value_tys: std::collections::HashMap::new(),
     }
 }
 

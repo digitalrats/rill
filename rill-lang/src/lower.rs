@@ -1347,6 +1347,20 @@ impl<'a> Lowerer<'a> {
     /// One lookup, so lowering cannot disagree with inference about which body a
     /// name means. The flat map this replaces answered from a list ordered by
     /// module ID.
+    /// The type inference resolved for the expression at `span`, read through
+    /// the module chain — the ONE question lowering asks about a place.
+    ///
+    /// `value_tys` (the flat map) is the program's own entries; a Prelude span
+    /// is not in it, so the registry's recursive getter answers for those. Both
+    /// are the same fact ("what is the type HERE"), asked of the module that
+    /// owns the place.
+    fn value_ty_at(&self, span: (usize, usize)) -> Option<ValueTy> {
+        self.value_tys
+            .get(&span)
+            .cloned()
+            .or_else(|| self.env.value_ty_at(span, self.module).cloned())
+    }
+
     fn decl_of(&self, name: &str) -> Option<&Decl> {
         if let Some(d) = self.decls.get(name) {
             return Some(d);
@@ -5180,9 +5194,7 @@ impl<'a> Lowerer<'a> {
                             // The argument's OWN type: inference's answer for
                             // this span, else whatever lowering produced.
                             arg_vtys.push(
-                                self.value_tys
-                                    .get(&(a.span().start, a.span().end))
-                                    .cloned()
+                                self.value_ty_at((a.span().start, a.span().end))
                                     .unwrap_or(ValueTy::Double),
                             );
                         }
@@ -5517,11 +5529,9 @@ impl<'a> Lowerer<'a> {
                 let recorded_params: Option<Vec<ValueTy>> =
                     match self.decl_param_tys.get(&(span.start, span.end)) {
                         Some(tys) => Some(tys.clone()),
-                        None => match self.value_tys.get(&(span.start, span.end)) {
-                            Some(ValueTy::Thunk(..)) => {
-                                let (flat, _) = crate::types::ty::flatten_thunk(
-                                    &self.value_tys[&(span.start, span.end)],
-                                );
+                        None => match self.value_ty_at((span.start, span.end)) {
+                            Some(ty @ ValueTy::Thunk(..)) => {
+                                let (flat, _) = crate::types::ty::flatten_thunk(&ty);
                                 Some(flat.iter().map(|a| (*a).clone()).collect())
                             }
                             _ => None,
@@ -7106,7 +7116,7 @@ impl<'a> Lowerer<'a> {
         // against — its shape IS the recovered `ValueTy`.
         let mut solved: HashMap<u32, ValueTy> = HashMap::new();
         for (i, a) in call_args.iter().enumerate() {
-            let Some(rec) = self.value_tys.get(&(a.span().start, a.span().end)).cloned() else {
+            let Some(rec) = self.value_ty_at((a.span().start, a.span().end)) else {
                 continue;
             };
             if let Some(pat) = arg_tys.get(i) {

@@ -56,6 +56,18 @@ pub struct ModuleOut {
     /// The next free type-variable id after this module. Carried forward so an
     /// id is unique program-wide even though each module gets a fresh context.
     pub next: crate::types::TypeVarId,
+    /// The RESOLVED type of every expression the module typed, keyed by span.
+    ///
+    /// This survives the module for the same reason the schemes do: it is
+    /// already resolved, so it does not depend on the substitution that
+    /// produced it. Dropping it was the reason a Prelude body had no entry —
+    /// measured: the Prelude's context holds **440** span→type entries, 395 of
+    /// them concrete, and `into_module_out` returned none of them. A module is
+    /// a module: what it computed is what the next one can read.
+    ///
+    /// The keys are source spans, so two modules can only collide on text they
+    /// share — and they do not share text (each module is its own source).
+    pub value_tys: std::collections::HashMap<(usize, usize), crate::types::ty::ValueTy>,
 }
 
 impl TyCtxt {
