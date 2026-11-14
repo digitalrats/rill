@@ -24,7 +24,7 @@ fn err(src: &str) -> String {
 fn showing_a_list_is_rejected_today() {
     let e = err("main = do { write (Just (show [1.0, 2.0])) stdout; return () };");
     assert!(
-        e.contains("Show") && e.contains("List"),
+        e.contains("Show") && e.contains(rill_lang::types::ty::LIST_TY),
         "expected the missing `Show (List a)` instance, got: {e:?}"
     );
 }

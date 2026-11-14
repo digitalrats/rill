@@ -153,8 +153,8 @@ mod tests {
     #[test]
     fn a_context_owns_its_names() {
         let ctxt = TyCtxt::new();
-        let list = ctxt.intern("List");
-        assert_eq!(ctxt.name_of(list), "List");
+        let list = ctxt.intern(crate::types::ty::LIST_TY);
+        assert_eq!(ctxt.name_of(list), crate::types::ty::LIST_TY);
     }
 
     #[test]

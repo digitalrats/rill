@@ -13563,7 +13563,10 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         let empty = HashSet::new();
         let lw = lw(&env, &empty);
         assert_eq!(
-            lw.subtree_size(&ValueTy::Con(env.intern("List"), vec![ValueTy::Double])),
+            lw.subtree_size(&ValueTy::Con(
+                env.intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::Double]
+            )),
             1 + Lowerer::ELEM_EST
         );
         assert_eq!(

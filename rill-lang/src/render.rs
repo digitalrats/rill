@@ -1154,7 +1154,10 @@ mod tests {
         let nested_in_arg = TypeExpr::TApp(
             "Tuple2".into(),
             vec![
-                TypeExpr::TApp("List".into(), vec![TypeExpr::TName("Int".into())]),
+                TypeExpr::TApp(
+                    crate::types::ty::LIST_TY.into(),
+                    vec![TypeExpr::TName("Int".into())],
+                ),
                 TypeExpr::TName("Int".into()),
             ],
         );
@@ -1209,7 +1212,7 @@ mod tests {
         // A single-constraint context renders unparenthesized (`C v => T`) and
         // survives render → parse → render. The built-in list/tuple
         // constructors render in their SOURCE spelling (`[e]`, `(i, i)`), which
-        // re-parses to the same `TApp("List"/"Tuple2")` tree.
+        // re-parses to the same `TApp(crate::types::ty::LIST_TY/"Tuple2")` tree.
         let dsl = roundtrip_main("main :: Ix i => (i, i) -> List e -> Array i e = g;");
         assert_eq!(dsl, "main :: Ix i => ((i, i) -> [e] -> Array i e) = g");
     }

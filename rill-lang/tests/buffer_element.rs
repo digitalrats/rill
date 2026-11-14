@@ -127,7 +127,10 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
         ValueTy::Double,
         ValueTy::bool_ty(&env),
         ValueTy::Con(env.intern("FixedBuffer"), vec![]),
-        ValueTy::Con(env.intern("List"), vec![ValueTy::Double]),
+        ValueTy::Con(
+            env.intern(rill_lang::types::ty::LIST_TY),
+            vec![ValueTy::Double],
+        ),
     ] {
         assert!(
             rill_lang::types::unify::unify_value(
@@ -348,7 +351,7 @@ fn ffi_distinguishes_buffer_elements() {
     // a separate type VARIANT — both denote ordinary constructor applications.
     assert!(env.is_buffer_ctor("FixedBuffer"));
     assert!(env.is_buffer_ctor("Tape"));
-    assert!(!env.is_buffer_ctor("List"));
+    assert!(!env.is_buffer_ctor(rill_lang::types::ty::LIST_TY));
 }
 
 #[test]

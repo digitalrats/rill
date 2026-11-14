@@ -254,7 +254,7 @@ fn a_declared_data_type_is_accepted() {
     );
     // Builtin constructors are registry entries too, with their arity.
     assert_eq!(
-        env.type_entry("List"),
+        env.type_entry(rill_lang::types::ty::LIST_TY),
         Some(TypeEntry::TypeCtor { arity: 1 })
     );
     assert_eq!(
@@ -348,7 +348,7 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
     // is `[Int]`. A synonym's kind is its TARGET's kind, so an alias used as an
     // application HEAD must expand to its target before the kind check.
     let out = compile(
-        "type L = List;\nf :: L Int -> Int;\nf x = 0;\n\
+        "type L = [];\nf :: L Int -> Int;\nf x = 0;\n\
          main = f [1, 2];",
     )
     .expect("a synonym may name a higher-kinded constructor");
@@ -356,7 +356,7 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
 
     // The registry agrees: the alias has the constructor's kind, and the
     // value type it denotes is the target's.
-    let env = env_of("type L = List;");
+    let env = env_of("type L = [];");
     assert_eq!(
         env.kind_of("L"),
         Some(rill_lang::types::ty::Kind::of_arity(1))
@@ -366,7 +366,10 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
             "L".into(),
             vec![TypeExpr::TName("Int".into())]
         )),
-        Some(ValueTy::Con(env.intern("List"), vec![ValueTy::Int]))
+        Some(ValueTy::Con(
+            env.intern(rill_lang::types::ty::LIST_TY),
+            vec![ValueTy::Int]
+        ))
     );
 
     // A synonym of a PARTIALLY APPLIED target is `* -> *` too (`type F = Tuple2
@@ -393,10 +396,10 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
     // GHC's exact test case: `type B = []` (`List` is rill's spelling of the
     // list constructor) and `B Int` = `[Int]`. A synonym of a bare constructor
     // is a TYPE only when applied — the same rule as `[]` itself.
-    let out = compile("type B = List;\nf :: B Int -> Int;\nf x = 0;\nmain = f [7]")
-        .expect("`type B = List; f :: B Int -> Int` must compile");
+    let out = compile("type B = [];\nf :: B Int -> Int;\nf x = 0;\nmain = f [7]")
+        .expect("`type B = []; f :: B Int -> Int` must compile");
     assert!(out.contains("Int(0)"), "got {out}");
-    let err = compile_err("type B = List;\nf :: B -> Int;\nf x = 0; main = 1.0;");
+    let err = compile_err("type B = [];\nf :: B -> Int;\nf x = 0; main = 1.0;");
     assert!(
         err.contains("has kind `* -> *`"),
         "an unsaturated synonym in a `*` position is still a kind error, got: {err}"
@@ -419,7 +422,7 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     // exactly `instance Functor []`. The instance must be keyed by the type the
     // head EXPANDS to, or no dispatch by the real type could find it.
     let out = compile(
-        "typeclass Slf f where { slf: f Int -> Int; };\ntype B = List;\n\
+        "typeclass Slf f where { slf: f Int -> Int; };\ntype B = [];\n\
          instance Slf B where { slf xs = length xs; };\nmain = slf [1, 2]",
     )
     .expect("a synonym head in an instance must dispatch");
@@ -434,7 +437,7 @@ fn a_synonym_is_transparent_in_an_instance_head() {
 
     // ... and the saturated spelling, unchanged.
     let out = compile(
-        "typeclass Slf a where { slf: a -> Int; };\ntype LI = List Int;\n\
+        "typeclass Slf a where { slf: a -> Int; };\ntype LI = [Int];\n\
          instance Slf LI where { slf xs = length xs; };\nmain = slf [1, 2]",
     )
     .expect("a saturated synonym head must dispatch");
@@ -484,7 +487,7 @@ fn a_synonym_may_name_a_user_higher_kinded_type() {
     assert!(out.contains("Int(3)"), "got {out}");
 
     // The saturated spelling is unaffected and still resolves to the same type.
-    let out = compile("type LI = List Int;\nf :: LI -> Int;\nf xs = length xs;\nmain = f [1, 2];")
+    let out = compile("type LI = [Int];\nf :: LI -> Int;\nf xs = length xs;\nmain = f [1, 2];")
         .expect("a saturated synonym still works");
     assert!(out.contains("Int(2)"), "got {out}");
 }
@@ -749,7 +752,7 @@ fn a_synonym_target_is_still_a_type_position() {
     assert!(err.contains("too many arguments"), "got {err}");
     // Over-applying a synonym is the same error: `type L = List` is `* -> *`,
     // so `L Int Int` supplies one argument too many.
-    let err = compile_err("type L = List; f :: L Int Int -> Int; f x = 1; main = 1.0;");
+    let err = compile_err("type L = []; f :: L Int Int -> Int; f x = 1; main = 1.0;");
     assert!(err.contains("too many arguments"), "got {err}");
 }
 
@@ -757,13 +760,16 @@ fn a_synonym_target_is_still_a_type_position() {
 fn a_synonym_chain_through_an_alias_resolves() {
     // A chain of synonyms resolves to the final applied target: `type IntList
     // = List Int; type L = IntList` is `List Int`.
-    let env = env_of("type IntList = List Int; type L = IntList;");
+    let env = env_of("type IntList = [Int]; type L = IntList;");
     assert_eq!(
         env.vty_of_name("L"),
-        Some(ValueTy::Con(env.intern("List"), vec![ValueTy::Int]))
+        Some(ValueTy::Con(
+            env.intern(rill_lang::types::ty::LIST_TY),
+            vec![ValueTy::Int]
+        ))
     );
     let out = compile(
-        "type IntList = List Int; type L = IntList; f :: L -> Int; f xs = length xs; main = f [7]",
+        "type IntList = [Int]; type L = IntList; f :: L -> Int; f xs = length xs; main = f [7]",
     )
     .expect("a synonym chain ending in an application must resolve");
     assert!(out.contains("Int(1)"), "got {out}");

@@ -1,8 +1,8 @@
 //! `List` is an ordinary `data` declaration in Haskell 2010:
 //!
-//!     data List a = [] | a : [a]        infixr 5 :
+//!     data [] a = [] | a : [] a        infixr 5 :
 //!
-//! Measured on GHC 9.10.3 (`:i []`): `data List a = [] | a : [a]`, defined in
+//! Measured on GHC 9.10.3 (`:i []`): `data [] a = [] | a : [] a`, defined in
 //! `ghc-prim:GHC.Types`. So `:` and `[]` are CONSTRUCTORS, not syntax sugar —
 //! proven by the Core of three programs:
 //!
@@ -51,7 +51,7 @@ fn err(src: &str) -> String {
 #[test]
 fn the_list_type_declares_its_two_constructors() {
     let env = rill_lang::types::ty::TypeEnv::with_builtins_mode(rill_lang::mode::Mode::Complete);
-    // `List` is declared by the compiler's vocabulary, so the question needs a
+    // `[]` is declared by the compiler's vocabulary, so the question needs a
     // module that IMPORTS it. `with_builtins` stops at the prelude chain — the
     // program module (`Main`) exists only once a program is compiled — so the
     // widest scope it builds is `lazy-prelude`, which reaches `Compiler`.
@@ -60,18 +60,18 @@ fn the_list_type_declares_its_two_constructors() {
         .or_else(|| env.module_named("prelude"))
         .expect("the compiler registry has a top prelude module");
     assert!(
-        env.is_declared_data("List", main),
-        "`List` must be a declared data type (GHC: `data List a = [] | a : [a]`)"
+        env.is_declared_data(rill_lang::types::ty::LIST_TY, main),
+        "`List` must be a declared data type (GHC: `data [a] = [] | a : [a]`)"
     );
     assert_eq!(
         env.type_of_ctor("[]", main),
-        Some("List".to_string()),
-        "`[]` is `List`'s nullary constructor"
+        Some(rill_lang::types::ty::LIST_TY.to_string()),
+        "`[]` is the list's nullary constructor"
     );
     assert_eq!(
         env.type_of_ctor(":", main),
-        Some("List".to_string()),
-        "`:` is `List`'s binary constructor"
+        Some(rill_lang::types::ty::LIST_TY.to_string()),
+        "`:` is the list's binary constructor"
     );
 }
 
@@ -91,7 +91,7 @@ fn the_empty_list_is_a_value() {
 fn the_colon_constructor_is_a_first_class_function() {
     // GHC: `f = (:)` is `\ds ds -> : ds ds` — the constructor is an ordinary
     // curried function, so it can be bound, passed and partially applied.
-    assert!(err("f :: Double -> List Double -> List Double;\nf = (:);\nmain = 1.0;").is_empty());
+    assert!(err("f :: Double -> [Double] -> [Double];\nf = (:);\nmain = 1.0;").is_empty());
     assert!(err("z = (:) 1.0 [];\nmain = 1.0;").is_empty());
 }
 
@@ -104,13 +104,13 @@ fn a_colon_pattern_matches_like_any_other_constructor() {
     // at `Bool`, and a user sum all reject), where GHC only warns. That is a
     // separate, deliberate rill rule — so this test states the FULL function.
     assert!(
-        err("f :: List Double -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = 1.0;").is_empty(),
+        err("f :: [Double] -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = 1.0;").is_empty(),
         "`(x : xs)` must be a constructor pattern"
     );
     // Each arm on its own is a constructor pattern too, but the GROUP is then
     // partial, which rill reports (as it does for every other sum).
     assert!(
-        err("f :: List Double -> Double;\nf [] = 0.0;\nmain = 1.0;").contains("non-exhaustive"),
+        err("f :: [Double] -> Double;\nf [] = 0.0;\nmain = 1.0;").contains("non-exhaustive"),
         "a lone `[]` arm is partial, exactly like a lone `Just` arm"
     );
 }
@@ -118,12 +118,12 @@ fn a_colon_pattern_matches_like_any_other_constructor() {
 #[test]
 fn a_colon_pattern_binds_and_returns_the_head() {
     assert_eq!(
-        run("f :: List Double -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = do { write (Just (show (f [4.0, 5.0]))) stdout; return () };"),
+        run("f :: [Double] -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = do { write (Just (show (f [4.0, 5.0]))) stdout; return () };"),
         "4.0"
     );
     // and the tail is reachable: length of the tail
     assert_eq!(
-        run("f :: List Double -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = do { write (Just (show (f []))) stdout; return () };"),
+        run("f :: [Double] -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = do { write (Just (show (f []))) stdout; return () };"),
         "0.0"
     );
 }
@@ -140,16 +140,16 @@ fn a_recursive_case_over_a_list_constructor_compiles() {
     //
     // GHC 9.10.3 accepts all of these; so must rill.
     assert!(
-        err("len :: List Double -> Int;\nlen xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\nmain = 1.0;").is_empty(),
+        err("len :: [Double] -> Int;\nlen xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\nmain = 1.0;").is_empty(),
         "a recursive `case` over a list must compile"
     );
     // The same recursion through `if` (already worked) and a plain one.
     assert!(
-        err("len :: List Double -> Int;\nlen xs = if length xs == 0 then 0 else 1 + len (tail xs);\nmain = 1.0;").is_empty(),
+        err("len :: [Double] -> Int;\nlen xs = if length xs == 0 then 0 else 1 + len (tail xs);\nmain = 1.0;").is_empty(),
         "the `if` spelling must keep compiling"
     );
     assert!(
-        err("f :: List Double -> Int;\nf xs = 1 + f xs;\nmain = 1.0;").is_empty(),
+        err("f :: [Double] -> Int;\nf xs = 1 + f xs;\nmain = 1.0;").is_empty(),
         "a plain recursive definition must keep compiling"
     );
 }
@@ -157,13 +157,13 @@ fn a_recursive_case_over_a_list_constructor_compiles() {
 #[test]
 fn a_recursive_case_over_a_list_runs() {
     assert_eq!(
-        run("len :: List Double -> Int;\n\
+        run("len :: [Double] -> Int;\n\
              len xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\n\
              main = do { write (Just (show (len [1.0, 2.0, 3.0]))) stdout; return () };"),
         "3"
     );
     assert_eq!(
-        run("len :: List Double -> Int;\n\
+        run("len :: [Double] -> Int;\n\
              len xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\n\
              main = do { write (Just (show (len []))) stdout; return () };"),
         "0"
@@ -189,7 +189,7 @@ fn a_recursive_case_over_a_user_constructor_also_compiles() {
 fn a_recursive_definition_that_folds_a_list_runs() {
     // A recursive `case` that CONSUMES the element, not just counts it.
     assert_eq!(
-        run("sum :: List Double -> Double;\n\
+        run("sum :: [Double] -> Double;\n\
              sum xs = case xs of { [] -> 0.0; (y : ys) -> y + sum ys };\n\
              main = do { write (Just (show (sum [1.0, 2.0, 3.0, 4.0]))) stdout; return () };"),
         "10.0"

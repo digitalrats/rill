@@ -381,16 +381,28 @@ mod tests {
     #[test]
     fn unifies_con_with_matching_ctor() {
         let mut s = Subst::default();
-        let a = ValueTy::Con(env().intern("List"), vec![ValueTy::Double]);
-        let b = ValueTy::Con(env().intern("List"), vec![ValueTy::Double]);
+        let a = ValueTy::Con(
+            env().intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::Double],
+        );
+        let b = ValueTy::Con(
+            env().intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::Double],
+        );
         unify_value(&env(), &a, &b, &mut s, sp()).unwrap();
     }
 
     #[test]
     fn unifies_con_with_type_var_binding() {
         let mut s = Subst::default();
-        let a = ValueTy::Con(env().intern("List"), vec![ValueTy::Var(1)]);
-        let b = ValueTy::Con(env().intern("List"), vec![ValueTy::Double]);
+        let a = ValueTy::Con(
+            env().intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::Var(1)],
+        );
+        let b = ValueTy::Con(
+            env().intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::Double],
+        );
         unify_value(&env(), &a, &b, &mut s, sp()).unwrap();
         assert_eq!(s.resolve_value(&ValueTy::Var(1)), ValueTy::Double);
     }
@@ -399,24 +411,33 @@ mod tests {
     fn unifies_tyconvar_with_ctor_head() {
         let mut s = Subst::default();
         let pat = ValueTy::TyConVar(10);
-        let ctor = ValueTy::Con(env().intern("List"), vec![ValueTy::Double]);
+        let ctor = ValueTy::Con(
+            env().intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::Double],
+        );
         unify_value(&env(), &pat, &ctor, &mut s, sp()).unwrap();
         assert_eq!(
             s.resolve_value(&ValueTy::TyConVar(10)),
-            ValueTy::Con(env().intern("List"), vec![ValueTy::Double])
+            ValueTy::Con(
+                env().intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::Double]
+            )
         );
     }
 
     #[test]
     fn recursive_kind_is_rejected_by_occurs_check() {
-        // TyConVar(5) unified with Con("List", [TyConVar(5)]) is a recursive
+        // TyConVar(5) unified with Con(crate::types::ty::LIST_TY, [TyConVar(5)]) is a recursive
         // kind: `f = List f`. The occurs-check must catch the TyConVar nested
         // inside the Con argument list.
         let mut s = Subst::default();
         assert!(unify_value(
             &env(),
             &ValueTy::TyConVar(5),
-            &ValueTy::Con(env().intern("List"), vec![ValueTy::TyConVar(5)]),
+            &ValueTy::Con(
+                env().intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::TyConVar(5)]
+            ),
             &mut s,
             sp(),
         )
@@ -466,14 +487,14 @@ mod tests {
         unify_value(
             &env(),
             &ValueTy::TyConVar(6),
-            &ValueTy::Con(env().intern("List"), vec![ValueTy::Int]),
+            &ValueTy::Con(env().intern(crate::types::ty::LIST_TY), vec![ValueTy::Int]),
             &mut s,
             sp(),
         )
         .unwrap();
         assert_eq!(
             s.resolve_value(&ValueTy::Var(4)),
-            ValueTy::Con(env().intern("List"), vec![ValueTy::Int])
+            ValueTy::Con(env().intern(crate::types::ty::LIST_TY), vec![ValueTy::Int])
         );
     }
 
@@ -496,7 +517,10 @@ mod tests {
     #[test]
     fn con_ctor_head_mismatch_errors() {
         let mut s = Subst::default();
-        let a = ValueTy::Con(env().intern("List"), vec![ValueTy::Double]);
+        let a = ValueTy::Con(
+            env().intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::Double],
+        );
         let b = ValueTy::Con(env().intern("Map"), vec![ValueTy::Double]);
         assert!(unify_value(&env(), &a, &b, &mut s, sp()).is_err());
     }

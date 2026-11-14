@@ -236,7 +236,7 @@ fn dict_has_no_data_interpretation() {
         ValueTy::Unit,
         ValueTy::Con(env.intern("Tuple2"), vec![]),
         ValueTy::Con(env.intern("Wrap"), vec![]),
-        ValueTy::Con(env.intern("List"), vec![]),
+        ValueTy::Con(env.intern(rill_lang::types::ty::LIST_TY), vec![]),
         ValueTy::thunk(ValueTy::Double, ValueTy::Int),
         ValueTy::Var(0),
         ValueTy::TyConVar(0),

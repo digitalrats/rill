@@ -604,7 +604,7 @@ fn builtin_catalog_registers_record_data_types() {
             assert!(matches!(
                 &ctor.fields[0].ty,
                 rill_lang::types::ty::ValueTy::Con(head, args)
-                    if head.is(&env, "List") && args.len() == 1
+                    if head.is(&env, rill_lang::types::ty::LIST_TY) && args.len() == 1
             ));
         }
         other => panic!("EqConfig must be a record, got {other:?}"),

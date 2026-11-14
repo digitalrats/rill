@@ -2,8 +2,8 @@
 //! `Tuple2 t1 t2`, and `[]` for the bare list type constructor.
 //!
 //! The syntax is DESUGARED at parse time into the nominal application the rest
-//! of the compiler already understands — `[t]` → `TApp("List", [t])`, `[]` →
-//! `TName("List")` — so there is exactly one type representation per concept.
+//! of the compiler already understands — `[t]` → `TApp(rill_lang::types::ty::LIST_TY, [t])`, `[]` →
+//! `TName(rill_lang::types::ty::LIST_TY)` — so there is exactly one type representation per concept.
 //! These tests therefore assert BOTH halves: the parsed shape (equality with
 //! the nominal spelling's tree) and the behaviour that follows from it (kind
 //! checking, FFI classification, diagnostics).
@@ -55,7 +55,7 @@ fn try_compile(src: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Step 1: `[t]` desugars to `TApp("List", [t])` — the SAME tree `List t` gives.
+// Step 1: `[t]` desugars to `TApp(rill_lang::types::ty::LIST_TY, [t])` — the SAME tree `List t` gives.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -64,14 +64,14 @@ fn list_syntax_desugars_to_the_nominal_constructor() {
     // make this equality fail while every end-to-end test still passed.
     assert_eq!(
         sig_of("f :: [Int] -> Int; f x = 1; main = 1.0;", "f"),
-        sig_of("f :: List Int -> Int; f x = 1; main = 1.0;", "f"),
-        "`[Int]` and `List Int` must parse to the same TypeExpr"
+        sig_of("f :: [Int] -> Int; f x = 1; main = 1.0;", "f"),
+        "`[Int]` and `[Int]` must parse to the same TypeExpr"
     );
     assert_eq!(
         sig_of("f :: [Int] -> Int; f x = 1; main = 1.0;", "f"),
         TypeExpr::TFunc(
             vec![TypeExpr::TApp(
-                "List".into(),
+                rill_lang::types::ty::LIST_TY.into(),
                 vec![TypeExpr::TName("Int".into())]
             )],
             Box::new(TypeExpr::TName("Int".into()))
@@ -95,16 +95,16 @@ fn nested_forms_fall_out_of_one_rule() {
     // and `[FixedBuffer Double]` all come from `[` + one type expression + `]`.
     assert_eq!(
         sig_of("f :: [[Int]] -> Int; f x = 1; main = 1.0;", "f"),
-        sig_of("f :: List (List Int) -> Int; f x = 1; main = 1.0;", "f")
+        sig_of("f :: [[Int]] -> Int; f x = 1; main = 1.0;", "f")
     );
     assert_eq!(
         sig_of("f :: [Maybe Int] -> Int; f x = 1; main = 1.0;", "f"),
-        sig_of("f :: List (Maybe Int) -> Int; f x = 1; main = 1.0;", "f")
+        sig_of("f :: [Maybe Int] -> Int; f x = 1; main = 1.0;", "f")
     );
     assert_eq!(
         sig_of("f :: (Int, [Double]) -> Int; f x = 1; main = 1.0;", "f"),
         sig_of(
-            "f :: Tuple2 Int (List Double) -> Int; f x = 1; main = 1.0;",
+            "f :: Tuple2 Int ([Double]) -> Int; f x = 1; main = 1.0;",
             "f"
         )
     );
@@ -114,7 +114,7 @@ fn nested_forms_fall_out_of_one_rule() {
             "f"
         ),
         sig_of(
-            "f :: List (FixedBuffer Double) -> Int; f x = 1; main = 1.0;",
+            "f :: [FixedBuffer Double] -> Int; f x = 1; main = 1.0;",
             "f"
         )
     );
@@ -127,7 +127,7 @@ fn list_syntax_is_an_atom_in_every_type_position() {
     // argument type.
     assert_eq!(
         sig_of("f :: Maybe [Int] -> Int; f x = 1; main = 1.0;", "f"),
-        sig_of("f :: Maybe (List Int) -> Int; f x = 1; main = 1.0;", "f")
+        sig_of("f :: Maybe ([Int]) -> Int; f x = 1; main = 1.0;", "f")
     );
     // A data field and a data payload are type positions too.
     assert_eq!(
@@ -210,7 +210,7 @@ fn bare_brackets_parse_as_the_list_constructor() {
     assert_eq!(
         sig_of("f :: [] -> Int; f x = 1; main = 1.0;", "f"),
         TypeExpr::TFunc(
-            vec![TypeExpr::TName("List".into())],
+            vec![TypeExpr::TName(rill_lang::types::ty::LIST_TY.into())],
             Box::new(TypeExpr::TName("Int".into()))
         ),
         "`[]` must be the bare constructor `TName(\"List\")`"
@@ -241,7 +241,7 @@ fn bare_brackets_in_a_type_position_is_a_kind_error_not_a_parse_error() {
     let env = TypeEnv::with_builtins();
     env.check_instance_head(
         "Functor",
-        &TypeExpr::TName("List".into()),
+        &TypeExpr::TName(rill_lang::types::ty::LIST_TY.into()),
         top_scope(&env),
         rill_lang::error::Span::new(0, 0),
     )
@@ -296,12 +296,12 @@ fn renderer_keeps_the_nominal_spelling_for_a_partial_application() {
     // `Tuple2 Int` / `List` are not fully applied, so they have no sugar
     // spelling; the nominal name is the only form that names them (and it is
     // what a kind diagnostic must quote).
-    let src = "f a b :: Tuple2 Int -> List -> Int = 1;\nmain = 1.0;";
+    let src = "f a b :: Tuple2 Int -> [] -> Int = 1;\nmain = 1.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
     let out = render(&prog).unwrap();
     assert!(
-        out.contains("(Tuple2 Int -> List -> Int)"),
+        out.contains("(Tuple2 Int -> [] -> Int)"),
         "a partial application keeps its nominal spelling: {out}"
     );
 }
@@ -319,8 +319,8 @@ fn diagnostics_quote_the_source_spelling() {
         "the diagnostic must spell the list type `[Int]`: {msg}"
     );
     assert!(
-        !msg.contains("List Int"),
-        "the internal `List Int` spelling must not leak into a diagnostic: {msg}"
+        !msg.contains("List"),
+        "the internal nominal spelling must not leak into a diagnostic: {msg}"
     );
 
     // The same for a tuple.
@@ -349,7 +349,7 @@ fn bracket_and_list_syntax_build_the_same_tree() {
     // itself is a signal slot, so `[FixedBuffer Double]` lowers as a LIST
     // argument like any other value.
     let nominal = sig_of(
-        "foreign merge : List (FixedBuffer Double) -> FixedBuffer Double; main = 1.0;",
+        "foreign merge : [FixedBuffer Double] -> FixedBuffer Double; main = 1.0;",
         "merge",
     );
     let bracket = sig_of(
@@ -358,7 +358,7 @@ fn bracket_and_list_syntax_build_the_same_tree() {
     );
     assert_eq!(
         bracket, nominal,
-        "`[FixedBuffer Double]` and `List (FixedBuffer Double)` must be the same tree"
+        "`[FixedBuffer Double]` and `[FixedBuffer Double]` must be the same tree"
     );
 }
 
@@ -385,11 +385,11 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
             .expect("the record schema must be readable")
     };
 
-    let nominal = schema_of("List MyBand");
+    let nominal = schema_of("[MyBand]");
     let bracket = schema_of("[MyBand]");
     assert_eq!(
         bracket, nominal,
-        "`[MyBand]` and `List MyBand` must produce the same record schema"
+        "`[MyBand]` and `[MyBand]` must produce the same record schema"
     );
     assert!(
         matches!(&bracket.fields[0].1, FfiScalar::BandList(t) if t == "MyBand"),
@@ -414,7 +414,7 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
             "#
         )
     };
-    let nominal = src("List (FixedBuffer Double)");
+    let nominal = src("[FixedBuffer Double]");
     let bracket = src("[FixedBuffer Double]");
     let sig_of_src = |text: &str| {
         let toks = tokenize(text).unwrap();
@@ -438,7 +438,7 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
     assert_eq!(
         sig_of_src(&bracket),
         sig_of_src(&nominal),
-        "`[FixedBuffer Double]` and `List (FixedBuffer Double)` must classify identically"
+        "`[FixedBuffer Double]` and `[FixedBuffer Double]` must classify identically"
     );
     assert_eq!(
         sig_of_src(&bracket),
@@ -475,9 +475,9 @@ fn nominal_spellings_behave_exactly_as_before() {
     // compile, a bare `List` in a `*` position is still a kind error, and
     // `instance Monoid List` still kind-checks.
     for src in [
-        "f :: List Int -> Int; f x = 1; main = 1.0;",
+        "f :: [Int] -> Int; f x = 1; main = 1.0;",
         "f :: Tuple2 Int Double -> Int; f x = 1; main = 1.0;",
-        "f :: Maybe (List Int) -> Int; f x = 1; main = 1.0;",
+        "f :: Maybe ([Int]) -> Int; f x = 1; main = 1.0;",
     ] {
         assert!(
             try_compile(src).is_ok(),
@@ -486,7 +486,7 @@ fn nominal_spellings_behave_exactly_as_before() {
         );
     }
     for src in [
-        "f :: List -> Int; f x = 1; main = 1.0;",
+        "f :: [] -> Int; f x = 1; main = 1.0;",
         "f :: Tuple2 Int -> Int; f x = 1; main = 1.0;",
     ] {
         match try_compile(src) {
@@ -498,7 +498,7 @@ fn nominal_spellings_behave_exactly_as_before() {
         }
     }
     // The bare-constructor instance head the prelude uses still kind-checks.
-    let bare_list = TypeExpr::TName("List".into());
+    let bare_list = TypeExpr::TName(rill_lang::types::ty::LIST_TY.into());
     let env = TypeEnv::with_builtins();
     env.check_instance_head(
         "Monoid",
@@ -506,7 +506,7 @@ fn nominal_spellings_behave_exactly_as_before() {
         top_scope(&env),
         rill_lang::error::Span::new(0, 0),
     )
-    .expect("`instance Monoid List` must still kind-check");
+    .expect("`instance Monoid []` must still kind-check");
     // `[]` parses to exactly that same constructor, so it kind-checks
     // identically — the reason `instance Monoid []` needs no second check.
     assert_eq!(

@@ -1271,7 +1271,7 @@ mod type_expr_tests {
         let t = TypeExpr::TFunc(
             vec![TypeExpr::TName("a".into())],
             Box::new(TypeExpr::TApp(
-                "List".into(),
+                crate::types::ty::LIST_TY.into(),
                 vec![TypeExpr::TName("a".into())],
             )),
         );
@@ -1288,7 +1288,10 @@ mod type_expr_tests {
                     "Tuple2".into(),
                     vec![TypeExpr::TName("i".into()), TypeExpr::TName("i".into())],
                 ),
-                TypeExpr::TApp("List".into(), vec![TypeExpr::TName("e".into())]),
+                TypeExpr::TApp(
+                    crate::types::ty::LIST_TY.into(),
+                    vec![TypeExpr::TName("e".into())],
+                ),
             ],
             Box::new(TypeExpr::TApp(
                 "Array".into(),

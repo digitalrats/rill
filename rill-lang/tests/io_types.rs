@@ -59,7 +59,11 @@ fn to_list_types_as_io_list() {
     match &t.vty {
         ValueTy::Con(name, args) if name.is(&env, "IO") && args.len() == 1 => match &args[0] {
             ValueTy::Con(list, elems) => {
-                assert_eq!(*list, env.intern("List"), "the result is an `IO (List …)`");
+                assert_eq!(
+                    *list,
+                    env.intern(rill_lang::types::ty::LIST_TY),
+                    "the result is an `IO (List …)`"
+                );
                 assert_eq!(elems.len(), 1, "a `List` has exactly one element type");
             }
             other => panic!("expected `IO (List a)`, got {other:?}"),

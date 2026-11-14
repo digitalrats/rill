@@ -3843,6 +3843,36 @@ impl TypeEnv {
                     // CONSTRUCTOR's arity at the instance's kind: a bare name
                     // whose arity is 0 (`instance Monoid Double`) quantifies
                     // over nothing.
+                    // A SYNONYM in the head names its target, so the instance
+                    // is keyed by what it EXPANDS to: `type B = []; instance
+                    // Slf B` is `instance Slf []` (GHC's canonical use of the
+                    // feature, and the rule `type L = List` relied on before
+                    // the list's own name became `[]`). The parser cannot do
+                    // this — it has no synonym table yet — so the expansion
+                    // happens here, where every alias is registered.
+                    let (head, ty) = match &head {
+                        crate::ast::TypeExpr::TName(n) if self.is_alias(n) => {
+                            let expanded = self.alias_final_expr(n).cloned();
+                            match expanded {
+                                Some(te) => {
+                                    let key = crate::render::render_type_key(&te);
+                                    (te, key)
+                                }
+                                None => (head.clone(), ty.clone()),
+                            }
+                        }
+                        crate::ast::TypeExpr::TApp(h, args) if self.is_alias(h) => {
+                            let (nh, nargs) = self.expand_alias_head(h, args.clone());
+                            let te = if nargs.is_empty() {
+                                crate::ast::TypeExpr::TName(nh.clone())
+                            } else {
+                                crate::ast::TypeExpr::TApp(nh.clone(), nargs.clone())
+                            };
+                            let key = crate::render::render_type_key(&te);
+                            (te, key)
+                        }
+                        _ => (head.clone(), ty.clone()),
+                    };
                     let head_quantified = matches!(&head, crate::ast::TypeExpr::TName(n)
                         if self.type_ctor_arity(n).is_some_and(|k| k > 0));
                     // Recorded on the module that DECLARED it (provenance: a
@@ -8083,7 +8113,7 @@ mod builtin_array_sig_tests {
             matches!(
                 &args[1],
                 crate::ast::TypeExpr::TApp(n, inner)
-                    if n.as_str() == "List" && inner.len() == 1
+                    if n.as_str() == crate::types::ty::LIST_TY && inner.len() == 1
                         && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
                             if p == "Tuple2" && el.len() == 2)
             ),
@@ -8108,7 +8138,7 @@ mod builtin_array_sig_tests {
                 matches!(
                     &args[assoc_idx],
                     crate::ast::TypeExpr::TApp(n, inner)
-                        if n.as_str() == "List" && inner.len() == 1
+                        if n.as_str() == crate::types::ty::LIST_TY && inner.len() == 1
                             && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
                                 if p == "Tuple2" && el.len() == 2
                                     && !matches!(&el[0], crate::ast::TypeExpr::TName(t)
@@ -8128,7 +8158,7 @@ mod hkt_value_ty_tests {
     #[test]
     fn app_constructs() {
         let env = TypeEnv::with_builtins();
-        let t = ValueTy::Con(env.intern("List"), vec![ValueTy::Double]);
+        let t = ValueTy::Con(env.intern(crate::types::ty::LIST_TY), vec![ValueTy::Double]);
         assert!(matches!(t, ValueTy::Con(..)));
     }
 
@@ -8248,10 +8278,10 @@ mod hkt_value_ty_tests {
     fn match_ctor_pattern_rejects_extra_pattern_args() {
         let env = TypeEnv::with_builtins();
         let mut subst = Subst::default();
-        // Pattern `f a b` (two type args) against `App("List", [Double])`
+        // Pattern `f a b` (two type args) against `App(crate::types::ty::LIST_TY, [Double])`
         // (one slot): the extra `b` slot must reject the match.
         let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0), ValueTy::Var(1)]);
-        let concrete = ValueTy::Con(env.intern("List"), vec![ValueTy::Double]);
+        let concrete = ValueTy::Con(env.intern(crate::types::ty::LIST_TY), vec![ValueTy::Double]);
         assert_eq!(
             env.match_ctor_pattern("f", &pat, &concrete, &mut subst),
             None
@@ -8264,10 +8294,10 @@ mod hkt_value_ty_tests {
         let mut subst = Subst::default();
         // `f a` (one arg) against a List (one slot) matches.
         let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0)]);
-        let concrete = ValueTy::Con(env.intern("List"), vec![ValueTy::Double]);
+        let concrete = ValueTy::Con(env.intern(crate::types::ty::LIST_TY), vec![ValueTy::Double]);
         assert_eq!(
             env.match_ctor_pattern("f", &pat, &concrete, &mut subst),
-            Some("List".to_string())
+            Some(crate::types::ty::LIST_TY.to_string())
         );
         // `f a b` (two args) against a Pair (two slots) matches.
         let pat2 = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(1), ValueTy::Var(2)]);
@@ -8315,7 +8345,7 @@ mod ctor_table_tests {
         // The builtin container table itself, and — through it —
         // `type_ctor_arity`, the ONE arity answer every caller reads.
         let env = TypeEnv::with_builtins();
-        assert_eq!(env.type_ctor_arity("List"), Some(1)); // elem
+        assert_eq!(env.type_ctor_arity(crate::types::ty::LIST_TY), Some(1)); // elem
         assert_eq!(env.type_ctor_arity("Maybe"), Some(1));
         assert_eq!(env.type_ctor_arity("Set"), Some(1));
         assert_eq!(env.type_ctor_arity("Map"), Some(2));
@@ -8351,7 +8381,8 @@ mod ctor_table_tests {
         );
         // `List a` — total 1, one bound ⇒ fully applied (`*`).
         assert_eq!(
-            env.kind_of("List").and_then(|k| k.applied_to(1)),
+            env.kind_of(crate::types::ty::LIST_TY)
+                .and_then(|k| k.applied_to(1)),
             Some(Kind::TYPE)
         );
         // Unknown constructor: no kind at all.
@@ -8427,7 +8458,7 @@ mod eq_ord_tests {
         // `Point` is `EqOrdTest`'s declaration, so its instance is read from
         // there — that is what ownership means.
         assert!(env.instance_of("Ord", "Point", test_mod).is_some());
-        assert!(ord("List"));
+        assert!(ord(crate::types::ty::LIST_TY));
         assert!(!ord("Thunk"), "Thunk has no derived Ord");
     }
 

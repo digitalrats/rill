@@ -77,7 +77,7 @@ fn partially_applied_pair_in_a_signature_is_a_kind_error() {
 fn bare_list_in_a_signature_is_a_kind_error() {
     // GHC: `Expecting one more argument to '[]'; … has kind '* -> *'`.
     assert_kind_error(
-        "f :: List -> Int; f x = 1; main = 1.0;",
+        "f :: [] -> Int; f x = 1; main = 1.0;",
         "* -> *",
         "1 more argument",
     );
@@ -117,7 +117,7 @@ fn a_bare_binary_constructor_reports_two_missing_arguments() {
 fn a_data_field_type_is_kind_checked() {
     // A field type is a type position, not only a signature.
     assert_kind_error(
-        "data H = H { h: List }; main = 1.0;",
+        "data H = H { h: [] }; main = 1.0;",
         "* -> *",
         "1 more argument",
     );
@@ -126,14 +126,14 @@ fn a_data_field_type_is_kind_checked() {
 #[test]
 fn a_constructor_payload_type_is_kind_checked() {
     // A sum constructor's payload is a type position too.
-    assert_kind_error("data S = Mk List; main = 1.0;", "* -> *", "1 more argument");
+    assert_kind_error("data S = Mk []; main = 1.0;", "* -> *", "1 more argument");
 }
 
 #[test]
 fn a_class_method_argument_is_kind_checked() {
     // A class method's signature is a type position.
     assert_kind_error(
-        "typeclass C a where { c: List -> a; } main = 1.0;",
+        "typeclass C a where { c: [] -> a; } main = 1.0;",
         "* -> *",
         "1 more argument",
     );
@@ -142,11 +142,7 @@ fn a_class_method_argument_is_kind_checked() {
 #[test]
 fn an_expression_annotation_is_kind_checked() {
     // `(e :: T)` is a type position (Haskell 2010 §3.12).
-    assert_kind_error(
-        "x = (1.0 :: List); main = 1.0;",
-        "* -> *",
-        "1 more argument",
-    );
+    assert_kind_error("x = (1.0 :: []); main = 1.0;", "* -> *", "1 more argument");
 }
 
 #[test]
@@ -168,7 +164,7 @@ fn well_kinded_types_still_compile() {
     // exactly what the registry's arities accept.
     for src in [
         "f :: Tuple2 Int Double -> Int; f x = 1; main = 1.0;",
-        "f :: List Double -> Int; f x = 1; main = 1.0;",
+        "f :: [] Double -> Int; f x = 1; main = 1.0;",
         "f :: Maybe Double -> Int; f x = 1; main = 1.0;",
         "f :: FixedBuffer Double -> Int; f x = 1; main = 1.0;",
         // A type VARIABLE is never a kind error: its binder supplies the kind.
@@ -195,7 +191,10 @@ fn kind_of_is_a_projection_of_the_registry_arity() {
     assert_eq!(env.kind_of("Double"), Some(Kind::TYPE));
     assert_eq!(env.kind_of("()"), Some(Kind::TYPE));
     // Builtin containers, derived from `ctor_kinds`.
-    assert_eq!(env.kind_of("List"), Some(Kind::of_arity(1)));
+    assert_eq!(
+        env.kind_of(rill_lang::types::ty::LIST_TY),
+        Some(Kind::of_arity(1))
+    );
     assert_eq!(env.kind_of("Maybe"), Some(Kind::of_arity(1)));
     assert_eq!(env.kind_of("FixedBuffer"), Some(Kind::of_arity(1)));
     assert_eq!(env.kind_of("Tuple2"), Some(Kind::of_arity(2)));
@@ -375,13 +374,13 @@ fn the_prelude_loads_with_every_head_kind_checked() {
     let env = TypeEnv::with_builtins();
     // The prelude declares these heads; every one must kind-check.
     for (class, ty) in [
-        ("Functor", "List"),
+        ("Functor", rill_lang::types::ty::LIST_TY),
         ("Functor", "Maybe"),
-        ("Monad", "List"),
+        ("Monad", rill_lang::types::ty::LIST_TY),
         ("Monad", "Maybe"),
         ("Monad", "IO"),
         ("Monad", "ST"),
-        ("Monoid", "List"),
+        ("Monoid", rill_lang::types::ty::LIST_TY),
         ("Monoid", "Double"),
         ("Monoid", "String"),
         ("Num", "Int"),
@@ -427,7 +426,10 @@ fn a_variable_headed_instance_kind_checks() {
         .expect("the registry has a top prelude module");
     // `instance Monoid [a]`: the class variable `m` is a TYPE (Monoid's arity
     // is 0), and the head is `List a`, a type applied to a variable.
-    let head = TypeExpr::TApp("List".into(), vec![TypeExpr::TName("a".into())]);
+    let head = TypeExpr::TApp(
+        rill_lang::types::ty::LIST_TY.into(),
+        vec![TypeExpr::TName("a".into())],
+    );
     env.check_instance_head("Monoid", &head, from, rill_lang::error::Span::new(0, 0))
         .expect("`instance Monoid [a]` must kind-check: the head is `*`");
 
@@ -435,11 +437,11 @@ fn a_variable_headed_instance_kind_checks() {
     // (`instance Monoid List`) is the same head, saturated.
     env.check_instance_head(
         "Monoid",
-        &TypeExpr::TName("List".into()),
+        &TypeExpr::TName(rill_lang::types::ty::LIST_TY.into()),
         from,
         rill_lang::error::Span::new(0, 0),
     )
-    .expect("`instance Monoid List` must kind-check as `Monoid [a]`");
+    .expect("`instance Monoid []` must kind-check as `Monoid [a]`");
 
     // A head whose argument is a variable is NOT an over-application: `Tuple2 a
     // b` is `*`, so a type-variable class accepts it (`instance C (Tuple2 a b)`).

@@ -88,7 +88,7 @@ fn the_prelude_tower_is_explicit_not_derived() {
         ks.sort();
         assert_eq!(
             ks,
-            vec!["IO", "List", "Maybe", "ST", "STM"],
+            vec!["IO", rill_lang::types::ty::LIST_TY, "Maybe", "ST", "STM"],
             "`{c}` must have exactly the declared instances"
         );
     }

@@ -105,7 +105,7 @@ fn existing_monad_superclass_derivation_still_works() {
     // `instance Monad T` yields `Applicative T` and `Functor T`.
     let env = env();
     let from = top_scope(&env);
-    for ty in ["Maybe", "List", "IO"] {
+    for ty in ["Maybe", rill_lang::types::ty::LIST_TY, "IO"] {
         assert!(
             env.instance_of("Applicative", ty, from).is_some(),
             "Applicative {ty} must be derived from Monad {ty}"
