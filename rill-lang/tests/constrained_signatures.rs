@@ -49,7 +49,17 @@ main = 1.0;"#;
 fn constrained_signature_does_not_break_typechecking() {
     // The constraint is recorded but not enforced yet; the body is an ordinary
     // unconstrained function and must compile and run.
-    let src = "f x :: Ix i => Double -> Double = x; main = f 1.0;";
+    //
+    // The context variable is IN the type (`i` in `Double -> i`), which is the
+    // only legal shape: GHC 9.10.3 rejects `f :: Ix i => Double -> Double` with
+    // `The type variable 'i0' is ambiguous`, and rill now rejects it too.
+    // `Num` is the class the body actually needs — the literal `1` is
+    // `fromInteger 1` at `i`, so a context that does not supply `Num` must
+    // fail (and does).
+    // `i` is pinned to `Double` by the literal's own annotation, so the run
+    // still yields the `Double(1.0)` this test is about. GHC 9.10.3 accepts the
+    // same program (`f 1.0 :: Double` is its answer).
+    let src = "f x :: Num i => Double -> i = 1; main = f 1.0 + (0.0 :: Double);";
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -80,7 +90,7 @@ fn class_name_is_not_hardcoded() {
 fn constrained_signature_survives_typing() {
     // Pins the T5 contract: typing must NOT strip the context from
     // `Decl::Eval.sig` — constrained-def dispatch reads it from there.
-    let src = "module Test where\nf x :: Ix i => Double -> Double = x;\nmain = f 1.0;";
+    let src = "module Test where\nf x :: Num i => Double -> i = 1;\nmain = f 1.0;";
     let prog = program(src);
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode)
         .expect("a constrained signature must typecheck");
@@ -97,10 +107,10 @@ fn constrained_signature_survives_typing() {
         } => {
             assert_eq!(
                 constraints,
-                &vec![("Ix".to_string(), "i".to_string())],
+                &vec![("Num".to_string(), "i".to_string())],
                 "typing must preserve the constraint list verbatim"
             );
-            assert_eq!(body.arg_count(), 1, "the body is still `Double -> Double`");
+            assert_eq!(body.arg_count(), 1, "the body is still `Double -> i`");
         }
         other => panic!("the typed program lost the constrained signature: {other:?}"),
     }

@@ -6638,7 +6638,7 @@ impl TypeEnv {
             } => {
                 for c in ctors {
                     for (_, t, _) in &c.fields {
-                        self.validate_type_expr(t, tyvars, *span)?;
+                        self.validate_type_expr(t, tyvars, from, *span)?;
                     }
                 }
             }
@@ -6680,7 +6680,7 @@ impl TypeEnv {
                 if let Some(v) = unbound.iter().find(|n| self.is_type_variable(n)) {
                     return Err(unknown_type_error(v, *span));
                 }
-                self.validate_type_names_in(target, &[], *span)?;
+                self.validate_type_names_in(target, &[], from, *span)?;
                 // Haskell 2010 §4.1.2 puts NO kind restriction on a `type`
                 // right-hand side: GHC 9.10.3 accepts `type B = []` (`B` has
                 // kind `* -> *`) and then `B Int`. What must still hold is that
@@ -6699,7 +6699,7 @@ impl TypeEnv {
                 // `data` field: its own parameters are bound on the declaration
                 // head (Haskell 2010 §4.2.3), and every other name must denote a
                 // type of the right kind and arity.
-                self.validate_type_expr(target, tyvars, *span)?;
+                self.validate_type_expr(target, tyvars, from, *span)?;
             }
             Decl::Abstract { .. } => {}
             Decl::Typeclass {
@@ -6711,7 +6711,7 @@ impl TypeEnv {
             } => {
                 let tyvars = vec![var.clone()];
                 for (_, sig) in methods {
-                    self.validate_type_expr(sig, &tyvars, *span)?;
+                    self.validate_type_expr(sig, &tyvars, from, *span)?;
                 }
                 for (_, _, body) in defaults {
                     self.validate_body_type_names(body, &tyvars, from)?;
@@ -6739,7 +6739,7 @@ impl TypeEnv {
                 }
             }
             Decl::Foreign { sig, span, .. } => {
-                self.validate_type_expr(sig, &[], *span)?;
+                self.validate_type_expr(sig, &[], from, *span)?;
             }
             Decl::Eval {
                 sig,
@@ -6749,7 +6749,7 @@ impl TypeEnv {
                 ..
             } => {
                 if let Some(sig) = sig {
-                    self.validate_type_expr(sig, &[], *span)?;
+                    self.validate_type_expr(sig, &[], from, *span)?;
                 }
                 for w in where_decls {
                     self.validate_decl_type_names(w, from)?;
@@ -6767,7 +6767,7 @@ impl TypeEnv {
                 ..
             } => {
                 if let Some(sig) = sig {
-                    self.validate_type_expr(sig, &[], *span)?;
+                    self.validate_type_expr(sig, &[], from, *span)?;
                 }
                 for eq in equations {
                     for w in &eq.where_decls {
@@ -6782,7 +6782,7 @@ impl TypeEnv {
                 }
             }
             Decl::Signature { sig, span, .. } => {
-                self.validate_type_expr(sig, &[], *span)?;
+                self.validate_type_expr(sig, &[], from, *span)?;
             }
         }
         Ok(())
@@ -6804,10 +6804,68 @@ impl TypeEnv {
         &self,
         te: &crate::ast::TypeExpr,
         tyvars: &[String],
+        from: ModuleId,
         span: Span,
     ) -> Result<(), CompileError> {
-        self.validate_type_names_in(te, tyvars, span)?;
-        self.check_type_kind(te, span)
+        self.validate_type_names_in(te, tyvars, from, span)?;
+        self.check_type_kind(te, span)?;
+        self.check_context_ambiguity(te, span)
+    }
+
+    /// Reject an AMBIGUOUS class context: a constraint whose variable does not
+    /// occur in the type it constrains.
+    ///
+    /// Haskell 2010 §4.1.1 makes a context a condition on the type's variables,
+    /// and GHC 9.10.3 enforces it as the "ambiguity check": `f :: Ix i => Int`
+    /// is `Could not deduce 'Ix i0' … The type variable 'i0' is ambiguous`,
+    /// because nothing in `Int` can ever choose which `i` the dictionary is for.
+    /// The constraint would be silently unsatisfiable (or silently ignored),
+    /// which is why the Report forbids it rather than leaving it to inference.
+    ///
+    /// Measured on GHC 9.10.3, and this function reproduces each answer:
+    ///
+    /// | signature                      | GHC    |
+    /// |--------------------------------|--------|
+    /// | `f :: Ix i => Int`             | reject |
+    /// | `f :: forall i. Ix i => Int`   | reject |
+    /// | `f :: (Ix i, Eq i) => i -> Int`| accept (mentioned) |
+    /// | `f :: (Eq i, Ix j) => i -> Int`| reject (`j` absent) |
+    /// | `f :: (Ix Int) => Int`         | accept (concrete, no variable) |
+    /// | class method `m :: Ix i => Int`| reject |
+    ///
+    /// A variable bound by an INNER `forall` does not count as mentioning the
+    /// outer constraint's variable: in `Ix i => (forall i. i -> i) -> Int` GHC
+    /// still rejects, because the constraint's `i` and the binder's `i` are
+    /// distinct variables that happen to share a name.
+    fn check_context_ambiguity(
+        &self,
+        te: &crate::ast::TypeExpr,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        for (class, var) in context_of(te) {
+            // A constraint over a DECLARED type (`Ix Int`) names no variable at
+            // all, so there is nothing to be ambiguous about. It is GHC's
+            // simplifiable-constraint case, not an ambiguity one.
+            if !self.is_type_variable(var) {
+                continue;
+            }
+            // The BODY of the signature, with the context's own binder removed:
+            // `Ix i => i -> Int` mentions `i` in `i -> Int`, which is the
+            // whole point of the rule. Shadowing inside an inner `forall` is
+            // handled by `mentions_free` (it respects binders).
+            let body = sig_body(te);
+            if !mentions_free(body, var) {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "ambiguous class context: `{class} {var}` does not mention `{var}` in the \
+                         type it constrains, so no instance can ever be chosen for it (GHC: \
+                         `The type variable '{var}0' is ambiguous`)"
+                    ),
+                    span,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Validate an `instance` HEAD: every name it mentions must exist, and the
@@ -6823,7 +6881,7 @@ impl TypeEnv {
         span: Span,
         from: ModuleId,
     ) -> Result<(), CompileError> {
-        self.validate_type_names_in(head, tyvars, span)?;
+        self.validate_type_names_in(head, tyvars, from, span)?;
         self.check_instance_head(class, head, from, span)
     }
 
@@ -6833,6 +6891,7 @@ impl TypeEnv {
         &self,
         te: &crate::ast::TypeExpr,
         tyvars: &[String],
+        from: ModuleId,
         span: Span,
     ) -> Result<(), CompileError> {
         use crate::ast::TypeExpr;
@@ -6883,26 +6942,58 @@ impl TypeEnv {
                     self.validate_buffer_element(&args[0], tyvars, span)?;
                 }
                 for a in args {
-                    self.validate_type_names_in(&a, tyvars, span)?;
+                    self.validate_type_names_in(&a, tyvars, from, span)?;
                 }
                 Ok(())
             }
             TypeExpr::TFunc(args, ret) => {
                 for a in args {
-                    self.validate_type_names_in(a, tyvars, span)?;
+                    self.validate_type_names_in(a, tyvars, from, span)?;
                 }
-                self.validate_type_names_in(ret, tyvars, span)
+                self.validate_type_names_in(ret, tyvars, from, span)
             }
             TypeExpr::TForall(bound, inner) => {
                 let mut inner_vars: Vec<String> = tyvars.to_vec();
                 inner_vars.extend(bound.iter().cloned());
-                self.validate_type_names_in(inner, &inner_vars, span)
+                self.validate_type_names_in(inner, &inner_vars, from, span)
             }
             TypeExpr::TConstrained(constraints, inner) => {
                 // A context's variables are bound by the context itself.
                 let mut inner_vars: Vec<String> = tyvars.to_vec();
                 inner_vars.extend(constraints.iter().map(|(_, v)| v.clone()));
-                self.validate_type_names_in(inner, &inner_vars, span)
+                // The CLASS must be a class. Haskell 2010 §4.1.1 makes `=>` take
+                // a class with a single type-variable parameter
+                // (`class` → `tyvar`), so an ordinary TYPE on the left is not a
+                // constraint at all. Measured on GHC 9.10.3:
+                // `f :: Maybe i => i -> Int` is `Expected a constraint, but
+                // 'Maybe i' is a type`, and `f :: Nope i => Int` is `Not in
+                // scope: type constructor or class 'Nope'`. rill accepted the
+                // first because nothing ever looked at the left-hand name.
+                for (class, _) in constraints {
+                    if self.type_is_ambiguous(class) {
+                        return Err(CompileError::Type {
+                            msg: format!("Ambiguous occurrence `{class}`"),
+                            span,
+                        });
+                    }
+                    // The class is resolved FROM THE MODULE THAT WROTE THE
+                    // SIGNATURE — the same rule every other name in the same
+                    // signature follows. A class the module cannot SEE is not a
+                    // class here even though some other module declares one:
+                    // measured on GHC 9.10.3, a module that imports `A` while
+                    // hiding its class reports `Not in scope: type constructor
+                    // or class 'Hidden'`. A registry-wide scan would accept it.
+                    if self.class_of(class, from).is_none() {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "`{class}` is not a class, so `{class} …` cannot be a constraint \
+                                 (GHC: `Expected a constraint, but '{class} …' is a type`)"
+                            ),
+                            span,
+                        });
+                    }
+                }
+                self.validate_type_names_in(inner, &inner_vars, from, span)
             }
         }
     }
@@ -6977,7 +7068,7 @@ impl TypeEnv {
                 self.validate_body_type_names(result, tyvars, from)
             }
             Expr::Annot { expr, ty, span } => {
-                self.validate_type_expr(ty, tyvars, *span)?;
+                self.validate_type_expr(ty, tyvars, from, *span)?;
                 self.validate_body_type_names(expr, tyvars, from)
             }
             Expr::Let { decls, body, .. } => {
@@ -7628,6 +7719,62 @@ impl TypeEnv {
     ) -> Option<(Vec<String>, Expr)> {
         self.class_of(class, from)
             .and_then(|c| c.defaults.get(method).cloned())
+    }
+}
+
+/// The class context a signature declares at its OUTERMOST level, as
+/// `(class, type-variable name)` pairs.
+///
+/// Haskell 2010 §4.1.1 puts the context in one place only: between `::` and the
+/// body type (`f :: C v => T`). GHC 9.10.3 spells a context ANYWHERE ELSE
+/// (`Int -> C v => Int`, `(C v => Int) -> Int`) as `Illegal qualified type` —
+/// that is a `RankNTypes` form, not a Haskell 2010 one. So this deliberately
+/// looks through `forall` (which may precede the context, §4.1.1's `forall`
+/// form) and STOPS: a `TConstrained` below a `TFunc` is a different construct,
+/// and [`context_of`] is not the function that judges it.
+///
+/// The `TConstrained` inside an argument is still reachable through the ordinary
+/// type walk, which is what reports it.
+fn context_of(te: &TypeExpr) -> &[(String, String)] {
+    match te {
+        TypeExpr::TConstrained(cs, _) => cs,
+        TypeExpr::TForall(_, inner) => context_of(inner),
+        _ => &[],
+    }
+}
+
+/// The BODY a signature's context constrains: `C v => T` gives `T`, and
+/// `forall i. C v => T` gives `T` with the `forall` binder still in place.
+///
+/// Used with [`mentions_free`] so the ambiguity check asks "does the body
+/// mention `v` AS A FREE NAME" — an inner `forall v.` rebinds it and therefore
+/// does not count. Measured on GHC 9.10.3: `Ix i => (forall i. i -> i) -> Int`
+/// is still rejected, because the binder's `i` is a different variable.
+fn sig_body(te: &TypeExpr) -> &TypeExpr {
+    match te {
+        TypeExpr::TConstrained(_, inner) => sig_body(inner),
+        TypeExpr::TForall(_, inner) => sig_body(inner),
+        other => other,
+    }
+}
+
+/// Whether `var` occurs FREE in `te` — i.e. not rebound by a `forall` or by a
+/// class context's binder along the way.
+fn mentions_free(te: &TypeExpr, var: &str) -> bool {
+    match te {
+        TypeExpr::TName(n) => n == var,
+        TypeExpr::TApp(head, args) => head == var || args.iter().any(|a| mentions_free(a, var)),
+        TypeExpr::TFunc(args, ret) => {
+            args.iter().any(|a| mentions_free(a, var)) || mentions_free(ret, var)
+        }
+        // A binder of the SAME name shadows the constraint's variable inside its
+        // scope, so a mention there is not a mention of the constrained one.
+        TypeExpr::TForall(bound, inner) => {
+            !bound.iter().any(|b| b == var) && mentions_free(inner, var)
+        }
+        TypeExpr::TConstrained(cs, inner) => {
+            !cs.iter().any(|(_, v)| v == var) && mentions_free(inner, var)
+        }
     }
 }
 
