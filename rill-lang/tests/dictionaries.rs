@@ -1284,11 +1284,12 @@ fn a_constructor_class_tower_over_a_data_type_is_built() {
 
 #[test]
 fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
-    // `instance (Monad m) => ProbeArrow (K m)` is constraint-parameterised:
-    // its dictionary is a FUNCTION of another dictionary (design §3.10), which
-    // a flat `supers` vector cannot express. It must be reported, and the
+    // `instance (Monad m) => ProbeArrow (K m)` has a dictionary that is a
+    // FUNCTION of another dictionary. The vtable CAN express that now
+    // (`DictDesc::params`) — but only when the parameter is concrete, and here
+    // `m` is still a variable. So the pair is still reported, and the
     // dictionary that would depend on it must not be built with a dangling
-    // superclass.
+    // parameter.
     let ir = ir_of(
         r#"
         typeclass ProbeArrow a where { arrP: (b -> c) -> a b c; }
@@ -1313,11 +1314,18 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
             )
         });
     assert_eq!(gap.ty_key.as_deref(), Some("K"));
+    // The reason names the CONSTRAINT that has no dictionary, not a blanket
+    // "constraint-parameterised instances are unsupported". That blanket refusal
+    // is gone: `DictDesc::params` can express a dictionary that is a function of
+    // other dictionaries, so an instance like `Show (Tuple2 a b)` IS built. What
+    // remains impossible is a context whose parameter never becomes concrete —
+    // here `m` in `ProbeArrow (K m)` is still a variable at this program's
+    // types, so `Monad m` names no dictionary in this build.
     assert!(
-        gap.reason.contains("constraint-parameterised")
+        gap.reason.contains("instance context requires")
             && gap.reason.contains("Monad m")
-            && gap.reason.contains("3.10"),
-        "the gap must name the limitation and its design reference, got: {}",
+            && gap.reason.contains("not in this build"),
+        "the gap must name the constraint it could not find, got: {}",
         gap.reason
     );
     // No half-built `Arrow K` dictionary: an entry whose superclass or method

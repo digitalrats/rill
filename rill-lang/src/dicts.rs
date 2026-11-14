@@ -78,6 +78,13 @@ pub(crate) struct DictPlan {
     /// the class declares them. Each is planned earlier than this pair, so its
     /// descriptor index is already known when this one is materialised.
     pub(crate) supers: Vec<(String, String)>,
+    /// The INSTANCE CONTEXT as `(class, ty_key)` pairs: the dictionaries this
+    /// one is a FUNCTION of, planned earlier for the same reason.
+    ///
+    /// `instance (Show a, Show b) => Show (Tuple2 a b)` mentioned at
+    /// `Tuple2 Int Int` yields `Show Int` twice (deduplicated by the plan's
+    /// `seen` set), and its `show` forwards to those slots.
+    pub(crate) params: Vec<(String, String)>,
     /// The class's declared type variable, needed to type a body's parameters.
     pub(crate) class_var: String,
     /// Method names in the class's declaration order, parallel to
@@ -214,6 +221,49 @@ pub(crate) fn plan(
             });
             continue;
         }
+        // THE INSTANCE CONTEXT: which dictionaries this one is a function of.
+        //
+        // `instance (Show a, Show b) => Show (Tuple2 a b)` used at
+        // `Tuple2 Int Int` needs `Show Int` twice. The constraint names the
+        // instance's PARAMETER (`Show a`), and the parameter's value comes from
+        // the type this dictionary describes: `head_args` names the parameters
+        // in the same order the head applies them.
+        let mut params: Vec<(String, String)> = Vec::new();
+        if !info.constraints.is_empty() {
+            let bound: HashMap<String, ValueTy> = info
+                .head_args
+                .iter()
+                .zip(type_arguments(&ty))
+                .map(|(name, arg)| (name.clone(), arg))
+                .collect();
+            let mut missing_param: Option<String> = None;
+            for (cclass, cvar) in &info.constraints {
+                let Some(cty) = bound.get(cvar) else {
+                    missing_param = Some(format!("{cclass} {cvar}"));
+                    break;
+                };
+                match instance_key(env, from, cclass, cty) {
+                    Some(k) if index.contains_key(&(cclass.clone(), k.clone())) => {
+                        params.push((cclass.clone(), k));
+                    }
+                    _ => {
+                        missing_param = Some(format!("{cclass} {cvar}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(missing) = missing_param {
+                plan.gaps.push(DictGap {
+                    class: class.clone(),
+                    ty_key: Some(ty_key),
+                    reason: format!(
+                        "the instance context requires `{missing}`, whose dictionary is not \
+                         in this build"
+                    ),
+                });
+                continue;
+            }
+        }
         let method_names: Vec<String> = class_info.methods.iter().map(|(m, _)| m.clone()).collect();
         let slots: Vec<SlotKind> = method_names
             .iter()
@@ -226,6 +276,7 @@ pub(crate) fn plan(
             is_buffer: env.instance_key_is_buffer(&ty_key),
             ty_key,
             supers,
+            params,
             class_var: class_info.var.clone(),
             class_arity: class_info.arity,
             method_names,
@@ -233,6 +284,18 @@ pub(crate) fn plan(
         });
     }
     Ok(plan)
+}
+
+/// The type arguments a dictionary's type applies its constructor to.
+///
+/// `Tuple2 Int Int` yields `[Int, Int]`, which is what an instance's
+/// `head_args` names positionally. A type that applies no constructor (a bare
+/// `Int`) yields nothing.
+fn type_arguments(ty: &ValueTy) -> Vec<ValueTy> {
+    match ty {
+        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => args.clone(),
+        _ => Vec::new(),
+    }
 }
 
 /// Depth-first visit of one `(class, type)` pair: plan its superclasses first,
@@ -334,20 +397,11 @@ fn unbuildable_reason(
             info.constraints, info.head_args, info.head
         );
     }
-    // Design §3.10: a constraint-parameterised instance's dictionary is a
-    // FUNCTION of other dictionaries; `supers: Vec<ref>` cannot express it.
-    if !info.constraints.is_empty() {
-        let context: Vec<String> = info
-            .constraints
-            .iter()
-            .map(|(c, v)| format!("{c} {v}"))
-            .collect();
-        return Some(format!(
-            "constraint-parameterised instance (`{}`): its dictionary is a function of \
-             another dictionary (design §3.10)",
-            context.join(", ")
-        ));
-    }
+    // A constraint-parameterised instance used to be refused here: its
+    // dictionary is a function of other dictionaries, and the flat vtable had
+    // no field for them. `DictDesc::params` is that field now, and `plan`
+    // schedules the parameter dictionaries before this one, so the instance is
+    // expressible and must NOT be reported as a gap.
     let missing: Vec<String> = env
         .class_of(class, from)
         .map(|c| {
