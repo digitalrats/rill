@@ -1194,9 +1194,20 @@ impl<'a> Parser<'a> {
                 })
             }
         };
+        // A SIGNATURE binds no arguments: `f :: T` is a type annotation, and the
+        // name is complete as soon as `::` follows. Gathering patterns first
+        // consumed the type's own opening tokens — `f :: [] Int -> Int` read the
+        // `[]` as a PATTERN ARGUMENT and then reported `expected Eq, found
+        // ThinArrow`. Haskell 2010 §4.4.1 makes `f :: T` and `f pat = e`
+        // distinct productions, so the check belongs before the pattern loop.
+        let starts_with_sig = self.peek().tok == Tok::DoubleColon;
         // Argument patterns of the equation (Haskell 2010 §4.4.3): any pattern,
         // not only a bare name — `f 0.0 = …`, `f (Just x) = …`, `f _ = …`.
-        let (patterns, pattern_spans) = self.parse_equation_arg_patterns()?;
+        let (patterns, pattern_spans) = if starts_with_sig {
+            (Vec::new(), Vec::new())
+        } else {
+            self.parse_equation_arg_patterns()?
+        };
         // A separated `!` cannot appear in a definition head (the head is a
         // name plus patterns, never an operator expression), so it is always a
         // mistyped bang parameter.
@@ -1864,7 +1875,27 @@ impl<'a> Parser<'a> {
             }
             Tok::LBracket => {
                 self.bump();
-                self.parse_bracket_type()
+                let head = self.parse_bracket_type()?;
+                // `[] Int` — the list type CONSTRUCTOR applied to its element
+                // AFTER the brackets, exactly as GHC 9.10.3 accepts it
+                // (`f :: [] Int -> Int` compiles, alongside `f :: [Int] -> Int`).
+                // `[t]` absorbs its element INSIDE the brackets, so only the
+                // bare `[]` form has arguments left to collect.
+                if let TypeExpr::TName(n) = &head {
+                    if n == "List"
+                        && matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
+                        && !self.type_arg_closes_layout()
+                    {
+                        let mut args = Vec::new();
+                        while matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
+                            && !self.type_arg_closes_layout()
+                        {
+                            args.push(self.parse_type_single()?);
+                        }
+                        return Ok(TypeExpr::TApp(n.clone(), args));
+                    }
+                }
+                Ok(head)
             }
             Tok::KwForall => self.parse_forall_type(),
             Tok::Ident(name) => {
@@ -2341,14 +2372,25 @@ impl<'a> Parser<'a> {
         let (class, _) = self.expect_ident()?;
         // Head: either a bare type (`List`, `Int`) or a parenthesized applied
         // type (`(Kleisli m)`, `(Pair Int Int)`, `(Pair Int (Pair Int Int))`).
-        let head = if self.peek().tok == Tok::LParen {
-            self.bump();
-            let h = self.parse_type_atom()?;
-            self.eat(&Tok::RParen)?;
-            h
-        } else {
-            let (t, _) = self.expect_ident()?;
-            TypeExpr::TName(t)
+        // The head is a TYPE: a bare name (`List`, `Int`), a parenthesized
+        // applied type (`(Kleisli m)`), or a BRACKETED one (`[Int]`, `[]`).
+        // Haskell 2010 §4.3.2 puts no restriction on the head beyond its being a
+        // type constructor application, and GHC 9.10.3 accepts all three —
+        // measured: `instance F [Int] where …` and `instance F [] where …` both
+        // compile. Accepting only `Ident`/`(` reported `expected identifier,
+        // found LBracket` for every list instance.
+        let head = match self.peek().tok {
+            Tok::LParen => {
+                self.bump();
+                let h = self.parse_type_atom()?;
+                self.eat(&Tok::RParen)?;
+                h
+            }
+            Tok::LBracket => self.parse_type_atom()?,
+            _ => {
+                let (t, _) = self.expect_ident()?;
+                TypeExpr::TName(t)
+            }
         };
         let (ty, head_args) = instance_head_key(&head);
         self.eat(&Tok::KwWhere)?;
