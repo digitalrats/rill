@@ -639,6 +639,32 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
     }
 }
 
+/// What a callee POSITION denotes — the ONE dispatch a unary application needs.
+///
+/// The application spine is unary in the AST (`f a b` is
+/// `Apply(Apply(Ref("f"), a), b)` — measured), so the question is never "how
+/// many arguments does this take" but "what is being applied". The answer is
+/// decided by SYNTAX and by the REGISTRY, never by arity:
+///
+/// - a module-level definition → instantiate its scheme, inline the body;
+/// - a `foreign` declaration → a Rust call (`ValueCallForeign`'s `Vec` is the
+///   flattening of several unary applications into one Rust signature, the
+///   bridge between a unary language and an n-ary host);
+/// - a builtin operation → the same bridge;
+/// - a constructor → a payload list, the ONE genuinely n-ary form;
+/// - a record field → a projection;
+/// - anything else → a first-class value applied through a closure.
+///
+/// See [`Lowerer::resolve_head`].
+#[derive(Clone)]
+enum Head {
+    /// A module-level definition: instantiate its scheme and inline the body.
+    Decl(crate::ast::Decl),
+    /// A λ-parameter, a `let`-binding, or a computed expression: a first-class
+    /// value applied through a closure.
+    Value,
+}
+
 struct Lowerer<'a> {
     /// LOCAL declarations only — a `where` block's bindings and a `let` group's
     /// (see [`Lowerer::with_local_decls`]). A module-level declaration is NOT
@@ -6496,6 +6522,200 @@ impl<'a> Lowerer<'a> {
     /// definition binds returns a closure over the applied ones (the remaining
     /// λ-chain is lowered as a lambda whose parameters the signature types).
     #[inline(never)]
+    /// Whether `name` is a compiler-supplied operation rather than a user
+    /// definition. Those are the n-ary Rust bridges (`ValueCallBuiltin`,
+    /// `ValueCallForeign`, `ValueEffectOp`), so they keep their own arms until
+    /// this path covers them: the `Vec` in those instructions is the flattening
+    /// of several unary applications into one Rust signature, not an n-ary
+    /// language form.
+    fn is_builtin_name(&self, name: &str) -> bool {
+        crate::ir::effect_op_of(name).is_some()
+            || matches!(
+                name,
+                "sine"
+                    | "saw"
+                    | "square"
+                    | "triangle"
+                    | "noise"
+                    | "noise_pink"
+                    | "noise_brown"
+                    | "ay38910"
+                    | "sampler"
+                    | "integrator"
+                    | "leaky_integrator"
+                    | "convolver"
+                    | "analog_moog"
+                    | "lofi"
+                    | "eq_parametric"
+            )
+    }
+
+    /// What a callee POSITION denotes. Lexical bindings shadow every
+    /// module-level meaning, which is why the value scopes are consulted first.
+    fn resolve_head(&self, callee: &Expr) -> Head {
+        let Expr::Ref(name, _) = callee else {
+            return Head::Value;
+        };
+        if self.value_locals.iter().any(|s| s.contains_key(name)) {
+            return Head::Value;
+        }
+        if let Some(d) = self.decl_of(name) {
+            return Head::Decl(d.clone());
+        }
+        Head::Value
+    }
+
+    /// Apply ONE argument to a module-level definition.
+    ///
+    /// The single functional application path. The declaration's scheme is
+    /// instantiated at THIS call site, its variables are solved from the
+    /// argument's own recorded type (`value_ty_at`), and the body is lowered
+    /// with that binding. A definition with parameters is a λ-nest
+    /// (§4.4.3.1), so "one argument" peels one λ — exactly the AST's shape, with
+    /// no arity bookkeeping.
+    ///
+    /// This is where a class-constrained body learns the CALLER's
+    /// instantiation: `g :: Num a => a; g = fromInteger 5` used at `Int` makes
+    /// `Num` `Int`, which is GHC's `@a $dNum` written the other way round.
+    fn apply_decl(
+        &mut self,
+        name: &str,
+        decl: &Decl,
+        arg: &Expr,
+        expected: Option<&ValueTy>,
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let arg_ty = self.value_ty_at((arg.span().start, arg.span().end));
+        let recorded = self
+            .decl_param_tys
+            .get(&(decl.body().span().start, decl.body().span().end))
+            .or_else(|| self.fn_param_tys.get(name))
+            .cloned()
+            .unwrap_or_default();
+        let param_tys = self.instantiate_param_tys(&recorded);
+        let mut subst = Subst::default();
+        if let (Some(pt), Some(at)) = (param_tys.first(), arg_ty.as_ref()) {
+            let _ = crate::types::unify::unify_value(self.env, pt, at, &mut subst, span);
+        }
+        let ret = self
+            .decl_result_tys
+            .get(name)
+            .and_then(|v| v.first())
+            .cloned();
+        if let (Some(r), Some(exp)) = (ret.as_ref(), expected) {
+            let _ = crate::types::unify::unify_value(self.env, r, exp, &mut subst, span);
+        }
+        let remaining: Vec<ValueTy> = param_tys.iter().map(|t| subst.resolve_value(t)).collect();
+        let ret_ty = ret
+            .map(|t| subst.resolve_value(&t))
+            .unwrap_or(ValueTy::Double);
+        // The instantiated CLASS CONTEXT travels into the body, so a GIVEN
+        // witness (`Dict`) inside it resolves to the caller's type.
+        let mut ctx_map: HashMap<String, ValueTy> = HashMap::new();
+        if let Some(sig) = decl
+            .sig()
+            .or_else(|| self.env.constrained_sig(name, self.module))
+        {
+            for (class, var) in crate::types::infer::sig_constraints(sig) {
+                if let Some(t) = self.sig_var_ty(sig, var, &remaining) {
+                    ctx_map.insert(class.clone(), t);
+                }
+            }
+        }
+        let saved_inlining = self.inlining_def.replace(ctx_map);
+        let res = self.apply_decl_body(name, decl, arg, remaining.first().cloned(), span);
+        self.inlining_def = saved_inlining;
+        let (r, _body_ty) = res?;
+        Ok((r, ret_ty))
+    }
+
+    /// The type a signature's variable names, given this call's parameter types.
+    ///
+    /// A signature variable that appears in the PARAMETERS takes the type the
+    /// argument solved
+    /// (`Elem a` in `f :: Num a => a -> a` at `Int` is `Int`). One that appears
+    /// only in the RESULT is not answerable here and yields `None`, which leaves
+    /// the witness unresolved rather than guessing.
+    fn sig_var_ty(
+        &mut self,
+        sig: &crate::ast::TypeExpr,
+        var: &str,
+        params: &[ValueTy],
+    ) -> Option<ValueTy> {
+        let (arg_tes, _) = crate::types::infer::sig_func_parts(sig);
+        for (te, actual) in arg_tes.iter().zip(params.iter()) {
+            let mut vars: HashMap<String, ValueTy> = HashMap::new();
+            let mut next = self.next_tyvar;
+            let mut fresh = move || {
+                let v = next;
+                next += 1;
+                ValueTy::Var(v)
+            };
+            let env = self.env;
+            if let Ok(pat) =
+                crate::types::infer::sig_ty_to_vty(env, te, &HashMap::new(), &mut vars, &mut fresh)
+            {
+                let mut s2 = Subst::default();
+                let _ = crate::types::unify::unify_value(
+                    self.env,
+                    &pat,
+                    actual,
+                    &mut s2,
+                    crate::error::Span::new(0, 0),
+                );
+                if let Some(t) = vars.get(var) {
+                    let resolved = s2.resolve_value(t);
+                    if !matches!(resolved, ValueTy::Var(_)) {
+                        return Some(resolved);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Lower `decl`'s body with ONE argument bound; any further parameters stay a
+    /// closure.
+    fn apply_decl_body(
+        &mut self,
+        name: &str,
+        decl: &Decl,
+        arg: &Expr,
+        param_ty: Option<ValueTy>,
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let _ = name;
+        let (params, body) = crate::types::infer::effective_decl_params(decl);
+        if params.is_empty() {
+            // A nullary definition applied to an argument is an application of a
+            // non-function; the type system already rejected it.
+            return self.lower_value(&body);
+        }
+        let (arg_reg, arg_ty) = match &param_ty {
+            Some(exp) => self.lower_value_expected(arg, Some(exp))?,
+            None => self.lower_value(arg)?,
+        };
+        let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+        let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
+        scope.insert(params[0].name.clone(), (arg_reg, arg_ty));
+        ctor_scope.insert(params[0].name.clone(), self.static_scrutinee_ctor(arg));
+        self.value_locals.push(scope);
+        self.value_local_ctors.push(ctor_scope);
+        let res = if params.len() > 1 {
+            let remaining = Expr::Lambda {
+                params: params[1..].to_vec(),
+                body: Box::new(body),
+                span,
+            };
+            self.lower_value(&remaining)
+        } else {
+            self.lower_with_where_defs(decl.where_decls(), &body, None)
+        };
+        self.value_locals.pop();
+        self.value_local_ctors.pop();
+        res
+    }
+
     fn lower_constrained_apply_site(
         &mut self,
         name: &str,
