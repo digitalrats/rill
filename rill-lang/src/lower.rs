@@ -142,6 +142,77 @@ fn result_is_class_var(
     }
 }
 
+/// Record, for each type VARIABLE in `pat`, the type `actual` puts there.
+///
+/// The structural match a signature-less call site needs: `pat` is the callee's
+/// freshly instantiated parameter type (`Tuple2 Var' Var'`) and `actual` is what
+/// the argument's own span says (`Tuple2 Integer Integer`). A variable already
+/// solved keeps the first answer that is more concrete, so the result does not
+/// depend on argument order.
+fn collect_var_solutions(pat: &ValueTy, actual: &ValueTy, out: &mut HashMap<u32, ValueTy>) {
+    match (pat, actual) {
+        (ValueTy::Var(v), ty) => match out.get(v) {
+            Some(prev) if tyvar_weight(prev) <= tyvar_weight(ty) => {}
+            _ => {
+                out.insert(*v, ty.clone());
+            }
+        },
+        (ValueTy::TyConVar(v), ty) => {
+            if !out.contains_key(v) {
+                out.insert(*v, ty.clone());
+            }
+        }
+        (ValueTy::Con(pn, pa), ValueTy::Con(an, aa)) if pn == an && pa.len() == aa.len() => {
+            for (p, a) in pa.iter().zip(aa.iter()) {
+                collect_var_solutions(p, a, out);
+            }
+        }
+        (ValueTy::Thunk(pa, pr), ValueTy::Thunk(aa, ar)) => {
+            collect_var_solutions(pa, aa, out);
+            collect_var_solutions(pr, ar, out);
+        }
+        (ValueTy::TyConApp(pv, pa), ValueTy::TyConApp(av, aa)) if pv == av => {
+            for (p, a) in pa.iter().zip(aa.iter()) {
+                collect_var_solutions(p, a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replace every solved variable in `t`.
+fn apply_var_solution(t: &ValueTy, solved: &HashMap<u32, ValueTy>) -> ValueTy {
+    match t {
+        ValueTy::Var(v) => solved.get(v).cloned().unwrap_or_else(|| t.clone()),
+        ValueTy::TyConVar(v) => solved.get(v).cloned().unwrap_or_else(|| t.clone()),
+        ValueTy::Con(n, args) => ValueTy::Con(
+            *n,
+            args.iter().map(|a| apply_var_solution(a, solved)).collect(),
+        ),
+        ValueTy::TyConApp(v, args) => ValueTy::TyConApp(
+            *v,
+            args.iter().map(|a| apply_var_solution(a, solved)).collect(),
+        ),
+        ValueTy::Thunk(a, r) => {
+            ValueTy::thunk(apply_var_solution(a, solved), apply_var_solution(r, solved))
+        }
+        other => other.clone(),
+    }
+}
+
+/// How many type VARIABLES a value type still contains — the measure that decides
+/// which of two candidate solutions says more.
+fn tyvar_weight(v: &ValueTy) -> usize {
+    match v {
+        ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
+        ValueTy::TyConApp(_, args) => 1 + args.iter().map(tyvar_weight).sum::<usize>(),
+        ValueTy::Con(_, args) => args.iter().map(tyvar_weight).sum(),
+        ValueTy::Thunk(a, r) => tyvar_weight(a) + tyvar_weight(r),
+        ValueTy::Dict(_) => 1,
+        _ => 0,
+    }
+}
+
 fn is_concrete_ty(v: &ValueTy) -> bool {
     match v {
         ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) | ValueTy::Thunk(..) => {
@@ -690,6 +761,27 @@ struct Lowerer<'a> {
     /// OD-1 (a Strict `let` that never bound) and OD-76 (local recursion that
     /// overflowed the compiler) hid for as long as they did.
     policy: crate::mode::EvalPolicy,
+    /// The resolved type of every expression, keyed by its SPAN — inference's
+    /// single channel for "what is the type HERE".
+    ///
+    /// A λ-parameter's type is a property of the λ's PLACE, not of the name it
+    /// binds: `\p -> …` typed in one context is not the same function as the
+    /// same text elsewhere. Lowering therefore reads the type inference already
+    /// decided for exactly this span, instead of re-deriving one from the
+    /// declaring definition (`fn_param_tys`, keyed by NAME) or from an expected
+    /// type built mid-pass.
+    ///
+    /// Measured on `ixmap`'s `\p -> (snd p, fst p)`: `fn_param_tys`-based
+    /// inference gave the parameter `Double` and the whole call failed inside
+    /// `fromInteger`, because the two paths disagreed about which type belonged
+    /// at that span.
+    value_tys: HashMap<(usize, usize), ValueTy>,
+    /// λ-parameter types of every declaration, keyed by its BODY's span — the
+    /// same `fn_param_tys` answer, re-keyed by PLACE. A Prelude body has no
+    /// `value_tys` entry (inference types the USER's expressions), so this is
+    /// what makes such a definition's parameter types reachable where it is
+    /// lowered.
+    decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
     /// Recursion guard while inlining value definitions.
     value_inline: HashSet<String>,
     /// Recursion guard for typeclass method inlining: resolved (class, type,
@@ -1883,11 +1975,41 @@ impl<'a> Lowerer<'a> {
             });
         }
         let mut arg_regs = Vec::with_capacity(args.len());
+        let mut arg_vtys = Vec::with_capacity(args.len());
         for a in args {
-            let (ar, _) = self.lower_value(a)?;
+            let (ar, at) = self.lower_value(a)?;
             arg_regs.push(ar);
+            arg_vtys.push(at);
         }
-        let ret_ty = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
+        // SOLVE THE CALLEE'S VARIABLES FROM THE ACTUAL ARGUMENTS.
+        //
+        // A function type is a SCHEME: its variables are quantified, so applying
+        // it means choosing them — `snd :: (a, b) -> b` applied to
+        // `(Integer, Integer)` must give `(Integer, Integer) -> Integer`. Every
+        // path that reads the callee type without doing this imports ANOTHER
+        // position's variables: measured on `ixmap`'s `snd p`, the callee's
+        // parameter stayed `Tuple2 Var Var` while the argument was
+        // `Tuple2 Integer Integer`, and the variable then became `Double`.
+        //
+        // This is ordinary Hindley-Milner instantiation at the application node
+        // (`(a -> b)` unified with the argument), and it is the ONE place every
+        // application passes through. `unify_value` is the same routine
+        // inference uses, so the two cannot disagree about what unifies.
+        //
+        // A failed unification is NOT an error here: inference already checked
+        // the call, and lowering's static types are coarser (a `Var` it could
+        // not resolve, a `TyConApp` head). The argument types are still the best
+        // information available, so the substitution is kept as far as it got.
+        let mut subst = Subst::default();
+        for (i, aty) in arg_vtys.iter().enumerate() {
+            if let Some(pt) = arg_tys.get(i) {
+                let _ = crate::types::unify::unify_value(self.env, pt, aty, &mut subst, span);
+            }
+        }
+        let arg_tys: Vec<ValueTy> = arg_tys.iter().map(|t| subst.resolve_value(t)).collect();
+        let ret_ty = subst.resolve_value(ret_tys.first().unwrap_or(&ValueTy::Double));
+        let arg_tys = arg_tys;
+        let ret_ty = ret_ty;
         // A function type IS a nest of single-argument arrows, so the
         // arguments are applied one at a time: `f a b` becomes `(f a) b`. A
         // partial application leaves the leftover closure value in place.
@@ -5008,6 +5130,7 @@ impl<'a> Lowerer<'a> {
                         // falls through to the curried application below, which
                         // asks the RESULT's type.
                         let mut arg_regs = Vec::with_capacity(call_args.len());
+                        let mut arg_vtys: Vec<ValueTy> = Vec::with_capacity(call_args.len());
                         for (i, a) in call_args.iter().enumerate() {
                             // Thread the callee's parameter type as the
                             // argument's expected type: a result-directed /
@@ -5021,8 +5144,35 @@ impl<'a> Lowerer<'a> {
                                 None => self.lower_lazy_arg(a)?,
                             };
                             arg_regs.push(ar);
+                            // The argument's OWN type: inference's answer for
+                            // this span, else whatever lowering produced.
+                            arg_vtys.push(
+                                self.value_tys
+                                    .get(&(a.span().start, a.span().end))
+                                    .cloned()
+                                    .unwrap_or(ValueTy::Double),
+                            );
                         }
-                        let ret_ty = ret_tys.first().cloned().unwrap_or(ValueTy::Double);
+                        // SOLVE the callee's variables from the arguments —
+                        // ordinary HM instantiation at the application node, and
+                        // the ONE place a named definition's scheme meets its
+                        // actual arguments. `snd :: (a, b) -> b` applied to
+                        // `(Integer, Integer)` becomes
+                        // `(Integer, Integer) -> Integer`; without this the
+                        // callee kept `Tuple2 Var Var` and the variable became
+                        // `Double` downstream (measured on `ixmap`).
+                        let mut subst = Subst::default();
+                        for (i, aty) in arg_vtys.iter().enumerate() {
+                            if let Some(pt) = arg_tys.get(i) {
+                                let _ = crate::types::unify::unify_value(
+                                    self.env, pt, aty, &mut subst, *span,
+                                );
+                            }
+                        }
+                        let arg_tys: Vec<ValueTy> =
+                            arg_tys.iter().map(|t| subst.resolve_value(t)).collect();
+                        let ret_ty =
+                            subst.resolve_value(ret_tys.first().unwrap_or(&ValueTy::Double));
                         // A curried definition (`twice = \f -> \x -> …`, after the
                         // parser's currying pass emptied its parameter list)
                         // lowers to a NEST of single-argument closures, so its
@@ -5316,6 +5466,60 @@ impl<'a> Lowerer<'a> {
                 // lambda consumes its own leading slice and leaves the rest for
                 // its body's inner lambda.
                 let saved_pending = self.pending_param_tys.take();
+                // The lambda's BODY is expected to produce the lambda's RESULT
+                // type (not the whole `Func` type the caller expects) — a
+                // result-directed method call inside (`bind mx (fn x -> return
+                // x)`) resolves by that type.
+                let body_expected = match expected {
+                    Some(ValueTy::Thunk(_, ret)) => Some(ret.as_ref().clone()),
+                    _ => None,
+                };
+                // THE PLACE DECIDES FIRST. Inference recorded this λ's own
+                // resolved type at THIS span, so the parameter types are read
+                // from there — they reflect every argument of the enclosing call
+                // (including ones to the RIGHT of the λ), which no mid-pass
+                // expectation can know. The `pending`/`expected` arms below stay
+                // as fallbacks for a λ that has no recorded type (a synthesized
+                // node, or a position inference never visited).
+                let recorded_params: Option<Vec<ValueTy>> =
+                    match self.decl_param_tys.get(&(span.start, span.end)) {
+                        Some(tys) => Some(tys.clone()),
+                        None => match self.value_tys.get(&(span.start, span.end)) {
+                            Some(ValueTy::Thunk(..)) => {
+                                let (flat, _) = crate::types::ty::flatten_thunk(
+                                    &self.value_tys[&(span.start, span.end)],
+                                );
+                                Some(flat.iter().map(|a| (*a).clone()).collect())
+                            }
+                            _ => None,
+                        },
+                    };
+                if let Some(tys) = &recorded_params {
+                    if tys.len() == params.len()
+                        && tys.iter().all(|t| !matches!(t, ValueTy::Var(_)))
+                    {
+                        self.pending_param_tys = saved_pending.clone();
+                        let frag = self.lower_fragment(
+                            params,
+                            body,
+                            &free,
+                            &self.capture_tys(&free),
+                            tys,
+                            body_expected.as_ref(),
+                            *span,
+                        );
+                        self.pending_param_tys = saved_pending;
+                        let (fragment_id, ret_ty) = frag?;
+                        let (env_reg, _self_cell) = self.emit_env_snapshot(&free, *span, None)?;
+                        let dst = self.fresh_value_reg();
+                        self.emit_value(ValueInstr::ValueMakeClosure {
+                            dst,
+                            env: env_reg,
+                            fragment: fragment_id,
+                        });
+                        return Ok((dst, nest_value_thunk(tys, ret_ty)));
+                    }
+                }
                 let param_tys: Vec<ValueTy> = match saved_pending.clone() {
                     Some(mut pending) if pending.len() >= params.len() => {
                         let rest = pending.split_off(params.len());
@@ -5336,14 +5540,6 @@ impl<'a> Lowerer<'a> {
                         }
                         _ => vec![ValueTy::Double; params.len()],
                     },
-                };
-                // The lambda's BODY is expected to produce the lambda's RESULT
-                // type (not the whole `Func` type the caller expects) — a
-                // result-directed method call inside (`bind mx (fn x -> return
-                // x)`) resolves by that type.
-                let body_expected = match expected {
-                    Some(ValueTy::Thunk(_, ret)) => Some(ret.as_ref().clone()),
-                    _ => None,
                 };
                 let frag = self.lower_fragment(
                     params,
@@ -6753,7 +6949,14 @@ impl<'a> Lowerer<'a> {
         if decl.arity() < 1 || crate::reduce::has_bang_param(&decl) {
             return None;
         }
-        let param_tys = self.fn_param_tys.get(name).cloned()?;
+        // INSTANTIATE at this call: the recorded types carry the DECLARATION's
+        // variables, and using them directly would import another position's
+        // variables into this one (see `instantiate_param_tys`).
+        let recorded_param_tys = self.fn_param_tys.get(name)?.clone();
+        // INSTANTIATE at this call: the recorded types carry the DECLARATION's
+        // variables, and using them directly would import another position's
+        // variables into this one (see `instantiate_param_tys`).
+        let param_tys = self.instantiate_param_tys(&recorded_param_tys);
         // The recovered λ-parameter list must line up with the decl's λ-nest
         // depth; a shape the currying pass did not normalize falls through to
         // the ordinary application paths instead of mis-aligning parameters
@@ -6857,6 +7060,34 @@ impl<'a> Lowerer<'a> {
             Some(params) => (params, result_tys),
             None => pin_ret_head_types(param_tys, &result_tys, expected),
         };
+        // SOLVE the instantiated variables from the arguments' OWN recorded
+        // types. The parameter types were freshly instantiated, so they say
+        // `Tuple2 Var' Var'`; the argument at span 41..46 says `Integer` —
+        // inference's answer for exactly that place. Unifying the two here is
+        // what turns `snd`'s parameter into `Tuple2 Integer Integer`, the type
+        // the body's own arithmetic needs.
+        //
+        // This is the same shape the class-constrained path uses
+        // (`bind_sig_type_vars` over the lowered arguments); it runs here
+        // because a signature-less definition has no `TypeExpr` pattern to bind
+        // against — its shape IS the recovered `ValueTy`.
+        let mut solved: HashMap<u32, ValueTy> = HashMap::new();
+        for (i, a) in call_args.iter().enumerate() {
+            let Some(rec) = self.value_tys.get(&(a.span().start, a.span().end)).cloned() else {
+                continue;
+            };
+            if let Some(pat) = arg_tys.get(i) {
+                collect_var_solutions(pat, &rec, &mut solved);
+            }
+        }
+        let arg_tys: Vec<ValueTy> = arg_tys
+            .iter()
+            .map(|t| apply_var_solution(t, &solved))
+            .collect();
+        let param_tys: Vec<ValueTy> = param_tys
+            .iter()
+            .map(|t| apply_var_solution(t, &solved))
+            .collect();
         // Lower the applied arguments (each against its recovered parameter type
         // as the expectation) and bind each λ-parameter to its argument register
         // and CONCRETE static type, so the body's own method calls dispatch by
@@ -6865,7 +7096,14 @@ impl<'a> Lowerer<'a> {
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         let mut lowered: Vec<(usize, ValueTy)> = Vec::with_capacity(call_args.len());
         for (i, a) in call_args.iter().enumerate() {
-            let (r, t) = match arg_tys.get(i).cloned() {
+            // THE PLACE DECIDES FIRST, exactly as for a λ: inference recorded
+            // what THIS argument expression is, so a call site that re-derives
+            // the parameter type from the declaring definition (whose variables
+            // belong to the declaration, not to this use) cannot disagree with
+            // it. Measured on `snd p` inside `ixmap`'s λ: the recorded type is
+            // `Integer`, while `fn_param_tys` says `Tuple2 Var Var`.
+            let recorded = self.value_tys.get(&(a.span().start, a.span().end)).cloned();
+            let (r, t) = match recorded.or_else(|| arg_tys.get(i).cloned()) {
                 Some(pt) => self.lower_value_expected(a, Some(&pt))?,
                 None => self.lower_value(a)?,
             };
@@ -6973,6 +7211,73 @@ impl<'a> Lowerer<'a> {
 
     /// A fresh unification variable for signature-type conversion at a
     /// constrained definition's call site.
+    /// Instantiate a declaration's recovered parameter types at THIS call.
+    ///
+    /// `fn_param_tys` is recorded once, when the declaration is inferred, and its
+    /// type VARIABLES belong to that one recording. `snd (a, b) = b` therefore
+    /// carries `Tuple2 Var(293) Var(294)` for every use in the program, and a
+    /// call site that reads it directly imports another position's variables —
+    /// measured on `ixmap`'s `snd p`, where the parameter type said
+    /// `Tuple2 Var Var` while the argument was `Tuple2 Integer Integer`.
+    ///
+    /// This is GHC's `instantiate` for the same reason and in the same place: a
+    /// polymorphic type is a SCHEME, and applying it means replacing its
+    /// quantified variables with fresh ones. The fresh variables are then solved
+    /// by the actual argument types through [`Self::bind_sig_type_vars`]'s
+    /// caller.
+    ///
+    /// Only `Var`/`TyConVar` under the pattern-visible spine are renamed; a
+    /// concrete `Con` head keeps its identity, so `Tuple2 Var Var` becomes
+    /// `Tuple2 Var' Var'` and `Double` stays `Double`.
+    fn instantiate_param_tys(&mut self, tys: &[ValueTy]) -> Vec<ValueTy> {
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        let fresh: Vec<ValueTy> = tys
+            .iter()
+            .map(|t| self.instantiate_one(t, &mut map))
+            .collect();
+        fresh
+    }
+
+    fn instantiate_one(&mut self, t: &ValueTy, map: &mut HashMap<u32, u32>) -> ValueTy {
+        match t {
+            ValueTy::Var(v) => {
+                let next = *map.entry(*v).or_insert_with(|| {
+                    let n = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    n
+                });
+                ValueTy::Var(next)
+            }
+            ValueTy::TyConVar(v) => {
+                let next = *map.entry(*v).or_insert_with(|| {
+                    let n = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    n
+                });
+                ValueTy::TyConVar(next)
+            }
+            ValueTy::TyConApp(v, args) => {
+                let next = *map.entry(*v).or_insert_with(|| {
+                    let n = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    n
+                });
+                ValueTy::TyConApp(
+                    next,
+                    args.iter().map(|a| self.instantiate_one(a, map)).collect(),
+                )
+            }
+            ValueTy::Con(n, args) => ValueTy::Con(
+                *n,
+                args.iter().map(|a| self.instantiate_one(a, map)).collect(),
+            ),
+            ValueTy::Thunk(a, r) => {
+                ValueTy::thunk(self.instantiate_one(a, map), self.instantiate_one(r, map))
+            }
+            other => other.clone(),
+        }
+    }
+
     fn fresh_sig_var(&mut self) -> ValueTy {
         let v = self.next_tyvar;
         self.next_tyvar += 1;
@@ -12421,6 +12726,8 @@ fn lower_module(
         env: &tp.type_env,
         module: tp.module,
         policy: mode.policy(),
+        value_tys: tp.value_tys.clone(),
+        decl_param_tys: tp.decl_param_tys.clone(),
         value_inline: HashSet::new(),
         method_lifting: HashSet::new(),
         constrained_lifting: HashSet::new(),
@@ -12917,6 +13224,7 @@ mod tests {
             // without progress.
             module: typed.module,
             value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             main_decls: typed.main_decls.clone(),
@@ -12966,6 +13274,8 @@ mod tests {
         Lowerer {
             module: 0,
             literal_instances: HashMap::new(),
+            value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             decls: HashMap::new(),
             cafs,
             fragment_intern: HashMap::new(),
@@ -13270,6 +13580,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),
@@ -13302,6 +13613,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),
@@ -13339,6 +13651,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),
@@ -13383,6 +13696,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),

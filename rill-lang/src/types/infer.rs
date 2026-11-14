@@ -130,6 +130,20 @@ pub struct TypedProgram {
     /// The RESOLVED value type of every expression, keyed by its span. Task 10's
     /// single channel from inference to lowering; see `Ctx::value_tys`.
     pub value_tys: HashMap<(usize, usize), ValueTy>,
+    /// The λ-parameter types of every declaration, keyed by the SPAN of its
+    /// BODY.
+    ///
+    /// This is `fn_param_tys` re-keyed by PLACE. `fn_param_tys` answers "what
+    /// are `snd`'s parameters", which is a fact about the DECLARATION and is
+    /// therefore shared by every use — so one call site's types leak into
+    /// another's. The place is what a consumer actually has in hand: lowering
+    /// lowers a lambda AT A SPAN, and a module-level definition's body is such a
+    /// lambda. Keying by the body's own span makes a Prelude definition's
+    /// parameters reachable exactly like a user definition's, which
+    /// `value_tys` alone cannot do — inference types the USER's expressions, so
+    /// a Prelude body has no `value_tys` entry (measured: `snd`'s body span
+    /// 52227..52241 is absent).
+    pub decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
 }
 
 /// Inference context: fresh var supply, definition schemes, local bindings,
@@ -287,6 +301,9 @@ pub(crate) struct Ctx {
     /// 10's single channel from inference to lowering. Written by
     /// `infer_expr_expected`; read by nothing yet (adoptive phase).
     value_tys: HashMap<(usize, usize), ValueTy>,
+    /// λ-parameter types of every declaration, keyed by its BODY's span. See
+    /// [`TypedProgram::decl_param_tys`] for why the key is a place.
+    decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
     /// The program's ENTRY name (Haskell 2010 §5.1 gives it `IO t`).
     ///
     /// A Ctx field, not a hardcoded `"main"`, because `main` is an ordinary
@@ -478,6 +495,7 @@ impl Ctx {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             entry,
             final_pass: false,
             deferred_defaults: Vec::new(),
@@ -4419,6 +4437,15 @@ pub fn infer_program_with_entry(
                     let mut resolved: Vec<ValueTy> =
                         arg_tys.iter().map(|t| ctx.subst.resolve_value(t)).collect();
                     resolved.truncate(arity);
+                    // The SAME answer, keyed by the BODY's span as well. A
+                    // consumer lowers a lambda at a place; for a module-level
+                    // definition that place is its body's span, and this is what
+                    // makes a Prelude definition reachable by place (its body is
+                    // absent from `value_tys`).
+                    ctx.decl_param_tys.insert(
+                        (decl.body().span().start, decl.body().span().end),
+                        resolved.clone(),
+                    );
                     fn_param_tys.insert(name.to_string(), resolved);
                 }
             }
@@ -4514,6 +4541,7 @@ pub fn infer_program_with_entry(
         literal_tys,
         literal_instances: ctx.literal_instances.clone(),
         value_tys: ctx.value_tys.clone(),
+        decl_param_tys: ctx.decl_param_tys.clone(),
     })
 }
 
@@ -5317,7 +5345,40 @@ pub(crate) fn infer_module_into(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), Com
     default_residuals(ctx, &top_names, None)?;
     discharge_residuals(ctx)?;
     refresh_group_schemes(ctx, decls);
+    // The same re-resolution for the SPAN-keyed type record. `value_tys` is
+    // written while the expression is being inferred, so an entry taken before
+    // a variable was solved still holds the VARIABLE
+    // (`Thunk(Tuple2 Var(28) Var(29), …)`). Every other consumer of that record
+    // is a reader of the FINISHED answer, so the record is re-resolved here —
+    // the one place that already knows the group is complete.
+    refresh_value_tys(ctx);
     Ok(())
+}
+
+/// Re-resolve every span→type entry through the final substitution.
+///
+/// `value_tys` is the single channel from inference to lowering for "the type
+/// of the expression at this SPAN". It is filled DURING inference (see
+/// `infer_expr_expected`), so an entry recorded before a variable was solved
+/// keeps the variable. Measured on `ixmap`'s second argument:
+///
+/// ```text
+///   value_tys[(33,53)] = Thunk(Tuple2 Var(28) Var(29), Tuple2 Var(29) Var(28))
+/// ```
+///
+/// The lambda was typed before `j` was solved by the THIRD argument (`Array j
+/// e`); after the group closes the same span means
+/// `Thunk(Tuple2 (Tuple2 Integer Integer) …, Tuple2 …)`. Lowering reads only the
+/// finished answer, so it reads this.
+fn refresh_value_tys(ctx: &mut Ctx) {
+    let subst = ctx.subst.clone();
+    let keys: Vec<(usize, usize)> = ctx.value_tys.keys().copied().collect();
+    for k in keys {
+        if let Some(v) = ctx.value_tys.get(&k).cloned() {
+            let resolved = subst.resolve_value(&v);
+            ctx.value_tys.insert(k, resolved);
+        }
+    }
 }
 
 fn infer_decl_group(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
@@ -5754,6 +5815,10 @@ fn infer_decl_group_inner(
     // them: a scheme that kept a pre-defaulting variable would leave `1 + 2`'s
     // type a `Var` in `decl_schemes`, which is what call sites and lowering read.
     refresh_group_schemes(ctx, decls);
+    // The span-keyed type record gets the same re-resolution (see
+    // `refresh_value_tys`): a `let`/`where` group settles in place, so its
+    // entries must be re-resolved here too.
+    refresh_value_tys(ctx);
 
     Ok(())
 }
@@ -12886,6 +12951,7 @@ mod tests {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
+            decl_param_tys: HashMap::new(),
             entry: None,
             final_pass: false,
             deferred_defaults: Vec::new(),
