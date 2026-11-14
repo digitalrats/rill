@@ -591,26 +591,6 @@ impl Expr {
         chain
     }
 
-    /// The ONE argument of an application.
-    pub fn arg(&self) -> Option<&Expr> {
-        match self {
-            Expr::Apply { arg, .. } => Some(arg.as_ref()),
-            _ => None,
-        }
-    }
-
-    /// The arguments of an application, as a slice, for a pass that WALKS them.
-    ///
-    /// A walker does not care that an application is unary — it visits the
-    /// arguments the node has. The slice has exactly one element for an
-    /// application and is empty for every other node.
-    pub fn args(&self) -> &[Expr] {
-        match self {
-            Expr::Apply { arg, .. } => std::slice::from_ref(arg.as_ref()),
-            _ => &[],
-        }
-    }
-
     /// The callee's name when this is an application of a NAME, else `None`.
     ///
     /// Every name-dispatched arm (builtins, reserved kernels, constructors, FFI

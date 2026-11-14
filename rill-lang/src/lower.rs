@@ -507,11 +507,11 @@ fn fragment_fingerprint(frag: &FragmentIr) -> u64 {
 fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
     match e {
         Expr::Ref(name, _) => Some((name.clone(), Vec::new())),
-        Expr::Apply { callee, .. } => match callee.as_ref() {
-            Expr::Ref(name, _) => Some((name.clone(), e.args().to_vec())),
+        Expr::Apply { callee, arg, .. } => match callee.as_ref() {
+            Expr::Ref(name, _) => Some((name.clone(), vec![arg.as_ref().clone()])),
             _ => {
                 let (name, mut acc) = uncurry_apply_chain(callee)?;
-                acc.extend(e.args().iter().cloned());
+                acc.push(arg.as_ref().clone());
                 Some((name, acc))
             }
         },
@@ -10215,7 +10215,7 @@ impl<'a> Lowerer<'a> {
             // contribute a capture.
             Expr::Annot { expr, .. } => self.free_vars_impl(expr, bound, out, seen),
             Expr::Neg(inner, _) => self.free_vars_impl(inner, bound, out, seen),
-            Expr::Apply { callee, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 // After the currying pass an application is a right-nested
                 // chain of single-argument `Apply` nodes, so the innermost
                 // CALLEE name must be resolved as a builtin/definition rather
@@ -10225,16 +10225,14 @@ impl<'a> Lowerer<'a> {
                 match uncurry_apply_chain(callee) {
                     Some((name, mut inner)) => {
                         self.note_callee_name(&name, bound, out, seen);
-                        inner.extend(e.args().iter().cloned());
+                        inner.push(arg.as_ref().clone());
                         for a in &inner {
                             self.free_vars_impl(a, bound, out, seen);
                         }
                     }
                     None => {
                         self.free_vars_impl(callee, bound, out, seen);
-                        for a in e.args() {
-                            self.free_vars_impl(a, bound, out, seen);
-                        }
+                        self.free_vars_impl(arg, bound, out, seen);
                     }
                 }
             }
@@ -11023,7 +11021,10 @@ impl<'a> Lowerer<'a> {
     ) -> Option<String> {
         match e {
             Expr::Apply { callee, .. } => {
-                let args = e.args();
+                // The WHOLE argument list: a constructor-class method's
+                // container argument is picked by INDEX, and an n-ary call is a
+                // spine, so the list is `flatten_apply`'s.
+                let args = e.flatten_apply().1;
                 let Some(name) = callee.as_ref().callee_ref_name() else {
                     return None;
                 };
@@ -11061,7 +11062,7 @@ impl<'a> Lowerer<'a> {
                                 // resolve the result's constructor.
                                 let mut subst: HashMap<String, Expr> = HashMap::new();
                                 for (p, a) in params.iter().zip(args.iter()) {
-                                    subst.insert(p.clone(), a.clone());
+                                    subst.insert(p.clone(), (*a).clone());
                                 }
                                 let inlined = crate::reduce::substitute(&body, &subst);
                                 return self.static_scrutinee_ctor_impl(&inlined, visited);
@@ -11197,7 +11198,9 @@ impl<'a> Lowerer<'a> {
         match e {
             Expr::ListLit(elems, _) => Some(!elems.is_empty()),
             Expr::Apply { callee, .. } => {
-                let args = e.args();
+                // `map`/`tail`'s operand is picked BY POSITION (`args.get(1)`),
+                // so the whole spine is meant here.
+                let args = e.flatten_apply().1;
                 match callee.as_ref().callee_ref_name()? {
                     // `cons x xs` always yields a non-empty list; `list n` always
                     // an empty one. `map` preserves the source length; `tail` of
@@ -11343,7 +11346,9 @@ impl<'a> Lowerer<'a> {
                 vec![]
             }
             Expr::Apply { callee, .. } => {
-                let args = e.args();
+                // The payload slots are filled from the ctor's arguments BY
+                // INDEX, so the whole spine is meant here.
+                let args = e.flatten_apply().1;
                 let Some(name) = callee.as_ref().callee_ref_name() else {
                     return vec![];
                 };

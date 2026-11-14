@@ -7256,12 +7256,9 @@ impl TypeEnv {
                 self.validate_body_type_names(body, tyvars, from)
             }
             Expr::Lambda { body, .. } => self.validate_body_type_names(body, tyvars, from),
-            Expr::Apply { callee, .. } => {
+            Expr::Apply { callee, arg, .. } => {
                 self.validate_body_type_names(callee, tyvars, from)?;
-                for a in e.args() {
-                    self.validate_body_type_names(a, tyvars, from)?;
-                }
-                Ok(())
+                self.validate_body_type_names(arg, tyvars, from)
             }
             // A kernel has no callee name and no type of its own to validate;
             // only its arguments can carry an annotation.

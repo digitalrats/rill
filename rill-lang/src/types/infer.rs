@@ -1737,11 +1737,9 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
             }
             collect_let_decls(body, out);
         }
-        Expr::Apply { callee, .. } => {
+        Expr::Apply { callee, arg, .. } => {
             collect_let_decls(callee, out);
-            for a in e.args() {
-                collect_let_decls(a, out);
-            }
+            collect_let_decls(arg, out);
         }
         Expr::Lambda { body, .. } => collect_let_decls(body, out),
         Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => collect_let_decls(inner, out),
@@ -1844,7 +1842,7 @@ fn collect_static_calls(
             }
             collect_static_calls(result, src, bound, nodes, out);
         }
-        Expr::Apply { callee, .. } => {
+        Expr::Apply { callee, arg, .. } => {
             // Only a NAMED callee is a call edge; an expression callee (a
             // projection, a lambda) calls into the graph through whichever
             // name its own subtree mentions, which the walk below records.
@@ -1854,9 +1852,7 @@ fn collect_static_calls(
                 }
             }
             collect_static_calls(callee, src, bound, nodes, out);
-            for a in e.args() {
-                collect_static_calls(a, src, bound, nodes, out);
-            }
+            collect_static_calls(arg, src, bound, nodes, out);
         }
         // A kernel is a compiler primitive, not a call to a named definition, so
         // it contributes no edge to the static call graph — the same reason a
@@ -4021,7 +4017,7 @@ fn program_has_surface_sugar(program: &Module) -> bool {
     fn expr_has_do(e: &Expr) -> bool {
         match e {
             Expr::Do { .. } => true,
-            Expr::Apply { callee, .. } => expr_has_do(callee) || e.args().iter().any(expr_has_do),
+            Expr::Apply { callee, arg, .. } => expr_has_do(callee) || expr_has_do(arg),
             Expr::Neg(inner, _) => expr_has_do(inner),
             Expr::Annot { expr, .. } => expr_has_do(expr),
             Expr::Let { decls, body, .. } => decls.iter().any(decl_has_do) || expr_has_do(body),
@@ -5293,11 +5289,9 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Ref(name, _) => {
             out.insert(name.to_string());
         }
-        Expr::Apply { callee, .. } => {
+        Expr::Apply { callee, arg, .. } => {
             collect_ref_names(callee, out);
-            for a in e.args() {
-                collect_ref_names(a, out);
-            }
+            collect_ref_names(arg, out);
         }
         // A kernel contributes no NAME (there is no callee to resolve), but an
         // argument may reference a top-level decl whose value-rate
@@ -7298,14 +7292,22 @@ fn infer_expr_expected(
             unify_value(&ctx.env, &inner.vty, &ann, &mut ctx.subst, *span)?;
             Ok(ArrowTy::value(ctx.subst.resolve_value(&ann)))
         }
-        Expr::Apply { callee, span, .. } => match callee.as_ref() {
+        Expr::Apply { callee, arg, span } => match callee.as_ref() {
             // A named callee keeps the name-dispatched rule (builtin signature,
-            // class method, user scheme, kernel fallback).
-            Expr::Ref(name, _) => infer_apply_expected(ctx, name, e.args(), *span, expected),
+            // class method, user scheme, kernel fallback). It is dispatched with
+            // the WHOLE SPINE's arguments, because a method's arity is a
+            // property of its declaration — `f a b` is two nodes and the rule
+            // needs the pair.
+            Expr::Ref(name, _) => {
+                let (_, spine) = e.flatten_apply();
+                let args: Vec<Expr> = spine.into_iter().cloned().collect();
+                infer_apply_expected(ctx, name, &args, *span, expected)
+            }
             // Any other callee (a projection, a lambda, an application result)
             // has no name to dispatch on: infer the callee as a function value
-            // and apply its type.
-            _ => infer_apply_expr(ctx, callee, e.args(), *span, expected),
+            // and apply THIS node's one argument to it. The next node applies
+            // the next argument to the result.
+            _ => infer_apply_expr(ctx, callee, std::slice::from_ref(arg), *span, expected),
         },
         // A Prelude-internal kernel, bound at parse time. Its typing rule lives
         // in [`infer_kernel`], shared with the name-based fallback, so this node

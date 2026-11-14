@@ -389,11 +389,9 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
         Expr::Neg(inner, _) => f(inner),
         Expr::Annot { expr, .. } => f(expr),
         Expr::Lambda { body, .. } => f(body),
-        Expr::Apply { callee, .. } => {
+        Expr::Apply { callee, arg, .. } => {
             f(callee);
-            for a in e.args() {
-                f(a);
-            }
+            f(arg);
         }
         Expr::Let { decls, body, .. } => {
             for d in decls.iter().filter(|d| !d.is_type_declaration()) {
@@ -461,9 +459,7 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
 
 pub(crate) fn expr_nodes(e: &Expr) -> usize {
     match e {
-        Expr::Apply { callee, .. } => {
-            1 + expr_nodes(callee) + e.args().iter().map(expr_nodes).sum::<usize>()
-        }
+        Expr::Apply { callee, arg, .. } => 1 + expr_nodes(callee) + expr_nodes(arg),
         Expr::Lambda { body, .. } => 1 + expr_nodes(body),
         Expr::Let { decls, body, .. } => {
             1 + expr_nodes(body)
@@ -547,9 +543,7 @@ fn needs_caller_type(decl: &Decl) -> bool {
                     !d.is_type_declaration() && matches!(d.body(), Expr::FieldProject { .. })
                 }) || field_bound_let(body)
             }
-            Expr::Apply { callee, .. } => {
-                field_bound_let(callee) || e.args().iter().any(field_bound_let)
-            }
+            Expr::Apply { callee, arg, .. } => field_bound_let(callee) || field_bound_let(arg),
             Expr::Lambda { body, .. } => field_bound_let(body),
             Expr::If {
                 cond, then, els, ..
@@ -759,12 +753,8 @@ fn reduce_expr(
                 e.clone()
             }
         }
-        Expr::Apply { callee, span, .. } => {
-            let reduced_args: Vec<Expr> = e
-                .args()
-                .iter()
-                .map(|a| reduce_expr(a, ctx, cafs, reducing, mode))
-                .collect();
+        Expr::Apply { callee, arg, span } => {
+            let reduced_args: Vec<Expr> = vec![reduce_expr(arg, ctx, cafs, reducing, mode)];
             // ONE application node, so ONE inlining decision. Only a NAMED
             // callee can be a definition; anything else (a projection, a
             // lambda, a call result) is an opaque closure application that
@@ -1284,9 +1274,8 @@ mod tests {
     fn contains_name(e: &Expr, name: &str) -> bool {
         match e {
             Expr::Ref(n, _) => n == name,
-            Expr::Apply { callee, .. } => {
-                contains_name(callee.as_ref(), name)
-                    || e.args().iter().any(|a| contains_name(a, name))
+            Expr::Apply { callee, arg, .. } => {
+                contains_name(callee.as_ref(), name) || contains_name(arg.as_ref(), name)
             }
             Expr::Neg(i, _) => contains_name(i.as_ref(), name),
             Expr::Annot { expr, .. } => contains_name(expr.as_ref(), name),
@@ -1307,11 +1296,11 @@ mod tests {
         // Flatten a name-based application chain to `(name, [args])`.
         fn head(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
             match e {
-                Expr::Apply { callee, .. } => match callee.as_ref() {
-                    Expr::Ref(n, _) => Some((n.as_str(), e.args().iter().collect())),
+                Expr::Apply { callee, arg, .. } => match callee.as_ref() {
+                    Expr::Ref(n, _) => Some((n.as_str(), vec![arg.as_ref()])),
                     _ => {
                         let (n, mut all) = head(callee)?;
-                        all.extend(e.args().iter());
+                        all.push(arg.as_ref());
                         Some((n, all))
                     }
                 },
