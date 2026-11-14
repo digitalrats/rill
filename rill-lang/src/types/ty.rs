@@ -3050,6 +3050,27 @@ fn instance_from_template(
     head_args: &[String],
     from_prelude: bool,
 ) -> InstanceInfo {
+    instance_from_template_with(ty, class, bodies, head_args, "", from_prelude)
+}
+
+/// [`instance_from_template`] with an INSTANCE CONTEXT.
+///
+/// `context` is the constraint text a derived instance needs when its body
+/// calls the class on a PARAMETER: `Show (Tuple2 a b)`'s `show` calls `show` on
+/// `a` and `b`, so the instance is `Show a, Show b => Show (Tuple2 a b)` — the
+/// dictionary is a FUNCTION of the component dictionaries (GHC:
+/// `$fShowTuple2 :: Show a -> Show b -> Show (a, b)`).
+///
+/// The constraints are PARSED from the generated text rather than assembled
+/// here, so the registry records exactly what a written instance would record.
+fn instance_from_template_with(
+    ty: &str,
+    class: &str,
+    bodies: &str,
+    head_args: &[String],
+    context: &str,
+    from_prelude: bool,
+) -> InstanceInfo {
     let head = if head_args.is_empty() {
         ty.to_string()
     } else {
@@ -3060,7 +3081,18 @@ fn instance_from_template(
             .join(" ");
         format!("({} {})", ty, joined)
     };
-    let src = format!("instance {class} {head} where {{ {bodies} }}; main = ();");
+    // A MULTI-constraint context is written `(Show a, Show b) => …`; without
+    // the parentheses the parser reads `Show a` as the whole context and `,` as
+    // a declaration separator (measured: every instance then failed to parse
+    // and the registry lookup panicked).
+    let context = if context.is_empty() {
+        String::new()
+    } else if context.contains(',') {
+        format!("({context}) => ")
+    } else {
+        format!("{context} => ")
+    };
+    let src = format!("instance {context}{class} {head} where {{ {bodies} }}; main = ();");
     let toks = crate::lexer::tokenize(&src);
     debug_assert!(toks.is_ok(), "derived instance template must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
@@ -3076,6 +3108,7 @@ fn instance_from_template(
         ty,
         head_args,
         method_bodies,
+        constraints,
         ..
     } = inst
     else {
@@ -3090,7 +3123,7 @@ fn instance_from_template(
         class: class.to_string(),
         head,
         ty,
-        constraints: vec![],
+        constraints,
         head_args,
         // A derived template is declared FOR ONE concrete type, so its head
         // names that type rather than quantifying over parameters.
@@ -4697,7 +4730,18 @@ impl TypeEnv {
             }
             let head_args: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
             let bodies = tuple_show_body(arity);
-            let info = instance_from_template(&ty, "Show", &bodies, &head_args, true);
+            // `Show a, Show b => Show (Tuple2 a b)`: the body calls `show` on
+            // every component, so the dictionary is a FUNCTION of the
+            // components' dictionaries. Without the context the registry would
+            // claim a body with no evidence for `show a`, and lowering would
+            // have to invent one.
+            let context: String = head_args
+                .iter()
+                .map(|a| format!("Show {a}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let info =
+                instance_from_template_with(&ty, "Show", &bodies, &head_args, &context, true);
             self.symbols
                 .entry(owner)
                 .or_default()

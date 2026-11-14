@@ -328,6 +328,12 @@ fn unbuildable_reason(
     ty_key: &str,
     info: &InstanceInfo,
 ) -> Option<String> {
+    if std::env::var("RILL_UB").is_ok() && !info.constraints.is_empty() {
+        eprintln!(
+            "UB class={class} ty={ty_key} constraints={:?} head_args={:?} head={:?}",
+            info.constraints, info.head_args, info.head
+        );
+    }
     // Design §3.10: a constraint-parameterised instance's dictionary is a
     // FUNCTION of other dictionaries; `supers: Vec<ref>` cannot express it.
     if !info.constraints.is_empty() {
