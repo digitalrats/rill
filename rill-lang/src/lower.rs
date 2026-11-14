@@ -2989,6 +2989,33 @@ impl<'a> Lowerer<'a> {
                 // turned a partial FFI arrow in a top-level Buffer position into
                 // a value error.
                 //
+                if let Some((head_name, head_args)) = uncurry_apply_chain(e) {
+                    if head_args.len() == 1 {
+                        if let Head::Decl(decl) =
+                            self.resolve_head(&Expr::Ref(head_name.clone(), *span))
+                        {
+                            // `Decl::body()` (and therefore `has_bang_param`)
+                            // panics on a declaration variant, so the shape test
+                            // comes FIRST: only a definition with a body reaches it.
+                            let plain = matches!(
+                                &decl,
+                                Decl::Eval { body, .. }
+                                    if matches!(body, Expr::Lambda { params, .. } if params.len() == 1)
+                            ) && decl.sig().is_none()
+                                && !crate::reduce::has_bang_param(&decl)
+                                && !self.env.is_constrained(&head_name, self.module);
+                            if plain && self.inline_refusal(&head_name, &decl).is_none() {
+                                return self.apply_decl(
+                                    &head_name,
+                                    &decl,
+                                    &head_args[0],
+                                    expected,
+                                    *span,
+                                );
+                            }
+                        }
+                    }
+                }
                 let (name, call_args): (String, Vec<Expr>) = match uncurry_apply_chain(e) {
                     Some((name, all_args)) => (name, all_args),
                     None => match callee_expr.as_ref().callee_ref_name() {
@@ -6577,6 +6604,40 @@ impl<'a> Lowerer<'a> {
     /// This is where a class-constrained body learns the CALLER's
     /// instantiation: `g :: Num a => a; g = fromInteger 5` used at `Int` makes
     /// `Num` `Int`, which is GHC's `@a $dNum` written the other way round.
+    /// Why a definition may NOT be inlined at an application site.
+    ///
+    /// Inlining is REPLACING A NAME WITH ITS BODY at the call site, so it
+    /// terminates only when the body does not contain the name again. A
+    /// RECURSIVE definition therefore cannot be inlined at all: each step would
+    /// re-enter `apply_decl` while LOW ERING (not while running), and the
+    /// compiler would recurse forever — measured: `even2`/`odd2` and every
+    /// `bang_patterns` case aborted with `stack overflow` as soon as the wire
+    /// reached them.
+    ///
+    /// A closure does not have this problem: the body is compiled ONCE into a
+    /// fragment, and a self-reference reads the shared cell (the STG update
+    /// frame). That is why a recursive definition needs the CLOSURE form and a
+    /// non-recursive one may take either.
+    ///
+    /// `None` means "do not inline"; the caller falls through to the closure
+    /// path, which already handles recursion, currying and partial application.
+    fn inline_refusal(&self, name: &str, decl: &Decl) -> Option<&'static str> {
+        // The DECLARATION's own body decides, not `recursive_locals`: that set is
+        // built from THIS module's own bodies, so it is blind to a recursive
+        // Prelude definition (`from`) and to a `let`-local group. Measured: both
+        // still overflowed the compiler until this test used the decl itself.
+        if !decl.is_type_declaration() && crate::reduce::is_self_recursive(decl) {
+            return Some("recursive definition");
+        }
+        if self.recursive_locals.contains(name) {
+            return Some("mutually recursive definition");
+        }
+        if self.policy.allow_cycles && self.env.is_constrained(name, self.module) {
+            return Some("class-constrained definition in complete mode");
+        }
+        None
+    }
+
     fn apply_decl(
         &mut self,
         name: &str,
@@ -6585,23 +6646,86 @@ impl<'a> Lowerer<'a> {
         expected: Option<&ValueTy>,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        let arg_ty = self.value_ty_at((arg.span().start, arg.span().end));
+        // The refusal holds for EVERY caller, not only for the one wired today.
+        //
+        // A `debug_assert` would disappear in release, where the damage is a
+        // COMPILE-TIME infinite recursion (`stack overflow`, SIGABRT) rather than
+        // a wrong answer — the worst failure mode to leave unguarded. Reporting
+        // is also the honest answer: this path does not implement the form.
+        if let Some(why) = self.inline_refusal(name, decl) {
+            return Err(CompileError::Unsupported(format!(
+                "cannot inline `{name}` ({why}); it needs the closure form"
+            )));
+        }
+        // A BANG parameter forces its argument in the FRAGMENT's entry block
+        // (`lower_fragment` emits the `ValueForce` right after binding it).
+        // Inlining has no entry block — the register is simply placed in scope —
+        // so the force would be DROPPED and the definition would stop being
+        // strict. Measured: `f !x = 1.0; f (countdown 2000.0)` must force, and
+        // `assert_forces_argument` caught the inline form not doing so.
+        if crate::reduce::has_bang_param(decl) {
+            return Err(CompileError::Unsupported(format!(
+                "cannot inline `{name}` (bang parameter); it needs the closure form"
+            )));
+        }
         let recorded = self
             .decl_param_tys
             .get(&(decl.body().span().start, decl.body().span().end))
             .or_else(|| self.fn_param_tys.get(name))
             .cloned()
             .unwrap_or_default();
-        let param_tys = self.instantiate_param_tys(&recorded);
+        // ONE instantiation map for the WHOLE scheme: parameters AND result.
+        //
+        // Instantiating the parameters alone leaves the result naming an
+        // INFERENCE variable (`decl_result_tys` is keyed by the declaration's
+        // own scheme, so `snd`'s result is `Var(294)` — measured). The fresh
+        // variables in `subst` are `Var(16)`/`Var(17)`, so `subst.resolve` on
+        // `Var(294)` answers the dangling variable itself, and the caller then
+        // reads it through `concrete_or_double` as `Double`.
+        //
+        // A scheme is instantiated as a UNIT (Haskell 2010 §4.6): `forall a b. a
+        // -> b` becomes `t1 -> t2`, never `t1 -> b`.
+        let mut inst: HashMap<u32, u32> = HashMap::new();
+        let param_tys: Vec<ValueTy> = recorded
+            .iter()
+            .map(|t| self.instantiate_one(t, &mut inst))
+            .collect();
+        // UNIFY BEFORE APPLYING.
+        //
+        // The order matters and is the whole point: the parameter type has to be
+        // SOLVED before the argument is lowered, because lowering an argument at
+        // an unsolved `Var` commits the wrong representation (a `Var` becomes
+        // `Double` through `concrete_or_double`, and the body's own
+        // `fromInteger` then converts to the wrong type — measured on
+        // `ixmap`'s `snd p`).
+        //
+        // The argument's type is therefore obtained WITHOUT lowering it:
+        // `value_ty_at` has it when inference recorded the place (a literal, a
+        // constructor call), and `peek_value_ty` recovers it otherwise (a bare
+        // variable reads its `value_locals` binding). Only then is the argument
+        // lowered, at the SOLVED parameter type.
+        let arg_known = self
+            .value_ty_at((arg.span().start, arg.span().end))
+            .or_else(|| self.peek_value_ty(arg));
         let mut subst = Subst::default();
-        if let (Some(pt), Some(at)) = (param_tys.first(), arg_ty.as_ref()) {
+        if let (Some(pt), Some(at)) = (param_tys.first(), arg_known.as_ref()) {
             let _ = crate::types::unify::unify_value(self.env, pt, at, &mut subst, span);
         }
-        let ret = self
+        let solved_param = param_tys.first().map(|t| subst.resolve_value(t));
+        let (arg_reg, arg_ty) = match &solved_param {
+            Some(exp) => self.lower_value_expected(arg, Some(exp))?,
+            None => self.lower_value(arg)?,
+        };
+        let mut subst = Subst::default();
+        if let Some(pt) = param_tys.first() {
+            let _ = crate::types::unify::unify_value(self.env, pt, &arg_ty, &mut subst, span);
+        }
+        let ret_recorded = self
             .decl_result_tys
             .get(name)
             .and_then(|v| v.first())
             .cloned();
+        let ret = ret_recorded.map(|t| self.instantiate_one(&t, &mut inst));
         if let (Some(r), Some(exp)) = (ret.as_ref(), expected) {
             let _ = crate::types::unify::unify_value(self.env, r, exp, &mut subst, span);
         }
@@ -6623,7 +6747,16 @@ impl<'a> Lowerer<'a> {
             }
         }
         let saved_inlining = self.inlining_def.replace(ctx_map);
-        let res = self.apply_decl_body(name, decl, arg, remaining.first().cloned(), span);
+        let res = self.apply_decl_body(
+            name,
+            decl,
+            arg,
+            arg_reg,
+            arg_ty,
+            remaining.first().cloned(),
+            expected,
+            span,
+        );
         self.inlining_def = saved_inlining;
         let (r, _body_ty) = res?;
         Ok((r, ret_ty))
@@ -6681,20 +6814,19 @@ impl<'a> Lowerer<'a> {
         name: &str,
         decl: &Decl,
         arg: &Expr,
+        arg_reg: usize,
+        arg_ty: ValueTy,
         param_ty: Option<ValueTy>,
+        result_expected: Option<&ValueTy>,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        let _ = name;
+        let _ = (name, param_ty);
         let (params, body) = crate::types::infer::effective_decl_params(decl);
         if params.is_empty() {
             // A nullary definition applied to an argument is an application of a
             // non-function; the type system already rejected it.
             return self.lower_value(&body);
         }
-        let (arg_reg, arg_ty) = match &param_ty {
-            Some(exp) => self.lower_value_expected(arg, Some(exp))?,
-            None => self.lower_value(arg)?,
-        };
         let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         scope.insert(params[0].name.clone(), (arg_reg, arg_ty));
@@ -6707,9 +6839,9 @@ impl<'a> Lowerer<'a> {
                 body: Box::new(body),
                 span,
             };
-            self.lower_value(&remaining)
+            self.lower_value_expected(&remaining, result_expected)
         } else {
-            self.lower_with_where_defs(decl.where_decls(), &body, None)
+            self.lower_with_where_defs(decl.where_decls(), &body, result_expected)
         };
         self.value_locals.pop();
         self.value_local_ctors.pop();
