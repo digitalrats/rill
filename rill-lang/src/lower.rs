@@ -6508,12 +6508,16 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let body = decl.body();
-        let Expr::Apply { callee, .. } = body else {
+        let Expr::Apply { .. } = body else {
             return None;
         };
-        let args = body.args();
+        // The WHOLE argument list, which is the spine's: `mempty @a` is one node
+        // but `mappend x y` is two, and this asks how many the binding supplied
+        // against how many the method declares.
+        let (head, spine) = body.flatten_apply();
+        let args: Vec<&Expr> = spine;
         // Only a NAMED callee can be a class method.
-        let callee = callee.as_ref().callee_ref_name()?;
+        let callee = head.callee_ref_name()?;
         let class_name = self.env.class_of_method(callee, self.module)?;
         let class_info = self.class_of(&class_name)?;
         if class_info.arity == 0 {
@@ -6525,7 +6529,10 @@ impl<'a> Lowerer<'a> {
             .find(|(m, _)| m == callee)
             .map(|(_, s)| s.clone())?;
         let declared = sig.sig_arg_count();
-        (args.len() < declared).then(|| (args.to_vec(), declared - args.len()))
+        (args.len() < declared).then(|| {
+            let owned: Vec<Expr> = args.iter().map(|a| (*a).clone()).collect();
+            (owned, declared - args.len())
+        })
     }
 
     /// The method name [`Self::under_applied_method_body`] found, when the
