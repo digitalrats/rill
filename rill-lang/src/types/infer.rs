@@ -3621,12 +3621,25 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
     // diagnostic depend on the hash seed: one instance with two real defects
     // (`bind` unknown AND `return` recursive) reported either, at random.
     // A compiler must report the same thing twice for the same input.
-    // EVERY module's instances: this is a registry-wide integrity walk, not a
-    // reader-scoped query.
+    // THE CONTEXT'S OWN MODULE, and nothing else. A `Ctx` types exactly one
+    // module (`Self::module`), so a body it types must be one that module
+    // DECLARED. Walking `ctx.env.symbols.values()` here read every module's
+    // instances through this one context: a prelude instance body was typed with
+    // the USER's module as its scope, so `data Maybe = Maybe { v: Double }` in a
+    // user module turned the prelude's `instance Functor Maybe` body
+    // (`case m of { Nothing -> … }`) into `unknown constructor 'Nothing' for
+    // 'Maybe'` — merely DECLARING a colliding type failed the compile, which
+    // GHC 9.10.3 accepts (a local declaration shadows the import).
+    //
+    // Each module validates its own instances in its own phase instead: the
+    // prelude in the prelude's context, `Main` in `Main`'s. No cross-module walk,
+    // and no ambient "current module" that has to be switched and restored —
+    // that switching IS the shared mutable state this whole change removes.
     let mut keys: Vec<(String, String)> = ctx
         .env
         .symbols
-        .values()
+        .get(&ctx.module)
+        .into_iter()
         .flat_map(|syms| syms.instances.iter())
         .flat_map(|(class, by_ty)| by_ty.keys().map(|ty_name| (class.clone(), ty_name.clone())))
         .collect();

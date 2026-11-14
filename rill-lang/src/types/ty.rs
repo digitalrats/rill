@@ -5065,6 +5065,19 @@ impl TypeEnv {
         if let Some(one) = self.declared_in(m, name) {
             if one.space == space && !routes.iter().any(|r| r.module == m) {
                 routes.push(one);
+                // SHADOWING, not ambiguity: a module's OWN declaration takes
+                // precedence over everything it imports, so the search stops
+                // here (§5.5.2's ambiguity is between two IMPORTED entities,
+                // never between a local one and an import). Measured on GHC
+                // 9.10.3: `import A` (declaring `Maybe`) together with a local
+                // `data Maybe` compiles, while `import A; import B` with the
+                // same name in both reports `Ambiguous occurrence`.
+                //
+                // Continuing here made `data Maybe = Maybe { v: Double }` — and
+                // every user type sharing a name with a compiler-supplied one
+                // (`Maybe`, `List`, `Either`, `Array`, `Tuple2`) — resolve to
+                // TWO routes and report a false ambiguity.
+                return;
             }
         }
         for dep in self.imports_of(m).iter().copied() {
@@ -8703,11 +8716,14 @@ mod resolution_tests {
 
     #[test]
     fn a_capability_is_shadowed_by_a_declaration_not_ambiguous() {
-        // A module that IMPORTS the `Compiler` module and declares `Pair` itself
-        // has TWO entities for one name. GHC 9.10.3 measures exactly this: a
-        // user `data Maybe` beside the Prelude's is `Ambiguous occurrence
-        // 'Maybe'`, never a shadow (M4/M5). The seeded tier is no longer a
-        // special case — it is the `Compiler` module's own declaration.
+        // A module that IMPORTS the `Compiler` module and declares the same name
+        // itself SHADOWS it. MEASURED on GHC 9.10.3: `data Maybe = LocalMaybe`
+        // under the implicit Prelude compiles, and so does `import A` plus a
+        // local `data Maybe` — while `import A; import B` with the name in both
+        // is `Ambiguous occurrence 'Maybe'`. §5.5.2's ambiguity is between two
+        // IMPORTED entities; a local declaration wins. The seeded tier is no
+        // special case — it is the `Compiler` module's own declaration, and the
+        // ordinary shadowing rule applies to it like any other import.
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let c = env
             .modules
@@ -8728,9 +8744,9 @@ mod resolution_tests {
         assert!(
             matches!(
                 env.resolve("Tuple2", NameSpace::Type, m),
-                Resolution::Ambiguous(_)
+                Resolution::Declared(b) if b.module == m
             ),
-            "`Compiler.Pair` and `Test.Pair` are two entities, so the use is ambiguous"
+            "the module's own `Tuple2` shadows the imported one"
         );
     }
 
@@ -8806,11 +8822,18 @@ mod resolution_tests {
     }
 
     #[test]
-    fn a_declaration_of_a_seeded_name_is_ambiguous() {
-        // The human's measurement of GHC 9.10.3: `import Prelude` plus a user
-        // `data Maybe` is `Ambiguous occurrence 'Maybe'` — the Prelude's and the
-        // user's are EQUALS. `import Prelude hiding (Maybe)` is what makes the
-        // declaration legal, and that is an import question, not a tier one.
+    fn a_declaration_of_a_seeded_name_shadows_it() {
+        // MEASURED on GHC 9.10.3 (module Main, implicit Prelude):
+        //
+        //     data Maybe = LocalMaybe
+        //     main = print (case LocalMaybe of LocalMaybe -> 1)
+        //
+        // compiles. A module's OWN declaration shadows what it imports; §5.5.2's
+        // ambiguity is between two IMPORTED entities (`import A; import B` with
+        // the same name in both: `Ambiguous occurrence 'Maybe'`, measured).
+        // An earlier reading of this file claimed the local-vs-import case was
+        // the ambiguous one; that was wrong, and it made merely DECLARING a
+        // colliding type a compile error.
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let c = env
             .modules
@@ -8830,12 +8853,16 @@ mod resolution_tests {
             },
         )
         .expect("a colliding declaration is LEGAL");
+        // The OWN declaration wins outright: one route, not two. Reporting
+        // `Ambiguous` here made every user type sharing a name with a
+        // compiler-supplied one (`Maybe`, `List`, `Either`, `Array`, `Tuple2`)
+        // unusable.
         assert!(
             matches!(
                 env.resolve("Maybe", NameSpace::Type, m),
-                Resolution::Ambiguous(_)
+                Resolution::Declared(_)
             ),
-            "the declaration is legal; the USE is ambiguous (§5.5.2)"
+            "a local declaration shadows its imports (§5.5.2)"
         );
     }
 }
@@ -9048,12 +9075,16 @@ mod ownership_resolution_tests {
             },
         )
         .expect("M.Pair");
+        // The test's NAME states the rule the measurement supports: the module's
+        // own declaration shadows the imported one. The assertion used to
+        // contradict it (`Ambiguous`), which is also what made a user type
+        // sharing a compiler-supplied name unusable.
         assert!(
             matches!(
                 env.resolve("Tuple2", NameSpace::Type, m),
-                Resolution::Ambiguous(_)
+                Resolution::Declared(b) if b.module == m
             ),
-            "the seeded name belongs to Compiler, so a second declaration is ambiguous"
+            "M's own `Tuple2` shadows the Compiler one; only two IMPORTS are ambiguous"
         );
     }
 
