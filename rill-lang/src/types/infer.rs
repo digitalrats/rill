@@ -3227,7 +3227,7 @@ fn constrained_decl_sig(decl: &Decl) -> Option<&crate::ast::TypeExpr> {
 
 /// The `(class, type variable)` constraints of a signature, looking through a
 /// `forall` wrapper. Empty for an unconstrained signature.
-fn sig_constraints(sig: &crate::ast::TypeExpr) -> &[(String, String)] {
+pub(crate) fn sig_constraints(sig: &crate::ast::TypeExpr) -> &[(String, String)] {
     match sig {
         crate::ast::TypeExpr::TConstrained(cs, _) => cs,
         crate::ast::TypeExpr::TForall(_, inner) => sig_constraints(inner),

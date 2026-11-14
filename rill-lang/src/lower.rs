@@ -792,6 +792,12 @@ struct Lowerer<'a> {
     /// mention the constrained class, so a self- or mutually-recursive call
     /// cannot be specialized eagerly (there is no dictionary to thread).
     constrained_lifting: HashSet<String>,
+    /// The INSTANTIATED class context of the definition whose body is being
+    /// inlined RIGHT NOW: class name → the type its variable became at this call
+    /// site. A GIVEN witness (`Dict`) inside that body names a dictionary the
+    /// CALLER supplies, so this is what resolves it — see
+    /// [`Lowerer::dict_instance_from_scheme`].
+    inlining_def: Option<HashMap<String, ValueTy>>,
     /// Head-argument bindings of a constraint instance (`instance (Monad m) =>
     /// Arrow (Kleisli m)`): head arg name → concrete type taken from the
     /// call-site concrete container's LEADING args. The instance body's own
@@ -6859,6 +6865,39 @@ impl<'a> Lowerer<'a> {
             crate::types::infer::sig_ty_to_vty(env, ret_te, &bindings, &mut vars, &mut || {
                 self.fresh_sig_var()
             })?;
+        // THE INSTANTIATED CLASS CONTEXT: class name → the type its variable
+        // became here. A GIVEN witness (`Dict`) inside this body names a
+        // dictionary the caller supplies, and this is what resolves it —
+        // `g :: Num a => a; g = fromInteger 5` applied at `Int` makes `Num`
+        // `Int`, so the inner `fromInteger` converts to `Int`.
+        let inlined_constraints: HashMap<String, ValueTy> = {
+            let sig = decl
+                .sig()
+                .or_else(|| self.env.constrained_sig(name, self.module))
+                .expect("a constrained definition carries a signature");
+            crate::types::infer::sig_constraints(sig)
+                .iter()
+                .filter_map(|(class, var)| {
+                    // A NULLARY definition has no arguments to solve its
+                    // variables from, so the CALLER's expectation is the only
+                    // source — and for a class-constrained nullary binding that
+                    // IS GHC's `@a` instantiation (`h :: Num b => b` used at
+                    // `Int` passes `$fNumInt`). `bindings` wins when a parameter
+                    // solved it; otherwise the expectation supplies the type.
+                    bindings
+                        .get(var)
+                        .cloned()
+                        .or_else(|| {
+                            expected.map(|e| match e {
+                                ValueTy::Thunk(_, ret) => ret.as_ref().clone(),
+                                other => other.clone(),
+                            })
+                        })
+                        .map(|ty| (class.clone(), ty))
+                })
+                .collect()
+        };
+        let saved_inlining = self.inlining_def.replace(inlined_constraints);
         let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         for (i, (r, t)) in lowered.iter().enumerate() {
@@ -6914,6 +6953,7 @@ impl<'a> Lowerer<'a> {
         );
         self.value_locals.pop();
         self.value_local_ctors.pop();
+        self.inlining_def = saved_inlining;
         let (r, t) = res?;
         check_specialized_result(self.env, name, &t, &sig_ret, span)?;
         Ok((r, t))
@@ -7427,11 +7467,19 @@ impl<'a> Lowerer<'a> {
                         // one judgement about the program (`h + 2.5` → `Double`),
                         // and re-deriving it here from a coarser static type
                         // would be a second judgement that can disagree.
+                        // Inference's decision for THIS reference is the class variable's
+                        // type (measured: `g :: Num a => a` used at
+                        // `show (g :: Int)` records `Num -> Int` at the
+                        // REFERENCE's span, while the body's own span keeps
+                        // `Dict`). A `Dict` here names a witness this reference
+                        // is instantiating, so it is NOT an answer — the
+                        // reference's recorded type is.
                         let inferred = self
                             .dict_selections
                             .iter()
-                            .find(|((sp, _), _)| *sp == span)
-                            .map(|(_, ty)| ty.clone());
+                            .filter(|((sp, _), _)| *sp == span)
+                            .map(|(_, ty)| ty.clone())
+                            .find(|t| !matches!(t, ValueTy::Dict(_)));
                         let exp = inferred.as_ref().or(expected);
                         let (r, ty) =
                             self.lower_constrained_apply_inner(name, &decl, &[], exp, span)?;
@@ -8303,10 +8351,25 @@ impl<'a> Lowerer<'a> {
             .dict_selections
             .get(&(span, class_name.to_string()))?
             .clone();
-        // A GIVEN witness (`Dict("Ord")`) has no concrete instance to lower
-        // here; those flows keep their existing path.
+        // A GIVEN witness (`Dict("Ord")`) is NOT "no instance": it says the
+        // dictionary comes from the ENCLOSING definition's context, so the
+        // instance is decided by what that definition was instantiated at.
+        //
+        // Measured on `g :: Num a => a; g = fromInteger 5` applied at
+        // `show (g :: Int)`: inference records `Dict(#9)` for the call inside
+        // `g` (correct — that call really is inside a class-constrained body)
+        // and `Int` for the call site. GHC compiles the same program as
+        // `g = \\@a $dNum -> fromInteger @a $dNum (IS 5#)`, i.e. the dictionary is
+        // a PARAMETER and the caller supplies it. Returning `None` here made
+        // lowering re-derive the instance from a type it did not have, and the
+        // whole chain reported "expected type not concrete".
+        //
+        // So a witness is resolved through the ENCLOSING SCHEME's constraint:
+        // the class is the one being asked for, and the type is the one this
+        // definition is instantiated at. `current_def` names that definition
+        // while its body is being inlined.
         if matches!(evidence, ValueTy::Dict(_)) {
-            return None;
+            return self.dict_instance_from_scheme(class_name, span);
         }
         let key = crate::types::ty::value_type_key(self.env, &evidence)
             .or_else(|| self.env.type_name_of_vty(&evidence))?;
@@ -8318,6 +8381,43 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         Some((key, crate::types::infer::ClassVarSubst::Ty(evidence)))
+    }
+
+    /// Resolve a GIVEN witness (`Dict`) to the instance this definition is
+    /// instantiated at.
+    ///
+    /// The dictionary inside a class-constrained body is a PARAMETER of that
+    /// body: `g :: Num a => a; g = fromInteger 5` compiles (GHC 9.10.3,
+    /// `-ddump-ds`) to
+    ///
+    /// ```text
+    /// g = \@a $dNum -> fromInteger @a $dNum (IS 5#)
+    /// ```
+    ///
+    /// so the instance is whatever the CALLER instantiated `a` at. While the
+    /// body is being inlined, [`Lowerer::inlining_def`] carries that binding, and
+    /// this looks the class up in it.
+    ///
+    /// `None` when no definition is being inlined (the witness belongs to some
+    /// other path) or when the instantiation is not concrete — in which case
+    /// there is genuinely nothing to dispatch on here, which is what the caller
+    /// already handles.
+    fn dict_instance_from_scheme(
+        &self,
+        class_name: &str,
+        span: Span,
+    ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
+        let _ = span;
+        let ctx_map = self.inlining_def.as_ref()?;
+        let ty = ctx_map.get(class_name)?.clone();
+        if !is_concrete_ty(&ty) {
+            return None;
+        }
+        let key = crate::types::ty::value_type_key(self.env, &ty)
+            .or_else(|| self.env.type_name_of_vty(&ty))?;
+        self.env
+            .instance_of(class_name, key.as_str(), self.module)
+            .map(|_| (key, crate::types::infer::ClassVarSubst::Ty(ty)))
     }
 
     /// Lower a newtype constructor application (`Hz 440.0`).
@@ -12774,6 +12874,7 @@ fn lower_module(
         value_inline: HashSet::new(),
         method_lifting: HashSet::new(),
         constrained_lifting: HashSet::new(),
+        inlining_def: None,
         head_arg_bindings: HashMap::new(),
         fragments: Vec::new(),
         fragment_captures: Vec::new(),
@@ -13347,6 +13448,7 @@ mod tests {
             value_inline: HashSet::new(),
             method_lifting: HashSet::new(),
             constrained_lifting: HashSet::new(),
+            inlining_def: None,
             head_arg_bindings: HashMap::new(),
             fragments: Vec::new(),
             fragment_captures: Vec::new(),
