@@ -5366,16 +5366,25 @@ impl<'a> Lowerer<'a> {
             Expr::ListLit(elems, _) => {
                 // `[]` is `Nil` — the only empty-list representation.
                 if elems.is_empty() {
+                    // `[]` is the `Nil` constructor of `data [a] = [] | a : [a]`
+                    // (Haskell 2010 §4.1.3) and it is POLYMORPHIC in `a`. Its
+                    // element type is whatever the position expects; a hard-coded
+                    // `Double` made `q :: [Int]; q = []` untypeable.
+                    let elem = match expected {
+                        Some(ValueTy::Con(n, args))
+                            if n.is(self.env, "List") && args.len() == 1 =>
+                        {
+                            args[0].clone()
+                        }
+                        _ => ValueTy::Double,
+                    };
                     let dst = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueCallBuiltin {
                         dst,
                         op: ValueBuiltinOp::Nil,
                         args: Vec::new(),
                     });
-                    return Ok((
-                        dst,
-                        ValueTy::Con(self.env.intern("List"), vec![ValueTy::Double]),
-                    ));
+                    return Ok((dst, ValueTy::Con(self.env.intern("List"), vec![elem])));
                 }
                 let mut regs = Vec::with_capacity(elems.len());
                 let mut elem_ty = ValueTy::Double;

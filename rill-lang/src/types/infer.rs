@@ -7838,9 +7838,16 @@ fn infer_expr_expected(
                     elem_ty = Some(et);
                 }
             }
-            let elem_ty = elem_ty
-                .map(|t| ctx.subst.resolve_value(&t))
-                .unwrap_or(ValueTy::Double);
+            // An EMPTY list has no element to read a type off, so its element is
+            // the expectation's (a `List t` position), or a FRESH variable — a
+            // list literal is the `[]`/`:` constructors applied, and `[]` is
+            // `[a]` for every `a` (Haskell 2010 §4.1.3: `data [a] = [] | a : [a]`).
+            // Hard-coding `Double` here made `q :: [Int]; q = []` a type error
+            // and `[]` in any non-Double position unusable.
+            let elem_ty = match elem_ty {
+                Some(t) => ctx.subst.resolve_value(&t),
+                None => want_elem.unwrap_or_else(|| ctx.fresh_vty()),
+            };
             Ok(ArrowTy::value_channel(ValueTy::Con(
                 ctx.env.intern("List"),
                 vec![elem_ty],
