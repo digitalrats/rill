@@ -3028,6 +3028,18 @@ struct InlineCall<'a> {
     span: Span,
 }
 
+/// A container type's ARGUMENT list, as the text that distinguishes one
+/// inlining of an instance from another.
+///
+/// `Tuple2 Int Int` → `[Int, Int]`; a type with no arguments yields `[]`. Only
+/// the arguments matter: the head name is already in the key.
+fn type_key_spelling(t: &ValueTy) -> String {
+    match t {
+        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => format!("{args:?}"),
+        _ => String::new(),
+    }
+}
+
 /// Inline an instance body; see [`InlineCall`].
 fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, CompileError> {
     let InlineCall {
@@ -3053,9 +3065,19 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         bind_constraint_instance(ctx, class_name, ty_name, container, span)?;
     }
     // 2. Recursion guard on BODY re-entry only.
+    //
+    // The key carries the INSTANCE ARGUMENTS, not just the head name: an
+    // instance's body is inlined per call site, so `Show (Tuple2 a b)` at
+    // `Tuple2 Int Int` and at `Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)` are
+    // DIFFERENT inlinings of the same instance. Keyed by the head alone they
+    // collided, and the second one was refused as "recursive" — measured:
+    // `show ((1,2),(3,4))` reported `recursive typeclass method \`show\` for type
+    // \`Tuple2\`` while GHC answers `"((1,2),(3,4))"`. The guard still catches a
+    // genuinely cyclic instance, because that one re-enters at the SAME
+    // arguments.
     let key = (
         class_name.to_string(),
-        ty_name.to_string(),
+        format!("{} {:?}", ty_name, container.map(type_key_spelling)),
         method.to_string(),
     );
     if ctx.method_lifting.contains(&key) {
