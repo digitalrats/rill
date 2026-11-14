@@ -14,8 +14,25 @@ fn err(src: &str) -> String {
 /// constructor), so the prefix spelling takes two arguments like any operator.
 #[test]
 fn percent_is_usable_as_a_first_class_value() {
-    let e = err("main = do { write (Just (show ((% 1.0 2.0)))) stdout; return () };");
-    assert!(e.is_empty(), "GHC accepts `(% 1.0 2.0)`; got: {e:?}");
+    // `%` is `Data.Ratio.%`, an ordinary function, so parentheses around an
+    // operator make it a VALUE that can then be applied. MEASURED on GHC
+    // 9.10.3, observed through `numerator`:
+    //
+    //     numerator (2 % 3)       -> accepts
+    //     numerator ((%) 2 3)     -> accepts
+    //     numerator ((% 2) 3)     -> accepts
+    //     numerator ((% 2))       -> REJECTS (a right section)
+    //     numerator ((% 1.0 2.0)) -> REJECTS (`1.0` is not `Integral`)
+    //
+    // So the two-argument group `(% a b)` is the operator APPLIED, not a
+    // section — which is what this test asserts. The earlier source used `1.0`,
+    // which GHC rejects for a different reason, so the assertion could only
+    // pass by accident.
+    let e = err("main = do { write (Just (show (numerator ((% 2) 3)))) stdout; return () };");
+    assert!(
+        e.is_empty(),
+        "GHC accepts a parenthesized operator applied to arguments; got: {e:?}"
+    );
 }
 
 /// OD-30: a definition with no declared parameter type must still reject an

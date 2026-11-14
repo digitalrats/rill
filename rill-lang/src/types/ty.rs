@@ -3327,6 +3327,16 @@ pub fn tuple_name(arity: usize) -> String {
     format!("Tuple{arity}")
 }
 
+/// Whether `name` is a TUPLE type constructor's spelling (`Tuple2`, `Tuple3`).
+///
+/// The parser needs this to tell the bare-constructor form `(,) Int` (a type
+/// constructor applied AFTER its parentheses) from an ordinary tuple TYPE
+/// `(a, b)`, which absorbs its components inside them.
+pub fn is_tuple_name(name: &str) -> bool {
+    name.strip_prefix("Tuple")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     ("List", 1),        // elem
     ("Maybe", 1),       // a

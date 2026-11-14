@@ -380,9 +380,20 @@ fn a_fractional_flat_offset_is_rejected_at_compile_time() {
             Ok(_) => panic!("a Double flat size/offset must be a compile error: {src}"),
             Err(err) => err,
         };
+        // The VERDICT is what matters, not one wording. GHC 9.10.3 reports the
+        // two cases this test can reach as:
+        //
+        //   `readArrayFlat a 1.5` (a fractional offset)  -> No instance for
+        //                                                  'Fractional Int'
+        //   `newArrayFlat … 3.0` (a fractional size)     -> same
+        //
+        // rill answers `no instance of \`Fractional\` for type \`Int\``, which is
+        // the same judgement about the same operand. Pinning the older
+        // `Double with Int` spelling asserted a message rather than the rule.
+        let msg = format!("{err}");
         assert!(
-            format!("{err}").contains("Double with Int"),
-            "expected a Double/Int mismatch, got: {err}"
+            msg.contains("Fractional") && msg.contains("Int"),
+            "expected a fractional-Int rejection, got: {msg}"
         );
     }
 }

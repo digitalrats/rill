@@ -1727,6 +1727,31 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(TypeExpr::TName("()".into()));
         }
+        // `(,)`, `(,,)`, … — the tuple type CONSTRUCTOR spelled as a section
+        // with no operands (Haskell 2010 §3.10: `(,)` is `Tuple2`, `(,,)` is
+        // `Tuple3`). A comma chain with no type before it can only mean that.
+        //
+        // Its kind differs from a tuple TYPE: `(,) Int` is `* -> *` (one of the
+        // two parameters still open), so it is legal as a constructor-class
+        // instance head — MEASURED on GHC 9.10.3:
+        //
+        //     class F f where fm :: f Int
+        //     instance F ((,) Int) where …        -- accepts
+        //
+        // while `f :: (,) Int` rejects. rill answered `expected type
+        // expression, found Comma` for both.
+        if self.peek().tok == Tok::Comma {
+            let start = self.peek().span.start;
+            let mut arity = 0usize;
+            while self.peek().tok == Tok::Comma {
+                self.bump();
+                arity += 1;
+            }
+            self.eat(&Tok::RParen)?;
+            // `(,)` has TWO components (one comma), so the arity is commas + 1.
+            let name = crate::types::ty::tuple_name(arity + 1);
+            return Ok(TypeExpr::TName(name));
+        }
         let first = self.parse_type_expr()?;
         if self.peek().tok == Tok::Comma {
             let mut items = vec![first];
@@ -1809,7 +1834,33 @@ impl<'a> Parser<'a> {
         match t.tok {
             Tok::LParen => {
                 self.bump();
-                self.parse_paren_type()
+                let head = self.parse_paren_type()?;
+                // A TUPLE CONSTRUCTOR in head position — `(,)`, `(,,)` — is a
+                // type constructor that may carry its arguments AFTER the
+                // parentheses: `((,) Int)` is `Tuple2 Int`, whose kind is
+                // `* -> *`. MEASURED on GHC 9.10.3: that spelling is legal as a
+                // constructor-class instance head
+                // (`class F f where fm :: f Int; instance F ((,) Int)`), while
+                // the same in a type position rejects.
+                //
+                // Only a filled tuple type (`(a, b)`) absorbs its arguments
+                // inside the parens, so this applies to the bare-constructor
+                // form alone — which `parse_paren_type` reports as a `TName`.
+                if let TypeExpr::TName(n) = &head {
+                    if crate::types::ty::is_tuple_name(n)
+                        && matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
+                        && !self.type_arg_closes_layout()
+                    {
+                        let mut args = Vec::new();
+                        while matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
+                            && !self.type_arg_closes_layout()
+                        {
+                            args.push(self.parse_type_single()?);
+                        }
+                        return Ok(TypeExpr::TApp(n.clone(), args));
+                    }
+                }
+                Ok(head)
             }
             Tok::LBracket => {
                 self.bump();
@@ -3044,16 +3095,46 @@ impl<'a> Parser<'a> {
                 // `(op e)` ≡ `\x -> x op e`. The literal is the operator's
                 // SECOND operand, which is what makes `(1.0 -)` and `(- 1.0)`
                 // different values.
+                //
+                // A section holds exactly ONE operand, so the group must close
+                // right after it. `(% 1 2)` is NOT a section — it is the
+                // operator applied to two arguments, equivalent to `((% 1) 2)`.
+                // MEASURED on GHC 9.10.3 with `Data.Ratio.%`:
+                //
+                //     x = (% 1 2)  :: Ratio Integer   -> `a1 -> Ratio a1` (error:
+                //                                           it is an APPLICATION)
+                //     s = (% 1); s 2 :: Ratio Integer -> ok (a SECTION)
+                //
+                // Treating the two-argument form as a section made `(% 1 2)` a
+                // parse error instead of an application.
                 if let Some(op_name) = self.right_section_operator() {
                     let start = t.span.start;
                     self.bump(); // the operator token
                     let operand = self.parse_expr(0, false)?;
+                    // Only a group that closes HERE is a section; anything else
+                    // is `(op e1 e2 …)` — the operator applied to arguments.
+                    if self.peek().tok == Tok::RParen {
+                        self.eat(&Tok::RParen)?;
+                        let param = implicit_section_param();
+                        let op = infix_op_from_name(op_name)
+                            .expect("a bare operator name always maps to an InfixOp");
+                        let body = desugar_infix_op(op, Expr::Ref(param.clone(), t.span), operand);
+                        return self.finish_section(start, param, body, arg_list);
+                    }
+                    // `(op e1 e2 …)`: the operator is a first-class function and
+                    // the group is an ordinary application of it. `(% 1 2)` is
+                    // `((% 1) 2)`, exactly the curried form GHC measures.
+                    let callee = Expr::Ref(op_name.to_string(), self.span_from(start));
+                    let mut args = vec![operand];
+                    while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
+                        args.push(self.parse_atom(true)?);
+                    }
                     self.eat(&Tok::RParen)?;
-                    let param = implicit_section_param();
-                    let op = infix_op_from_name(op_name)
-                        .expect("a bare operator name always maps to an InfixOp");
-                    let body = desugar_infix_op(op, Expr::Ref(param.clone(), t.span), operand);
-                    return self.finish_section(start, param, body, arg_list);
+                    return Ok(Expr::Apply {
+                        callee: Box::new(callee),
+                        args,
+                        span: self.span_from(start),
+                    });
                 }
                 let start = t.span.start;
                 // `(expr op)` — a LEFT section (Haskell 2010 §3.5): `(e op)` ≡
