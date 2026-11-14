@@ -30,7 +30,15 @@ fn a_duplicate_in_one_module_is_still_rejected() {
         rill_lang::mode::Mode::Complete,
     )
     .expect_err("two declarations of one value in a module must be rejected");
-    assert!(err.to_string().contains("duplicate"), "got: {err}");
+    // GHC 9.10.3 says exactly this — `error: [GHC-29916] Multiple declarations of
+    // 'f'` — and rill answers with the same words now that a value binding
+    // occupies the VALUE space and `bind` catches the second one. The assertion
+    // used to look for "duplicate", which was the registry's old wording; the
+    // standard's phrasing is the one worth pinning.
+    assert!(
+        err.to_string().contains("Multiple declarations"),
+        "got: {err}"
+    );
 }
 
 #[test]

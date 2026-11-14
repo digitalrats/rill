@@ -576,6 +576,28 @@ pub enum NameKind {
         /// The class that declares the method.
         class: String,
     },
+    /// A VALUE BINDING (`f`, `q`, `sine`) — a `Decl::Eval` or `Decl::Foreign`
+    /// declared by one module.
+    ///
+    /// A value name lives in the VALUE space (Haskell 2010 §1.4), which is the
+    /// space the registry did not record: `space()` answered `Value` only for
+    /// [`NameKind::Method`], so `resolve(name, Value, from)` answered `Unknown`
+    /// for every ordinary definition and every `foreign` name (measured: `q`,
+    /// `sine`). Each consumer then grew its own name→body walk —
+    /// `TypeEnv::constrained_sig`, `TypeEnv::foreign_sig`, and lowering's flat
+    /// `HashMap<String, Decl>`, whose order came from module IDS rather than
+    /// from §5.5.2's own-then-imports (OD-130).
+    ///
+    /// Binding the name here gives every value ONE owner and ONE lookup, so
+    /// shadowing and `Ambiguous occurrence` are decided by `resolve` — the same
+    /// rule types already use. The DECLARATION is not copied here: the body
+    /// lives in [`ModuleInfo::bodies`], and [`TypeEnv::value_decl`] reads it
+    /// from the owning module.
+    Value {
+        /// How many λ-parameters the binding's body leads with, so a caller can
+        /// tell a constant from a function without reading the declaration.
+        arity: usize,
+    },
     /// A compiler-supplied FUNCTION SIGNATURE (`runST`, `smooth`, …).
     ///
     /// Belongs to the `Compiler` module like every other seeded name: a
@@ -612,9 +634,12 @@ impl NameKind {
     pub fn space(&self) -> NameSpace {
         match self {
             // A method is a VALUE: `show` is an expression-level name, not a
-            // type. It is the only value-space declaration the registry keeps,
-            // and it keeps it so a collision is reported where GHC reports it.
+            // type.
             NameKind::Method { .. } => NameSpace::Value,
+            // So is an ordinary binding: `f`, `q`, `sine`. §1.4 puts values in
+            // one space and types in the other, and a `Decl::Eval` is a value
+            // declaration whatever its body looks like.
+            NameKind::Value { .. } => NameSpace::Value,
             _ => NameSpace::Type,
         }
     }
@@ -3811,7 +3836,21 @@ impl TypeEnv {
                         .or_default()
                         .insert(ty.clone(), instance_info);
                 }
-                Decl::Foreign { name, sig, .. } => {}
+                // A `foreign` declaration is a VALUE binding whose body the
+                // compiler supplies. Binding its NAME is what lets
+                // `resolve(name, Value, from)` answer for it — the defect
+                // `foreign_sig`'s own doc records ("`resolve(\"sine\")` answered
+                // `Unknown` because a `foreign` declaration never bound its
+                // NAME") was the missing binding, not a missing walk.
+                Decl::Foreign { name, sig, .. } => {
+                    self.bind(
+                        name,
+                        module,
+                        NameKind::Value {
+                            arity: sig.arg_types().len(),
+                        },
+                    )?;
+                }
                 // A class-constrained definition (`mk :: Ix i => …`, also under
                 // a `forall` binder): register it for per-call-site
                 // specialization. Its body is NOT typed here (nor by the eager
@@ -3832,6 +3871,35 @@ impl TypeEnv {
                     // `effective_decl_params` peels on demand. The signature is
                     // the ONE piece `TypeEnv` has no other way to reach (it does
                     // not hold the program's `Decl`s), so it is kept here.
+                    //
+                    // The NAME is bound like any other value definition: a
+                    // constrained definition is a value, and OD-130's whole
+                    // point is that every value name has ONE owner and ONE
+                    // lookup. Leaving it unbound is what made `resolve` answer
+                    // `Unknown` for `listArray`, and the separate
+                    // `constrained_sig` walk existed only to work around it.
+                    self.bind(
+                        name,
+                        module,
+                        NameKind::Value {
+                            arity: crate::types::infer::leading_lambda_count(body),
+                        },
+                    )?;
+                    let _ = where_decls;
+                }
+                // An ordinary DEFINITION is a value binding, and this is where
+                // its name enters the VALUE space. Without it every consumer of
+                // a body grew its own lookup (OD-130). This arm sits AFTER the
+                // constrained one, which records the signature: a constrained
+                // definition is still a value name.
+                Decl::Eval { name, body, .. } => {
+                    self.bind(
+                        name,
+                        module,
+                        NameKind::Value {
+                            arity: crate::types::infer::leading_lambda_count(body),
+                        },
+                    )?;
                 }
                 _ => {}
             }
@@ -4928,6 +4996,43 @@ impl TypeEnv {
         out
     }
 
+    /// The DECLARATION a value name denotes, read from the module that OWNS it.
+    ///
+    /// The ONE name→body lookup. A value name is resolved through
+    /// [`Self::resolve`] in [`NameSpace::Value`] — the same call types use, so
+    /// §5.5.2's own-then-imports order and `Ambiguous occurrence` are decided in
+    /// one place — and the declaration itself is then read out of `bodies` of
+    /// the module that won.
+    ///
+    /// Two things this replaces, both of which answered only by accident:
+    ///
+    ///  * lowering's flat `HashMap<String, Decl>`, filled from
+    ///    [`Self::visible_bodies`] in MODULE-ID order and read with
+    ///    last-write-wins, so a shadow was decided by an id rather than by the
+    ///    import chain;
+    ///  * the separate `constrained_sig` / `foreign_sig` walks, each of which
+    ///    re-implemented own-then-imports for one declaration kind.
+    ///
+    /// `None` for an unknown or AMBIGUOUS name: picking one of two is a guess,
+    /// and GHC reports the use as ambiguous instead.
+    pub fn value_decl(&self, name: &str, from: ModuleId) -> Option<(ModuleId, &Decl)> {
+        let owner = match self.resolve(name, NameSpace::Value, from) {
+            Resolution::Declared(b) => b.module,
+            _ => return None,
+        };
+        let module = self.modules.get(&owner)?;
+        // The LAST matching body wins WITHIN one module: desugaring has already
+        // merged a `Signature` + `Eval` pair into one `Eval`, so a module holds
+        // at most one body per value name. `_` for `Signature` keeps a
+        // not-yet-desugared fragment usable.
+        let decl = module
+            .bodies
+            .iter()
+            .rev()
+            .find(|d| d.name() == name && !matches!(d, Decl::Signature { .. }))?;
+        Some((owner, decl))
+    }
+
     /// The SIGNATURE a class-constrained definition declares, as visible from
     /// `from`.
     ///
@@ -4941,24 +5046,13 @@ impl TypeEnv {
     /// Prelude's signature, and lowering read a signature off a node that had
     /// none.
     pub fn constrained_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
-        // The reader's OWN body wins, then its import chain — the same order
-        // `visible_bodies` uses, walked over borrows so the answer borrows from
-        // `self` rather than from a temporary.
-        for id in self.visible_modules(from).into_iter().rev() {
-            let Some(module) = self.modules.get(&id) else {
-                continue;
-            };
-            if let Some(sig) = module
-                .bodies
-                .iter()
-                .find(|d| d.name() == name)
-                .and_then(|d| d.sig())
-                .filter(|s| crate::types::infer::is_constrained_sig(s))
-            {
-                return Some(sig);
-            }
-        }
-        None
+        // A PROJECTION of `value_decl`, not a second walk: the declaration is
+        // found once, by name resolution, and this asks whether its signature is
+        // constrained. The former loop re-implemented own-then-imports for this
+        // one declaration kind, which is how the orders could drift apart.
+        self.value_decl(name, from)
+            .and_then(|(_, d)| d.sig())
+            .filter(|s| crate::types::infer::is_constrained_sig(s))
     }
 
     /// Whether `name` is a class-constrained definition visible from `from`.
@@ -4974,21 +5068,13 @@ impl TypeEnv {
     /// the only route before this existed: `resolve("sine")` answered `Unknown`
     /// because a `foreign` declaration never bound its NAME.
     pub fn foreign_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
-        // The reader's OWN bodies first, then its import chain: the same order
-        // `visible_modules` gives, walked over borrows.
-        for id in self.visible_modules(from).into_iter().rev() {
-            let Some(module) = self.modules.get(&id) else {
-                continue;
-            };
-            let found = module.bodies.iter().find_map(|d| match d {
-                Decl::Foreign { name: n, sig, .. } if n == name => Some(sig),
-                _ => None,
-            });
-            if let Some(sig) = found {
-                return Some(sig);
-            }
-        }
-        None
+        // A PROJECTION of `value_decl`, like `constrained_sig`. A `foreign`
+        // declaration is a value binding, so it is found by the SAME resolution
+        // every other value name uses.
+        self.value_decl(name, from).and_then(|(_, d)| match d {
+            Decl::Foreign { sig, .. } => Some(sig),
+            _ => None,
+        })
     }
 
     /// The bodies THIS module declares, or an empty slice.

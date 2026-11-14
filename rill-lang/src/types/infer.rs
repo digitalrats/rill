@@ -3989,7 +3989,20 @@ fn program_has_surface_sugar(program: &Module) -> bool {
             _ => false,
         }
     }
-    program.decls.iter().any(decl_has_do)
+    // A standalone `Decl::Signature` IS surface sugar: §4.4.1 attaches it to the
+    // binding it names, which is exactly what desugaring does (`q :: Int;
+    // q = 1` becomes ONE `Decl::Eval` carrying both). Leaving the pair
+    // undesugared gives the pipeline TWO declarations named `q`, and lowering's
+    // name-keyed table then holds both — measured: `module Test where q :: Int;
+    // q = 1;` produced `["q", "q"]` in `Main`'s body list, and `visible_bodies`
+    // concatenates duplicates without noticing.
+    //
+    // The `do` question below is the same rule ("is there anything the core AST
+    // cannot express"), so it belongs in the same predicate.
+    program
+        .decls
+        .iter()
+        .any(|d| decl_has_do(d) || matches!(d, Decl::Signature { .. }))
 }
 
 /// Infer a program against `entry`. Built-in signatures come from the FFI
@@ -4179,12 +4192,44 @@ pub fn infer_program_with_entry(
     // instead of a panic. Nothing about *how* a declaration is registered
     // depends on who wrote it: Haskell 2010 §5 defines a module by what it
     // declares, so the Prelude and `Main` take one path.
+    if std::env::var("RILL_DUP").is_ok() {
+        let names: Vec<String> = user_decls
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}{}",
+                    d.name(),
+                    match d {
+                        crate::ast::Decl::Eval { sig: Some(_), .. } => "+sig",
+                        _ => "",
+                    }
+                )
+            })
+            .collect();
+        eprintln!("INPUT user_decls = {names:?}");
+    }
     let mut user_decls = crate::types::ty::import_module(
         &mut env,
         main_module,
         user_decls,
         crate::types::ty::DeclTrust::User,
     )?;
+    if std::env::var("RILL_DUP").is_ok() {
+        let names: Vec<String> = user_decls
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}{}",
+                    d.name(),
+                    match d {
+                        crate::ast::Decl::Eval { sig: Some(_), .. } => "+sig",
+                        _ => "",
+                    }
+                )
+            })
+            .collect();
+        eprintln!("OUTPUT user_decls = {names:?}");
+    }
     if let Some(module) = env.modules.get_mut(&main_module) {
         module.bodies = user_decls.clone();
     }
