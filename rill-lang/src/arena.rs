@@ -452,8 +452,9 @@ pub enum Value<T: rill_core::math::Transcendental> {
         /// Superclass dictionaries, in the order the class declares them.
         /// `Ord a`'s dictionary holds `[Eq a]`; `Num a` holds `[Eq a, Ord a]`.
         supers: Vec<ArenaRef>,
-        /// Method slots in `TypeclassInfo::methods` order. A slot is either a
-        /// compiled fragment (a user instance equation) or a primitive kernel.
+        /// Method slots in `TypeclassInfo::methods` order. A slot is a
+        /// compiled fragment (a user instance equation), a primitive kernel, or
+        /// a forwarding reference into [`Self::params`].
         methods: Vec<DictSlot>,
     },
 }

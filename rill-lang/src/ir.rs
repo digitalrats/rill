@@ -1373,7 +1373,15 @@ pub struct DictDesc {
     /// back to the instance's head name exactly as the registry's own dispatch
     /// does. Sharing that identity is what stops a dictionary and its instance
     /// from ever disagreeing.
+    ///
+    /// It is NOT what tells two dictionaries apart: a derived instance is keyed
+    /// by its head name, so `Show (Tuple2 Int Int)` and `Show (Tuple2 Int
+    /// Bool)` share it. [`Self::id`] is the identity for that.
     pub ty_key: String,
+    /// The FULL spelling of the type (`Tuple2 Int Int`), for diagnostics: two
+    /// instantiations of one derived instance are two dictionaries under one
+    /// `ty_key`, and only this tells them apart in a report.
+    pub id: String,
     /// Whether `ty_key` names a buffer type.
     ///
     /// A kernel's availability can depend on the operand kind

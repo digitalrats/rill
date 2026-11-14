@@ -69,16 +69,21 @@ pub(crate) struct DictPlan {
     /// projected.
     pub(crate) class_arity: usize,
     /// The instance-registry key of `ty` for `class` (see [`instance_key`]).
+    /// It locates the INSTANCE (its equations, its kernel flags); it does not
+    /// distinguish two instantiations of one derived instance, which is what
+    /// [`Self::id`] is for.
     pub(crate) ty_key: String,
+    /// The FULL spelling of `ty` (see [`type_id`]): this plan entry's identity.
+    pub(crate) id: String,
     /// Whether `ty_key` names a buffer type. A kernel's availability can depend
     /// on the operand kind (see [`kernels::has_instruction`]), so the kind
     /// travels with the plan instead of being re-derived from a spelling.
     pub(crate) is_buffer: bool,
-    /// The class's DIRECT superclasses as `(class, ty_key)` pairs, in the order
+    /// The class's DIRECT superclasses as `(class, id)` pairs, in the order
     /// the class declares them. Each is planned earlier than this pair, so its
     /// descriptor index is already known when this one is materialised.
     pub(crate) supers: Vec<(String, String)>,
-    /// The INSTANCE CONTEXT as `(class, ty_key)` pairs: the dictionaries this
+    /// The INSTANCE CONTEXT as `(class, id)` pairs: the dictionaries this
     /// one is a FUNCTION of, planned earlier for the same reason.
     ///
     /// `instance (Show a, Show b) => Show (Tuple2 a b)` mentioned at
@@ -135,6 +140,25 @@ pub(crate) fn instance_key(
     None
 }
 
+/// The FULL identity of a type, for ordering and for naming dependencies.
+///
+/// [`instance_key`] is the REGISTRY's identity and is deliberately coarse: a
+/// derived `instance Show (Tuple2 a b)` is registered under the head name
+/// `Tuple2`, so `Tuple2 Int Int` and `Tuple2 Int Bool` share it. That is the
+/// right key for finding the instance, and the WRONG key for telling two
+/// dictionaries apart — measured: `Show ((Int, Int), (Int, Int))` planned a
+/// `Show (Tuple2 …)` whose context parameter it then resolved against the
+/// `Show (Tuple2 …)` of a DIFFERENT argument type, which the cycle check
+/// reported as a loop because both shared the key `Tuple2`.
+///
+/// This is the type's own spelling (`Tuple2 (Tuple2 Int Int) Int`), so distinct
+/// instantiations stay distinct. A type with no registry spelling at all still
+/// gets a stable one from its debug form — it is a hash key, never shown to a
+/// user, and the value the user sees still comes from [`instance_key`].
+pub(crate) fn type_id(env: &TypeEnv, ty: &ValueTy) -> String {
+    crate::types::ty::value_type_key(env, ty).unwrap_or_else(|| format!("{ty:?}"))
+}
+
 /// Plan every dictionary the program needs from the pairs it mentions.
 ///
 /// `mentioned` is the evidence
@@ -154,23 +178,11 @@ pub(crate) fn plan(
     seeds.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
     let mut plan = Plan::default();
-    let mut order: Vec<(String, ValueTy)> = Vec::new();
-    // The registry key already planned, so two spellings of one type (`App`
-    // vs `Data` flavour) still yield exactly ONE dictionary.
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut visiting: Vec<String> = Vec::new();
+    let mut dfs = Dfs::default();
     for (class, ty) in &seeds {
-        visit(
-            env,
-            from,
-            class,
-            ty,
-            &mut order,
-            &mut seen,
-            &mut visiting,
-            &mut plan.gaps,
-        )?;
+        visit(env, from, class, ty, &mut dfs, &mut plan.gaps, false)?;
     }
+    let order = dfs.order;
 
     // Materialise in plan order. A pair whose superclass produced no
     // descriptor cannot be built either: a dictionary must never hold a
@@ -195,18 +207,18 @@ pub(crate) fn plan(
             continue;
         }
         // Every superclass dictionary must already be planned; the plan order
-        // guarantees that when nothing was dropped.
+        // guarantees that when nothing was dropped. A superclass shares the
+        // class variable, so its dictionary describes the SAME type — and the
+        // same identity — as this one.
+        let id = type_id(env, ty);
         let mut supers = Vec::with_capacity(class_info.superclasses.len());
         let mut missing_super = None;
         for (sup, _var) in &class_info.superclasses {
-            match instance_key(env, from, sup, ty) {
-                Some(sup_key) if index.contains_key(&(sup.clone(), sup_key.clone())) => {
-                    supers.push((sup.clone(), sup_key));
-                }
-                _ => {
-                    missing_super = Some(sup.clone());
-                    break;
-                }
+            if index.contains_key(&(sup.clone(), id.clone())) {
+                supers.push((sup.clone(), id.clone()));
+            } else {
+                missing_super = Some(sup.clone());
+                break;
             }
         }
         if let Some(sup) = missing_super {
@@ -233,7 +245,7 @@ pub(crate) fn plan(
             let bound: HashMap<String, ValueTy> = info
                 .head_args
                 .iter()
-                .zip(type_arguments(&ty))
+                .zip(type_arguments(ty))
                 .map(|(name, arg)| (name.clone(), arg))
                 .collect();
             let mut missing_param: Option<String> = None;
@@ -242,14 +254,12 @@ pub(crate) fn plan(
                     missing_param = Some(format!("{cclass} {cvar}"));
                     break;
                 };
-                match instance_key(env, from, cclass, cty) {
-                    Some(k) if index.contains_key(&(cclass.clone(), k.clone())) => {
-                        params.push((cclass.clone(), k));
-                    }
-                    _ => {
-                        missing_param = Some(format!("{cclass} {cvar}"));
-                        break;
-                    }
+                let pid = type_id(env, cty);
+                if index.contains_key(&(cclass.clone(), pid.clone())) {
+                    params.push((cclass.clone(), pid));
+                } else {
+                    missing_param = Some(format!("{cclass} {cvar}"));
+                    break;
                 }
             }
             if let Some(missing) = missing_param {
@@ -269,12 +279,13 @@ pub(crate) fn plan(
             .iter()
             .map(|m| slot_kind(class, m, &info))
             .collect();
-        index.insert((class.clone(), ty_key.clone()), plan.dicts.len());
+        index.insert((class.clone(), id.clone()), plan.dicts.len());
         plan.dicts.push(DictPlan {
             class: class.clone(),
             ty: ty.clone(),
             is_buffer: env.instance_key_is_buffer(&ty_key),
             ty_key,
+            id,
             supers,
             params,
             class_var: class_info.var.clone(),
@@ -298,43 +309,96 @@ fn type_arguments(ty: &ValueTy) -> Vec<ValueTy> {
     }
 }
 
+/// The state of the depth-first walk over the dictionary closure.
+///
+/// It is a struct rather than four parameters so the recursive call reads as
+/// "this pair, from this kind of edge" — the walk's OWN state is not part of a
+/// call's identity and should not compete with it in the signature.
+#[derive(Default)]
+struct Dfs {
+    /// Dictionaries in topological order: every dependency precedes its user.
+    order: Vec<(String, ValueTy)>,
+    /// The dictionary identities already planned, so two spellings of one type
+    /// (`App` vs `Data` flavour) still yield exactly ONE dictionary, and two
+    /// INSTANTIATIONS of one derived instance (`Tuple2 Int Int` vs `Tuple2 Int
+    /// Bool`, both registry-keyed `Tuple2`) stay TWO.
+    seen: std::collections::HashSet<(String, String)>,
+    /// The DFS stack, for cycle detection.
+    visiting: Vec<Visited>,
+}
+
+/// One frame of the visiting stack: the dictionary being planned and the KIND
+/// of edge that reached it, so a cycle can be attributed to the declaration that
+/// caused it.
+struct Visited {
+    class: String,
+    /// The dictionary's full identity (see [`type_id`]).
+    id: String,
+    /// Whether the edge that reached this dictionary was a SUPERCLASS edge
+    /// (rather than an instance-context edge).
+    via_superclass: bool,
+}
+
 /// Depth-first visit of one `(class, type)` pair: plan its superclasses first,
 /// then itself.
 ///
-/// `visiting` is the DFS stack of class names, so re-entering one means the
-/// program's superclass declarations form a cycle. That is a hard error naming
-/// the loop — the design forbids a silent truncation, and a truncated table
-/// would leave a dictionary without its superclass.
+/// `visiting` is the DFS stack of `(class, type-key)` pairs, so re-entering one
+/// means the dictionary closure loops. That is a hard error naming the loop — the
+/// design forbids a silent truncation, and a truncated table would leave a
+/// dictionary without its superclass.
+///
+/// The pair — not the class name alone — is the unit: `Show (Tuple2 a b)` needs
+/// `Show a`, which is the SAME class at a DIFFERENT type. Keying the stack on the
+/// class name alone made that legal nesting look like a superclass cycle.
 fn visit(
     env: &TypeEnv,
     from: ModuleId,
     class: &str,
     ty: &ValueTy,
-    order: &mut Vec<(String, ValueTy)>,
-    seen: &mut std::collections::HashSet<(String, String)>,
-    visiting: &mut Vec<String>,
+    dfs: &mut Dfs,
     gaps: &mut Vec<DictGap>,
+    // Whether the edge that reached THIS pair was a superclass edge.
+    via_superclass: bool,
 ) -> Result<(), CompileError> {
+    // The dictionary's identity is the FULL type, not the registry key: a
+    // derived instance is registry-keyed by its head name, so two instantiations
+    // of it share a key and would otherwise look like the same dictionary.
+    let id = type_id(env, ty);
     // The cycle check comes FIRST: an already-planned pair short-circuits, but a
-    // pair that is still on the DFS stack means the superclass declarations
-    // themselves loop.
-    if let Some(start) = visiting.iter().position(|c| c == class) {
-        let mut cycle: Vec<String> = visiting[start..].to_vec();
-        cycle.push(class.to_string());
+    // pair that is still on the DFS stack means the closure loops.
+    if let Some(start) = dfs
+        .visiting
+        .iter()
+        .position(|v| v.class == class && v.id == id)
+    {
+        let mut cycle: Vec<String> = dfs.visiting[start..]
+            .iter()
+            .map(|v| format!("{} {}", v.class, v.id))
+            .collect();
+        cycle.push(format!("{class} {id}"));
+        // NAME THE EDGE KIND. A loop over `typeclass (B a) => A a` and a loop
+        // through instance contexts are different defects with different fixes,
+        // and the diagnostic has to say which one the user wrote.
+        //
+        // The frame at `start` is reached by an edge OUTSIDE the cycle (the seed
+        // has none at all), so the check covers the frames AFTER it plus the
+        // closing edge being taken right now.
+        let via_superclasses =
+            via_superclass && dfs.visiting[start + 1..].iter().all(|v| v.via_superclass);
+        let kind = if via_superclasses {
+            "superclass cycle in dictionary closure"
+        } else {
+            "cycle in dictionary closure"
+        };
         return Err(CompileError::Type {
-            msg: format!(
-                "superclass cycle in dictionary closure: {}",
-                cycle.join(" -> ")
-            ),
+            msg: format!("{kind}: {}", cycle.join(" -> ")),
             span: Span::new(0, 0),
         });
     }
-    let key = instance_key(env, from, class, ty);
-    if let Some(key) = &key {
-        if !seen.insert((class.to_string(), key.clone())) {
-            return Ok(());
-        }
+    if !dfs.seen.insert((class.to_string(), id.clone())) {
+        return Ok(());
     }
+    let key = instance_key(env, from, class, ty);
     let Some(ty_key) = key else {
         // No registry identity: an abstract given-constraint witness (`C g`) or
         // a type no instance declares. It cannot be ordered or built, and the
@@ -361,7 +425,11 @@ fn visit(
     // A pair that cannot be built is still ORDERED, so its dependents are
     // rejected with a reason instead of silently getting an incomplete table.
     let unbuildable = unbuildable_reason(env, from, class, &ty_key, &info);
-    visiting.push(class.to_string());
+    dfs.visiting.push(Visited {
+        class: class.to_string(),
+        id,
+        via_superclass,
+    });
     if unbuildable.is_none() {
         for (sup, _var) in env
             .class_of(class, from)
@@ -370,13 +438,35 @@ fn visit(
         {
             // A superclass constraint shares the class variable, so it
             // describes the SAME type as the subclass dictionary.
-            visit(env, from, &sup, ty, order, seen, visiting, gaps)?;
+            visit(env, from, &sup, ty, dfs, gaps, true)?;
+        }
+        // THE INSTANCE CONTEXT is a dependency too, and it comes FIRST for the
+        // same reason superclasses do: the materialise pass reads its
+        // dictionaries out of `index`, and a forward reference there has no
+        // descriptor to name. Measured: `Show (Tuple2 Int Int)` was ordered
+        // BEFORE its own `Show Int` parameter, so `params` could not be
+        // resolved and the dictionary was dropped while `order` still listed
+        // it — the plan built `Show Int` alone.
+        //
+        // The constraint names the instance's PARAMETER (`Show a`), and the
+        // parameter's value is the corresponding argument of the type this
+        // dictionary describes.
+        let bound: std::collections::HashMap<&str, ValueTy> = info
+            .head_args
+            .iter()
+            .zip(type_arguments(ty))
+            .map(|(name, arg)| (name.as_str(), arg))
+            .collect();
+        for (cclass, cvar) in &info.constraints {
+            if let Some(cty) = bound.get(cvar.as_str()) {
+                visit(env, from, cclass, cty, dfs, gaps, false)?;
+            }
         }
     }
-    visiting.pop();
+    dfs.visiting.pop();
     // The gap itself is recorded when the pair is materialised, so a pair that
     // is both unbuildable AND a broken dependent reports one reason, not two.
-    order.push((class.to_string(), ty.clone()));
+    dfs.order.push((class.to_string(), ty.clone()));
     Ok(())
 }
 
@@ -391,12 +481,6 @@ fn unbuildable_reason(
     ty_key: &str,
     info: &InstanceInfo,
 ) -> Option<String> {
-    if std::env::var("RILL_UB").is_ok() && !info.constraints.is_empty() {
-        eprintln!(
-            "UB class={class} ty={ty_key} constraints={:?} head_args={:?} head={:?}",
-            info.constraints, info.head_args, info.head
-        );
-    }
     // A constraint-parameterised instance used to be refused here: its
     // dictionary is a function of other dictionaries, and the flat vtable had
     // no field for them. `DictDesc::params` is that field now, and `plan`

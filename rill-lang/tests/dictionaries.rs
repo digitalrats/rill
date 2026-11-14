@@ -706,8 +706,9 @@ main = 1.0;
         .expect("a superclass cycle must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.contains("superclass cycle") && msg.contains("A -> B -> A"),
-        "the error must name the cycle, got: {msg}"
+        msg.contains("superclass cycle") && msg.contains("A Double") && msg.contains("B Double"),
+        "the error must name the cycle (with the instantiating TYPE, so the \
+         declaration is identifiable), got: {msg}"
     );
     // It is a compile error, not a silent empty table: nothing was built.
     assert!(
@@ -748,13 +749,21 @@ fn seat_builds_one_dictionary_per_descriptor_in_order() {
         let Value::Dictionary { supers, methods } = world.arena().get(r).unwrap() else {
             panic!("slot {idx} is not a Dictionary");
         };
-        assert_eq!(
-            methods.as_slice(),
-            desc.methods.as_slice(),
-            "`{} {}` slots",
-            desc.class,
-            desc.ty_key
-        );
+        // A `Param` slot is CONSUMED at seat: it becomes the parameter
+        // dictionary's own slot (GHC's `$fShowTuple2 $fShowInt`), so it never
+        // survives into the built table. Every other slot must match exactly.
+        for (held, expected) in methods.iter().zip(desc.methods.iter()) {
+            if matches!(expected, DictSlot::Param { .. }) {
+                assert!(
+                    matches!(held, DictSlot::Fragment { .. } | DictSlot::Kernel(_)),
+                    "`{} {}` forwarded slot must be specialised at seat, got {held:?}",
+                    desc.class,
+                    desc.ty_key
+                );
+                continue;
+            }
+            assert_eq!(held, expected, "`{} {}` slot", desc.class, desc.ty_key);
+        }
         assert_eq!(
             supers.len(),
             desc.supers.len(),
@@ -767,6 +776,31 @@ fn seat_builds_one_dictionary_per_descriptor_in_order() {
                 Some(held),
                 world.dict_ref(expected),
                 "`{} {}`'s superclass ref must be the dictionary at descriptor {expected}",
+                desc.class,
+                desc.ty_key
+            );
+        }
+        // THE INSTANCE CONTEXT is not a runtime field: `seat` APPLIES it. A
+        // forwarded slot must therefore resolve to the method the parameter
+        // dictionary itself holds at that index.
+        for (held, expected) in methods.iter().zip(desc.methods.iter()) {
+            let DictSlot::Param { param, slot } = expected else {
+                continue;
+            };
+            let param_ref = world
+                .dict_ref(desc.params[*param])
+                .expect("every context parameter is built before its user");
+            let Value::Dictionary {
+                methods: param_methods,
+                ..
+            } = world.arena().get(param_ref).unwrap()
+            else {
+                panic!("a context parameter is not a Dictionary");
+            };
+            assert_eq!(
+                Some(held),
+                param_methods.get(*slot),
+                "`{} {}`'s forwarded slot must be its parameter {param}'s slot {slot}",
                 desc.class,
                 desc.ty_key
             );

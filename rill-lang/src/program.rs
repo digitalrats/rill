@@ -635,10 +635,62 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                     }
                 }
             }
-            let value = crate::arena::Value::Dictionary {
-                supers,
-                methods: desc.methods.clone(),
-            };
+            // APPLY the dictionary to its instance context. This is GHC's
+            // `$dShow_aFP = $fShowTuple2 $fShowInt $fShowInt`: the context is
+            // consumed HERE, and what the world stores is a dictionary whose
+            // every slot is already concrete.
+            //
+            // A slot that the instance FORWARDS (`DictSlot::Param`) is replaced
+            // by the parameter dictionary's own slot. The parameters precede
+            // this descriptor, so each is already built AND already specialised
+            // — one lookup, no chain, and no context field in the runtime value
+            // (a third `Vec` there grew `Value` past its 48-byte ceiling).
+            let params: Vec<crate::arena::ArenaRef> = desc
+                .params
+                .iter()
+                .map(|&p| {
+                    built.get(p).copied().ok_or_else(|| {
+                        CompileError::Unsupported(format!(
+                            "dictionary {idx} (`{} {}`) references context parameter {p}, \
+                             which is not built yet — the IR must plan an instance's context \
+                             before the instance",
+                            desc.class, desc.ty_key
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let mut methods = Vec::with_capacity(desc.methods.len());
+            for slot in &desc.methods {
+                let specialised = match slot {
+                    crate::arena::DictSlot::Param { param, slot } => {
+                        let Some(&dict_ref) = params.get(*param) else {
+                            return Err(CompileError::Unsupported(format!(
+                                "dictionary {idx} (`{} {}`) forwards to context parameter \
+                                 {param}, but the descriptor names {} parameter(s)",
+                                desc.class,
+                                desc.ty_key,
+                                params.len()
+                            )));
+                        };
+                        let found = match self.arena.get(dict_ref) {
+                            Some(crate::arena::Value::Dictionary { methods, .. }) => {
+                                methods.get(*slot).copied()
+                            }
+                            _ => None,
+                        };
+                        found.ok_or_else(|| {
+                            CompileError::Unsupported(format!(
+                                "dictionary {idx} (`{} {}`) forwards to slot {slot} of its \
+                                 context parameter {param}, which that dictionary does not have",
+                                desc.class, desc.ty_key
+                            ))
+                        })?
+                    }
+                    other => *other,
+                };
+                methods.push(specialised);
+            }
+            let value = crate::arena::Value::Dictionary { supers, methods };
             let r = self
                 .arena
                 .alloc(value)
@@ -704,7 +756,22 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                     desc.methods.len()
                 ));
             }
-            if methods != &desc.methods {
+            // A `Param` slot is consumed at seat (it becomes the parameter
+            // dictionary's own slot), so it cannot be compared against the
+            // built table. Every other slot must match exactly.
+            let expected_slots: Vec<crate::arena::DictSlot> = desc
+                .methods
+                .iter()
+                .filter(|s| !matches!(s, crate::arena::DictSlot::Param { .. }))
+                .cloned()
+                .collect();
+            let held_slots: Vec<crate::arena::DictSlot> = methods
+                .iter()
+                .zip(desc.methods.iter())
+                .filter(|(_, d)| !matches!(d, crate::arena::DictSlot::Param { .. }))
+                .map(|(h, _)| *h)
+                .collect();
+            if held_slots != expected_slots {
                 problems.push(format!(
                     "dictionary {idx} (`{} {}`) method slots differ from the descriptor",
                     desc.class, desc.ty_key

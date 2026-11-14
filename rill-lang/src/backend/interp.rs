@@ -2562,6 +2562,12 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // the caller's primitive path, so it loads as absent here rather
             // than pretending to be callable.
             let dict_ref = world.value_regs.get(*dict + base).copied().flatten();
+            // The slot is already SPECIALISED: `seat` applied the dictionary to
+            // its instance context (GHC: `$dShow_aFP = $fShowTuple2 $fShowInt
+            // $fShowInt`), so a method the instance FORWARDS is stored here as
+            // the parameter's own slot. Reading a dictionary is therefore a
+            // plain lookup, and the runtime value carries no context at all —
+            // which is what keeps `Value` from growing a third `Vec`.
             let fragment = dict_ref.and_then(|d| match world.arena.get(d) {
                 Some(crate::arena::Value::Dictionary { methods, .. }) => {
                     match methods.get(*slot).copied() {
@@ -8418,6 +8424,7 @@ mod closure_dispatch_tests {
             dicts: vec![crate::ir::DictDesc {
                 class: "Probe".to_string(),
                 ty_key: "Int".to_string(),
+                id: "Int".to_string(),
                 is_buffer: false,
                 supers: Vec::new(),
                 params: Vec::new(),

@@ -4591,6 +4591,7 @@ impl<'a> Lowerer<'a> {
                                 &class_name,
                                 name,
                                 ty_name.as_str(),
+                                &cv_subst,
                                 call_args.len(),
                             ) {
                                 let mut n_selector = 0usize;
@@ -8279,6 +8280,37 @@ impl<'a> Lowerer<'a> {
             .unwrap_or(false)
     }
 
+    /// The dictionary a dispatch site means, by the SHARPEST identity available.
+    ///
+    /// A dispatch site knows a `ClassVarSubst`. An arity-0 class carries the
+    /// solved type (`Ty(Tuple2 Int Int)`), which is the dictionary's real
+    /// identity; a constructor class carries only the head plus leading args.
+    ///
+    /// The distinction is not cosmetic. `dict_index` also holds a HEAD-name
+    /// entry, because a partial instance is registered that way, and a derived
+    /// `instance Show (Tuple2 a b)` is one such instance for EVERY argument
+    /// type. Looking a dispatch site up by the head therefore picked whichever
+    /// instantiation happened to be built first — measured: `show ((1,2),(3,4))`
+    /// resolved to the `Show (Tuple2 Int Int)` dictionary of its INNER pair.
+    /// So the full type is asked for first, and the head is only the fallback
+    /// for a site that genuinely does not know its arguments.
+    fn dict_for(
+        &self,
+        class_name: &str,
+        ty_name: &str,
+        cv_subst: &crate::types::infer::ClassVarSubst,
+    ) -> Option<usize> {
+        if let crate::types::infer::ClassVarSubst::Ty(t) = cv_subst {
+            let id = crate::dicts::type_id(self.env, t);
+            if let Some(&dict) = self.dict_index.get(&(class_name.to_string(), id)) {
+                return Some(dict);
+            }
+        }
+        self.dict_index
+            .get(&(class_name.to_string(), ty_name.to_string()))
+            .copied()
+    }
+
     /// Whether this method of this instance has a compiled dictionary SLOT.
     ///
     /// A pure query: it emits no instruction and lowers no argument, so a call
@@ -8291,15 +8323,10 @@ impl<'a> Lowerer<'a> {
         class_name: &str,
         name: &str,
         ty_name: &str,
+        cv_subst: &crate::types::infer::ClassVarSubst,
         n_args: usize,
     ) -> bool {
-        if self.in_dict_slot {
-            return false;
-        }
-        let Some(&dict) = self
-            .dict_index
-            .get(&(class_name.to_string(), ty_name.to_string()))
-        else {
+        let Some(dict) = self.dict_for(class_name, ty_name, cv_subst) else {
             return false;
         };
         let Some(desc) = self.pending_dicts.get(dict) else {
@@ -8356,12 +8383,7 @@ impl<'a> Lowerer<'a> {
         cv_subst: &crate::types::infer::ClassVarSubst,
         arg_regs: &[usize],
     ) -> Option<(usize, ValueTy)> {
-        if self.in_dict_slot {
-            return None;
-        }
-        let dict = *self
-            .dict_index
-            .get(&(class_name.to_string(), ty_name.to_string()))?;
+        let dict = self.dict_for(class_name, ty_name, cv_subst)?;
         let desc = self.pending_dicts.get(dict)?;
         let slot = desc.method_names.iter().position(|m| m == name)?;
         if !matches!(
@@ -8580,16 +8602,28 @@ impl<'a> Lowerer<'a> {
         // Plan index → descriptor index, for resolving `supers`.
         let mut desc_index: HashMap<usize, usize> = HashMap::new();
         for (plan_idx, entry) in plan.dicts.iter().enumerate() {
+            // Make the dictionaries built SO FAR visible to this entry's method
+            // bodies. A body may legally dispatch through one of them — `show`
+            // of a nested pair calls `show` of its component — and it must do so
+            // through the DICTIONARY, not by pasting the component's body in.
+            // The plan orders an instance's context before the instance, so
+            // everything a body can name that way is already here; the entry
+            // being compiled is not, which is exactly what keeps a body that
+            // calls itself on the same type from resolving to a descriptor that
+            // does not exist yet.
+            self.pending_dicts = dicts.clone();
             // A dictionary is emitted whole or not at all. Code fragments
             // compiled for a descriptor that is then dropped are unreachable
             // (only its own slots could name them), so the fragment table is
             // rewound to here: leaving them would grow the arena/call-scratch
             // budget for code nothing can call.
             let frag_mark = self.fragments.len();
-            // Each superclass is identified by the same `(class, registry key)`
-            // pair the plan produced it from, so a superclass dictionary is
-            // resolved by identity rather than by a second type comparison. The
-            // plan orders supers first, so a missing one means that pair was
+            // Each dependency is identified by the same `(class, full type)`
+            // pair the plan produced it from, so a dictionary is resolved by
+            // identity rather than by a second type comparison. The FULL type —
+            // not the registry key — because a derived instance is keyed by its
+            // head name, and two instantiations of one would collide. The plan
+            // orders dependencies first, so a missing one means that pair was
             // dropped as a gap.
             let super_indexes: Vec<usize> = entry
                 .supers
@@ -8597,7 +8631,7 @@ impl<'a> Lowerer<'a> {
                 .filter_map(|sup| {
                     plan.dicts
                         .iter()
-                        .position(|p| (&p.class, &p.ty_key) == (&sup.0, &sup.1))
+                        .position(|p| (&p.class, &p.id) == (&sup.0, &sup.1))
                         .and_then(|i| desc_index.get(&i).copied())
                 })
                 .collect();
@@ -8610,7 +8644,7 @@ impl<'a> Lowerer<'a> {
                     .find(|(sup_class, sup_key)| {
                         plan.dicts
                             .iter()
-                            .position(|p| (&p.class, &p.ty_key) == (sup_class, sup_key))
+                            .position(|p| (&p.class, &p.id) == (sup_class, sup_key))
                             .and_then(|i| desc_index.get(&i))
                             .is_none()
                     })
@@ -8622,6 +8656,43 @@ impl<'a> Lowerer<'a> {
                     reason: format!(
                         "the superclass dictionary {missing} could not be built, so this \
                          dictionary's superclass field would dangle"
+                    ),
+                });
+                continue;
+            }
+            // THE INSTANCE CONTEXT in descriptor indices, resolved the same way
+            // as `supers`: by identity in the plan, which ordered the
+            // parameters first. A missing one means that pair was dropped as a
+            // gap, and this dictionary cannot be built either (its `Param` slots
+            // would name nothing).
+            let param_indexes: Vec<usize> = entry
+                .params
+                .iter()
+                .filter_map(|p| {
+                    plan.dicts
+                        .iter()
+                        .position(|q| (&q.class, &q.id) == (&p.0, &p.1))
+                        .and_then(|i| desc_index.get(&i).copied())
+                })
+                .collect();
+            if param_indexes.len() != entry.params.len() {
+                let missing = entry
+                    .params
+                    .iter()
+                    .find(|(pc, pk)| {
+                        plan.dicts
+                            .iter()
+                            .position(|q| (&q.class, &q.id) == (pc, pk))
+                            .and_then(|i| desc_index.get(&i))
+                            .is_none()
+                    })
+                    .map(|(pc, pk)| format!("`{pc} {pk}`"))
+                    .unwrap_or_else(|| "a context dictionary".to_string());
+                gaps.push(crate::ir::DictGap {
+                    class: entry.class.clone(),
+                    ty_key: Some(entry.ty_key.clone()),
+                    reason: format!(
+                        "the instance context requires {missing}, whose dictionary could                          not be built, so this dictionary's parameter field would dangle"
                     ),
                 });
                 continue;
@@ -8666,17 +8737,29 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             desc_index.insert(plan_idx, dicts.len());
+            // BOTH SPELLINGS of the type, because the two readers ask
+            // differently: the plan keys by the REGISTRY identity
+            // (`Tuple2 Int Int`), while a dispatch site has only the instance's
+            // HEAD name (`Tuple2`). Registering one spelling made
+            // `Show (Tuple2 a b)` planned but unreachable — measured: the plan
+            // built the pair and `dict_slot_available` then looked up `Tuple2`
+            // and found nothing.
+            self.dict_index
+                .insert((entry.class.clone(), entry.id.clone()), dicts.len());
             self.dict_index
                 .insert((entry.class.clone(), entry.ty_key.clone()), dicts.len());
+            if let Some(head) = self.env.type_name_of_vty(&entry.ty) {
+                self.dict_index
+                    .entry((entry.class.clone(), head))
+                    .or_insert(dicts.len());
+            }
             dicts.push(crate::ir::DictDesc {
                 class: entry.class.clone(),
                 ty_key: entry.ty_key.clone(),
+                id: entry.id.clone(),
                 is_buffer: entry.is_buffer,
                 supers: super_indexes,
-                // STEP 1 placeholder: the instance context is not threaded yet.
-                // A constraint-parameterised instance is still refused by
-                // `dicts::plan`, so no descriptor that NEEDS params reaches here.
-                params: Vec::new(),
+                params: param_indexes,
                 methods,
                 method_names: entry.method_names.clone(),
             });
@@ -8722,6 +8805,27 @@ impl<'a> Lowerer<'a> {
         span: Span,
         class_name: &str,
     ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
+        // INSIDE A DICTIONARY SLOT the record is not authoritative, because it
+        // cannot distinguish the instantiations.
+        //
+        // `dict_selections` is keyed by the call's SPAN, and a slot body is ONE
+        // AST shared by every instantiation of its instance: a derived
+        // `instance Show (Tuple2 a b)` has a single `show $t1` node, so
+        // inference can record exactly one evidence for it and last-write-wins
+        // across instantiations. Measured: `show ((1,2),3)` compiled the outer
+        // pair's body with the INNER pair's `Show Int` recorded at that span,
+        // and the run faulted on an unbound operand.
+        //
+        // A slot body is different from a user body in exactly the way that
+        // fixes this: it is compiled under an explicit class-variable
+        // SUBSTITUTION (`plan.ty`), so its parameter types are already
+        // concrete. That substitution is the authority, and the dispatch below
+        // derives the instance from the argument's own type (`Tuple2 Int Int`
+        // for the outer `$t1`), which is what GHC's `$dShow_aFP = $fShowTuple2
+        // $fShowInt $fShowInt` also does.
+        if self.in_dict_slot {
+            return None;
+        }
         let evidence = self
             .dict_selections
             .get(&(span, class_name.to_string()))?
