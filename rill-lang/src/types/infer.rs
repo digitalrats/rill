@@ -5015,6 +5015,9 @@ fn rerate_value(ctx: &mut Ctx, name: &str, lam_count: usize, body_lams: usize) {
         name.to_string(),
         Scheme {
             lam_count,
+            // A placeholder is not a source binding spelling, so it never
+            // claims a written parameter list.
+            wrote_params: false,
             vars: vec![],
             // A recursion placeholder is a fresh unconstrained signature, so it
             // carries no class context.
@@ -5376,6 +5379,7 @@ fn infer_decl_group_inner(
             decl.name().to_string(),
             Scheme {
                 lam_count,
+                wrote_params: decl.wrote_params(),
                 vars: vec![],
                 // Placeholder scheme: the class context (if any) is recorded
                 // when the real scheme replaces this one in phase 2.
@@ -5460,6 +5464,7 @@ fn infer_decl_group_inner(
             decl.name().to_string(),
             Scheme {
                 lam_count,
+                wrote_params: decl.wrote_params(),
                 vars,
                 constraints,
                 ty: resolved,
@@ -5582,6 +5587,7 @@ fn infer_decl_group_inner(
             decl.name().to_string(),
             Scheme {
                 lam_count,
+                wrote_params: decl.wrote_params(),
                 vars,
                 constraints,
                 ty: resolved,
@@ -6136,11 +6142,20 @@ fn group_type_vars(ctx: &Ctx, group: &HashSet<String>) -> HashSet<TypeVarId> {
         // very thing that "fixes" it.
         //
         // The exception is the MONOMORPHISM RESTRICTION (§4.5.5): a SIMPLE
-        // PATTERN BINDING (`v = …`, no parameter list) that was NOT
+        // PATTERN BINDING (`v = …`, no written parameter list) that was NOT
         // generalized — its type still carries an unquantified variable — has
         // its variables discharged at its own close. A FUNCTION binding
         // (`f x = …`) is generalized normally and is part of the environment.
-        if group.contains(name) && scheme.lam_count == 0 {
+        //
+        // The test is `wrote_params`, NOT `lam_count`: §4.5.5 draws the line
+        // between `pat` and `funlhs`, and `double = \x -> x * 2.0` is the
+        // FORMER spelled with a lambda — it has a λ (so `lam_count == 1`) yet
+        // the restriction applies. Reading `lam_count` here treated its
+        // variable as part of the environment, so it was never defaulted and
+        // the scheme stayed `a -> a` where GHC 9.10.3 measures
+        // `Double -> Double` (measured: `double = \x -> x * 2.0` is
+        // monomorphic, `double x = x * 2.0` generalises).
+        if group.contains(name) && !scheme.wrote_params {
             continue;
         }
         for v in value_free_vars(&scheme.ty.vty, &ctx.subst) {
@@ -12713,6 +12728,7 @@ mod tests {
         // overwrite the first's dictionary.
         let scheme = Scheme {
             lam_count: 1,
+            wrote_params: true,
             vars: vec![7],
             constraints: vec![("Ix".to_string(), 7)],
             ty: ArrowTy {
@@ -13008,46 +13024,25 @@ mod tests {
         // Direct scheme check (white-box): `Double`-based parameters in the
         // scheme would make the definition's advertised type disagree with the
         // body that was checked against the signature.
+        // The scheme is read through the PUBLIC inference path, not a
+        // hand-built `Ctx`. A bespoke `Ctx` starts with empty `decls`, and ever
+        // since declarations became the single source of truth (`+` is the
+        // `Num` method, reached through the Prelude's own declarations rather
+        // than a flat name->signature table) that context cannot resolve an
+        // operator at all — measured: `unknown identifier \`+\``. The question
+        // this test asks is about the SCHEME, and the scheme is what
+        // `infer_module` produces.
         fn scheme_args(src: &str) -> Vec<ValueTy> {
-            let prog = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-            let mut ctx = Ctx {
-                next: std::cell::Cell::new(0),
-                subst: Subst::default(),
-                decls: HashMap::new(),
-                imported_names: HashSet::new(),
-                locals: HashMap::new(),
-                env: TypeEnv::with_builtins(),
-                module: {
-                    let e = TypeEnv::with_builtins();
-                    e.modules
-                        .iter()
-                        .find(|(_, m)| m.name == "Compiler")
-                        .map(|(id, _)| *id)
-                        .unwrap_or(0)
-                },
-                method_lifting: HashSet::new(),
-                type_var_bindings: HashMap::new(),
-                retry_inferred_decls: HashSet::new(),
-                mode: Mode::Strict,
-                runst_payload_tys: HashMap::new(),
-                nested_group_depth: 0,
-                given: Vec::new(),
-                in_instance_body: false,
-                in_signed_body: false,
-                dict_selections: HashMap::new(),
-                residual: Vec::new(),
-                literal_vars: HashMap::new(),
-                literal_instances: HashMap::new(),
-                value_tys: HashMap::new(),
-                entry: None,
-                final_pass: false,
-                deferred_defaults: Vec::new(),
-                scopes: Vec::new(),
-            };
-            let decl = &prog.decls[0];
-            let body = infer_decl_body(&mut ctx, decl).unwrap();
-            let lam_count = decl_scheme_arity(decl);
-            match decl_scheme(&mut ctx, decl, &body, lam_count).unwrap().0 {
+            let toks = crate::lexer::tokenize(src).unwrap();
+            let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
+            let tp = infer_module(&prog, prog.mode).unwrap();
+            let name = prog
+                .decls
+                .iter()
+                .map(|d| d.name().to_string())
+                .find(|n| n != "main")
+                .expect("the source declares a definition besides `main`");
+            match &tp.decl_schemes[&name].ty.vty {
                 ValueTy::Thunk(arg, _) => vec![arg.as_ref().clone()],
                 other => panic!("expected a function scheme, got {other:?}"),
             }
@@ -13055,7 +13050,7 @@ mod tests {
         // A single parameter: the scheme used to advertise `Double` while the
         // body was typed with `x : Int`.
         assert_eq!(
-            scheme_args("inc x :: Int -> Int = x + 1;\nmain = 0.0;"),
+            scheme_args("inc x :: Int -> Int = x + 1;"),
             vec![ValueTy::Int]
         );
         // Multiple parameters: the scheme is CURRIED (one level per parameter),
@@ -13072,7 +13067,7 @@ mod tests {
                 other => panic!("expected a function scheme, got {other:?}"),
             }
         };
-        let (arg, ret) = scheme_ty("f a b :: Int -> Int -> Int = a + b;\nmain = 0.0;");
+        let (arg, ret) = scheme_ty("f a b :: Int -> Int -> Int = a + b;");
         assert_eq!(arg, ValueTy::Int, "the outer level takes ONE parameter");
         match ret {
             ValueTy::Thunk(inner_arg, _) => {

@@ -303,6 +303,17 @@ pub fn arrow_arity(t: &ValueTy) -> usize {
 pub struct Scheme {
     /// Number of λ-parameters.
     pub lam_count: usize,
+    /// Whether the definition SPELLED its parameters (`f x = …`) rather than
+    /// binding a λ to a pattern (`f = \x -> …`).
+    ///
+    /// Haskell 2010 §4.5.5 draws the monomorphism restriction's line between
+    /// `pat` and `funlhs`, and the two spellings have the SAME `lam_count` after
+    /// currying, so only this flag can tell them apart. `group_type_vars` needs
+    /// it to decide whether a group's own variable is already part of the
+    /// environment; reading `lam_count` there left
+    /// `double = \x -> x * 2.0` un-defaulted (`a -> a` where GHC 9.10.3
+    /// measures `Double -> Double`).
+    pub wrote_params: bool,
     /// Quantified type variables.
     pub vars: Vec<TypeVarId>,
     /// The class context the scheme REQUIRES: `(class, its type variable)`
