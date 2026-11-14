@@ -166,6 +166,43 @@ pub fn concrete_or_double(t: ValueTy) -> ValueTy {
     }
 }
 
+/// The DEFAULT type for an ambiguous numeric variable constrained by `classes`,
+/// or `None` when no candidate satisfies them all.
+///
+/// Haskell 2010 §4.3.4 Rule 3: "each defaultable variable is replaced by the
+/// first type in the default list that is an instance of all the ambiguous
+/// variable's classes". The default list is `default (Integer, Double)` unless
+/// the module declares otherwise (there is no `default` declaration in rill
+/// yet, so this is the Standard's list).
+///
+/// The CLASS CHECK is what [`concrete_or_double`] omits, and the omission is
+/// observable. Measured on GHC 9.10.3 (`-ddump-ds`), bare `print (show h)` with
+/// `h :: C b => b; h = 1`:
+///
+/// | constraint        | GHC passes        |
+/// |-------------------|-------------------|
+/// | `Num b`           | `@Integer`        |
+/// | `Integral b`      | `@Integer`        |
+/// | `Fractional b`    | `@Double`         |
+/// | `(Num b, Fractional b)` | `@Double`   |
+/// | (any, with `default ()`) | **an error**, not `Double` |
+///
+/// So `Integer` is the FIRST candidate and `Double` is reached only when a class
+/// excludes `Integer` — which is exactly what checking membership does.
+pub fn default_for<'a>(
+    env: &TypeEnv,
+    classes: impl IntoIterator<Item = &'a str>,
+    from: ModuleId,
+) -> Option<&'static str> {
+    let classes: Vec<&str> = classes.into_iter().collect();
+    ["Integer", "Double"]
+        .into_iter()
+        .find(|cand| match env.vty_of_name(cand) {
+            Some(ty) => classes.iter().all(|c| env.instance_exists(c, &ty, from)),
+            None => false,
+        })
+}
+
 impl ValueTy {
     /// The type of a unary function `arg -> ret`.
     pub fn thunk(arg: ValueTy, ret: ValueTy) -> ValueTy {

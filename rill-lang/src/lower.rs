@@ -1007,6 +1007,39 @@ impl<'a> Lowerer<'a> {
             });
             return Ok((dst, target));
         }
+        // A `Double` target FOLDS to `D# 42.0##`, the way GHC does.
+        //
+        // Both spellings are LEGAL for the same value — measured on GHC 9.10.3
+        // (compiled and run): `a :: Double; a = 42` and
+        // `b :: Double; b = fromInteger (42 :: Integer)` both print `42.0` and
+        // compare equal. So the choice is a COMPILER decision, not a
+        // conformance one, and GHC takes the folded form:
+        //
+        //     a :: Double; a = 42                        → D# 1.2345678901234568e29##
+        //     b :: Double; b = fromInteger (42 :: Integer) → fromInteger (IP 42)
+        //
+        // The conversion is the correctly-rounded one (`literal_to_f64` parses
+        // the DECIMAL TEXT, so an out-of-`f64`-range magnitude saturates to
+        // infinity exactly as GHC's does) — not a mantissa truncation. It is the
+        // same boundary `literal_to_i64` keeps for `Int`, applied to the other
+        // target.
+        //
+        // This also removes a runtime `fromInteger` from every integral literal
+        // in a `Double` position, which is the common case in a signal program.
+        if matches!(&target, ValueTy::Double) {
+            let payload = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstDouble {
+                dst: payload,
+                value: literal_to_f64(v),
+            });
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstructData {
+                dst,
+                src: payload,
+                ty: crate::ir::ValueTyTag::Double,
+            });
+            return Ok((dst, target));
+        }
         // `fromInteger (IS 42#)`: the argument is an `Integer` — a constructor
         // application — and the RESULT is whatever the target type is.
         let exact = self.emit_integer_constructor(v);
