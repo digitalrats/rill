@@ -183,13 +183,13 @@ fn dispatch_selects_the_class_var_argument_when_it_is_not_first() {
 #[test]
 fn dispatch_still_uses_the_head_name_for_bare_constructor_instances() {
     // Backward compatibility: a class whose instance head is a bare constructor
-    // (`Monoid List` / a probe `C2 List`) is keyed by that head name, while the
-    // selector's recovered full type is applied (`List Double`). Resolution must
+    // (`Monoid []` / a probe `C2 []`) is keyed by that head name, while the
+    // selector's recovered full type is applied (`[] Double`). Resolution must
     // fall back to the head name.
     let src = r#"
         typeclass C2 a where { describe: a -> Double; }
         instance C2 Double where { describe x = 1.0; }
-        instance C2 List where { describe xs = 2.0; }
+        instance C2 [] where { describe xs = 2.0; }
         main = describe [1.0, 2.0] + describe (3.0 :: Double);
     "#;
     assert_eq!(run(src), 3.0);

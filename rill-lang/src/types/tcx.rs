@@ -118,7 +118,6 @@ impl TyCtxt {
             }
         }
         self.env.register_decls_into(module, decls)?;
-        self.env.register_data_decls(module, decls)?;
         self.env.derive_eq_ord();
         let mut ctxt = crate::types::infer::Ctx::for_module(
             self.env.clone(),

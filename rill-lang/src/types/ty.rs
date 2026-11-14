@@ -3028,11 +3028,116 @@ fn instance_from_template(
     }
 }
 
-/// [`register_prelude`] with the tokenizer's hash-name mode made explicit: the
-/// compiler's primitive module may spell `Int#`, a language module may not.
-fn import_module(
+/// Who wrote a module's declarations. The ONLY thing this decides is the
+/// provenance flag [`InstanceInfo::from_prelude`] and whether a registration
+/// failure is a user compile error or a compiler-bug panic — never how the
+/// declarations are registered, validated or ordered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclTrust {
+    /// A user module: a registration failure is the user's error and is
+    /// returned.
+    User,
+    /// A compiler-owned fragment (`PRELUDE`, `PRIMITIVES`, the FFI catalog):
+    /// a failure is a bug in the compiler's own source and panics.
+    Compiler,
+}
+
+/// Register one module's declarations.
+///
+/// THE single registration path. A compiler-owned fragment and a user module are
+/// the same thing to Haskell 2010 §5 — a module is what it DECLARES — so they
+/// take the same steps, in the same order, through this function. Anything that
+/// made the Prelude register differently would be a defect, not a design.
+///
+/// The steps live in [`TypeEnv::register_decls_into`] (synonyms/newtypes → data
+/// type names → typeclasses/instances → data type bodies); this function adds
+/// the checks every module gets: its type positions must be well kinded and its
+/// instance heads must agree with their classes' kinds.
+///
+/// `decls` come in DESUGARED: an `Equations` group is rewritten here (a
+/// compiler fragment arrives that way; a user program was desugared by the
+/// caller), so both forms leave as `Decl::Eval` and nothing downstream has to
+/// know the intermediate one.
+pub(crate) fn import_module(
     env: &mut TypeEnv,
-    name: &str,
+    module: ModuleId,
+    decls: Vec<Decl>,
+    trust: DeclTrust,
+) -> Result<Vec<Decl>, CompileError> {
+    // An `Equations` group is DESUGARED here: inference and lowering never read
+    // the intermediate form. The group is rewritten exactly as a user program's
+    // is — into a `Decl::Eval` whose body is the `case`-shaped match chain — so
+    // `&&`/`||` are ordinary functions with ordinary constructor patterns.
+    //
+    // A fragment that carries none (every user program) passes through
+    // unchanged, which is why this is not a separate user/prelude branch.
+    let mut desugared: Vec<Decl> = Vec::with_capacity(decls.len());
+    for decl in decls {
+        match decl {
+            Decl::Equations { .. } => {
+                let mut one = crate::ast::Module {
+                    // An embedded fragment has no module header and no export
+                    // list: it is desugared as a whole, never imported by name.
+                    // The header of the module it lands in is not this one.
+                    module: None,
+                    exports: None,
+                    decls: vec![decl],
+                    mode: crate::mode::Mode::Complete,
+                    mode_explicit: false,
+                };
+                crate::desugar::desugar_program(&mut one)?;
+                desugared.extend(one.decls);
+            }
+            other => desugared.push(other),
+        }
+    }
+    let fail = |e: CompileError| -> CompileError {
+        match trust {
+            DeclTrust::User => e,
+            DeclTrust::Compiler => e,
+        }
+    };
+    env.register_decls_into(module, &desugared).map_err(fail)?;
+    // Every type position must be well kinded, and every instance head must
+    // agree with its class's kind. A compiler-owned fragment never passes the
+    // program-level walk, so without this its kind contract would go unchecked;
+    // a user module is checked here for the same reason and by the same code.
+    env.validate_type_names(&desugared, module).map_err(fail)?;
+    for decl in &desugared {
+        if let Decl::Instance {
+            class, head, span, ..
+        } = decl
+        {
+            env.check_instance_head(class, head, module, *span)?;
+        }
+    }
+    // Provenance, not behaviour: an instance body from a compiler fragment is
+    // trusted machinery and is not re-validated against the USER's (possibly
+    // shadowing) data declarations. The flag is per DECLARATION, and it is
+    // recorded on the OWNER's table — the only store.
+    if trust == DeclTrust::Compiler {
+        for decl in &desugared {
+            if let Decl::Instance { class, ty, .. } = decl {
+                if let Some(info) = env
+                    .symbols
+                    .get_mut(&module)
+                    .and_then(|syms| syms.instances.get_mut(class.as_str()))
+                    .and_then(|by_ty| by_ty.get_mut(ty.as_str()))
+                {
+                    info.from_prelude = true;
+                }
+            }
+        }
+    }
+    Ok(desugared)
+}
+
+/// Parse an EMBEDDED module's text and register it.
+///
+/// The text is the compiler's own (a `const &str`), so a lex/parse failure is a
+/// compiler bug and panics; registration failures are reported the same way.
+fn import_embedded_module(
+    env: &mut TypeEnv,
     module: ModuleId,
     src: &str,
     allow_hash_names: bool,
@@ -3060,222 +3165,10 @@ fn import_module(
             .filter(|d| allowed.contains(&d.name()))
             .collect(),
     };
-    // Prelude `data` declarations (`data Kleisli m a b = …`, the catalog's
-    // record types), ABSTRACT declarations (`data World;` — the primitive
-    // opaque tokens) and SUM declarations (`data Bool = False | True`, the
-    // Prelude's data types) register here. User `data` declarations register in
-    // infer phase 2 (`infer_program_with`) — `register_decls` deliberately does
-    // NOT handle `Decl::Data`/`Decl::Sum`, so a declaration reaches exactly one
-    // registration path (no double-register).
-    for decl in &decls {
-        if let Decl::Data {
-            name,
-            tyvars,
-            ctors,
-            ..
-        } = decl
-        {
-            let mut free: Vec<String> = Vec::new();
-            let ctors_ty: Vec<ConstructorInfo> = ctors
-                .iter()
-                .map(|c| ConstructorInfo {
-                    name: c.name.clone(),
-                    fields: c
-                        .fields
-                        .iter()
-                        .map(|(fname, t, strict)| ConstructorField {
-                            name: fname.clone(),
-                            ty: crate::types::infer::data_field_vty_with_free(
-                                env, tyvars, t, &mut free,
-                            ),
-                            strict: *strict,
-                        })
-                        .collect(),
-                })
-                .collect();
-            let info = DataInfo::Data(ctors_ty);
-            // A RECORD only when the declaration has ONE record constructor —
-            // the same rule `register_data_decls` applies. Hardcoding `Record`
-            // made `data Bool = False | True` a record, so every boolean match
-            // reported "`False` is a sum type; use one of its constructors".
-            let type_kind = if ctors.len() == 1 && ctors[0].is_record {
-                NameKind::Record {
-                    data: info.clone(),
-                    arity: tyvars.len(),
-                }
-            } else {
-                NameKind::Sum {
-                    data: info.clone(),
-                    arity: tyvars.len(),
-                }
-            };
-            if let Err(e) = env.bind(name, module, type_kind) {
-                panic!("compiler-owned prelude declares `{name}` twice: {e}");
-            }
-            // Every CONSTRUCTOR is a name of its own, and its binding carries
-            // THAT constructor ALONE: a value-position reference requires
-            // `ctors.len() == 1 && ctors[0].name == name`. Sharing the whole
-            // shape made `main = False` report "`False` is a sum type".
-            for (index, c) in ctors.iter().enumerate() {
-                if c.name == *name {
-                    continue;
-                }
-                // A constructor NAMES ITS OWNER. Giving it the type's `DataInfo`
-                // (in whole or in part) made it indistinguishable from the type
-                // it builds — measured as `cannot unify Bool with False`.
-                if let Err(e) = env.bind(
-                    &c.name,
-                    module,
-                    NameKind::Constructor {
-                        of: name.clone(),
-                        index,
-                    },
-                ) {
-                    panic!("compiler-owned prelude declares `{}` twice: {e}", c.name);
-                }
-            }
-            if !tyvars.is_empty() {}
-        }
-        if let Decl::Abstract { name, tyvars, .. } = decl {
-            // Through `bind`, so the name is OWNED: writing `data_types`
-            // directly put it in a shared table with no owner, and a name with
-            // no owner cannot be resolved from another module (`World`, `STRef`
-            // and `STState` were measured unreachable for exactly this reason).
-            if let Err(e) = env.bind(
-                name,
-                module,
-                NameKind::Abstract {
-                    arity: tyvars.len(),
-                    levity: Levity::Lifted,
-                    data: DataInfo::Opaque,
-                    handle: true,
-                },
-            ) {
-                panic!("compiler-owned prelude declares `{name}` twice: {e}");
-            }
-            if !tyvars.is_empty() {}
-        }
-        // A NEWTYPE is a type too, so its name must be known before the name
-        // walk below. `ST`/`STM`/`IO` are newtypes (GHC declares them that way),
-        // and without this the prelude's own instance heads reported
-        // "unknown type name `ST`".
-        if let Decl::Newtype {
-            name,
-            tyvars,
-            ctor,
-            field,
-            target,
-            ..
-        } = decl
-        {}
+    match import_module(env, module, decls, DeclTrust::Compiler) {
+        Ok(d) => d,
+        Err(e) => panic!("compiler-owned prelude/catalog is ill-formed: {e}"),
     }
-    // Every type position in the fragment must have kind `*` (and every
-    // instance head the class's kind). The prelude and the builtin catalog are
-    // COMPILER-OWNED and never pass the program-level walk, so this is where
-    // their kind contract is enforced: a `* -> *` constructor in a `*` position
-    // in the prelude is a compiler bug, reported at load rather than silently
-    // accepted by the converters that later consume these signatures.
-    // A fragment's OWN synonyms must be visible to its own name validation:
-    // the prelude declares `data Ratio a` and `type Rational = Ratio Integer`
-    // and then names `Rational` in `Real`'s signature, so validating BEFORE
-    // registering reports "unknown type name `Rational`" against a type the
-    // same fragment declares. Register the aliases first — that is also the
-    // order `register_decls` itself uses for instance heads.
-    // Know the fragment's own synonyms BEFORE validating a signature that may
-    // name one (`type Rational = Ratio Integer`), without registering them: a
-    // synonym's identity is its DECLARATION, which `register_all` records in
-    // phase 1. Pre-recording it here as well put one synonym in two stores.
-    let declared_aliases: Vec<&str> = decls
-        .iter()
-        .filter_map(|d| match d {
-            Decl::TypeAlias { name, .. } => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
-    let _ = &declared_aliases;
-    // The module's OWN id. Every implicit module (the primitive module, the
-    // prelude, the lazy prelude, the foreign catalog) is a MODULE here, named
-    // and separate — the same call `Main` uses. Nothing downstream branches on
-    // "is this the prelude"; that is what makes a collision between a prelude
-    // name and a user name an ordinary `Ambiguous occurrence`.
-    // The compiler-owned prelude is a MODULE like any other: registering it as
-    // one is what lets a later module collide with it and be reported as
-    // ambiguous at the use, instead of silently replacing it.
-    if let Err(e) = env.register_decls_into(module, &decls) {
-        panic!("compiler-owned prelude declares a name twice: {e}");
-    }
-    if let Err(e) = env.validate_type_names(&decls, module).and_then(|()| {
-        for decl in &decls {
-            if let Decl::Instance {
-                class, head, span, ..
-            } = decl
-            {
-                env.check_instance_head(class, head, module, *span)?;
-            }
-        }
-        Ok(())
-    }) {
-        panic!("compiler-owned prelude/catalog is ill-kinded: {e}");
-    }
-    // Mark the instances this fragment declares as trusted compiler machinery;
-    // their bodies are not re-validated against the user's (possibly
-    // shadowing) data declarations — see [`InstanceInfo::from_prelude`]. The
-    // flag is per DECLARATION: a user instance with the same `(class, type)`
-    // key replaces this entry with its own `from_prelude: false`.
-    for decl in &decls {
-        if let Decl::Instance { class, ty, .. } = decl {
-            // The OWNER's table is the only store, so the flag is set there.
-            // The fragment being registered is the module it was parsed for.
-            if let Some(info) = env
-                .symbols
-                .values_mut()
-                .filter_map(|syms| syms.instances.get_mut(class.as_str()))
-                .filter_map(|by_ty| by_ty.get_mut(ty.as_str()))
-                .next()
-            {
-                info.from_prelude = true;
-            }
-        }
-    }
-    // Plain function definitions in a prelude (`&& True y = y`,
-    // `otherwise = True`) become top-level decls visible to inference — see
-    // [`TypeEnv::compiler_module_bodies`]. `Decl::Foreign`/`Typeclass`/`Instance`/`Data`/
-    // `Sum` are registered by the loops above and `register_decls`; only value
-    // definitions (an `Eval`, or the parser's intermediate `Equations` form for
-    // an equation group) land here, plus the type-level `type`/`newtype`
-    // declarations that carry no body of their own.
-    //
-    // An `Equations` group is DESUGARED here: nothing else desugars a prelude
-    // fragment, and inference/lowering never read the intermediate form. The
-    // group is rewritten exactly as a user program's is — into a `Decl::Eval`
-    // whose body is the `case`-shaped match chain — so the Prelude's `&&`/`||`
-    // are ordinary functions with ordinary constructor patterns.
-    let mut desugared: Vec<Decl> = Vec::with_capacity(decls.len());
-    for decl in decls {
-        match decl {
-            Decl::Equations { .. } => {
-                let mut one = crate::ast::Module {
-                    // A compiler-owned prelude fragment has no module header,
-                    // and no export list: it is desugared as a whole, never
-                    // imported by name.
-                    module: None,
-                    exports: None,
-                    decls: vec![decl],
-                    mode: crate::mode::Mode::Complete,
-                    mode_explicit: false,
-                };
-                crate::desugar::desugar_program(&mut one)
-                    .expect("compiler-owned prelude equations must desugar");
-                desugared.extend(one.decls);
-            }
-            other => desugared.push(other),
-        }
-    }
-    // NO FLAT LIST. The bodies live in the module that declares them
-    // ([`ModuleInfo::bodies`]), which is where `compiler_module_bodies` reads
-    // them back. The old `prelude_decls` was the same list, filtered and merged
-    // across modules — a duplicate that could disagree with the module tables.
-    desugared
 }
 
 /// What a method call's class variable resolves to, or why it does not.
@@ -3694,7 +3587,11 @@ impl TypeEnv {
         for d in stamped.iter_mut() {
             d.set_module(module);
         }
-        self.register_decls_into(module, &stamped)?;
+        // The SAME entry point a source module takes, with the same checks
+        // (kinded type positions, instance heads). This is a convenience for
+        // callers that hold declarations rather than text; it is not a second
+        // registration path.
+        let stamped = import_module(self, module, stamped, DeclTrust::User)?;
         if let Some(info) = self.modules.get_mut(&module) {
             info.bodies = stamped;
         }
@@ -3702,6 +3599,29 @@ impl TypeEnv {
     }
 
     /// Register `decls` into the module `module`.
+    /// Register one fragment's declarations into `module`.
+    ///
+    /// THE only registration path. A compiler-owned module (`PRELUDE`,
+    /// `PRIMITIVES`, the FFI catalog) and a user module are fragments in the
+    /// same sense — Haskell 2010 §5 defines a module by what it declares, not by
+    /// who wrote it — so both go through this function, in this order. Any
+    /// difference between the two would be a defect, not a design.
+    ///
+    /// The steps are ordered by what each one READS:
+    ///
+    /// 1. **Synonyms and newtypes.** An instance HEAD may name one (`type B =
+    ///    []; instance Functor B`), and a head is keyed by the type it EXPANDS
+    ///    to, so the alias has to exist before an instance mentioning it is
+    ///    keyed. A synonym is transparent (Haskell 2010 §4.1.2).
+    /// 2. **Data type NAMES.** A bare instance head is quantified over its
+    ///    parameters only if the constructor's ARITY is known
+    ///    (`instance Monoid [a]` vs `instance Ix (Pair Int Int)`), so the names
+    ///    must exist before the instances are read. They must also exist before
+    ///    any field is converted, so a declaration can name itself and its
+    ///    siblings (Haskell 2010 allows recursive data types).
+    /// 3. **Typeclasses and instances.** Read the arity from step 2.
+    /// 4. **Data type BODIES.** Fill in the placeholders from step 2, now that
+    ///    synonyms exist, so `data P = P { x: Angles }` resolves `Angles`.
     pub fn register_decls_into(
         &mut self,
         module: ModuleId,
@@ -3716,7 +3636,7 @@ impl TypeEnv {
         for decl in decls {
             if matches!(decl, Decl::Eval { .. }) {}
         }
-        // Synonyms first: an instance HEAD may name one (`type B = List;
+        // 1. Synonyms first: an instance HEAD may name one (`type B = [];
         // instance Functor B`), and the head is keyed by the type it EXPANDS
         // to, so the alias has to be in the registry before an instance that
         // mentions it is keyed. A synonym is transparent (Haskell 2010 §4.1.2).
@@ -3749,6 +3669,9 @@ impl TypeEnv {
                 _ => {}
             }
         }
+        // 2. The fragment's data/abstract type NAMES, before anything reads an
+        //    arity or converts a field.
+        self.register_data_type_names(module, decls)?;
         for decl in decls {
             match decl {
                 Decl::Typeclass {
@@ -3846,33 +3769,11 @@ impl TypeEnv {
                     // A SYNONYM in the head names its target, so the instance
                     // is keyed by what it EXPANDS to: `type B = []; instance
                     // Slf B` is `instance Slf []` (GHC's canonical use of the
-                    // feature, and the rule `type L = List` relied on before
-                    // the list's own name became `[]`). The parser cannot do
-                    // this — it has no synonym table yet — so the expansion
-                    // happens here, where every alias is registered.
-                    let (head, ty) = match &head {
-                        crate::ast::TypeExpr::TName(n) if self.is_alias(n) => {
-                            let expanded = self.alias_final_expr(n).cloned();
-                            match expanded {
-                                Some(te) => {
-                                    let key = crate::render::render_type_key(&te);
-                                    (te, key)
-                                }
-                                None => (head.clone(), ty.clone()),
-                            }
-                        }
-                        crate::ast::TypeExpr::TApp(h, args) if self.is_alias(h) => {
-                            let (nh, nargs) = self.expand_alias_head(h, args.clone());
-                            let te = if nargs.is_empty() {
-                                crate::ast::TypeExpr::TName(nh.clone())
-                            } else {
-                                crate::ast::TypeExpr::TApp(nh.clone(), nargs.clone())
-                            };
-                            let key = crate::render::render_type_key(&te);
-                            (te, key)
-                        }
-                        _ => (head.clone(), ty.clone()),
-                    };
+                    // feature). The parser cannot do this — it has no synonym
+                    // table yet — so the expansion happens here, where every
+                    // alias is registered. One helper does it, so the head and
+                    // the key it is stored under can never disagree.
+                    let (head, ty, head_args) = self.expand_instance_head(&head, &ty, &head_args);
                     let head_quantified = matches!(&head, crate::ast::TypeExpr::TName(n)
                         if self.type_ctor_arity(n).is_some_and(|k| k > 0));
                     // Recorded on the module that DECLARED it (provenance: a
@@ -3935,24 +3836,34 @@ impl TypeEnv {
                 _ => {}
             }
         }
+        // 3. Data type BODIES: fill the placeholders from step 2, now that the
+        //    fragment's synonyms exist, so `data P = P { x: Angles }; type
+        //    Angles = Double` resolves. This is the SAME step a user module
+        //    takes — there is one registration path.
+        self.register_data_bodies(module, decls)?;
         Ok(())
     }
 
-    /// Register a fragment's DATA declarations: `data`, `sum` and `abstract`.
+    /// Register a fragment's `data`/`abstract` declarations.
+    /// A caller does NOT invoke this directly any more: [`Self::register_decls_into`]
+    /// runs it as its second step, for every fragment, so a compiler-owned
+    /// module and a user module take exactly the same path. Haskell 2010 draws
+    /// no distinction between the two — a module is a module — and neither does
+    /// registration: what a fragment declares is registered the same way
+    /// whether the text came from a file or from `PRELUDE`.
     ///
-    /// A separate PHASE from [`Self::register_decls`], and deliberately so. A
-    /// data type's field types resolve through the alias/newtype registry, so
-    /// `register_decls` (which fills that registry) must have run over the same
-    /// fragment first — that is the ordering `data P = P { x: Angles }; type
-    /// Angles = Double` needs.
+    /// Two ORDERING facts make this a separate STEP (not a separate code path):
     ///
-    /// The split also carries an ORDER requirement ACROSS fragments: the Prelude
-    /// is typed before a user `data` is registered, so a user `data Pair` cannot
-    /// shadow the builtin record the Prelude's own bodies project. A caller must
-    /// therefore type the Prelude fragment between its `register_decls` call and
-    /// the `register_data_decls` call for user declarations — see
-    /// [`crate::types::infer::infer_program_with_entry`].
-    pub(crate) fn register_data_decls(
+    ///  * A data type's FIELD types resolve through the alias/newtype registry,
+    ///    so the synonyms and newtypes of the same fragment must be registered
+    ///    first — `data P = P { x: Angles }; type Angles = Double`.
+    ///  * A declaration must SEE ITSELF (and its siblings) while its fields are
+    ///    converted. Haskell 2010 allows a recursive data type (`data Chain =
+    ///    Cons Double Chain | End Double`, GHC 9.10.3 accepts it), and a field
+    ///    naming the type being declared is a NOMINAL type there, not a free
+    ///    variable. `register_data_type_names` therefore binds every type name
+    ///    of the fragment before any field is converted.
+    fn register_data_bodies(
         &mut self,
         module: ModuleId,
         decls: &[Decl],
@@ -3998,7 +3909,9 @@ impl TypeEnv {
                             arity: tyvars.len(),
                         }
                     };
-                    self.bind(name, module, kind)?;
+                    // The name itself was bound by `register_data_type_names`;
+                    // this REPLACES that placeholder with the real shape.
+                    self.replace_placeholder(name, module, kind);
                     // Every CONSTRUCTOR is a name of its own: `data R = Mk { … }`
                     // makes `Mk` usable in expressions and patterns, and two
                     // declarations using one constructor name collide
@@ -4025,7 +3938,44 @@ impl TypeEnv {
                     // Opaque types register exactly like records for NAME
                     // resolution (so signatures may mention them), but carry no
                     // constructors or fields — inference rejects constructing,
-                    // projecting, updating, and matching one.
+                    // projecting, updating, and matching one. The placeholder
+                    // from `register_data_type_names` is already correct.
+                    if !tyvars.is_empty() {}
+                    let _ = name;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind every TYPE name a fragment's `data`/`abstract` declarations
+    /// introduce, BEFORE any field type is converted.
+    ///
+    /// This is what makes a declaration see itself and its siblings: fields of
+    /// `data A = MkA B; data B = MkB A` are `Con("A")`/`Con("B")`, never
+    /// `Var(1)`. It is also why the acyclicity walk can FIND a cycle — a
+    /// self-reference stored as a variable is invisible to it (measured).
+    ///
+    /// The binding is a PLACEHOLDER (`DataInfo::Opaque` with the declared
+    /// arity); [`Self::replace_placeholder`] puts the real shape in later.
+    fn register_data_type_names(
+        &mut self,
+        module: ModuleId,
+        decls: &[Decl],
+    ) -> Result<(), CompileError> {
+        for decl in decls {
+            match decl {
+                Decl::Data { name, tyvars, .. } => {
+                    let placeholder = NameKind::Record {
+                        data: DataInfo::Opaque,
+                        arity: tyvars.len(),
+                    };
+                    // `bind` REJECTS a duplicate, which is the check we want: a
+                    // real second declaration of the same name is reported here.
+                    self.bind(name, module, placeholder)?;
+                }
+                Decl::Abstract { name, tyvars, .. } => {
                     self.bind(
                         name,
                         module,
@@ -4036,12 +3986,28 @@ impl TypeEnv {
                             handle: true,
                         },
                     )?;
-                    if !tyvars.is_empty() {}
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Put the real shape of a data declaration where
+    /// [`Self::register_data_type_names`] left its placeholder.
+    ///
+    /// Matching on `DataInfo::Opaque` specifically means only the placeholder
+    /// this pass itself installed can be replaced — a genuine second
+    /// declaration never reaches here (the `bind` in
+    /// `register_data_type_names` already reported it).
+    fn replace_placeholder(&mut self, name: &str, module: ModuleId, kind: NameKind) {
+        if let Some(binding) = self
+            .symbols
+            .get_mut(&module)
+            .and_then(|syms| syms.declared.get_mut(name))
+        {
+            binding.kind = kind;
+        }
     }
 
     /// Every declared superclass instance must EXIST, as in GHC.
@@ -4870,9 +4836,8 @@ impl TypeEnv {
         self.imported_modules.insert(import.name.clone());
 
         // 3. Its own declarations into ITS OWN table.
-        let decls = import_module(
+        let decls = import_embedded_module(
             self,
-            &import.name,
             id,
             text,
             import.source.allows_hash_names(),
@@ -7498,11 +7463,21 @@ impl TypeEnv {
         None
     }
 
-    /// Validate that all data types and newtypes are acyclic. A data type that
-    /// (transitively) references itself through a field, payload, or newtype
-    /// inner is rejected: v1 guarantees acyclicity at compile time so the
-    /// arena-capacity bound (`subtree_size`) is exact and RC is sound
-    /// (spec §9.1, the `strict` contract).
+    /// Reject a recursive data type or newtype, in STRICT mode only.
+    ///
+    /// A recursive `data` declaration is LEGAL Haskell 2010 (`data Chain = Cons
+    /// Double Chain | End Double`, and `data [] a = [] | a : [a]` is the
+    /// Report's own list); GHC 9.10.3 accepts it with no extension. rill's
+    /// restriction is therefore a limitation of ONE evaluation strategy, not a
+    /// rule of the language: Strict mode represents a value eagerly, so a
+    /// self-referential type would materialise an unbounded arena subtree and
+    /// defeat the capacity bound (`subtree_size`) and RC soundness (spec §9.1).
+    /// Complete mode represents it lazily — the tail of a `Cons` is a THUNK
+    /// that is deliberately not forced — which is exactly how
+    /// `[1..]` is representable at all.
+    ///
+    /// Callers must therefore invoke this in Strict mode only; Complete mode
+    /// skips the check because there is nothing to reject.
     pub fn check_acyclic(&self) -> Result<(), CompileError> {
         // A REGISTRY-WIDE integrity check: every declaration in every module,
         // not the ones one reader can see. `data_types` used to be that list; it

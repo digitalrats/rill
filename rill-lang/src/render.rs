@@ -1179,7 +1179,7 @@ mod tests {
                 "registry and dispatch must spell {te:?} identically"
             );
         }
-        assert_eq!(render_type_key(&nested_in_arg), "Tuple2 (List Int) Int");
+        assert_eq!(render_type_key(&nested_in_arg), "Tuple2 ([] Int) Int");
         assert_eq!(
             render_type_key(&nested_in_arg2),
             "Tuple2 Int (Tuple2 Int Int)"
@@ -1213,7 +1213,7 @@ mod tests {
         // survives render → parse → render. The built-in list/tuple
         // constructors render in their SOURCE spelling (`[e]`, `(i, i)`), which
         // re-parses to the same `TApp(crate::types::ty::LIST_TY/"Tuple2")` tree.
-        let dsl = roundtrip_main("main :: Ix i => (i, i) -> List e -> Array i e = g;");
+        let dsl = roundtrip_main("main :: Ix i => (i, i) -> [e] -> Array i e = g;");
         assert_eq!(dsl, "main :: Ix i => ((i, i) -> [e] -> Array i e) = g");
     }
 

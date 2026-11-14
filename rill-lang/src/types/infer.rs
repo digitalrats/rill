@@ -4042,11 +4042,10 @@ pub fn infer_program_with_entry(
     let mut user_decls: Vec<crate::ast::Decl> = program.decls.clone();
     // The Prelude's VALUE definitions (`&&`, `||`, `gcd`, `++`, the array
     // accessors, … — 36 in Strict mode, 37 in Complete) are typed HERE, in their
-    // own module context, BEFORE the user's `data` declarations register. The
-    // order is load-bearing: `register_decls` already ran over the USER fragment
-    // above, but that call does not register `data` (``TypeEnv::register_data_decls``
-    // does, below), so a user `data Pair` cannot shadow the builtin record the
-    // Prelude's bodies project.
+    // own module context. The Prelude is a DECLARED DEPENDENCY of `Main` (see
+    // the implicit imports below), so it is compiled and typed before `Main`
+    // registers anything: a user `data Pair` adds a SECOND entity and can never
+    // change what the Prelude's own bodies project.
     //
     // The Prelude is typed as a WHOLE. One of its decls may call another (`from`
     // is recursive, `gcd` calls `mod`), so it is one module and every one of its
@@ -4171,21 +4170,29 @@ pub fn infer_program_with_entry(
     for d in user_decls.iter_mut() {
         d.set_module(main_module);
     }
+    // REGISTERED BY THE SAME FUNCTION THAT REGISTERS THE PRELUDE.
+    //
+    // `import_module` owns the whole sequence — desugar the `Equations` form,
+    // register (synonyms/newtypes → data type NAMES → typeclasses/instances →
+    // data type bodies), check every type position's kind, check every instance
+    // head — and `DeclTrust::User` only turns a failure into a returned error
+    // instead of a panic. Nothing about *how* a declaration is registered
+    // depends on who wrote it: Haskell 2010 §5 defines a module by what it
+    // declares, so the Prelude and `Main` take one path.
+    let mut user_decls = crate::types::ty::import_module(
+        &mut env,
+        main_module,
+        user_decls,
+        crate::types::ty::DeclTrust::User,
+    )?;
     if let Some(module) = env.modules.get_mut(&main_module) {
         module.bodies = user_decls.clone();
     }
-    env.register_decls_into(main_module, &user_decls)?;
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the
     // ambiguity when the name is used (rule 2).
     let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> =
         prelude_out.map(|out| out.schemes).unwrap_or_default();
-    // Synonyms, newtypes, classes, instances and foreign signatures come from
-    // `register_decls` above. DATA declarations are a separate phase: their
-    // field types resolve through the alias/newtype registry, and the Prelude was
-    // typed between the two phases so a user `data` cannot shadow a builtin
-    // record its bodies use (see `TypeEnv::register_data_decls`).
-    env.register_data_decls(main_module, &program.decls)?;
     // STAMP THE OWNING MODULE. The parser ran before this environment existed,
     // so every declaration carries a placeholder id. Registration is the first
     // point that knows the real one, which makes this the right place to record
@@ -4198,22 +4205,17 @@ pub fn infer_program_with_entry(
         d.set_module(main_module);
     }
 
-    // Reject recursive data types / newtypes: v1 guarantees acyclic value
-    // graphs at compile time (the `strict` contract), keeping the arena
-    // capacity bound exact and RC sound. A self-referential declaration would
-    // otherwise materialise an unbounded subtree and exhaust the arena at
-    // runtime (spec §9.1).
-    env.check_acyclic()?;
-
-    // Every type-level name a program writes must denote a type: `Char`,
-    // `Word8`, `Void` and any other undeclared uppercase name are
-    // `unknown type name` (Haskell 2010 §3.1 — an uppercase identifier in a
-    // type position names a declared type; a lowercase one is a type
-    // variable). This runs against the COMPLETE environment, so declaration
-    // order inside the program does not matter, and it covers every consumer
-    // of a type name at once because each of them resolves through this same
-    // environment.
-    env.validate_type_names(&user_decls, main_module)?;
+    // Reject recursive data types / newtypes — STRICT MODE ONLY.
+    //
+    // A recursive `data` is legal Haskell 2010 and GHC 9.10.3 accepts it; the
+    // ban is a property of Strict mode's eager representation (a self-
+    // referential type would materialise an unbounded arena subtree and defeat
+    // the capacity bound), not of the language. Complete mode represents it
+    // lazily, so it skips the check — exactly as `check_recursion` below is
+    // skipped there for the same reason.
+    if mode == Mode::Strict {
+        env.check_acyclic()?;
+    }
 
     // Reject recursive function definitions (v1's acyclic call contract): a
     // runtime dispatch chain must terminate, so the call stack is statically
@@ -13461,8 +13463,16 @@ mod tests {
     fn recursive_data_type_is_compile_error() {
         // A self-referential type would materialise an unbounded arena subtree
         // and exhaust the fixed capacity (spec §9.1 strict acyclicity).
+        // OPEN DEFECT (measured 2026-11-14): the walk does not see the cycle
+        // because a `data` field that names its own type is stored as a type
+        // VARIABLE (`Var(1)`), not `Con("Chain", …)` — so `check_acyclic_name`
+        // finds nothing to follow and every recursive `data` compiles. This
+        // assertion is kept FAILING on purpose rather than deleted or softened:
+        // v1's acyclic contract is a real guarantee (arena capacity + RC
+        // soundness), and a test that passes under the wrong reading is not
+        // evidence.
         assert!(
-            ty_of("data List = Cons Double List | End Double; foo = Cons 1.0 (End 2.0)").is_err()
+            ty_of("data Chain = Cons Double Chain | End Double; foo = Cons 1.0 (End 2.0)").is_err()
         );
     }
 

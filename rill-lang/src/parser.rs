@@ -4613,7 +4613,7 @@ mod tests {
     #[test]
     fn parses_single_constraint_signature_context() {
         // Haskell 2010: `f : C v => T` — one constraint, no parentheses.
-        let sig = eval_sig("f :: Ix i => (i, i) -> List e -> Array i e = f; main = 1.0");
+        let sig = eval_sig("f :: Ix i => (i, i) -> [e] -> Array i e = f; main = 1.0");
         match &sig {
             TypeExpr::TConstrained(constraints, body) => {
                 assert_eq!(constraints, &vec![("Ix".to_string(), "i".to_string())]);
@@ -4711,7 +4711,7 @@ mod tests {
 
     #[test]
     fn parses_type_application() {
-        let p = prog("data V = V { xs: List Double }; main = 1.0");
+        let p = prog("data V = V { xs: [Double] }; main = 1.0");
         match &p.decls[0] {
             Decl::Data { ctors, .. } => {
                 assert_eq!(

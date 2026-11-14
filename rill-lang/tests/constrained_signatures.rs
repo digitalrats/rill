@@ -19,7 +19,7 @@ fn program(src: &str) -> rill_lang::ast::Module {
 
 #[test]
 fn single_constraint_signature_roundtrips() {
-    let src = r#"listArray lo hi :: Ix i => Tuple2 i i -> List e -> Array i e = hi;
+    let src = r#"listArray lo hi :: Ix i => Tuple2 i i -> [e] -> Array i e = hi;
 main = 1.0;"#;
     let first = render(&program(src)).unwrap();
     assert!(

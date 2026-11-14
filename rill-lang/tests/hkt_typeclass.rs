@@ -41,7 +41,7 @@ fn bump_over_maybe_matches() {
 fn bump_over_list_is_compile_time_inlined() {
     let src = r"
         typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
-        instance BumpF List where { bump g xs = map g xs; }
+        instance BumpF [] where { bump g xs = map g xs; }
         main = length (bump (\x -> x * 2.0) [1.0, 2.0, 3.0, 4.0]);
     ";
     let prog = run(src);
@@ -109,7 +109,7 @@ fn parameterized_user_sum_instance_is_accepted() {
 fn foldable_over_list() {
     let src = r"
         typeclass Foldable f where { foldr: (a -> b -> b) -> b -> f a -> b; }
-        instance Foldable List where { foldr f z xs = fold f z xs; }
+        instance Foldable [] where { foldr f z xs = fold f z xs; }
         main = foldr (\a -> \b -> a + b) 0.0 [1.0, 2.0, 3.0];
     ";
     let prog = run(src);

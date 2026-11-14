@@ -88,7 +88,9 @@ fn the_prelude_tower_is_explicit_not_derived() {
         ks.sort();
         assert_eq!(
             ks,
-            vec!["IO", rill_lang::types::ty::LIST_TY, "Maybe", "ST", "STM"],
+            // `Vec<String>` order: `[` (0x5B) sorts AFTER the uppercase
+            // letters, so the list constructor is last.
+            vec!["IO", "Maybe", "ST", "STM", rill_lang::types::ty::LIST_TY],
             "`{c}` must have exactly the declared instances"
         );
     }
