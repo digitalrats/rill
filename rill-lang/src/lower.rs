@@ -8673,6 +8673,10 @@ impl<'a> Lowerer<'a> {
                 ty_key: entry.ty_key.clone(),
                 is_buffer: entry.is_buffer,
                 supers: super_indexes,
+                // STEP 1 placeholder: the instance context is not threaded yet.
+                // A constraint-parameterised instance is still refused by
+                // `dicts::plan`, so no descriptor that NEEDS params reaches here.
+                params: Vec::new(),
                 methods,
                 method_names: entry.method_names.clone(),
             });

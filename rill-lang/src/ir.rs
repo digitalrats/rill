@@ -1386,6 +1386,18 @@ pub struct DictDesc {
     /// descriptor always precedes this one, so seat can build in a single
     /// forward pass.
     pub supers: Vec<usize>,
+    /// The INSTANCE CONTEXT, one entry per instance constraint: the index into
+    /// [`Ir::dicts`] of the dictionary this one is a FUNCTION of.
+    ///
+    /// `instance Show a => Show (Tuple2 a b)` has two entries, and its `show`
+    /// forwards the component's `show` to them ([`DictSlot::Param`]). GHC
+    /// spells the same thing as `$fShowTuple2 :: Show a -> Show b -> Show (a,b)`.
+    ///
+    /// A dictionary is therefore built AT A CALL SITE, from the argument
+    /// dictionaries a context implies — not at seat, unless its params are
+    /// empty. Every `params` index precedes this descriptor, so a forward pass
+    /// still suffices.
+    pub params: Vec<usize>,
     /// Method slots in the class's declaration order, so a slot index resolves
     /// to the same method the compiler statically decided.
     pub methods: Vec<crate::arena::DictSlot>,

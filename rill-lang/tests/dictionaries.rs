@@ -548,6 +548,9 @@ main = pick 2.0;
                     desc.class,
                     ir.fragments.len()
                 ),
+                // A FORWARDED slot names a parameter dictionary; it owns no
+                // fragment, so there is nothing to bounds-check here.
+                DictSlot::Param { .. } => {}
                 DictSlot::Kernel(kernel) => assert!(
                     rill_lang::kernels::kernel_for_method(&desc.class, method) == Some(*kernel),
                     "`{}.{method}` names {kernel:?}, which is not the kernel the one \
@@ -1185,6 +1188,7 @@ fn a_multi_method_class_holds_every_declared_method_in_order() {
                 Some(match slot {
                     DictSlot::Kernel(k) => ks(*k),
                     DictSlot::Fragment { .. } => "fragment",
+                    DictSlot::Param { .. } => "param",
                 }),
                 Some(match other {
                     "<" => "Lt",
