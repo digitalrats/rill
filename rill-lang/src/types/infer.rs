@@ -9152,9 +9152,9 @@ fn infer_chain_over_named(
 fn uncurry_name_chain(e: &Expr) -> Option<(String, Vec<&Expr>)> {
     match e {
         Expr::Ref(name, _) => Some((name.clone(), Vec::new())),
-        Expr::Apply { callee, .. } if e.args().len() == 1 => {
+        Expr::Apply { callee, arg, .. } => {
             let (name, mut chain) = uncurry_name_chain(callee)?;
-            chain.push(&e.args()[0]);
+            chain.push(arg);
             Some((name, chain))
         }
         _ => None,

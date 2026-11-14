@@ -11243,9 +11243,10 @@ impl<'a> Lowerer<'a> {
                 Some(present)
             }
             Expr::Apply { callee, .. }
-                if callee.as_ref().callee_ref_name() == Some("insert") && e.args().len() == 3 =>
+                if callee.as_ref().callee_ref_name() == Some("insert")
+                    && e.flatten_apply().1.len() == 3 =>
             {
-                let args = e.args();
+                let (_, args) = e.flatten_apply();
                 // Resolve the insert key through the same Ref inlining used for
                 // the map argument: a let-bound key (`k = "a"`) is a concrete
                 // string the analysis can compare. A genuinely non-literal key
@@ -12165,14 +12166,14 @@ impl<'a> Lowerer<'a> {
             // `Ctor { … }` — the constructor application whose single argument
             // is the record literal. Only the NAMED constructor of this record
             // type counts; a different constructor is not this record.
-            Expr::Apply { callee, .. } if arg.args().len() == 1 => {
-                match (callee.as_ref(), &arg.args()[0]) {
-                    (Expr::Ref(ctor, _), rec @ Expr::Record(..)) if ctor.as_str() == rec_ty => {
-                        Some(rec.clone())
-                    }
-                    _ => None,
+            Expr::Apply {
+                callee, arg: inner, ..
+            } => match (callee.as_ref(), inner.as_ref()) {
+                (Expr::Ref(ctor, _), rec @ Expr::Record(..)) if ctor.as_str() == rec_ty => {
+                    Some(rec.clone())
                 }
-            }
+                _ => None,
+            },
             Expr::Ref(ref_name, _) => {
                 if !visited.insert(ref_name.clone()) {
                     return None;
