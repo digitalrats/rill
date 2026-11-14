@@ -3447,13 +3447,66 @@ pub(crate) fn discharge_def_constraints(
     Ok(())
 }
 
+/// How many type VARIABLES a value type still contains — the measure
+/// [`bind_refining`] uses to decide which of two bindings says more.
+fn tyvar_weight(v: &ValueTy) -> usize {
+    match v {
+        ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
+        ValueTy::TyConApp(_, args) => 1 + args.iter().map(tyvar_weight).sum::<usize>(),
+        ValueTy::Con(_, args) => args.iter().map(tyvar_weight).sum(),
+        ValueTy::Thunk(a, r) => tyvar_weight(a) + tyvar_weight(r),
+        ValueTy::Dict(_) => 1,
+        _ => 0,
+    }
+}
+
+/// Record `pat := actual`, preferring the MORE CONCRETE of two answers.
+///
+/// A signature variable can be reached through several parameters whose
+/// positions are not equally informative (`ixmap`'s lambda result is a bare
+/// `Var`, its `Array` index is concrete). Taking whichever came first made the
+/// inferred answer depend on parameter ORDER; taking the one with fewer type
+/// variables left makes it order-independent, which is the property the
+/// language has. Equal weight means neither is more informative, so the first
+/// stands (inference already rejected an inconsistent call).
+fn bind_refining(pat: &str, actual: &ValueTy, out: &mut HashMap<String, ValueTy>) {
+    match out.get(pat) {
+        Some(prev) if tyvar_weight(actual) < tyvar_weight(prev) => {
+            out.insert(pat.to_string(), actual.clone());
+        }
+        Some(_) => {}
+        None => {
+            out.insert(pat.to_string(), actual.clone());
+        }
+    }
+}
+
 /// Bind the type variables of a signature pattern (`Pair i i`) to the concrete
 /// call-site types they stand for (`Pair Int Int` → `i := Int`).
 ///
 /// Lowering has no unification substitution, so this structural match is how it
 /// recovers a constrained definition's class variable from the already-lowered
-/// argument types. A variable bound by an earlier parameter keeps its first
-/// binding (inference has already checked that the call is consistent).
+/// argument types.
+///
+/// A variable may be reached by SEVERAL parameters, and the positions are not
+/// equally informative. Measured on `ixmap`'s `(i → j)` / `Array j e`:
+///
+/// ```text
+/// arg 0  `Tuple2 i i`   → Tuple2 (Tuple2 Integer Integer) (Tuple2 Integer Integer)   i ✅
+/// arg 1  `i -> j`       → Thunk(…, Tuple2 Var(294) Var(288))                          j = Var ❌
+/// arg 2  `Array j e`    → Array (Tuple2 Integer Integer) Double                       j ✅ but ignored
+/// ```
+///
+/// The lambda's RESULT is a bare `Var` (its body was not yet typed), while the
+/// `Array` position carries the real index type. First-binding-wins left `j` a
+/// variable, and the `Var` then became `Double` through `concrete_or_double` —
+/// so the ANSWER depended on the order the parameters were visited in, which is
+/// not a property of the program.
+///
+/// This therefore REFINES: a binding already made is replaced when the new
+/// actual type is strictly more concrete. Two equally concrete but different
+/// types are left alone (inference already rejected an inconsistent call, and
+/// guessing between them here would be worse than keeping the first).
 pub(crate) fn bind_sig_type_vars(
     env: &TypeEnv,
     pat: &crate::ast::TypeExpr,
@@ -3463,7 +3516,7 @@ pub(crate) fn bind_sig_type_vars(
     match pat {
         crate::ast::TypeExpr::TName(n) => {
             if !is_declared_type_name(env, n) {
-                out.entry(n.clone()).or_insert_with(|| actual.clone());
+                bind_refining(n, actual, out);
             }
         }
         crate::ast::TypeExpr::TApp(head, args) => {
@@ -3476,8 +3529,7 @@ pub(crate) fn bind_sig_type_vars(
                 // to the bare constructor (`m := Maybe`), the value-type form
                 // the instance registry is keyed by.
                 if let Some(c) = env.type_name_of_vty(actual) {
-                    out.entry(head.clone())
-                        .or_insert_with(|| ValueTy::Con(env.intern(&c), vec![]));
+                    bind_refining(&head.clone(), &ValueTy::Con(env.intern(&c), vec![]), out);
                 }
             }
             // A synonym HEAD expands first, so the pattern's arguments line up
@@ -4192,44 +4244,12 @@ pub fn infer_program_with_entry(
     // instead of a panic. Nothing about *how* a declaration is registered
     // depends on who wrote it: Haskell 2010 §5 defines a module by what it
     // declares, so the Prelude and `Main` take one path.
-    if std::env::var("RILL_DUP").is_ok() {
-        let names: Vec<String> = user_decls
-            .iter()
-            .map(|d| {
-                format!(
-                    "{}{}",
-                    d.name(),
-                    match d {
-                        crate::ast::Decl::Eval { sig: Some(_), .. } => "+sig",
-                        _ => "",
-                    }
-                )
-            })
-            .collect();
-        eprintln!("INPUT user_decls = {names:?}");
-    }
     let mut user_decls = crate::types::ty::import_module(
         &mut env,
         main_module,
         user_decls,
         crate::types::ty::DeclTrust::User,
     )?;
-    if std::env::var("RILL_DUP").is_ok() {
-        let names: Vec<String> = user_decls
-            .iter()
-            .map(|d| {
-                format!(
-                    "{}{}",
-                    d.name(),
-                    match d {
-                        crate::ast::Decl::Eval { sig: Some(_), .. } => "+sig",
-                        _ => "",
-                    }
-                )
-            })
-            .collect();
-        eprintln!("OUTPUT user_decls = {names:?}");
-    }
     if let Some(module) = env.modules.get_mut(&main_module) {
         module.bodies = user_decls.clone();
     }
@@ -4267,11 +4287,19 @@ pub fn infer_program_with_entry(
     // bounded (see `check_recursion`). Complete mode lifts the ban: recursion
     // is supported via lazy thunks (bottom at runtime for a divergent decl).
     //
-    // USER decls only: the Prelude is trusted library code and may declare
-    // recursive helpers (the lazy list producer `from`). Checking the merged
-    // list would reject every Strict-mode program the moment such a helper
-    // exists. A user definition that shadows a Prelude name is still a user
-    // definition, so its recursion is still rejected.
+    // THE SCOPE IS THE MODULE, not a list beside it: `own_bodies(main_module)`
+    // is exactly what the program declares — Haskell 2010 §5 defines a module by
+    // its declarations. The Prelude is trusted library code and may declare
+    // recursive helpers (the lazy list producer `from`), so it is out of scope
+    // by being in ANOTHER module rather than by being filtered out of one flat
+    // list. A user definition that shadows a Prelude name is still this module's
+    // declaration, so its recursion is still rejected.
+    //
+    // A declaration the module cannot reach from its entry is still checked:
+    // §4.5 makes the check a property of the DECLARATION GROUP, and Strict
+    // mode's bound is a guarantee about the compiled artifact, not about one
+    // execution path through it. `compile_eval` is the proof — it runs a marker
+    // that is not `main`, so "unreachable" is a property of the CALLER.
     if mode == Mode::Strict {
         check_recursion(&user_decls)?;
     }

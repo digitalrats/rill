@@ -569,6 +569,16 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
 }
 
 struct Lowerer<'a> {
+    /// LOCAL declarations only — a `where` block's bindings and a `let` group's
+    /// (see [`Lowerer::with_local_decls`]). A module-level declaration is NOT
+    /// copied here: it is read through [`TypeEnv::value_decl`], which resolves
+    /// the name the way §5.5.2 requires (own module, then its imports) and reads
+    /// the body from the module that owns it.
+    ///
+    /// This used to be every visible body, flattened into one map in MODULE-ID
+    /// order and read last-write-wins — so a shadow was decided by an id, and
+    /// `decls` and the registry could disagree about which module a name meant
+    /// (OD-130).
     decls: HashMap<String, Decl>,
     cafs: &'a HashSet<String>,
     /// Interned fragments: body -> the id it was compiled to.
@@ -1199,6 +1209,35 @@ impl<'a> Lowerer<'a> {
                 args,
             });
         }
+    }
+
+    /// The declaration `name` denotes, from the innermost lexical scope out.
+    ///
+    /// A `where`/`let` binding is LEXICAL, so it shadows anything a module
+    /// declares and is looked up in the local stack first. Everything else is a
+    /// module-level declaration, and there the answer is the REGISTRY's
+    /// ([`TypeEnv::value_decl`]): own module, then its imports, with `Ambiguous`
+    /// when two distinct entities are reachable.
+    ///
+    /// One lookup, so lowering cannot disagree with inference about which body a
+    /// name means. The flat map this replaces answered from a list ordered by
+    /// module ID.
+    fn decl_of(&self, name: &str) -> Option<&Decl> {
+        if let Some(d) = self.decls.get(name) {
+            return Some(d);
+        }
+        self.env.value_decl(name, self.module).map(|(_, d)| d)
+    }
+
+    /// Whether `name` denotes a declaration this lowering can see.
+    fn has_decl(&self, name: &str) -> bool {
+        self.decl_of(name).is_some()
+    }
+
+    /// The declaration `name` denotes, OWNED — for a caller that must hold it
+    /// across a mutable borrow of the lowerer.
+    fn decl_of_cloned(&self, name: &str) -> Option<Decl> {
+        self.decl_of(name).cloned()
     }
 
     fn emit_value(&mut self, i: ValueInstr) {
@@ -2765,7 +2804,7 @@ impl<'a> Lowerer<'a> {
                 // field of a parameterised record resolves through the ordinary
                 // projection path.
                 if call_args.len() == 1
-                    && !self.decls.contains_key(&name)
+                    && !self.has_decl(&name)
                     && !self.env.is_newtype(&name)
                     && self.data_of(&name).is_none()
                     && !self.env.field_is_ambiguous(&name, self.module)
@@ -3550,7 +3589,7 @@ impl<'a> Lowerer<'a> {
                 // form below would answer the body with "`error` expects a
                 // String message, got Double" (a valid H2010 program rejected).
                 if name == "error"
-                    && !self.decls.contains_key(name)
+                    && !self.has_decl(name)
                     && !self.value_locals.iter().any(|s| s.contains_key(name))
                     && !self.fragment_captures.iter().any(|(n, _)| n == name)
                 {
@@ -5626,7 +5665,7 @@ impl<'a> Lowerer<'a> {
             // lexer rule): the definition-site arms in the `Apply` lowering
             // place it first, so it is unconditional here too (see
             // `ir::VALUE_FAULT_PRIMITIVE`).
-            || (name == "error" && !self.decls.contains_key(name))
+            || (name == "error" && !self.has_decl(name))
             || name == crate::ir::VALUE_FAULT_PRIMITIVE
     }
 
@@ -6147,7 +6186,7 @@ impl<'a> Lowerer<'a> {
     /// something around a partial method (`h = f . fmap g`) is an ordinary
     /// closure and keeps the runtime path.
     fn under_applied_method_body(&self, name: &str) -> Option<(Vec<Expr>, usize)> {
-        let decl @ Decl::Eval { .. } = self.decls.get(name)? else {
+        let decl @ Decl::Eval { .. } = self.decl_of(name)? else {
             return None;
         };
         // Arity 0 only: a binding with parameters (`h x = …`) is a function
@@ -6178,7 +6217,7 @@ impl<'a> Lowerer<'a> {
     /// The method name [`Self::under_applied_method_body`] found, when the
     /// binding qualifies.
     fn under_applied_method_name(&self, name: &str) -> Option<String> {
-        let Decl::Eval { body, .. } = self.decls.get(name)? else {
+        let Decl::Eval { body, .. } = self.decl_of(name)? else {
             return None;
         };
         match body {
@@ -6225,7 +6264,7 @@ impl<'a> Lowerer<'a> {
         if !env.is_constrained(name, self.module) {
             return None;
         }
-        let decl = self.decls.get(name)?.clone();
+        let decl = self.decl_of_cloned(name)?;
         // A value binding named like the definition shadows it: a λ-parameter
         // or a fragment capture (`\ listArray -> listArray 1.0`).
         if self.value_locals.iter().any(|s| s.contains_key(name))
@@ -6273,7 +6312,7 @@ impl<'a> Lowerer<'a> {
             return true;
         }
         let constrained = self.env.is_constrained(name, self.module);
-        if !constrained && !self.decls.contains_key(name) {
+        if !constrained && !self.has_decl(name) {
             return false;
         }
         if constrained && self.env.class_of_method(name, self.module).is_some() {
@@ -6509,6 +6548,26 @@ impl<'a> Lowerer<'a> {
                 crate::types::infer::bind_sig_type_vars(env, ret_te, exp, &mut bindings);
             }
         }
+        // PASS 0: solve the signature's variables from every argument's STATIC
+        // type, before any argument is lowered.
+        //
+        // The arguments are mutually informative and the positions are not
+        // equally so: in `ixmap` the second is a λ whose RESULT is a bare
+        // variable (nothing has typed its body yet) while the third is an
+        // `Array j e` that names that same `j` concretely. Lowering the λ first
+        // therefore typed it at `j := Var`, and that variable became `Double`
+        // downstream — so the answer depended on which parameter came first,
+        // which is not a property of the program.
+        //
+        // Reading every argument's static type up front makes the bindings
+        // order-independent: by the time the λ is lowered, `j` already has the
+        // type the `Array` position states. `bind_sig_type_vars` refines rather
+        // than overwrites, so the order of THIS loop does not matter either.
+        for (i, a) in call_args.iter().enumerate() {
+            if let (Some(pat), Some(ty)) = (arg_tes.get(i), self.peek_value_ty(a)) {
+                crate::types::infer::bind_sig_type_vars(env, pat, &ty, &mut bindings);
+            }
+        }
         let mut lowered: Vec<(usize, ValueTy)> = Vec::with_capacity(call_args.len());
         for (i, a) in call_args.iter().enumerate() {
             let expected_arg = match arg_tes.get(i) {
@@ -6672,7 +6731,7 @@ impl<'a> Lowerer<'a> {
         if env.is_constrained(name, self.module) {
             return None;
         }
-        let decl = self.decls.get(name)?.clone();
+        let decl = self.decl_of_cloned(name)?;
         let Decl::Eval {
             body,
             where_decls: _,
@@ -6888,10 +6947,14 @@ impl<'a> Lowerer<'a> {
         if self.env.is_constrained(name, self.module) {
             return false;
         }
-        let Some(Decl::Eval { body, sig, .. }) = self.decls.get(name) else {
+        let Some(Decl::Eval { body, sig, .. }) = self.decl_of(name) else {
             return false;
         };
-        if sig.is_some() || !matches!(body, Expr::Lambda { .. }) || self.decls[name].arity() < 2 {
+        if sig.is_some() || !matches!(body, Expr::Lambda { .. }) {
+            return false;
+        }
+        // The arity comes from the SAME declaration the body did.
+        if self.decl_of(name).is_none_or(|d| d.arity() < 2) {
             return false;
         }
         let Some(param_tys) = self.fn_param_tys.get(name) else {
@@ -7010,7 +7073,7 @@ impl<'a> Lowerer<'a> {
                 })
                 .unwrap_or(false);
             if nullary {
-                if let Some(decl) = self.decls.get(name).cloned() {
+                if let Some(decl) = self.decl_of_cloned(name) {
                     if self.value_locals.iter().all(|s| !s.contains_key(name)) {
                         // Inference's decision for THIS reference wins: it is the
                         // one judgement about the program (`h + 2.5` → `Double`),
@@ -7059,7 +7122,7 @@ impl<'a> Lowerer<'a> {
         // `\ arr -> …` that names its handle `arr` must not resolve to the
         // `Arrow` class's `arr`).
         let captured = self.fragment_captures.iter().any(|(n, _)| n == name);
-        if !self.decls.contains_key(name)
+        if !self.has_decl(name)
             && !captured
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
@@ -8588,7 +8651,7 @@ impl<'a> Lowerer<'a> {
         // already implemented). A USER definition of the same name wins: it is a
         // real binding, so it is handled below. (`%` is not here: it was removed
         // in `218a981` — Haskell 2010 has no `(%)` in the Prelude.)
-        if matches!(name, "+" | "-" | "*" | "/") && !self.decls.contains_key(name) {
+        if matches!(name, "+" | "-" | "*" | "/") && !self.has_decl(name) {
             return self.lower_operator_value(name, span);
         }
         // Bare zero-argument collection constructors: `list`, `empty_map`,
@@ -8782,7 +8845,7 @@ impl<'a> Lowerer<'a> {
         //
         // Only reached when no local, no definition and no builtin owns the
         // name, so an ordinary binding still shadows it.
-        if !self.decls.contains_key(name)
+        if !self.has_decl(name)
             && !self.env.is_newtype(name)
             && !self.data_of(name).is_some()
             && !self.env.field_is_ambiguous(name, self.module)
@@ -8838,9 +8901,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         let decl = self
-            .decls
-            .get(name)
-            .cloned()
+            .decl_of_cloned(name)
             .ok_or_else(|| CompileError::Type {
                 msg: format!("unknown `{name}` in value lowering"),
                 span,
@@ -9104,7 +9165,7 @@ impl<'a> Lowerer<'a> {
     /// a bare `x = 2` (whose inferred type is a default) stays on the `Int`
     /// track, exactly as before.
     fn declared_binding_ty(&self, name: &str) -> Option<ValueTy> {
-        let sig = self.decls.get(name)?.sig()?;
+        let sig = self.decl_of(name)?.sig()?;
         if !crate::types::infer::sig_func_parts(sig).0.is_empty() {
             return None;
         }
@@ -9128,7 +9189,7 @@ impl<'a> Lowerer<'a> {
     /// Only the written `::` counts — a defaulted result type is not a
     /// declaration.
     fn declared_result_leaf(&self, name: &str) -> Option<ValueTy> {
-        let sig = self.decls.get(name)?.sig()?;
+        let sig = self.decl_of(name)?.sig()?;
         let (_, ret) = crate::types::infer::sig_func_parts(sig);
         numeric_leaf_of(ret, self.env)
     }
@@ -9183,7 +9244,7 @@ impl<'a> Lowerer<'a> {
             // `error` is lowered directly (a fault instruction), so it is a
             // compile-time primitive like the collection ops and must never be
             // captured as a free variable — unless a user definition shadows it.
-            || (name == "error" && !self.decls.contains_key(name))
+            || (name == "error" && !self.has_decl(name))
             // `__fault`, `__ratio_percent` and `__gcd` are the PRELUDE's
             // internal reserved spellings, lowered directly to instructions
             // unconditionally (see `ir::VALUE_FAULT_PRIMITIVE`,
@@ -9312,7 +9373,7 @@ impl<'a> Lowerer<'a> {
                 // method or builtin signature) is not a runtime value either.
                 if !bound.contains(name)
                     && !self.resolves_at_lowering(name)
-                    && (self.policy.allow_cycles || !self.decls.contains_key(name))
+                    && (self.policy.allow_cycles || !self.has_decl(name))
                     && seen.insert(name.clone())
                 {
                     out.push(name.clone());
@@ -9737,7 +9798,7 @@ impl<'a> Lowerer<'a> {
     /// (`fibs = cons … fibs …`). Every reference — self or mutual — goes through
     /// the cell.
     fn is_shared_cell_def(&self, name: &str) -> bool {
-        match self.decls.get(name) {
+        match self.decl_of_cloned(name) {
             Some(decl @ Decl::Eval { .. }) => {
                 decl.arity() > 0 || self.recursive_locals.contains(name)
             }
@@ -9751,6 +9812,20 @@ impl<'a> Lowerer<'a> {
     /// cycle. Both must be shared-cell decls so the recursion resolves through
     /// the cell and forcing a divergent cycle yields `Bottom` (not an unbound
     /// register). Computed once at lowering start from the decl-reference graph.
+    /// [`Self::compute_recursive_locals`] over DECLARATIONS rather than over a
+    /// pre-flattened map.
+    ///
+    /// The map form existed because the flat definition table was the only
+    /// source of bodies. With that table gone (OD-130) the callers hold a
+    /// module's `own_bodies`, so this is the same walk from the same data.
+    fn compute_recursive_locals_from(decls: &[Decl]) -> HashSet<String> {
+        let map: HashMap<String, Decl> = decls
+            .iter()
+            .map(|d| (d.name().to_string(), d.clone()))
+            .collect();
+        Self::compute_recursive_locals(&map)
+    }
+
     fn compute_recursive_locals(decls: &HashMap<String, Decl>) -> HashSet<String> {
         let mut refs_of: HashMap<String, HashSet<String>> = HashMap::new();
         for (name, decl) in decls {
@@ -9829,9 +9904,7 @@ impl<'a> Lowerer<'a> {
             return Ok(self.anchor_cells.get(name).cloned().unwrap());
         }
         let decl = self
-            .decls
-            .get(name)
-            .cloned()
+            .decl_of_cloned(name)
             .ok_or_else(|| CompileError::Type {
                 msg: format!("unknown `{name}` in value lowering"),
                 span,
@@ -10243,7 +10316,7 @@ impl<'a> Lowerer<'a> {
                 {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
                     visited.insert(name.clone());
                     let r = self.static_scrutinee_ctor_impl(&body, visited);
                     visited.remove(name);
@@ -10326,7 +10399,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
                     visited.insert(name.clone());
                     let r = self.static_list_nonempty(&body, visited);
                     visited.remove(name);
@@ -10380,7 +10453,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
                     visited.insert(name.clone());
                     let r = self.static_map_has_key(&body, key, visited);
                     visited.remove(name);
@@ -10402,7 +10475,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
                     visited.insert(name.clone());
                     let r = self.static_string_literal(&body, visited);
                     visited.remove(name);
@@ -10437,7 +10510,7 @@ impl<'a> Lowerer<'a> {
                 if !seen.insert(name.clone()) {
                     return vec![];
                 }
-                if let Some(Decl::Eval { body, .. }) = self.decls.get(name).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
                     let r = self.builtin_sum_scrutinee_args_impl(&body, seen);
                     seen.remove(name);
                     return r;
@@ -11286,8 +11359,10 @@ impl<'a> Lowerer<'a> {
                 if !visited.insert(ref_name.clone()) {
                     return None;
                 }
-                let found = match self.decls.get(ref_name) {
-                    Some(Decl::Eval { body, .. }) => self.resolve_record_arg(rec_ty, body, visited),
+                let found = match self.decl_of_cloned(ref_name) {
+                    Some(Decl::Eval { body, .. }) => {
+                        self.resolve_record_arg(rec_ty, &body, visited)
+                    }
                     _ => None,
                 };
                 visited.remove(ref_name);
@@ -11403,7 +11478,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(ref_name) {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.decls.get(ref_name) {
+                if let Some(Decl::Eval { body, .. }) = self.decl_of(ref_name) {
                     visited.insert(ref_name.clone());
                     let v = self.caf_const_impl(body, visited);
                     visited.remove(ref_name);
@@ -12296,43 +12371,25 @@ fn lower_module(
         }
     }
 
-    // Definition lookup for the whole body walk: every body the program module
-    // can SEE, in import-chain order (its own last).
+    // NO FLAT DEFINITION TABLE.
     //
-    // There is no merged list. A definition is owned by exactly one module, so
-    // the lookup is `resolve` for the NAME and that module's body — the shape
-    // inference already uses. A user `++` is `Main`'s body and the Prelude's
-    // stands behind it; a module that did not import the Prelude could not
-    // inline it at all.
+    // A module-level definition is looked up through
+    // [`TypeEnv::value_decl`], which resolves the NAME the way §5.5.2 requires
+    // (own module, then its imports, with `Ambiguous` when two distinct entities
+    // are reachable) and reads the body from the module that OWNS it. The flat
+    // map that used to sit here was built from `visible_bodies` in MODULE-ID
+    // order and read last-write-wins, so a shadow was decided by an id rather
+    // than by the import chain (OD-130) — measured: a user `length` did not
+    // displace the Prelude's.
     //
-    // Only `Decl::Eval` names are unique across the chain (declaration kinds
-    // such as `instance` deliberately repeat their class name), so the guard
-    // below scopes the uniqueness check to value definitions.
-    let visible_bodies = tp.type_env.visible_bodies(tp.module);
-    let mut decls: HashMap<String, Decl> = HashMap::new();
-    for d in &visible_bodies {
-        decls.insert(d.name().to_string(), d.clone());
-        for wd in d.where_decls() {
-            decls.insert(wd.name().to_string(), wd.clone());
-        }
-    }
-    debug_assert!(
-        {
-            let evals: Vec<&str> = program
-                .decls
-                .iter()
-                .filter(|d| matches!(d, Decl::Eval { .. }))
-                .map(|d| d.name())
-                .collect();
-            let unique: std::collections::HashSet<&&str> = evals.iter().collect();
-            unique.len() == evals.len()
-        },
-        "merged definition list carries a duplicate value-definition name: \
-         inference dropped no Prelude shadow, so lowering would run one body \
-         while inference typed the other"
-    );
-
-    let recursive_locals = Lowerer::compute_recursive_locals(&decls);
+    // `decls` now holds LEXICAL bindings only, starting empty: a `where`/`let`
+    // group installs its own names for the duration of its body.
+    let decls: HashMap<String, Decl> = HashMap::new();
+    // Recursive LOCAL bindings are a lexical property, so they are computed from
+    // the bodies this module declares (the only place a `let`/`where` group can
+    // be written).
+    let recursive_locals =
+        Lowerer::compute_recursive_locals_from(&tp.type_env.own_bodies(tp.module));
     // `main` is an ordinary value definition; `?name` / `SetParameter` remains
     // for dynamic builtin params only.
     //

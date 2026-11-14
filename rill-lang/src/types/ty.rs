@@ -2951,7 +2951,6 @@ foreign eq_parametric : EqConfig -> FixedBuffer Double -> FixedBuffer Double;
 data EqBand = EqBand { freq: Double, q: Double, gain_db: Double, band_type: Int };
 data EqConfig = EqConfig { bands: [EqBand] };
 
-main = ();
 "#;
 
 /// Derived instance bodies for the superclass chain, written in rill-lang.
@@ -5021,15 +5020,19 @@ impl TypeEnv {
             _ => return None,
         };
         let module = self.modules.get(&owner)?;
-        // The LAST matching body wins WITHIN one module: desugaring has already
-        // merged a `Signature` + `Eval` pair into one `Eval`, so a module holds
-        // at most one body per value name. `_` for `Signature` keeps a
-        // not-yet-desugared fragment usable.
-        let decl = module
-            .bodies
-            .iter()
-            .rev()
-            .find(|d| d.name() == name && !matches!(d, Decl::Signature { .. }))?;
+        // A VALUE binding only: `Decl::Eval` (a definition, with or without a
+        // signature) or `Decl::Foreign` (whose body the compiler supplies). The
+        // module's body list also holds `data`, `type`, `newtype`, `typeclass`
+        // and `instance` declarations, and those have NO `body()` — returning one
+        // from a name→body lookup made `Decl::body()`'s own `unreachable!` fire
+        // (measured: "declaration variant has no body").
+        //
+        // The LAST match wins WITHIN one module: desugaring merges a `Signature`
+        // + `Eval` pair into one `Eval`, so a module holds at most one.
+        let decl =
+            module.bodies.iter().rev().find(|d| {
+                d.name() == name && matches!(d, Decl::Eval { .. } | Decl::Foreign { .. })
+            })?;
         Some((owner, decl))
     }
 
