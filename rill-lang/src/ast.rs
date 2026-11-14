@@ -522,6 +522,81 @@ impl Expr {
         }
     }
 
+    /// A named application of SEVERAL arguments, as the curried chain
+    /// `f a b` ≡ `((f a) b)`.
+    ///
+    /// The one place a multi-argument source form becomes nodes, and it produces
+    /// one [`Expr::Apply`] per argument. An EMPTY list is a bare reference
+    /// (Haskell 2010 has no zero-argument application), which is why the result
+    /// is an `Expr` and not an `Apply` field.
+    pub fn apply_chain(name: impl Into<String>, args: Vec<Expr>, span: Span) -> Expr {
+        let name: String = name.into();
+        let mut it = args.into_iter();
+        let Some(first) = it.next() else {
+            return Expr::Ref(name, span);
+        };
+        let mut chain = Expr::apply(name, vec![first], span);
+        for a in it {
+            chain = Expr::Apply {
+                callee: Box::new(chain),
+                args: vec![a],
+                span,
+            };
+        }
+        chain
+    }
+
+    /// Apply an EXPRESSION to several arguments, as the curried chain.
+    ///
+    /// The expression-callee counterpart of [`Self::apply_chain`]. An EMPTY list
+    /// is the callee itself (`f` with nothing applied is the value `f`).
+    pub fn apply_to(callee: Expr, args: Vec<Expr>, span: Span) -> Expr {
+        let mut it = args.into_iter();
+        let Some(first) = it.next() else {
+            return callee;
+        };
+        let mut chain = Expr::Apply {
+            callee: Box::new(callee),
+            args: vec![first],
+            span,
+        };
+        for a in it {
+            chain = Expr::Apply {
+                callee: Box::new(chain),
+                args: vec![a],
+                span,
+            };
+        }
+        chain
+    }
+
+    /// The ONE argument of an application.
+    ///
+    /// An application is curried (Haskell 2010 §4.3.3), so a node carries
+    /// exactly one argument and a multi-argument source form is a spine of
+    /// these nodes. This is the ONE accessor for it: every pass that used to
+    /// index `args[0]` reads the argument HERE, so the representation can change
+    /// in one place.
+    pub fn arg(&self) -> Option<&Expr> {
+        match self {
+            Expr::Apply { args, .. } => args.first(),
+            _ => None,
+        }
+    }
+
+    /// All arguments of an application, for a pass that WALKS them.
+    ///
+    /// A walker does not care that an application is unary — it visits the
+    /// arguments the node has. This accessor is the slice form so the walkers
+    /// keep their `for a in e.args()` shape when the field becomes a single
+    /// `Box` (the accessor then answers `std::slice::from_ref`).
+    pub fn args(&self) -> &[Expr] {
+        match self {
+            Expr::Apply { args, .. } => args,
+            _ => &[],
+        }
+    }
+
     /// The callee's name when this is an application of a NAME, else `None`.
     ///
     /// Every name-dispatched arm (builtins, reserved kernels, constructors, FFI

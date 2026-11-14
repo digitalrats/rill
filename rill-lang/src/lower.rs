@@ -507,14 +507,11 @@ fn fragment_fingerprint(frag: &FragmentIr) -> u64 {
 fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
     match e {
         Expr::Ref(name, _) => Some((name.clone(), Vec::new())),
-        Expr::Apply { callee, args, .. } => match callee.as_ref() {
-            Expr::Ref(name, _) => {
-                let mut acc = args.clone();
-                Some((name.clone(), std::mem::take(&mut acc)))
-            }
+        Expr::Apply { callee, .. } => match callee.as_ref() {
+            Expr::Ref(name, _) => Some((name.clone(), e.args().to_vec())),
             _ => {
                 let (name, mut acc) = uncurry_apply_chain(callee)?;
-                acc.extend(args.iter().cloned());
+                acc.extend(e.args().iter().cloned());
                 Some((name, acc))
             }
         },
@@ -6493,9 +6490,10 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let body = decl.body();
-        let Expr::Apply { callee, args, .. } = body else {
+        let Expr::Apply { callee, .. } = body else {
             return None;
         };
+        let args = body.args();
         // Only a NAMED callee can be a class method.
         let callee = callee.as_ref().callee_ref_name()?;
         let class_name = self.env.class_of_method(callee, self.module)?;
@@ -6509,7 +6507,7 @@ impl<'a> Lowerer<'a> {
             .find(|(m, _)| m == callee)
             .map(|(_, s)| s.clone())?;
         let declared = sig.sig_arg_count();
-        (args.len() < declared).then(|| (args.clone(), declared - args.len()))
+        (args.len() < declared).then(|| (args.to_vec(), declared - args.len()))
     }
 
     /// The method name [`Self::under_applied_method_body`] found, when the
@@ -7005,11 +7003,7 @@ impl<'a> Lowerer<'a> {
         // parameter type. Expanding the body in place (what the arity rejection
         // used to force) is what made every such definition a compile error.
         if decl_params.is_empty() && !arg_tes.is_empty() {
-            let applied = Expr::Apply {
-                callee: Box::new(unpeeled_body.clone()),
-                args: call_args.to_vec(),
-                span,
-            };
+            let applied = Expr::apply_to(unpeeled_body.clone(), call_args.to_vec(), span);
             let res =
                 self.lower_constrained_body(name, decl.where_decls(), &applied, expected, span);
             return res;
@@ -10196,7 +10190,7 @@ impl<'a> Lowerer<'a> {
             // contribute a capture.
             Expr::Annot { expr, .. } => self.free_vars_impl(expr, bound, out, seen),
             Expr::Neg(inner, _) => self.free_vars_impl(inner, bound, out, seen),
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, .. } => {
                 // After the currying pass an application is a right-nested
                 // chain of single-argument `Apply` nodes, so the innermost
                 // CALLEE name must be resolved as a builtin/definition rather
@@ -10206,14 +10200,14 @@ impl<'a> Lowerer<'a> {
                 match uncurry_apply_chain(callee) {
                     Some((name, mut inner)) => {
                         self.note_callee_name(&name, bound, out, seen);
-                        inner.extend(args.iter().cloned());
+                        inner.extend(e.args().iter().cloned());
                         for a in &inner {
                             self.free_vars_impl(a, bound, out, seen);
                         }
                     }
                     None => {
                         self.free_vars_impl(callee, bound, out, seen);
-                        for a in args {
+                        for a in e.args() {
                             self.free_vars_impl(a, bound, out, seen);
                         }
                     }
@@ -11003,7 +10997,8 @@ impl<'a> Lowerer<'a> {
         visited: &mut HashSet<String>,
     ) -> Option<String> {
         match e {
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, .. } => {
+                let args = e.args();
                 let Some(name) = callee.as_ref().callee_ref_name() else {
                     return None;
                 };
@@ -11176,25 +11171,28 @@ impl<'a> Lowerer<'a> {
     fn static_list_nonempty(&self, e: &Expr, visited: &mut HashSet<String>) -> Option<bool> {
         match e {
             Expr::ListLit(elems, _) => Some(!elems.is_empty()),
-            Expr::Apply { callee, args, .. } => match callee.as_ref().callee_ref_name()? {
-                // `cons x xs` always yields a non-empty list; `list n` always an
-                // empty one. `map` preserves the source length; `tail` of an
-                // empty list stays empty (a non-empty source may still produce
-                // an empty tail, so that case is unknown).
-                "cons" => Some(true),
-                "list" => Some(false),
-                "map" => args
-                    .get(1)
-                    .and_then(|xs| self.static_list_nonempty(xs, visited)),
-                "tail" => match args
-                    .first()
-                    .and_then(|xs| self.static_list_nonempty(xs, visited))
-                {
-                    Some(false) => Some(false),
+            Expr::Apply { callee, .. } => {
+                let args = e.args();
+                match callee.as_ref().callee_ref_name()? {
+                    // `cons x xs` always yields a non-empty list; `list n` always
+                    // an empty one. `map` preserves the source length; `tail` of
+                    // an empty list stays empty (a non-empty source may still
+                    // produce an empty tail, so that case is unknown).
+                    "cons" => Some(true),
+                    "list" => Some(false),
+                    "map" => args
+                        .get(1)
+                        .and_then(|xs| self.static_list_nonempty(xs, visited)),
+                    "tail" => match args
+                        .first()
+                        .and_then(|xs| self.static_list_nonempty(xs, visited))
+                    {
+                        Some(false) => Some(false),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            },
+                }
+            }
             Expr::Ref(name, _) => {
                 if visited.contains(name) {
                     return None;
@@ -11226,9 +11224,10 @@ impl<'a> Lowerer<'a> {
                 let present = entries.iter().any(|(k, _)| k == key);
                 Some(present)
             }
-            Expr::Apply { callee, args, .. }
-                if callee.as_ref().callee_ref_name() == Some("insert") && args.len() == 3 =>
+            Expr::Apply { callee, .. }
+                if callee.as_ref().callee_ref_name() == Some("insert") && e.args().len() == 3 =>
             {
+                let args = e.args();
                 // Resolve the insert key through the same Ref inlining used for
                 // the map argument: a let-bound key (`k = "a"`) is a concrete
                 // string the analysis can compare. A genuinely non-literal key
@@ -11317,7 +11316,8 @@ impl<'a> Lowerer<'a> {
                 }
                 vec![]
             }
-            Expr::Apply { callee, args, .. } => {
+            Expr::Apply { callee, .. } => {
+                let args = e.args();
                 let Some(name) = callee.as_ref().callee_ref_name() else {
                     return vec![];
                 };
@@ -12147,8 +12147,8 @@ impl<'a> Lowerer<'a> {
             // `Ctor { … }` — the constructor application whose single argument
             // is the record literal. Only the NAMED constructor of this record
             // type counts; a different constructor is not this record.
-            Expr::Apply { callee, args, .. } if args.len() == 1 => {
-                match (callee.as_ref(), &args[0]) {
+            Expr::Apply { callee, .. } if arg.args().len() == 1 => {
+                match (callee.as_ref(), &arg.args()[0]) {
                     (Expr::Ref(ctor, _), rec @ Expr::Record(..)) if ctor.as_str() == rec_ty => {
                         Some(rec.clone())
                     }
