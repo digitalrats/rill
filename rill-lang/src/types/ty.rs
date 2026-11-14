@@ -965,12 +965,12 @@ pub struct InstanceInfo {
     /// `instance Ix (Pair Int Int)` means "only this one".
     ///
     /// This cannot be recovered from `head` + `head_args` (measured, and the
-    /// reason OD-67 blocked the dispatch rewrite): a bare head (`TName("List")`)
+    /// reason OD-67 blocked the dispatch rewrite): a bare head (`TName(crate::types::ty::LIST_TY)`)
     /// and a fully concrete one (`TApp("Tuple2",[Int,Int])`) both have
     /// `head_args == []`, so the ONLY difference is the SHAPE of `head`, which
     /// no pass can read as "for all a". Consequences of guessing instead,
     /// measured earlier: giving a bare head `type_ctor_arity` fresh variables
-    /// lets `Con("List",[Var])` unify with a bare `Int` head; matching by
+    /// lets `Con(crate::types::ty::LIST_TY,[Var])` unify with a bare `Int` head; matching by
     /// `type_name_of_vty` alone accepts a `List` instance for any argument
     /// whose head is `List`. A rewrite built on either guess was reverted with
     /// 21 regressions — this field is what makes the correct answer DATA.
@@ -1020,8 +1020,8 @@ impl InstanceInfo {
         // A head that QUANTIFIES over its parameters must carry them as FRESH
         // VARIABLES, not as an empty argument list. `instance Monoid List` is
         // the rill spelling of `instance Monoid [a]`, so its class variable is
-        // `List a` for every `a` — measured, a bare head built `Con("List",[])`,
-        // which then failed to unify with the real `Con("List",[Var])` on
+        // `List a` for every `a` — measured, a bare head built `Con(crate::types::ty::LIST_TY,[])`,
+        // which then failed to unify with the real `Con(crate::types::ty::LIST_TY,[Var])` on
         // ARITY (OD-67).
         //
         // The decision reads the RECORDED flag, never the shape of `head`: that
@@ -1900,10 +1900,10 @@ typeclass Enum a where {
     --  `enumFrom @Int` — which is the very method being defaulted, i.e.
     --  unbounded recursion. They are declared so the class SHAPE matches §9, and
     --  an instance must provide them until the `[n..]` surface exists.
-    enumFrom       : a -> List a;
-    enumFromThen   : a -> a -> List a;
-    enumFromTo     : a -> a -> List a;
-    enumFromThenTo : a -> a -> a -> List a;
+    enumFrom       : a -> [a];
+    enumFromThen   : a -> a -> [a];
+    enumFromTo     : a -> a -> [a];
+    enumFromThenTo : a -> a -> a -> [a];
 }
 
 --  Index types (`Data.Ix`): the offset/range vocabulary the array surface is
@@ -1914,7 +1914,7 @@ typeclass Enum a where {
 --  standard prelude, and every offset they compute is an `Int`,
 --  so the flat array primitives only ever see integers.
 typeclass Ix i where {
-    range: Tuple2 i i -> List i;
+    range: Tuple2 i i -> [i];
     index: Tuple2 i i -> i -> Int;
     inRange: Tuple2 i i -> i -> Bool;
     rangeSize: Tuple2 i i -> Int;
@@ -2412,9 +2412,9 @@ instance Monoid String where { mempty = ""; mappend a b = concat_string a b; }
 -- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
 -- not the other way round: `++` is the primitive and the instance is the
 -- derived form.
-instance Monoid List where { mempty = list; mappend a b = a ++ b; }
+instance Monoid [] where { mempty = list; mappend a b = a ++ b; }
 
-instance Functor List where { fmap g xs = map g xs; }
+instance Functor [] where { fmap g xs = map g xs; }
 instance Functor Maybe where {
     fmap g m = case m of { Nothing -> Nothing; Just x -> Just (g x); };
 }
@@ -2446,11 +2446,11 @@ instance Monad Maybe where {
     return x = Just x;
     (>>=) m f = case m of { Nothing -> Nothing; Just x -> f x; };
 }
-instance Applicative List where {
+instance Applicative [] where {
     pure x = cons x (list);
     (<*>) fs xs = concat_map (\ g -> map g xs) fs;
 }
-instance Monad List where {
+instance Monad [] where {
     return x = cons x (list);
     (>>=) xs f = concat_map f xs;
 }
@@ -2616,7 +2616,7 @@ snd (a, b) = b;
 --  `bounds a` therefore routes to the array definition, never to a bogus
 --  `Ix Int` method.
 bounds a :: Array i e -> Tuple2 i i = arrayBounds a;
-elems a :: Array i e -> List e = arrayElems a;
+elems a :: Array i e -> [e] = arrayElems a;
 
 --  TWO NAMES, TWO ROLES — exactly GHC's split:
 --
@@ -2650,7 +2650,7 @@ checkedOffset b ix :: Ix i => Tuple2 i i -> i -> Int = if inRange b ix then inde
 --  array element"); a list LONGER than `rangeSize` is silently truncated.
 --  `arrayFromListChecked` carries the pre-computed size to the interpreter,
 --  which pads or truncates.
-listArray b es :: Ix i => Tuple2 i i -> List e -> Array i e = arrayFromListChecked b (rangeSize b) es;
+listArray b es :: Ix i => Tuple2 i i -> [e] -> Array i e = arrayFromListChecked b (rangeSize b) es;
 
 --  `array assocs`: every unlisted position is ONE SHARED lazy hole whose
 --  FORCE latches the clean fault "array: undefined array element" (GHC's
@@ -2658,23 +2658,23 @@ listArray b es :: Ix i => Tuple2 i i -> List e -> Array i e = arrayFromListCheck
 --  applied in order; a repeated index leaves the last value. The interpreter
 --  resolves the index-typed associations against the construction bounds for
 --  the two prelude index shapes (`Int`, `Tuple2 Int Int`).
-array b xs :: Ix i => Tuple2 i i -> List (Tuple2 i e) -> Array i e = arrayFromAssocs b xs;
+array b xs :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayFromAssocs b xs;
 
 --  `accumArray f init assocs`: seed every position with `init`, then fold the
 --  associations in order (`f old new`). `arraySeed` fills all positions, so
 --  an `accumArray` has no holes.
-accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> List (Tuple2 i e) -> Array i e
+accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> [Tuple2 i e] -> Array i e
                           = arrayAccum (arraySeed b init) f xs;
 
 --  `(//)` — apply (index, value) associations, last wins, source untouched.
-update a xs :: Ix i => Array i e -> List (Tuple2 i e) -> Array i e = arrayUpdate a xs;
+update a xs :: Ix i => Array i e -> [Tuple2 i e] -> Array i e = arrayUpdate a xs;
 
 --  `accum f` — fold associations into an existing array.
-accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> List (Tuple2 i e) -> Array i e = arrayAccum a f xs;
+accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> [Tuple2 i e] -> Array i e = arrayAccum a f xs;
 
-indices a :: Ix i => Array i e -> List i = range (arrayBounds a);
+indices a :: Ix i => Array i e -> [i] = range (arrayBounds a);
 
-assocs a :: Ix i => Array i e -> List (Tuple2 i e) = map (\ ix -> (ix, a ! ix)) (indices a);
+assocs a :: Ix i => Array i e -> [Tuple2 i e] = map (\ ix -> (ix, a ! ix)) (indices a);
 
 --  `ixmap b f a`: reindex — the result is indexed by `Tuple2 i i`, and position
 --  `ix` takes `a`'s element at `f ix`. TWO `Ix` instances are in play, one per
@@ -2689,7 +2689,7 @@ newArray b e :: Ix i => Tuple2 i i -> e -> ST s (STArray s i e) = newArrayFlat b
 
 --  Lenient, like `listArray`: a short list pads the tail with the shared lazy
 --  hole; a long list is silently truncated to `rangeSize`.
-newListArray b es :: Ix i => Tuple2 i i -> List e -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
+newListArray b es :: Ix i => Tuple2 i i -> [e] -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
 
 readArray arr ix :: Ix i => STArray s i e -> i -> ST s e = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
 
@@ -2924,7 +2924,7 @@ foreign eq_parametric : EqConfig -> FixedBuffer Double -> FixedBuffer Double;
 
 
 data EqBand = EqBand { freq: Double, q: Double, gain_db: Double, band_type: Int };
-data EqConfig = EqConfig { bands: List EqBand };
+data EqConfig = EqConfig { bands: [EqBand] };
 
 main = ();
 "#;
@@ -3321,6 +3321,14 @@ pub enum Selected {
 /// constructor.
 pub const TUPLE_MAX_ARITY: usize = 64;
 
+/// The TYPE CONSTRUCTOR's name for the built-in list.
+///
+/// Haskell 2010 §4.1.3: `data [a] = [] | a : [a]` — the type's own name is `[]`,
+/// the same spelling as its nullary constructor but in the TYPE namespace. GHC
+/// 9.10.3 measures `f :: [Int] -> Int`, `f :: [] Int -> Int` and `type L = []`
+/// as all legal, and answers `Not in scope: type constructor or class 'List'`.
+pub const LIST_TY: &str = "[]";
+
 /// The NAME of an `n`-ary tuple: `Tuple2`, `Tuple3`, … — the spelling
 /// `GHC.Tuple` uses, and the one the parser maps `(a, b)` and `(,,)` onto.
 pub fn tuple_name(arity: usize) -> String {
@@ -3338,7 +3346,7 @@ pub fn is_tuple_name(name: &str) -> bool {
 }
 
 pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
-    ("List", 1),        // elem
+    (LIST_TY, 1),       // `[] a` — the list type constructor
     ("Maybe", 1),       // a
     ("Set", 1),         // a
     ("Map", 2),         // k v
@@ -3391,7 +3399,7 @@ impl TypeEnv {
     ) -> ValueTy {
         match closure_ty {
             ValueTy::Thunk(_, ret) => match ret.as_ref() {
-                ValueTy::Con(name, inner) if name.is(self, "List") => {
+                ValueTy::Con(name, inner) if name.is(self, crate::types::ty::LIST_TY) => {
                     inner.first().cloned().unwrap_or(source_elem)
                 }
                 _ => source_elem,
@@ -3403,7 +3411,7 @@ impl TypeEnv {
     /// The type arguments of a `List` value type (`[elem]`), if `t` is one.
     pub fn list_type_args<'a>(&self, t: &'a ValueTy) -> Option<&'a Vec<ValueTy>> {
         match t {
-            ValueTy::Con(name, inner) if name.is(self, "List") => Some(inner),
+            ValueTy::Con(name, inner) if name.is(self, crate::types::ty::LIST_TY) => Some(inner),
             _ => None,
         }
     }
@@ -3518,7 +3526,7 @@ impl TypeEnv {
         // carry are interned here and the finished table is moved into the
         // environment afterwards — one table, one owner, no global lookup.
         let mut names = crate::types::symbol::Interner::new();
-        let list_sym = names.intern("List");
+        let list_sym = names.intern(crate::types::ty::LIST_TY);
         // Classes are declared in the PRELUDE text ONLY: one source of truth.
         // (`Eq`/`Ord` used to be built here as well, with wrong unary `eq`/`lt`
         // methods, which made operators impossible to express as methods.)
@@ -5928,7 +5936,7 @@ impl TypeEnv {
     }
 
     /// The application an expression denotes with a synonym HEAD expanded:
-    /// `L Int` → `("List", [Int])`, `F Bool` → `("Tuple2", [Int, Bool])`.
+    /// `L Int` → `(crate::types::ty::LIST_TY, [Int])`, `F Bool` → `("Tuple2", [Int, Bool])`.
     ///
     /// Every converter ([`Self::type_expr_kind`], [`Self::vty_of_expr_at`], and
     /// the inference converters) goes through this, so a synonym head can never
@@ -7300,7 +7308,9 @@ impl TypeEnv {
         names: &mut HashMap<TypeVarId, String>,
     ) -> Option<String> {
         match (head, args) {
-            ("List", [elem]) => Some(format!("[{}]", self.type_spelling_named(elem, names))),
+            (crate::types::ty::LIST_TY, [elem]) => {
+                Some(format!("[{}]", self.type_spelling_named(elem, names)))
+            }
             ("Tuple2", [first, second]) => Some(format!(
                 "({}, {})",
                 self.type_spelling_named(first, names),
@@ -7417,7 +7427,7 @@ impl TypeEnv {
     }
 
     /// Match a class-var signature pattern against a concrete value type.
-    /// `f a` (pattern head is the class var) matches `Con("List", [Int])`
+    /// `f a` (pattern head is the class var) matches `Con(crate::types::ty::LIST_TY, [Int])`
     /// by binding the class var to the constructor and unifying the remaining
     /// pattern args with the concrete's args positionally. Open collections
     /// carry no capacity slot. Returns the bound constructor name on success.
@@ -7509,7 +7519,7 @@ impl TypeEnv {
         // at a time. This is what makes `[1..]`-style infinite lists
         // representable at all, and GHC 9.10.3 declares the same type in
         // `ghc-prim`: `data List a = [] | a : [a]`.
-        if name == "List" {
+        if name == crate::types::ty::LIST_TY {
             return Ok(());
         }
         if !visiting.insert(name.to_string()) {

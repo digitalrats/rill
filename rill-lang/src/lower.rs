@@ -1456,7 +1456,7 @@ impl<'a> Lowerer<'a> {
         } else if matches!(op, ValueEffectOp::GetArrayBounds) {
             ValueTy::Con(self.env.intern("Tuple2"), vec![index.clone(), index])
         } else if matches!(op, ValueEffectOp::GetArrayElems) {
-            ValueTy::Con(self.env.intern("List"), vec![elem])
+            ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
         } else {
             // `writeArrayFlat` / `modifyArrayFlat`.
             ValueTy::Unit
@@ -1971,7 +1971,7 @@ impl<'a> Lowerer<'a> {
     fn note_container(&mut self, vty: &ValueTy) {
         if matches!(
             vty,
-            ValueTy::Con(name, _) if ["List", "Map", "Set", "Array"].contains(&&*name.as_str(&self.env))
+            ValueTy::Con(name, _) if [crate::types::ty::LIST_TY, "Map", "Set", "Array"].contains(&&*name.as_str(&self.env))
         ) {
             self.container_tys.push(vty.clone());
         }
@@ -3272,7 +3272,7 @@ impl<'a> Lowerer<'a> {
                                 }
                                 _ => ValueTy::Double,
                             };
-                            ValueTy::Con(self.env.intern("List"), vec![elem])
+                            ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
                         }
                         _ => ValueTy::Unit,
                     };
@@ -3613,7 +3613,7 @@ impl<'a> Lowerer<'a> {
                         ) {
                             ("map", Some(elem)) => elem,
                             ("concat_map", Some(elem)) => {
-                                ValueTy::Con(self.env.intern("List"), vec![elem])
+                                ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
                             }
                             _ => self.fresh_sig_var(),
                         };
@@ -3888,7 +3888,7 @@ impl<'a> Lowerer<'a> {
                     // representable. A `Value::Sum` here made
                     // `length ((:) 9.0 xs)` fault with "operand is not a list",
                     // because every list consumer reads the dedicated variants.
-                    if sum_name == "List" {
+                    if sum_name == crate::types::ty::LIST_TY {
                         self.emit_value(ValueInstr::ValueCallBuiltin {
                             dst,
                             op: ValueBuiltinOp::LazyCons,
@@ -3914,7 +3914,7 @@ impl<'a> Lowerer<'a> {
                 // methods (a user `eq`/`lt` is a plain function), so this only
                 // fires when no user decl of that name exists. Constructor
                 // classes (`Functor f`) resolve by the class-var-applied
-                // argument's constructor head (`App("List", ..)` → `List`).
+                // argument's constructor head (`App(crate::types::ty::LIST_TY, ..)` → `List`).
                 // Typeclass method call: the argument's static type selects the
                 // instance, and the method body is inlined with the parameters
                 // bound to the argument's registers — β-substitution at compile
@@ -5372,7 +5372,7 @@ impl<'a> Lowerer<'a> {
                     // `Double` made `q :: [Int]; q = []` untypeable.
                     let elem = match expected {
                         Some(ValueTy::Con(n, args))
-                            if n.is(self.env, "List") && args.len() == 1 =>
+                            if n.is(self.env, crate::types::ty::LIST_TY) && args.len() == 1 =>
                         {
                             args[0].clone()
                         }
@@ -5384,7 +5384,10 @@ impl<'a> Lowerer<'a> {
                         op: ValueBuiltinOp::Nil,
                         args: Vec::new(),
                     });
-                    return Ok((dst, ValueTy::Con(self.env.intern("List"), vec![elem])));
+                    return Ok((
+                        dst,
+                        ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem]),
+                    ));
                 }
                 let mut regs = Vec::with_capacity(elems.len());
                 let mut elem_ty = ValueTy::Double;
@@ -5396,7 +5399,7 @@ impl<'a> Lowerer<'a> {
                 let _ = regs.len();
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueListLit { dst, elems: regs });
-                let ret = ValueTy::Con(self.env.intern("List"), vec![elem_ty]);
+                let ret = ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem_ty]);
                 self.note_container(&ret);
                 Ok((dst, ret))
             }
@@ -5728,14 +5731,20 @@ impl<'a> Lowerer<'a> {
             // could be any value; with a single representation the ordinary
             // rule covers both.
             "cons" | "filter" => match args.get(1).and_then(|t| self.env.list_type_args(t)) {
-                Some(inner) => Ok(ValueTy::Con(self.env.intern("List"), inner.clone())),
+                Some(inner) => Ok(ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    inner.clone(),
+                )),
                 _ => Err(CompileError::Type {
                     msg: format!("{name} expects a List, got {:?}", args.get(1)),
                     span,
                 }),
             },
             "tail" => match args.first().and_then(|t| self.env.list_type_args(t)) {
-                Some(inner) => Ok(ValueTy::Con(self.env.intern("List"), inner.clone())),
+                Some(inner) => Ok(ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    inner.clone(),
+                )),
                 _ => Err(CompileError::Type {
                     msg: format!("{name} expects a List, got {:?}", args.first()),
                     span,
@@ -5761,7 +5770,10 @@ impl<'a> Lowerer<'a> {
                         _ => ValueTy::Double,
                     },
                 };
-                Ok(ValueTy::Con(self.env.intern("List"), vec![elem]))
+                Ok(ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    vec![elem],
+                ))
             }
             // fold's result is the accumulator/seed type (mirrors inference).
             "fold" => Ok(args.get(1).cloned().unwrap_or(ValueTy::Double)),
@@ -5773,17 +5785,26 @@ impl<'a> Lowerer<'a> {
                 };
                 let closure_ty = args.first().unwrap_or(&ValueTy::Double);
                 let elem = self.env.concat_map_result_elem(closure_ty, source_elem);
-                Ok(ValueTy::Con(self.env.intern("List"), vec![elem]))
+                Ok(ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    vec![elem],
+                ))
             }
             "append_list" => match args.first().and_then(|t| self.env.list_type_args(t)) {
-                Some(inner) => Ok(ValueTy::Con(self.env.intern("List"), inner.clone())),
+                Some(inner) => Ok(ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    inner.clone(),
+                )),
                 _ => Err(CompileError::Type {
                     msg: format!("append_list expects a List, got {:?}", args.first()),
                     span,
                 }),
             },
             "concat_string" => Ok(ValueTy::String),
-            "list" => Ok(ValueTy::Con(self.env.intern("List"), vec![ValueTy::Double])),
+            "list" => Ok(ValueTy::Con(
+                self.env.intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::Double],
+            )),
             "insert" => match args.len() {
                 3 => {
                     check_ord(args.first().unwrap_or(&ValueTy::Double), "key")?;
@@ -5869,7 +5890,7 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             "arrayElems" => Ok(ValueTy::Con(
-                self.env.intern("List"),
+                self.env.intern(crate::types::ty::LIST_TY),
                 vec![self.env.array_elem_ty(args.first())],
             )),
             "arrayIndexFlat" | "arrayUpdate" | "arrayAccum" => {
@@ -5912,7 +5933,7 @@ impl<'a> Lowerer<'a> {
             // whose body is `range (arrayBounds a)` was rejected against its own
             // signature.
             "listRange" => Ok(ValueTy::Con(
-                self.env.intern("List"),
+                self.env.intern(crate::types::ty::LIST_TY),
                 vec![self.env.pair_index_ty(args.first())],
             )),
             // `arrayFromListChecked bounds rangeSize elems`: the element list is
@@ -8586,9 +8607,10 @@ impl<'a> Lowerer<'a> {
                 args: vec![],
             });
             let ret = match op {
-                ValueBuiltinOp::ListEmpty => {
-                    ValueTy::Con(self.env.intern("List"), vec![ValueTy::Double])
-                }
+                ValueBuiltinOp::ListEmpty => ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    vec![ValueTy::Double],
+                ),
                 ValueBuiltinOp::MapEmpty => ValueTy::Con(
                     self.env.intern("Map"),
                     vec![ValueTy::String, ValueTy::Double],
@@ -8711,7 +8733,7 @@ impl<'a> Lowerer<'a> {
         if let Some((sum_name, ctor_idx, payload)) = self.sum_ctor(name) {
             if payload.is_empty() {
                 let dst = self.fresh_value_reg();
-                if sum_name == "List" {
+                if sum_name == crate::types::ty::LIST_TY {
                     self.emit_value(ValueInstr::ValueCallBuiltin {
                         dst,
                         op: ValueBuiltinOp::Nil,
@@ -11090,7 +11112,7 @@ impl<'a> Lowerer<'a> {
                         .max()
                         .unwrap_or(1)
                 }
-                "List" | "Set" => {
+                crate::types::ty::LIST_TY | "Set" => {
                     // An empty argument list means the collection's element type
                     // was not known at this site (`list` as a bare value, a
                     // partial head). The budget is a static heuristic, so the

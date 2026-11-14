@@ -333,7 +333,7 @@ fn render_type_expr(t: &TypeExpr, buf: &mut String) {
 ///
 /// Haskell 2010 §3.7 spells these two constructors with bracket/comma syntax;
 /// the parser desugars that syntax to the nominal application
-/// (`TApp("List", [t])`, `TApp("Tuple2", [a, b])`), so printing the nominal form
+/// (`TApp(crate::types::ty::LIST_TY, [t])`, `TApp("Tuple2", [a, b])`), so printing the nominal form
 /// back would show a spelling nobody writes. A PARTIALLY applied constructor
 /// (`Pair a`, `List`) has no source spelling and returns `false`, keeping the
 /// nominal form the diag must still be able to name.
@@ -344,7 +344,7 @@ fn render_builtin_type_sugar(
     render_arg: &mut dyn FnMut(&TypeExpr, &mut String),
 ) -> bool {
     match (head, args) {
-        ("List", [elem]) => {
+        (crate::types::ty::LIST_TY, [elem]) => {
             buf.push('[');
             render_arg(elem, buf);
             buf.push(']');
@@ -414,7 +414,7 @@ fn is_builtin_type_sugar(t: &TypeExpr) -> bool {
     matches!(
         t,
         TypeExpr::TApp(head, args)
-            if matches!((head.as_str(), args.len()), ("List", 1) | ("Tuple2", 2))
+            if matches!((head.as_str(), args.len()), (crate::types::ty::LIST_TY, 1) | ("Tuple2", 2))
     )
 }
 

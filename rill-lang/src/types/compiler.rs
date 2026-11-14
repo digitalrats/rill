@@ -94,7 +94,7 @@ impl Compiler {
     pub fn shapes(names: &Interner) -> HashMap<String, DataInfo> {
         // `List`'s spine is the arena's, so its shape must carry the symbol this
         // interner issues — the caller passes the environment's own table.
-        let list_sym = names.intern("List");
+        let list_sym = names.intern(crate::types::ty::LIST_TY);
         let mut shapes = HashMap::from([
             // `data List a = [] | a : [a]` (Haskell 2010 §3.7). The ARENA has a
             // dedicated lazy spine for it (`Value::Cons`/`Value::Nil`), because
@@ -103,7 +103,7 @@ impl Compiler {
             // (see there). Registering it here gives `[]` and `:` the same
             // first-class constructor standing every other data constructor has.
             (
-                "List".to_string(),
+                crate::types::ty::LIST_TY.to_string(),
                 DataInfo::Data(vec![
                     ConstructorInfo {
                         name: "[]".to_string(),
@@ -415,8 +415,9 @@ impl Compiler {
         let pair_of = |args: Vec<crate::ast::TypeExpr>| {
             crate::ast::TypeExpr::TApp("Tuple2".to_string(), args)
         };
-        let list_of =
-            |arg: crate::ast::TypeExpr| crate::ast::TypeExpr::TApp("List".to_string(), vec![arg]);
+        let list_of = |arg: crate::ast::TypeExpr| {
+            crate::ast::TypeExpr::TApp(crate::types::ty::LIST_TY.to_string(), vec![arg])
+        };
         let arr_ie = || crate::ast::TypeExpr::TApp("Array".to_string(), vec![tv("i"), tv("e")]);
         let sa_ie = || starray(vec![tv("s"), tv("i"), tv("e")]);
         out.push((
@@ -557,7 +558,7 @@ impl Compiler {
             "fromList".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![crate::ast::TypeExpr::TApp(
-                    "List".to_string(),
+                    crate::types::ty::LIST_TY.to_string(),
                     vec![tv("a")],
                 )],
                 Box::new(io(stream("InputStream", tv("a")))),
@@ -568,7 +569,7 @@ impl Compiler {
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![stream("InputStream", tv("a"))],
                 Box::new(io(crate::ast::TypeExpr::TApp(
-                    "List".to_string(),
+                    crate::types::ty::LIST_TY.to_string(),
                     vec![tv("a")],
                 ))),
             )),
@@ -708,8 +709,9 @@ impl Compiler {
         let pair = |args: Vec<crate::ast::TypeExpr>| {
             crate::ast::TypeExpr::TApp("Tuple2".to_string(), args)
         };
-        let list =
-            |arg: crate::ast::TypeExpr| crate::ast::TypeExpr::TApp("List".to_string(), vec![arg]);
+        let list = |arg: crate::ast::TypeExpr| {
+            crate::ast::TypeExpr::TApp(crate::types::ty::LIST_TY.to_string(), vec![arg])
+        };
         let arr_ie = || array(vec![tv("i"), tv("e")]);
         // `List (Pair i e)`: the index-typed (cell, value) association list.
         let assocs_ie = || list(pair(vec![tv("i"), tv("e")]));

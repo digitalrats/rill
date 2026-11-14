@@ -264,7 +264,7 @@ pub fn ffi_record_schema(
             // `bands: List EqBand` — a sequence of band records, each flattened
             // in the band schema's field order at lowering.
             ValueTy::Con(head, args)
-                if head.is(&env, "List")
+                if head.is(&env, crate::types::ty::LIST_TY)
                     && args.len() == 1
                     && matches!(&args[0], ValueTy::Con(_band_ty, _)) =>
             {

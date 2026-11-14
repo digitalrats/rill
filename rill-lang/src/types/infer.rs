@@ -2628,7 +2628,7 @@ fn conv(
         crate::ast::TypeExpr::TName(n) => match env.type_entry(n) {
             Some(TypeEntry::Variable) | None => vars.entry(n.clone()).or_insert_with(fresh).clone(),
             // A DECLARED name resolves to its registered SHAPE, and a shape's
-            // parameters are PLACEHOLDERS — `List` is `Con("List", [Var(1)])`.
+            // parameters are PLACEHOLDERS — `List` is `Con(crate::types::ty::LIST_TY, [Var(1)])`.
             // Using that id directly as an expected type puts a live inference
             // variable and a shape parameter on the same number: `mappend ::
             // a -> a -> a` under `instance Monoid List` gave its `a` the fresh
@@ -3705,7 +3705,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
         let class_arity = ctx.class_of(&class).map(|c| c.arity).unwrap_or(0);
         let cv_subst = if class_arity == 0 {
             // The class variable is the instance TYPE, and a declared shape
-            // carries PLACEHOLDERS (`instance Monoid List` → `Con("List",
+            // carries PLACEHOLDERS (`instance Monoid List` → `Con(crate::types::ty::LIST_TY,
             // [Var(1)])`). Those ids live in the same numeric space as live
             // inference variables, so using the shape verbatim handed the
             // method's own `a` the id 1 that `List`'s shape already occupies —
@@ -7819,7 +7819,9 @@ fn infer_expr_expected(
             // reported "cannot unify Double with Con(\"EqBand\")".
             let want_elem: Option<ValueTy> = match &expected {
                 Some(e) => match ctx.subst.resolve_value(e) {
-                    ValueTy::Con(n, args) if n.is(&ctx.env, "List") && args.len() == 1 => {
+                    ValueTy::Con(n, args)
+                        if n.is(&ctx.env, crate::types::ty::LIST_TY) && args.len() == 1 =>
+                    {
                         Some(args[0].clone())
                     }
                     _ => None,
@@ -7849,7 +7851,7 @@ fn infer_expr_expected(
                 None => want_elem.unwrap_or_else(|| ctx.fresh_vty()),
             };
             Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern("List"),
+                ctx.env.intern(crate::types::ty::LIST_TY),
                 vec![elem_ty],
             )))
         }
@@ -8357,7 +8359,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
             // fresh var that unifies with the context. `mempty = list` (Monoid
             // List) must be usable at any element type.
             return Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern("List"),
+                ctx.env.intern(crate::types::ty::LIST_TY),
                 vec![ctx.fresh_vty()],
             )));
         }
@@ -12293,7 +12295,7 @@ fn infer_collection_call(
     // closure captures a `Symbol` (a `u32`) instead of `ctx`. A closure that
     // named `ctx` kept the whole context immutably borrowed, which blocked the
     // `&mut ctx` calls in the same match arms (`E0502`).
-    let list_sym = ctx.env.intern("List");
+    let list_sym = ctx.env.intern(crate::types::ty::LIST_TY);
     let list_elem = |t: &ValueTy| -> ValueTy {
         match t {
             ValueTy::Con(n, inner) if *n == list_sym => {
@@ -12312,12 +12314,15 @@ fn infer_collection_call(
     let require_list = |ctx: &mut Ctx, idx: usize, what: &str| -> Result<ValueTy, CompileError> {
         let t = arg_vty(ctx, idx)?;
         match ctx.subst.resolve_value(&t) {
-            ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
+            ValueTy::Con(n, inner) if n.is(&ctx.env, crate::types::ty::LIST_TY) => {
                 Ok(inner.first().cloned().unwrap_or(ValueTy::Double))
             }
             ValueTy::Var(_) => {
                 let elem = ctx.fresh_vty();
-                let list = ValueTy::Con(ctx.env.intern("List"), vec![elem.clone()]);
+                let list = ValueTy::Con(
+                    ctx.env.intern(crate::types::ty::LIST_TY),
+                    vec![elem.clone()],
+                );
                 unify_value(&ctx.env, &list, &t, &mut ctx.subst, args[idx].span())?;
                 Ok(elem)
             }
@@ -12349,7 +12354,7 @@ fn infer_collection_call(
             // be an `Array`) a spurious unification failure.
             let at = arg_vty(ctx, 0)?;
             match ctx.subst.resolve_value(&at) {
-                ValueTy::Con(n, _) if n.is(&ctx.env, "List") => {}
+                ValueTy::Con(n, _) if n.is(&ctx.env, crate::types::ty::LIST_TY) => {}
                 ValueTy::Con(n, _)
                     if n.is(&ctx.env, "Map")
                         || n.is(&ctx.env, "Set")
@@ -12372,7 +12377,10 @@ fn infer_collection_call(
             let lt = arg_vty(ctx, 1)?;
             let elem = list_elem(&lt);
             unify_value(&ctx.env, &xt, &elem, &mut ctx.subst, args[0].span())?;
-            Ok(ValueTy::Con(ctx.env.intern("List"), vec![elem]))
+            Ok(ValueTy::Con(
+                ctx.env.intern(crate::types::ty::LIST_TY),
+                vec![elem],
+            ))
         }
         "head" => {
             if args.len() != 1 {
@@ -12386,7 +12394,7 @@ fn infer_collection_call(
             unify_value(
                 &ctx.env,
                 &lt,
-                &ValueTy::Con(ctx.env.intern("List"), vec![fresh]),
+                &ValueTy::Con(ctx.env.intern(crate::types::ty::LIST_TY), vec![fresh]),
                 &mut ctx.subst,
                 args[0].span(),
             )?;
@@ -12401,7 +12409,7 @@ fn infer_collection_call(
             unify_value(
                 &ctx.env,
                 &lt,
-                &ValueTy::Con(ctx.env.intern("List"), vec![fresh]),
+                &ValueTy::Con(ctx.env.intern(crate::types::ty::LIST_TY), vec![fresh]),
                 &mut ctx.subst,
                 args[0].span(),
             )?;
@@ -12440,7 +12448,10 @@ fn infer_collection_call(
                 });
             }
             let ret_ty = closure_ret;
-            Ok(ValueTy::Con(ctx.env.intern("List"), vec![ret_ty]))
+            Ok(ValueTy::Con(
+                ctx.env.intern(crate::types::ty::LIST_TY),
+                vec![ret_ty],
+            ))
         }
         "fold" => {
             if args.len() != 3 {
@@ -12507,7 +12518,10 @@ fn infer_collection_call(
             }
             expect_closure(ctx, 1, "unary")?;
             let elem = require_list(ctx, 1, "source")?;
-            Ok(ValueTy::Con(ctx.env.intern("List"), vec![elem]))
+            Ok(ValueTy::Con(
+                ctx.env.intern(crate::types::ty::LIST_TY),
+                vec![elem],
+            ))
         }
         "concat_map" => {
             if args.len() != 2 {
@@ -12519,7 +12533,10 @@ fn infer_collection_call(
             let ft = ctx.subst.resolve_value(&ft0);
             // See `concat_map_result_elem`: `(a -> List b) -> List a -> List b`.
             let b = ctx.env.concat_map_result_elem(&ft, elem);
-            Ok(ValueTy::Con(ctx.env.intern("List"), vec![b]))
+            Ok(ValueTy::Con(
+                ctx.env.intern(crate::types::ty::LIST_TY),
+                vec![b],
+            ))
         }
         "append_list" => {
             if args.len() != 2 {
@@ -12532,12 +12549,15 @@ fn infer_collection_call(
             // an ordinary function value instead of only in infix position.
             let lt = arg_vty(ctx, 0)?;
             let elem = match ctx.subst.resolve_value(&lt) {
-                ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
+                ValueTy::Con(n, inner) if n.is(&ctx.env, crate::types::ty::LIST_TY) => {
                     inner.first().cloned().unwrap_or(ValueTy::Double)
                 }
                 ValueTy::Var(_) => {
                     let elem = ctx.fresh_vty();
-                    let list = ValueTy::Con(ctx.env.intern("List"), vec![elem.clone()]);
+                    let list = ValueTy::Con(
+                        ctx.env.intern(crate::types::ty::LIST_TY),
+                        vec![elem.clone()],
+                    );
                     unify_value(&ctx.env, &list, &lt, &mut ctx.subst, args[0].span())?;
                     elem
                 }
@@ -12559,7 +12579,10 @@ fn infer_collection_call(
             // and `fold (++) [] [1.0,2.0]` — ill-typed in Haskell 2010 —
             // silently produced no result.
             let rt = arg_vty(ctx, 1)?;
-            let list_ty = ValueTy::Con(ctx.env.intern("List"), vec![elem.clone()]);
+            let list_ty = ValueTy::Con(
+                ctx.env.intern(crate::types::ty::LIST_TY),
+                vec![elem.clone()],
+            );
             unify_value(&ctx.env, &list_ty, &rt, &mut ctx.subst, args[1].span())?;
             Ok(list_ty)
         }
@@ -12589,7 +12612,10 @@ fn infer_collection_call(
             if !args.is_empty() {
                 return Err(arity_err("0", args.len()));
             }
-            Ok(ValueTy::Con(ctx.env.intern("List"), vec![ValueTy::Double]))
+            Ok(ValueTy::Con(
+                ctx.env.intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::Double],
+            ))
         }
         "insert" => match args.len() {
             3 => {
@@ -12615,7 +12641,7 @@ fn infer_collection_call(
                     ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") => {
                         inner.first().cloned().unwrap_or(ValueTy::Double)
                     }
-                    ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
+                    ValueTy::Con(n, inner) if n.is(&ctx.env, crate::types::ty::LIST_TY) => {
                         inner.first().cloned().unwrap_or(ValueTy::Double)
                     }
                     _ => kt.clone(),
@@ -12670,7 +12696,7 @@ fn infer_collection_call(
                 ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") || n.is(&ctx.env, "Map") => {
                     inner.first().cloned().unwrap_or(ValueTy::Int)
                 }
-                ValueTy::Con(n, inner) if n.is(&ctx.env, "List") => {
+                ValueTy::Con(n, inner) if n.is(&ctx.env, crate::types::ty::LIST_TY) => {
                     inner.first().cloned().unwrap_or(ValueTy::Double)
                 }
                 _ => kt.clone(),

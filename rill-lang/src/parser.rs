@@ -1816,8 +1816,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse the inside of a `[…]` type: Haskell 2010 §3.7's built-in list
-    /// syntax. `[t]` desugars to `TApp("List", [t])` and the bare `[]` — the
-    /// list type CONSTRUCTOR — to `TName("List")`, so a bracketed type IS the
+    /// syntax. `[t]` desugars to `TApp(crate::types::ty::LIST_TY, [t])` and the bare `[]` — the
+    /// list type CONSTRUCTOR — to `TName(crate::types::ty::LIST_TY)`, so a bracketed type IS the
     /// nominal `List` application and needs no second AST shape. The kind
     /// checker then rejects `[]` in a `*` position (`List` has arity 1) and
     /// accepts `[t]` exactly as it accepts `List t`. The opening `LBracket`
@@ -1825,7 +1825,7 @@ impl<'a> Parser<'a> {
     fn parse_bracket_type(&mut self) -> Result<TypeExpr, CompileError> {
         if self.peek().tok == Tok::RBracket {
             self.bump();
-            return Ok(TypeExpr::TName("List".into()));
+            return Ok(TypeExpr::TName(crate::types::ty::LIST_TY.into()));
         }
         // The element is a full type expression, so `[Int -> Double]`,
         // `[Maybe Int]` and `[[Int]]` all follow from this one rule: the
@@ -1833,7 +1833,7 @@ impl<'a> Parser<'a> {
         // boundary.
         let elem = self.parse_type_expr()?;
         self.eat(&Tok::RBracket)?;
-        Ok(TypeExpr::TApp("List".into(), vec![elem]))
+        Ok(TypeExpr::TApp(crate::types::ty::LIST_TY.into(), vec![elem]))
     }
 
     /// Parse a type atom: a single atom, or a name applied to juxtaposed atoms
@@ -1882,7 +1882,7 @@ impl<'a> Parser<'a> {
                 // `[t]` absorbs its element INSIDE the brackets, so only the
                 // bare `[]` form has arguments left to collect.
                 if let TypeExpr::TName(n) = &head {
-                    if n == "List"
+                    if n == crate::types::ty::LIST_TY
                         && matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
                         && !self.type_arg_closes_layout()
                     {
@@ -4629,7 +4629,10 @@ mod tests {
                         );
                         assert_eq!(
                             args[1],
-                            TypeExpr::TApp("List".into(), vec![TypeExpr::TName("e".into())])
+                            TypeExpr::TApp(
+                                crate::types::ty::LIST_TY.into(),
+                                vec![TypeExpr::TName("e".into())]
+                            )
                         );
                     }
                     other => panic!("expected TFunc body, got {other:?}"),
@@ -4713,7 +4716,10 @@ mod tests {
             Decl::Data { ctors, .. } => {
                 assert_eq!(
                     ctors[0].fields[0].1,
-                    TypeExpr::TApp("List".into(), vec![TypeExpr::TName("Double".into())])
+                    TypeExpr::TApp(
+                        crate::types::ty::LIST_TY.into(),
+                        vec![TypeExpr::TName("Double".into())]
+                    )
                 );
             }
             other => panic!("expected Data, got {other:?}"),
