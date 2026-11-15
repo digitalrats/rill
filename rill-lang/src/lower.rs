@@ -8513,11 +8513,30 @@ impl<'a> Lowerer<'a> {
         let mut result = callee;
         for a in arg_regs.iter() {
             let out = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueCallFunc {
-                dst: out,
-                closure_slot: callee,
-                arg: *a,
-            });
+            // THE EVALUATION MODEL applies to a dictionary call too. A slot is a
+            // first-class callable exactly like a top-level function reference,
+            // so a method call is an ordinary application: eager in Strict mode,
+            // a suspended thunk in Complete mode.
+            //
+            // This site emitted `ValueCallFunc` unconditionally, so a program
+            // compiled in Complete mode ran its method calls eagerly — measured
+            // on `q (1::Int) 2` with a one-method class: `complete: eager=5
+            // lazy=0`, i.e. the same IR as Strict. A lazy-mode program must not
+            // have eager applications in it.
+            let instr = if self.policy.lazy_calls {
+                ValueInstr::ValueCallLazy {
+                    dst: out,
+                    closure_slot: callee,
+                    arg: *a,
+                }
+            } else {
+                ValueInstr::ValueCallFunc {
+                    dst: out,
+                    closure_slot: callee,
+                    arg: *a,
+                }
+            };
+            self.emit_value(instr);
             callee = out;
             result = out;
         }
