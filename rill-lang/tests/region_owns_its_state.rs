@@ -125,9 +125,10 @@ fn region_ids_are_not_reused() {
 fn ids_advance_monotonically() {
     use rill_lang::program::{WorldConfig, WorldState};
 
-    // A LIBRARY module: a tuple of two regions is a probe binding, not the
-    // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
-    let src = "module Test where\nmain = (runST (do { a <- newSTRef 1.0; readSTRef a }),                 runST (do { b <- newSTRef 2.0; readSTRef b }));";
+    // A LIBRARY module: a tuple of two regions is a probe binding, NOT the
+    // `Main` entry. `main` is reserved for a program's `IO t` action (Haskell
+    // 2010 §5.1), so a value binding cannot be called that — it is `entry`.
+    let src = "module Test where\nentry = (runST (do { a <- newSTRef 1.0; readSTRef a }),                 runST (do { b <- newSTRef 2.0; readSTRef b }));";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();

@@ -4282,6 +4282,24 @@ pub fn infer_program_with_entry(
     program: &Module,
     mode: Mode,
 ) -> Result<TypedProgram, CompileError> {
+    // The executable path: a PROGRAM, whose entry Haskell 2010 §5.1 pins to
+    // `main`. A VALUE SURFACE passes `None` (see the `_named` form).
+    infer_program_with_entry_named(program, mode, Some("main"))
+}
+
+/// [`infer_program_with_entry`] with the ENTRY the compilation is for.
+///
+/// `Some(name)` is a program (the `main :: IO t` contract applies when the
+/// module is `Main`); `None` is a value surface, which names its own entry and
+/// is not a `Main` module. The entry is a property of the COMPILATION, so it is
+/// a parameter — it used to be inferred from the declaration list (a binding
+/// called `__rill_eval` switched the contract off), which made an internal
+/// marker a semantic switch reachable from user source.
+pub fn infer_program_with_entry_named(
+    program: &Module,
+    mode: Mode,
+    entry: Option<&str>,
+) -> Result<TypedProgram, CompileError> {
     // Inference requires the CORE AST: `do` is a surface form the desugaring
     // pass eliminates. A caller that hands over a raw parse would otherwise have
     // to know that ordering rule, so the invariant is enforced HERE instead:
@@ -4289,7 +4307,7 @@ pub fn infer_program_with_entry(
     if program_has_surface_sugar(program) {
         let mut lowered = program.clone();
         crate::desugar::desugar_program(&mut lowered)?;
-        return infer_program_with_entry(&lowered, mode);
+        return infer_program_with_entry_named(&lowered, mode, entry);
     }
     // Build the type environment in two phases so declaration ORDER does not
     // matter. Phase 1 registers the pure name-mapping declarations (synonyms,
@@ -4576,15 +4594,16 @@ pub fn infer_program_with_entry(
     // so). The marker's presence is the difference, and it needs no extra
     // parameter — the entry a caller treats as the program IS visible in the
     // declaration list.
-    let has_eval_marker = user_decls.iter().any(|d| d.name() == "__rill_eval");
+    let has_eval_marker = user_decls.iter().any(|d| d.name() == "entry");
     let is_main_module = !has_eval_marker
         && program
             .module
             .as_deref()
             .map(|m| m == "Main")
             .unwrap_or(true);
-    let entry_name: Option<String> = Some("main".to_string())
+    let entry_name: Option<String> = entry
         .filter(|_| is_main_module)
+        .map(|s| s.to_string())
         .filter(|n| user_decls.iter().any(|d| d.name() == n));
     let mut ctx =
         Ctx::for_module_with_entry(env, main_module, mode, &prelude_schemes, 0, entry_name);
@@ -4703,10 +4722,16 @@ pub fn infer_program_with_entry(
     let program = {
         let mut p = program.clone();
         if p.exports.is_none() {
-            p.exports = Some(if is_main_module {
-                // `Main` exports its entry and nothing else. Measured on GHC
-                // 9.10.3: `module Main (foo) where … main = …` is «The IO action
-                // 'main' is not exported by module 'Main'».
+            // Haskell 2010 §5.1 spells the ABBREVIATED form — no header at all
+            // — as `module Main(main) where`, so it exports `main` alone.
+            // A header WITHOUT a list (`module Main where`) is an ordinary
+            // module under §5.2 and exports EVERY declaration it holds; `main`
+            // being the entry does not narrow its surface. Measured: both
+            // spellings came out as `["main"]`, so `module Main where helper =
+            // …` made `helper` unreachable.
+            let headerless = program.module.is_none();
+            let _ = is_main_module;
+            p.exports = Some(if headerless {
                 Some("main".to_string())
                     .filter(|n| user_decls.iter().any(|d| d.name() == n))
                     .into_iter()

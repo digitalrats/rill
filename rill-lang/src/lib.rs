@@ -118,8 +118,8 @@ pub fn compile(src: &str, mode: Mode) -> Result<Ir, CompileError> {
 /// then run against a caller-owned world with [`test_eval`].
 ///
 /// Compilation is the SAME pipeline as [`compile`]: the source
-/// `"{decls}\n__rill_eval = ({expr});"` is parsed, inferred and lowered with the
-/// internal `__rill_eval` marker as the entry name. `main` is not special here:
+/// `"{decls}\nentry = ({expr});"` is parsed, inferred and lowered with that
+/// declaration as the entry. `main` is not special here:
 /// a `main` binding inside `decls` is an ordinary value definition, so
 /// `compile_eval::<f32, 256>("main = 42.0", "main * 2.0", …)` evaluates to
 /// `Double(84.0)`.
@@ -131,10 +131,12 @@ pub fn compile_eval<T: Transcendental, const BUF: usize>(
     expr: &str,
     mode: Mode,
 ) -> Result<Ir, CompileError> {
-    // The internal entry marker is a valid identifier (`__rill_eval`); a decls
-    // that defines the same name is a user error (last-wins — the appended
-    // entry shadows it).
-    const EVAL_ENTRY: &str = "__rill_eval";
+    // The entry of an evaluated expression is `entry` — the name a scaffold
+    // uses when it wants a VALUE rather than a program. `main` is reserved for
+    // Haskell 2010 §5.1's program entry, whose type MUST be `IO t`; a value
+    // expression is not one, so calling it `main` would make every evaluation
+    // an entry-contract violation.
+    const EVAL_ENTRY: &str = "entry";
     let src = format!("{decls}\n{EVAL_ENTRY} = ({expr});");
     compile_to_ir_entry(&src, mode, EVAL_ENTRY)
 }
@@ -173,10 +175,11 @@ pub fn test_eval<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), CompileError> {
     world.seat(ir)?;
-    // The value surface's entry: the single declaration `compile_eval` appended.
-    // `Ir::exports` names it, so the caller never has to.
-    let entry = ir.exports.first().cloned().unwrap_or_default();
-    crate::backend::interp::exec_entry(ir, world, &entry)
+    // The VALUE entry is `entry`, not `main`: Haskell 2010 §5.1 reserves `main`
+    // for a program's `IO t` action, and an evaluated expression is not one.
+    // `compile_eval` appends exactly this declaration, so asking for it by name
+    // is the honest request — `Ir` deliberately does not rank its exports.
+    crate::backend::interp::exec_entry(ir, world, "entry")
         .map_err(|e| CompileError::Unsupported(format!("eval run failed: {e}")))
 }
 

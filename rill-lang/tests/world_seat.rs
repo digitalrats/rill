@@ -91,7 +91,7 @@ fn unregistered_foreign_builtin_fails_when_executed() {
     let ir = compile_ir(
         r"
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
-        main = gain 0.5 (square 0.0 1.0 0.0);
+        entry = gain 0.5 (square 0.0 1.0 0.0);
         ",
         Mode::Complete,
     );
