@@ -795,7 +795,19 @@ pub fn tokenize_with(src: &str, allow_hash_names: bool) -> Result<Vec<Token>, Co
 
             let tok = match text {
                 "_" => Tok::Wire,
-                "where" if !followed_by_paren => Tok::KwWhere,
+                // `where` is ALWAYS a keyword. The call-guard that used to be
+                // here (`"where" if !followed_by_paren`) looked PAST whitespace —
+                // including NEWLINES — so a `where` that OPENS A BLOCK was
+                // demoted to an identifier whenever the next declaration happened
+                // to start with `(`, and `module M (x) where` + `(++) a b = …`
+                // became `expected KwWhere, found Ident("where")`.
+                //
+                // GHC 9.10.3 measures the other direction too: `where` is not a
+                // usable term name at all — `where x = x` and `f = (where) 1.0`
+                // are both `parse error on input 'where'` — so there is no
+                // function-call spelling to protect. Haskell 2010 §2.4 lists
+                // `where` among the reserved identifiers.
+                "where" => Tok::KwWhere,
                 "module" if !followed_by_paren => Tok::KwModule,
                 "let" if !followed_by_paren => Tok::KwLet,
                 "in" if !followed_by_paren => Tok::KwIn,

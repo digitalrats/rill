@@ -801,8 +801,27 @@ fn reduce_expr(
                     {
                         let mut subst = HashMap::new();
                         subst.insert(param.to_string(), reduced_args[0].clone());
+                        // PUT THE NAME ON THE PATH while its body is expanded.
+                        //
+                        // `reducing` tracked only the TOP-LEVEL declaration being
+                        // reduced, so a MUTUAL chain was invisible: `entry = even
+                        // 4.0` expands `even`'s body, which calls `odd`, which
+                        // expands `odd`'s body, which calls `even` again — and at
+                        // every step `reducing` was still `{"entry"}`, so neither
+                        // name ever looked recursive. Measured: 1227 inline steps
+                        // and then a stack overflow (8 MB), while the single
+                        // self-recursive `rep g x = cons x (rep g x)` was already
+                        // caught by `is_self_recursive`.
+                        let owner = decl_name.map(str::to_string);
+                        let was_present =
+                            owner.as_ref().is_some_and(|n| !reducing.insert(n.clone()));
                         let inlined =
                             reduce_expr(&substitute(body, &subst), ctx, cafs, reducing, mode);
+                        if let Some(n) = owner {
+                            if !was_present {
+                                reducing.remove(&n);
+                            }
+                        }
                         return inlined;
                     }
                 }

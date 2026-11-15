@@ -164,12 +164,21 @@ pub fn compile_eval<T: Transcendental, const BUF: usize>(
 /// * a header the CALLER already wrote (`module Test where …`) — the caller
 ///   then owns the module identity, and a second header is a parse error.
 fn name_eval_module(src: &str, module: &str, entry: &str) -> String {
-    let (pragma, body) = match src.trim_start().starts_with("{-#") {
-        true => match src.split_once("#-}") {
-            Some((head, rest)) => (format!("{head}#-}}"), rest),
-            None => (String::new(), src),
-        },
-        false => (String::new(), src),
+    // A `{-# MODE … #-}` pragma is only legal BEFORE the header (measured:
+    // after it, `parse error`), so the header goes AFTER the LAST leading
+    // pragma. Finding `"#-}"` is not enough: a leading BLOCK COMMENT may sit in
+    // front of the pragma (`{- note -}` then `{-# MODE complete #-}`), and a
+    // header inserted before the comment puts the pragma after `where`, where
+    // the parser wants a DEFINITION and finds `Pragma`.
+    let (pragma, body) = match src.rfind("#-}") {
+        // Everything that is not a pragma comes after it; but only when the
+        // prefix before it actually ENDS with a pragma token, which is what the
+        // `{-#` scan below confirms.
+        Some(_) if src.contains("{-#") => {
+            let end = src.rfind("#-}").map(|i| i + 3).unwrap_or(0);
+            (src[..end].to_string(), src[end..].to_string())
+        }
+        _ => (String::new(), src.to_string()),
     };
     if body.trim_start().starts_with("module ") {
         return src.to_string();
@@ -190,7 +199,7 @@ fn name_eval_module(src: &str, module: &str, entry: &str) -> String {
     // column 0, where the header's layout block expects it.
     format!(
         "{pragma}\nmodule {module} ({entry}) where\n{}",
-        dedent(body)
+        dedent(&body)
     )
 }
 

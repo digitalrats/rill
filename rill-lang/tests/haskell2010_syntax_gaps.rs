@@ -127,6 +127,31 @@ mod list_append {
     }
 
     #[test]
+    /// A `where` that OPENS A BLOCK is a keyword even when the next definition
+    /// begins with `(`.
+    ///
+    /// MEASURED DEFECT (fixed): the lexer's `followed_by_paren` call-guard
+    /// looked PAST whitespace — INCLUDING NEWLINES — so
+    /// `module M (entry) where` followed by a `(++)` definition demoted `where`
+    /// to an identifier and the header became `expected KwWhere, found
+    /// Ident("where")`. GHC 9.10.3 measures that `where` has no term-level
+    /// spelling at all (`where x = x` → `parse error on input 'where'`,
+    /// `f = (where) 1.0` → same), so there was no call form to protect.
+    #[test]
+    fn a_where_before_a_parenthesised_definition_is_still_a_keyword() {
+        assert_eq!(
+            value_of(
+                "module M (mk) where\n(++) a b = a * 10.0 + b;\nmk = 1.0 ++ 2.0;",
+                "mk"
+            ),
+            // `1.0 * 10.0 + 2.0`, i.e. the user `++` applied ONCE — the point is
+            // that the definition PARSED, so the value is whatever that operator
+            // computes.
+            Value::Double(12.0)
+        );
+    }
+
+    #[test]
     fn list_append_is_right_associative_at_value_level() {
         // `infixr 5` associativity is only observable through an operator whose
         // two groupings differ. List concatenation is associative, so the
