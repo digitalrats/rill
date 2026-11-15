@@ -5530,6 +5530,25 @@ fn refresh_value_tys(ctx: &mut Ctx) {
             ctx.value_tys.insert(k, resolved);
         }
     }
+    // The SAME re-resolution for the `runSTArray` payload record. It is written
+    // while the body is being inferred, so an index the body never pinned
+    // (`newListArray (Pair 0 2) xs` leaves `i` free until the `Ix i` constraint
+    // is defaulted) is stored as a VARIABLE. Lowering reads this record to build
+    // the frozen `Array i e`, and a variable there meant the frozen array's
+    // index never matched the `Ix` instance the defaulting pass had just chosen.
+    //
+    // Measured: `runSTArray (newListArray ((0, 2)) [1.0, 2.0, 3.0]) ! 1` reported
+    // `no instance of Ix for type Tuple2` — the head of a still-variable
+    // `Tuple2 i i` — while the same expression through `listArray` compiled,
+    // because there the instance is chosen at the call site rather than
+    // defaulted later. GHC 9.10.3 answers 2.0 for both.
+    let keys: Vec<(usize, usize)> = ctx.runst_payload_tys.keys().copied().collect();
+    for k in keys {
+        if let Some(v) = ctx.runst_payload_tys.get(&k).cloned() {
+            let resolved = subst.resolve_value(&v);
+            ctx.runst_payload_tys.insert(k, resolved);
+        }
+    }
 }
 
 fn infer_decl_group(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
