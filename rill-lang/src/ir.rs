@@ -988,14 +988,42 @@ pub enum ValueInstr {
     },
     /// Call a first-class function value at runtime: dispatches to the
     /// [`FragmentIr`] referenced by the callable's `fragment` id, binding the
-    /// caller's argument registers and copying the fragment's result into `dst`.
+    /// caller's ONE argument register and copying the fragment's result into
+    /// `dst`.
+    ///
+    /// ONE argument, because every function in this language is UNARY
+    /// (Haskell 2010 §4.3.3 makes application curried: `f a b` IS `(f a) b`).
+    /// A multi-argument source form has already been split into a chain of
+    /// one-argument calls by [`Lowerer::emit_call`]. This is the same shape as
+    /// [`ValueCallLazy`](Self::ValueCallLazy); the two differ ONLY in the
+    /// evaluation model (this one is eager, that one suspends a thunk).
+    ///
+    /// The field used to be `args: Vec<usize>`. That allowed an n-ary call to be
+    /// BUILT, and the interpreter answered `args.first()` — every argument after
+    /// the first was silently dropped at run time, with the `debug_assert!` that
+    /// should have caught it compiled out in release. A single register makes
+    /// the n-ary form unrepresentable, so the mistake cannot be written.
     ValueCallFunc {
         /// Destination value register.
         dst: usize,
         /// Value register holding the [`Value::Callable`] to call.
         closure_slot: usize,
-        /// Argument value registers (passed by value into the fragment).
-        args: Vec<usize>,
+        /// The argument's value register (passed by value into the fragment).
+        arg: usize,
+    },
+    /// Call a first-class function value that takes NO argument: a CAF, or a
+    /// body that was already fully applied when it was suspended.
+    ///
+    /// A separate instruction rather than an absent field, because "no
+    /// argument" is a different shape, not a degenerate one — the same
+    /// distinction [`ArgsSource::None`](crate::backend::interp) draws on the
+    /// lazy side. Folding it into [`ValueCallFunc`](Self::ValueCallFunc) as an
+    /// `Option` would reintroduce a value that a caller can forget to handle.
+    ValueCallNullary {
+        /// Destination value register.
+        dst: usize,
+        /// Value register holding the zero-argument [`Value::Callable`].
+        closure_slot: usize,
     },
     /// Lazily apply a first-class function value (complete mode): builds a lazy
     /// [`Value::Callable`] (a thunk) over the callable's fragment. The

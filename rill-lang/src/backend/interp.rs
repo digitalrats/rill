@@ -2606,7 +2606,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueCallFunc {
             dst,
             closure_slot,
-            args,
+            arg,
         } => {
             // Runtime dispatch: read the callable from `closure_slot`, run the
             // referenced fragment with a temporary register frame, and copy the
@@ -2621,10 +2621,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // to its STState token and run eagerly — effects never suspend.
             if let Some(callee) = slot {
                 if matches!(world.arena.get(callee), Some(Value::BuiltinCallable { .. })) {
-                    let arg = args
-                        .first()
-                        .and_then(|a| world.value_regs.get(*a + base).copied().flatten());
-                    world.value_regs[*dst + base] = match arg {
+                    let a = world.value_regs.get(*arg + base).copied().flatten();
+                    world.value_regs[*dst + base] = match a {
                         Some(a) => apply_callable(ir, world, callee, a, drops),
                         None => None,
                     };
@@ -2644,12 +2642,13 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // path). The `Arc::clone` ends the immutable IR borrow.
                     match ir.fragments.get(*fragment_id as usize).cloned() {
                         Some(frag) => {
+                            let arg_ref = world.value_regs.get(*arg + base).copied().flatten();
                             run_call(
                                 ir,
                                 world,
                                 &frag,
                                 *env_ref,
-                                ArgsSource::Registers { regs: args, base },
+                                arg_ref,
                                 Some(*dst + base),
                                 drops,
                             );
@@ -2657,6 +2656,31 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         None => world.value_regs[*dst + base] = None,
                     }
                 }
+                _ => world.value_regs[*dst + base] = None,
+            }
+        }
+        ValueInstr::ValueCallNullary { dst, closure_slot } => {
+            // A call with NO parameter to bind: a CAF, or a body already fully
+            // applied when it was suspended. `None` is the same
+            // shape the lazy side uses, so the two evaluation models bind
+            // arguments identically.
+            let slot = world
+                .value_regs
+                .get(*closure_slot + base)
+                .copied()
+                .flatten();
+            match slot.and_then(|s| world.arena.get(s)) {
+                Some(Value::Callable {
+                    fragment: fragment_id,
+                    env: env_ref,
+                    arg: None,
+                    cell: None,
+                }) => match ir.fragments.get(*fragment_id as usize).cloned() {
+                    Some(frag) => {
+                        run_call(ir, world, &frag, *env_ref, None, Some(*dst + base), drops);
+                    }
+                    None => world.value_regs[*dst + base] = None,
+                },
                 _ => world.value_regs[*dst + base] = None,
             }
         }
@@ -5776,41 +5800,28 @@ fn call_closure_args<T: Transcendental, const BUF: usize>(
             None => return None,
         };
         let frag = ir.fragments.get(fragment_id as usize).cloned()?;
-        let base = world.value_regs_top;
-        // Bounds-guard: the pre-sized call scratch reserves `max_call_regs`
-        // slots. One argument per dispatch, so take the next ONE and let the
-        // store bound it; the type checker rejects wrong-arity callables, this
-        // is belt-and-suspenders so a bad callable cannot crash the RT path.
-        let remaining = &args[start..];
-        let n = remaining
-            .len()
-            .min(1)
-            .min(world.value_regs.len().saturating_sub(base));
-        if n < remaining.len() && n < 1 {
-            // The scratch region cannot hold the argument: nothing to do.
+        // ONE argument per dispatch: the argument travels as an `ArenaRef` into
+        // `run_call`, which copies it into the fragment's leading register. It
+        // is NOT staged through a scratch slot first — that staging was the
+        // `ArgsSource::Registers` accessor, and it wrote the same slot `run_call`
+        // writes from the ref, so it had no reader left.
+        let Some(&arg) = args.get(start) else {
             return None;
-        }
-        for (i, e) in remaining.iter().take(n).enumerate() {
-            world.value_regs[base + i] = Some(*e);
-        }
+        };
         if let Some(old) = world.value_regs.get_mut(result_reg).and_then(|r| r.take()) {
             drops.push(old);
         }
-        let arg_regs: Vec<usize> = (0..n).map(|i| base + i).collect();
         run_call(
             ir,
             world,
             &frag,
             env_ref,
-            ArgsSource::Registers {
-                regs: &arg_regs,
-                base: 0,
-            },
+            Some(arg),
             Some(result_reg),
             drops,
         );
         let out = world.value_regs.get_mut(result_reg).and_then(|r| r.take());
-        start += n;
+        start += 1;
         if start >= args.len() {
             return out;
         }
@@ -5821,28 +5832,23 @@ fn call_closure_args<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// Where a fragment call's value arguments come from.
+/// A fragment call's ONE value argument, or `None` for a niladic call.
 ///
-/// An eager call passes the caller's value-register indices
-/// ([`ArgsSource::Registers`]); a lazy thunk carries no stored argument
-/// registers — its env record IS the captured frame, and the fields past the
-/// fragment's `num_capture_cells` are the function's arguments
-/// ([`ArgsSource::EnvTail`]).
-#[derive(Clone, Copy)]
-enum ArgsSource<'a> {
-    /// Value args come from the caller's value registers (eager call). `base`
-    /// is the caller fragment's register base, so each arg index resolves to
-    /// `base + regs[i]` — the raw instruction args are fragment-local and must
-    /// not be read as absolute registers.
-    Registers { regs: &'a [usize], base: usize },
-    /// The ONE argument a suspended application carries, read from the
-    /// callable's own `arg` field — never from the env record, which holds the
-    /// closure context alone.
-    One(crate::arena::ArenaRef),
-    /// No argument: a thunk whose body takes no parameter (a CAF, or a body
-    /// that was already fully applied when it was suspended).
-    None,
-}
+/// There used to be an `ArgsSource` enum with a `Registers { regs, base }`
+/// variant, and it was redundant twice over:
+///
+///   * its `regs` slice always held exactly ONE index (`apply_callable` takes
+///     `.min(1)`, and `emit_call` splits every multi-argument source form into
+///     a chain), so the slice was a one-element vector;
+///   * it addressed the SAME `value_regs[base]` slot that the direct
+///     `ArenaRef` variant writes, so the two variants were one binding seen
+///     through two accessors.
+///
+/// The three things a call binds are distinct and none of them overlaps:
+/// the ARGUMENT lands in the fragment's leading value register (`Some(ref)`),
+/// the CAPTURES live in `frag_cells` (`ValueReadCell`), and a NILADIC call
+/// binds no parameter at all (`None`).
+type ArgsSource = Option<crate::arena::ArenaRef>;
 
 /// What an [`apply_callable`] callee resolves to after forcing.
 enum CallableKind {
@@ -5898,18 +5904,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
             }
             world.value_regs[slot] = Some(arg);
             world.value_regs_top = slot + 1;
-            let out = run_call(
-                ir,
-                world,
-                &frag,
-                env,
-                ArgsSource::Registers {
-                    regs: &[0],
-                    base: slot,
-                },
-                None,
-                drops,
-            );
+            let out = run_call(ir, world, &frag, env, Some(arg), None, drops);
             world.value_regs_top = slot;
             world.value_regs[slot] = None;
             out
@@ -7900,7 +7895,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     frag: &std::sync::Arc<FragmentIr>,
     env_ref: crate::arena::ArenaRef,
-    args: ArgsSource<'_>,
+    args: ArgsSource,
     dst: Option<usize>,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
@@ -7954,24 +7949,12 @@ fn run_call<T: Transcendental, const BUF: usize>(
     // 3. Value args: bind the fragment's leading registers. Each copy is a
     //    fresh owner (RC++) so the caller (or the thunk's env) keeps its own
     //    ref.
-    match args {
-        ArgsSource::Registers {
-            regs,
-            base: caller_base,
-        } => {
-            for (i, a) in regs.iter().enumerate() {
-                if let Some(sr) = world.value_regs.get(caller_base + *a).copied().flatten() {
-                    world.value_regs[base + i] = copy_owned(ir, world, sr);
-                }
-            }
-        }
-        ArgsSource::None => {}
-        ArgsSource::One(a) => {
-            // The suspended application's argument, taken from the callable's
-            // own field. It binds the fragment's single value parameter.
-            if let Some(c) = copy_owned(ir, world, a) {
-                world.value_regs[base] = Some(c);
-            }
+    if let Some(a) = args {
+        // ONE argument, bound to the fragment's leading value register. It is a
+        // fresh owner (RC++) so the caller keeps its own reference — the same
+        // rule every other ref-valued load follows.
+        if let Some(c) = copy_owned(ir, world, a) {
+            world.value_regs[base] = Some(c);
         }
     }
     // 4. Run the fragment's value blocks with the register offset. Drops queue
@@ -8092,8 +8075,8 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
                 });
                 let result: Option<ArenaRef> = match ir.fragments.get(fragment as usize).cloned() {
                     Some(frag) => match arg {
-                        Some(a) => run_call(ir, world, &frag, env, ArgsSource::One(a), None, drops),
-                        None => run_call(ir, world, &frag, env, ArgsSource::None, None, drops),
+                        Some(a) => run_call(ir, world, &frag, env, Some(a), None, drops),
+                        None => run_call(ir, world, &frag, env, None, None, drops),
                     },
                     None => {
                         debug_assert!(false, "thunk body fragment {fragment} does not exist");
@@ -8338,10 +8321,9 @@ mod closure_dispatch_tests {
                         env: 0,
                         fragment: 0,
                     },
-                    ValueInstr::ValueCallFunc {
+                    ValueInstr::ValueCallNullary {
                         dst: 2,
                         closure_slot: 1,
-                        args: vec![],
                     },
                 ],
                 term: ValueTerm::Halt,
@@ -8402,10 +8384,9 @@ mod closure_dispatch_tests {
                         dict: 0,
                         slot: 0,
                     },
-                    ValueInstr::ValueCallFunc {
+                    ValueInstr::ValueCallNullary {
                         dst: 2,
                         closure_slot: 1,
-                        args: vec![],
                     },
                 ],
                 term: ValueTerm::Halt,

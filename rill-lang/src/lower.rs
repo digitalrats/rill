@@ -304,6 +304,7 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueUpdateField { .. }
             | ValueInstr::ValueMakeClosure { .. }
             | ValueInstr::ValueCallFunc { .. }
+            | ValueInstr::ValueCallNullary { .. }
             | ValueInstr::ValueConstVoid { .. }
             | ValueInstr::ValueConstOpaque { .. }
             | ValueInstr::ValueReadParam { .. }
@@ -1298,7 +1299,7 @@ impl<'a> Lowerer<'a> {
         let Some(first) = arg_iter.next() else {
             // A niladic call is a call with no arguments: one instruction, the
             // fragment takes none.
-            self.emit_call_one(dst, callee_reg, Vec::new());
+            self.emit_call_one(dst, callee_reg, None);
             return;
         };
         let mut cur_slot = callee_reg;
@@ -1306,7 +1307,7 @@ impl<'a> Lowerer<'a> {
         let mut staged: Option<usize> = None;
         let rest: Vec<usize> = arg_iter.collect();
         if rest.is_empty() {
-            self.emit_call_one(dst, cur_slot, vec![cur_arg]);
+            self.emit_call_one(dst, cur_slot, Some(cur_arg));
             return;
         }
         // Intermediate applications land in fresh registers; the LAST one lands
@@ -1320,37 +1321,36 @@ impl<'a> Lowerer<'a> {
                 staged = Some(r);
                 r
             };
-            self.emit_call_one(out, cur_slot, vec![cur_arg]);
+            self.emit_call_one(out, cur_slot, Some(cur_arg));
             cur_slot = out;
             cur_arg = next;
         }
         let _ = staged;
     }
 
-    fn emit_call_one(&mut self, dst: usize, callee_reg: usize, args: Vec<usize>) {
+    fn emit_call_one(&mut self, dst: usize, callee_reg: usize, arg: Option<usize>) {
         // A call carries at most ONE argument, because every function in this
         // language is unary (Haskell 2010 §4.3.3 makes application curried:
         // `f a b` IS `(f a) b`). A multi-argument source form has already been
-        // split into a chain of one-argument calls by the loop above, so more
-        // than one here is a lowering bug, not a program shape. ZERO is a legal
-        // and different thing: a niladic call (`force_it`, or a thunk forced
-        // with no parameter) has no argument register to bind at all.
-        debug_assert!(
-            args.len() <= 1,
-            "a call carries at most one argument; the currying loop must have split this one"
-        );
+        // split into a chain of one-argument calls by `emit_call`.
+        //
+        // The parameter is `Option<usize>`, not a slice: `ValueCallFunc` carries
+        // a single `arg` register, so an n-ary call is UNREPRESENTABLE and the
+        // mistake cannot be written at all. That is the point — a length assert
+        // used to be the only guard, it is compiled out in release, and the
+        // interpreter answered `args.first()` while silently dropping the rest.
+        //
+        // `None` is a legal and DIFFERENT shape: a niladic call (a CAF, or a
+        // body that was already fully applied when it was suspended) binds no
+        // parameter, and gets its own instruction rather than an absent one.
+        let Some(arg) = arg else {
+            self.emit_value(ValueInstr::ValueCallNullary {
+                dst,
+                closure_slot: callee_reg,
+            });
+            return;
+        };
         if self.policy.lazy_calls {
-            // A niladic call has no argument; `ValueCallLazy` carries one when
-            // the loop above bound it. That shape is only reachable through
-            // `ValueCallFunc` (eager) today, so guard rather than index.
-            let Some(&arg) = args.first() else {
-                self.emit_value(ValueInstr::ValueCallFunc {
-                    dst,
-                    closure_slot: callee_reg,
-                    args,
-                });
-                return;
-            };
             self.emit_value(ValueInstr::ValueCallLazy {
                 dst,
                 closure_slot: callee_reg,
@@ -1360,7 +1360,7 @@ impl<'a> Lowerer<'a> {
             self.emit_value(ValueInstr::ValueCallFunc {
                 dst,
                 closure_slot: callee_reg,
-                args,
+                arg,
             });
         }
     }
@@ -8407,20 +8407,25 @@ impl<'a> Lowerer<'a> {
         cv_subst: &crate::types::infer::ClassVarSubst,
         n_args: usize,
     ) -> bool {
+        macro_rules! no {
+            ($why:expr) => {{
+                return false;
+            }};
+        }
         let Some(dict) = self.dict_for(class_name, ty_name, cv_subst) else {
-            return false;
+            no!("no dict");
         };
         let Some(desc) = self.pending_dicts.get(dict) else {
-            return false;
+            no!("no desc");
         };
         let Some(slot) = desc.method_names.iter().position(|m| m == name) else {
-            return false;
+            no!("no slot name");
         };
         if !matches!(
             desc.methods.get(slot),
             Some(crate::arena::DictSlot::Fragment { .. })
         ) {
-            return false;
+            no!("slot not a fragment");
         }
         // The slot's FRAGMENT must capture NOTHING. `ValueLoadDictSlot` builds
         // its callable with an EMPTY env ("a dictionary method captures nothing:
@@ -8439,7 +8444,7 @@ impl<'a> Lowerer<'a> {
             .get(fragment_id)
             .is_some_and(|f| f.num_capture_cells != 0)
         {
-            return false;
+            no!("fragment captures");
         }
         let arity = self
             .class_of(class_name)
@@ -8499,7 +8504,7 @@ impl<'a> Lowerer<'a> {
             self.emit_value(ValueInstr::ValueCallFunc {
                 dst: out,
                 closure_slot: callee,
-                args: vec![*a],
+                arg: *a,
             });
             callee = out;
             result = out;
@@ -8701,15 +8706,6 @@ impl<'a> Lowerer<'a> {
                     )
             })
             .collect();
-        if std::env::var("RILL_UR2").is_ok() {
-            eprintln!(
-                "UR2 {}/{} {method} free={:?} unresolved={:?}",
-                plan.class,
-                plan.ty_key,
-                self.free_vars(&body, &bound),
-                unresolved
-            );
-        }
         if !unresolved.is_empty() {
             return Err(format!(
                 "method `{method}`'s body names {} — a dictionary is built at seat \
