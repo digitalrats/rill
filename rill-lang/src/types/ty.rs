@@ -6498,15 +6498,44 @@ impl TypeEnv {
         match te {
             TypeExpr::TName(n) => Ok(self.kind_of(n)),
             TypeExpr::TApp(head, args) => {
-                for a in args {
-                    // A type constructor's PARAMETER is a lifted `*` slot
+                // Each argument is checked against the kind the DECLARED
+                // parameter has — not against `*` unconditionally.
+                //
+                // `data K m a b = K (a -> m b)` declares `m :: * -> *`, so
+                // `K Maybe Double Int` must be accepted; checking the argument
+                // against `*` rejected it with "expecting 1 more argument to
+                // `Maybe`". A parameter used bare has arity 0, so for `Pair`,
+                // `List` and every first-order type the rule is unchanged.
+                let param_arities = self.declared_param_arity_of(&head);
+                for (i, a) in args.iter().enumerate() {
+                    // A type constructor's PARAMETER is a lifted slot
                     // (measured: `data D t = D t` rejects `D Int#` with
                     // "Expected a lifted type, but 'Int#' is an IntRep type"),
                     // so an unlifted argument is rejected. The arguments are
                     // checked for kind-arity FIRST so an over-applied head
                     // keeps reporting the arity error.
-                    self.check_type_kind(a, span)?;
-                    self.require_lifted_type(a, span)?;
+                    match param_arities.as_ref().and_then(|v| v.get(i)).copied() {
+                        Some(want) => {
+                            if let Some(got) = self.type_expr_kind(a, span)? {
+                                if got.arity() != want {
+                                    return Err(kind_position_error(self, a, got, span));
+                                }
+                            }
+                            // LIFTEDNESS is a rule about TYPE slots (`*`). A
+                            // parameter of arity > 0 is a CONSTRUCTOR slot
+                            // (`m :: * -> *` accepts `Maybe`), and `require_lifted_type`
+                            // answers "unlifted" for anything whose arity is not
+                            // 0 — which rejected `K Maybe Double Int` even though
+                            // the head it fills is a constructor position.
+                            if want == 0 {
+                                self.require_lifted_type(a, span)?;
+                            }
+                        }
+                        None => {
+                            self.check_type_kind(a, span)?;
+                            self.require_lifted_type(a, span)?;
+                        }
+                    }
                 }
                 // A synonym HEAD expands to its target's head: `type L = List`
                 // makes `L Int` mean `List Int`, so the kind comes from `List`.
@@ -6563,6 +6592,65 @@ impl TypeEnv {
             Some(kind) if !kind.is_type() => Err(kind_position_error(self, te, kind, span)),
             _ => Ok(()),
         }
+    }
+
+    /// The kind ARITY the declared parameters of `ctor` have, in declaration
+    /// order, or `None` when `ctor` is not a declared `data` type (a builtin
+    /// container, a scalar, an unknown name).
+    ///
+    /// Derived from the FIELDS, because a `data` declaration states its
+    /// parameters' kinds only by using them: a parameter applied to `n`
+    /// arguments has `n` arrows, one used bare has none. That is the same
+    /// information GHC's kind inference produces, and the parser records none
+    /// of it.
+    ///
+    /// `Some(vec![])` means "declared, takes no parameters" — a caller that
+    /// needs to distinguish "no opinion" from "arity 0" can.
+    fn declared_param_arity_of(&self, ctor: &str) -> Option<Vec<usize>> {
+        // Only a recorded SHAPE carries field types; a builtin container has a
+        // name and an arity and no fields to inspect.
+        // Read the declared SHAPE through the name registry, which is where a
+        // `data` declaration records its constructors and field types.
+        let (data, arity) = match self.resolve_type(ctor)? {
+            NameKind::Record { data, arity } | NameKind::Sum { data, arity } => {
+                (data.clone(), *arity)
+            }
+            _ => return None,
+        };
+        // The field types are already converted to `ValueTy`s whose parameters
+        // are the placeholders `Var(1..=arity)`, so the applied depth of a
+        // parameter is readable without the source spelling.
+        fn depth(v: &ValueTy, idx: u32, out: &mut usize) {
+            match v {
+                ValueTy::TyConApp(h, args) => {
+                    if *h == idx {
+                        *out = (*out).max(args.len());
+                    }
+                    for a in args {
+                        depth(a, idx, out);
+                    }
+                }
+                ValueTy::Con(_, args) => {
+                    for a in args {
+                        depth(a, idx, out);
+                    }
+                }
+                ValueTy::Thunk(a, r) => {
+                    depth(a, idx, out);
+                    depth(r, idx, out);
+                }
+                _ => {}
+            }
+        }
+        let mut arities = vec![0usize; arity];
+        for c in data.constructors() {
+            for f in &c.fields {
+                for (k, slot) in arities.iter_mut().enumerate() {
+                    depth(&f.ty, (k + 1) as u32, slot);
+                }
+            }
+        }
+        Some(arities)
     }
 
     /// Require `te` to denote a LIFTED type (`*` exactly) — the rule for every
