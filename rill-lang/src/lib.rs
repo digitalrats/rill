@@ -131,14 +131,95 @@ pub fn compile_eval<T: Transcendental, const BUF: usize>(
     expr: &str,
     mode: Mode,
 ) -> Result<Ir, CompileError> {
-    // The entry of an evaluated expression is `entry` — the name a scaffold
-    // uses when it wants a VALUE rather than a program. `main` is reserved for
-    // Haskell 2010 §5.1's program entry, whose type MUST be `IO t`; a value
-    // expression is not one, so calling it `main` would make every evaluation
-    // an entry-contract violation.
+    // The evaluation surface is a MODULE, and it says which one — it does not
+    // pretend to be a headerless program.
+    //
+    // A headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
+    // `IO t`. A value expression is not an action, so the scaffold declares
+    // `module Eval (entry) where` and exports its probe. A `main` written
+    // inside `decls` is then an ordinary value of *this* module — measured:
+    // `main = 42.0; entry = (main * 2.0)` evaluates to `Double(84.0)`, where
+    // the same lines WITHOUT the header are `No instance for Fractional (IO a)`.
+    //
+    // Naming the module is also what lets §5.1 need no switch: the contract is
+    // the module's, and this module is not `Main`.
     const EVAL_ENTRY: &str = "entry";
+    const EVAL_MODULE: &str = "Eval";
     let src = format!("{decls}\n{EVAL_ENTRY} = ({expr});");
-    compile_to_ir_entry(&src, mode, EVAL_ENTRY)
+    let src = name_eval_module(&src, EVAL_MODULE, EVAL_ENTRY);
+    compile_to_ir_selecting(&src, mode, Some(EVAL_ENTRY))
+}
+
+/// Give [`compile_eval`]'s synthetic source a module header naming it.
+///
+/// The scaffold is the caller's declarations plus one probe, and it has no
+/// header of its own — which, under Haskell 2010 §5.1, would make it `Main` and
+/// give every `main` in `decls` an `IO t` obligation it never asked for. The
+/// header removes that reading.
+///
+/// Two things must survive it untouched:
+///
+/// * a `{-# MODE … #-}` pragma, which is only legal BEFORE the header
+///   (measured: after it, `parse error`), so the header is inserted after it;
+/// * a header the CALLER already wrote (`module Test where …`) — the caller
+///   then owns the module identity, and a second header is a parse error.
+fn name_eval_module(src: &str, module: &str, entry: &str) -> String {
+    let (pragma, body) = match src.trim_start().starts_with("{-#") {
+        true => match src.split_once("#-}") {
+            Some((head, rest)) => (format!("{head}#-}}"), rest),
+            None => (String::new(), src),
+        },
+        false => (String::new(), src),
+    };
+    if body.trim_start().starts_with("module ") {
+        return src.to_string();
+    }
+    // DEDENT the whole body by its COMMON leading whitespace — never just its
+    // first line. A module's declaration layout is a COLUMN (Haskell 2010 §10.3):
+    // after `where` the first token fixes it, and a line indented further is a
+    // CONTINUATION of the previous declaration. Tests write their `decls` as a
+    // uniformly indented block, which is fine on its own — but prefix a header
+    // and then strip only the FIRST line's indent, and
+    //
+    //     len :: [Double] -> Int
+    //             len xs = length xs        ← column 9 > column 1 ⇒ continuation
+    //
+    // becomes the type `Int len xs` ("too many arguments in `Int len xs`").
+    // Dedenting every line equally preserves the author's relative indentation
+    // (nested `where`/`do` blocks keep theirs) while putting the top level at
+    // column 0, where the header's layout block expects it.
+    format!(
+        "{pragma}\nmodule {module} ({entry}) where\n{}",
+        dedent(body)
+    )
+}
+
+/// Remove the COMMON leading whitespace from every non-blank line of `src`.
+///
+/// Only whole-space prefixes are considered, and blank lines are left empty (a
+/// whitespace-only line carries no layout meaning). Tabs are not expanded: rill
+/// source indents with spaces, and rewriting tabs would change the columns the
+/// author wrote.
+fn dedent(src: &str) -> String {
+    let common = src
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start_matches(' ').len())
+        .min()
+        .unwrap_or(0);
+    if common == 0 {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str(&line[common.min(line.len() - line.trim_start_matches(' ').len())..]);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Seat `world` for `ir` and execute the entry fragment once.
@@ -197,29 +278,39 @@ fn apply_api_mode(program: &mut crate::ast::Module, api_mode: Mode) {
 /// (pragma or API key) is threaded onto the
 /// [`TypedProgram`](types::infer::TypedProgram).
 ///
-/// `entry` names the definition whose value is the program's single result
-/// (the executable path uses `"main"`; [`compile_eval`] uses an internal
-/// marker).
+/// The compiler takes NO entry name.
+///
+/// There are two different questions and the pipeline answers them in different
+/// places: WHICH NAMES a module hands out is the module's own surface
+/// (Haskell 2010 §5.1/§5.2, computed by inference and carried on
+/// [`TypedProgram::exports`](types::infer::TypedProgram)), and WHICH OF THEM to
+/// run is the caller's choice (`ProgramRunner` selects `main`; [`test_eval`]
+/// selects `entry`). Threading a name through compilation conflated the two: it
+/// made "the program's entry" a compiler parameter, so an internal marker
+/// (`__rill_eval`) became a semantic switch, and a library module's surface had
+/// to be reconstructed by guessing.
+///
+/// A module with no runnable declaration is a legal module — GHC 9.10.3
+/// compiles `module Foo where x = 1.0` — so nothing here enforces an execution
+/// requirement. "This module cannot be run" belongs to
+/// [`ProgramRunner::new`](crate::ProgramRunner::new), exactly like the
+/// `main :: IO t` rule next to it.
 fn compile_to_ir(src: &str, mode: Mode) -> Result<Ir, CompileError> {
-    compile_to_ir_entry(src, mode, "main")
+    compile_to_ir_selecting(src, mode, None)
 }
 
-/// Like [`compile_to_ir`], with an explicit entry name.
+/// The pipeline, told which single declaration the CALLER wants to run.
 ///
-/// The entry def supplies the program's value result (lowering): the whole
-/// pipeline treats `main` and [`compile_eval`]'s internal marker identically.
-/// `main` is used for the executable path; the marker evaluates a plain value
-/// expression as an ordinary binding.
-fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, CompileError> {
-    // The requested name IS the module's export — `main` for a program (its
-    // only export, Haskell 2010 §5.1), the appended probe for the value
-    // surface. A module that does NOT declare it is still a legal module (GHC
-    // 9.10.3: `module Foo where x = 1.0` compiles), so the name is exported
-    // only when the module actually declares it. Demanding its presence here
-    // would be the COMPILER enforcing an execution requirement: "this module
-    // cannot be run" belongs to the runner
-    // ([`ProgramRunner::new`](crate::ProgramRunner::new)), exactly like the
-    // `main :: IO t` type rule next to it.
+/// `None` runs the module as itself: the surface comes from the header
+/// (Haskell 2010 §5.1/§5.2) and a runner selects from it. `Some(name)` is for a
+/// SYNTHETIC evaluation surface — the caller appended `name` itself and will
+/// execute exactly that, so there is nothing to select from and the surface is
+/// that one name.
+///
+/// The distinction is a caller's intent, not a fact about the module, so it
+/// stops HERE. Inference computes the module's surface from the header and does
+/// not know or care which declaration anyone intends to run.
+fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result<Ir, CompileError> {
     let tokens = lexer::tokenize(src)?;
     let program = parser::parse(&tokens, src.as_bytes())?;
     let mut program = program;
@@ -232,7 +323,7 @@ fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, Compile
     // forms — System FC makes `case` the only branching form, so the type
     // checker needs no knowledge of them.
     desugar::desugar_program(&mut program)?;
-    let mut typed = types::infer::infer_program_with_entry(&program, program.mode)?;
+    let mut typed = types::infer::infer_program(&program, program.mode)?;
     typed.program = reduce::reduce_with_cafs_mode(&typed.program, &typed.cafs, typed.mode);
     // The reducer rewrites the MERGED list, so the module's own declarations
     // must be taken from the reduced program or lowering would see the
@@ -253,14 +344,18 @@ fn compile_to_ir_entry(src: &str, mode: Mode, entry: &str) -> Result<Ir, Compile
                 .cloned()
         })
         .collect();
-    let exports: Vec<String> = typed
-        .program
-        .decls
-        .iter()
-        .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }) && d.name() == entry)
-        .map(|d| d.name().to_string())
-        .collect();
-    lower::lower_with_cafs_mode_exports(&typed, &typed.cafs, typed.mode, &exports)
+    // WHICH DECLARATIONS THIS ARTEFACT CARRIES. Without a probe that is the
+    // module's own surface, which inference wrote from the header — one source,
+    // no guessing here. WITH a probe, the caller is running that one name and
+    // the artefact's surface is it, so lowering need not require a standalone
+    // track for every declaration the synthetic module happens to hold.
+    match probe {
+        Some(name) => {
+            let exports = vec![name.to_string()];
+            lower::lower_with_cafs_mode_exports(&typed, &typed.cafs, typed.mode, &exports)
+        }
+        None => lower::lower_with_cafs_mode(&typed, &typed.cafs, typed.mode),
+    }
 }
 
 #[cfg(test)]

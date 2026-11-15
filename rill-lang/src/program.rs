@@ -521,7 +521,11 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         self.main = None;
         self.value_error = None;
         self.value_regs = vec![None; ir.num_value_regs + ir.max_call_regs];
-        self.value_regs_top = ir.num_value_regs;
+        // The watermark outside a run belongs to no body, so it sits at 0: a
+        // nested call frame starts at the BOTTOM until a track claims its own
+        // slots. Parking it at `ir.num_value_regs` described a frame nobody was
+        // executing.
+        self.value_regs_top = 0;
         self.cell_stack.clear();
         self.frag_cells = Vec::with_capacity(max_frag_cells(ir));
         self.frag_cells_base = 0;
@@ -1058,6 +1062,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // because `PagePool::release` was called where the value died.
     }
 
+    /// Release the FRAME a run walked, `0..num_value_regs`.
+    ///
+    /// The count is the executed track's own width (see
+    /// [`exec_entry`](crate::backend::interp::exec_entry)), not a property of
+    /// the module: the frame belongs to the body, and a run releases exactly
+    /// what it claimed.
     pub(crate) fn clear_value_regs(&mut self, num_value_regs: usize) {
         debug_assert!(
             self.value_regs_top == num_value_regs,

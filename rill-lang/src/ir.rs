@@ -1576,7 +1576,20 @@ pub struct Ir {
     /// the `ProgramRunner` is the reader that turns "is `main` exported?" into
     /// "is this program runnable?".
     pub exports: Vec<String>,
-    /// Number of value registers required.
+    /// Value-register slots the LARGEST track of this module needs.
+    ///
+    /// Sizing information only, and it names no frame: a register belongs to
+    /// the body being executed (a declaration's track, or a fragment's call
+    /// frame), so which slots are occupied is a run-time fact that
+    /// [`exec_entry`](crate::backend::interp::exec_entry) reads from the track
+    /// it selected. The value is the MAXIMUM over `decls` because any of them
+    /// may be the one a runner picks, and the store must hold the largest.
+    ///
+    /// It used to be `lw.next_value_reg` after the lowering loop — the counter
+    /// as left by whichever declaration was lowered LAST. With one declaration
+    /// per program that was accidentally the maximum; with several it sized the
+    /// store for the wrong body, so `main` declared after a five-slot `sum`
+    /// received five slots of its own and wrote the rest into the call scratch.
     pub num_value_regs: usize,
     /// Named function values referenced by [`ValueInstr::ValueCallFunc`].
     pub value_funcs: Vec<ValueFunc>,

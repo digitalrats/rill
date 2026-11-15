@@ -13637,6 +13637,36 @@ fn lower_module(
             lw.next_value_reg = 0;
             lw.value_regs_out.clear();
             lw.value_out_tys.clear();
+            // The ANCHOR maps are register state, so they are per-track too.
+            //
+            // A shared cell and a memoized closure are REGISTERS IN THIS TRACK'S
+            // SPACE — every track restarts at register 0 — so a cell created
+            // while lowering another declaration names a register that does not
+            // exist here. Keeping them made an exported self-recursive function
+            // silently lose its cell: `main`'s track found `sum`'s closure
+            // already memoized and SKIPPED the `ValueBindCell`/`ValueWriteCell`
+            // that `sum`'s own track performs, then called a cell slot nothing
+            // had written. Measured: `module Test (sum, main) where sum xs = …`
+            // failed at run time with «thunk body produced no result», while the
+            // same function was fine unexported, because then it got no track of
+            // its own and `main` built the cell itself.
+            //
+            // This only became reachable once the module's surface was read from
+            // its header: before, `Ir::exports` was always `["main"]`, so no
+            // second declaration ever got a track.
+            lw.anchor_cells.clear();
+            lw.anchor_closures.clear();
+            lw.anchor_types.clear();
+            lw.anchor_compiling.clear();
+            // The SHARED-CELL map is register state too: a cell is a register in
+            // THIS track's space, so an anchor created while lowering another
+            // declaration names a register that does not exist here. Keeping it
+            // made an exported self-recursive function (`sum xs = … sum ys`)
+            // resolve its own recursion through the PREVIOUS track's cell and
+            // fail at run time with «thunk body produced no result» — measured:
+            // the same function is fine when it is not exported, because then it
+            // gets no track of its own.
+
             // The declaration's OWN inferred type is the body's expectation
             // (Haskell 2010 §4.4.1.2: the body must inhabit the declared
             // result). Lowering used to pass NONE here, so an inlined instance
@@ -13958,6 +13988,16 @@ fn lower_module(
         .filter(|d| exports.iter().any(|e| e == &d.name))
         .map(|d| d.name.clone())
         .collect();
+    // The LARGEST track, not the last one lowered. Any declaration may be the
+    // one a runner executes, and the register store must hold the widest of
+    // them; `lw.next_value_reg` is the counter as some other declaration's body
+    // happened to leave it.
+    let widest_track = decl_irs
+        .iter()
+        .filter_map(|d| d.track.as_ref())
+        .map(|t| t.num_value_regs)
+        .max()
+        .unwrap_or(0);
     Ok(Ir {
         // The table the decls' `Symbol`s were made in, carried out of the
         // compilation so a reader after `TypedProgram` dies can still spell
@@ -13968,7 +14008,7 @@ fn lower_module(
         state: StateLayout { _reserved: () },
         builtins: lw.builtins,
         params: lw.params,
-        num_value_regs: lw.next_value_reg,
+        num_value_regs: widest_track,
         value_funcs: lw.value_funcs,
         fragments: lw.fragments,
         array_hole_frag: lw.array_hole_frag,

@@ -165,7 +165,6 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // or desync its feedback state.
     let mut drops = std::mem::take(&mut world.drops_scratch);
     let drops_mark = drops.len();
-    world.value_regs_top = ir.num_value_regs;
     let track = match track {
         Some(t) => t,
         None => {
@@ -179,6 +178,25 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
             })
         }
     };
+    // THE FRAME IS THE TRACK, not the module.
+    //
+    // A value register belongs to the body being executed: this track's slots
+    // occupy `0..track.num_value_regs`, and a nested call reserves its own frame
+    // ABOVE this watermark (`run_call` reads `value_regs_top`). The base is 0
+    // because the track is walked at offset 0, so the watermark must start at
+    // the width of THIS track — not at `ir.num_value_regs`, which is a
+    // sizing bound over every track and may name a completely different
+    // declaration's width.
+    //
+    // Measured before this: a module whose `main` (43 slots) was declared after
+    // a five-slot `sum` was run with a watermark of 5, so `main` wrote slots
+    // 5..43 into the call scratch that the first nested call then handed out,
+    // and the run failed with «value-track resource exhausted».
+    //
+    // `max` against the store's own size is not needed: `seat` sizes the store
+    // to the WIDEST track plus the call scratch, so this track's frame always
+    // fits.
+    world.value_regs_top = track.num_value_regs;
     let entry_block = track.value_entry;
     run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
     let value_res = match world.value_error.take() {
@@ -219,8 +237,10 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     };
 
     // Release this run's per-run value registers now that the terminal has
-    // been read (it was copied above).
-    world.clear_value_regs(ir.num_value_regs);
+    // been read (it was copied above). The count is the FRAME that was actually
+    // walked — the track's width — so the release matches the claim the walk
+    // made on the store.
+    world.clear_value_regs(track.num_value_regs);
     // Instances whose last handle died here are unreachable now: collect them so
     // a world does not accumulate an algorithm per call site per run.
     world.reap_builtins();

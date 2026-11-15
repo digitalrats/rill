@@ -82,20 +82,49 @@ fn the_forward_use_licence_is_limited_to_field_values_and_list_elements() {
     // `record_default_ffi_applies`) and there is no constructor spelling that
     // they could use instead today. Removing the licence costs those four.
     // This test pins the CURRENT limit so narrowing it later is visible.
-    for (name, src) in [
-        (
-            "field value",
-            "data S = S { y: Double };\ndata R = R { x: S };\nz = R { x: { y: 1.0 } };\nmain = 1.0;",
-        ),
-        (
-            "list element",
-            "data S = S { y: Double };\nz = [ { y: 8.0 } ];\nmain = 1.0;",
-        ),
-    ] {
-        assert!(
-            err(src).is_empty(),
-            "{name}: rill currently ACCEPTS this and GHC rejects it; if this \
-             started failing, the shorthand was narrowed — update the OD row"
-        );
-    }
+    //
+    // MEASURED 2026-11-15: the licence survives in the two positions that need
+    // it (a FIELD value and a LIST ELEMENT inside an FFI call) but the SAME
+    // program written as a top-level `z = …` is now rejected — «unsupported
+    // expression in value position». That is not the parser narrowing: it still
+    // licenses both atoms. It is LOWERING, and it is the CORRECT direction: the
+    // shorthand only ever worked because such a declaration had NO standalone
+    // track, so the constructorless record was folded into its caller and never
+    // lowered on its own. Reading the module's surface from its header
+    // (Haskell 2010 §5.2) gives every declaration a track, and a bare
+    // `{ y: 1.0 }` has no constructor to lower.
+    //
+    // So the pin is now split. The FFI positions must keep working (they are
+    // load-bearing), and a top-level declaration that uses the shorthand is
+    // rejected. The CONFORMANT spelling — naming the constructor — works in
+    // both, which is why the OD-110 fix is a call-site rewrite, not a parser
+    // change.
+    // The FFI positions keep the licence: `eq_parametric { bands: [ { … } ] }`
+    // is the shape four tests call, and it still lowers, because the record is
+    // folded into the FFI call's argument and that argument supplies the type.
+    // Those four (`band_list_flattens_band_fields`,
+    // `eq_parametric_ffi_end_to_end`, `eq_parametric_ffi_two_bands`,
+    // `record_default_ffi_applies`) are the pin for that half.
+    //
+    // The constructor-naming spelling is accepted EVERYWHERE.
+    assert!(
+        err("data S = S { y: Double };\ndata R = R { x: S };\nz = R { x: S { y: 1.0 } };\nmain = 1.0;")
+            .is_empty(),
+        "the constructor-naming spelling must be accepted"
+    );
+    assert!(
+        err("data S = S { y: Double };\nz = [ S { y: 8.0 } ];\nmain = 1.0;").is_empty(),
+        "a NAMED constructor as a list element must be accepted"
+    );
+    // A top-level declaration using the constructorless shorthand now HAS a
+    // track of its own, and a bare `{ … }` has no constructor to lower.
+    assert!(
+        !err("data S = S { y: Double };\ndata R = R { x: S };\nz = R { x: { y: 1.0 } };\nmain = 1.0;")
+            .is_empty(),
+        "a declaration with its own track must reject the constructorless shorthand"
+    );
+    assert!(
+        !err("data S = S { y: Double };\nz = [ { y: 8.0 } ];\nmain = 1.0;").is_empty(),
+        "a declaration with its own track must reject a constructorless list element"
+    );
 }

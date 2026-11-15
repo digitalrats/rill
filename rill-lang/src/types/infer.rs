@@ -325,19 +325,6 @@ pub(crate) struct Ctx {
     /// λ-parameter types of every declaration, keyed by its BODY's span. See
     /// [`TypedProgram::decl_param_tys`] for why the key is a place.
     decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
-    /// The program's ENTRY name (Haskell 2010 §5.1 gives it `IO t`).
-    ///
-    /// A Ctx field, not a hardcoded `"main"`, because `main` is an ordinary
-    /// identifier everywhere else: [`compile_eval`] compiles an expression
-    /// under the internal marker `__rill_eval` and documents that a `main`
-    /// binding in its `decls` is an ordinary value. Keying the contract on the
-    /// NAME would give that value an `IO t` type it never asked for.
-    ///
-    /// [`compile_eval`]: crate::compile_eval
-    ///
-    /// `None` when the program has no entry (a library module, or
-    /// [`compile_eval`]'s marker, which IS a name and is therefore always set).
-    entry: Option<String>,
     /// Whether inference is in a definition group's FINAL pass.
     ///
     /// [`infer_decl_group_inner`] types every body twice — first with placeholder
@@ -506,26 +493,6 @@ impl Ctx {
         schemes: &[(String, Scheme, Option<Expr>)],
         next: TypeVarId,
     ) -> Ctx {
-        Self::for_module_with_entry(env, module, mode, schemes, next, None)
-    }
-
-    /// [`Self::for_module`] for a program whose ENTRY is known.
-    ///
-    /// The entry carries a type CONTRACT — Haskell 2010 §5.1 gives `main ::
-    /// IO t` — and applying it at the DECLARATION (not after compilation) is
-    /// what lets the value's own type be solved: `main = return 1.0` has an
-    /// ambiguous class variable without it, and an inlined instance body loses
-    /// the result type its projections need (measured: `main = do { …; … }`
-    /// reached lowering with `Var(1)` in callee position because no expectation
-    /// flowed in).
-    pub(crate) fn for_module_with_entry(
-        env: TypeEnv,
-        module: ModuleId,
-        mode: Mode,
-        schemes: &[(String, Scheme, Option<Expr>)],
-        next: TypeVarId,
-        entry: Option<String>,
-    ) -> Ctx {
         let mut ctx = Ctx {
             next: std::cell::Cell::new(next),
             subst: Subst::default(),
@@ -549,7 +516,6 @@ impl Ctx {
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
-            entry,
             final_pass: false,
             deferred_defaults: Vec::new(),
             scopes: Vec::new(),
@@ -4119,7 +4085,7 @@ pub fn infer_program_with(program: &Module, mode: Mode) -> Result<TypedProgram, 
     if !program.mode_explicit {
         program.mode = mode;
     }
-    infer_program_with_entry(&program, program.mode)
+    infer_program(&program, program.mode)
 }
 
 /// Names of definitions that take part in a static call cycle, direct or
@@ -4278,28 +4244,25 @@ fn program_has_surface_sugar(program: &Module) -> bool {
 /// declaration list with the user's. Typing it first is an ORDER requirement (a
 /// user `data Pair` must not shadow the builtin record the Prelude bodies use),
 /// not a separate-namespace one.
-pub fn infer_program_with_entry(
-    program: &Module,
-    mode: Mode,
-) -> Result<TypedProgram, CompileError> {
-    // The executable path: a PROGRAM, whose entry Haskell 2010 §5.1 pins to
-    // `main`. A VALUE SURFACE passes `None` (see the `_named` form).
-    infer_program_with_entry_named(program, mode, Some("main"))
+/// The name a source file's module has, given its header: Haskell 2010 §5.1
+/// spells a headerless file as `module Main where`, so `None` IS `Main`.
+///
+/// It is a free function because two independent questions read it — the
+/// `main :: IO t` contract (§5.1) and the surface's §5.2 default — and they must
+/// agree on which module they are talking about.
+fn module_name_of(program: &Module) -> String {
+    program.module.clone().unwrap_or_else(|| "Main".to_string())
 }
 
-/// [`infer_program_with_entry`] with the ENTRY the compilation is for.
+/// Whether a module NAME is `Main`, which is where §5.1's entry contract lives.
 ///
-/// `Some(name)` is a program (the `main :: IO t` contract applies when the
-/// module is `Main`); `None` is a value surface, which names its own entry and
-/// is not a `Main` module. The entry is a property of the COMPILATION, so it is
-/// a parameter — it used to be inferred from the declaration list (a binding
-/// called `__rill_eval` switched the contract off), which made an internal
-/// marker a semantic switch reachable from user source.
-pub fn infer_program_with_entry_named(
-    program: &Module,
-    mode: Mode,
-    entry: Option<&str>,
-) -> Result<TypedProgram, CompileError> {
+/// A qualified header (`module Foo.Main`) is a DIFFERENT module, so the
+/// comparison is whole-name, not a suffix test.
+fn is_main_module_name(name: &str) -> bool {
+    name == "Main"
+}
+
+pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, CompileError> {
     // Inference requires the CORE AST: `do` is a surface form the desugaring
     // pass eliminates. A caller that hands over a raw parse would otherwise have
     // to know that ordering rule, so the invariant is enforced HERE instead:
@@ -4307,7 +4270,7 @@ pub fn infer_program_with_entry_named(
     if program_has_surface_sugar(program) {
         let mut lowered = program.clone();
         crate::desugar::desugar_program(&mut lowered)?;
-        return infer_program_with_entry_named(&lowered, mode, entry);
+        return infer_program(&lowered, mode);
     }
     // Build the type environment in two phases so declaration ORDER does not
     // matter. Phase 1 registers the pure name-mapping declarations (synonyms,
@@ -4433,7 +4396,7 @@ pub fn infer_program_with_entry_named(
     // every program as `Main` made `module Test where …` indistinguishable from
     // the real `Main`, so two such modules could not be told apart — and a
     // qualified name is the entity identity.
-    let module_name = program.module.clone().unwrap_or_else(|| "Main".to_string());
+    let module_name = module_name_of(&program);
     // THE PROGRAM MODULE IMPORTS THE PRELUDE, implicitly — exactly as GHC gives
     // every module `import Prelude` without writing it (Haskell 2010 §5.6.1).
     // `lazy-prelude` under Complete, `prelude` under Strict; either one imports
@@ -4594,19 +4557,8 @@ pub fn infer_program_with_entry_named(
     // so). The marker's presence is the difference, and it needs no extra
     // parameter — the entry a caller treats as the program IS visible in the
     // declaration list.
-    let has_eval_marker = user_decls.iter().any(|d| d.name() == "entry");
-    let is_main_module = !has_eval_marker
-        && program
-            .module
-            .as_deref()
-            .map(|m| m == "Main")
-            .unwrap_or(true);
-    let entry_name: Option<String> = entry
-        .filter(|_| is_main_module)
-        .map(|s| s.to_string())
-        .filter(|n| user_decls.iter().any(|d| d.name() == n));
-    let mut ctx =
-        Ctx::for_module_with_entry(env, main_module, mode, &prelude_schemes, 0, entry_name);
+    let is_main_module = is_main_module_name(&module_name);
+    let mut ctx = Ctx::for_module(env, main_module, mode, &prelude_schemes, 0);
     // §4.5.1: run the module's declaration groups in DEPENDENCY order, then
     // close the module — discharge the constraints unification left, default the
     // rest (§4.5.5 Rule 2, at module completion), and re-resolve the schemes over
@@ -5076,12 +5028,35 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // type error at its own arrow rather than at the definition's.
     // THE ENTRY CONTRACT (Haskell 2010 §5.1): `main :: IO t`.
     //
+    // It is a property of the MODULE named `Main`, not of the identifier `main`
+    // and not of the compilation. GHC 9.10.3 measures both directions:
+    //
+    //     module Test where main = 0.0   →  main :: Double           (accepted)
+    //     module Main where main = 0.0   →  No instance for 'Fractional (IO t0)'
+    //     (no header)                    →  compiled as `Main`
+    //
+    // So the test is the MODULE ID — `decl` belongs to `ctx.module`, and the
+    // registry says what that module is called — exactly as the class-instance
+    // and kind rules ask "which module declared this?".
+    //
+    // There is no entry NAME here, and deliberately so: `compile_eval` is not a
+    // program at all (a value surface exports a probe, not an action), so
+    // threading a name through compilation to switch this off would make an
+    // internal marker a semantic control reachable from user source. The module
+    // identity needs no such switch — `compile_eval` compiles `module Eval`,
+    // which is simply not `Main`.
+    //
     // Applied at the DECLARATION, so the value's own type is solved WITH this
     // expectation rather than checked after the fact. A signature the user wrote
     // still wins (they may declare `main :: IO ()` explicitly); this only fills
     // the case where they did not.
-    let entry_expectation: Option<ValueTy> = match (&ctx.entry, sig_tys.is_none()) {
-        (Some(entry), true) if decl.name() == entry && params.is_empty() => {
+    let is_main_module = ctx
+        .env
+        .module_names
+        .get(&ctx.module)
+        .is_some_and(|m| m == "Main");
+    let entry_expectation: Option<ValueTy> = match sig_tys.is_none() {
+        true if is_main_module && decl.name() == "main" && params.is_empty() => {
             let payload = ctx.fresh_vty();
             Some(ValueTy::Con(ctx.env.intern("IO"), vec![payload]))
         }
@@ -6408,7 +6383,7 @@ fn default_residuals(
         // `f :: Int; f = let a = 1 in a + 1` must NOT default `a` inside the
         // group: the position fixes it. Deferring is safe because the enclosing
         // group runs its own `default_residuals`, and the program's final pass
-        // (`infer_program_with_entry`) spends whatever is left.
+        // (`infer_program`) spends whatever is left.
         //
         // `deferred_position` is the expectation the ENCLOSING expression is
         // being typed against; it is empty at the top level, where nothing can
@@ -13302,7 +13277,6 @@ mod tests {
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
-            entry: None,
             final_pass: false,
             deferred_defaults: Vec::new(),
             scopes: Vec::new(),
