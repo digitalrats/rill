@@ -1342,12 +1342,24 @@ impl<'a> Lowerer<'a> {
         //
         // `None` is a legal and DIFFERENT shape: a niladic call (a CAF, or a
         // body that was already fully applied when it was suspended) binds no
-        // parameter, and gets its own instruction rather than an absent one.
+        // parameter. It gets its own instruction in EACH evaluation model — the
+        // eager `ValueCallNullary` and the lazy `ValueCallLazyNullary`. Until
+        // the lazy one existed, a niladic call in complete mode was emitted as
+        // the eager instruction with an empty argument list, so it ran instead of
+        // suspending.
         let Some(arg) = arg else {
-            self.emit_value(ValueInstr::ValueCallNullary {
-                dst,
-                closure_slot: callee_reg,
-            });
+            let instr = if self.policy.lazy_calls {
+                ValueInstr::ValueCallLazyNullary {
+                    dst,
+                    closure_slot: callee_reg,
+                }
+            } else {
+                ValueInstr::ValueCallNullary {
+                    dst,
+                    closure_slot: callee_reg,
+                }
+            };
+            self.emit_value(instr);
             return;
         };
         if self.policy.lazy_calls {

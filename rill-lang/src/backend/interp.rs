@@ -2800,6 +2800,106 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 },
             );
         }
+        ValueInstr::ValueCallLazyNullary { dst, closure_slot } => {
+            // The niladic counterpart of `ValueCallLazy`: suspend a thunk over
+            // the callable's fragment with NO argument bound. Everything else is
+            // the same — the env record is the closure context alone, and
+            // `run_call` splits nothing.
+            let Some(cr) = world
+                .value_regs
+                .get(*closure_slot + base)
+                .copied()
+                .flatten()
+            else {
+                world.value_regs[*dst + base] = None;
+                return;
+            };
+            // Only an EAGER function closure is suspended; an effect closure is
+            // strict and a thunk callee is forced first (same rule as
+            // `ValueCallLazy`).
+            if !matches!(
+                world.arena.get(cr),
+                Some(Value::Callable { cell: None, .. })
+            ) {
+                // Not a suspensible eager closure: run it now. An EFFECT closure
+                // is strict and takes no argument here (`None`), and a thunk
+                // callee is forced first — the same rule `ValueCallLazy` applies
+                // to its one-argument shape.
+                let head = force(ir, world, cr, drops);
+                world.value_regs[*dst + base] = match world.arena.get(head) {
+                    Some(Value::BuiltinCallable { op, env }) => {
+                        exec_effect(ir, world, *op, *env, None, drops)
+                    }
+                    _ => match ir.fragments.get(match world.arena.get(head) {
+                        Some(Value::Callable { fragment, .. }) => *fragment as usize,
+                        _ => {
+                            world.value_regs[*dst + base] = None;
+                            return;
+                        }
+                    }) {
+                        Some(frag) => {
+                            let (env, frag) = match world.arena.get(head) {
+                                Some(Value::Callable { env, .. }) => (*env, frag.clone()),
+                                _ => {
+                                    world.value_regs[*dst + base] = None;
+                                    return;
+                                }
+                            };
+                            run_call(ir, world, &frag, env, None, Some(*dst + base), drops)
+                        }
+                        None => None,
+                    },
+                };
+                return;
+            }
+            let (env_ref, fid) = match world.arena.get(cr) {
+                Some(Value::Callable {
+                    fragment,
+                    env,
+                    cell: None,
+                    ..
+                }) => (*env, *fragment),
+                _ => {
+                    world.value_regs[*dst + base] = None;
+                    return;
+                }
+            };
+            let cell = match world.arena.alloc(Value::ThunkCell(ThunkState::Unforced)) {
+                Ok(c) => c,
+                Err(_) => {
+                    world.value_regs[*dst + base] = None;
+                    return;
+                }
+            };
+            let fields: Vec<ArenaRef> = match world.arena.get(env_ref) {
+                Some(Value::Record(fs)) => {
+                    let fs = fs.clone();
+                    for f in &fs {
+                        let _ = world.arena.copy(*f);
+                    }
+                    fs
+                }
+                _ => Vec::new(),
+            };
+            let env_owned = match alloc_owned(ir, world, Value::Record(fields)) {
+                Some(e) => e,
+                None => {
+                    world.arena.drop_ref(cell);
+                    world.value_regs[*dst + base] = None;
+                    return;
+                }
+            };
+            world.value_regs[*dst + base] = alloc_owned(
+                ir,
+                world,
+                Value::Callable {
+                    fragment: fid,
+                    env: env_owned,
+                    arg: None,
+                    cell: Some(cell),
+                },
+            );
+        }
         ValueInstr::ValueMakeClosure { dst, env, fragment } => {
             // A callable is a leaf holding the env record ref, the fragment id,
             // and no memo cell (eager). The env register is read by value; the

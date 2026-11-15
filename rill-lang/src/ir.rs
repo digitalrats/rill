@@ -1015,14 +1015,32 @@ pub enum ValueInstr {
     /// body that was already fully applied when it was suspended.
     ///
     /// A separate instruction rather than an absent field, because "no
-    /// argument" is a different shape, not a degenerate one — the same
-    /// distinction [`ArgsSource::None`](crate::backend::interp) draws on the
-    /// lazy side. Folding it into [`ValueCallFunc`](Self::ValueCallFunc) as an
-    /// `Option` would reintroduce a value that a caller can forget to handle.
+    /// argument" is a different shape, not a degenerate one. Folding it into
+    /// [`ValueCallFunc`](Self::ValueCallFunc) as an `Option` would reintroduce a
+    /// value that a caller can forget to handle.
+    ///
+    /// EAGER, like [`ValueCallFunc`](Self::ValueCallFunc); the lazy counterpart
+    /// is [`ValueCallLazyNullary`](Self::ValueCallLazyNullary). The two modes
+    /// differ ONLY in their evaluation model, and both must cover the niladic
+    /// shape — a lazy-mode call that fell through to the eager instruction would
+    /// run an effect that was supposed to suspend.
     ValueCallNullary {
         /// Destination value register.
         dst: usize,
         /// Value register holding the zero-argument [`Value::Callable`].
+        closure_slot: usize,
+    },
+    /// Lazily apply a zero-argument callable (complete mode): builds a thunk over
+    /// the callable's fragment with NO argument bound.
+    ///
+    /// The niladic counterpart of [`ValueCallLazy`](Self::ValueCallLazy), and the
+    /// reason both exist: before it, a lazy-mode niladic call was emitted as the
+    /// EAGER [`ValueCallFunc`](Self::ValueCallFunc) with an empty argument list,
+    /// so it ran instead of suspending.
+    ValueCallLazyNullary {
+        /// Destination value register (the thunk).
+        dst: usize,
+        /// Value register holding the [`Value::Callable`] to apply.
         closure_slot: usize,
     },
     /// Lazily apply a first-class function value (complete mode): builds a lazy
