@@ -3031,12 +3031,71 @@ struct InlineCall<'a> {
 /// A container type's ARGUMENT list, as the text that distinguishes one
 /// inlining of an instance from another.
 ///
-/// `Tuple2 Int Int` → `[Int, Int]`; a type with no arguments yields `[]`. Only
-/// the arguments matter: the head name is already in the key.
-fn type_key_spelling(t: &ValueTy) -> String {
+/// `Tuple2 Int Int` → `_ _`; a type with no arguments yields the empty string.
+/// Only the SHAPE matters: the head name is already in the key.
+///
+/// Variables are spelled WITHOUT their identity on purpose. A `Var` id is fresh
+/// per inference step, so including it made every recursion level of a
+/// polymorphic instance look like a DIFFERENT inlining: measured on
+/// `instance (IX a, IX b) => IX (Tuple2 a b) where ix p = ix (1, 2)`, the
+/// guard saw `Tuple2 [Var(8), Var(9)]`, then `[Var(13), Var(14)]`, then
+/// `[Var(18), Var(19)]` … and never matched, so the body inlined forever and
+/// the process died with a stack overflow. The instance's identity is its
+/// CONCRETE arguments; a variable argument is the same "unknown" at every level,
+/// which is exactly what the guard needs to see to stop.
+fn type_key_spelling(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> String {
     match t {
-        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => format!("{args:?}"),
+        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => {
+            let mut out = String::new();
+            for a in args {
+                out.push('(');
+                out.push_str(&type_shape(env, a, 0));
+                out.push(')');
+            }
+            out
+        }
         _ => String::new(),
+    }
+}
+
+/// A type's SHAPE: constructors by name, every variable id ERASED.
+///
+/// An id is fresh per inference step, so it cannot appear in an identity that
+/// must stay stable across recursion levels. `depth` bounds the walk: a value
+/// type nest deeper than this is treated as an opaque "unknown", which only
+/// makes the identity COARSER (safe for a recursion guard).
+fn type_shape(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> String {
+    if depth > 8 {
+        return "…".to_string();
+    }
+    match t {
+        ValueTy::Con(n, args) => {
+            let mut out = n.as_str(env);
+            for a in args {
+                out.push(' ');
+                out.push('(');
+                out.push_str(&type_shape(env, a, depth + 1));
+                out.push(')');
+            }
+            out
+        }
+        ValueTy::Var(_) | ValueTy::TyConVar(_) => "_".to_string(),
+        ValueTy::TyConApp(n, args) => {
+            let mut out = format!("{n}");
+            for a in args {
+                out.push(' ');
+                out.push('(');
+                out.push_str(&type_shape(env, a, depth + 1));
+                out.push(')');
+            }
+            out
+        }
+        ValueTy::Int => "Int".to_string(),
+        ValueTy::Double => "Double".to_string(),
+        ValueTy::String => "String".to_string(),
+        ValueTy::Unit => "()".to_string(),
+        ValueTy::Dict(_) => "Dict".to_string(),
+        other => format!("{other:?}").chars().take(24).collect(),
     }
 }
 
@@ -3075,9 +3134,41 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // \`Tuple2\`` while GHC answers `"((1,2),(3,4))"`. The guard still catches a
     // genuinely cyclic instance, because that one re-enters at the SAME
     // arguments.
+    // The container is RESOLVED through the current substitution before it is
+    // spelled: a call site's type is often still a variable chain here
+    // (`index ((0, 2)) 1` arrives as `Tuple2 Var Var` and only becomes
+    // `Tuple2 Int Int` once the literals' `Num` constraints are solved). Without
+    // resolving, every call site of a recursive instance spells the same
+    // `Tuple2 (_)(_)`, the guard matches the instance's OWN inner call, and a
+    // legal program is refused as "recursive" — measured: `index ((0, 2)) 1`
+    // reported `recursive typeclass method \`index\` for type \`Tuple2\``.
+    // The instance's identity, sharpest source first:
+    //
+    // 1. `cv_subst` carries the type the class variable was SOLVED to at this
+    //    site. That is the instance's own type even when the container is still
+    //    a variable chain (`index ((0, 2)) 1` arrives with `Tuple2 Var Var`, but
+    //    `cv_subst` says `Tuple2 Int Int` once the literals are Num-solved).
+    // 2. the resolved container,
+    // 3. the raw container.
+    //
+    // Reading only the container made every call site of the recursive instance
+    // spell `Tuple2 (_)(_)`, including the instance's OWN inner call, so a legal
+    // program was refused as "recursive" — measured on `index ((0, 2)) 1`.
+    let identity = {
+        let from_cv = match &cv_subst {
+            ClassVarSubst::Ty(t) => Some(ctx.subst.resolve_value(t)),
+            _ => None,
+        };
+        let resolved_container = container.map(|c| ctx.subst.resolve_value(c));
+        from_cv
+            .as_ref()
+            .or(resolved_container.as_ref())
+            .map(|c| type_key_spelling(&ctx.env, c))
+            .unwrap_or_default()
+    };
     let key = (
         class_name.to_string(),
-        format!("{} {:?}", ty_name, container.map(type_key_spelling)),
+        format!("{} {identity}", ty_name),
         method.to_string(),
     );
     if ctx.method_lifting.contains(&key) {
@@ -3827,9 +3918,20 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
         // time.
         let mut method_names: Vec<&String> = info.methods.keys().collect();
         method_names.sort();
+        // The INSTANCE's identity, not its head name, is what distinguishes two
+        // inlinings of one instance. `Ix (Tuple2 a b)` at `Tuple2 Int Int` and at
+        // `Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)` are different inlinings;
+        // keyed by the head alone the second was refused as "recursive" —
+        // measured: the polymorphic pair instance reported
+        // ``recursive typeclass method `inRange` for type `Tuple2` ``.
+        let instance_id = match &cv_subst {
+            ClassVarSubst::Ty(t) => format!("{ty_name} {}", type_key_spelling(&ctx.env, t)),
+            ClassVarSubst::Ctor(head, args) => format!("{head} {args:?}"),
+            _ => ty_name.clone(),
+        };
         for mname in method_names {
             let (params, body) = &info.methods[mname];
-            let key = (class.clone(), ty_name.clone(), mname.clone());
+            let key = (class.clone(), instance_id.clone(), mname.clone());
             if ctx.method_lifting.contains(&key) {
                 return Err(CompileError::Type {
                     msg: format!("recursive typeclass method `{mname}` for type `{ty_name}`"),

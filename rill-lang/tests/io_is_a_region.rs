@@ -149,7 +149,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
         seen.len()
     }
 
-    fn live_after(src: &str) -> (usize, usize, usize) {
+    fn live_after_with_dicts(src: &str) -> (usize, usize, usize, usize) {
         let mut runner: ProgramRunner<f32, 256> = ProgramRunner::from_source(
             src,
             rill_lang::WorldConfig {
@@ -162,12 +162,12 @@ fn only_the_returned_result_crosses_the_region_boundary() {
         let world = runner.world();
         let (_, open) = world.region_counters();
         let subtree = result_subtree(world);
-        (world.arena().live(), open, subtree)
+        (world.arena().live(), open, subtree, world.dicts_len())
     }
 
     // The world's own occupancy, measured on a payload that owns one slot.
-    let (baseline, baseline_open, baseline_subtree) =
-        live_after(r#"main = do { write (Just "a") stdout; return () };"#);
+    let (baseline, baseline_open, baseline_subtree, baseline_dicts) =
+        live_after_with_dicts(r#"main = do { write (Just "a") stdout; return () };"#);
     assert_eq!(baseline_open, 0, "the baseline run closes its region");
     assert_eq!(baseline_subtree, 1, "the unit payload is one slot");
     let world_slots = baseline - baseline_subtree;
@@ -178,7 +178,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
         r#"main = do { write (Just "a") stdout; return [1.0,2.0,3.0] };"#,
         r#"main = do { write (Just "a") stdout; return (concat_map (\x -> cons x (list)) [1.0,2.0]) };"#,
     ] {
-        let (live, open, subtree) = live_after(src);
+        let (live, open, subtree, dicts) = live_after_with_dicts(src);
         assert_eq!(open, 0, "`{src}`: the run must close its region");
         // HALF 1: the returned result crossed the boundary, with its whole
         // subtree — it is what the region RETURNS.
@@ -188,12 +188,23 @@ fn only_the_returned_result_crosses_the_region_boundary() {
              got {subtree} reachable slot(s)"
         );
         // HALF 2: nothing BEYOND the result and the world survived.
+        //
+        // The expected world occupancy is adjusted for the dictionaries THIS
+        // program needs: a program that mentions `Ix` gets one more dictionary
+        // than the baseline, and a dictionary is a world slot built at seat
+        // (not inside the region). Counting only the baseline's dictionaries
+        // made a legally larger table look like a leak — measured when `Ix`'s
+        // `inRange` became compilable and `listArray` grew from 3 dictionaries
+        // to 4.
+        let expected = world_slots + subtree + (dicts - baseline_dicts);
         assert_eq!(
             live,
-            world_slots + subtree,
+            expected,
             "`{src}`: {live} slots are live but only {world_slots} (world) + \
-             {subtree} (returned result) are accounted for — something \
-             allocated inside the region came out that was never returned"
+             {subtree} (returned result) + {} (this program's extra \
+             dictionaries) are accounted for — something allocated inside the \
+             region came out that was never returned",
+            dicts - baseline_dicts
         );
     }
 }

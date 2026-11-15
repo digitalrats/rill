@@ -4358,7 +4358,13 @@ impl<'a> Lowerer<'a> {
                                         });
                                 }
                             };
-                            let key = (class_name.clone(), ty_name.clone(), name.to_string());
+                            let key = self.method_lifting_key(
+                                &class_name,
+                                name,
+                                &ty_name,
+                                None,
+                                &cv_subst,
+                            );
                             if self.method_lifting.contains(&key) {
                                 return Err(CompileError::Type {
                                     msg: format!(
@@ -4691,7 +4697,13 @@ impl<'a> Lowerer<'a> {
                                         });
                                 }
                             };
-                            let key = (class_name.clone(), ty_name.clone(), name.to_string());
+                            let key = self.method_lifting_key(
+                                &class_name,
+                                name,
+                                &ty_name,
+                                Some(&arg_vty),
+                                &cv_subst,
+                            );
                             if self.method_lifting.contains(&key) {
                                 return Err(CompileError::Type {
                                     msg: format!(
@@ -5003,7 +5015,15 @@ impl<'a> Lowerer<'a> {
                         // calls `compose`. Genuine recursion (a body that calls
                         // its own method name) is still caught: the key is held
                         // while the body lowers.
-                        let key = (class_name.clone(), ctor.as_str(&self.env), name.to_string());
+                        // The CONTAINER's own type is the identity here: the
+                        // inlining is at `ctor`, and two call sites at different
+                        // containers of the same class are different inlinings
+                        // (same reason as `method_lifting_key`).
+                        let key = (
+                            class_name.clone(),
+                            crate::dicts::type_id(self.env, &ValueTy::Con(ctor, Vec::new())),
+                            name.to_string(),
+                        );
                         if self.method_lifting.contains(&key) {
                             return Err(CompileError::Type {
                                 msg: format!(
@@ -7978,7 +7998,7 @@ impl<'a> Lowerer<'a> {
                                 });
                             }
                         };
-                    let key = (class_name, ty_name.clone(), name.to_string());
+                    let key = self.method_lifting_key(&class_name, name, &ty_name, None, &cv_subst);
                     if self.method_lifting.contains(&key) {
                         return Err(CompileError::Type {
                             msg: format!(
@@ -8191,6 +8211,7 @@ impl<'a> Lowerer<'a> {
             ty_name.to_string(),
             name.to_string(),
         );
+        let _ = cand_ty;
         if self.method_lifting.contains(&key) {
             return Err(CompileError::Type {
                 msg: format!("recursive typeclass method `{name}` for type `{ty_name}`"),
@@ -8278,6 +8299,66 @@ impl<'a> Lowerer<'a> {
             .instance_of(class_name, ty_name, self.module)
             .map(|i| i.primitive)
             .unwrap_or(false)
+    }
+
+    /// The `method_lifting` guard's key: `(class, instance identity, method)`.
+    ///
+    /// The identity is the instance's TYPE ARGUMENTS, not its head name. An
+    /// instance body is pasted in at every call site, so
+    /// `Ix (Tuple2 a b)` at `Tuple2 Int Int` and at
+    /// `Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)` are DIFFERENT inlinings of
+    /// one instance; keyed by the head alone they collided and the second was
+    /// refused as "recursive". Measured: the polymorphic
+    /// `instance (Ix a, Ix b) => Ix (Tuple2 a b)` reported
+    /// ``recursive typeclass method `inRange` for type `Tuple2` `` while GHC
+    /// answers the same program.
+    ///
+    /// A GENUINELY cyclic instance still re-enters at the SAME arguments, so the
+    /// guard keeps its purpose. This mirrors
+    /// [`inline_instance_body`](crate::types::infer::) in inference — the key
+    /// has to mean the same thing in both passes or one of them refuses what the
+    /// other accepted (OD-133).
+    fn method_lifting_key(
+        &self,
+        class_name: &str,
+        method: &str,
+        ty_name: &str,
+        selector: Option<&ValueTy>,
+        cv_subst: &crate::types::infer::ClassVarSubst,
+    ) -> (String, String, String) {
+        // The SELECTOR argument's static type is the sharpest identity a call
+        // site has: `inRange ((0,2)) 1` selects the instance at `Tuple2 Int Int`,
+        // and its static type says so even when the recorded substitution is
+        // only a head. Falling back to the head keeps a site that knows nothing
+        // more keyed as before.
+        // The DICTIONARY's own identity comes first, because the dictionary is
+        // what actually gets inlined. `dict_for` already resolves the sharpest
+        // key the site has (`Tuple2 Int Int`, not the head `Tuple2`), and the
+        // descriptor it lands on spells the instance.
+        //
+        // Neither the selector's static type nor the recorded substitution can
+        // serve here. Measured on the recursive `Ix (Tuple2 a b)` instance: the
+        // body's call `inRange ((lo1,hi1)) i1` reported BOTH as
+        // `Tuple2 Double Double` (the selector is a literal `0`, defaulted to
+        // `Double`), while the dictionary in scope is `Ix (Tuple2 Int Int)`.
+        // Keyed by either of them the two coordinate calls collided and the
+        // second was refused as "recursive".
+        if let Some(desc) = self
+            .dict_for(class_name, ty_name, cv_subst)
+            .and_then(|d| self.pending_dicts.get(d))
+        {
+            return (class_name.to_string(), desc.id.clone(), method.to_string());
+        }
+        let identity = match selector {
+            Some(t) if is_concrete_ty(t) => crate::dicts::type_id(self.env, t),
+            _ => match cv_subst {
+                crate::types::infer::ClassVarSubst::Ty(t) if is_concrete_ty(t) => {
+                    crate::dicts::type_id(self.env, t)
+                }
+                _ => ty_name.to_string(),
+            },
+        };
+        (class_name.to_string(), identity, method.to_string())
     }
 
     /// The dictionary a dispatch site means, by the SHARPEST identity available.
@@ -8479,6 +8560,23 @@ impl<'a> Lowerer<'a> {
     /// once at seat with no enclosing scope. The caller records that as a
     /// [`DictGap`](crate::ir::DictGap) instead of emitting a slot that would
     /// read an absent cell.
+    /// Whether `name` is a global the code at seat can resolve: a top-level
+    /// value declaration, a builtin, a constructor, or a class method.
+    ///
+    /// This is the question a DICTIONARY SLOT asks, and it is narrower than
+    /// [`Self::free_vars`]'s: a slot has no creation site, so "must be
+    /// snapshotted here" and "cannot be resolved" are different failures.
+    fn bound_or_global(&self, name: &str) -> bool {
+        self.has_decl(name)
+            || self.resolves_at_lowering(name)
+            || self.env.value_decl(name, self.module).is_some()
+            || !matches!(
+                self.env
+                    .resolve(name, crate::types::ty::NameSpace::Value, self.module),
+                crate::types::ty::Resolution::Unknown
+            )
+    }
+
     fn compile_dict_method(
         &mut self,
         plan: &crate::dicts::DictPlan,
@@ -8561,12 +8659,62 @@ impl<'a> Lowerer<'a> {
             })
             .collect();
         let bound: HashSet<String> = names.iter().cloned().collect();
-        let free = self.free_vars(&body, &bound);
-        if !free.is_empty() {
+        // A name the body mentions is a CAPTURE only if it is not reachable from
+        // this module at all. A top-level definition — `double_it`, or the
+        // Prelude's own `(&&)` — is a global reference, not a lexical one, and a
+        // fragment may name it exactly as GHC's `$cs_aMr = \x -> double_it x`
+        // names `double_it`.
+        //
+        // There is nothing to capture in the first place: Haskell 2010 §4 puts
+        // `class` and `instance` in `topdecls` ONLY ("The declarations in the
+        // syntactic category topdecls are only allowed at the top level of a
+        // Haskell module"), so an instance body has no enclosing scope whose
+        // variables it could close over. Measured on GHC 9.10.3: a `class`
+        // inside `where` is a parse error. rill agrees — measured the same day,
+        // `let typeclass …` and `let instance …` are both parse errors.
+        //
+        // Treating a top-level name as a capture is what lost the derived
+        // `Ix (Tuple2 a b)` dictionary: its `inRange` body mentions the Prelude's
+        // own `(&&)`, and the gap said "captures &&".
+        // A slot body has no enclosing scope to capture from — Haskell 2010 §4
+        // puts `class`/`instance` in `topdecls` only, so an instance body cannot
+        // close over anything (measured: both GHC 9.10.3 and rill reject a
+        // `class`/`instance` inside `let`/`where`). The only names a body may
+        // mention are therefore its own parameters, its instance context's
+        // methods, and TOP-LEVEL declarations — all resolvable at seat.
+        //
+        // `free_vars` answers a different question: what must be SNAPSHOTTED at
+        // a creation site. It reports a top-level name as free in Strict mode
+        // (`allow_cycles`), because there it is inlined rather than referenced.
+        // In a slot there is no inlining opportunity, so the right reading is
+        // "names this body cannot resolve". Measured: the Prelude's
+        // `Ix Integer` `inRange` was dropped as `captures &&`.
+        let unresolved: Vec<String> = self
+            .free_vars(&body, &bound)
+            .into_iter()
+            .filter(|n| {
+                !self.bound_or_global(n)
+                    && matches!(
+                        self.env
+                            .resolve(n, crate::types::ty::NameSpace::Value, self.module),
+                        crate::types::ty::Resolution::Unknown
+                    )
+            })
+            .collect();
+        if std::env::var("RILL_UR2").is_ok() {
+            eprintln!(
+                "UR2 {}/{} {method} free={:?} unresolved={:?}",
+                plan.class,
+                plan.ty_key,
+                self.free_vars(&body, &bound),
+                unresolved
+            );
+        }
+        if !unresolved.is_empty() {
             return Err(format!(
-                "method `{method}`'s body captures {} — a dictionary is built at seat \
-                 with no enclosing scope to snapshot the capture",
-                free.join(", ")
+                "method `{method}`'s body names {} — a dictionary is built at seat \
+                 with no enclosing scope to snapshot a binding",
+                unresolved.join(", ")
             ));
         }
         let saved_pending = self.pending_param_tys.take();
@@ -8574,7 +8722,7 @@ impl<'a> Lowerer<'a> {
         let frag = self.lower_fragment(
             &params,
             &body,
-            &free,
+            &unresolved,
             &[],
             &param_tys,
             result_ty.as_ref(),
