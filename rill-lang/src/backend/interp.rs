@@ -96,10 +96,40 @@ pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
 ///
 /// The run length is [`BUF`]: the whole-buffer operations fill a full block, so
 /// `block_len` must equal the length the block was written with.
+/// The `decls` half of a test `Ir` that describes ONE entry's instructions.
+///
+/// Production keeps instructions on the declaration that owns them; a
+/// hand-written test states the same fact through this helper instead of
+/// re-deriving the ownership rule at every literal.
+#[allow(dead_code)]
+fn entry_decl(
+    name: &str,
+    value_blocks: Vec<ValueBlock>,
+    num_value_regs: usize,
+    result_reg: usize,
+) -> (Vec<crate::ir::DeclIr>, Vec<String>) {
+    (
+        vec![crate::ir::DeclIr {
+            name: name.to_string(),
+            ty: crate::types::ty::ValueTy::Unit,
+            track: Some(crate::ir::DeclTrack {
+                value_blocks,
+                value_entry: 0,
+                finished_in: 0,
+                num_value_regs,
+                result_reg,
+            }),
+        }],
+        vec![name.to_string()],
+    )
+}
+
 pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
+    entry: &str,
 ) -> Result<(), ProcessError> {
+    let track = ir.runnable(entry).map(|(_, t)| t);
     world.block_len = BUF;
 
     // Release the previous run's captured `world.main` BEFORE this run
@@ -136,8 +166,21 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     let mut drops = std::mem::take(&mut world.drops_scratch);
     let drops_mark = drops.len();
     world.value_regs_top = ir.num_value_regs;
-    let entry = ir.value_entry;
-    run_blocks(ir, world, &ir.value_blocks, entry, 0, &mut drops);
+    let track = match track {
+        Some(t) => t,
+        None => {
+            return Err(match ir.decl(entry) {
+                Some(_) => ProcessError::Unsupported(
+                    "the entry declaration has no standalone lowering".to_string(),
+                ),
+                None => ProcessError::Unsupported(format!(
+                    "`{entry}` is not a declaration of this module"
+                )),
+            })
+        }
+    };
+    let entry_block = track.value_entry;
+    run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
     let value_res = match world.value_error.take() {
         Some(err) => Err(err),
         None => Ok(()),
@@ -150,7 +193,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // it survives the register clear below. The previous terminal was already
     // released at the start of this run (see above), so nothing leaks across
     // runs.
-    let result: Option<ArenaRef> = match world.value_regs.get(ir.result_reg).copied().flatten() {
+    let result: Option<ArenaRef> = match world.value_regs.get(track.result_reg).copied().flatten() {
         Some(sr) => copy_owned(ir, world, sr),
         None => None,
     };
@@ -202,7 +245,15 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
 ) -> Result<(), ProcessError> {
     let mut drops = std::mem::take(&mut world.drops_scratch);
     let mark = drops.len();
-    run_blocks(ir, world, &ir.value_blocks, ir.value_entry, 0, &mut drops);
+    let t = ir.runnable("main").map(|(_, t)| t);
+    run_blocks(
+        ir,
+        world,
+        t.map(|t| t.value_blocks.as_slice()).unwrap_or(&[]),
+        t.map(|t| t.value_entry).unwrap_or(0),
+        0,
+        &mut drops,
+    );
     for r in drops.drain(mark..) {
         world.arena.drop_ref(r);
     }
@@ -321,7 +372,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), ProcessError> {
     // Run the entry once: `main`'s value (the IO action) lands in `world.main`.
-    exec_entry(ir, world)?;
+    exec_entry(ir, world, "main")?;
 
     let mut drops = std::mem::take(&mut world.drops_scratch);
     let mark = drops.len();
@@ -8406,14 +8457,9 @@ mod closure_dispatch_tests {
         // env reg 0 holds a Void cell (dummy env); MakeClosure binds it; the
         // fragment computes const int 7; CallFunc copies the result to the
         // output register.
-        let ir = Ir {
-            names: Default::default(),
-            decls: Vec::new(),
-            exports: Vec::new(),
-            state: Default::default(),
-            builtins: Vec::new(),
-            params: Vec::new(),
-            value_blocks: vec![ValueBlock {
+        let __decls = crate::backend::interp::entry_decl(
+            "main",
+            vec![ValueBlock {
                 instrs: vec![
                     ValueInstr::ValueBindCell { dst: 0 },
                     ValueInstr::ValueMakeClosure {
@@ -8428,9 +8474,18 @@ mod closure_dispatch_tests {
                 ],
                 term: ValueTerm::Halt,
             }],
-            value_entry: 0,
+            3,
+            2,
+        )
+        .0;
+        let ir = Ir {
+            names: Default::default(),
+            state: Default::default(),
+            builtins: Vec::new(),
+            params: Vec::new(),
+            decls: __decls,
+            exports: vec!["main".to_string()],
             num_value_regs: 3,
-            result_reg: 2,
             value_funcs: Vec::new(),
             max_call_regs: 2,
             value_state: ValueLayout {
@@ -8455,7 +8510,7 @@ mod closure_dispatch_tests {
         };
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).unwrap();
-        exec_entry(&ir, &mut world).unwrap();
+        exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().unwrap();
         assert_eq!(world.arena().get(v).unwrap(), &crate::arena::Value::Int(7));
     }
@@ -8471,29 +8526,32 @@ mod closure_dispatch_tests {
         // table, the slot index, the callable construction, and the call.
         let ir = Ir {
             names: Default::default(),
-            decls: Vec::new(),
-            exports: Vec::new(),
             state: Default::default(),
             builtins: Vec::new(),
             params: Vec::new(),
-            value_blocks: vec![ValueBlock {
-                instrs: vec![
-                    ValueInstr::ValueLoadDict { dst: 0, dict: 0 },
-                    ValueInstr::ValueLoadDictSlot {
-                        dst: 1,
-                        dict: 0,
-                        slot: 0,
-                    },
-                    ValueInstr::ValueCallNullary {
-                        dst: 2,
-                        closure_slot: 1,
-                    },
-                ],
-                term: ValueTerm::Halt,
-            }],
-            value_entry: 0,
+            decls: crate::backend::interp::entry_decl(
+                "main",
+                vec![ValueBlock {
+                    instrs: vec![
+                        ValueInstr::ValueLoadDict { dst: 0, dict: 0 },
+                        ValueInstr::ValueLoadDictSlot {
+                            dst: 1,
+                            dict: 0,
+                            slot: 0,
+                        },
+                        ValueInstr::ValueCallNullary {
+                            dst: 2,
+                            closure_slot: 1,
+                        },
+                    ],
+                    term: ValueTerm::Halt,
+                }],
+                3,
+                2,
+            )
+            .0,
+            exports: vec!["main".to_string()],
             num_value_regs: 3,
-            result_reg: 2,
             value_funcs: Vec::new(),
             max_call_regs: 2,
             value_state: ValueLayout {
@@ -8526,7 +8584,7 @@ mod closure_dispatch_tests {
         };
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).unwrap();
-        exec_entry(&ir, &mut world).unwrap();
+        exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().unwrap();
         assert_eq!(world.arena().get(v).unwrap(), &crate::arena::Value::Int(7));
     }
@@ -8540,34 +8598,37 @@ mod closure_dispatch_tests {
         // register 3 is that argument (9).
         let ir = Ir {
             names: Default::default(),
-            decls: Vec::new(),
-            exports: Vec::new(),
             state: Default::default(),
             builtins: Vec::new(),
             params: Vec::new(),
-            value_blocks: vec![ValueBlock {
-                instrs: vec![
-                    // Dummy `Void` cell as the thunk's capture environment (the
-                    // same shape `emit_env_snapshot` uses when nothing is
-                    // captured).
-                    ValueInstr::ValueBindCell { dst: 0 },
-                    ValueInstr::ValueLazy {
-                        dst: 1,
-                        env: 0,
-                        fragment: 0,
-                    },
-                    ValueInstr::ValueConstInt { dst: 3, value: 9 },
-                    ValueInstr::ValueCallLazy {
-                        dst: 2,
-                        closure_slot: 1,
-                        arg: 3,
-                    },
-                ],
-                term: ValueTerm::Halt,
-            }],
-            value_entry: 0,
+            decls: crate::backend::interp::entry_decl(
+                "main",
+                vec![ValueBlock {
+                    instrs: vec![
+                        // Dummy `Void` cell as the thunk's capture environment (the
+                        // same shape `emit_env_snapshot` uses when nothing is
+                        // captured).
+                        ValueInstr::ValueBindCell { dst: 0 },
+                        ValueInstr::ValueLazy {
+                            dst: 1,
+                            env: 0,
+                            fragment: 0,
+                        },
+                        ValueInstr::ValueConstInt { dst: 3, value: 9 },
+                        ValueInstr::ValueCallLazy {
+                            dst: 2,
+                            closure_slot: 1,
+                            arg: 3,
+                        },
+                    ],
+                    term: ValueTerm::Halt,
+                }],
+                4,
+                2,
+            )
+            .0,
+            exports: vec!["main".to_string()],
             num_value_regs: 4,
-            result_reg: 2,
             value_funcs: Vec::new(),
             max_call_regs: 2,
             value_state: ValueLayout {
@@ -8612,7 +8673,7 @@ mod closure_dispatch_tests {
         };
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).unwrap();
-        exec_entry(&ir, &mut world).unwrap();
+        exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().expect("the lazy call must produce a value");
         assert_eq!(world.arena().get(v).unwrap(), &crate::arena::Value::Int(9));
     }
@@ -8629,17 +8690,25 @@ mod value_track_tests {
         value_entry: usize,
         num_value_regs: usize,
     ) -> (Ir, WorldState<f32, 256>) {
+        let decls = vec![crate::ir::DeclIr {
+            name: "main".to_string(),
+            ty: crate::types::ty::ValueTy::Unit,
+            track: Some(crate::ir::DeclTrack {
+                value_blocks,
+                value_entry,
+                finished_in: 0,
+                num_value_regs,
+                result_reg: 0,
+            }),
+        }];
         let ir = Ir {
             names: Default::default(),
-            decls: Vec::new(),
-            exports: Vec::new(),
+            decls,
+            exports: vec!["main".to_string()],
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
-            value_blocks,
-            value_entry,
             num_value_regs,
-            result_reg: 0,
             value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,
@@ -8753,7 +8822,7 @@ mod value_track_tests {
             0,
             2,
         );
-        exec_entry(&ir, &mut world).unwrap();
+        exec_entry(&ir, &mut world, "main").unwrap();
         assert_eq!(world.value_regs[0], None);
         assert_eq!(world.value_regs[1], None);
         assert_eq!(
@@ -8761,7 +8830,7 @@ mod value_track_tests {
             1,
             "only the captured result survives the run"
         );
-        exec_entry(&ir, &mut world).unwrap();
+        exec_entry(&ir, &mut world, "main").unwrap();
         assert_eq!(world.arena.live(), 1, "second run leaks nothing");
     }
 
@@ -9408,17 +9477,16 @@ mod lazy_track_tests {
         result_reg: usize,
         fragments: Vec<Arc<FragmentIr>>,
     ) -> (Ir, WorldState<f32, 256>) {
+        let (decls, exports) =
+            crate::backend::interp::entry_decl("main", value_blocks, num_value_regs, result_reg);
         let ir = Ir {
             names: Default::default(),
-            decls: Vec::new(),
-            exports: Vec::new(),
+            decls,
+            exports,
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
-            value_blocks,
-            value_entry: 0,
             num_value_regs,
-            result_reg,
             value_funcs: Vec::new(),
             fragments,
             array_hole_frag: None,
@@ -9667,7 +9735,7 @@ mod lazy_track_tests {
         );
         let env = empty_env(&ir, &mut world);
         world.value_regs[0] = Some(env);
-        exec_entry(&ir, &mut world).unwrap();
+        exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().expect("the run must capture a result");
         assert_eq!(
             world.arena().get(v).unwrap(),
@@ -9810,15 +9878,12 @@ mod dictionary_walker_tests {
     fn world() -> (Ir, WorldState<f32, 256>) {
         let ir = Ir {
             names: Default::default(),
-            decls: Vec::new(),
-            exports: Vec::new(),
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
-            value_blocks: Vec::new(),
-            value_entry: 0,
+            decls: crate::backend::interp::entry_decl("main", Vec::new(), 0, 0).0,
+            exports: vec!["main".to_string()],
             num_value_regs: 0,
-            result_reg: 0,
             value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,

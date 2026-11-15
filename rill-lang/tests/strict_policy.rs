@@ -15,7 +15,9 @@ use rill_lang::mode::Mode;
 
 /// Every instruction of every fragment plus the entry blocks.
 fn all_instrs(ir: &rill_lang::ir::Ir) -> Vec<String> {
-    ir.value_blocks
+    ir.entry_track()
+        .expect("entry track")
+        .value_blocks
         .iter()
         .chain(ir.fragments.iter().flat_map(|f| f.value_blocks.iter()))
         .flat_map(|b| b.instrs.iter())

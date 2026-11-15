@@ -53,7 +53,9 @@ fn atan2_in_value_position_lowers_to_buffer_bin() {
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
     assert!(
-        ir.value_blocks
+        ir.entry_track()
+            .expect("entry track")
+            .value_blocks
             .iter()
             .chain(ir.fragments.iter().flat_map(|f| &f.value_blocks))
             .flat_map(|b| &b.instrs)

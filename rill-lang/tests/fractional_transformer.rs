@@ -115,6 +115,8 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
         rill_lang::compile_eval::<f32, 256>("", "(1.5 :: Double)", rill_lang::mode::Mode::Strict)
             .expect("must compile");
     let names: Vec<String> = ir
+        .entry_track()
+        .expect("entry track")
         .value_blocks
         .iter()
         .flat_map(|b| b.instrs.iter())
@@ -149,6 +151,8 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
     )
     .expect("must compile");
     let names: Vec<String> = ir
+        .entry_track()
+        .expect("entry track")
         .value_blocks
         .iter()
         .flat_map(|b| b.instrs.iter())
@@ -177,6 +181,8 @@ fn an_integer_literal_has_the_same_two_piece_shape() {
     let ir = rill_lang::compile_eval::<f32, 256>("", "(42 :: Int)", rill_lang::mode::Mode::Strict)
         .expect("must compile");
     let names: Vec<String> = ir
+        .entry_track()
+        .expect("entry track")
         .value_blocks
         .iter()
         .flat_map(|b| b.instrs.iter())

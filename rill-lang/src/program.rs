@@ -806,7 +806,14 @@ fn clamp_param_value(def: &ParamDef, value: ParamValue) -> ParamValue {
 /// the main track and every fragment's instructions is a strict bound.
 fn max_drops(ir: &Ir) -> usize {
     let instrs = |b: &ValueBlock| b.instrs.len();
-    ir.value_blocks.iter().map(instrs).sum::<usize>()
+    // Every declaration's own track, not a flat entry track: a module may
+    // export several, and each contributes instructions to drop.
+    ir.decls
+        .iter()
+        .filter_map(|d| d.track.as_ref())
+        .flat_map(|t| t.value_blocks.iter())
+        .map(instrs)
+        .sum::<usize>()
         + ir.fragments
             .iter()
             .map(|f| f.value_blocks.iter().map(instrs).sum::<usize>())
@@ -1325,10 +1332,7 @@ mod program_value_tests {
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
-            value_blocks: Vec::new(),
-            value_entry: 0,
             num_value_regs: 0,
-            result_reg: 0,
             value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,
@@ -1366,10 +1370,7 @@ mod program_value_tests {
                 min: f64::NEG_INFINITY,
                 max: f64::INFINITY,
             }],
-            value_blocks: Vec::new(),
-            value_entry: 0,
             num_value_regs: 0,
-            result_reg: 0,
             value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,
@@ -1424,10 +1425,7 @@ mod program_value_tests {
                 min: 0.0,
                 max: 2.0,
             }],
-            value_blocks: Vec::new(),
-            value_entry: 0,
             num_value_regs: 0,
-            result_reg: 0,
             value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,
@@ -1478,10 +1476,7 @@ mod program_value_tests {
                 min: 0.0,
                 max: 2.0,
             }],
-            value_blocks: Vec::new(),
-            value_entry: 0,
             num_value_regs: 0,
-            result_reg: 0,
             value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,
@@ -1526,10 +1521,7 @@ mod program_value_tests {
             state: StateLayout::default(),
             builtins: Vec::new(),
             params: Vec::new(),
-            value_blocks: Vec::new(),
-            value_entry: 0,
             num_value_regs: 0,
-            result_reg: 0,
             value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,

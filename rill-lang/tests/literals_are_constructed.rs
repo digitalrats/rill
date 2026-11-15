@@ -177,7 +177,9 @@ fn ir_instrs(src: &str) -> Vec<String> {
     let src = format!("module Test where\n{src}");
     let ir = rill_lang::compile(&src, rill_lang::mode::Mode::Complete)
         .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
-    ir.value_blocks
+    ir.entry_track()
+        .expect("entry track")
+        .value_blocks
         .iter()
         .flat_map(|b| b.instrs.iter())
         .map(|i| format!("{i:?}"))

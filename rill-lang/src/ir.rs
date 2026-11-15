@@ -1576,25 +1576,8 @@ pub struct Ir {
     /// the `ProgramRunner` is the reader that turns "is `main` exported?" into
     /// "is this program runnable?".
     pub exports: Vec<String>,
-    /// Top-level value-track blocks: the program's single execution surface,
-    /// executed once per run by
-    /// [`exec_entry`](crate::backend::interp::exec_entry) directly (an ordinary
-    /// top-level binding run at base 0 — no fragment wrapper, no `run_call`
-    /// frame). Kept here for `max_drops`/`max_frag_cells`
-    /// accounting, inspection, and the run itself.
-    pub value_blocks: Vec<ValueBlock>,
-    /// Entry block of the top-level value track.
-    pub value_entry: usize,
     /// Number of value registers required.
     pub num_value_regs: usize,
-    /// The register where the entry body's value landed: the program's single
-    /// result. Set at lower time (`lw.value_regs_out[0]`) and captured by
-    /// [`exec_entry`](crate::backend::interp::exec_entry) — which forces it to
-    /// WHNF and copies it into [`WorldState::result`](crate::program::WorldState::result).
-    /// Every program's result is one register: a buffer result is a
-    /// `Value::Buffer(idx)` arena value, an ordinary value like any other. There
-    /// is no output-channel count to reconcile.
-    pub result_reg: usize,
     /// Named function values referenced by [`ValueInstr::ValueCallFunc`].
     pub value_funcs: Vec<ValueFunc>,
     /// Compiled function bodies, indexed by [`ValueInstr::ValueMakeClosure`]'s
@@ -1660,6 +1643,21 @@ impl Ir {
     pub fn runnable(&self, name: &str) -> Option<(&DeclIr, &DeclTrack)> {
         let d = self.decl(name)?;
         d.track.as_ref().map(|t| (d, t))
+    }
+
+    /// The track a RUNNER drives when it is handed this module without naming
+    /// a declaration: the FIRST export that has one.
+    ///
+    /// A module may export several declarations and each owns an independent
+    /// track, so "the entry" is a per-caller question — [`Self::runnable`] is
+    /// the exact form. This accessor exists for the callers that hold a module
+    /// and want its primary track (tests inspecting instructions, the value
+    /// surface whose module has exactly one export); it is a SELECTION over
+    /// `decls`, not a separate stored field.
+    pub fn entry_track(&self) -> Option<&DeclTrack> {
+        self.exports
+            .iter()
+            .find_map(|name| self.runnable(name).map(|(_, t)| t))
     }
 
     /// Whether `name` appears in [`Self::exports`].

@@ -13968,10 +13968,7 @@ fn lower_module(
         state: StateLayout { _reserved: () },
         builtins: lw.builtins,
         params: lw.params,
-        value_blocks: std::mem::take(&mut lw.value_blocks),
-        value_entry: lw.value_entry,
         num_value_regs: lw.next_value_reg,
-        result_reg,
         value_funcs: lw.value_funcs,
         fragments: lw.fragments,
         array_hole_frag: lw.array_hole_frag,
@@ -14133,7 +14130,11 @@ mod tests {
     /// fragment, so the instruction under test may live outside `value_blocks`.
     fn has_instr(ir: &Ir, pred: impl Fn(&ValueInstr) -> bool) -> bool {
         let in_blocks = |blocks: &[ValueBlock]| blocks.iter().any(|b| b.instrs.iter().any(&pred));
-        in_blocks(&ir.value_blocks) || ir.fragments.iter().any(|f| in_blocks(&f.value_blocks))
+        let entry_blocks = ir
+            .entry_track()
+            .map(|t| t.value_blocks.as_slice())
+            .unwrap_or(&[]);
+        in_blocks(entry_blocks) || ir.fragments.iter().any(|f| in_blocks(&f.value_blocks))
     }
 
     #[test]
@@ -14332,6 +14333,8 @@ entry = smooth (sine 440.0 1.0 0.0) 10.0 44100.0;",
 entry = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;",
         );
         let scans = ir
+            .entry_track()
+            .expect("entry track")
             .value_blocks
             .iter()
             .flat_map(|b| b.instrs.iter())
@@ -14725,7 +14728,9 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         // block, no branch term at all.
         let ir = ir_of("module Test where\nentry = if false then 1.0 else 2.0;");
         assert!(
-            !ir.value_blocks
+            !ir.entry_track()
+                .expect("entry track")
+                .value_blocks
                 .iter()
                 .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
             "a literal-Bool if must not lower to a branch"
@@ -14953,7 +14958,9 @@ mod gap_od64_double_is_a_constructor {
     }
 
     fn instrs(ir: &crate::ir::Ir) -> Vec<String> {
-        ir.value_blocks
+        ir.entry_track()
+            .expect("entry track")
+            .value_blocks
             .iter()
             .flat_map(|b| b.instrs.iter())
             .map(|i| format!("{i:?}"))

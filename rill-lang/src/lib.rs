@@ -173,7 +173,10 @@ pub fn test_eval<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), CompileError> {
     world.seat(ir)?;
-    crate::backend::interp::exec_entry(ir, world)
+    // The value surface's entry: the single declaration `compile_eval` appended.
+    // `Ir::exports` names it, so the caller never has to.
+    let entry = ir.exports.first().cloned().unwrap_or_default();
+    crate::backend::interp::exec_entry(ir, world, &entry)
         .map_err(|e| CompileError::Unsupported(format!("eval run failed: {e}")))
 }
 
@@ -322,7 +325,9 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         // call lives in one of the program's fragments rather than the main
         // value block.
         assert!(
-            ir.value_blocks
+            ir.entry_track()
+                .map(|t| t.value_blocks.as_slice())
+                .unwrap_or(&[])
                 .iter()
                 .chain(ir.fragments.iter().flat_map(|f| &f.value_blocks))
                 .flat_map(|b| &b.instrs)
