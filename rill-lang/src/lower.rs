@@ -827,7 +827,7 @@ struct Lowerer<'a> {
     /// call-site concrete container's LEADING args. The instance body's own
     /// record construction resolves against the same concrete type via the
     /// expected-type threading.
-    head_arg_bindings: HashMap<String, ValueTy>,
+    head_arg_bindings: Vec<HashMap<String, ValueTy>>,
     /// Compiled function bodies (lambda literals), indexed by
     /// [`ValueInstr::ValueMakeClosure`]'s `fragment` field.
     fragments: Vec<std::sync::Arc<FragmentIr>>,
@@ -6390,7 +6390,9 @@ impl<'a> Lowerer<'a> {
         }
         for (k, hv) in head_args.iter().enumerate() {
             if let Some(ca) = concrete_args.get(k) {
-                self.head_arg_bindings.insert(hv.clone(), ca.clone());
+                self.head_arg_bindings
+                    .last_mut()
+                    .map(|f| f.insert(hv.clone(), ca.clone()));
             } else {
                 return Err(CompileError::Type {
                     msg: format!(
@@ -6401,14 +6403,16 @@ impl<'a> Lowerer<'a> {
             }
         }
         for (cclass, cv) in &constraints {
-            let bound =
-                self.head_arg_bindings
-                    .get(cv)
-                    .cloned()
-                    .ok_or_else(|| CompileError::Type {
-                        msg: format!("constraint `{cclass} {cv}` has an unbound type variable"),
-                        span,
-                    })?;
+            let bound = self
+                .head_arg_bindings
+                .iter()
+                .rev()
+                .find_map(|f| f.get(cv))
+                .cloned()
+                .ok_or_else(|| CompileError::Type {
+                    msg: format!("constraint `{cclass} {cv}` has an unbound type variable"),
+                    span,
+                })?;
             let tname = self.env.type_name_of_vty(&bound);
             if let Some(tname) = tname {
                 if self
@@ -13532,7 +13536,7 @@ fn lower_module(
         method_lifting: HashSet::new(),
         constrained_lifting: HashSet::new(),
         inlining_def: None,
-        head_arg_bindings: HashMap::new(),
+        head_arg_bindings: vec![HashMap::new()],
         fragments: Vec::new(),
         fragment_captures: Vec::new(),
         fn_param_tys: tp.fn_param_tys.clone(),
@@ -14106,7 +14110,7 @@ mod tests {
             method_lifting: HashSet::new(),
             constrained_lifting: HashSet::new(),
             inlining_def: None,
-            head_arg_bindings: HashMap::new(),
+            head_arg_bindings: vec![HashMap::new()],
             fragments: Vec::new(),
             fragment_captures: Vec::new(),
             fn_param_tys: HashMap::new(),

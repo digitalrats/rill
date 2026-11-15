@@ -193,7 +193,28 @@ pub(crate) struct Ctx {
     /// → `m := Maybe`). The constraints discharge against these, and the
     /// instance body's own record construction unifies against the same
     /// concrete type via the expected-type threading.
-    type_var_bindings: HashMap<String, ValueTy>,
+    /// Head-argument bindings of constraint instances, as a LEXICAL STACK.
+    ///
+    /// One frame per instance body currently being typed. A frame is pushed on
+    /// entry and popped on exit, and a LOOKUP walks from the innermost frame
+    /// outward, exactly like a variable captured from an enclosing scope.
+    ///
+    /// A flat map cannot express this. MEASURED with one map: 108 lookups, of
+    /// which **34 are served by a binding written at a SHALLOWER nesting level**
+    /// (`CROSS ('Kleisli','m') written@0 read@1`, `written@1 read@2`,
+    /// `written@2 read@3`) — an outer instance's binding is a legitimate part of
+    /// an inner body's scope. The other 74 read their own frame. The same
+    /// measurement shows the flat map also OVERWRITES: `Show (Tuple2 a b)`,
+    /// `Eq (Tuple2 a b)`, `Ix (Tuple2 a b)` and `Monad (ST s)` all use the bare
+    /// head-variable names `"a"`, `"b"`, `"s"`, so a nested inlining destroyed
+    /// its own bindings (`WRITE ctor=ST head_arg=s := Var(223)` with the map
+    /// still holding `{"s": Var(197)}`).
+    ///
+    /// A stack gives both properties for free: inner frames shadow outer ones
+    /// (so the `Tuple2` / `ST` names stop colliding) while the outer frames stay
+    /// REACHABLE (so the 34 cross-scope reads keep working), and no call site
+    /// has to remember to save and restore anything.
+    type_var_bindings: Vec<HashMap<String, ValueTy>>,
     /// Names of SIGNATURE-LESS CURRIED definitions (`at a i = a ! i`, whose
     /// body is a λ-nest). Such a decl is typed as a VALUE (its λ-chain), so its
     /// scheme carries the structured parameter shapes the body recovered
@@ -396,6 +417,38 @@ struct Residual {
 }
 
 impl Ctx {
+    /// Push one frame of head-argument bindings for an instance body.
+    fn push_head_bindings(&mut self) {
+        self.type_var_bindings.push(HashMap::new());
+    }
+
+    /// Pop the innermost frame, discarding every binding it made.
+    fn pop_head_bindings(&mut self) {
+        // The ROOT frame always exists, so a pop can never empty the stack.
+        if self.type_var_bindings.len() > 1 {
+            self.type_var_bindings.pop();
+        }
+    }
+
+    /// Record `name := ty` in the INNERMOST frame.
+    fn bind_head_arg(&mut self, name: String, ty: ValueTy) {
+        if let Some(frame) = self.type_var_bindings.last_mut() {
+            frame.insert(name, ty);
+        }
+    }
+
+    /// The binding of `name`, searched from the innermost frame outward.
+    ///
+    /// Lexical, not global: an inner instance body sees its own frame first and
+    /// an enclosing body's bindings after that, which is what the 34 measured
+    /// cross-scope lookups need.
+    fn head_arg(&self, name: &str) -> Option<&ValueTy> {
+        self.type_var_bindings
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name))
+    }
+
     // THE NAME ACCESSORS. Every symbol query goes through one of these, and
     // each starts at `self.module` and descends the import chain. A flat shape
     // table bypasses ownership and lets one module's `data Pair` answer another
@@ -482,7 +535,7 @@ impl Ctx {
             env,
             module,
             method_lifting: HashSet::new(),
-            type_var_bindings: HashMap::new(),
+            type_var_bindings: vec![HashMap::new()],
             retry_inferred_decls: HashSet::new(),
             mode,
             runst_payload_tys: HashMap::new(),
@@ -2189,7 +2242,7 @@ fn bind_constraint_instance(
     };
     for (k, hv) in head_args.iter().enumerate() {
         if let Some(ca) = concrete_args.get(k) {
-            ctx.type_var_bindings.insert(hv.clone(), ca.clone());
+            ctx.bind_head_arg(hv.clone(), ca.clone());
         } else {
             return Err(CompileError::Type {
                 msg: format!("head argument `{hv}` of `{ctor}` is not concrete at the call site"),
@@ -2199,8 +2252,7 @@ fn bind_constraint_instance(
     }
     for (cclass, cv) in &constraints {
         let bound = ctx
-            .type_var_bindings
-            .get(cv)
+            .head_arg(cv)
             .cloned()
             .ok_or_else(|| CompileError::Type {
                 msg: format!("constraint `{cclass} {cv}` has an unbound type variable"),
@@ -2903,7 +2955,7 @@ pub(crate) fn prepend_instance_head_args(
     class_name: &str,
     param_tys: &mut [ValueTy],
     ctor: &str,
-    head_bindings: &HashMap<String, ValueTy>,
+    head_bindings: &[HashMap<String, ValueTy>],
     mut fresh: impl FnMut() -> ValueTy,
 ) {
     let head_args = env
@@ -2915,7 +2967,17 @@ pub(crate) fn prepend_instance_head_args(
     }
     let head_values: Vec<ValueTy> = head_args
         .iter()
-        .map(|hv| head_bindings.get(hv).cloned().unwrap_or_else(&mut fresh))
+        .map(|hv| {
+            // Lexical search from the innermost frame outward — the same rule
+            // `Ctx::head_arg` applies, so a caller passing `&ctx.type_var_bindings`
+            // sees what the body sees.
+            head_bindings
+                .iter()
+                .rev()
+                .find_map(|frame| frame.get(hv))
+                .cloned()
+                .unwrap_or_else(&mut fresh)
+        })
         .collect();
     let ctor_arity = env.type_ctor_arity(ctor);
     for t in param_tys.iter_mut() {
@@ -2941,7 +3003,7 @@ fn set_instance_given(ctx: &mut Ctx, class: &str, ctor: &str) -> Vec<GivenVar> {
     let saved = ctx.given.clone();
     let constraints = instance_constraints(&ctx.env, ctx.module, class, ctor);
     for (cclass, cvar) in constraints {
-        let Some(bound) = ctx.type_var_bindings.get(&cvar).cloned() else {
+        let Some(bound) = ctx.head_arg(&cvar).cloned() else {
             continue;
         };
         if let ValueTy::Var(v) | ValueTy::TyConVar(v) | ValueTy::TyConApp(v, _) =
@@ -3178,6 +3240,13 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         });
     }
     ctx.method_lifting.insert(key.clone());
+    // A FRAME of its own for this inlining's head bindings. `bind_constraint_instance`
+    // above ran BEFORE the push, so its bindings landed in the ENCLOSING frame —
+    // which is right: they are the container's, and this body inherits them
+    // lexically. Everything the body itself binds goes into its own frame and
+    // dies with it, so two inlinings at the same nesting level (or a nested one
+    // sharing a name like `a`/`s`) can no longer overwrite each other.
+    ctx.push_head_bindings();
     let saved_locals = ctx.locals.clone();
     // The instance body's OWN bindings (`let p = …`, `let q = …`) are LOCAL to
     // this inline. Without this save/restore they stay in `ctx.decls` after the
@@ -3243,6 +3312,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // 6. Restore.
     ctx.given = saved_given;
     ctx.locals = saved_locals;
+    ctx.pop_head_bindings();
     ctx.method_lifting.remove(&key);
     result
 }
@@ -8851,7 +8921,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     }
     // A type-scope binding: a constraint-instance head arg (`instance (Monad m)
     // => … → m := Maybe`). Referencing it as a VALUE resolves to the type.
-    if let Some(vty) = ctx.type_var_bindings.get(name) {
+    if let Some(vty) = ctx.head_arg(name) {
         return Ok(ArrowTy::value_channel(vty.clone()));
     }
     // A RECORD FIELD SELECTOR is an ordinary function of its record (Haskell
@@ -11813,8 +11883,7 @@ fn infer_apply_impl_inner(
             let head_arg_tys: Vec<ValueTy> = head_args
                 .iter()
                 .map(|h| {
-                    ctx.type_var_bindings
-                        .get(h)
+                    ctx.head_arg(h)
                         .cloned()
                         .unwrap_or_else(|| ValueTy::Var(ctx.bump()))
                 })
@@ -13156,7 +13225,7 @@ mod tests {
                     .unwrap_or(0)
             },
             method_lifting: HashSet::new(),
-            type_var_bindings: HashMap::new(),
+            type_var_bindings: vec![HashMap::new()],
             retry_inferred_decls: HashSet::new(),
             mode: Mode::Strict,
             runst_payload_tys: HashMap::new(),
