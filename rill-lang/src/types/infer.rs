@@ -8501,10 +8501,29 @@ fn infer_ref_expected(
                         container: Some(&exp),
                         method: name,
                         class_var: &class_var,
-                        cv_subst: ClassVarSubst::Ty(ValueTy::Con(
-                            ctx.env.intern(&ty_name),
-                            Vec::new(),
-                        )),
+                        // The class variable stands for the instance HEAD
+                        // APPLIED to the arguments that head BINDS
+                        // (`instance Arrow (Kleisli m)` → `a := Kleisli m`), so
+                        // the body's `a b c` becomes `Kleisli m b c`. Spelling
+                        // the bare head dropped those arguments: `arr`'s body
+                        // (`Kleisli (\x -> return (f x))`) then learned nothing
+                        // about `m`, and `return` reported "the expected type is
+                        // not concrete". `exp` — the container that SELECTED this
+                        // instance — carries them (`Kleisli Var Var Var`).
+                        cv_subst: ClassVarSubst::Ty({
+                            let lead: Vec<ValueTy> = match &exp {
+                                ValueTy::Con(_, a) => {
+                                    let n = ctx
+                                        .env
+                                        .instance_of(&class_name, &ty_name, ctx.module)
+                                        .map(|i| i.head_args.len())
+                                        .unwrap_or(0);
+                                    a.iter().take(n).cloned().collect()
+                                }
+                                _ => Vec::new(),
+                            };
+                            ValueTy::Con(ctx.env.intern(&ty_name), lead)
+                        }),
                         sig,
                         body: &body,
                         params: &params,
@@ -11217,10 +11236,29 @@ fn infer_apply_impl_inner(
                         container: Some(&exp),
                         method: name,
                         class_var: &class_var,
-                        cv_subst: ClassVarSubst::Ty(ValueTy::Con(
-                            ctx.env.intern(&ty_name),
-                            Vec::new(),
-                        )),
+                        // The class variable stands for the instance HEAD
+                        // APPLIED to the arguments that head BINDS
+                        // (`instance Arrow (Kleisli m)` → `a := Kleisli m`), so
+                        // the body's `a b c` becomes `Kleisli m b c`. Spelling
+                        // the bare head dropped those arguments: `arr`'s body
+                        // (`Kleisli (\x -> return (f x))`) then learned nothing
+                        // about `m`, and `return` reported "the expected type is
+                        // not concrete". `exp` — the container that SELECTED this
+                        // instance — carries them (`Kleisli Var Var Var`).
+                        cv_subst: ClassVarSubst::Ty({
+                            let lead: Vec<ValueTy> = match &exp {
+                                ValueTy::Con(_, a) => {
+                                    let n = ctx
+                                        .env
+                                        .instance_of(&class_name, &ty_name, ctx.module)
+                                        .map(|i| i.head_args.len())
+                                        .unwrap_or(0);
+                                    a.iter().take(n).cloned().collect()
+                                }
+                                _ => Vec::new(),
+                            };
+                            ValueTy::Con(ctx.env.intern(&ty_name), lead)
+                        }),
                         sig,
                         body: &body,
                         params: &params,
