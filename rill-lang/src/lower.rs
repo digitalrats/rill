@@ -8395,10 +8395,12 @@ impl<'a> Lowerer<'a> {
     ) -> Option<usize> {
         if let crate::types::infer::ClassVarSubst::Ty(t) = cv_subst {
             let id = crate::dicts::type_id(self.env, t);
+
             if let Some(&dict) = self.dict_index.get(&(class_name.to_string(), id)) {
                 return Some(dict);
             }
         }
+
         self.dict_index
             .get(&(class_name.to_string(), ty_name.to_string()))
             .copied()
@@ -8835,43 +8837,6 @@ impl<'a> Lowerer<'a> {
                 });
                 continue;
             }
-            // THE INSTANCE CONTEXT in descriptor indices, resolved the same way
-            // as `supers`: by identity in the plan, which ordered the
-            // parameters first. A missing one means that pair was dropped as a
-            // gap, and this dictionary cannot be built either (its `Param` slots
-            // would name nothing).
-            let param_indexes: Vec<usize> = entry
-                .params
-                .iter()
-                .filter_map(|p| {
-                    plan.dicts
-                        .iter()
-                        .position(|q| (&q.class, &q.id) == (&p.0, &p.1))
-                        .and_then(|i| desc_index.get(&i).copied())
-                })
-                .collect();
-            if param_indexes.len() != entry.params.len() {
-                let missing = entry
-                    .params
-                    .iter()
-                    .find(|(pc, pk)| {
-                        plan.dicts
-                            .iter()
-                            .position(|q| (&q.class, &q.id) == (pc, pk))
-                            .and_then(|i| desc_index.get(&i))
-                            .is_none()
-                    })
-                    .map(|(pc, pk)| format!("`{pc} {pk}`"))
-                    .unwrap_or_else(|| "a context dictionary".to_string());
-                gaps.push(crate::ir::DictGap {
-                    class: entry.class.clone(),
-                    ty_key: Some(entry.ty_key.clone()),
-                    reason: format!(
-                        "the instance context requires {missing}, whose dictionary could                          not be built, so this dictionary's parameter field would dangle"
-                    ),
-                });
-                continue;
-            }
             let mut methods = Vec::with_capacity(entry.slots.len());
             let mut failure: Option<String> = None;
             for (slot, method) in entry.slots.iter().zip(&entry.method_names) {
@@ -8934,7 +8899,6 @@ impl<'a> Lowerer<'a> {
                 id: entry.id.clone(),
                 is_buffer: entry.is_buffer,
                 supers: super_indexes,
-                params: param_indexes,
                 methods,
                 method_names: entry.method_names.clone(),
             });
@@ -9027,13 +8991,42 @@ impl<'a> Lowerer<'a> {
         }
         let key = crate::types::ty::value_type_key(self.env, &evidence)
             .or_else(|| self.env.type_name_of_vty(&evidence))?;
-        if self
+        // ACCEPT the evidence whether the registry keys it by the FULL type or
+        // by the instance HEAD, and answer with the key the registry USES.
+        //
+        // A concrete instance (`instance T Int`) is registered under its full
+        // key, and a polymorphic one (`instance (T a) => T (Box a)`) under its
+        // head `Box` — the head is all the instance's identity can be, since it
+        // answers every argument. Asking only for the full key therefore threw
+        // away CORRECT evidence for every polymorphic instance: measured, the
+        // record `Con(Box, [Int])` was rejected because `instance_of("T", "Box
+        // Int")` is `false`, lowering then re-derived the instance from a
+        // selector type that had already lost its arguments (`Con(Box, [])`),
+        // and every instantiation collapsed onto the FIRST one — `t (Box True)`
+        // answered `1` where GHC 9.10.3 answers `2`.
+        //
+        // The KEY must be the one the registry answered for: every caller of
+        // this function feeds it to `resolve_method`, which looks the instance
+        // up by that same key. The full evidence still travels in the
+        // `ClassVarSubst::Ty`, which is what `dict_for` consults first, so the
+        // descriptor for `T (Box Int)` is the one that runs.
+        let key = if self
             .env
             .instance_of(class_name, key.as_str(), self.module)
-            .is_none()
+            .is_some()
         {
-            return None;
-        }
+            key
+        } else {
+            let head = self.env.type_name_of_vty(&evidence)?;
+            if self
+                .env
+                .instance_of(class_name, head.as_str(), self.module)
+                .is_none()
+            {
+                return None;
+            }
+            head
+        };
         Some((key, crate::types::infer::ClassVarSubst::Ty(evidence)))
     }
 

@@ -112,24 +112,6 @@ pub enum DictSlot {
     /// A primitive method has no source body, so its slot names the operation
     /// instead of a fragment.
     Kernel(KernelId),
-    /// A method FORWARDED to one of this dictionary's PARAMETERS.
-    ///
-    /// `instance Show a => Show (Tuple2 a b)` is a dictionary that is a
-    /// FUNCTION of two other dictionaries (GHC: `$fShowTuple2 :: Show a ->
-    /// Show b -> Show (a, b)`). Its `show` does not have a body of its own for
-    /// the components — it calls the component's `show`, which means reading
-    /// the method out of the PARAMETER dictionary.
-    ///
-    /// Keeping this as a slot (rather than inlining the component's body)
-    /// is what makes a polymorphic component expressible at all: at the
-    /// definition of `Show (Tuple2 a b)` there IS no body for `a`'s `show`,
-    /// so nothing could be pasted in.
-    Param {
-        /// Index into [`DictDesc::params`](crate::ir::DictDesc::params).
-        param: usize,
-        /// Slot index within that parameter's class (its own method order).
-        slot: usize,
-    },
 }
 
 /// A primitive **operation** the interpreter can execute as a dictionary

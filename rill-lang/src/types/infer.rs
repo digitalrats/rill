@@ -10154,9 +10154,6 @@ fn infer_apply_impl_inner(
         // requiring that key to be absent refused every legal `runST` whose body
         // used its own region, which GHC 9.10.3 accepts.
         let resolved = ctx.subst.resolve_value(&ret_vty);
-        if std::env::var("RILL_ST").is_ok() {
-            eprintln!("RUNST s_id={} resolved={:?}", s_id, resolved);
-        }
         if escapes_the_region(&ctx.env, &resolved) {
             return Err(CompileError::Type {
                 msg: "ST region result escapes the phantom type s".into(),
@@ -10806,6 +10803,35 @@ fn infer_apply_impl_inner(
                         ctx.subst = subst_mark;
                         ctx.next.set(next_mark);
                         ctx.residual.truncate(residual_mark);
+                        // The evidence is the SOLVED CLASS VARIABLE, not the
+                        // argument's type. `pair : (i, i) -> Int` says the
+                        // instance must exist for `i`; the argument is only the
+                        // container the pattern `(i, i)` is matched against.
+                        //
+                        // MEASURED, and it rejected a program whose input type
+                        // the signature states outright: `f i :: Int -> Int =
+                        // pair ((i, i))` asked the registry for `T Tuple2` (the
+                        // argument's head) where the question is `T Int` (what
+                        // `i` is), found no such instance, and reported "no
+                        // instance of `T` for type `Tuple2`". Nothing about the
+                        // program is under-determined — GHC 9.10.3 compiles it
+                        // and answers 1, its Core taking the dictionary straight
+                        // from the signature (`pair $dT (x, x)`).
+                        //
+                        // When the class variable is NOT solvable from this
+                        // selector (an abstract one under a context, `rangeSize
+                        // ((0, 2))` before defaulting), the argument's own type
+                        // is the fallback — that is the open case the two checks
+                        // below already judge.
+                        let cv_var = ctx.fresh_id();
+                        let mut next = ctx.next.get();
+                        let solved =
+                            ctx.env
+                                .class_var_solved_ty(sig, &class_var, &at, cv_var, || {
+                                    next += 1;
+                                    ValueTy::Var(next)
+                                });
+                        let evidence = solved.unwrap_or_else(|| at.clone());
                         // A STRUCTURALLY OPEN probe is not evidence: `rangeSize
                         // ((0, 2))` has a bounds pair whose COMPONENT type only
                         // the shared class variable names, so the pair's key is
@@ -10822,12 +10848,12 @@ fn infer_apply_impl_inner(
                         // witness check is exactly what reports the missing
                         // `Ord a` there.
                         let open_structure = matches!(
-                            &at,
+                            &evidence,
                             ValueTy::Con(_, args)
                                 if args.iter().any(|a| contains_unresolved(a, &ctx.subst))
                         );
                         if !open_structure {
-                            require_context_witness(ctx, &class_name, &at, span)?;
+                            require_context_witness(ctx, &class_name, &evidence, span)?;
                         }
                     }
                 } else if args.is_empty() && expected.is_none() {

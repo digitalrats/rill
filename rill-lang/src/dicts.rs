@@ -83,14 +83,6 @@ pub(crate) struct DictPlan {
     /// the class declares them. Each is planned earlier than this pair, so its
     /// descriptor index is already known when this one is materialised.
     pub(crate) supers: Vec<(String, String)>,
-    /// The INSTANCE CONTEXT as `(class, id)` pairs: the dictionaries this
-    /// one is a FUNCTION of, planned earlier for the same reason.
-    ///
-    /// `instance (Show a, Show b) => Show (Tuple2 a b)` mentioned at
-    /// `Tuple2 Int Int` yields `Show Int` twice (deduplicated by the plan's
-    /// `seen` set), and its `show` forwards to those slots.
-    pub(crate) params: Vec<(String, String)>,
-    /// The class's declared type variable, needed to type a body's parameters.
     pub(crate) class_var: String,
     /// Method names in the class's declaration order, parallel to
     /// [`Self::slots`].
@@ -233,47 +225,6 @@ pub(crate) fn plan(
             });
             continue;
         }
-        // THE INSTANCE CONTEXT: which dictionaries this one is a function of.
-        //
-        // `instance (Show a, Show b) => Show (Tuple2 a b)` used at
-        // `Tuple2 Int Int` needs `Show Int` twice. The constraint names the
-        // instance's PARAMETER (`Show a`), and the parameter's value comes from
-        // the type this dictionary describes: `head_args` names the parameters
-        // in the same order the head applies them.
-        let mut params: Vec<(String, String)> = Vec::new();
-        if !info.constraints.is_empty() {
-            let bound: HashMap<String, ValueTy> = info
-                .head_args
-                .iter()
-                .zip(type_arguments(ty))
-                .map(|(name, arg)| (name.clone(), arg))
-                .collect();
-            let mut missing_param: Option<String> = None;
-            for (cclass, cvar) in &info.constraints {
-                let Some(cty) = bound.get(cvar) else {
-                    missing_param = Some(format!("{cclass} {cvar}"));
-                    break;
-                };
-                let pid = type_id(env, cty);
-                if index.contains_key(&(cclass.clone(), pid.clone())) {
-                    params.push((cclass.clone(), pid));
-                } else {
-                    missing_param = Some(format!("{cclass} {cvar}"));
-                    break;
-                }
-            }
-            if let Some(missing) = missing_param {
-                plan.gaps.push(DictGap {
-                    class: class.clone(),
-                    ty_key: Some(ty_key),
-                    reason: format!(
-                        "the instance context requires `{missing}`, whose dictionary is not \
-                         in this build"
-                    ),
-                });
-                continue;
-            }
-        }
         let method_names: Vec<String> = class_info.methods.iter().map(|(m, _)| m.clone()).collect();
         let slots: Vec<SlotKind> = method_names
             .iter()
@@ -287,7 +238,6 @@ pub(crate) fn plan(
             ty_key,
             id,
             supers,
-            params,
             class_var: class_info.var.clone(),
             class_arity: class_info.arity,
             method_names,

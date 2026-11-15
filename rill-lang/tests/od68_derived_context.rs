@@ -133,12 +133,13 @@ fn every_tuple_arity_gets_its_own_instance() {
 fn the_component_dictionary_is_IN_USE_not_inlined() {
     // The behavioural tests above would also pass if the body were inlined per
     // call site, which is exactly what OD-68 says must NOT happen. This pins
-    // the STRUCTURAL half: the component's dictionary appears in the plan, so
-    // the compiled body reads it rather than carrying a copy of its code.
+    // the STRUCTURAL half: the tuple's dictionary holds a COMPILED FRAGMENT as
+    // its `show` slot, and that one fragment reads a dictionary by index
+    // instead of carrying a copy of a component's code.
     //
-    // `Show (Tuple2 Int Int)` has TWO context parameters (`Show Int` twice) and
-    // its method list is one slot — the shape `$fShowTuple2 $fShowInt
-    // $fShowInt` produces.
+    // One fragment serves every instantiation, because the dictionary index it
+    // reads is resolved once, when the fragment is compiled — not written into
+    // the code per call site.
     let ir = compile(
         r#"main = do { write (Just (show ((1, 2) :: (Int, Int)))) stdout; return () };"#,
         Mode::Complete,
@@ -158,25 +159,29 @@ fn the_component_dictionary_is_IN_USE_not_inlined() {
             )
         });
     assert_eq!(
-        tuple.params.len(),
-        2,
-        "`Show (Tuple2 a b)` is a function of two dictionaries"
-    );
-    assert_eq!(
         tuple.method_names,
         vec!["show".to_string()],
         "the class declares one method, so the dictionary has one slot"
     );
-    // The parameters are the COMPONENT dictionaries, in constraint order.
-    let params: Vec<String> = tuple
-        .params
-        .iter()
-        .map(|&p| format!("{} {}", ir.dicts[p].class, ir.dicts[p].id))
-        .collect();
-    assert_eq!(
-        params,
-        vec!["Show Int".to_string(), "Show Int".to_string()],
-        "`Tuple2 Int Int`'s context is `Show Int` twice"
+    let fragment = match tuple.methods.as_slice() {
+        [rill_lang::arena::DictSlot::Fragment { fragment }] => *fragment as usize,
+        other => panic!("`show` must be one compiled fragment, got {other:?}"),
+    };
+    // The fragment READS A DICTIONARY: that read is what makes it the same code
+    // for every instantiation, rather than a copy of the component's body.
+    let reads_dict = ir.fragments[fragment].value_blocks.iter().any(|b| {
+        b.instrs.iter().any(|i| {
+            matches!(
+                i,
+                rill_lang::ValueInstr::ValueLoadDict { .. }
+                    | rill_lang::ValueInstr::ValueLoadDictSlot { .. }
+            )
+        })
+    });
+    assert!(
+        reads_dict,
+        "the tuple's `show` fragment must load the component's dictionary, \
+         not inline its body"
     );
 }
 

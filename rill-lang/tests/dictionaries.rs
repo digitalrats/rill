@@ -585,9 +585,6 @@ main = pick 2.0;
                     desc.class,
                     ir.fragments.len()
                 ),
-                // A FORWARDED slot names a parameter dictionary; it owns no
-                // fragment, so there is nothing to bounds-check here.
-                DictSlot::Param { .. } => {}
                 DictSlot::Kernel(kernel) => assert!(
                     rill_lang::kernels::kernel_for_method(&desc.class, method) == Some(*kernel),
                     "`{}.{method}` names {kernel:?}, which is not the kernel the one \
@@ -786,19 +783,9 @@ fn seat_builds_one_dictionary_per_descriptor_in_order() {
         let Value::Dictionary { supers, methods } = world.arena().get(r).unwrap() else {
             panic!("slot {idx} is not a Dictionary");
         };
-        // A `Param` slot is CONSUMED at seat: it becomes the parameter
-        // dictionary's own slot (GHC's `$fShowTuple2 $fShowInt`), so it never
-        // survives into the built table. Every other slot must match exactly.
+        // A dictionary is a FLAT vtable: `seat` copies the descriptor's slots,
+        // so every built slot equals the planned one.
         for (held, expected) in methods.iter().zip(desc.methods.iter()) {
-            if matches!(expected, DictSlot::Param { .. }) {
-                assert!(
-                    matches!(held, DictSlot::Fragment { .. } | DictSlot::Kernel(_)),
-                    "`{} {}` forwarded slot must be specialised at seat, got {held:?}",
-                    desc.class,
-                    desc.ty_key
-                );
-                continue;
-            }
             assert_eq!(held, expected, "`{} {}` slot", desc.class, desc.ty_key);
         }
         assert_eq!(
@@ -813,31 +800,6 @@ fn seat_builds_one_dictionary_per_descriptor_in_order() {
                 Some(held),
                 world.dict_ref(expected),
                 "`{} {}`'s superclass ref must be the dictionary at descriptor {expected}",
-                desc.class,
-                desc.ty_key
-            );
-        }
-        // THE INSTANCE CONTEXT is not a runtime field: `seat` APPLIES it. A
-        // forwarded slot must therefore resolve to the method the parameter
-        // dictionary itself holds at that index.
-        for (held, expected) in methods.iter().zip(desc.methods.iter()) {
-            let DictSlot::Param { param, slot } = expected else {
-                continue;
-            };
-            let param_ref = world
-                .dict_ref(desc.params[*param])
-                .expect("every context parameter is built before its user");
-            let Value::Dictionary {
-                methods: param_methods,
-                ..
-            } = world.arena().get(param_ref).unwrap()
-            else {
-                panic!("a context parameter is not a Dictionary");
-            };
-            assert_eq!(
-                Some(held),
-                param_methods.get(*slot),
-                "`{} {}`'s forwarded slot must be its parameter {param}'s slot {slot}",
                 desc.class,
                 desc.ty_key
             );
@@ -1257,7 +1219,6 @@ fn a_multi_method_class_holds_every_declared_method_in_order() {
                 Some(match slot {
                     DictSlot::Kernel(k) => ks(*k),
                     DictSlot::Fragment { .. } => "fragment",
-                    DictSlot::Param { .. } => "param",
                 }),
                 Some(match other {
                     "<" => "Lt",
@@ -1514,6 +1475,97 @@ fn a_method_body_that_needs_a_capture_is_reported_not_silently_dropped() {
 // ---------------------------------------------------------------------------
 // Behaviour is unchanged: the table is inert
 // ---------------------------------------------------------------------------
+
+#[test]
+fn every_instantiation_of_a_polymorphic_instance_selects_its_own_dictionary() {
+    // A polymorphic instance is ONE body shared by every argument type, so the
+    // dictionary its call site picks is the ONLY thing that distinguishes
+    // `t (Box 5)` from `t (Box True)`. GHC 9.10.3 answers `1` and `2`; an
+    // earlier rill answered `1` and `1`.
+    //
+    // The defect was in the RECORDED selection: the registry keys
+    // `instance (T a) => T (Box a)` by the HEAD `Box`, so `instance_of("T",
+    // "Box Int")` answers `false`. Lowering treated that `false` as "not a
+    // selection", discarded the evidence, and re-derived the instance from a
+    // selector type that had already lost its arguments (`Con(Box, [])`) —
+    // every instantiation then collapsed onto whichever dictionary the head
+    // lookup found first.
+    //
+    // TWO component instances are what make this a soundness check rather than
+    // a spot check: with one, the collapse is invisible.
+    let decls = "
+        data Box a = Box a;
+        typeclass T a where { t: a -> Int; }
+        instance T Int where { t x = 1; }
+        instance T Bool where { t x = 2; }
+        instance (T a) => T (Box a) where { t p = case p of { Box x -> t x }; }";
+    // BOTH instantiations, one program each — and a THIRD compile that mentions
+    // both, so the planner cannot be blamed for seeing only one of them.
+    for (expr, want) in [("t (Box (5::Int))", 1), ("t (Box True)", 2)] {
+        let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
+        assert_eq!(
+            out_value(&world),
+            Value::Int(want),
+            "`{expr}` must answer {want} (GHC 9.10.3)"
+        );
+    }
+    // The same program with both, so the failure mode this pins — every
+    // instantiation collapsing onto the FIRST one — is reachable in one pass.
+    compile_eval::<f32, 256>(decls, "t (Box (5::Int)) + t (Box True)", Mode::Strict)
+        .expect("a program that uses BOTH instantiations must typecheck");
+    // The plan holds BOTH instantiations as separate descriptors, which is what
+    // makes the choice above expressible at all.
+    let ir = compile_eval::<f32, 256>(decls, "t (Box (5::Int))", Mode::Strict)
+        .expect("one instantiation must typecheck");
+    let boxes: Vec<&str> = ir
+        .dicts
+        .iter()
+        .filter(|d| d.class == "T" && d.ty_key == "Box")
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(
+        boxes,
+        vec!["Box Int"],
+        "only the instantiation the program mentions is planned; got {:?}",
+        table(&ir)
+    );
+}
+
+#[test]
+fn a_class_variable_inside_a_constructor_is_solved_from_the_signature() {
+    // The method's class variable sits INSIDE a constructor, not at the top of a
+    // parameter (`pair : (i, i) -> Int`). Dispatch must solve `i` from the
+    // argument (`Tuple2 Int Int` → `i := Int`) and then ask the registry about
+    // `i` — not about the argument's HEAD.
+    //
+    // MEASURED before the fix: `f i :: Int -> Int = pair ((i, i))` reported "no
+    // instance of `T` for type `Tuple2`", because the witness check was handed
+    // the ARGUMENT type instead of the solved class variable. Nothing about the
+    // program is under-determined: the signature states `i :: Int` outright, and
+    // GHC 9.10.3 compiles it and answers 1.
+    let decls = "
+        typeclass T i where { pair: (i, i) -> Int; }
+        instance T Int where { pair b = 1; }
+        instance T Bool where { pair b = 2; }";
+    // A BOUND SIGNATURE is the case the old check rejected; a lambda and a
+    // direct call must keep their answers, so all three are pinned together.
+    for (expr, want) in [
+        (
+            "let f i :: Int -> Int = pair ((i, i)) in f 5",
+            Value::Int(1),
+        ),
+        (
+            "let f b :: Bool -> Int = pair ((b, b)) in f True",
+            Value::Int(2),
+        ),
+        ("let f i = pair ((i, i)) in f (5::Int)", Value::Int(1)),
+        ("pair ((5::Int, 7::Int))", Value::Int(1)),
+        ("pair ((True, False))", Value::Int(2)),
+    ] {
+        let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
+        assert_eq!(out_value(&world), want, "`{expr}` (GHC 9.10.3)");
+    }
+}
 
 #[test]
 fn the_table_does_not_change_what_a_program_computes() {

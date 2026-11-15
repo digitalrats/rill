@@ -8508,7 +8508,6 @@ mod closure_dispatch_tests {
                 id: "Int".to_string(),
                 is_buffer: false,
                 supers: Vec::new(),
-                params: Vec::new(),
                 methods: vec![crate::arena::DictSlot::Fragment { fragment: 0 }],
                 method_names: vec!["probe".to_string()],
             }],
