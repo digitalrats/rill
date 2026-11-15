@@ -12,13 +12,24 @@ use crate::error::{CompileError, Span};
 /// structurally. `Int`/`Double`/`String` are leaves.
 pub(crate) fn value_contains_var(subst: &Subst, ty: &ValueTy, v: TypeVarId) -> bool {
     let mut seen = HashSet::new();
-    value_contains_var_impl(subst, ty, v, &mut seen)
+    value_contains_var_impl(subst, ty, v, false, &mut seen)
+}
+
+/// The same check for a KIND variable (`m :: * -> *`).
+///
+/// A constructor head can only be the variable itself when that variable is a
+/// kind variable; see the `TyConApp` arm for why the two spaces must not be
+/// compared.
+pub(crate) fn tycon_contains_var(subst: &Subst, ty: &ValueTy, v: TypeVarId) -> bool {
+    let mut seen = HashSet::new();
+    value_contains_var_impl(subst, ty, v, true, &mut seen)
 }
 
 fn value_contains_var_impl(
     subst: &Subst,
     ty: &ValueTy,
     v: TypeVarId,
+    occurs_is_ctor: bool,
     seen: &mut HashSet<TypeVarId>,
 ) -> bool {
     let resolved = subst.resolve_value(ty);
@@ -34,28 +45,41 @@ fn value_contains_var_impl(
                 return false;
             }
             match subst.value_map.get(w) {
-                Some(inner) => value_contains_var_impl(subst, inner, v, seen),
+                Some(inner) => value_contains_var_impl(subst, inner, v, occurs_is_ctor, seen),
                 None => false,
             }
         }
         // A function type is one argument and one result: the occurs-check
         // looks in both, because both are part of the type.
         ValueTy::Thunk(arg, ret) => {
-            value_contains_var_impl(subst, arg, v, seen)
-                || value_contains_var_impl(subst, ret, v, seen)
+            value_contains_var_impl(subst, arg, v, occurs_is_ctor, seen)
+                || value_contains_var_impl(subst, ret, v, occurs_is_ctor, seen)
         }
         ValueTy::Con(_, args) => args
             .iter()
-            .any(|a| value_contains_var_impl(subst, a, v, seen)),
-        // `m b` (a type-constructor variable applied to args): check the head
-        // id against `v` (same id space as `Var`/`TyConVar`), then recurse into
-        // the arguments.
+            .any(|a| value_contains_var_impl(subst, a, v, occurs_is_ctor, seen)),
+        // `m b` (a type-constructor variable applied to args): recurse into the
+        // arguments, and check the head ONLY when `v` can be that head.
+        //
+        // The head `f` is a KIND variable (`m :: * -> *`), while a `Var` is a
+        // kind-`*` variable; they draw ids from one counter but they are
+        // different spaces, so an id that names `m` in one and `a` in the other
+        // is two unrelated variables. Comparing them made the occurs-check
+        // reject a legal signature: `conv` turned `m a` into `TyConApp(m, [a])`,
+        // the SAME `m` id also appeared as the class variable of
+        // `return :: a -> m a`, and unifying `m` with `m a` looked
+        // self-referential. Measured: `show (return 1.0)` and
+        // `Just (return 1.0)` both reported `recursive function type`, while
+        // `(return 1.0) :: IO Double` compiled.
+        //
+        // `occurs_is_ctor` is threaded from the caller, which knows which space
+        // its `v` came from; a value variable never matches a constructor head.
         ValueTy::TyConApp(f, args) => {
-            if *f == v {
+            if occurs_is_ctor && *f == v {
                 return true;
             }
             args.iter()
-                .any(|a| value_contains_var_impl(subst, a, v, seen))
+                .any(|a| value_contains_var_impl(subst, a, v, occurs_is_ctor, seen))
         }
         ValueTy::String => false,
         // The element is part of the buffer type: an occurs-check must look
