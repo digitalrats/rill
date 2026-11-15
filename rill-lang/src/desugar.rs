@@ -770,17 +770,43 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                 .collect::<Result<Vec<_>, CompileError>>()?,
             span,
         },
+        // Haskell 2010 §3.6: `if e1 then e2 else e3` IS
+        // `case e1 of { True -> e2 ; False -> e3 }`.
+        //
+        // The node is therefore eliminated HERE, where the Report's
+        // translations live, and nothing downstream sees it — the same rule
+        // that turns guards, equation sets and `where` into `Match`. Leaving it
+        // as its own node forced lowering to invent a second branching form:
+        // measured, `if b then 1.0 else 2.0` lowered to FOUR blocks joined by
+        // `BranchCtor`/`Fallthrough`, while the identical `case` lowers to one
+        // block. `ValueTerm` has exactly one conditional terminator, and after
+        // this it serves that one construct.
+        //
+        // `True`/`False` are the Prelude's `data Bool = False | True`
+        // constructors, so the patterns are ordinary constructor patterns.
         Expr::If {
             cond,
             then,
             els,
             span,
-        } => Expr::If {
-            cond: Box::new(desugar_expr(*cond)?),
-            then: Box::new(desugar_expr(*then)?),
-            els: Box::new(desugar_expr(*els)?),
-            span,
-        },
+        } => {
+            let scrutinee = desugar_expr(*cond)?;
+            let then_arm = crate::ast::MatchArm {
+                pattern: crate::ast::Pattern::Ctor("True".to_string(), Vec::new()),
+                guards: vec![(None, desugar_expr(*then)?)],
+                span,
+            };
+            let els_arm = crate::ast::MatchArm {
+                pattern: crate::ast::Pattern::Ctor("False".to_string(), Vec::new()),
+                guards: vec![(None, desugar_expr(*els)?)],
+                span,
+            };
+            Expr::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: vec![then_arm, els_arm],
+                span,
+            }
+        }
         Expr::Lambda { params, body, span } => Expr::Lambda {
             params,
             body: Box::new(desugar_expr(*body)?),
