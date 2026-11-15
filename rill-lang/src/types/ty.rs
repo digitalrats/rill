@@ -2760,13 +2760,13 @@ ixmap b f a :: (Ix i, Ix j) => Tuple2 i i -> (i -> j) -> Array j e -> Array i e 
 --  The wrappers compute the flat offset with `Ix.index` on the handle's own
 --  bounds (`getBounds`) and then call the corresponding `…Flat` effect.
 
-newArray b e :: Ix i => Tuple2 i i -> e -> ST s (STArray s i e) = newArrayFlat b (rangeSize b) e;
+newArray b e :: Ix i => Tuple2 i i -> e -> (forall s. ST s (STArray s i e)) = newArrayFlat b (rangeSize b) e;
 
 --  Lenient, like `listArray`: a short list pads the tail with the shared lazy
 --  hole; a long list is silently truncated to `rangeSize`.
-newListArray b es :: Ix i => Tuple2 i i -> [e] -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
+newListArray b es :: Ix i => Tuple2 i i -> [e] -> (forall s. ST s (STArray s i e)) = newArrayFromListFlat b (rangeSize b) es;
 
-readArray arr ix :: Ix i => STArray s i e -> i -> ST s e = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
+readArray arr ix :: Ix i => (forall s. STArray s i e) -> i -> (forall s. ST s e) = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
 
 writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = getBounds arr >>= (\ b -> writeArrayFlat arr (index b ix) v);
 

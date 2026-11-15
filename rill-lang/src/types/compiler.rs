@@ -355,7 +355,7 @@ impl Compiler {
         out.push((
             "newSTRef".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "a".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![tv("a")],
                     Box::new(st(vec![tv("s"), stref(vec![tv("s"), tv("a")])])),
@@ -365,7 +365,7 @@ impl Compiler {
         out.push((
             "readSTRef".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "a".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![stref(vec![tv("s"), tv("a")])],
                     Box::new(st(vec![tv("s"), tv("a")])),
@@ -375,7 +375,7 @@ impl Compiler {
         out.push((
             "writeSTRef".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "a".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![stref(vec![tv("s"), tv("a")]), tv("a")],
                     Box::new(st(vec![tv("s"), tv("()")])),
@@ -385,7 +385,7 @@ impl Compiler {
         out.push((
             "modifySTRef".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "a".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![
                         stref(vec![tv("s"), tv("a")]),
@@ -423,7 +423,7 @@ impl Compiler {
         out.push((
             "newArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "e".to_string(), "i".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
                     Box::new(st(vec![tv("s"), sa_ie()])),
@@ -433,7 +433,7 @@ impl Compiler {
         out.push((
             "readArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "e".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![sa_ie(), tv("Int")],
                     Box::new(st(vec![tv("s"), tv("e")])),
@@ -443,7 +443,7 @@ impl Compiler {
         out.push((
             "writeArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "e".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![sa_ie(), tv("Int"), tv("e")],
                     Box::new(st(vec![tv("s"), tv("()")])),
@@ -453,7 +453,7 @@ impl Compiler {
         out.push((
             "modifyArrayFlat".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "e".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![
                         sa_ie(),
@@ -467,7 +467,7 @@ impl Compiler {
         out.push((
             "getBounds".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "i".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![sa_ie()],
                     Box::new(st(vec![tv("s"), pair_of(vec![tv("i"), tv("i")])])),
@@ -477,7 +477,7 @@ impl Compiler {
         out.push((
             "getElems".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "e".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![sa_ie()],
                     Box::new(st(vec![tv("s"), list_of(tv("e"))])),
@@ -493,7 +493,7 @@ impl Compiler {
         out.push((
             "newArrayFromListFlat".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string()],
+                vec!["s".to_string(), "e".to_string(), "i".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), list_of(tv("e"))],
                     Box::new(st(vec![tv("s"), sa_ie()])),
@@ -511,12 +511,15 @@ impl Compiler {
         // the signature of record and the shape the application detects.
         out.push((
             "runSTArray".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![crate::ast::TypeExpr::TForall(
-                    vec!["s".to_string()],
-                    Box::new(st(vec![tv("s"), sa_ie()])),
-                )],
-                Box::new(arr_ie()),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string(), "i".to_string(), "e".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![crate::ast::TypeExpr::TForall(
+                        vec!["s".to_string()],
+                        Box::new(st(vec![tv("s"), sa_ie()])),
+                    )],
+                    Box::new(arr_ie()),
+                )),
             ),
         ));
         // IO / io-streams primitives. `IO` is the state-threading monad

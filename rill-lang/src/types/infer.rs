@@ -9975,10 +9975,24 @@ fn infer_apply_impl_inner(
         crate::ir::effect_op_of(name),
         Some(crate::ir::ValueEffectOp::RunSTArray)
     );
+    // The signature's shape, read THROUGH an outer quantifier. `runST` and
+    // `runSTArray` quantify the phantom `s` inside their argument
+    // (`(forall s. ST s a) -> a`), and `runSTArray` ALSO quantifies its `i`/`e`
+    // over the whole arrow so the frozen `Array i e` names the argument's `i`.
+    // Only the INNER quantifier is the shape this test is about, so an outer
+    // `TForall` is stripped first — otherwise adding a correct outer binder
+    // silently disabled the rank-2 path.
+    let sig_shape = ctx.env.signature(name).map(|sig| {
+        let mut cur = sig;
+        while let crate::ast::TypeExpr::TForall(_, inner) = cur {
+            cur = inner;
+        }
+        cur
+    });
     let is_runst = matches!(
         crate::ir::effect_op_of(name),
         Some(crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray)
-    ) && ctx.env.signature(name).is_some_and(|sig| {
+    ) && sig_shape.is_some_and(|sig| {
         matches!(
             sig,
             crate::ast::TypeExpr::TFunc(args, _)

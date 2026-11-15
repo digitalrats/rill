@@ -1481,25 +1481,29 @@ fn a_method_body_that_needs_a_capture_is_reported_not_silently_dropped() {
     let complete_src = format!("{{-# MODE complete #-}}\n{decls}\nmain = use_s 21.0;");
     let complete = compile_eval::<f32, 256>(&complete_src, "main", Mode::Complete)
         .expect("the program still compiles and runs");
-    let gap = complete
-        .dict_gaps
-        .iter()
-        .find(|g| g.class == "S")
-        .unwrap_or_else(|| {
-            panic!(
-                "a capture-dependent slot must be reported in Complete mode, got {:?}",
-                complete.dict_gaps
-            )
-        });
-    assert_eq!(gap.ty_key.as_deref(), Some("Double"));
+    // A TOP-LEVEL definition in a slot body is NOT a capture in either mode.
+    //
+    // `double_it` is a module-level declaration, so the slot names a global
+    // exactly as GHC's `$cs = \x -> double_it x` does. The dictionary is built
+    // in Complete mode too, and no gap is recorded.
+    //
+    // This test used to assert the opposite — that Complete mode must report
+    // `captures double_it` and leave the pair out of the table. That encoded a
+    // limitation, not a rule: Haskell 2010 §4 puts `class`/`instance` in
+    // `topdecls` only, so an instance body has no enclosing scope and nothing to
+    // capture. Measured on GHC 9.10.3, the same class/method/`double_it` program
+    // compiles and answers 42.0 in that mode.
     assert!(
-        gap.reason.contains("captures") && gap.reason.contains("double_it"),
-        "the gap must name what the body captures, got: {}",
-        gap.reason
+        has(&complete, "S", "Double"),
+        "the slot compiles in Complete mode too — a top-level name is a global, \
+         not a capture; table = {:?}, gaps = {:?}",
+        table(&complete),
+        complete.dict_gaps
     );
     assert!(
-        !has(&complete, "S", "Double"),
-        "the un-compilable pair must not become a half-filled dictionary"
+        !complete.dict_gaps.iter().any(|g| g.class == "S"),
+        "no gap is recorded for a body that only names top-level bindings, got {:?}",
+        complete.dict_gaps
     );
     // The RUN is unaffected: no dispatch goes through the table yet.
     let world = eval(&format!("{{-# MODE complete #-}}\n{decls}"), "use_s 21.0")
