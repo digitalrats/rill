@@ -232,6 +232,20 @@ pub fn unify_value(
                 }
             }
         }
+        // `Int`/`Double` have ONE lifted representation written two ways: the
+        // leaf variant the compiler carries internally, and the registry
+        // spelling `Con("Int", [])` a SIGNATURE produces (`data Int = I# Int#`).
+        // They are the SAME lifted type, so they unify — this is NOT the
+        // lifted/unlifted confusion the arms below forbid: `Int#` is
+        // `Prim("Int#")` and still refuses every one of these.
+        (ValueTy::Int, ValueTy::Con(n, args)) if args.is_empty() && n.is(env, "Int") => Ok(()),
+        (ValueTy::Con(n, args), ValueTy::Int) if args.is_empty() && n.is(env, "Int") => Ok(()),
+        (ValueTy::Double, ValueTy::Con(n, args)) if args.is_empty() && n.is(env, "Double") => {
+            Ok(())
+        }
+        (ValueTy::Con(n, args), ValueTy::Double) if args.is_empty() && n.is(env, "Double") => {
+            Ok(())
+        }
         (ValueTy::Int, ValueTy::Int)
         | (ValueTy::Double, ValueTy::Double)
         // `Integer` is `Con("Integer", [])` now, so the `Con`-vs-`Con` arm

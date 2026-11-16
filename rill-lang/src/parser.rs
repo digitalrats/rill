@@ -828,7 +828,10 @@ impl<'a> Parser<'a> {
                             crate::types::ty::TUPLE_MAX_ARITY
                         )));
                     }
-                    return Ok(Pattern::Ctor(crate::types::ty::tuple_name(arity), items));
+                    return Ok(Pattern::Ctor(
+                        crate::types::ty::tuple_ctor_name(arity),
+                        items,
+                    ));
                 }
                 // `(x : xs)` — the INFIX constructor pattern, an ordinary match
                 // (GHC: `len (_ : xs)` is `case ds of { : _ xs -> … }`, NOT
@@ -1321,7 +1324,10 @@ impl<'a> Parser<'a> {
                             crate::types::ty::TUPLE_MAX_ARITY
                         )));
                     }
-                    return Ok(Pattern::Ctor(crate::types::ty::tuple_name(arity), items));
+                    return Ok(Pattern::Ctor(
+                        crate::types::ty::tuple_ctor_name(arity),
+                        items,
+                    ));
                 }
                 // `(x : xs)` — the INFIX constructor pattern. GHC treats it as an
                 // ordinary match (`case ds of { : _ xs -> … }`), not sugar.
@@ -3097,6 +3103,40 @@ impl<'a> Parser<'a> {
                     self.bump();
                     return Ok(Expr::Void(t.span));
                 }
+                // `(,)`, `(,,)`, … — the tuple CONSTRUCTOR as an ordinary
+                // curried function. Haskell 2010 §3.8: "The constructor for an
+                // n-tuple is denoted by `(,…,)`, where there are n − 1 commas.
+                // Thus `(a,b,c)` and `(,,) a b c` denote the same value."
+                //
+                // GHC 9.10.3 accepts `v = (,) 1 2` and `w = (,,) 1 2 3`; rill
+                // answered `unexpected token Comma`. The arity is commas + 1 and
+                // the name is the same `TupleN` the tuple TYPE `(,) Int Double`
+                // already resolves to.
+                if self.peek().tok == Tok::Comma {
+                    let start = t.span.start;
+                    let mut commas = 0usize;
+                    while self.peek().tok == Tok::Comma {
+                        self.bump();
+                        commas += 1;
+                    }
+                    self.eat(&Tok::RParen)?;
+                    let ctor = crate::types::ty::tuple_ctor_name(commas + 1);
+                    let callee = Expr::Ref(ctor, self.span_from(start));
+                    // `(,) 1.0 2.0` applies the constructor, exactly like any
+                    // other named constructor in value position.
+                    if !arg_list
+                        && is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0)
+                    {
+                        let mut args = Vec::new();
+                        while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0)
+                        {
+                            args.push(self.parse_atom(true)?);
+                        }
+                        let span = self.span_from(start);
+                        return Ok(Expr::apply_to(callee, args, span));
+                    }
+                    return Ok(callee);
+                }
                 // `(++)`, `(+)`, … — a parenthesized operator is a reference to
                 // that operator as an ordinary function value (Haskell 2010
                 // §3.5).
@@ -3209,7 +3249,18 @@ impl<'a> Parser<'a> {
                             span: self.span_from(start),
                         });
                     }
-                    Expr::Tuple(items, self.span_from(start))
+                    // Haskell 2010 §3.8: `(a, b)` IS `(,) a b`, i.e. the tuple
+                    // CONSTRUCTOR applied to its components. The desugaring
+                    // produces that application here, so there is no `Tuple` node
+                    // and no second representation: `Tuple2`…`Tuple64` are
+                    // ordinary data types with one constructor each, and a tuple
+                    // literal is an application of one.
+                    {
+                        let span = self.span_from(start);
+                        let callee =
+                            Expr::Ref(crate::types::ty::tuple_ctor_name(items.len()), span);
+                        Expr::apply_to(callee, items, span)
+                    }
                 } else {
                     inner
                 };

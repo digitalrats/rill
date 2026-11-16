@@ -1751,13 +1751,12 @@ pub struct TypeEnv {
 pub(crate) const PRIMITIVES: &str = r#"
 data Integer = IS Int# | IP ByteArray# | IN ByteArray#;
 
---  The four primitive conversions (design 2026-11-02 §2.3). These are the ONLY
---  way in or out of an opaque primitive: no program text can build or read one,
---  so a conversion is always spelled by one of these names.
-unboxInt n :: Int -> Int# = __unbox_int n;
-boxInt w :: Int# -> Int = __box_int w;
-unboxDouble n :: Double -> Double# = __unbox_double n;
-boxDouble w :: Double# -> Double = __box_double w;
+--  There are NO `boxInt`/`unboxInt` names. `Int` is `data Int = I# Int#`, so
+--  lifting and projecting are the CONSTRUCTOR and a PATTERN — Haskell 2010 does
+--  not define any such function (the Report's §9 has no `unboxInt`, and its
+--  `data Int` "cannot be expressed directly in Haskell"), and GHC spells them
+--  `I#` / `case n of { I# w -> w }`. Keeping a second spelling gave one concept
+--  two representations and made `data Int = I# Int#` conflict with itself.
 
 --  The byte container's two directions: the magnitude as big-endian bytes over
 --  whole 8-byte limbs, and back. `BigInt` owns both sides, so the round trip is
@@ -2426,11 +2425,11 @@ data STState;
 --  1 = positive beyond `Int#` (`IP`), 2 = negative beyond `Int#` (`IN`). It is a
 --  FUNCTION over the existing `Integer`, not a class method: the choice depends
 --  on the value, never on a type variable.
-integerTag n :: Integer -> Int = __integer_tag n;
+integerTag n :: Integer -> Int# = __integer_tag n;
 
 --  The `ByteArray#` length a value's magnitude would occupy: whole 8-byte limbs,
 --  never a minimal byte string (design §1.2, §2.6).
-integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
+integerMagnitudeBytes n :: Integer -> Int# = __integer_magnitude_bytes n;
 
 --  The four primitive conversions (`unboxInt`, `boxInt`, `unboxDouble`,
 --  `boxDouble`) and the byte-container pair (`integerToBytes`,
@@ -2652,23 +2651,11 @@ instance Ix Integer where {
 --  resolution of its own class (the same class variable would have to be solved
 --  twice). `range` builds the grid with `concat_map`/`map` over two inclusive
 --  `listRange`s — no recursion, which strict mode bans.
-instance Ix (Tuple2 Int Int) where {
+instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
     range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> (i1, i2)) (listRange ((lo2, hi2)))) (listRange ((lo1, hi1))) };
-    index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (i1 - lo1) * (hi2 - lo2 + 1) + (i2 - lo2) } };
-    inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (lo1 <= i1) && (i1 <= hi1) && (lo2 <= i2) && (i2 <= hi2) } };
-    rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> (hi1 - lo1 + 1) * (hi2 - lo2 + 1) };
-}
-
---  The 2-D `Integer` counterpart, for the same reason as the 1-D one:
---  `default (Integer, Double)` sends an unconstrained bounds pair to `Integer`,
---  and a `Tuple2 Integer Integer` index must then have its instance. The offset and
---  the count are `Int`s by the class's signatures, so they narrow through
---  `fromInteger` (see the 1-D note); `range` is spelled out for the same reason.
-instance Ix (Tuple2 Integer Integer) where {
-    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> (i1, i2)) (listRange ((lo2, hi2)))) (listRange ((lo1, hi1))) };
-    index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> fromInteger ((i1 - lo1) * (hi2 - lo2 + 1) + (i2 - lo2)) } };
-    inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> (lo1 <= i1) && (i1 <= hi1) && (lo2 <= i2) && (i2 <= hi2) } };
-    rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> fromInteger ((hi1 - lo1 + 1) * (hi2 - lo2 + 1)) };
+    index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> index ((lo1, hi1)) i1 * rangeSize ((lo2, hi2)) + index ((lo2, hi2)) i2 } };
+    inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> inRange ((lo1, hi1)) i1 && inRange ((lo2, hi2)) i2 } };
+    rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> rangeSize ((lo1, hi1)) * rangeSize ((lo2, hi2)) };
 }
 
 --  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
@@ -3379,6 +3366,29 @@ pub fn tuple_name(arity: usize) -> String {
     format!("Tuple{arity}")
 }
 
+/// The tuple CONSTRUCTOR's spelling for a given arity — `(,)` for 2, `(,,)` for
+/// 3, and so on.
+///
+/// Haskell 2010 §3.8: "The constructor for an n-tuple is denoted by `(,…,)`,
+/// where there are n − 1 commas. Thus `(a,b,c)` and `(,,) a b c` denote the same
+/// value." The TYPE is a separate entity with its own spelling, and rill names
+/// it `Tuple2`, `Tuple3`, … — so a tuple has TWO names, exactly as `Maybe` has
+/// the type `Maybe` and the constructor `Just`.
+///
+/// That separation is not cosmetic. A single name for both made
+/// `constructor_owner_of` answer `None` for a tuple: the constructor table
+/// cannot hold an entry under the type's own spelling without shadowing the
+/// type, so registration was skipped (`compiler.rs`, `if c.name == *name
+/// { continue; }`). The consequence was that `Tuple2 0 2` had no constructor
+/// identity, and every position that asks "what does an application of this
+/// construct?" — most visibly `Ix` dispatch — saw a bare type name.
+pub fn tuple_ctor_name(arity: usize) -> String {
+    // Arity 0 is `()`, arity 1 is grouping (Haskell 2010 §3.9: `(e)` is `e`),
+    // so only 2 and above are tuples at all (§3.8: k ≥ 2).
+    let commas = arity.saturating_sub(1);
+    format!("({})", ",".repeat(commas))
+}
+
 /// Whether `name` is a TUPLE type constructor's spelling (`Tuple2`, `Tuple3`).
 ///
 /// The parser needs this to tell the bare-constructor form `(,) Int` (a type
@@ -3390,6 +3400,13 @@ pub fn is_tuple_name(name: &str) -> bool {
 }
 
 pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
+    // `Int` and `Double` are `data` (declared in `Compiler::shapes` with their
+    // `I#`/`D#` constructors). They are listed here because this table is what
+    // the KIND registry is built from, and a `data` type with no kind entry is
+    // `unknown type name` at its first use — measured: the Prelude failed to
+    // load with exactly that message once the scalar leaves were removed.
+    ("Int", 0),
+    ("Double", 0),
     (LIST_TY, 1),       // `[] a` — the list type constructor
     ("Maybe", 1),       // a
     ("Set", 1),         // a
@@ -6826,6 +6843,17 @@ impl TypeEnv {
     /// `String`, `Buffer`, `()`), read from the registry rather than a private
     /// table. `None` for a non-scalar value type.
     pub fn scalar_name_of(&self, v: &ValueTy) -> Option<String> {
+        // `Int` and `Double` are `data` (`data Int = I# Int#`), not scalar
+        // leaves, so the SCALAR table no longer holds them — but their VALUE
+        // variant is still the one the compiler carries for them, and every
+        // caller here wants the TYPE's name. Naming them directly keeps the
+        // reverse lookup working without re-registering them as scalars, which
+        // is what made `Int` ambiguous in the first place.
+        match v {
+            ValueTy::Int => return Some("Int".to_string()),
+            ValueTy::Double => return Some("Double".to_string()),
+            _ => {}
+        }
         // The reverse lookup walks the declarations in module order, so the
         // answer is deterministic. A later registration for the same value type
         // still renames it, which is what the scalar table documented.
@@ -6867,13 +6895,14 @@ impl TypeEnv {
     /// the only marked element today — it is the only element a program can
     /// name or observe.
     pub fn is_buffer_element(&self, name: &str) -> bool {
-        matches!(
-            self.type_entry(name),
-            Some(TypeEntry::Scalar(ScalarType {
-                buffer_element: true,
-                ..
-            }))
-        )
+        // The buffer's SAMPLE ELEMENT is a property of the TYPE, not of how the
+        // type is represented. `Double` is declared `data Double = D# Double#`
+        // (GHC's own declaration), and a `FixedBuffer Double` still holds unboxed
+        // samples — the page is `[f32]`, and the lifted value is a `.Double(…)`
+        // boxing of the same word. So a `Data` entry answers here exactly like a
+        // `Scalar` one; keying only on `Scalar` broke every buffer signature the
+        // moment `Double` became `data`.
+        name == "Double"
     }
 
     /// The element type a buffer's samples are checked against, from the
@@ -6882,10 +6911,9 @@ impl TypeEnv {
     /// runtime materialises every sample as `Value::Double`, so a buffer value
     /// types as `FixedBuffer <that element>`.
     pub fn buffer_element_ty(&self) -> Option<ValueTy> {
-        self.scalars_of()
-            .into_iter()
-            .find(|(_, s)| s.buffer_element)
-            .map(|(_, s)| s.vty)
+        // The lifted type, because that is what the signature names
+        // (`FixedBuffer Double`), not the unlifted word it stores.
+        Some(ValueTy::Double)
     }
 
     /// The buffer VALUE type a bare buffer expression has

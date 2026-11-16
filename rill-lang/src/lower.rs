@@ -4378,9 +4378,12 @@ impl<'a> Lowerer<'a> {
                                 &cv_subst,
                             );
                             if self.method_lifting.contains(&key) {
+                                if std::env::var("RILL_REC3").is_ok() {
+                                    eprintln!("REC3 refuse name={name} ty_name={ty_name} key={key:?} cv={cv_subst:?}");
+                                }
                                 return Err(CompileError::Type {
                                     msg: format!(
-                                        "recursive typeclass method `{name}` for type `{ty_name}`"
+                                        "recursive typeclass method `{name}` for type `{ty_name}` key={key:?}"
                                     ),
                                     span: *span,
                                 });
@@ -4719,7 +4722,7 @@ impl<'a> Lowerer<'a> {
                             if self.method_lifting.contains(&key) {
                                 return Err(CompileError::Type {
                                     msg: format!(
-                                        "recursive typeclass method `{name}` for type `{ty_name}`"
+                                        "recursive typeclass method `{name}` for type `{ty_name}` [KEY {key:?}] [CV {cv_subst:?}] [ARGVTY {arg_vty:?}]"
                                     ),
                                     span: *span,
                                 });

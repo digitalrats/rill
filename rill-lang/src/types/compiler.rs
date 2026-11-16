@@ -48,10 +48,11 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
         buffer_element: false,
     };
     vec![
-        // The numeric leaves. `Double` is the one a buffer holds — the signal
-        // sample type the runtime materialises as `Value::Double`.
-        ("Int".to_string(), lifted(ValueTy::Int, true, false)),
-        ("Double".to_string(), lifted(ValueTy::Double, true, true)),
+        // `Int` and `Double` are NOT scalar leaves any more: they are `data`
+        // with one constructor each (`data Int = I# Int#`), declared in
+        // PRIMITIVES beside `Integer`. Their UNLIFTED payloads (`Int#`,
+        // `Double#`) are the scalars, below. Declaring both gave one name two
+        // owners — measured: `Ambiguous occurrence 'Int'` inside the Prelude.
         ("String".to_string(), lifted(ValueTy::String, true, false)),
         // `()` is inhabited (Haskell 2010's `data Unit = ()`) but is not a value
         // the host can pass through the FFI boundary.
@@ -165,6 +166,41 @@ impl Compiler {
                 ]),
             ),
         ]);
+        // `Int` and `Double` — the boxed numeric types, each with ONE
+        // constructor whose payload is the UNLIFTED word (GHC's own
+        // `data Int = I# Int#`, `data Double = D# Double#`).
+        //
+        // They are registered HERE rather than written in the Prelude because
+        // the constructor spelling carries `#`, and `#` is a compiler-only
+        // lexeme (Haskell 2010 has no `Int#`; GHC hides it behind `MagicHash`).
+        // A `data` declaration in source text would have to be parsed, and the
+        // parser cannot spell these names — registration is the only route.
+        //
+        // The payoff is Rule 1 of the value model: a lifted `Int` exists ONLY
+        // through `I#`, and `I#` takes an unlifted payload. A leaf variant that
+        // produced one directly would be a second way to make the same value.
+        shapes.insert(
+            "Int".to_string(),
+            DataInfo::Data(vec![ConstructorInfo {
+                name: "I#".to_string(),
+                fields: vec![ConstructorField {
+                    name: None,
+                    ty: ValueTy::Prim(names.intern("Int#")),
+                    strict: false,
+                }],
+            }]),
+        );
+        shapes.insert(
+            "Double".to_string(),
+            DataInfo::Data(vec![ConstructorInfo {
+                name: "D#".to_string(),
+                fields: vec![ConstructorField {
+                    name: None,
+                    ty: ValueTy::Prim(names.intern("Double#")),
+                    strict: false,
+                }],
+            }]),
+        );
         // The TUPLE family (Haskell 2010 §6.1.6): each arity is its own type
         // constructor, its fields are positional, and arity 2 answers `Tuple2`
         // exactly as `(a, b)` does. There are NO selectors — GHC answers
@@ -180,9 +216,20 @@ impl Compiler {
                     strict: false,
                 })
                 .collect();
+            // The TYPE is `Tuple2`; its CONSTRUCTOR is `(,)` (Haskell 2010
+            // §3.8). They are separate names for the same reason `Maybe` and
+            // `Just` are: a data type and its constructor are different
+            // entities, and only a distinct spelling lets both live in the
+            // name table. Giving the constructor the type's own name made the
+            // registration loop skip it (`if c.name == *name { continue; }`),
+            // so the tuple's constructor never existed and an application of it
+            // carried no constructor identity.
             shapes.insert(
                 name.clone(),
-                DataInfo::Data(vec![ConstructorInfo { name, fields }]),
+                DataInfo::Data(vec![ConstructorInfo {
+                    name: crate::types::ty::tuple_ctor_name(arity),
+                    fields,
+                }]),
             );
         }
         shapes

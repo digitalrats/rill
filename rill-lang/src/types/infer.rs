@@ -3200,8 +3200,13 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         method.to_string(),
     );
     if ctx.method_lifting.contains(&key) {
+        if std::env::var("RILL_REC2").is_ok() {
+            eprintln!("REC2 refuse key={:?}", key);
+        }
         return Err(CompileError::Type {
-            msg: format!("recursive typeclass method `{method}` for type `{ty_name}`"),
+            msg: format!(
+                "recursive typeclass method `{method}` for type `{ty_name}` [key={key:?}]"
+            ),
             span,
         });
     }
@@ -9875,7 +9880,13 @@ fn infer_kernel(
                 msg: format!("`{name}` expects an `Integer` argument: {e}"),
                 span: args[0].span(),
             })?;
-            Ok(ArrowTy::value_channel(ValueTy::Int))
+            // The kernel works on WORDS, so its result is the UNLIFTED `Int#`.
+            // Rule 1+2: a `Int` value exists only through its constructor
+            // `I#`, and that constructor takes an unlifted payload. Returning
+            // the lifted `Int` here would be a second way to make one.
+            Ok(ArrowTy::value_channel(ValueTy::Prim(
+                ctx.env.intern("Int#"),
+            )))
         }
         // The four primitive conversions. Each is exactly one arrow, so there is
         // no type variable to solve: the boxed leaf and the opaque primitive are
@@ -9922,8 +9933,17 @@ fn infer_kernel(
         | crate::ast::Kernel::ShowBool
         | crate::ast::Kernel::ShowString => {
             let (from, what) = match kernel {
-                crate::ast::Kernel::ShowDouble => (ValueTy::Double, "`Double`"),
-                crate::ast::Kernel::ShowInt => (ValueTy::Int, "`Int`"),
+                // The LIFTED types, spelled the one way the registry does:
+                // `Con("Double")` / `Con("Int")` (both are `data` with `D#`/`I#`
+                // constructors). The UNLIFTED words are `Prim("Double#")` /
+                // `Prim("Int#")` and are a DIFFERENT type — `show` takes the
+                // lifted value, so it names `Con`.
+                crate::ast::Kernel::ShowDouble => {
+                    (ValueTy::Con(ctx.env.intern("Double"), vec![]), "`Double`")
+                }
+                crate::ast::Kernel::ShowInt => {
+                    (ValueTy::Con(ctx.env.intern("Int"), vec![]), "`Int`")
+                }
                 crate::ast::Kernel::ShowInteger => {
                     (ValueTy::Con(ctx.env.intern("Integer"), vec![]), "`Integer`")
                 }
@@ -9947,7 +9967,11 @@ fn infer_kernel(
         }
         crate::ast::Kernel::UnboxInt | crate::ast::Kernel::BoxInt => {
             let (from, to, what) = if kernel == crate::ast::Kernel::UnboxInt {
-                (ValueTy::Int, ValueTy::Prim(ctx.env.intern("Int#")), "`Int`")
+                (
+                    ValueTy::Con(ctx.env.intern("Int"), vec![]),
+                    ValueTy::Prim(ctx.env.intern("Int#")),
+                    "`Int`",
+                )
             } else {
                 (
                     ValueTy::Prim(ctx.env.intern("Int#")),
