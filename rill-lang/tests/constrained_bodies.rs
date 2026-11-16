@@ -36,12 +36,7 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Thunk(a, r) => mentions_var(a, id) || mentions_var(r, id),
         ValueTy::Con(_, args) => args.iter().any(|a| mentions_var(a, id)),
         // An unboxed primitive is a leaf and mentions no type variable.
-        ValueTy::Int
-        | ValueTy::Double
-        | ValueTy::Prim(_)
-        | ValueTy::String
-        | ValueTy::Unit
-        | ValueTy::Dict(_) => false,
+        ValueTy::Prim(_) | ValueTy::String | ValueTy::Unit | ValueTy::Dict(_) => false,
         // The element is part of the buffer type, so a variable inside it is
         // mentioned by the type.
     }
@@ -168,9 +163,9 @@ fn dict_unifies_only_with_the_same_class() {
     // A dictionary never unifies with a data type, even one whose name matches
     // the class name.
     for data in [
-        ValueTy::Int,
+        ValueTy::int_ty(&env),
         ValueTy::Con(env.intern("Num"), vec![]),
-        ValueTy::Con(env.intern("Num"), vec![ValueTy::Int]),
+        ValueTy::Con(env.intern("Num"), vec![ValueTy::int_ty(&env)]),
         ValueTy::Con(env.intern("Num"), vec![]),
     ] {
         let mut s = Subst::default();
@@ -218,7 +213,7 @@ fn dict_has_no_data_interpretation() {
         "a dictionary must not spell an instance-registry key"
     );
     assert_eq!(
-        value_type_key(&env, &ValueTy::Int),
+        value_type_key(&env, &ValueTy::int_ty(&env)),
         Some("Int".to_string()),
         "control: a concrete type still spells its key"
     );
@@ -227,17 +222,17 @@ fn dict_has_no_data_interpretation() {
     // dictionary sorts after every data form, and no data type shares its rank.
     let dict_rank = kind_rank(&dict);
     for data in [
-        ValueTy::Int,
-        ValueTy::Double,
+        ValueTy::int_ty(&env),
+        ValueTy::double_ty(&env),
         integer_con(&env),
         ValueTy::bool_ty(&env),
         ValueTy::String,
-        ValueTy::buffer_ty(&env, ValueTy::Double),
+        ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
         ValueTy::Unit,
         ValueTy::Con(env.intern("Tuple2"), vec![]),
         ValueTy::Con(env.intern("Wrap"), vec![]),
         ValueTy::Con(env.intern(rill_lang::types::ty::LIST_TY), vec![]),
-        ValueTy::thunk(ValueTy::Double, ValueTy::Int),
+        ValueTy::thunk(ValueTy::double_ty(&env), ValueTy::int_ty(&env)),
         ValueTy::Var(0),
         ValueTy::TyConVar(0),
         ValueTy::TyConApp(0, vec![]),
@@ -367,7 +362,7 @@ fn a_superclass_method_resolves_in_a_body() {
     assert!(
         !t.dict_selections
             .values()
-            .any(|e| matches!(e, ValueTy::Double | ValueTy::Int)),
+            .any(|e| t.type_env.is_double_ty(e) || t.type_env.is_int_ty(e)),
         "a superclass call in a body must not dispatch to a scalar default; \
          selections: {:?}",
         t.dict_selections

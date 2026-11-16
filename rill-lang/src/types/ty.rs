@@ -33,14 +33,27 @@ pub(crate) const MAX_VALUE_RESOLVE_DEPTH: usize = 64;
 /// application `FixedBuffer elem`, built by [`ValueTy::buffer_ty`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueTy {
-    /// Integer value.
-    Int,
-    /// Floating point value.
-    Double,
-    // `Integer` is NOT a leaf: it is `Con("Integer", [])`, declared as
-    // `data Integer = IS Int# | IP ByteArray# | IN ByteArray#` in the PRELUDE.
-    // The variant that used to stand here gave one concept two representations,
-    // which is the defect this whole change removes.
+    // `Int` and `Double` are NOT leaves. Each is a LIFTED type declared in the
+    // PRELUDE (`data Int = I# Int#`, `data Double = D# Double#`), so each is
+    // `Con("Int", [])` / `Con("Double", [])` — the ordinary constructor
+    // application every other data type uses.
+    //
+    // The variants that used to stand here gave one concept TWO representations,
+    // and the cost was paid in exactly the currency this file's neighbours
+    // describe: `unify` carried arms whose only job was to equate the two
+    // spellings, `is_int_ty`/`is_double_ty` existed so a consumer could ask the
+    // question twice, and the spellings still drifted — measured, `show (7 ::
+    // Int)` faulted at run time because the operand arrived as `Con("Int", [])`
+    // while the kernel forced a leaf.
+    //
+    // UNLIFTED is a different fact and keeps its own representation:
+    // `Prim("Int#")` / `Prim("Double#")`, because unlifted-ness is a property of
+    // the type that unification must see (GHC 9.10.3: `:kind Int#` is
+    // `TYPE IntRep`, while `[Int#]` is `Expected a lifted type`). Removing the
+    // leaves sharpens that distinction rather than blurring it: `Con("Int")` is
+    // lifted, `Prim("Int#")` is not, and they never unify.
+    //
+    // `Integer` was the same case and was removed first (`774ebed`).
     /// String value type.
     String,
     /// The unit type `()`. Its ONLY inhabitant is the unit value (allocated by
@@ -159,9 +172,11 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
 /// Lives here rather than in `lower` because a type helper that reads an
 /// element type would otherwise need to reach across into the lowering pass;
 /// `lower` re-imports it.
-pub fn concrete_or_double(t: ValueTy) -> ValueTy {
+pub fn concrete_or_double(env: &TypeEnv, t: ValueTy) -> ValueTy {
     match t {
-        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => ValueTy::Double,
+        // An unresolved type takes the scalar DEFAULT, which is the lifted
+        // `Double` the PRELUDE declares — the same `Con` a signature writes.
+        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => ValueTy::double_ty(env),
         other => other,
     }
 }
@@ -3468,21 +3483,17 @@ impl TypeEnv {
     /// in one spelling or the other depending on whether a signature was
     /// written, so the question has to be asked by NAME.
     pub fn is_int_ty(&self, v: &ValueTy) -> bool {
-        match v {
-            ValueTy::Int => true,
-            ValueTy::Con(n, args) => args.is_empty() && n.is(self, "Int"),
-            _ => false,
-        }
+        // ONE spelling now, so this is a name test and nothing else: the arms
+        // that also accepted a leaf existed only while `Int` had two
+        // representations. `Int#` is `Prim("Int#")` and is a DIFFERENT type —
+        // unlifted — which this correctly answers `false` for.
+        matches!(v, ValueTy::Con(n, args) if args.is_empty() && n.is(self, "Int"))
     }
 
     /// Whether `v` is the LIFTED `Double` — `data Double = D# Double#`. The
     /// same two-spelling question as [`Self::is_int_ty`].
     pub fn is_double_ty(&self, v: &ValueTy) -> bool {
-        match v {
-            ValueTy::Double => true,
-            ValueTy::Con(n, args) => args.is_empty() && n.is(self, "Double"),
-            _ => false,
-        }
+        matches!(v, ValueTy::Con(n, args) if args.is_empty() && n.is(self, "Double"))
     }
 
     /// `(a -> List b) -> List a -> List b`: the result element type for
@@ -3530,15 +3541,16 @@ impl TypeEnv {
     pub fn array_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
         t.and_then(|t| self.array_type_args(t))
             .and_then(|inner| inner.first().cloned())
-            .unwrap_or(ValueTy::Int)
+            .unwrap_or_else(|| ValueTy::int_ty(self))
     }
 
     /// The element type `e` of an `Array i e` value type; `Double` when unknown.
     pub fn array_elem_ty(&self, t: Option<&ValueTy>) -> ValueTy {
         concrete_or_double(
+            self,
             t.and_then(|t| self.array_type_args(t))
                 .and_then(|inner| inner.get(1).cloned())
-                .unwrap_or(ValueTy::Double),
+                .unwrap_or_else(|| ValueTy::double_ty(self)),
         )
     }
 
@@ -3558,9 +3570,12 @@ impl TypeEnv {
             Some(ValueTy::Con(name, inner))
                 if name.is(self, crate::types::ty::tuple_name(2).as_str()) =>
             {
-                inner.first().cloned().unwrap_or(ValueTy::Int)
+                inner
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| ValueTy::int_ty(self))
             }
-            _ => ValueTy::Int,
+            _ => ValueTy::int_ty(self),
         }
     }
 
@@ -3573,9 +3588,12 @@ impl TypeEnv {
             Some(ValueTy::Con(name, inner))
                 if name.is(self, crate::types::ty::tuple_name(2).as_str()) =>
             {
-                inner.get(1).cloned().unwrap_or(ValueTy::Int)
+                inner
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| ValueTy::int_ty(self))
             }
-            _ => ValueTy::Int,
+            _ => ValueTy::int_ty(self),
         }
     }
 
@@ -6875,8 +6893,6 @@ impl TypeEnv {
         // reverse lookup working without re-registering them as scalars, which
         // is what made `Int` ambiguous in the first place.
         match v {
-            ValueTy::Int => return Some("Int".to_string()),
-            ValueTy::Double => return Some("Double".to_string()),
             _ => {}
         }
         // The reverse lookup walks the declarations in module order, so the
@@ -7755,7 +7771,7 @@ impl TypeEnv {
             // `FixedBuffer Double`. The bare registry name `Buffer` is an
             // alias-level spelling for a buffer value, never a diagnostic that
             // hides which element was expected.
-            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
+            ValueTy::String | ValueTy::Unit => {
                 self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}"))
             }
             // An unboxed primitive is spelled by the name it is registered
@@ -7936,9 +7952,7 @@ impl TypeEnv {
             // prelude declares `instance Num (FixedBuffer Double)`, a
             // monomorphic head whose key is the full applied type — see
             // [`value_type_key`]).
-            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
-                self.scalar_name_of(v)
-            }
+            ValueTy::String | ValueTy::Unit => self.scalar_name_of(v),
             ValueTy::Con(n, _) => Some(n.as_str(self)),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
@@ -8442,9 +8456,7 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // — `FixedBuffer Double` — exactly what an `instance Num
             // (FixedBuffer Double)` head renders as. The key therefore
             // distinguishes elements: there is no `Buffer`-spelled key.
-            ValueTy::Int | ValueTy::Double | ValueTy::String | ValueTy::Unit => {
-                env.scalar_name_of(v)?
-            }
+            ValueTy::String | ValueTy::Unit => env.scalar_name_of(v)?,
             // A dictionary is never a registry key: it is compiler-side
             // evidence of a constraint, not a type an instance is declared for.
             ValueTy::Dict(_) => return None,
@@ -8499,8 +8511,9 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
 /// their form. The two answer different questions and never share a table.
 pub fn kind_rank(v: &ValueTy) -> i8 {
     match v {
-        ValueTy::Int => 0,
-        ValueTy::Double => 1,
+        // A LIFTED scalar is a data leaf like any other and ranks with them;
+        // `Con("Int")`/`Con("Double")` reach the `Con` arm below, which ranks 2.
+        // The two entries removed here ranked the retired leaf spelling.
         // A numeric leaf ranks WITH the leaves. Rank 2 is the vacant leaf slot
         // (it belonged to the retired primitive boolean leaf; `Bool` is now
         // `Con("Bool", [])` and ranks as a constructor application). `Integer`
@@ -8612,20 +8625,21 @@ mod funcsig_tests {
 
     #[test]
     fn func_signature_carries_arg_and_result_types() {
+        let env = TypeEnv::with_builtins();
         // A two-argument function is a NEST: `Double -> Double -> Double`.
         let f = ValueTy::thunk(
-            ValueTy::Double,
-            ValueTy::thunk(ValueTy::Double, ValueTy::Double),
+            ValueTy::double_ty(&env),
+            ValueTy::thunk(ValueTy::double_ty(&env), ValueTy::double_ty(&env)),
         );
         assert_eq!(
             f,
             ValueTy::thunk(
-                ValueTy::Double,
-                ValueTy::thunk(ValueTy::Double, ValueTy::Double)
+                ValueTy::double_ty(&env),
+                ValueTy::thunk(ValueTy::double_ty(&env), ValueTy::double_ty(&env))
             )
         );
         // A one-argument function is NOT the same type.
-        let g = ValueTy::thunk(ValueTy::Double, ValueTy::Double);
+        let g = ValueTy::thunk(ValueTy::double_ty(&env), ValueTy::double_ty(&env));
         assert_ne!(f, g);
     }
 }
@@ -8716,7 +8730,10 @@ mod hkt_value_ty_tests {
     #[test]
     fn app_constructs() {
         let env = TypeEnv::with_builtins();
-        let t = ValueTy::Con(env.intern(crate::types::ty::LIST_TY), vec![ValueTy::Double]);
+        let t = ValueTy::Con(
+            env.intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::double_ty(&env)],
+        );
         assert!(matches!(t, ValueTy::Con(..)));
     }
 
@@ -8729,7 +8746,7 @@ mod hkt_value_ty_tests {
             ValueTy::bool_ty(&env),
             ValueTy::Con(env.intern("Bool"), vec![])
         );
-        assert_ne!(ValueTy::bool_ty(&env), ValueTy::Double);
+        assert_ne!(ValueTy::bool_ty(&env), ValueTy::double_ty(&env));
         assert_ne!(ValueTy::String, ValueTy::bool_ty(&env));
     }
 
@@ -8745,7 +8762,7 @@ mod hkt_value_ty_tests {
         // `Double` and `Int` are `data` with one constructor each over an
         // unlifted payload (`data Int = I# Int#`, GHC's own declaration), so a
         // NAME resolves to the application — `Con("Double", [])` — exactly as
-        // `Bool` and `Integer` do. `ValueTy::Double`/`Int` are the same lifted
+        // `Bool` and `Integer` do. `ValueTy::double_ty(&env)`/`Int` are the same lifted
         // types under the compiler's internal leaf spelling, not other types.
         assert_eq!(env.vty_of_name("Double"), Some(ValueTy::double_ty(&env)));
         assert_eq!(env.vty_of_name("Int"), Some(ValueTy::int_ty(&env)));
@@ -8844,7 +8861,10 @@ mod hkt_value_ty_tests {
         // Pattern `f a b` (two type args) against `App(crate::types::ty::LIST_TY, [Double])`
         // (one slot): the extra `b` slot must reject the match.
         let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0), ValueTy::Var(1)]);
-        let concrete = ValueTy::Con(env.intern(crate::types::ty::LIST_TY), vec![ValueTy::Double]);
+        let concrete = ValueTy::Con(
+            env.intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::double_ty(&env)],
+        );
         assert_eq!(
             env.match_ctor_pattern("f", &pat, &concrete, &mut subst),
             None
@@ -8857,14 +8877,20 @@ mod hkt_value_ty_tests {
         let mut subst = Subst::default();
         // `f a` (one arg) against a List (one slot) matches.
         let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0)]);
-        let concrete = ValueTy::Con(env.intern(crate::types::ty::LIST_TY), vec![ValueTy::Double]);
+        let concrete = ValueTy::Con(
+            env.intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::double_ty(&env)],
+        );
         assert_eq!(
             env.match_ctor_pattern("f", &pat, &concrete, &mut subst),
             Some(crate::types::ty::LIST_TY.to_string())
         );
         // `f a b` (two args) against a Pair (two slots) matches.
         let pat2 = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(1), ValueTy::Var(2)]);
-        let concrete2 = ValueTy::Con(env.intern("Tuple2"), vec![ValueTy::Double, ValueTy::Int]);
+        let concrete2 = ValueTy::Con(
+            env.intern("Tuple2"),
+            vec![ValueTy::double_ty(&env), ValueTy::int_ty(&env)],
+        );
         assert_eq!(
             env.match_ctor_pattern("f", &pat2, &concrete2, &mut subst),
             Some("Tuple2".to_string())
@@ -8881,21 +8907,22 @@ mod channel_tests {
         // Linear lambda model: no Channel/Rate — a signal is just a buffer value
         // type, which CARRIES its element.
         let env = TypeEnv::with_builtins();
-        let sig = ValueTy::buffer_ty(&env, ValueTy::Double);
+        let sig = ValueTy::buffer_ty(&env, ValueTy::double_ty(&env));
         let val = ValueTy::Con(env.intern("Point"), vec![]);
-        assert_eq!(sig, ValueTy::buffer_ty(&env, ValueTy::Double));
+        assert_eq!(sig, ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)));
         assert_ne!(sig, val);
         // The element is part of the type: a different element is a different
         // type.
-        assert_ne!(sig, ValueTy::buffer_ty(&env, ValueTy::Int));
+        assert_ne!(sig, ValueTy::buffer_ty(&env, ValueTy::int_ty(&env)));
     }
 
     #[test]
     fn apply_preserves_value_types() {
+        let env = TypeEnv::with_builtins();
         let s = Subst::default();
-        let t = ArrowTy::value(ValueTy::Int);
+        let t = ArrowTy::value(ValueTy::int_ty(&env));
         let r = s.apply(&t);
-        assert_eq!(r.vty, ValueTy::Int);
+        assert_eq!(r.vty, ValueTy::int_ty(&env));
     }
 }
 
@@ -8985,7 +9012,7 @@ mod eq_ord_tests {
                     name: "Point".to_string(),
                     fields: vec![ConstructorField {
                         name: Some("x".to_string()),
-                        ty: ValueTy::Double,
+                        ty: ValueTy::double_ty(&env),
                         strict: false,
                     }],
                 }]),

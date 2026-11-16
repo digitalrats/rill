@@ -232,25 +232,16 @@ pub fn unify_value(
                 }
             }
         }
-        // `Int`/`Double` have ONE lifted representation written two ways: the
-        // leaf variant the compiler carries internally, and the registry
-        // spelling `Con("Int", [])` a SIGNATURE produces (`data Int = I# Int#`).
-        // They are the SAME lifted type, so they unify — this is NOT the
-        // lifted/unlifted confusion the arms below forbid: `Int#` is
-        // `Prim("Int#")` and still refuses every one of these.
-        (ValueTy::Int, ValueTy::Con(n, args)) if args.is_empty() && n.is(env, "Int") => Ok(()),
-        (ValueTy::Con(n, args), ValueTy::Int) if args.is_empty() && n.is(env, "Int") => Ok(()),
-        (ValueTy::Double, ValueTy::Con(n, args)) if args.is_empty() && n.is(env, "Double") => {
-            Ok(())
-        }
-        (ValueTy::Con(n, args), ValueTy::Double) if args.is_empty() && n.is(env, "Double") => {
-            Ok(())
-        }
-        (ValueTy::Int, ValueTy::Int)
-        | (ValueTy::Double, ValueTy::Double)
-        // `Integer` is `Con("Integer", [])` now, so the `Con`-vs-`Con` arm
-        // below unifies it; no leaf arm is needed.
-        | (ValueTy::String, ValueTy::String) => Ok(()),
+        // `Int`/`Double` need NO arm of their own: each is `Con("Int", [])` /
+        // `Con("Double", [])`, so the `Con`-vs-`Con` arm below unifies them like
+        // any other data type. The four arms that used to equate a leaf with its
+        // `Con` spelling were pure bridge — they existed ONLY because one type
+        // had two representations, and are gone with the leaf.
+        //
+        // The unlifted types stay distinguished by CONSTRUCTION, not by an arm:
+        // `Int#` is `Prim("Int#")`, a different variant, so it never reaches
+        // this arm and never unifies with the lifted `Int`.
+        (ValueTy::String, ValueTy::String) => Ok(()),
         (ValueTy::Unit, ValueTy::Unit) => Ok(()),
         // Dictionaries unify by CLASS IDENTITY: a `Num` witness is exactly a
         // `Num` witness and never another class's. A dictionary is not a data
@@ -342,7 +333,13 @@ pub fn unify_value(
                     span,
                 });
             }
-            unify_value(env, &ValueTy::TyConVar(*f), &ValueTy::TyConVar(*g), subst, span)?;
+            unify_value(
+                env,
+                &ValueTy::TyConVar(*f),
+                &ValueTy::TyConVar(*g),
+                subst,
+                span,
+            )?;
             for (x, y) in ax.iter().zip(ay.iter()) {
                 unify_value(env, x, y, subst, span)?;
             }
@@ -379,7 +376,14 @@ mod tests {
     #[test]
     fn value_int_float_mismatch_errors() {
         let mut s = Subst::default();
-        assert!(unify_value(&env(), &ValueTy::Int, &ValueTy::Double, &mut s, sp()).is_err());
+        assert!(unify_value(
+            &env(),
+            &ValueTy::int_ty(&env()),
+            &ValueTy::double_ty(&env()),
+            &mut s,
+            sp()
+        )
+        .is_err());
     }
 
     #[test]
@@ -395,13 +399,33 @@ mod tests {
         // concrete type binds it in `subst.value_map`, so a later resolve sees
         // the concrete type (a lambda parameter used as an HOF callee).
         let mut s = Subst::default();
-        unify_value(&env(), &ValueTy::Var(0), &ValueTy::Double, &mut s, sp()).unwrap();
-        assert_eq!(s.resolve_value(&ValueTy::Var(0)), ValueTy::Double);
+        unify_value(
+            &env(),
+            &ValueTy::Var(0),
+            &ValueTy::double_ty(&env()),
+            &mut s,
+            sp(),
+        )
+        .unwrap();
+        assert_eq!(
+            s.resolve_value(&ValueTy::Var(0)),
+            ValueTy::double_ty(&env())
+        );
         unify_value(&env(), &ValueTy::Var(1), &ValueTy::Var(0), &mut s, sp()).unwrap();
-        assert_eq!(s.resolve_value(&ValueTy::Var(1)), ValueTy::Double);
-        unify_value(&env(), &ValueTy::Int, &ValueTy::Int, &mut s, sp()).unwrap();
+        assert_eq!(
+            s.resolve_value(&ValueTy::Var(1)),
+            ValueTy::double_ty(&env())
+        );
+        unify_value(
+            &env(),
+            &ValueTy::int_ty(&env()),
+            &ValueTy::int_ty(&env()),
+            &mut s,
+            sp(),
+        )
+        .unwrap();
         // A function type binds structurally: var 2 -> Double -> Int.
-        let arrow = ValueTy::thunk(ValueTy::Double, ValueTy::Int);
+        let arrow = ValueTy::thunk(ValueTy::double_ty(&env()), ValueTy::int_ty(&env()));
         unify_value(&env(), &ValueTy::Var(2), &arrow, &mut s, sp()).unwrap();
         assert_eq!(s.resolve_value(&ValueTy::Var(2)), arrow);
         // A SHAPE mismatch through a bound var is still rejected: `Double -> Int`
@@ -409,7 +433,7 @@ mod tests {
         assert!(unify_value(
             &env(),
             &ValueTy::Var(2),
-            &ValueTy::thunk(arrow.clone(), ValueTy::Int),
+            &ValueTy::thunk(arrow.clone(), ValueTy::int_ty(&env())),
             &mut s,
             sp(),
         )
@@ -421,11 +445,11 @@ mod tests {
         let mut s = Subst::default();
         let a = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::Double],
+            vec![ValueTy::double_ty(&env())],
         );
         let b = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::Double],
+            vec![ValueTy::double_ty(&env())],
         );
         unify_value(&env(), &a, &b, &mut s, sp()).unwrap();
     }
@@ -439,10 +463,13 @@ mod tests {
         );
         let b = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::Double],
+            vec![ValueTy::double_ty(&env())],
         );
         unify_value(&env(), &a, &b, &mut s, sp()).unwrap();
-        assert_eq!(s.resolve_value(&ValueTy::Var(1)), ValueTy::Double);
+        assert_eq!(
+            s.resolve_value(&ValueTy::Var(1)),
+            ValueTy::double_ty(&env())
+        );
     }
 
     #[test]
@@ -451,14 +478,14 @@ mod tests {
         let pat = ValueTy::TyConVar(10);
         let ctor = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::Double],
+            vec![ValueTy::double_ty(&env())],
         );
         unify_value(&env(), &pat, &ctor, &mut s, sp()).unwrap();
         assert_eq!(
             s.resolve_value(&ValueTy::TyConVar(10)),
             ValueTy::Con(
                 env().intern(crate::types::ty::LIST_TY),
-                vec![ValueTy::Double]
+                vec![ValueTy::double_ty(&env())]
             )
         );
     }
@@ -498,14 +525,14 @@ mod tests {
         unify_value(
             &env(),
             &ValueTy::TyConVar(3),
-            &ValueTy::Con(env().intern("Maybe"), vec![ValueTy::Double]),
+            &ValueTy::Con(env().intern("Maybe"), vec![ValueTy::double_ty(&env())]),
             &mut s,
             sp(),
         )
         .unwrap();
         assert_eq!(
             s.resolve_value(&ValueTy::TyConVar(7)),
-            ValueTy::Con(env().intern("Maybe"), vec![ValueTy::Double])
+            ValueTy::Con(env().intern("Maybe"), vec![ValueTy::double_ty(&env())])
         );
     }
 
@@ -525,14 +552,20 @@ mod tests {
         unify_value(
             &env(),
             &ValueTy::TyConVar(6),
-            &ValueTy::Con(env().intern(crate::types::ty::LIST_TY), vec![ValueTy::Int]),
+            &ValueTy::Con(
+                env().intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::int_ty(&env())],
+            ),
             &mut s,
             sp(),
         )
         .unwrap();
         assert_eq!(
             s.resolve_value(&ValueTy::Var(4)),
-            ValueTy::Con(env().intern(crate::types::ty::LIST_TY), vec![ValueTy::Int])
+            ValueTy::Con(
+                env().intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::int_ty(&env())]
+            )
         );
     }
 
@@ -545,7 +578,7 @@ mod tests {
         assert!(unify_value(
             &env(),
             &ValueTy::bool_ty(&env()),
-            &ValueTy::Double,
+            &ValueTy::double_ty(&env()),
             &mut s,
             sp()
         )
@@ -557,9 +590,9 @@ mod tests {
         let mut s = Subst::default();
         let a = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::Double],
+            vec![ValueTy::double_ty(&env())],
         );
-        let b = ValueTy::Con(env().intern("Map"), vec![ValueTy::Double]);
+        let b = ValueTy::Con(env().intern("Map"), vec![ValueTy::double_ty(&env())]);
         assert!(unify_value(&env(), &a, &b, &mut s, sp()).is_err());
     }
 }

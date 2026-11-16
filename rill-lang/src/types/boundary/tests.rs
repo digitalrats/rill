@@ -162,12 +162,12 @@ fn arrows_and_variables_cross() {
 #[test]
 fn leaves_need_no_table() {
     let a = Unit::new();
-    for (ty, leaf) in [
-        (ValueTy::Int, Leaf::Int),
-        (ValueTy::Double, Leaf::Double),
-        (ValueTy::String, Leaf::String),
-        (ValueTy::Unit, Leaf::Unit),
-    ] {
+    // `Int`/`Double` are NOT here: each is a declared data type, so it crosses
+    // the boundary as `Named { name: "Int", args: [] }` — the same shape every
+    // other constructor application uses — and `Leaf` keeps only the variants
+    // `ValueTy` still has.
+    let env = TypeEnv::with_builtins();
+    for (ty, leaf) in [(ValueTy::String, Leaf::String), (ValueTy::Unit, Leaf::Unit)] {
         assert_eq!(
             export_ty(&ty, &a.names),
             BoundTy::Leaf(leaf),

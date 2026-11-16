@@ -78,10 +78,6 @@ pub enum BoundTy {
 /// A leaf type that has no name in any table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leaf {
-    /// `Int`.
-    Int,
-    /// `Double`.
-    Double,
     /// `String`.
     String,
     /// `()`.
@@ -95,8 +91,6 @@ impl BoundTy {
     /// that never saw the sender's table.
     pub fn render(&self) -> String {
         match self {
-            BoundTy::Leaf(Leaf::Int) => "Int".into(),
-            BoundTy::Leaf(Leaf::Double) => "Double".into(),
             BoundTy::Leaf(Leaf::String) => "String".into(),
             BoundTy::Leaf(Leaf::Unit) => "()".into(),
             BoundTy::Named { name, args } => {
@@ -125,8 +119,11 @@ impl BoundTy {
 /// minted `ty` may be dropped.
 pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
     match ty {
-        ValueTy::Int => BoundTy::Leaf(Leaf::Int),
-        ValueTy::Double => BoundTy::Leaf(Leaf::Double),
+        // `Int` and `Double` have no leaf spelling to export: each is an
+        // ordinary constructor application (`data Int = I# Int#`), so it takes
+        // the `Named` path with every other data type. `Leaf` keeps only the
+        // variants `ValueTy` still has — a leaf here would be a second boundary
+        // spelling of a type that now has one.
         ValueTy::String => BoundTy::Leaf(Leaf::String),
         ValueTy::Unit => BoundTy::Leaf(Leaf::Unit),
         ValueTy::Con(sym, args) => BoundTy::Named {
@@ -157,8 +154,6 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
 /// receiving unit "resolves a name it imported".
 pub fn import_ty(ty: &BoundTy, names: &Interner) -> ValueTy {
     match ty {
-        BoundTy::Leaf(Leaf::Int) => ValueTy::Int,
-        BoundTy::Leaf(Leaf::Double) => ValueTy::Double,
         BoundTy::Leaf(Leaf::String) => ValueTy::String,
         BoundTy::Leaf(Leaf::Unit) => ValueTy::Unit,
         BoundTy::Named { name, args } => ValueTy::Con(

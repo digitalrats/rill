@@ -75,7 +75,7 @@ fn buffers_with_different_elements_are_different_types() {
     // The same at the `ValueTy` level, directly: the two buffer types are not
     // equal, and neither unifies with the other.
     let env = TypeEnv::with_builtins();
-    let int_buf = ValueTy::buffer_ty(&env, ValueTy::Int);
+    let int_buf = ValueTy::buffer_ty(&env, ValueTy::int_ty(&env));
     let bool_buf = ValueTy::buffer_ty(&env, ValueTy::bool_ty(&env));
     assert_ne!(int_buf, bool_buf);
     let mut subst = rill_lang::types::Subst::default();
@@ -95,7 +95,7 @@ fn buffers_with_different_elements_are_different_types() {
         rill_lang::types::unify::unify_value(
             &env,
             &int_buf,
-            &ValueTy::buffer_ty(&env, ValueTy::Int),
+            &ValueTy::buffer_ty(&env, ValueTy::int_ty(&env)),
             &mut subst,
             rill_lang::error::Span::new(0, 0)
         )
@@ -123,13 +123,13 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
     let env = TypeEnv::with_builtins();
     let mut subst = rill_lang::types::Subst::default();
     for other in [
-        ValueTy::Int,
-        ValueTy::Double,
+        ValueTy::int_ty(&env),
+        ValueTy::double_ty(&env),
         ValueTy::bool_ty(&env),
         ValueTy::Con(env.intern("FixedBuffer"), vec![]),
         ValueTy::Con(
             env.intern(rill_lang::types::ty::LIST_TY),
-            vec![ValueTy::Double],
+            vec![ValueTy::double_ty(&env)],
         ),
     ] {
         assert!(

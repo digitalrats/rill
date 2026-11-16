@@ -373,9 +373,10 @@ fn an_applied_primitive_method_has_its_result_type() {
         integer_ty(&env),
         "`(fromInteger 1) :: Integer` is the applied RESULT, not the method arrow"
     );
+    let (env, got) = infer_x_typed("module Test where\nx :: Double = fromInteger 1;\nmain = 0.0;");
     assert_eq!(
-        infer_x("module Test where\nx :: Double = fromInteger 1;\nmain = 0.0;"),
-        ValueTy::Double,
+        got,
+        ValueTy::double_ty(&env),
         "`(fromInteger 1) :: Double` is the applied RESULT, not the method arrow"
     );
     // CONTROL, not evidence: `(+)` is a fully applied primitive method whose
@@ -408,10 +409,8 @@ fn a_result_directed_primitive_method_checks_its_arity() {
     // Controls: correct arity still works.
     let (env, got) = infer_x_typed("module Test where\nx :: Integer = fromInteger 1;\nmain = 0.0;");
     assert_eq!(got, integer_ty(&env));
-    assert_eq!(
-        infer_x("module Test where\nx :: Double = fromInteger 1;\nmain = 0.0;"),
-        ValueTy::Double
-    );
+    let (env, got) = infer_x_typed("module Test where\nx :: Double = fromInteger 1;\nmain = 0.0;");
+    assert_eq!(got, ValueTy::double_ty(&env));
 }
 
 #[test]

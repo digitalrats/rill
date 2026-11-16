@@ -782,13 +782,16 @@ fn the_registry_is_the_single_source() {
     // 6. The diagnostic renderer.
     // The reverse lookup answers with a declared name; both `Double` and
     // `MyDouble` denote it, so the assertion is that it names ONE of them.
-    let spelled = env.type_spelling(&ValueTy::Double);
+    let spelled = env.type_spelling(&ValueTy::double_ty(&env));
     assert!(
         spelled == "Double" || spelled == "MyDouble",
         "the spelling must be a declared name, got {spelled}"
     );
     assert_eq!(
-        env.type_spelling(&ValueTy::thunk(ValueTy::Double, ValueTy::Double)),
+        env.type_spelling(&ValueTy::thunk(
+            ValueTy::double_ty(&env),
+            ValueTy::double_ty(&env),
+        )),
         format!("{spelled} -> {spelled}")
     );
     // The unit type's spelling is the registry's `()` (it has no other name).

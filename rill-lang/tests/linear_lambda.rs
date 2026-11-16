@@ -23,16 +23,22 @@ fn arrowty(src: &str) -> rill_lang::types::ty::ArrowTy {
 #[test]
 fn arrowty_is_plain_value_types() {
     // The process type is a single value type — no Channel/Rate/Scalar vector.
-    let t = arrowty("foo = 1.0");
-    assert!(matches!(t.vty, ValueTy::Double));
+    // The assertion is `double_ty`, NOT the `ValueTy::Double` leaf: inference
+    // PRODUCES `Con("Double", [])` (the lifted `data Double = D# Double#`), and
+    // `ValueTy::Double` is the same type written as an internal leaf — a second
+    // spelling, never a second type. Asserting the leaf only passed while
+    // inference emitted it.
+    let (env, t) = arrowty_typed("foo = 1.0");
+    assert_eq!(t.vty, ValueTy::double_ty(&env));
 }
 
 #[test]
 fn list_and_float_are_equal_data() {
     // All data is equal: a List-typed arrow and a Double-typed arrow are the
     // same ArrowTy shape, differing only in the ValueTy element.
-    let t = arrowty(r"foo = case (head [1.0, 2.0]) of { Nothing -> 0.0; Just x -> x }");
-    assert!(matches!(t.vty, ValueTy::Double));
+    let (env, t) =
+        arrowty_typed(r"foo = case (head [1.0, 2.0]) of { Nothing -> 0.0; Just x -> x }");
+    assert_eq!(t.vty, ValueTy::double_ty(&env));
 }
 
 #[test]

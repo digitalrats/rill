@@ -207,8 +207,8 @@ fn an_unknown_result_defers_instead_of_guessing() {
 fn a_known_result_selects_that_instance() {
     let env = TypeEnv::with_builtins();
     for (want, key) in [
-        (ValueTy::Double, "Double"),
-        (ValueTy::Int, "Int"),
+        (ValueTy::double_ty(&env), "Double"),
+        (ValueTy::int_ty(&env), "Int"),
         (ValueTy::Con(env.intern("Integer"), vec![]), "Integer"),
     ] {
         match select_from_integer(&env, Some(&want)) {
@@ -237,7 +237,7 @@ fn a_class_with_several_instances_selects_by_argument() {
         "Num",
         &sig,
         &info.var,
-        &[ValueTy::Double, ValueTy::Double],
+        &[ValueTy::double_ty(&env), ValueTy::double_ty(&env)],
         None,
         env.modules
             .iter()

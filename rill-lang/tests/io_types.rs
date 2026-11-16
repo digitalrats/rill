@@ -41,7 +41,7 @@ fn from_list_types_as_io_input_stream() {
             env.intern("IO"),
             vec![ValueTy::Con(
                 env.intern("InputStream"),
-                vec![ValueTy::Double]
+                vec![ValueTy::double_ty(&env)]
             )]
         )
     );

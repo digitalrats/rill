@@ -44,7 +44,8 @@ pub(crate) fn is_ffi_buffer_element(
     // the same lifted type written the compiler's other way, so both answer.
     use crate::types::ty::ValueTy;
     match elem {
-        ValueTy::Double => true,
+        // ONE spelling: `Double` IS `Con("Double", [])`. The leaf arm that stood
+        // here existed only while there were two spellings to accept.
         ValueTy::Con(n, args) => args.is_empty() && n.is(env, "Double"),
         _ => false,
     }
@@ -138,7 +139,9 @@ pub fn role_of_vty(
         return Some(FfiSlot::Buffer);
     }
     match ty {
-        ValueTy::Int | ValueTy::Double | ValueTy::String => Some(FfiSlot::Scalar),
+        // A `String` is still a leaf variant; `Int`/`Double` are the declared
+        // data arms below, which is why they are named there and not here.
+        ValueTy::String => Some(FfiSlot::Scalar),
         // `Int` and `Double` are DECLARED `data` (`data Int = I# Int#`), so a
         // signature's `Double` arrives as `Con("Double", [])` and the `Record`
         // arm below would claim it — measured: `sine 440.0 0.5 0.0` reported
@@ -349,7 +352,7 @@ pub fn ffi_sig_from_typeexpr(
                 validate_result_typeexpr(env, _other, module)?;
                 return Some(FfiSig {
                     module,
-                    param_names: param_names_for(name, &params),
+                    param_names: param_names_for(env, name, &params),
                     ret: {
                         // The carried arrows are done; `ret` now names the
                         // result. An unrollable shape (a bare non-arrow
@@ -372,13 +375,18 @@ pub fn ffi_sig_from_typeexpr(
 
 /// Scalar display names in declaration order: the catalog table for known
 /// builtins, index names (`param0`, `param1`, …) for unknown/foreign ones.
-fn param_names_for(name: &str, params: &[ValueTy]) -> Vec<String> {
+fn param_names_for(env: &TypeEnv, name: &str, params: &[ValueTy]) -> Vec<String> {
     let table = foreign_param_names(name);
     let mut next = 0usize;
     let mut scalar_idx = 0usize;
     let mut out = Vec::new();
     for p in params {
-        if matches!(p, ValueTy::Int | ValueTy::Double | ValueTy::String) {
+        // A SCALAR is asked of the TYPE, not of the leaf variant: the signature
+        // conversion builds `Con("Double", [])` (the lifted `data Double = D#
+        // Double#`), so matching `ValueTy::Double` alone found no scalars at all
+        // — measured: `biquad`'s names came out empty where the catalog table
+        // has `["cutoff","q","gain_db"]`.
+        if env.is_int_ty(p) || env.is_double_ty(p) || matches!(p, ValueTy::String) {
             out.push(
                 table
                     .get(next)

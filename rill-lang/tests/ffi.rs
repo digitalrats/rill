@@ -140,10 +140,14 @@ fn foreign_sig_describes_signal_and_scalar_params() {
     assert_eq!(
         sig.params,
         vec![
-            ValueTy::Double,
-            ValueTy::Double,
-            ValueTy::Double,
-            ValueTy::buffer_ty(&env, ValueTy::Double),
+            // The catalog builds `Con("Double", [])`, so the expectation must be
+            // the same spelling — `ValueTy::Double` is one type written as an
+            // internal leaf, and comparing against it only passed while the
+            // catalog emitted that leaf.
+            ValueTy::double_ty(&env),
+            ValueTy::double_ty(&env),
+            ValueTy::double_ty(&env),
+            ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
         ]
     );
     assert_eq!(

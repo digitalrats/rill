@@ -5,26 +5,38 @@
 //! `Thunk(Vec, Vec)`, which let one variant mean an arrow, a flat n-ary
 //! function, a constant and "not known yet". These tests pin the binary shape.
 
+use rill_lang::types::ty::TypeEnv;
 use rill_lang::types::ValueTy;
+
+/// A table for the scalar spellings these tests build. `Int`/`Double` are
+/// declared data types (`data Int = I# Int#`), so their `ValueTy` is the
+/// ordinary constructor application `Con(name, [])` and naming it needs a
+/// table — the same one every other data type uses.
+fn env() -> TypeEnv {
+    TypeEnv::with_builtins()
+}
 
 #[test]
 fn a_thunk_is_one_argument_and_one_result() {
-    let t = ValueTy::thunk(ValueTy::Int, ValueTy::Double);
+    let t = ValueTy::thunk(ValueTy::int_ty(&env()), ValueTy::double_ty(&env()));
     let (a, r) = t.thunk_parts().expect("a thunk has parts");
-    assert_eq!(a, &ValueTy::Int);
-    assert_eq!(r, &ValueTy::Double);
+    assert_eq!(a, &ValueTy::int_ty(&env()));
+    assert_eq!(r, &ValueTy::double_ty(&env()));
 }
 
 #[test]
 fn arity_is_nesting_not_a_length() {
     // `\x -> \y -> r` is ONE argument whose result is another one-argument
     // thunk. A flat two-argument form cannot be expressed, which is the point.
-    let t = ValueTy::thunk(ValueTy::Int, ValueTy::thunk(ValueTy::Double, ValueTy::Int));
+    let t = ValueTy::thunk(
+        ValueTy::int_ty(&env()),
+        ValueTy::thunk(ValueTy::double_ty(&env()), ValueTy::int_ty(&env())),
+    );
     let (a, r) = t.thunk_parts().unwrap();
-    assert_eq!(a, &ValueTy::Int);
+    assert_eq!(a, &ValueTy::int_ty(&env()));
     let (b, r2) = r.thunk_parts().expect("the result is itself an arrow");
-    assert_eq!(b, &ValueTy::Double);
-    assert_eq!(r2, &ValueTy::Int);
+    assert_eq!(b, &ValueTy::double_ty(&env()));
+    assert_eq!(r2, &ValueTy::int_ty(&env()));
 }
 
 #[test]
@@ -41,19 +53,23 @@ fn an_unknown_type_is_a_var_not_a_sentinel_thunk() {
 #[test]
 fn flattening_a_nested_arrow_yields_its_arguments_in_order() {
     let t = ValueTy::thunk(
-        ValueTy::Int,
-        ValueTy::thunk(ValueTy::Double, ValueTy::String),
+        ValueTy::int_ty(&env()),
+        ValueTy::thunk(ValueTy::double_ty(&env()), ValueTy::String),
     );
     let (args, ret) = rill_lang::types::ty::flatten_thunk(&t);
-    assert_eq!(args, vec![&ValueTy::Int, &ValueTy::Double]);
+    let e = env();
+    let (want_a, want_b) = (ValueTy::int_ty(&e), ValueTy::double_ty(&e));
+    assert_eq!(args, vec![&want_a, &want_b]);
     assert_eq!(ret, &ValueTy::String);
 }
 
 #[test]
 fn flattening_a_non_thunk_yields_no_arguments() {
-    let (args, ret) = rill_lang::types::ty::flatten_thunk(&ValueTy::Int);
+    let e = env();
+    let t = ValueTy::int_ty(&e);
+    let (args, ret) = rill_lang::types::ty::flatten_thunk(&t);
     assert!(args.is_empty());
-    assert_eq!(ret, &ValueTy::Int);
+    assert_eq!(ret, &t);
 }
 
 // --- Review Focus: the behaviours the binary arrow must preserve -----------
