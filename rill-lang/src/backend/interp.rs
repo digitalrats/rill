@@ -2682,13 +2682,13 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         } => {
             // ONE arm for four shapes: {argument, niladic} x {run now, suspend}.
             //
-            // A primitive effect closure and a thunk callee are NOT suspended —
-            // they are routed through `apply_callable`, which is where "an
-            // effect runs when applied to its token" lives. Every shape needs
-            // that routing, so it is decided ONCE here instead of in four arms
-            // that could drift (measured before: a lazy niladic call fell
-            // through to the eager shape and ran an effect that was supposed to
-            // suspend).
+            // What CANNOT be suspended is applied now, whatever the mode says:
+            // a primitive effect closure and a callee that is already a thunk.
+            // Both go through `apply_callable`, which is where "an effect runs
+            // when applied to its token" lives. Deciding that ONCE here is what
+            // stops the four shapes from drifting apart — measured: when they
+            // were separate instructions, a lazy niladic call fell through to
+            // the eager one and RAN an effect that was supposed to suspend.
             let Some(cr) = world
                 .value_regs
                 .get(*closure_slot + base)
@@ -2698,8 +2698,11 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 world.value_regs[*dst + base] = None;
                 return;
             };
-            // A niladic apply takes no argument: `apply_callable`'s argument is
-            // `Option`, so the non-suspending shapes share one call.
+            // The argument is read ONCE, here, and travels by value: `run_call`
+            // binds it into the fragment's leading register directly, so nothing
+            // parks it in a scratch slot (`max_call_regs` is what that would
+            // spend — measured: a one-argument `show (1 :: Int)` exhausted it
+            // exactly because the argument was parked).
             let arg_ref = arg.and_then(|a| world.value_regs.get(a + base).copied().flatten());
             let suspensible = *lazy
                 && matches!(
@@ -2708,15 +2711,14 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 );
             if !suspensible {
                 // Runs NOW: an eager application, or a shape that cannot be
-                // suspended (an effect closure, a thunk callee).
+                // suspended.
                 //
-                // The ARGUMENT decides which entry point. `apply_callable`
-                // needs one (it parks it in a scratch slot and passes it to
-                // `run_call`); a NILADIC call binds no parameter, so it runs the
-                // fragment — or the effect — with no argument at all.
-                // `apply_callable` forces the callee itself, so the argument
-                // shape must NOT add a force of its own: an extra `force` is a
-                // second scratch register and a second WHNF walk.
+                // The ARGUMENT decides which entry point, because
+                // `apply_callable` requires one while a niladic call binds no
+                // parameter at all. Neither path parks anything, and neither
+                // adds a `force` of its own — `apply_callable` and `run_call`
+                // force the callee themselves, so an extra `force` here would be
+                // a second WHNF walk.
                 world.value_regs[*dst + base] = match arg_ref {
                     // One argument: `apply_callable` forces the callee and runs
                     // it. No force of our own — that would be a second scratch
