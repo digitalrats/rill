@@ -971,8 +971,8 @@ pub enum ValueInstr {
     /// fragment becomes a [`Value::Callable`](crate::arena::Value::Callable)
     /// over that fragment with no captured environment, and a slot holding a
     /// kernel becomes a [`Value::BuiltinCallable`](crate::arena::Value::BuiltinCallable)
-    /// for it. Both are then applied with [`ValueCallFunc`], so dispatch needs
-    /// no call instruction of its own.
+    /// for it. Both are then applied with [`ValueApply`](Self::ValueApply), so
+    /// dispatch needs no call instruction of its own.
     ValueLoadDictSlot {
         /// Destination value register.
         dst: usize,
@@ -982,22 +982,18 @@ pub enum ValueInstr {
         /// [`DictDesc::methods`] uses).
         slot: usize,
     },
-    /// Call a first-class function value at runtime: dispatches to the
-    /// [`FragmentIr`] referenced by the callable's `fragment` id, binding the
-    /// caller's ONE argument register and copying the fragment's result into
-    /// `dst`.
+    /// Apply a first-class callable.
     ///
     /// ONE argument, because every function in this language is UNARY
     /// (Haskell 2010 §4.3.3 makes application curried: `f a b` IS `(f a) b`).
     /// A multi-argument source form has already been split into a chain of
-    /// one-argument calls by [`Lowerer::emit_call`]. This is the same shape as
-    /// [`ValueCallLazy`](Self::ValueCallLazy); the two differ ONLY in the
-    /// evaluation model (this one is eager, that one suspends a thunk).
+    /// one-argument calls by [`Lowerer::emit_call`].
     ///
-    /// The field used to be `args: Vec<usize>`. That allowed an n-ary call to be
-    /// BUILT, and the interpreter answered `args.first()` — every argument after
-    /// the first was silently dropped at run time, with the `debug_assert!` that
-    /// should have caught it compiled out in release. A single register makes
+    /// The argument field used to be `args: Vec<usize>`. That allowed an n-ary
+    /// call to be BUILT, and the interpreter answered `args.first()` — every
+    /// argument after the first was silently dropped at run time, with the
+    /// `debug_assert!` that should have caught it compiled out in release. A
+    /// single register makes
     /// the n-ary form unrepresentable, so the mistake cannot be written.
     /// Apply a first-class callable.
     ///
@@ -1013,7 +1009,8 @@ pub enum ValueInstr {
     ///   `false` runs it now. Leaving the mode out of the node made four
     ///   instructions out of two flags, and a lazy-mode niladic call that fell
     ///   through to the eager shape RAN an effect that was supposed to suspend
-    ///   (measured before `ValueCallLazyNullary` existed).
+    ///   (measured when a separate lazy-niladic variant was added for it; that
+    ///   variant is gone now — the flag covers the same case).
     ///
     /// The mode is stated here rather than read from [`EvalPolicy`] so the
     /// instruction means what it says where it is emitted; it is redundant with
@@ -1576,12 +1573,12 @@ pub struct Ir {
     /// store for the wrong body, so `main` declared after a five-slot `sum`
     /// received five slots of its own and wrote the rest into the call scratch.
     pub num_value_regs: usize,
-    /// Named function values referenced by [`ValueInstr::ValueCallFunc`].
+    /// Named function values referenced by [`ValueInstr::ValueApply`].
     pub value_funcs: Vec<ValueFunc>,
     /// Compiled function bodies, indexed by [`ValueInstr::ValueMakeClosure`]'s
-    /// `fragment` field and dispatched by [`ValueInstr::ValueCallFunc`].
+    /// `fragment` field and dispatched by [`ValueInstr::ValueApply`].
     /// Function bodies: fragments of the value track, dispatched by
-    /// [`ValueInstr::ValueCallFunc`]. Shared via `Arc` so a dispatch shares the
+    /// [`ValueInstr::ValueApply`]. Shared via `Arc` so a dispatch shares the
     /// fragment without cloning it (no heap allocation on the RT path).
     pub fragments: Vec<std::sync::Arc<FragmentIr>>,
     /// The index of the program's synthetic hole fragment, `Some` iff lowering
