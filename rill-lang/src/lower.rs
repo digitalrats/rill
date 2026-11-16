@@ -2169,11 +2169,11 @@ impl<'a> Lowerer<'a> {
             expected,
             e.span(),
         )?;
-        let (env_reg, _) = self.emit_env_snapshot(&free, e.span(), None)?;
+        let (env_fields, _) = self.emit_env_snapshot(&free, e.span(), None)?;
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueMakeClosure {
             dst,
-            env: env_reg,
+            env_fields,
             fragment: fragment_id,
             lazy: true,
         });
@@ -5372,18 +5372,17 @@ impl<'a> Lowerer<'a> {
                             let remaining = arg_tys.len() - call_args.len();
                             let fragment_id =
                                 self.apply_partial(arg_regs.len(), remaining, *span)?;
-                            let env_reg = self.fresh_value_reg();
+                            // The env is the callable's PAYLOAD: the callee's
+                            // cell first, then the already-applied argument
+                            // registers, so the closure instruction allocates
+                            // the record itself.
                             let mut fields = Vec::with_capacity(1 + arg_regs.len());
                             fields.push(callee_reg);
                             fields.extend(arg_regs.iter().copied());
-                            self.emit_value(ValueInstr::ValueConstructRecord {
-                                dst: env_reg,
-                                fields,
-                            });
                             let dst = self.fresh_value_reg();
                             self.emit_value(ValueInstr::ValueMakeClosure {
                                 dst,
-                                env: env_reg,
+                                env_fields: fields,
                                 fragment: fragment_id,
                                 lazy: false,
                             });
@@ -5662,11 +5661,12 @@ impl<'a> Lowerer<'a> {
                         );
                         self.pending_param_tys = saved_pending;
                         let (fragment_id, ret_ty) = frag?;
-                        let (env_reg, _self_cell) = self.emit_env_snapshot(&free, *span, None)?;
+                        let (env_fields, _self_cell) =
+                            self.emit_env_snapshot(&free, *span, None)?;
                         let dst = self.fresh_value_reg();
                         self.emit_value(ValueInstr::ValueMakeClosure {
                             dst,
-                            env: env_reg,
+                            env_fields,
                             fragment: fragment_id,
                             lazy: false,
                         });
@@ -5705,11 +5705,11 @@ impl<'a> Lowerer<'a> {
                 );
                 self.pending_param_tys = saved_pending;
                 let (fragment_id, ret_ty) = frag?;
-                let (env_reg, _self_cell) = self.emit_env_snapshot(&free, *span, None)?;
+                let (env_fields, _self_cell) = self.emit_env_snapshot(&free, *span, None)?;
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueMakeClosure {
                     dst,
-                    env: env_reg,
+                    env_fields,
                     fragment: fragment_id,
                     lazy: false,
                 });
@@ -5855,11 +5855,12 @@ impl<'a> Lowerer<'a> {
                             None,
                             *span,
                         )?;
-                        let (env_reg, _self_cell) = self.emit_env_snapshot(&free, *span, None)?;
+                        let (env_fields, _self_cell) =
+                            self.emit_env_snapshot(&free, *span, None)?;
                         let x_reg = self.fresh_value_reg();
                         self.emit_value(ValueInstr::ValueMakeClosure {
                             dst: x_reg,
-                            env: env_reg,
+                            env_fields,
                             fragment: fragment_id,
                             lazy: true,
                         });
@@ -10140,11 +10141,11 @@ impl<'a> Lowerer<'a> {
                     declared_result.as_ref(),
                     dspan,
                 )?;
-                let (env_reg, self_cell) = self.emit_env_snapshot(&free, dspan, Some(name))?;
+                let (env_fields, self_cell) = self.emit_env_snapshot(&free, dspan, Some(name))?;
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueMakeClosure {
                     dst,
-                    env: env_reg,
+                    env_fields,
                     fragment: fragment_id,
                     lazy: false,
                 });
@@ -10814,14 +10815,20 @@ impl<'a> Lowerer<'a> {
     /// closure or a pure value) so a mutually-recursive partner (`even`/`odd`)
     /// captures the CELL, not a recompiled closure — recompiling the partner
     /// is exactly what overflowed the compile-time stack. Returns
-    /// `(env_reg, Option<self_cell_reg>)`.
+    /// `(env_fields, Option<self_cell_reg>)`.
+    ///
+    /// The CAPTURES are returned as the list of registers they were lowered
+    /// into, not as a built record: the env is a callable's PAYLOAD, so the
+    /// closure instruction allocates it. Building a record here first meant one
+    /// allocation and one extra instruction per closure whose only consumer was
+    /// the very next instruction.
     fn emit_env_snapshot(
         &mut self,
         free: &[String],
         span: Span,
         self_name: Option<&str>,
-    ) -> Result<(usize, Option<usize>), CompileError> {
-        let mut field_regs = Vec::with_capacity(free.len());
+    ) -> Result<(Vec<usize>, Option<usize>), CompileError> {
+        let mut field_regs: Vec<usize> = Vec::with_capacity(free.len());
         let mut self_cell: Option<usize> = None;
         for name in free {
             // Inside a fragment, a shared-cell decl is a CAPTURE (a
@@ -10864,12 +10871,7 @@ impl<'a> Lowerer<'a> {
                 field_regs.push(r);
             }
         }
-        let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructRecord {
-            dst,
-            fields: field_regs,
-        });
-        Ok((dst, self_cell))
+        Ok((field_regs, self_cell))
     }
 
     /// Whether `name` is a top-level decl that gets a SHARED cell in complete
@@ -11085,12 +11087,12 @@ impl<'a> Lowerer<'a> {
         );
         self.pending_param_tys = saved_pending;
         let (fragment_id, ret_ty) = frag?;
-        let (env_reg, _) = self.emit_env_snapshot(&free, dspan, Some(name))?;
+        let (env_fields, _) = self.emit_env_snapshot(&free, dspan, Some(name))?;
         let dst = self.fresh_value_reg();
         if is_anchor {
             self.emit_value(ValueInstr::ValueMakeClosure {
                 dst,
-                env: env_reg,
+                env_fields,
                 fragment: fragment_id,
                 lazy: false,
             });
@@ -11101,7 +11103,7 @@ impl<'a> Lowerer<'a> {
             // the cell (forcing on demand, memoizing the result).
             self.emit_value(ValueInstr::ValueMakeClosure {
                 dst,
-                env: env_reg,
+                env_fields,
                 fragment: fragment_id,
                 lazy: true,
             });
@@ -11205,15 +11207,10 @@ impl<'a> Lowerer<'a> {
             dst: builtin_reg,
             recipe: instance,
         });
-        let env = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructRecord {
-            dst: env,
-            fields: vec![builtin_reg],
-        });
         let callee_reg = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueMakeClosure {
             dst: callee_reg,
-            env,
+            env_fields: vec![builtin_reg],
             fragment: fid,
             lazy: false,
         });

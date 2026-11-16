@@ -1080,9 +1080,10 @@ pub enum ValueInstr {
     ValueMakeClosure {
         /// Destination value register.
         dst: usize,
-        /// Value register holding the captured environment record ref (a
-        /// dummy `Void` slot when nothing is captured).
-        env: usize,
+        /// The CAPTURED values, in fragment-capture order — the env is this
+        /// instruction's PAYLOAD, so it allocates the record. An empty list
+        /// means the body captures nothing.
+        env_fields: Vec<usize>,
         /// Index into [`Ir::fragments`].
         fragment: usize,
         /// Whether this binding is SUSPENDED (a thunk) rather than an eager
@@ -1692,7 +1693,7 @@ mod value_ir_tests {
     fn lazy_and_force_instructions_exist() {
         let _ = ValueInstr::ValueMakeClosure {
             dst: 0,
-            env: 1,
+            env_fields: Vec::new(),
             fragment: 2,
             lazy: false,
         };

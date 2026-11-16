@@ -2973,7 +2973,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueMakeClosure {
             dst,
-            env,
+            env_fields,
             fragment,
             lazy,
         } => {
@@ -3000,51 +3000,55 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             } else {
                 None
             };
-            // The env register is read by value; the callable COUNTS the env as
-            // a child (like a Record counts its fields), so the creating
-            // register keeps its own ownership and `drop_ref` releases the env
-            // when the callable is freed. An unbound env (v1 named references)
-            // falls back to a fresh Void slot the callable owns outright.
-            let env_ref = match world.value_regs.get(*env + base).copied().flatten() {
-                Some(r) => match world.arena.copy(r) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        if let Some(m) = memo {
-                            world.arena.drop_ref(m);
+            // The env is this instruction's PAYLOAD: the captures are read from
+            // their registers here and the record is allocated once, by the
+            // callable. A capture register that holds no value was faulted
+            // upstream, and that fault is already latched — the closure then has
+            // no value either, unless the fragment captures nothing (a `Void`
+            // env is sound exactly then, because `run_call` reads no capture
+            // cells at all).
+            let mut captures: Vec<crate::arena::ArenaRef> = Vec::with_capacity(env_fields.len());
+            let mut faulted = false;
+            for reg in env_fields {
+                match world.value_regs.get(*reg + base).copied().flatten() {
+                    Some(r) => match world.arena.copy(r) {
+                        Ok(c) => captures.push(c),
+                        Err(_) => {
+                            faulted = true;
+                            break;
                         }
-                        world.value_regs[*dst + base] = None;
-                        return;
+                    },
+                    None => {
+                        faulted = true;
+                        break;
                     }
-                },
+                }
+            }
+            if faulted {
+                for c in captures {
+                    world.arena.drop_ref(c);
+                }
+                if let Some(m) = memo {
+                    world.arena.drop_ref(m);
+                }
+                if ir.fragments[*fragment].num_capture_cells != 0 {
+                    world.value_regs[*dst + base] = None;
+                } else {
+                    world.value_regs[*dst + base] = match world.arena.alloc(Value::Void) {
+                        Ok(v) => Some(v),
+                        Err(_) => None,
+                    };
+                }
+                return;
+            }
+            let env_ref = match alloc_owned(ir, world, Value::Record(captures)) {
+                Some(r) => r,
                 None => {
-                    // An unbound env register means the construction of the
-                    // capture record produced no value — the capture it read had
-                    // been faulted upstream (`ValueConstructRecord` writes
-                    // `None` for an unbound field), and that fault is already
-                    // latched. A `Void` slot is a sound substitute ONLY when the
-                    // fragment captures nothing, because then `run_call` reads
-                    // no capture cells at all. With captures declared, a `Void`
-                    // env would hand the callee an env that cannot be split into
-                    // `[captures…, arguments…]`, so the closure has no value
-                    // here instead.
-                    if ir.fragments[*fragment].num_capture_cells != 0 {
-                        if let Some(m) = memo {
-                            world.arena.drop_ref(m);
-                        }
-                        world.value_regs[*dst + base] = None;
-                        return;
+                    if let Some(m) = memo {
+                        world.arena.drop_ref(m);
                     }
-                    match world.arena.alloc(Value::Void) {
-                        Ok(v) => v,
-                        Err((err, _)) => {
-                            if let Some(m) = memo {
-                                world.arena.drop_ref(m);
-                            }
-                            world.value_regs[*dst + base] = None;
-                            let _ = err;
-                            return;
-                        }
-                    }
+                    world.value_regs[*dst + base] = None;
+                    return;
                 }
             };
             world.value_regs[*dst + base] = alloc_owned(
@@ -8460,7 +8464,7 @@ mod closure_dispatch_tests {
                     ValueInstr::ValueBindCell { dst: 0 },
                     ValueInstr::ValueMakeClosure {
                         dst: 1,
-                        env: 0,
+                        env_fields: Vec::new(),
                         fragment: 0,
                         lazy: false,
                     },
@@ -8608,7 +8612,7 @@ mod closure_dispatch_tests {
                         ValueInstr::ValueBindCell { dst: 0 },
                         ValueInstr::ValueMakeClosure {
                             dst: 1,
-                            env: 0,
+                            env_fields: Vec::new(),
                             fragment: 0,
                             lazy: true,
                         },
@@ -8644,7 +8648,7 @@ mod closure_dispatch_tests {
                             ValueInstr::ValueBindCell { dst: 0 },
                             ValueInstr::ValueMakeClosure {
                                 dst: 1,
-                                env: 0,
+                                env_fields: Vec::new(),
                                 fragment: 1,
                                 lazy: false,
                             },
@@ -9625,7 +9629,7 @@ mod lazy_track_tests {
                     ValueInstr::ValueConstDouble { dst: 2, value: 1.5 },
                     ValueInstr::ValueMakeClosure {
                         dst: 1,
-                        env: 0,
+                        env_fields: Vec::new(),
                         fragment: 0,
                         lazy: true,
                     },
@@ -9689,7 +9693,7 @@ mod lazy_track_tests {
                 instrs: vec![
                     ValueInstr::ValueMakeClosure {
                         dst: 1,
-                        env: 0,
+                        env_fields: Vec::new(),
                         fragment: 1,
                         lazy: true,
                     },
@@ -9725,7 +9729,7 @@ mod lazy_track_tests {
             vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueMakeClosure {
                     dst: 1,
-                    env: 0,
+                    env_fields: Vec::new(),
                     fragment: 0,
                     lazy: true,
                 }],
