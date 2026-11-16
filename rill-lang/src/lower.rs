@@ -4123,8 +4123,9 @@ impl<'a> Lowerer<'a> {
                     }
                     let bangs = self.ctor_payload_bangs(&sum_name, ctor_idx);
                     let mut payload_regs = Vec::with_capacity(call_args.len());
+                    let mut payload_tys: Vec<ValueTy> = Vec::with_capacity(call_args.len());
                     for (i, a) in call_args.iter().enumerate() {
-                        let (pr, _) = self.lower_value(a)?;
+                        let (pr, pt) = self.lower_value(a)?;
                         // A strict payload (`C !Int`, Haskell 2010) forces its
                         // argument to WHNF at construction.
                         let pr = if bangs.get(i).copied().unwrap_or(false) {
@@ -4138,6 +4139,7 @@ impl<'a> Lowerer<'a> {
                             pr
                         };
                         payload_regs.push(pr);
+                        payload_tys.push(pt);
                     }
                     let dst = self.fresh_value_reg();
                     // `(:)` builds the LAZY spine: `Value::Cons(head, tail)` with
@@ -4158,7 +4160,24 @@ impl<'a> Lowerer<'a> {
                             payload: payload_regs,
                         });
                     }
-                    return Ok((dst, ValueTy::Con(self.env.intern(&sum_name), vec![])));
+                    // The constructor application's static type keeps its
+                    // type ARGUMENTS. Returning the bare head (`Tuple2`, `Maybe`)
+                    // lost them, and a lost argument is not cosmetic: the very
+                    // next dispatch on the value could no longer solve its class
+                    // variable, so `rangeSize b` inside `listArray` matched the
+                    // INSTANCE HEAD `Tuple2` instead of `Tuple2 i i` and was
+                    // refused as "recursive typeclass method". The record branch
+                    // below has always derived them from its fields; the
+                    // positional one did not.
+                    let arg_tys = {
+                        let fields: Vec<(String, ValueTy, bool)> = payload
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| (format!("#{i}"), t.clone(), false))
+                            .collect();
+                        record_args_from_fields(&fields, &payload_tys)
+                    };
+                    return Ok((dst, ValueTy::Con(self.env.intern(&sum_name), arg_tys)));
                 }
                 // Newtype constructor: `Hz 440.0` wraps its single argument.
                 if self.env.newtype_of_ctor(name).is_some() {
@@ -4341,9 +4360,6 @@ impl<'a> Lowerer<'a> {
                                 &cv_subst,
                             );
                             if self.method_lifting.contains(&key) {
-                                if std::env::var("RILL_REC3").is_ok() {
-                                    eprintln!("REC3 refuse name={name} ty_name={ty_name} key={key:?} cv={cv_subst:?}");
-                                }
                                 return Err(CompileError::Type {
                                     msg: format!(
                                         "recursive typeclass method `{name}` for type `{ty_name}` key={key:?}"
