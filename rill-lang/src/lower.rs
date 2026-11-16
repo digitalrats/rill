@@ -3005,7 +3005,7 @@ impl<'a> Lowerer<'a> {
                             let plain = matches!(
                                 &decl,
                                 Decl::Eval { body, .. }
-                                    if matches!(body, Expr::Lambda { params, .. } if params.len() == 1)
+                                    if matches!(body, Expr::Lambda { .. })
                             ) && decl.sig().is_none()
                                 && !crate::reduce::has_bang_param(&decl)
                                 && !self.env.is_constrained(&head_name, self.module);
@@ -4464,11 +4464,11 @@ impl<'a> Lowerer<'a> {
                                     let mut expr = Expr::apply_chain(name.to_string(), args, *span);
                                     for l in lambdas.iter().rev() {
                                         expr = Expr::Lambda {
-                                            params: vec![Param {
+                                            param: Box::new(Param {
                                                 name: l.clone(),
                                                 span: *span,
                                                 bang: false,
-                                            }],
+                                            }),
                                             body: Box::new(expr),
                                             span: *span,
                                         };
@@ -5549,80 +5549,20 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            Expr::Lambda { params, body, span } => {
-                // CURRyING, at the layer that owns the shape: `\x y -> e` IS
-                // `\x -> \y -> e` (Haskell 2010 §4.4.3.1), and the execution
-                // system only ever applies ONE argument (`apply_callable` takes
-                // `callee` and `arg`). Compiling an n-parameter lambda as one
-                // n-ary fragment therefore materialized an arity the runtime does
-                // not have — measured: `f x y` produced fragments with
-                // two fragments, one argument each.
-                //
-                // Rewriting the NODE (not the fragment constructor) keeps every
-                // existing one-argument path intact: the outer lambda is compiled
-                // by the ordinary code below, and its body is the next lambda,
-                // which lowers as a closure over the first parameter.
-                if params.len() > 1 {
-                    // The FULL parameter type list must survive the rewrite: the
-                    // recursion re-enters this arm for each level, and each level
-                    // consumes ONE type (`pending_param_tys`). Handing the list
-                    // over explicitly keeps the levels aligned with the types —
-                    // without it `tail` received its SECOND parameter's type
-                    // (`tail expects a List, got Some(Double)`).
-                    let saved_pending = self.pending_param_tys.take();
-                    let mut all_tys: Vec<ValueTy> = match &saved_pending {
-                        Some(p) if p.len() >= params.len() => p.clone(),
-                        // The expected type is a NEST of unary arrows, so its
-                        // parameter list is flattened out of the nest — there is
-                        // no flat vector to compare lengths with.
-                        _ => match &expected {
-                            Some(ty @ ValueTy::Thunk(..)) => {
-                                let (flat, _) = crate::types::ty::flatten_thunk(ty);
-                                if flat.len() == params.len() {
-                                    flat.iter().map(|a| (*a).clone()).collect()
-                                } else {
-                                    vec![ValueTy::Double; params.len()]
-                                }
-                            }
-                            _ => vec![ValueTy::Double; params.len()],
-                        },
-                    };
-                    let first_ty = all_tys.remove(0);
-                    self.pending_param_tys = Some(all_tys);
-                    let inner = Expr::Lambda {
-                        params: params[1..].to_vec(),
-                        body: body.clone(),
-                        span: *span,
-                    };
-                    let outer = Expr::Lambda {
-                        params: vec![params[0].clone()],
-                        body: Box::new(inner),
-                        span: *span,
-                    };
-                    // The OUTER level gets `[first_ty]`; the remaining types are
-                    // already in `pending_param_tys` for the nested call.
-                    let outer_expected = ValueTy::thunk(
-                        first_ty,
-                        expected.cloned().unwrap_or_else(|| {
-                            nest_value_thunk(
-                                &params[1..]
-                                    .iter()
-                                    .map(|_| ValueTy::Double)
-                                    .collect::<Vec<_>>(),
-                                ValueTy::Double,
-                            )
-                        }),
-                    );
-                    let out = self.lower_value_expected(&outer, Some(&outer_expected));
-                    self.pending_param_tys = saved_pending;
-                    return out;
-                }
+            Expr::Lambda { param, body, span } => {
+                // ONE parameter per node, so the currying this arm used to do
+                // (`\x y -> e` rewritten into `\x -> \y -> e`) has nothing left
+                // to rewrite: the PARSER and `Param::lambda_wrap` build the nest,
+                // and every later consumer sees one parameter. Measured before
+                // the change, this arm held an n-ary normalization whose type
+                // bookkeeping (`pending_param_tys`, a flattened expected nest)
+                // existed only to realign the levels it had just split.
                 // A lambda literal lowers to a FragmentIr (compiled once, shared
                 // across every closure it creates) plus a by-value snapshot of
                 // its free variables in an env Record. The closure references
                 // the env; `ValueCallFunc` dispatches the fragment with the env
                 // fields bound as a temporary cell frame.
-                let param_names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+                let param_names: HashSet<String> = std::iter::once(param.name.clone()).collect();
                 let free = self.free_vars(body, &param_names);
                 // A named lambda-literal definition carries its resolved
                 // parameter types from inference (set by `lower_value_ref`); an
@@ -5662,36 +5602,44 @@ impl<'a> Lowerer<'a> {
                         },
                     };
                 if let Some(tys) = &recorded_params {
-                    if tys.len() == params.len()
-                        && tys.iter().all(|t| !matches!(t, ValueTy::Var(_)))
-                    {
-                        self.pending_param_tys = saved_pending.clone();
-                        let frag = self.lower_fragment(
-                            params,
-                            body,
-                            &free,
-                            &self.capture_tys(&free),
-                            tys,
-                            body_expected.as_ref(),
-                            *span,
-                        );
-                        self.pending_param_tys = saved_pending;
-                        let (fragment_id, ret_ty) = frag?;
-                        let (env_fields, _self_cell) =
-                            self.emit_env_snapshot(&free, *span, None)?;
-                        let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueMakeClosure {
-                            dst,
-                            env_fields,
-                            fragment: fragment_id,
-                            lazy: false,
-                        });
-                        return Ok((dst, nest_value_thunk(tys, ret_ty)));
+                    // Each Lambda level has its OWN span (`\a -> \b -> e` gives
+                    // the two parameters distinct source positions, measured), so
+                    // the record for THIS place is exactly this node's parameter
+                    // type. No tail travels anywhere: the nested level finds its
+                    // own entry under its own span.
+                    if let Some(head_ty) = tys.first() {
+                        if tys.iter().all(|t| !matches!(t, ValueTy::Var(_))) {
+                            let frag = self.lower_fragment(
+                                std::slice::from_ref(param),
+                                body,
+                                &free,
+                                &self.capture_tys(&free),
+                                std::slice::from_ref(head_ty),
+                                body_expected.as_ref(),
+                                *span,
+                            );
+                            self.pending_param_tys = saved_pending;
+                            let (fragment_id, ret_ty) = frag?;
+                            let (env_fields, _self_cell) =
+                                self.emit_env_snapshot(&free, *span, None)?;
+                            let dst = self.fresh_value_reg();
+                            self.emit_value(ValueInstr::ValueMakeClosure {
+                                dst,
+                                env_fields,
+                                fragment: fragment_id,
+                                lazy: false,
+                            });
+                            return Ok((dst, ValueTy::thunk(head_ty.clone(), ret_ty)));
+                        }
                     }
                 }
+                // ONE parameter type. The pending channel still carries a TAIL
+                // for a curried definition whose remaining levels are still to
+                // come (`take = \n -> \xs -> …` hands `[List]` down), so this
+                // level consumes the head and leaves the rest where it found it.
                 let param_tys: Vec<ValueTy> = match saved_pending.clone() {
-                    Some(mut pending) if pending.len() >= params.len() => {
-                        let rest = pending.split_off(params.len());
+                    Some(mut pending) if !pending.is_empty() => {
+                        let rest = pending.split_off(1);
                         if !rest.is_empty() {
                             self.pending_param_tys = Some(rest);
                         }
@@ -5701,17 +5649,16 @@ impl<'a> Lowerer<'a> {
                     None => match &expected {
                         Some(ty @ ValueTy::Thunk(..)) => {
                             let (flat, _) = crate::types::ty::flatten_thunk(ty);
-                            if flat.len() == params.len() {
-                                flat.iter().map(|a| (*a).clone()).collect()
-                            } else {
-                                vec![ValueTy::Double; params.len()]
+                            match flat.first() {
+                                Some(a) => vec![(*a).clone()],
+                                None => vec![ValueTy::Double],
                             }
                         }
-                        _ => vec![ValueTy::Double; params.len()],
+                        _ => vec![ValueTy::Double],
                     },
                 };
                 let frag = self.lower_fragment(
-                    params,
+                    std::slice::from_ref(param),
                     body,
                     &free,
                     &self.capture_tys(&free),
@@ -6466,11 +6413,11 @@ impl<'a> Lowerer<'a> {
         let mut lam = Expr::apply_chain(name.to_string(), args, span);
         for p in names.into_iter().rev() {
             lam = Expr::Lambda {
-                params: vec![Param {
+                param: Box::new(Param {
                     name: p,
                     span,
                     bang: false,
-                }],
+                }),
                 body: Box::new(lam),
                 span,
             };
@@ -6898,11 +6845,9 @@ impl<'a> Lowerer<'a> {
         self.value_locals.push(scope);
         self.value_local_ctors.push(ctor_scope);
         let res = if params.len() > 1 {
-            let remaining = Expr::Lambda {
-                params: params[1..].to_vec(),
-                body: Box::new(body),
-                span,
-            };
+            // The remaining parameters are a λ-NEST, built by the one helper
+            // that knows a lambda binds one parameter (`Param::lambda_wrap`).
+            let remaining = Param::lambda_wrap(&params[1..], body);
             self.lower_value_expected(&remaining, result_expected)
         } else {
             self.lower_with_where_defs(decl.where_decls(), &body, result_expected)
@@ -7335,11 +7280,8 @@ impl<'a> Lowerer<'a> {
                 .collect::<Result<Vec<_>, _>>()?;
             self.value_locals.push(scope);
             self.value_local_ctors.push(ctor_scope);
-            let remaining = Expr::Lambda {
-                params: decl_params[call_args.len()..].to_vec(),
-                body: Box::new(unpeeled_body.clone()),
-                span,
-            };
+            let remaining =
+                Param::lambda_wrap(&decl_params[call_args.len()..], unpeeled_body.clone());
             let saved_pending = self.pending_param_tys.take();
             self.pending_param_tys = Some(remaining_tys);
             let res =
@@ -7616,11 +7558,7 @@ impl<'a> Lowerer<'a> {
             // ordinary path would use — the applied arguments are captured in
             // scope as locals).
             let remaining_tys: Vec<ValueTy> = param_tys[call_args.len()..].to_vec();
-            let remaining = Expr::Lambda {
-                params: params[call_args.len()..].to_vec(),
-                body: Box::new(uncurried_body.clone()),
-                span,
-            };
+            let remaining = Param::lambda_wrap(&params[call_args.len()..], uncurried_body.clone());
             let saved_pending = self.pending_param_tys.take();
             self.pending_param_tys = Some(remaining_tys);
             let res = self.lower_value_expected(&remaining, expected);
@@ -8199,17 +8137,17 @@ impl<'a> Lowerer<'a> {
             // Rebuild the operator call the kernel understands.
             let call = Expr::apply_chain(name.to_string(), vec![lhs, rhs], span);
             let lam = Expr::Lambda {
-                params: vec![Param {
+                param: Box::new(Param {
                     name: a,
                     span,
                     bang: false,
-                }],
+                }),
                 body: Box::new(Expr::Lambda {
-                    params: vec![Param {
+                    param: Box::new(Param {
                         name: b,
                         span,
                         bang: false,
-                    }],
+                    }),
                     body: Box::new(call),
                     span,
                 }),
@@ -8261,11 +8199,11 @@ impl<'a> Lowerer<'a> {
         let mut lam = body;
         for p in body_params.into_iter().rev() {
             lam = Expr::Lambda {
-                params: vec![Param {
+                param: Box::new(Param {
                     name: p,
                     span,
                     bang: false,
-                }],
+                }),
                 body: Box::new(lam),
                 span,
             };
@@ -9708,20 +9646,20 @@ impl<'a> Lowerer<'a> {
         let rhs = Expr::Ref(b.clone(), span);
         let arith = Expr::apply_chain(op.to_string(), vec![lhs, rhs], span);
         let inner = Expr::Lambda {
-            params: vec![Param {
+            param: Box::new(Param {
                 name: b,
                 span,
                 bang: false,
-            }],
+            }),
             body: Box::new(arith),
             span,
         };
         let outer = Expr::Lambda {
-            params: vec![Param {
+            param: Box::new(Param {
                 name: a,
                 span,
                 bang: false,
-            }],
+            }),
             body: Box::new(inner),
             span,
         };
@@ -9923,11 +9861,11 @@ impl<'a> Lowerer<'a> {
             let mut lam = construct;
             for p in names.into_iter().rev() {
                 lam = Expr::Lambda {
-                    params: vec![Param {
+                    param: Box::new(Param {
                         name: p,
                         span,
                         bang: false,
-                    }],
+                    }),
                     body: Box::new(lam),
                     span,
                 };
@@ -9974,11 +9912,11 @@ impl<'a> Lowerer<'a> {
                 };
                 let param = format!("$selector_{name}_arg");
                 let lam = Expr::Lambda {
-                    params: vec![Param {
+                    param: Box::new(Param {
                         name: param.clone(),
                         span,
                         bang: false,
-                    }],
+                    }),
                     body: Box::new(Expr::FieldProject {
                         record: Box::new(Expr::Ref(param, span)),
                         field: name.to_string(),
@@ -10142,9 +10080,23 @@ impl<'a> Lowerer<'a> {
                     .cloned()
                     .unwrap_or_else(|| vec![ValueTy::Double; decl_params.len()]);
                 let declared_result = self.declared_result_leaf(name);
+                // A FRAGMENT binds ONE parameter, and `effective_decl_params`
+                // has peeled EVERY head λ into `decl_params` — the body it
+                // returns is bare. So a multi-parameter definition must have its
+                // TAIL re-wrapped as a λ-nest before the fragment is compiled:
+                // `f a b = e` is `\\a -> \\b -> e` (Haskell 2010 §4.4.3.1), and
+                // binding the whole list in one fragment would ask the runtime
+                // for an n-ary call it does not have. Measured: binding only
+                // `decl_params[..1]` while passing the bare body left `b`
+                // unbound ("unknown `b` in value lowering").
+                let frag_body = if decl_params.len() > 1 {
+                    Param::lambda_wrap(&decl_params[1..], body.clone())
+                } else {
+                    body.clone()
+                };
                 let (fragment_id, ret_ty) = self.lower_fragment(
-                    &decl_params,
-                    &body,
+                    &decl_params[..1],
+                    &frag_body,
                     &free,
                     &self.capture_tys(&free),
                     &param_tys,
@@ -10531,10 +10483,8 @@ impl<'a> Lowerer<'a> {
                     // mutually recursive, and a `where`-bound function routinely
                     // calls a sibling value binding).
                     let mut decl_bound = inner.clone();
-                    if let Expr::Lambda { params, .. } = d.body() {
-                        for p in params {
-                            decl_bound.insert(p.name.clone());
-                        }
+                    if let Expr::Lambda { param, .. } = d.body() {
+                        decl_bound.insert(param.name.clone());
                     }
                     self.free_vars_impl(d.body(), &decl_bound, out, seen);
                 }
@@ -10574,11 +10524,9 @@ impl<'a> Lowerer<'a> {
                 self.free_vars_impl(then, bound, out, seen);
                 self.free_vars_impl(els, bound, out, seen);
             }
-            Expr::Lambda { params, body, .. } => {
+            Expr::Lambda { param, body, .. } => {
                 let mut inner = bound.clone();
-                for p in params {
-                    inner.insert(p.name.clone());
-                }
+                inner.insert(param.name.clone());
                 self.free_vars_impl(body, &inner, out, seen);
             }
             Expr::ActorParam { default, .. } => {
@@ -10670,45 +10618,38 @@ impl<'a> Lowerer<'a> {
         // List, got Some(Double)`. Normalizing both here makes "one parameter,
         // several types" and "several parameters, one fragment" unrepresentable
         // instead of silently misleading one of the two consumers.
+        // ONE parameter per FRAGMENT, and several parameters are a λ-NEST:
+        // `f a b = e` is `\a -> \b -> e` (Haskell 2010 §4.4.3.1), and the
+        // runtime applies exactly one argument. A caller that hands several
+        // parameters is normalized HERE — the one place a fragment is built —
+        // so no consumer has to know the rule.
         if params.len() > 1 {
-            let inner = Expr::Lambda {
-                params: params[1..].to_vec(),
-                body: Box::new(body.clone()),
-                span,
-            };
+            // The CAPTURES are this level's, not the whole body's: the parameters
+            // this rewrite moves into the nested λ are BOUND there, so they must
+            // not be captured here. `free` was computed against the whole
+            // parameter list, so it is recomputed against the HEAD alone —
+            // measured: reusing it captured `b` for the outer level, and the
+            // inner level then read an unbound name.
+            let rest = Param::lambda_wrap(&params[1..], body.clone());
+            let head_bound: HashSet<String> = std::iter::once(params[0].name.clone()).collect();
+            let head_free = self.free_vars(&rest, &head_bound);
+            let head_capture_tys = self.capture_tys(&head_free);
             let head_ty = param_tys.first().cloned().unwrap_or(ValueTy::Double);
             let tail_tys: Vec<ValueTy> = param_tys.iter().skip(1).cloned().collect();
-            // A DICTIONARY SLOT cannot use a capture: `ValueLoadDictSlot` builds
-            // its callable with an EMPTY env ("a dictionary method captures
-            // nothing"). `slice_curried_method_body` is what makes a slot legal,
-            // by compiling the body as ONE fragment that takes every parameter
-            // in its leading registers.
-            // This fragment's body is now the INNER λ, not the original body, so
-            // `expected_body` has to be converted with it: `expected_body`
-            // describes `bind x (\y -> …)` (an `IO b`), while the inner λ has
-            // type `a -> IO b`. Passing the unconverted type made the inner
-            // `return` — a result-directed method — see `IO b` where its own
-            // result `IO b` was expected, which is how `fmap`'s synthesized body
-            // lost the resolution of `pure` and the whole IO monad tower became
-            // a gap. Carrying the type on the λ ALSO removes the need to seed
-            // `pending_param_tys`: the expected type names every inner
-            // parameter, so the Lambda arm derives them from there.
+            // The tail's types belong to the levels this rewrite creates, and
+            // the expected body type must become the inner λ's result.
             let inner_expected = expected_body
                 .cloned()
                 .map(|ret| nest_value_thunk(&tail_tys, ret));
-            // An UNSIGNED definition has no result type to convert, so the inner
-            // λ's parameter types arrive through the pending channel instead
-            // (`take = \n -> \xs -> …` carries `[Double, List]`; without the
-            // hand-over `xs` defaulted to `Double` and `tail xs` failed).
             let saved_pending = self.pending_param_tys.take();
             if !tail_tys.is_empty() {
                 self.pending_param_tys = Some(tail_tys);
             }
             let out = self.lower_fragment(
                 &params[..1],
-                &inner,
-                free,
-                capture_tys,
+                &rest,
+                &head_free,
+                &head_capture_tys,
                 std::slice::from_ref(&head_ty),
                 inner_expected.as_ref(),
                 span,
@@ -11046,7 +10987,9 @@ impl<'a> Lowerer<'a> {
         // but that arity is CURRIED at this level too: `Pair a b` is
         // `(Pair a) b`, and each step applies one argument.
         let decl_params: Vec<crate::ast::Param> = match body {
-            Expr::Lambda { params, .. } => params[..1].to_vec(),
+            // ONE parameter per node, and the lambda above it is already
+            // stripped, so this level's parameter IS the whole list.
+            Expr::Lambda { param, .. } => vec![(**param).clone()],
             _ => Vec::new(),
         };
         let body = match body {
@@ -12663,11 +12606,13 @@ fn unwrap_leading_lambdas(mut params: Vec<String>, mut body: Expr) -> (Vec<Strin
     loop {
         match body {
             Expr::Lambda {
-                params: ls,
+                param: lam_param,
                 body: inner,
                 ..
             } => {
-                params.extend(ls.iter().map(|p| p.name.clone()));
+                // ONE parameter per node: a curried spelling is a NEST, so each
+                // turn of this loop peels exactly one level.
+                params.push(lam_param.name.clone());
                 body = *inner;
             }
             other => return (params, other),
@@ -12846,16 +12791,14 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             els: Box::new(rename_bound(els, renames)),
             span: *span,
         },
-        Expr::Lambda { params, body, span } => {
-            // A nested lambda rebinds its own parameters: drop them so an inner
+        Expr::Lambda { param, body, span } => {
+            // A nested lambda rebinds its own parameter: drop it so an inner
             // binder of the same spelling as a method parameter keeps its own
             // binding (`\m -> …` inside `bind m f`'s body).
             let mut inner = renames.clone();
-            for p in params {
-                inner.remove(&p.name);
-            }
+            inner.remove(&param.name);
             Expr::Lambda {
-                params: params.clone(),
+                param: param.clone(),
                 body: Box::new(rename_bound(body, &inner)),
                 span: *span,
             }
@@ -14258,9 +14201,12 @@ mod tests {
         let renamed = rename_bound(decl.body(), &renames);
         let text = format!("{renamed:?}");
         // The inner λ rebinds `m`, so neither its binder nor its body reference
-        // is renamed: the shadowing rule holds.
+        // is renamed: the shadowing rule holds. The binder is ONE parameter
+        // (`param:`), because a lambda node binds one — asserting the old
+        // `params: [...]` list would pin a shape the model no longer has, and
+        // would pass only while the n-ary form was still representable.
         assert!(
-            text.contains("params: [Param { name: \"m\""),
+            text.contains("Lambda { param: Param { name: \"m\""),
             "the inner λ must keep its own `m` binder: {text}"
         );
         assert!(

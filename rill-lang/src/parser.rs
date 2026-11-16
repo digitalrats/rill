@@ -746,11 +746,11 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, CompileError> {
         let span = self.span_from(start);
         let callee = Expr::Lambda {
-            params: vec![Param {
+            param: Box::new(Param {
                 name: param,
                 span,
                 bang: false,
-            }],
+            }),
             body: Box::new(body),
             span,
         };
@@ -2739,7 +2739,7 @@ impl<'a> Parser<'a> {
                     body = match pattern {
                         // A variable parameter is the ordinary λ.
                         None => Expr::Lambda {
-                            params: vec![param],
+                            param: Box::new(param),
                             body: Box::new(body),
                             span,
                         },
@@ -2750,7 +2750,7 @@ impl<'a> Parser<'a> {
                         Some(pat) => {
                             let scrutinee = Expr::Ref(param.name.clone(), level_span);
                             Expr::Lambda {
-                                params: vec![param.clone()],
+                                param: Box::new(param.clone()),
                                 body: Box::new(Expr::Match {
                                     scrutinee: Box::new(scrutinee),
                                     arms: vec![crate::ast::MatchArm {
@@ -3666,13 +3666,11 @@ mod tests {
         // Haskell 2010 §4.4.3.1: `main f x = body` IS `main = \f -> \x -> body`.
         assert_eq!(main.arity(), 2);
         match main.body() {
-            Expr::Lambda { params, body, .. } => {
-                assert_eq!(params.len(), 1);
-                assert_eq!(params[0].name, "f");
+            Expr::Lambda { param, body, .. } => {
+                assert_eq!(param.name, "f");
                 match body.as_ref() {
-                    Expr::Lambda { params, body, .. } => {
-                        assert_eq!(params.len(), 1);
-                        assert_eq!(params[0].name, "x");
+                    Expr::Lambda { param, body, .. } => {
+                        assert_eq!(param.name, "x");
                         // `1.0 * 0.5` is the method application `(*) 1.0 0.5`.
                         assert!(
                             matches!(curry_head(body.as_ref()), Some(("*", args)) if args.len() == 2)
@@ -3697,8 +3695,8 @@ mod tests {
             Decl::Eval { name, body, .. } => {
                 assert_eq!(name, "osc");
                 assert!(
-                    matches!(body, Expr::Lambda { params, .. }
-                        if params.len() == 1 && params[0].name == "freq"),
+                    matches!(body, Expr::Lambda { param, .. }
+                        if param.name == "freq"),
                     "`osc freq = …` must be `osc = \\freq -> …`, got {body:?}"
                 );
                 assert_eq!(main.where_decls()[0].arity(), 1);
@@ -3709,8 +3707,8 @@ mod tests {
             Decl::Eval { name, body, .. } => {
                 assert_eq!(name, "lpf");
                 assert!(
-                    matches!(body, Expr::Lambda { params, .. }
-                        if params.len() == 1 && params[0].name == "cut"),
+                    matches!(body, Expr::Lambda { param, .. }
+                        if param.name == "cut"),
                     "`lpf cut = …` must be `lpf = \\cut -> …`, got {body:?}"
                 );
                 assert_eq!(main.where_decls()[1].arity(), 1);
@@ -5019,9 +5017,8 @@ mod tests {
     #[test]
     fn backslash_lambda_is_unary() {
         match body("main = \\x -> x + 1.0") {
-            Expr::Lambda { params, body, .. } => {
-                assert_eq!(params.len(), 1);
-                assert_eq!(params[0].name, "x");
+            Expr::Lambda { param, body, .. } => {
+                assert_eq!(param.name, "x");
                 assert!(matches!(curry_head(body.as_ref()), Some(("+", args)) if args.len() == 2));
             }
             other => panic!("expected Lambda, got {other:?}"),
@@ -5107,10 +5104,9 @@ mod tests {
         let main = p.main_decl().unwrap();
         assert_eq!(main.arity(), 1);
         match main.body() {
-            Expr::Lambda { params, .. } => {
-                assert_eq!(params.len(), 1);
-                assert_eq!(params[0].name, "x");
-                assert!(params[0].bang, "`!x` must set Param.bang");
+            Expr::Lambda { param, .. } => {
+                assert_eq!(param.name, "x");
+                assert!(param.bang, "`!x` must set Param.bang");
             }
             other => panic!("expected `main = \\!x -> 1.0`, got {other:?}"),
         }
@@ -5120,13 +5116,13 @@ mod tests {
     fn bang_param_survives_currying() {
         // `f a !x = …` curries into `f = \a -> \!x -> …`; the marker is kept.
         match body("main a !x = 1.0") {
-            Expr::Lambda { params, body, .. } => {
-                assert_eq!(params[0].name, "a");
-                assert!(!params[0].bang);
+            Expr::Lambda { param, body, .. } => {
+                assert_eq!(param.name, "a");
+                assert!(!param.bang);
                 match body.as_ref() {
-                    Expr::Lambda { params, .. } => {
-                        assert_eq!(params[0].name, "x");
-                        assert!(params[0].bang);
+                    Expr::Lambda { param, .. } => {
+                        assert_eq!(param.name, "x");
+                        assert!(param.bang);
                     }
                     other => panic!("expected nested lambda, got {other:?}"),
                 }
@@ -5138,10 +5134,9 @@ mod tests {
     #[test]
     fn bang_lambda_param_parses() {
         match body("main = \\ !x -> x") {
-            Expr::Lambda { params, .. } => {
-                assert_eq!(params.len(), 1);
-                assert_eq!(params[0].name, "x");
-                assert!(params[0].bang);
+            Expr::Lambda { param, .. } => {
+                assert_eq!(param.name, "x");
+                assert!(param.bang);
             }
             other => panic!("expected Lambda, got {other:?}"),
         }

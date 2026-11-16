@@ -1192,25 +1192,15 @@ pub(crate) fn split_curried_params(
 ) -> (Vec<crate::ast::Param>, Expr) {
     let mut params = params.to_vec();
     let mut body = body.clone();
+    // Each peel is ONE level, because a lambda node binds one parameter: a
+    // curried spelling is already a nest, so there is no inner list to split.
     while params.len() < arity {
         let (first, rest) = match &body {
             Expr::Lambda {
-                params: lam,
+                param: lam_param,
                 body: inner,
-                span,
-            } if !lam.is_empty() => {
-                let first = lam[0].clone();
-                let rest = if lam.len() == 1 {
-                    (**inner).clone()
-                } else {
-                    Expr::Lambda {
-                        params: lam[1..].to_vec(),
-                        body: inner.clone(),
-                        span: *span,
-                    }
-                };
-                (first, rest)
-            }
+                ..
+            } => ((**lam_param).clone(), (**inner).clone()),
             _ => break,
         };
         params.push(first);

@@ -680,14 +680,9 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             render_expr(els, buf, 0)?;
             Ok(())
         }
-        Expr::Lambda { params, body, .. } => {
+        Expr::Lambda { param, body, .. } => {
             write!(buf, "\\").ok();
-            for (i, p) in params.iter().enumerate() {
-                if i > 0 {
-                    write!(buf, " ").ok();
-                }
-                write!(buf, "{}{}", if p.bang { "!" } else { "" }, p.name).ok();
-            }
+            write!(buf, "{}{}", if param.bang { "!" } else { "" }, param.name).ok();
             write!(buf, " -> ").ok();
             render_expr(body, buf, 0)?;
             Ok(())
@@ -922,11 +917,11 @@ mod tests {
                 module: crate::types::ty::ModuleId::default(),
                 name: "main".into(),
                 body: Expr::Lambda {
-                    params: vec![crate::ast::Param {
+                    param: Box::new(crate::ast::Param {
                         name: "gain".into(),
                         span: span(),
                         bang: false,
-                    }],
+                    }),
                     body: Box::new(Expr::apply_chain(
                         "*",
                         vec![fl("2.0"), Expr::Ref("gain".into(), span())],
@@ -956,11 +951,11 @@ mod tests {
                 module: crate::types::ty::ModuleId::default(),
                 name: "double".into(),
                 body: Expr::Lambda {
-                    params: vec![crate::ast::Param {
+                    param: Box::new(crate::ast::Param {
                         name: "x".into(),
                         span: span(),
                         bang: false,
-                    }],
+                    }),
                     body: Box::new(Expr::apply_chain(
                         "*",
                         vec![Expr::Ref("x".into(), span()), fl("2.0")],

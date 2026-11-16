@@ -151,17 +151,15 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             els: Box::new(substitute(els, subst)),
             span: *span,
         },
-        Expr::Lambda { params, body, span } => {
-            // A lambda rebinds its parameters inside the body: drop them from
-            // the substitution so an outer binding of the same spelling is not
+        Expr::Lambda { param, body, span } => {
+            // A lambda rebinds its parameter inside the body: drop it from the
+            // substitution so an outer binding of the same spelling is not
             // inlined into the lambda. Free names substituted before the lambda
             // become by-value captures (correct for the env-snapshot model).
             let mut inner = subst.clone();
-            for p in params {
-                inner.remove(&p.name);
-            }
+            inner.remove(&param.name);
             Expr::Lambda {
-                params: params.clone(),
+                param: param.clone(),
                 body: Box::new(substitute(body, &inner)),
                 span: *span,
             }
@@ -574,12 +572,10 @@ pub(crate) fn is_self_recursive(decl: &Decl) -> bool {
 pub(crate) fn has_bang_param(decl: &Decl) -> bool {
     let mut body = decl.body();
     while let Expr::Lambda {
-        params,
-        body: inner,
-        ..
+        param, body: inner, ..
     } = body
     {
-        if params.iter().any(|p| p.bang) {
+        if param.bang {
             return true;
         }
         body = inner;
@@ -624,15 +620,15 @@ fn unary_reduct<'a>(
     cafs: &HashSet<String>,
 ) -> Option<(Option<&'a str>, &'a str, &'a Expr)> {
     match callee {
-        Expr::Lambda { params, body, .. } if params.len() == 1 && !params[0].bang => {
-            Some((None, params[0].name.as_str(), body.as_ref()))
+        Expr::Lambda { param, body, .. } if !param.bang => {
+            Some((None, param.name.as_str(), body.as_ref()))
         }
         Expr::Ref(name, _) if !cafs.contains(name) => {
             let decl = ctx.get(name.as_str())?;
             if !decl.is_type_declaration() && !is_constrained_decl(decl) {
-                if let Expr::Lambda { params, body, .. } = decl.body() {
-                    if params.len() == 1 && !params[0].bang {
-                        return Some((Some(name.as_str()), params[0].name.as_str(), body.as_ref()));
+                if let Expr::Lambda { param, body, .. } = decl.body() {
+                    if !param.bang {
+                        return Some((Some(name.as_str()), param.name.as_str(), body.as_ref()));
                     }
                 }
             }
@@ -1050,8 +1046,8 @@ fn reduce_expr(
             ty: ty.clone(),
             span: *span,
         },
-        Expr::Lambda { params, body, span } => {
-            // A lambda rebinds its parameters inside the body: drop them from
+        Expr::Lambda { param, body, span } => {
+            // A lambda rebinds its parameter inside the body: drop it from
             // the reduction context so an outer definition of the same spelling
             // is not inlined into the lambda (mirrors the shadowing in
             // `substitute`'s Lambda arm).
@@ -1065,25 +1061,23 @@ fn reduce_expr(
             // `Lambda` frames. Nothing inside a λ-level does work that needs to
             // unwind through the recursion, so the chain is collected level by
             // level and rebuilt once at the end.
-            let mut levels: Vec<(Vec<crate::ast::Param>, crate::error::Span)> = Vec::new();
+            let mut levels: Vec<(crate::ast::Param, crate::error::Span)> = Vec::new();
             let mut cur_ctx = ctx.clone();
             let mut cur_body: &Expr = body;
-            let mut cur_params = params.clone();
+            let mut cur_param = (**param).clone();
             let mut cur_span = *span;
             loop {
-                for p in &cur_params {
-                    cur_ctx.remove(&p.name);
-                }
-                levels.push((cur_params, cur_span));
+                cur_ctx.remove(&cur_param.name);
+                levels.push((cur_param, cur_span));
                 // Only a PURE lambda chain continues the loop: the body of the
                 // last level is reduced normally.
                 match cur_body {
                     Expr::Lambda {
-                        params: inner_params,
+                        param: inner_param,
                         body: inner_body,
                         span: inner_span,
                     } => {
-                        cur_params = inner_params.clone();
+                        cur_param = (**inner_param).clone();
                         cur_span = *inner_span;
                         cur_body = inner_body;
                     }
@@ -1091,9 +1085,9 @@ fn reduce_expr(
                 }
             }
             let mut reduced = reduce_expr(cur_body, &cur_ctx, cafs, reducing, mode);
-            for (level_params, level_span) in levels.into_iter().rev() {
+            for (level_param, level_span) in levels.into_iter().rev() {
                 reduced = Expr::Lambda {
-                    params: level_params,
+                    param: Box::new(level_param),
                     body: Box::new(reduced),
                     span: level_span,
                 };
@@ -1409,11 +1403,9 @@ mod tests {
         let body = reduced_body(r"x = 1.0 * 0.5; main = \x -> x");
         match &body {
             Expr::Lambda {
-                params,
-                body: inner,
-                ..
+                param, body: inner, ..
             } => {
-                assert_eq!(params.len(), 1);
+                assert_eq!(param.name, "x");
                 assert!(matches!(inner.as_ref(), Expr::Ref(name, _) if name == "x"));
             }
             other => panic!("expected Lambda, got {other:?}"),

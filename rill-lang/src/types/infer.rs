@@ -1950,11 +1950,9 @@ fn collect_static_calls(
             collect_static_calls(then, src, bound, nodes, out);
             collect_static_calls(els, src, bound, nodes, out);
         }
-        Expr::Lambda { params, body, .. } => {
+        Expr::Lambda { param, body, .. } => {
             let mut inner = bound.clone();
-            for p in params {
-                inner.insert(p.name.clone());
-            }
+            inner.insert(param.name.clone());
             collect_static_calls(body, src, &inner, nodes, out);
         }
         Expr::ActorParam { default, .. } => {
@@ -8102,7 +8100,7 @@ fn infer_expr_expected(
             unify_value(&ctx.env, &tv, &ev, &mut ctx.subst, *span)?;
             Ok(ArrowTy::value_channel(tv))
         }
-        Expr::Lambda { params, body, span } => {
+        Expr::Lambda { param, body, span } => {
             // Bind the parameters as value channels and infer the body; the
             // result type is the function type. v1 lambda parameters are
             // structural value types: the returned `Func` signature carries the
@@ -8120,7 +8118,9 @@ fn infer_expr_expected(
             // method (`ap mf mx = bind mf (\ f -> bind mx (..))`) are not
             // misread as recursion.
             ctx.method_lifting.clear();
-            let mut arg_tys: Vec<ValueTy> = Vec::with_capacity(params.len());
+            // ONE parameter per node, so one binding site: a curried spelling is
+            // a NEST and each level is its own `Lambda`.
+            let mut arg_tys: Vec<ValueTy> = Vec::with_capacity(1);
             // When the lambda's expected type is a `Func`, bind each parameter
             // to the corresponding ARGUMENT type (not a fresh Var). This lets a
             // caller thread a concrete element type through: `map (fn x -> x *
@@ -8133,18 +8133,16 @@ fn infer_expr_expected(
                 }
                 _ => None,
             };
-            for (i, p) in params.iter().enumerate() {
-                let pty = match &expected_args {
-                    Some(es) => match es.get(i) {
-                        Some(e) => e.clone(),
-                        None => ctx.fresh_vty(),
-                    },
-                    _ => ctx.fresh_vty(),
-                };
-                arg_tys.push(pty.clone());
-                ctx.locals
-                    .insert(p.name.clone(), ArrowTy::value_channel(pty));
-            }
+            let pty = match &expected_args {
+                Some(es) => match es.first() {
+                    Some(e) => e.clone(),
+                    None => ctx.fresh_vty(),
+                },
+                _ => ctx.fresh_vty(),
+            };
+            arg_tys.push(pty.clone());
+            ctx.locals
+                .insert(param.name.clone(), ArrowTy::value_channel(pty));
             // The lambda's BODY is expected to produce the lambda's RESULT type, not
             // the whole `Func` type (which is what the caller expects).
             let body_expected = match expected {
@@ -13579,11 +13577,11 @@ mod tests {
             module: crate::types::ty::ModuleId::default(),
             name: "mk".into(),
             body: Expr::Lambda {
-                params: vec![crate::ast::Param {
+                param: Box::new(crate::ast::Param {
                     name: "p".into(),
                     span: Span::new(0, 0),
                     bang: false,
-                }],
+                }),
                 body: Box::new(Expr::Ref("rangeSize".into(), Span::new(0, 0))),
                 span: Span::new(0, 0),
             },

@@ -451,15 +451,18 @@ fn attach_where(body: Expr, where_decls: &[Decl]) -> Result<Expr, CompileError> 
     let mut stack: Vec<Param> = Vec::new();
     let mut cur = body;
     while let Expr::Lambda {
-        params: lam_params,
+        param: lam_param,
         body: inner,
         span,
     } = cur.clone()
     {
-        if lam_params.len() != 1 || lam_params[0].span != span {
+        // One parameter per level, so there is nothing to check about arity; the
+        // SPAN says whether this level came from the source's own parameter list
+        // (a `where` belongs inside it) or from a currying wrap.
+        if lam_param.span != span {
             break;
         }
-        stack.push(lam_params[0].clone());
+        stack.push(*lam_param);
         cur = *inner;
     }
     let span = cur.span();
@@ -471,7 +474,7 @@ fn attach_where(body: Expr, where_decls: &[Decl]) -> Result<Expr, CompileError> 
     for p in stack.into_iter().rev() {
         let span = p.span;
         result = Expr::Lambda {
-            params: vec![p],
+            param: Box::new(p),
             body: Box::new(result),
             span,
         };
@@ -647,11 +650,11 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                     DoStmt::Bind(name, e) => {
                         let action = desugar_expr(*e)?;
                         let lam = Expr::Lambda {
-                            params: vec![Param {
+                            param: Box::new(Param {
                                 name,
                                 span,
                                 bang: false,
-                            }],
+                            }),
                             body: Box::new(tail),
                             span,
                         };
@@ -807,8 +810,8 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                 span,
             }
         }
-        Expr::Lambda { params, body, span } => Expr::Lambda {
-            params,
+        Expr::Lambda { param, body, span } => Expr::Lambda {
+            param,
             body: Box::new(desugar_expr(*body)?),
             span,
         },

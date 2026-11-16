@@ -305,10 +305,27 @@ pub enum Expr {
         /// Span.
         span: Span,
     },
-    /// Lambda literal `fn p1 p2 ... -> body`.
+    /// Lambda abstraction: ONE parameter over a body.
+    ///
+    /// ONE, because application is unary (Haskell 2010 §4.4.3.1: `\x y -> e`
+    /// is `\x -> \y -> e`). A `Vec<Param>` here allowed the n-ary form to be
+    /// WRITTEN, so four places then had to normalize it back — the parser's
+    /// currying pass, `split_curried_params`, `compile_dict_method` and
+    /// `lower_fragment` — and each carried a "the tail belongs to the inner λ"
+    /// rule that the model itself could have made impossible.
+    ///
+    /// A source form with several parameters is SUGAR: [`Param::lambda_wrap`]
+    /// builds the nest, and nothing downstream sees a multi-parameter node.
     Lambda {
-        /// Parameters.
-        params: Vec<Param>,
+        /// The one parameter.
+        ///
+        /// BOXED because `Expr` has a measured size ceiling: 72 bytes on
+        /// x86-64, pinned by `the_fractional_payload_stays_boxed` because a
+        /// larger `Expr` re-arms a SIGSEGV in `lower_value_expected`'s
+        /// recursion (`ix.rs`). `Param` is 48 bytes inline and the old
+        /// `Vec<Param>` was 24, so holding it by value pushed `Expr` to 80;
+        /// a `Box` costs one pointer, like `body`.
+        param: Box<Param>,
         /// Body expression.
         body: Box<Expr>,
         /// Span.
@@ -707,7 +724,7 @@ impl Param {
         let mut lam = body;
         for p in params.iter().rev() {
             lam = Expr::Lambda {
-                params: vec![p.clone()],
+                param: Box::new(p.clone()),
                 body: Box::new(lam),
                 span: p.span,
             };
