@@ -104,12 +104,26 @@ fn a_boxed_int_never_satisfies_an_unboxed_parameter() {
         "a boxed `Int` must not satisfy an unboxed payload, and the reason must \
          name levity: {err}"
     );
-    // The POSITIVE half: the kernel conversion produces the payload the
-    // constructor takes.
-    check(
-        "f :: Int -> Integer;\nf n = IS (__unbox_int n);\nmain = do { write (Just \"ok\") stdout; return () };",
-    )
-    .expect("the unboxed payload from `__unbox_int` satisfies `IS`");
+    // The POSITIVE half is a VALUE, not a payload spelling: an `Int#`/`ByteArray#`
+    // is rill's internal representation of a literal's constructor, following
+    // GHC's `data Integer = IS Int# | IP ByteArray# | IN ByteArray#`. It is not
+    // user-observable — Haskell 2010 gives it no name (measured: `#` is a symbol
+    // character, so `Int#` reads as `Int #`), and a program can only see the
+    // NUMBER. Pinning a kernel spelling here made the test fail the moment that
+    // kernel was removed, while the observable behaviour never changed.
+    for (value, expected) in [
+        ("42 :: Integer", "42"),
+        ("9223372036854775808 :: Integer", "9223372036854775808"),
+        ("(-9223372036854775809) :: Integer", "-9223372036854775809"),
+    ] {
+        assert_eq!(
+            run(&format!(
+                "main = do {{ write (Just (show ({value}))) stdout; return () }};"
+            )),
+            expected,
+            "a literal's constructor is an internal representation; the VALUE is what a program sees"
+        );
+    }
 }
 
 #[test]
@@ -251,29 +265,33 @@ fn step_one_added_primitives_and_changed_no_existing_behaviour() {
 
 #[test]
 fn a_repeated_operand_survives_the_primitive_conversion() {
-    // `src` in a box/unbox is the register of an ARBITRARY expression — for a
-    // `Ref` that is the VARIABLE's own register, which a second use still needs.
-    // A conversion that MOVED it left the variable empty: measured, this program
-    // faulted with `value-track resource exhausted`.
+    // A value used TWICE survives whatever conversion the second use needs. The
+    // rule is about REGISTERS: a conversion that MOVED its source left the
+    // variable empty, and the program faulted with `value-track resource
+    // exhausted` — measured when `__box_int`/`__unbox_int` still existed.
     //
-    // The reserved spellings are used deliberately: the `boxInt`/`unboxInt`
-    // prelude wrappers add a definition of their own, and its inlining re-copies
-    // the value, so only the direct kernels expose the register-level rule.
+    // Those kernels are gone (Haskell 2010 and the GHC Prelude expose neither),
+    // so the rule is pinned where a program can still reach it: an annotation
+    // forces the same register-copying conversion the kernels did, and a second
+    // use of the variable must still read it.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show ((__box_int (__unbox_int x)) :: Int)) (show ((__box_int (__unbox_int x)) :: Int));\nmain = do { write (Just (g 7)) stdout; return () };"),
-        "77"
+        run("g :: Int -> String;\ng x = concat_string (show x) (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        "77",
+        "a variable read twice keeps its value"
     );
-    // A value read once through the primitive and once directly.
+    // Once through an annotated conversion, once directly.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show ((__box_int (__unbox_int x)) :: Int)) (show (x :: Int));\nmain = do { write (Just (g 7)) stdout; return () };"),
-        "77"
+        run("g :: Int -> String;\ng x = concat_string (show (x :: Int)) (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        "77",
+        "an annotated read does not consume the variable"
     );
-    // A payload value used twice through the kernel conversions. The payload
-    // type is not nameable in source (measured: `#` is a symbol), so the round
-    // trip goes through `Int` on both ends.
+    // A LITERAL converted at its own annotation, then a variable read — the
+    // literal's constructor is built from an exact payload, exactly as `IS`
+    // would build one.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show ((__box_int (__unbox_int x)) :: Int)) (show ((__box_int (__unbox_int x)) :: Int));\nmain = do { write (Just (g 7)) stdout; return () };"),
-        "77"
+        run("g :: Int -> String;\ng x = concat_string (show (7 :: Int)) (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        "77",
+        "a literal and a variable can each be shown in one expression"
     );
 }
 

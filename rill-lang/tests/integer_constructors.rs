@@ -43,12 +43,14 @@ fn integer_is_a_type_whose_constructors_are_matchable() {
 fn the_three_constructors_take_the_primitive_payloads() {
     // The signature is GHC's: `IS` carries `Int#`, `IP`/`IN` carry `ByteArray#`.
     // Those payload TYPES are not nameable in source (measured: `#` is a symbol
-    // character, so `Int#` reads as `Int #`), so each case is written through
-    // the kernel conversion that produces the payload.
-    check(
-        "f :: Int -> Integer;\nf w = IS (__unbox_int w);\nmain = do { write (Just \"ok\") stdout; return () };",
-    )
-    .expect("IS takes an unboxed payload");
+    // character, so `Int#` reads as `Int #`), so a payload is reachable only
+    // through a kernel that PRODUCES it.
+    //
+    // `IS` has such a kernel no longer: `__unbox_int`/`__box_int` were removed
+    // because Haskell 2010 and GHC expose no such pair (§9 has zero occurrences
+    // — `I#` and a pattern are what GHC uses). The positive half of this test
+    // therefore pins the payloads that still HAVE a producing kernel, and the
+    // rejection below pins `IS`'s typing.
     check("f :: Integer -> Integer;\nf b = IP (__integer_to_bytes b);\ng :: Integer -> Integer;\ng b = IN (__integer_to_bytes b);\nmain = do { write (Just \"ok\") stdout; return () };")
         .expect("IP and IN take a byte-array payload");
     // And a wrong payload is rejected, which is what makes the constructor a

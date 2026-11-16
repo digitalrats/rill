@@ -5435,7 +5435,15 @@ impl<'a> Lowerer<'a> {
                     // converted). Routing the negative through `IS` +
                     // `ValueFromInteger` left ONE path where a lifted `Int` value
                     // had no `I#`, which is the defect this change removes.
-                    if matches!(&target, ValueTy::Int) {
+                    //
+                    // The target is tested BY NAME, not by the leaf variant:
+                    // `Int` is `data Int = I# Int#`, so a signature produces
+                    // `Con("Int", [])` while the compiler's internal spelling is
+                    // `ValueTy::Int`. Testing only the leaf skipped this arm for
+                    // every annotated literal — measured, `(-42 :: Int)` built an
+                    // `IS` and converted it, while `(42 :: Int)` built `I#`, and
+                    // the converted form then faulted at run time.
+                    if self.env.is_int_ty(&target) {
                         let payload = self.fresh_value_reg();
                         self.emit_value(ValueInstr::ValueConstInt {
                             dst: payload,
