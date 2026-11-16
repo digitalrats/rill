@@ -6832,12 +6832,20 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
         let _ = (name, param_ty);
-        let (params, body) = crate::types::infer::effective_decl_params(decl);
+        let params = crate::types::infer::decl_head_params(decl);
         if params.is_empty() {
             // A nullary definition applied to an argument is an application of a
             // non-function; the type system already rejected it.
-            return self.lower_value(&body);
+            return self.lower_value(decl.body());
         }
+        // The body this level binds: the first λ's body, which is ALREADY the
+        // remaining λ-nest when the definition has more parameters. No rebuild
+        // through `lambda_wrap` is needed — a lambda binds one parameter, so the
+        // nest the definition owns is exactly the shape to lower.
+        let rest_of_body: &Expr = match decl.body() {
+            Expr::Lambda { body, .. } => body,
+            other => other,
+        };
         let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         scope.insert(params[0].name.clone(), (arg_reg, arg_ty));
@@ -6845,12 +6853,9 @@ impl<'a> Lowerer<'a> {
         self.value_locals.push(scope);
         self.value_local_ctors.push(ctor_scope);
         let res = if params.len() > 1 {
-            // The remaining parameters are a λ-NEST, built by the one helper
-            // that knows a lambda binds one parameter (`Param::lambda_wrap`).
-            let remaining = Param::lambda_wrap(&params[1..], body);
-            self.lower_value_expected(&remaining, result_expected)
+            self.lower_value_expected(rest_of_body, result_expected)
         } else {
-            self.lower_with_where_defs(decl.where_decls(), &body, result_expected)
+            self.lower_with_where_defs(decl.where_decls(), rest_of_body, result_expected)
         };
         self.value_locals.pop();
         self.value_local_ctors.pop();
@@ -7002,9 +7007,10 @@ impl<'a> Lowerer<'a> {
             .or_else(|| self.env.constrained_sig(name, self.module))
             .expect("a constrained definition carries its signature");
         let (arg_tes, _ret_te) = crate::types::infer::sig_func_parts(sig);
-        // The parameters and the list they are peeled from come from the AST:
-        // `Decl::Eval` already carries them as its body's leading λ-nest.
-        let (decl_params, unpeeled_body) = crate::types::infer::effective_decl_params(decl);
+        // The parameters are the body's leading λ-nest; `Decl::Eval` carries no
+        // second list. Borrowed, because the nest IS the parameter list.
+        let decl_params = crate::types::infer::decl_head_params(decl);
+        let unpeeled_body = crate::types::infer::decl_head_body(decl);
         // A definition that binds FEWER λs than its signature has arguments is a
         // POINT-FREE definition (Haskell 2010 §4.4.3.1: `n = negate` at
         // `n :: Num a => a -> a`), so its body IS the remaining function and the
@@ -7096,9 +7102,10 @@ impl<'a> Lowerer<'a> {
             .or_else(|| env.constrained_sig(name, self.module))
             .expect("a constrained definition carries a signature in the registry");
         let (arg_tes, ret_te) = crate::types::infer::sig_func_parts(sig);
-        // The definition's parameters, peeled from its body's leading λ-nest on
-        // demand (there is no stored copy — the DECLARATION carries it).
-        let (decl_params, unpeeled_body) = crate::types::infer::effective_decl_params(decl);
+        // The definition's parameters ARE its body's leading λ-nest (there is no
+        // stored copy — the DECLARATION carries it), so both views are borrowed.
+        let decl_params = crate::types::infer::decl_head_params(decl);
+        let unpeeled_body = crate::types::infer::decl_head_body(decl);
         // Pass 1: lower the arguments and solve the signature's type variables
         // from their static types.
         //
@@ -7280,8 +7287,22 @@ impl<'a> Lowerer<'a> {
                 .collect::<Result<Vec<_>, _>>()?;
             self.value_locals.push(scope);
             self.value_local_ctors.push(ctor_scope);
-            let remaining =
-                Param::lambda_wrap(&decl_params[call_args.len()..], unpeeled_body.clone());
+            // The remaining parameters are the λ levels AFTER the applied
+            // arguments, so the walk starts at the DECLARATION's body — the
+            // whole nest — and descends `call_args.len()` levels. Starting from
+            // `unpeeled_body` (which has EVERY head λ peeled) lost the levels
+            // still to come: measured, `mk p v` applied to `p` alone left a bare
+            // body with `v` unbound, and the returned closure produced no result.
+            // A level is one parameter, so what remains after the walk is
+            // already the nest to lower — nothing is wrapped.
+            let mut remaining_body: &Expr = decl.body();
+            for _ in 0..call_args.len() {
+                match remaining_body {
+                    Expr::Lambda { body, .. } => remaining_body = body,
+                    _ => break,
+                }
+            }
+            let remaining: Expr = remaining_body.clone();
             let saved_pending = self.pending_param_tys.take();
             self.pending_param_tys = Some(remaining_tys);
             let res =
@@ -7806,9 +7827,7 @@ impl<'a> Lowerer<'a> {
             let nullary = self
                 .decls
                 .get(name)
-                .map(|d: &crate::ast::Decl| {
-                    crate::types::infer::effective_decl_params(d).0.is_empty()
-                })
+                .map(|d: &crate::ast::Decl| crate::types::infer::decl_head_params(d).is_empty())
                 .unwrap_or(false);
             if nullary {
                 if let Some(decl) = self.decl_of_cloned(name) {
@@ -10034,9 +10053,10 @@ impl<'a> Lowerer<'a> {
             Decl::Eval { span, .. } => {
                 let dspan = span;
                 // The head λ-nest of the body IS the parameter list (Haskell
-                // 2010 §4.4.3.1), so one split yields the parameters the
-                // fragment binds and the body it lowers.
-                let (decl_params, body) = crate::types::infer::effective_decl_params(&decl);
+                // 2010 §4.4.3.1), so both views are borrowed from the
+                // declaration rather than built.
+                let decl_params = crate::types::infer::decl_head_params(&decl);
+                let body = crate::types::infer::decl_head_body(&decl);
                 // A bare reference to a user definition with λ-parameters in
                 // value position is a first-class function value: compile its
                 // body into a real FragmentIr and capture free variables by
@@ -10080,23 +10100,21 @@ impl<'a> Lowerer<'a> {
                     .cloned()
                     .unwrap_or_else(|| vec![ValueTy::Double; decl_params.len()]);
                 let declared_result = self.declared_result_leaf(name);
-                // A FRAGMENT binds ONE parameter, and `effective_decl_params`
-                // has peeled EVERY head λ into `decl_params` — the body it
-                // returns is bare. So a multi-parameter definition must have its
-                // TAIL re-wrapped as a λ-nest before the fragment is compiled:
-                // `f a b = e` is `\\a -> \\b -> e` (Haskell 2010 §4.4.3.1), and
-                // binding the whole list in one fragment would ask the runtime
-                // for an n-ary call it does not have. Measured: binding only
-                // `decl_params[..1]` while passing the bare body left `b`
-                // unbound ("unknown `b` in value lowering").
-                let frag_body = if decl_params.len() > 1 {
-                    Param::lambda_wrap(&decl_params[1..], body.clone())
-                } else {
-                    body.clone()
+                // A FRAGMENT binds ONE parameter, and the declaration's own
+                // λ-nest already has that shape — one level per parameter. The
+                // fragment body is therefore the FIRST λ's body, which IS the
+                // remaining nest; nothing is re-wrapped. Measured: peeling every
+                // level into a flat list and handing over the bare body left `b`
+                // unbound ("unknown `b` in value lowering"); re-wrapping the tail
+                // fixed it, and taking the nest directly is that same value
+                // without the destroy-and-rebuild.
+                let frag_body: &Expr = match decl.body() {
+                    Expr::Lambda { body, .. } => body,
+                    other => other,
                 };
                 let (fragment_id, ret_ty) = self.lower_fragment(
-                    &decl_params[..1],
-                    &frag_body,
+                    std::slice::from_ref(decl_params[0]),
+                    frag_body,
                     &free,
                     &self.capture_tys(&free),
                     &param_tys,

@@ -4760,14 +4760,60 @@ fn literal_types(ctx: &Ctx) -> HashMap<(usize, usize), ValueTy> {
     out
 }
 
-/// The definition's formal parameters and its uncurried body.
+/// The definition's HEAD parameters, in source order, BORROWED from its body's
+/// leading λ-nest.
 ///
 /// Haskell 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`, and
-/// `Parser::parse_equations` performs exactly that rewrite, so a definition's
-/// parameters and its body's leading λs are ONE thing and `Decl::arity()` counts
-/// them; this function returns them with the body's leading λs peeled off.
-pub(crate) fn effective_decl_params(decl: &Decl) -> (Vec<crate::ast::Param>, Expr) {
-    crate::types::ty::split_curried_params(decl_head_arity(decl), &[], decl.body())
+/// `Parser::parse_equations` performs exactly that rewrite — so a definition's
+/// parameters ARE its body's leading λ-nest. There is no second list to build:
+/// a lambda binds ONE parameter, so each level is one node and walking the chain
+/// yields the parameters.
+///
+/// A READ-ONLY VIEW, deliberately. The predecessor of this function peeled the
+/// nest into an owned `Vec<Param>` plus a bare body, and every caller that
+/// wanted the inner chain back had to re-wrap it
+/// (`Param::lambda_wrap(&params[1..], body)`) — destroying the nest and
+/// rebuilding it. Since a level's `body` IS the remaining nest, that
+/// reconstruction is just `head.body`, so nothing here needs to own anything.
+pub(crate) fn decl_head_params(decl: &Decl) -> Vec<&crate::ast::Param> {
+    let mut out = Vec::new();
+    let mut cur = decl.body();
+    // Capped at the head arity: a λ BEYOND the signature's arguments is part of
+    // a returned function (`f :: Double -> (Double -> Double); f = \x -> \y ->
+    // …` binds ONE parameter), so it is not a parameter of this definition.
+    let arity = decl_head_arity(decl);
+    while out.len() < arity {
+        match cur {
+            Expr::Lambda { param, body, .. } => {
+                out.push(param.as_ref());
+                cur = body;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The definition's body with its HEAD λ-nest removed — the expression the body
+/// binds, borrowed.
+///
+/// The counterpart of [`decl_head_params`] for consumers that lower or infer the
+/// body itself. The remaining levels need no rebuild either: this is simply the
+/// innermost λ's `body`.
+pub(crate) fn decl_head_body(decl: &Decl) -> &Expr {
+    let mut cur = decl.body();
+    let mut peeled = 0;
+    let arity = decl_head_arity(decl);
+    while peeled < arity {
+        match cur {
+            Expr::Lambda { body, .. } => {
+                cur = body;
+                peeled += 1;
+            }
+            _ => break,
+        }
+    }
+    cur
 }
 
 /// The number of λ-parameters a definition's SCHEME advertises: the same ONE
@@ -4919,10 +4965,12 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // silently missing from the other (OD-55: `discharge_def_constraints` and
     // the signature's rigidity existed only on the constrained side).
     let constrained_sig = constrained_decl_sig(decl);
-    // Effective parameters: the parser writes every definition's parameters into
-    // the body's leading λ-nest (`f x = e` IS `f = \x -> e`, Haskell 2010
-    // §4.4.3.1), so no definition carries a second parameter list.
-    let (params, body) = effective_decl_params(decl);
+    // The parameters ARE the body's leading λ-nest (`f x = e` IS
+    // `f = \x -> e`, Haskell 2010 §4.4.3.1), so no definition carries a second
+    // parameter list and nothing has to be built to see them: both views above
+    // borrow from the declaration.
+    let params = decl_head_params(decl);
+    let body = decl_head_body(decl);
     let saved_locals = ctx.locals.clone();
     let saved_next = ctx.next.get();
     // The signature's declared context, as GIVEN witnesses. Empty for an
@@ -6569,7 +6617,7 @@ fn group_type_vars(ctx: &Ctx, group: &HashSet<String>) -> HashSet<TypeVarId> {
 /// genuinely polymorphic (Haskell 2010 §4.1.2), so `fn_param_tys` and the
 /// call-site argument check can tell "accepts anything" apart from "accepts
 /// `Double`".
-fn resolved_param_tys(ctx: &Ctx, params: &[Param]) -> Vec<ValueTy> {
+fn resolved_param_tys(ctx: &Ctx, params: &[&Param]) -> Vec<ValueTy> {
     params
         .iter()
         .map(|p| match ctx.locals.get(p.name.as_str()) {
@@ -13606,7 +13654,7 @@ mod tests {
             sig,
             TypeExpr::TForall(_, _) | TypeExpr::TConstrained(_, _)
         ));
-        let (params, _) = effective_decl_params(&decl);
+        let params = decl_head_params(&decl);
         assert_eq!(params.len(), 1, "the λ-parameter is recovered");
     }
 

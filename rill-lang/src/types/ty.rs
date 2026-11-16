@@ -1166,8 +1166,8 @@ impl InstanceInfo {
 /// signature (`Decl::Eval::sig`), its body — whose leading λ-nest IS its
 /// parameter list (Haskell 2010 §4.4.3.1) — and its `where` block. The former
 /// `ConstrainedDef` struct stored those four fields again, with `params`/`body`
-/// pre-computed by [`split_curried_params`]: the same call
-/// [`crate::types::infer::effective_decl_params`] makes on demand.
+/// pre-computed by [`split_curried_params`]: the same view
+/// [`crate::types::infer::decl_head_params`] borrows on demand.
 ///
 /// [`TypeEnv::constrained_sigs`] is therefore the SIGNATURE of each such
 /// definition, not a copy of the definition.
@@ -4034,7 +4034,7 @@ impl TypeEnv {
                     // parameters and `where` block — all of which the `Decl::Eval`
                     // itself carries (parameters as its body's leading λ-nest,
                     // Haskell 2010 §4.4.3.1), and which
-                    // `effective_decl_params` peels on demand. The signature is
+                    // `decl_head_params` borrows on demand. The signature is
                     // the ONE piece `TypeEnv` has no other way to reach (it does
                     // not hold the program's `Decl`s), so it is kept here.
                     //
