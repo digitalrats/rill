@@ -2283,7 +2283,13 @@ impl<'a> Parser<'a> {
                     });
                 }
                 let body = self.parse_expr(0, true)?;
-                default = Some((dparams, body));
+                // The parameters become the body's leading λ-nest — the ONE
+                // representation of a multi-parameter binding (Haskell 2010
+                // §4.4.3.1), exactly as `parse_equations` curries a definition.
+                // A separate list beside the body was a second spelling of the
+                // same fact, and every consumer had to reconcile the two.
+                let body = Param::lambda_wrap(&dparams, body);
+                default = Some(body);
             }
             // A method is registered ONCE. When this line carried the signature
             // it is new; when it only supplied a default for an earlier
@@ -2293,8 +2299,8 @@ impl<'a> Parser<'a> {
             if sigs_here {
                 methods.push((mname.clone(), sig));
             }
-            if let Some((p, b)) = default {
-                defaults.push((mname, p, b));
+            if let Some(b) = default {
+                defaults.push((mname, b));
             }
             // The separator is OPTIONAL before the closing brace — Haskell 2010
             // §3.17 makes `{ decls }` a layout-free block whose last item needs
@@ -2416,7 +2422,10 @@ impl<'a> Parser<'a> {
             }
             self.eat(&Tok::Eq)?;
             let body = self.parse_expr(0, true)?;
-            method_bodies.push((mname, params, body));
+            // Same currying as a top-level definition: the parameters ARE the
+            // body's leading λ-nest, so the equation stores ONE thing.
+            let body = Param::lambda_wrap(&params, body);
+            method_bodies.push((mname, body));
             // Optional before `}`: `instance C T where { m x = e }` is accepted
             // by GHC 9.10.3, and requiring the `;` rejected it.
             if self.peek().tok != Tok::RBrace {
@@ -3415,12 +3424,12 @@ fn curry_decls_in(decls: &mut Vec<Decl>) {
                 curry_expr(body);
             }
             Decl::Typeclass { defaults, .. } => {
-                for (_, _, body) in defaults {
+                for (_, body) in defaults {
                     curry_expr(body);
                 }
             }
             Decl::Instance { method_bodies, .. } => {
-                for (_, _, body) in method_bodies {
+                for (_, body) in method_bodies {
                     curry_expr(body);
                 }
             }
@@ -4600,15 +4609,18 @@ mod tests {
             Decl::Typeclass { name, defaults, .. } => {
                 assert_eq!(name, "Arrow");
                 assert_eq!(defaults.len(), 2);
-                // `second k = compose (first k)` — one param `k`.
+                // `second k = compose (first k)` — one param `k`, held as the
+                // body's leading λ (the ONE representation; §4.4.3.1).
                 assert_eq!(defaults[0].0, "second");
-                assert_eq!(defaults[0].1.len(), 1);
-                assert_eq!(defaults[0].1[0].name, "k");
-                // `both f g = …` — two params.
+                let (ps0, _) = crate::types::ty::peel_lambda_nest(usize::MAX, &defaults[0].1);
+                assert_eq!(ps0.len(), 1);
+                assert_eq!(ps0[0].name, "k");
+                // `both f g = …` — two params, a NEST of two λs.
                 assert_eq!(defaults[1].0, "both");
-                assert_eq!(defaults[1].1.len(), 2);
-                assert_eq!(defaults[1].1[0].name, "f");
-                assert_eq!(defaults[1].1[1].name, "g");
+                let (ps1, _) = crate::types::ty::peel_lambda_nest(usize::MAX, &defaults[1].1);
+                assert_eq!(ps1.len(), 2);
+                assert_eq!(ps1[0].name, "f");
+                assert_eq!(ps1[1].name, "g");
             }
             other => panic!("expected Typeclass, got {other:?}"),
         }

@@ -3271,7 +3271,24 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // check does not apply here.
     let saved_in_instance = ctx.in_instance_body;
     ctx.in_instance_body = true;
-    let result = infer_method_value_vty_expected(ctx, body, "body", body_expected);
+    // The body IS its leading λ-nest (Haskell 2010 §4.4.3.1), and step 3 above
+    // has already bound every one of those parameters as a local — so the λs are
+    // peeled before typing. Typing the nest itself would bind each parameter a
+    // SECOND time, inside the lambda, and the two bindings then disagree about
+    // the type: measured as `cannot unify value type (ST a b) -> (b -> ST c d) ->
+    // ST e d with ST a b` on the Prelude's `ST` bodies.
+    // The body IS its leading λ-nest (Haskell 2010 §4.4.3.1) and step 3 has
+    // already bound those parameters as locals, so the nest is peeled before
+    // typing: typing it would bind each parameter a SECOND time inside the λ,
+    // and the two bindings disagree about the type (measured: `cannot unify
+    // value type (ST a b) -> (b -> ST c d) -> ST e d with ST a b`).
+    let (peeled, inner) = crate::types::ty::peel_lambda_nest(params.len(), body);
+    debug_assert_eq!(
+        peeled.len(),
+        params.len(),
+        "the equation's parameters ARE its body's leading λ-nest"
+    );
+    let result = infer_method_value_vty_expected(ctx, inner, "body", body_expected);
     ctx.in_instance_body = saved_in_instance;
     // 6. Restore.
     ctx.given = saved_given;
@@ -4029,7 +4046,15 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // `head_args`/`constraints` instances skip this walk entirely). So
             // the walk is a CHECK, and a check must not edit the program.
             let saved_selections = std::mem::take(&mut ctx.dict_selections);
-            let res = infer_method_value_vty_expected(ctx, body, "body", body_expected.clone());
+            // The parameters above were bound as LOCALS from the equation's
+            // leading λ-nest, and the body still carries that nest — so it is
+            // peeled before typing. Typing the nest would bind each parameter a
+            // second time inside the λ, and the two bindings disagree about the
+            // type (measured: `cannot resolve method `*>` of `Applicative`: the
+            // argument type does not apply `f``).
+            let (_, checked_body) = crate::types::ty::peel_lambda_nest(params.len(), body);
+            let res =
+                infer_method_value_vty_expected(ctx, checked_body, "body", body_expected.clone());
             ctx.dict_selections = saved_selections;
             ctx.in_instance_body = saved_in_instance;
             ctx.locals = saved;
@@ -9649,7 +9674,7 @@ fn infer_constrained_apply(
             .get(name)
             .and_then(|sc| sc.body.as_ref())
             .and_then(|body| {
-                crate::types::ty::split_curried_params(sig.arg_count(), &[], body)
+                crate::types::ty::peel_lambda_nest(sig.arg_count(), body)
                     .0
                     .get(i)
                     .map(|p| p.name.clone())
@@ -11886,6 +11911,15 @@ fn infer_apply_impl_inner(
                 },
             };
             if params.len() != args.len() {
+                if std::env::var("ZAR").is_ok() {
+                    println!(
+                        "ZAR method={} params={:?} args={} body={}",
+                        name,
+                        params,
+                        args.len(),
+                        format!("{:?}", body).chars().take(80).collect::<String>()
+                    );
+                }
                 return Err(CompileError::Type {
                     msg: format!(
                         "method `{name}` of `{class_name}` expects {} argument(s), got {}",

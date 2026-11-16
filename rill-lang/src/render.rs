@@ -220,13 +220,16 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
                 render_type_key_into(head, buf);
             }
             write!(buf, " where {{ ").ok();
-            for (mname, params, body) in method_bodies {
+            for (mname, body) in method_bodies {
                 render_decl_name(mname, buf);
+                // The parameters are the body's leading λ-nest, so they are read
+                // off it rather than from a second list beside it.
+                let (params, inner) = crate::types::ty::peel_lambda_nest(usize::MAX, body);
                 for p in params {
                     write!(buf, " {}", p.name).ok();
                 }
                 write!(buf, " = ").ok();
-                render_expr(body, buf, 0)?;
+                render_expr(inner, buf, 0)?;
                 write!(buf, "; ").ok();
             }
             write!(buf, "}}").ok();

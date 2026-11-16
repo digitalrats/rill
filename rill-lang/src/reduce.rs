@@ -921,7 +921,7 @@ fn reduce_expr(
                     // currying.
                     let np = reduced_args.len().min(decl.arity());
                     let (decl_params, uncurried) =
-                        crate::types::ty::split_curried_params(np, &[], decl.body());
+                        crate::types::ty::peel_lambda_nest(np, decl.body());
                     let mut subst = HashMap::new();
                     for (idx, p) in decl_params.iter().enumerate() {
                         if p.name != "_" {

@@ -1166,47 +1166,56 @@ impl InstanceInfo {
 /// signature (`Decl::Eval::sig`), its body — whose leading λ-nest IS its
 /// parameter list (Haskell 2010 §4.4.3.1) — and its `where` block. The former
 /// `ConstrainedDef` struct stored those four fields again, with `params`/`body`
-/// pre-computed by [`split_curried_params`]: the same view
+/// pre-computed by [`peel_lambda_nest`]: the same view
 /// [`crate::types::infer::decl_head_params`] borrows on demand.
 ///
 /// [`TypeEnv::constrained_sigs`] is therefore the SIGNATURE of each such
 /// definition, not a copy of the definition.
 ///
-/// Recover a definition's formal parameters from its curried body.
+/// The first `arity` parameters of a λ-nest, and the body inside them —
+/// BORROWED, one node per parameter.
 ///
 /// The parser turns `f a b = e` into a bare binding whose body is
 /// `\a -> \b -> e` and clears the definition's `params` (see
-/// `parser::curry_decls_in`), so the formal parameters of a multi-parameter
-/// definition live in the body's leading lambdas. `arity` is the definition
-/// signature's argument count — it says exactly how many lambdas belong to the
-/// definition head rather than to a function-valued body — and the returned
-/// body has them peeled off.
+/// `parser::curry_decls_in`), so a definition's formal parameters ARE its body's
+/// leading λs. `arity` says how many of those λs belong to the head rather than
+/// to a function-valued body.
 ///
-/// Shared by constrained-definition registration and by the eager inference
-/// path, which types an annotated multi-parameter definition's λ-chain from its
-/// signature.
-pub(crate) fn split_curried_params(
-    arity: usize,
-    params: &[crate::ast::Param],
-    body: &Expr,
-) -> (Vec<crate::ast::Param>, Expr) {
-    let mut params = params.to_vec();
-    let mut body = body.clone();
-    // Each peel is ONE level, because a lambda node binds one parameter: a
-    // curried spelling is already a nest, so there is no inner list to split.
+/// Nothing is built. A lambda binds ONE parameter, so walking the chain yields
+/// the parameters in order and each level's `body` is the remaining nest — a
+/// caller that wants the inside gets the innermost level's `body` for free.
+///
+/// The predecessor returned `(Vec<Param>, Expr)` and therefore CLONED the whole
+/// chain to materialize a flat list — the n-ary shape this model does not have.
+/// Its `params` seed argument was passed `&[]` by every caller, which is what
+/// made that list pure glue.
+/// The names bound by a body's leading λ-nest, in order.
+///
+/// A method equation's parameters ARE its body's leading λs (Haskell 2010
+/// §4.4.3.1), so this is how a registry that wants the NAMES asks for them.
+/// Reads until the first non-λ, because a method body's own inner λs are not
+/// parameters of the method.
+pub(crate) fn lambda_param_names(body: &Expr, arity: usize) -> Vec<String> {
+    peel_lambda_nest(arity, body)
+        .0
+        .into_iter()
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+pub(crate) fn peel_lambda_nest(arity: usize, body: &Expr) -> (Vec<&crate::ast::Param>, &Expr) {
+    let mut params = Vec::new();
+    let mut cur = body;
     while params.len() < arity {
-        let (first, rest) = match &body {
-            Expr::Lambda {
-                param: lam_param,
-                body: inner,
-                ..
-            } => ((**lam_param).clone(), (**inner).clone()),
+        match cur {
+            Expr::Lambda { param, body, .. } => {
+                params.push(param.as_ref());
+                cur = body;
+            }
             _ => break,
-        };
-        params.push(first);
-        body = rest;
+        }
     }
-    (params, body)
+    (params, cur)
 }
 
 /// One `newtype` declaration: its parameters, constructor name and the single
@@ -3096,8 +3105,10 @@ fn instance_from_template_with(
         unreachable!("derived instance template produced an instance")
     };
     let mut methods: HashMap<String, (Vec<String>, Expr)> = HashMap::new();
-    for (mname, params, body) in method_bodies {
-        let bindings = params.iter().map(|p| p.name.clone()).collect();
+    for (mname, body) in method_bodies {
+        // The bindings ARE the body's leading λ-nest (Haskell 2010 §4.4.3.1),
+        // so they are read off it; there is no second list to copy.
+        let bindings = lambda_param_names(&body, usize::MAX);
         methods.insert(mname.clone(), (bindings, body));
     }
     InstanceInfo {
@@ -3885,11 +3896,17 @@ impl TypeEnv {
                         methods: methods.clone(),
                         defaults: defaults
                             .iter()
-                            .map(|(m, ps, b)| {
-                                (
-                                    m.clone(),
-                                    (ps.iter().map(|p| p.name.clone()).collect(), b.clone()),
-                                )
+                            .map(|(m, b)| {
+                                // Capped by the method's DECLARED arity: a default
+                                // body may legitimately be a λ beyond the head
+                                // (`m : a -> a -> a = \x -> \y -> e` is two, but
+                                // a returned function's λ is NOT a parameter).
+                                let arity = methods
+                                    .iter()
+                                    .find(|(n, _)| n == m)
+                                    .map(|(_, sig)| sig.arg_count())
+                                    .unwrap_or(usize::MAX);
+                                (m.clone(), (lambda_param_names(b, arity), b.clone()))
                             })
                             .collect(),
                     };
@@ -3922,8 +3939,8 @@ impl TypeEnv {
                     ..
                 } => {
                     let mut methods: HashMap<String, (Vec<String>, Expr)> = HashMap::new();
-                    for (mname, params, body) in method_bodies {
-                        let bindings = params.iter().map(|p| p.name.clone()).collect();
+                    for (mname, body) in method_bodies {
+                        let bindings = lambda_param_names(&body, usize::MAX);
                         methods.insert(mname.clone(), (bindings, body.clone()));
                     }
                     // A synonym is TRANSPARENT in an instance head too: `type B
@@ -7135,7 +7152,7 @@ impl TypeEnv {
                 for (_, sig) in methods {
                     self.validate_type_expr(sig, &tyvars, from, *span)?;
                 }
-                for (_, _, body) in defaults {
+                for (_, body) in defaults {
                     self.validate_body_type_names(body, &tyvars, from)?;
                 }
             }
@@ -7156,7 +7173,7 @@ impl TypeEnv {
                 // not against `*`: `Functor List` binds a `* -> *` constructor,
                 // `Monoid (List a)` binds a type.
                 self.validate_instance_head(class, head, &tyvars, *span, from)?;
-                for (_, _, body) in method_bodies {
+                for (_, body) in method_bodies {
                     self.validate_body_type_names(body, &tyvars, from)?;
                 }
             }

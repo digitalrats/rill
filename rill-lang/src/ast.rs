@@ -310,7 +310,7 @@ pub enum Expr {
     /// ONE, because application is unary (Haskell 2010 §4.4.3.1: `\x y -> e`
     /// is `\x -> \y -> e`). A `Vec<Param>` here allowed the n-ary form to be
     /// WRITTEN, so four places then had to normalize it back — the parser's
-    /// currying pass, `split_curried_params`, `compile_dict_method` and
+    /// currying pass, `peel_lambda_nest`, `compile_dict_method` and
     /// `lower_fragment` — and each carried a "the tail belongs to the inner λ"
     /// rule that the model itself could have made impossible.
     ///
@@ -1002,10 +1002,17 @@ pub enum Decl {
         supers: Vec<(String, String)>,
         /// Methods: (method name, signature type expression).
         methods: Vec<(String, TypeExpr)>,
-        /// Default method bodies: (method name, parameter bindings, body expr).
+        /// Default method bodies: (method name, body expr).
+        ///
         /// `second k = …` — a default the class provides for instances that omit
         /// the method (precedence: instance body > default > error).
-        defaults: Vec<(String, Vec<Param>, Expr)>,
+        ///
+        /// The body IS the λ-nest (`second = \k -> …`, Haskell 2010 §4.4.3.1),
+        /// so no separate parameter list accompanies it: a lambda binds ONE
+        /// parameter, and a multi-parameter method is a nest of them. Carrying a
+        /// `Vec<Param>` beside the body let the n-ary form be WRITTEN here, which
+        /// is the shape the rest of the compiler no longer has.
+        defaults: Vec<(String, Expr)>,
         /// Span.
         span: Span,
     },
@@ -1036,8 +1043,14 @@ pub enum Decl {
         /// Bound type variables of a partial head, in order (`Kleisli m` →
         /// `["m"]`); empty for a bare or fully concrete head.
         head_args: Vec<String>,
-        /// Method bodies: (method name, parameter bindings, body expr).
-        method_bodies: Vec<(String, Vec<Param>, Expr)>,
+        /// Method bodies: (method name, body expr).
+        ///
+        /// The parameters ARE the body's leading λ-nest (Haskell 2010 §4.4.3.1),
+        /// exactly as for a top-level definition — so the body alone carries
+        /// them, one parameter per λ level. A `Vec<Param>` beside it was the
+        /// n-ary form this model does not have, and every consumer had to glue
+        /// or unglue the two representations.
+        method_bodies: Vec<(String, Expr)>,
         /// Span.
         span: Span,
     },
@@ -1142,7 +1155,7 @@ impl Decl {
     /// to an EXPRESSION and the only carrier of parameters is the λ — there is
     /// no separate parameter list to keep in step with it. A caller that needs
     /// the parameters themselves reads the λ-nest
-    /// ([`crate::types::ty::split_curried_params`]).
+    /// ([`crate::types::ty::peel_lambda_nest`]).
     pub fn arity(&self) -> usize {
         match self {
             Decl::Eval { body, .. } => crate::types::infer::leading_lambda_count(body),

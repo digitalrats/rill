@@ -138,8 +138,8 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
             span,
         } => {
             let mut out = Vec::with_capacity(defaults.len());
-            for (mname, params, body) in defaults {
-                out.push((mname, params, desugar_expr(body)?));
+            for (mname, body) in defaults {
+                out.push((mname, desugar_expr(body)?));
             }
             Decl::Typeclass {
                 module,
@@ -161,7 +161,7 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
             mut method_bodies,
             span,
         } => {
-            for (_, _, body) in method_bodies.iter_mut() {
+            for (_, body) in method_bodies.iter_mut() {
                 let taken = std::mem::replace(body, Expr::Void(span));
                 *body = desugar_expr(taken)?;
             }

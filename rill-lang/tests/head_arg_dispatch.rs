@@ -43,6 +43,18 @@ fn run(src: &str) -> f64 {
     }
 }
 
+/// The expression inside a body's leading λ-nest.
+///
+/// A method equation's parameters are the body's leading λs (Haskell 2010
+/// §4.4.3.1), so the body a registry returns is the nest itself.
+fn lambda_body(e: &Expr) -> &Expr {
+    let mut cur = e;
+    while let Expr::Lambda { body, .. } = cur {
+        cur = body;
+    }
+    cur
+}
+
 /// Three instances of one probe class whose heads share a `Tuple2` prefix — the
 /// exact collision the head-name dispatch cannot resolve.
 const THREE_INDEX_INSTANCES: &str = r#"
@@ -91,15 +103,21 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
     let (_, _, body) = env
         .resolve_method("size", "Tuple2 Int (Tuple2 Int Int)", from)
         .expect("nested instance resolves by its full type");
+    // The equation's parameters ARE its body's leading λ-nest (Haskell 2010
+    // §4.4.3.1), so the literal sits INSIDE the nest: `size p = 3.0` is stored
+    // as `\p -> 3.0`. Asserting the literal at the top would only pass while a
+    // second parameter list existed beside the body.
+    let inner = lambda_body(&body);
     assert!(
-        matches!(&body, Expr::FractionalLit(_, t, _) if t == "3.0"),
+        matches!(inner, Expr::FractionalLit(_, t, _) if t == "3.0"),
         "expected the 3-D instance body, got {body:?}"
     );
     let (_, _, body) = env
         .resolve_method("size", "Tuple2 Int Int", from)
         .expect("2-D instance resolves by its full type");
+    let inner = lambda_body(&body);
     assert!(
-        matches!(&body, Expr::FractionalLit(_, t, _) if t == "2.0"),
+        matches!(inner, Expr::FractionalLit(_, t, _) if t == "2.0"),
         "expected the 2-D instance body, got {body:?}"
     );
 }

@@ -7499,7 +7499,7 @@ impl<'a> Lowerer<'a> {
         // number of recovered λ-parameter types, so exactly the decl's head
         // lambdas are peeled off.
         let (params, uncurried_body) =
-            crate::types::ty::split_curried_params(param_tys.len(), &[], decl_body);
+            crate::types::ty::peel_lambda_nest(param_tys.len(), &decl_body);
         // SURPLUS arguments apply to the RESULT (Haskell 2010 §4.3.3: `f a b`
         // is `(f a) b`), so there is no "too many arguments" — the extras are
         // applications of whatever the definition returns. Only the first
@@ -7579,7 +7579,24 @@ impl<'a> Lowerer<'a> {
             // ordinary path would use — the applied arguments are captured in
             // scope as locals).
             let remaining_tys: Vec<ValueTy> = param_tys[call_args.len()..].to_vec();
-            let remaining = Param::lambda_wrap(&params[call_args.len()..], uncurried_body.clone());
+            // The remaining parameters are the λ levels AFTER the applied
+            // arguments. A lambda binds one parameter, so those levels are
+            // already the nest the declaration owns — descend and hand the level
+            // that remains to the lowering, instead of re-wrapping a flat slice.
+            let mut remaining: Expr = {
+                let mut cur = decl_body.clone();
+                for _ in 0..call_args.len() {
+                    cur = match cur {
+                        Expr::Lambda { body, .. } => *body,
+                        other => other,
+                    };
+                }
+                cur
+            };
+            remaining = match remaining {
+                Expr::Lambda { .. } => remaining,
+                other => other,
+            };
             let saved_pending = self.pending_param_tys.take();
             self.pending_param_tys = Some(remaining_tys);
             let res = self.lower_value_expected(&remaining, expected);
@@ -7658,7 +7675,7 @@ impl<'a> Lowerer<'a> {
         // The λ-parameters of THIS definition: a mention whose class variable is
         // solved by one of them is a call-site demand, one solved by the body
         // itself is not.
-        let (params, _) = crate::types::ty::split_curried_params(param_tys.len(), &[], body);
+        let (params, _) = crate::types::ty::peel_lambda_nest(param_tys.len(), body);
         let param_names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
         body_carries_class_demand(self.env, self.module, body, &param_names)
     }
@@ -8601,12 +8618,21 @@ impl<'a> Lowerer<'a> {
             .and_then(|c| c.methods.iter().find(|(m, _)| m == method))
             .map(|(_, s)| s.sig_arg_count())
             .unwrap_or(body_params.len());
-        let (body_params, body) = if body_params.is_empty() {
-            let (peeled, peeled_body) = crate::types::ty::split_curried_params(arity, &[], &body);
-            let names: Vec<String> = peeled.iter().map(|p| p.name.clone()).collect();
-            (names, peeled_body)
-        } else {
-            (body_params, body)
+        // The body IS its leading λ-nest (Haskell 2010 §4.4.3.1) and the slot is
+        // an n-argument fragment, so the nest is peeled ALWAYS — the equation
+        // carries no second parameter list any more, which is what made the
+        // `body_params.is_empty()` test decide it before. Peeling a nest that is
+        // already the right depth is a no-op, so the declared arity still caps it.
+        let (body_params, body): (Vec<String>, crate::ast::Expr) = {
+            let (peeled, peeled_body) = crate::types::ty::peel_lambda_nest(arity, &body);
+            if peeled.is_empty() && !body_params.is_empty() {
+                // A body with no leading λ but a declared parameter list: the
+                // slot's parameters come from the equation's spelling.
+                (body_params, body)
+            } else {
+                let names: Vec<String> = peeled.iter().map(|p| p.name.clone()).collect();
+                (names, peeled_body.clone())
+            }
         };
         // Capture-avoiding rename, exactly as `instantiate_method` does: a
         // method's own parameter name must never collide with a name at the
@@ -8655,6 +8681,16 @@ impl<'a> Lowerer<'a> {
                 bang: false,
             })
             .collect();
+        if std::env::var("ZD").is_ok() {
+            println!(
+                "ZDICT class={} m={} arity={} names={:?} body={}",
+                plan.class,
+                method,
+                arity,
+                names,
+                format!("{:?}", body).chars().take(60).collect::<String>()
+            );
+        }
         let bound: HashSet<String> = names.iter().cloned().collect();
         // A name the body mentions is a CAPTURE only if it is not reachable from
         // this module at all. A top-level definition — `double_it`, or the
@@ -10996,10 +11032,11 @@ impl<'a> Lowerer<'a> {
         // The λ-nest is handed to `lower_fragment` ONE LEVEL AT A TIME. A
         // definition's parameter list is the body's leading λ-nest (Haskell 2010
         // §4.4.3.1), and the execution system applies ONE argument per call
-        // (`apply_callable`), so `split_curried_params` — which GLUES the nest
-        // back into an n-parameter list — was materializing an arity the runtime
-        // does not have. Measured: `f x y` and even a one-argument constructor in
-        // value position (`map Just xs`) produced TWO-argument fragments.
+        // (`apply_callable`), so a helper that GLUED the nest back into an
+        // n-parameter list was materializing an arity the runtime does not have.
+        // Measured: `f x y` and even a one-argument constructor in value position
+        // (`map Just xs`) produced TWO-argument fragments. The λ-nest is now the
+        // only representation, so there is no list to glue.
         //
         // A constructor IS legitimately multi-ary as a VALUE (`Pair` takes two),
         // but that arity is CURRIED at this level too: `Pair a b` is
@@ -12615,12 +12652,17 @@ fn method_param_name(fresh: usize, index: usize) -> String {
 /// a = \x -> toEnum (fromEnum x + 1)` becomes params `["x"]` over the application,
 /// while an instance body (`mappend a b = a ++ b`) is already in that shape and
 /// passes through untouched.
-fn unwrap_leading_lambdas(mut params: Vec<String>, mut body: Expr) -> (Vec<String>, Expr) {
-    // A body that already declares parameters owns them; the λ form is only the
-    // ALTERNATIVE spelling, so the two are never merged.
-    if !params.is_empty() {
-        return (params, body);
-    }
+fn unwrap_leading_lambdas(_params: Vec<String>, mut body: Expr) -> (Vec<String>, Expr) {
+    // The body IS its leading λ-nest (Haskell 2010 §4.4.3.1), so the nest is
+    // unwound ALWAYS and `_params` is only the names that same nest implies.
+    //
+    // The predecessor returned early when `params` was non-empty, treating a
+    // separate list and the λ form as two alternative spellings. They are one
+    // spelling now: keeping the list and leaving the λs in the body bound every
+    // method parameter TWICE — once as the caller's local, once by the λ inside
+    // — and the two disagreed about the type (measured: `cannot unify value type
+    // (ST a b) -> (b -> ST c d) -> ST e d with ST a b`).
+    let mut params: Vec<String> = Vec::new();
     loop {
         match body {
             Expr::Lambda {
