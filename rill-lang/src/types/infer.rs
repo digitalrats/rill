@@ -13346,7 +13346,7 @@ mod tests {
                 assert_eq!(ctors.len(), 1);
                 assert_eq!(ctors[0].name, "C");
                 assert_eq!(ctors[0].fields.len(), 1);
-                assert_eq!(ctors[0].fields[0].ty, ValueTy::Double);
+                assert_eq!(ctors[0].fields[0].ty, ValueTy::double_ty(&t.type_env));
                 assert!(ctors[0].fields[0].strict);
                 assert!(ctors[0].fields[0].name.is_none());
             }
@@ -13358,7 +13358,7 @@ mod tests {
                 let f = &ctors[0].fields;
                 assert_eq!(f.len(), 2);
                 assert_eq!(f[0].name.as_deref(), Some("x"));
-                assert_eq!(f[0].ty, ValueTy::Double);
+                assert_eq!(f[0].ty, ValueTy::double_ty(&t.type_env));
                 assert!(f[0].strict);
                 assert_eq!(f[1].name.as_deref(), Some("y"));
                 assert!(!f[1].strict);
@@ -13373,7 +13373,7 @@ mod tests {
         let t = ty_of(r"foo = sine 440.0 0.5 0.0 * 0.5;").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::double_ty(&t.type_env))
         );
     }
 
@@ -13383,7 +13383,7 @@ mod tests {
         let t = ty_of("foo = integrator (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::double_ty(&t.type_env))
         );
     }
 
@@ -13435,7 +13435,10 @@ mod tests {
     #[test]
     fn let_expression_scoping() {
         let t = ty_of("foo = let g = 0.5 in g * 0.5").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]
@@ -13457,7 +13460,7 @@ mod tests {
         let t = ty_with("foo = lowpass 1000.0 0.7 (sine 440.0 0.5 0.0)").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::double_ty(&t.type_env))
         );
     }
 
@@ -13493,7 +13496,7 @@ mod tests {
         // A buffer-valued main is the program's single signal output.
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::double_ty(&t.type_env))
         );
     }
 
@@ -13527,9 +13530,18 @@ mod tests {
         }
         // A single parameter: the scheme used to advertise `Double` while the
         // body was typed with `x : Int`.
+        //
+        // `Int` is `Con("Int", [])` — the LIFTED data type declared
+        // `data Int = I# Int#` — never the internal `ValueTy::Int` leaf, which
+        // is the same lifted type under the compiler's other spelling. The
+        // assertion therefore compares by NAME: building the expectation
+        // through the env keeps the two spellings from silently diverging, and
+        // [`TypeEnv::is_int_ty`] is what a production site must ask instead of
+        // matching the leaf.
+        let env = TypeEnv::with_builtins();
         assert_eq!(
-            scheme_args("inc x :: Int -> Int = x + 1;"),
-            vec![ValueTy::Int]
+            crate::types::ty::value_type_key(&env, &scheme_args("inc x :: Int -> Int = x + 1;")[0]),
+            Some("Int".to_string())
         );
         // Multiple parameters: the scheme is CURRIED (one level per parameter),
         // matching the fragments — `f a b` IS `f a -> b` (Haskell 2010 §4.4.3.1)
@@ -13545,12 +13557,24 @@ mod tests {
                 other => panic!("expected a function scheme, got {other:?}"),
             }
         };
+        // Compared by canonical NAME, because `Int` has two spellings: the
+        // application `Con("Int", [])` the scheme actually carries (`data Int =
+        // I# Int#`) and the internal `ValueTy::Int` leaf, which is the SAME
+        // lifted type. Asserting the leaf would pin one spelling instead of the
+        // type.
+        let int_key = Some("Int".to_string());
         let (arg, ret) = scheme_ty("f a b :: Int -> Int -> Int = a + b;");
-        assert_eq!(arg, ValueTy::Int, "the outer level takes ONE parameter");
+        assert_eq!(
+            crate::types::ty::value_type_key(&env, &arg),
+            int_key,
+            "the outer level takes ONE parameter"
+        );
         match ret {
-            ValueTy::Thunk(inner_arg, _) => {
-                assert_eq!(*inner_arg, ValueTy::Int, "the inner level takes the second")
-            }
+            ValueTy::Thunk(inner_arg, _) => assert_eq!(
+                crate::types::ty::value_type_key(&env, &inner_arg),
+                int_key,
+                "the inner level takes the second"
+            ),
             other => panic!("expected a nested Thunk, got {other:?}"),
         }
     }
@@ -13625,7 +13649,10 @@ mod tests {
     #[test]
     fn actor_param_no_default_typechecks() {
         let t = ty_of(r"foo = if ?gain > 0.5 then 1.0 else 2.0").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]
@@ -13635,7 +13662,7 @@ mod tests {
         let t = ty_of(r"foo = sine 440.0 ?gain=0.5 0.0").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::buffer_ty(&t.type_env, ValueTy::Double)
+            ValueTy::buffer_ty(&t.type_env, ValueTy::double_ty(&t.type_env))
         );
     }
 
@@ -13685,7 +13712,10 @@ mod tests {
             "data Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x",
         )
         .unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]
@@ -13694,7 +13724,10 @@ mod tests {
             r"data Shape = Circle Double | Rect Double Double; foo = case Circle 1.0 of { Circle r -> r; Rect w h -> w; }",
         )
         .unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]
@@ -13791,7 +13824,10 @@ mod tests {
     #[test]
     fn if_infers_bool_condition_and_branch_types() {
         let t = ty_of("foo = if 1.0 < 2.0 then 1.0 else 2.0").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
         assert!(ty_of("foo = if 1.0 then 1.0 else 2.0").is_err());
         assert!(ty_of("foo = if 1.0 < 2.0 then 1 else 2").is_ok());
         // GHC 9.10.3: the arms are unresolved `Num a`, so `default (Integer,
@@ -13806,10 +13842,16 @@ mod tests {
     #[test]
     fn scalar_match_infers_literal_patterns_and_totality() {
         let t = ty_of(r"foo = case 0 of { 0 -> 1.0; _ -> 2.0; }").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
         assert!(ty_of(r"foo = case 0 of { 0 -> 1.0 }").is_err());
         let t2 = ty_of(r"foo = case true of { true -> 1.0; false -> 2.0 }").unwrap();
-        assert_eq!(t2.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t2.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t2.type_env)
+        );
     }
 
     #[test]
@@ -13817,7 +13859,10 @@ mod tests {
         // `match 0 of {...}`: a bare Int literal is a signal-rate channel in v1
         // but value-compatible in value positions (mirroring arm_result_vty).
         let t = ty_of(r"foo = case 0 of { 0 -> 1.0; _ -> 2.0; }").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
         // GHC 9.10.3: `case 0.0 of { 0.0 -> 1; _ -> 2 }` is `Integer` —
         // the arms' unresolved `Num a` takes `default (Integer, Double)`'s
         // FIRST entry, not `Int` (Task 7's stage 3).
@@ -13834,7 +13879,10 @@ mod tests {
         // NOT `Maybe`. The sum context must be re-derived from the payload type
         // at each pattern level.
         let t = ty_of(r"foo = case Just (Left 2.0) of { Just (Left x) -> x; _ -> 0.0; }").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]
@@ -13845,7 +13893,10 @@ mod tests {
             r"data Inner = Foo Double; data Outer = Wrap Inner | Empty; foo = case Wrap (Foo 2.0) of { Wrap (Foo x) -> x; _ -> 0.0; }",
         )
         .unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]
@@ -13954,8 +14005,8 @@ mod tests {
         let t = ty_of(r"double = \x -> x * 2.0; foo = double").unwrap();
         match &t.decl_schemes["foo"].ty.vty {
             ValueTy::Thunk(arg, ret) => {
-                assert_eq!(arg.as_ref(), &ValueTy::Double);
-                assert_eq!(ret.as_ref(), &ValueTy::Double);
+                assert_eq!(arg.as_ref(), &ValueTy::double_ty(&t.type_env));
+                assert_eq!(ret.as_ref(), &ValueTy::double_ty(&t.type_env));
             }
             other => panic!("expected Func type, got {other:?}"),
         }
@@ -13968,10 +14019,16 @@ mod tests {
         let t = ty_of(r"add = \a -> \b -> a + b; add3 = add 3.0; foo = add3").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::thunk(ValueTy::Double, ValueTy::Double)
+            ValueTy::thunk(
+                ValueTy::double_ty(&t.type_env),
+                ValueTy::double_ty(&t.type_env)
+            )
         );
         let t = ty_of(r"add = \a -> \b -> a + b; add3 = add 3.0; foo = add3 4.0").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]
@@ -13979,7 +14036,10 @@ mod tests {
         // add5 = add2 5.0 (partial application of a named decl) types as
         // Func([Double], [Double]).
         let t = ty_of("add2 a b = a + b; add5 = add2 5.0; foo = add5 2.0").unwrap();
-        assert_eq!(t.decl_schemes["foo"].ty.vty, ValueTy::Double);
+        assert_eq!(
+            t.decl_schemes["foo"].ty.vty,
+            ValueTy::double_ty(&t.type_env)
+        );
     }
 
     #[test]

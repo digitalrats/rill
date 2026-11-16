@@ -3993,17 +3993,14 @@ mod tests {
 
     #[test]
     fn grouping_paren_comma_is_tuple() {
-        // `(1.0, 2.0)` is tuple SYNTAX (Haskell 2010 §3.4), not an operator
-        // application. The node keeps the components in source order; the
-        // arity names the constructor, and the fields are positional.
-        match body("main = (1.0, 2.0)") {
-            Expr::Tuple(items, _) => {
-                assert_eq!(items.len(), 2);
-                assert!(is_fl(&items[0], "1.0"));
-                assert!(is_fl(&items[1], "2.0"));
-            }
-            other => panic!("expected a tuple literal, got {other:?}"),
-        }
+        // `(1.0, 2.0)` is tuple SYNTAX (Haskell 2010 §3.8), and §3.8 makes it
+        // `(,) 1.0 2.0` — an APPLICATION of the arity's constructor, exactly as
+        // GHC desugars it. There is no separate tuple node: the constructor
+        // name is the arity's, and the components are its arguments in source
+        // order.
+        let items = tuple_args(&body("main = (1.0, 2.0)"), 2);
+        assert!(is_fl(&items[0], "1.0"));
+        assert!(is_fl(&items[1], "2.0"));
     }
 
     #[test]
@@ -4011,29 +4008,68 @@ mod tests {
         // The bug this pins: `((0, 0), (2, 2))` collapsed into THREE components
         // because the comma chain lived in the operator loop and could not see
         // the `)` that ended the inner group. Each arity is its own type
-        // constructor (§6.1.6), so the outer tuple has exactly two.
-        match body("main = ((0, 0), (2, 2))") {
-            Expr::Tuple(items, _) => {
-                assert_eq!(items.len(), 2, "the outer tuple has two components");
-                for it in items {
-                    match it {
-                        Expr::Tuple(inner, _) => assert_eq!(inner.len(), 2),
-                        other => panic!("expected a nested tuple, got {other:?}"),
-                    }
-                }
-            }
-            other => panic!("expected a tuple literal, got {other:?}"),
+        // constructor (§6.1.6), so the outer tuple has exactly two — and each
+        // component is itself a two-argument application of `(,)`.
+        let items = tuple_args(&body("main = ((0, 0), (2, 2))"), 2);
+        assert_eq!(items.len(), 2, "the outer tuple has two components");
+        for it in &items {
+            tuple_args(it, 2);
         }
     }
 
     #[test]
     fn tuple_arity_names_its_own_constructor() {
-        // `(a, b, c)` is `Tuple3 a b c` — NOT a nested pair (`Tuple2 (Tuple2 a b) c`).
-        // Each arity is a separate type constructor in Haskell 2010 §6.1.6.
-        match body("main = (1.0, 2.0, 3.0)") {
-            Expr::Tuple(items, _) => assert_eq!(items.len(), 3),
-            other => panic!("expected a 3-tuple, got {other:?}"),
+        // `(a, b, c)` is `(,,) a b c` — NOT a nested pair (`(,) ((,) a b) c`).
+        // Each arity is a separate type constructor in Haskell 2010 §6.1.6, and
+        // its constructor is the corresponding comma spelling (§3.8). The NAME
+        // is what makes the two indistinguishable-by-shape programs different.
+        let e = body("main = (1.0, 2.0, 3.0)");
+        assert_eq!(
+            tuple_ctor_of(&e),
+            Some("(,,)".to_string()),
+            "arity 3 names `(,,)`"
+        );
+        assert_eq!(tuple_args(&e, 3).len(), 3);
+    }
+
+    /// The constructor name a tuple application spells, or `None` when the
+    /// expression is not one.
+    fn tuple_ctor_of(e: &Expr) -> Option<String> {
+        let mut args = 0usize;
+        let mut head = e;
+        while let Expr::Apply { callee, .. } = head {
+            args += 1;
+            head = callee;
         }
+        match head {
+            Expr::Ref(n, _) if n.starts_with('(') && n.ends_with(')') => Some(n.clone()),
+            _ => None,
+        }
+        .filter(|_| args > 0)
+    }
+
+    /// The components of a tuple application of the given arity, asserting the
+    /// constructor spelling and the argument count.
+    fn tuple_args(e: &Expr, arity: usize) -> Vec<Expr> {
+        let mut args = Vec::new();
+        let mut head = e;
+        while let Expr::Apply { callee, arg, .. } = head {
+            args.push((**arg).clone());
+            head = callee;
+        }
+        args.reverse();
+        match head {
+            Expr::Ref(n, _) => {
+                assert_eq!(
+                    n,
+                    &crate::types::ty::tuple_ctor_name(arity),
+                    "constructor spelling"
+                );
+            }
+            other => panic!("expected a tuple constructor application, got {other:?}"),
+        }
+        assert_eq!(args.len(), arity, "component count");
+        args
     }
 
     #[test]

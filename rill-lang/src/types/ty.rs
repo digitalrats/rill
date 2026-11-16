@@ -259,6 +259,23 @@ impl ValueTy {
     pub fn bool_ty(env: &TypeEnv) -> ValueTy {
         ValueTy::Con(env.intern("Bool"), Vec::new())
     }
+
+    /// The LIFTED `Double` — `data Double = D# Double#`.
+    ///
+    /// This is the spelling inference PRODUCES (`Con("Double", [])`), and the
+    /// one a test must assert: `ValueTy::Double` is the same lifted type written
+    /// as an internal leaf, not a second type. Prefer [`TypeEnv::is_double_ty`]
+    /// when the question is "is this a Double", because that answers for both
+    /// spellings; use this constructor when building a type to compare against.
+    pub fn double_ty(env: &TypeEnv) -> ValueTy {
+        ValueTy::Con(env.intern("Double"), Vec::new())
+    }
+
+    /// The LIFTED `Int` — `data Int = I# Int#`. The same two-spelling note as
+    /// [`TypeEnv::double_ty`]; see also [`TypeEnv::is_int_ty`].
+    pub fn int_ty(env: &TypeEnv) -> ValueTy {
+        ValueTy::Con(env.intern("Int"), Vec::new())
+    }
 }
 
 /// `(a -> List b) -> List a -> List b`: pick the result element type for
@@ -6934,15 +6951,19 @@ impl TypeEnv {
         name == "Double"
     }
 
-    /// The element type a buffer's samples are checked against, from the
-    /// registry's marked buffer element(s). The FIRST marked scalar in
-    /// registration order is the element a buffer value's samples have: the
-    /// runtime materialises every sample as `Value::Double`, so a buffer value
-    /// types as `FixedBuffer <that element>`.
+    /// The element type a buffer's samples are checked against: `Double`, the
+    /// lifted type a signature spells (`FixedBuffer Double`).
+    ///
+    /// It is built through [`ValueTy::double_ty`] — `Con("Double", [])` — and
+    /// NOT as the internal `ValueTy::Double` leaf. The two are the same lifted
+    /// type written differently, but only the application form unifies with a
+    /// signature's `FixedBuffer Double`, and a buffer's element must be the
+    /// SAME type however the buffer was spelled. Measured: a bare generator
+    /// (`sine 440.0 0.5 0.0`) typed as `FixedBuffer (Con "Double")` while
+    /// `… * 0.5` typed as `FixedBuffer (leaf Double)`, so the two buffers
+    /// refused to unify.
     pub fn buffer_element_ty(&self) -> Option<ValueTy> {
-        // The lifted type, because that is what the signature names
-        // (`FixedBuffer Double`), not the unlifted word it stores.
-        Some(ValueTy::Double)
+        Some(ValueTy::double_ty(self))
     }
 
     /// The buffer VALUE type a bare buffer expression has
@@ -6950,7 +6971,11 @@ impl TypeEnv {
     /// marked as a buffer element (a program could not observe a buffer at all
     /// in that state).
     pub fn buffer_vty(&self) -> ValueTy {
-        ValueTy::buffer_ty(self, self.buffer_element_ty().unwrap_or(ValueTy::Double))
+        ValueTy::buffer_ty(
+            self,
+            self.buffer_element_ty()
+                .unwrap_or_else(|| ValueTy::double_ty(self)),
+        )
     }
 
     /// Build the value type a type CONSTRUCTOR application denotes.    ///
@@ -8764,8 +8789,13 @@ mod hkt_value_ty_tests {
         let env = TypeEnv::with_builtins();
         assert_eq!(env.vty_of_name("Bool"), Some(ValueTy::bool_ty(&env)));
         assert_eq!(env.vty_of_name("String"), Some(ValueTy::String));
-        assert_eq!(env.vty_of_name("Double"), Some(ValueTy::Double));
-        assert_eq!(env.vty_of_name("Int"), Some(ValueTy::Int));
+        // `Double` and `Int` are `data` with one constructor each over an
+        // unlifted payload (`data Int = I# Int#`, GHC's own declaration), so a
+        // NAME resolves to the application — `Con("Double", [])` — exactly as
+        // `Bool` and `Integer` do. `ValueTy::Double`/`Int` are the same lifted
+        // types under the compiler's internal leaf spelling, not other types.
+        assert_eq!(env.vty_of_name("Double"), Some(ValueTy::double_ty(&env)));
+        assert_eq!(env.vty_of_name("Int"), Some(ValueTy::int_ty(&env)));
         // `Integer` is a DECLARED SUM type (Haskell 2010 §6.4 / GHC's own
         // declaration): its name denotes `Con("Integer", [])`, registered by the
         // prelude's `Decl::Sum` path, and NOT a scalar leaf.

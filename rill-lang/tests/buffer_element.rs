@@ -106,14 +106,14 @@ fn buffers_with_different_elements_are_different_types() {
     rill_lang::types::unify::unify_value(
         &env,
         &ValueTy::buffer_ty(&env, var.clone()),
-        &ValueTy::buffer_ty(&env, ValueTy::Double),
+        &ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
         &mut subst,
         rill_lang::error::Span::new(0, 0),
     )
     .expect("an element variable must unify with the concrete element");
     assert_eq!(
         subst.resolve_value(&var),
-        ValueTy::Double,
+        ValueTy::double_ty(&env),
         "the element variable must be solved by unification"
     );
 }
@@ -135,7 +135,7 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
         assert!(
             rill_lang::types::unify::unify_value(
                 &env,
-                &ValueTy::buffer_ty(&env, ValueTy::Double),
+                &ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
                 &other,
                 &mut subst,
                 rill_lang::error::Span::new(0, 0)
@@ -147,7 +147,7 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
     // In particular there is no second `App("FixedBuffer", [])` shape: the
     // element-free application is NOT the buffer type.
     assert_ne!(
-        ValueTy::buffer_ty(&env, ValueTy::Double),
+        ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
         ValueTy::Con(env.intern("FixedBuffer"), vec![])
     );
 }
@@ -194,7 +194,7 @@ fn the_legal_element_check_is_data_driven() {
     assert_eq!(env.buffer_element_names(), vec!["Double".to_string()]);
     assert_eq!(
         env.buffer_vty(),
-        ValueTy::buffer_ty(&env, ValueTy::Double),
+        ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
         "a buffer value's type carries the registered element"
     );
     // `Buffer` is a CLASS, not a type: a buffer value's TYPE is the constructor
@@ -292,7 +292,7 @@ fn ffi_distinguishes_buffer_elements() {
     let ok = sig(buf("Double")).expect("a `FixedBuffer Double` signature is valid");
     assert_eq!(
         ok.params,
-        vec![ValueTy::buffer_ty(&env, ValueTy::Double)],
+        vec![ValueTy::buffer_ty(&env, ValueTy::double_ty(&env))],
         "a buffer parameter IS its value type"
     );
     assert_eq!(ok.role_of(&env, 0), Some(FfiSlot::Buffer));
