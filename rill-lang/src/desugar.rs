@@ -825,7 +825,6 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             ty,
             span,
         },
-        Expr::Tuple(items, span) => Expr::Tuple(desugar_exprs(items)?, span),
         other @ (Expr::IntegerLit(..)
         | Expr::FractionalLit(..)
         | Expr::Void(..)

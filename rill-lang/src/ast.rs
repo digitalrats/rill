@@ -256,14 +256,6 @@ pub enum Expr {
     },
     /// Record literal, e.g. `{ channels: 3, gain: 0.8 }`.
     Record(Vec<(String, Expr)>, Span),
-    /// A TUPLE literal `(a, b, c)` (Haskell 2010 §3.4): the components in
-    /// source order.
-    ///
-    /// The components are kept as a LIST because each arity is a separate type
-    /// constructor (§6.1.6) — `(a, b)` and `(a, b, c)` are different types, so
-    /// the node cannot be a fixed two-field pair. Lowering names the constructor
-    /// from the count (`Tuple2`, `Tuple3`, …).
-    Tuple(Vec<Expr>, Span),
     /// Late-binding actor parameter: `?name` or `?name=default`.
     ActorParam {
         /// Parameter name (without `?` prefix).
@@ -671,7 +663,6 @@ impl Expr {
             | Expr::Void(s)
             | Expr::Str(_, s)
             | Expr::Ref(_, s)
-            | Expr::Tuple(_, s)
             | Expr::Neg(_, s) => *s,
             Expr::Do { span, .. } => *span,
             Expr::Apply { span, .. }

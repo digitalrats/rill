@@ -7590,12 +7590,6 @@ impl TypeEnv {
                 }
                 Ok(())
             }
-            Expr::Tuple(items, _) => {
-                for it in items {
-                    self.validate_body_type_names(it, tyvars, from)?;
-                }
-                Ok(())
-            }
             Expr::ListLit(elems, _) => {
                 for el in elems {
                     self.validate_body_type_names(el, tyvars, from)?;

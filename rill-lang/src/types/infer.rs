@@ -1909,11 +1909,6 @@ fn collect_static_calls(
                 collect_static_calls(fe, src, bound, nodes, out);
             }
         }
-        Expr::Tuple(items, _) => {
-            for it in items {
-                collect_static_calls(it, src, bound, nodes, out);
-            }
-        }
         Expr::ListLit(elems, _) => {
             for el in elems {
                 collect_static_calls(el, src, bound, nodes, out);
@@ -4193,7 +4188,6 @@ fn program_has_surface_sugar(program: &Module) -> bool {
             // one is surface sugar exactly like a `do` inside a record field.
             // Missing this arm made `(do { … }, do { … })` reach inference
             // undesugared ("`do` must be desugared before inference").
-            Expr::Tuple(items, _) => items.iter().any(expr_has_do),
             Expr::FieldProject { record, .. } => expr_has_do(record),
             Expr::FieldUpdate { record, value, .. } => expr_has_do(record) || expr_has_do(value),
             Expr::Match {
@@ -7452,38 +7446,6 @@ fn infer_expr_expected(
             return Err(CompileError::Unsupported(format!(
                 "`do` must be desugared before inference ({span:?})"
             )));
-        }
-        Expr::Tuple(items, _) => {
-            // The EXPECTED type is threaded into each component. An expected
-            // `Tuple2 i i` therefore makes both components the SAME type, which
-            // is what `Ix`'s `rangeSize : Tuple2 i i -> Int` requires: without
-            // it, `rangeSize ((0, 2))` typed the components as two unrelated
-            // variables, so the instance key was `Tuple2` with no arguments and
-            // the call reported "no instance of `Ix` for type `Tuple2`" for a
-            // pair whose elements are both `Int`.
-            let expected_args: Option<Vec<ValueTy>> = match expected {
-                Some(ValueTy::Con(n, args))
-                    if n.is(&ctx.env, crate::types::ty::tuple_name(items.len()).as_str())
-                        && args.len() == items.len() =>
-                {
-                    Some(args.clone())
-                }
-                _ => None,
-            };
-            let mut args = Vec::with_capacity(items.len());
-            for (i, it) in items.iter().enumerate() {
-                let exp = expected_args.as_ref().map(|a| a[i].clone());
-                let vty = match exp {
-                    Some(e) => infer_expr_expected(ctx, it, Some(e))?.vty,
-                    None => infer_expr(ctx, it)?.vty,
-                };
-                args.push(vty);
-            }
-            let name = crate::types::ty::tuple_name(items.len());
-            Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern(&name),
-                args,
-            )))
         }
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),

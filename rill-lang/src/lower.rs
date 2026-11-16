@@ -5731,24 +5731,6 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok((dst, ValueTy::String))
             }
-            // A TUPLE value: one record construction naming the constructor its
-            // arity selects — `(a, b, c)` is `Tuple3 a b c` (Haskell 2010
-            // §6.1.6, where each arity is its own type constructor). The fields
-            // are positional, so the value is `ValueConstructRecord` in source
-            // order.
-            Expr::Tuple(items, _) => {
-                let mut regs = Vec::with_capacity(items.len());
-                let mut tys = Vec::with_capacity(items.len());
-                for it in items {
-                    let (r, t) = self.lower_value(it)?;
-                    regs.push(r);
-                    tys.push(t);
-                }
-                let name = crate::types::ty::tuple_name(items.len());
-                let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstructRecord { dst, fields: regs });
-                Ok((dst, ValueTy::Con(self.env.intern(&name), tys)))
-            }
             Expr::ListLit(elems, _) => {
                 // `[]` is `Nil` — the only empty-list representation.
                 if elems.is_empty() {
@@ -10547,11 +10529,6 @@ impl<'a> Lowerer<'a> {
                     self.free_vars_impl(fe, bound, out, seen);
                 }
             }
-            Expr::Tuple(items, _) => {
-                for it in items {
-                    self.free_vars_impl(it, bound, out, seen);
-                }
-            }
             Expr::FieldProject { record, .. } => self.free_vars_impl(record, bound, out, seen),
             Expr::FieldUpdate { record, value, .. } => {
                 self.free_vars_impl(record, bound, out, seen);
@@ -12762,10 +12739,6 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
-        Expr::Tuple(items, span) => Expr::Tuple(
-            items.iter().map(|i| rename_bound(i, renames)).collect(),
-            *span,
-        ),
         Expr::Record(fields, span) => Expr::Record(
             fields
                 .iter()
@@ -12983,11 +12956,6 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
         Expr::Record(fields, _) => {
             for (_, f) in fields {
                 collect_decl_ref_names(f, out);
-            }
-        }
-        Expr::Tuple(items, _) => {
-            for it in items {
-                collect_decl_ref_names(it, out);
             }
         }
         Expr::ListLit(elems, _) => {

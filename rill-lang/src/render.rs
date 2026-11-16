@@ -480,17 +480,6 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
         // `do` never reaches this pass: the desugaring pass eliminates it. The
         // arm is unreachable-by-construction and says so rather than silently
         // treating a block as something else.
-        Expr::Tuple(items, _) => {
-            buf.push('(');
-            for (i, it) in items.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
-                render_expr(it, buf, 0)?;
-            }
-            buf.push(')');
-            Ok(())
-        }
         Expr::Do { .. } => Err(CompileError::Unsupported(
             "`do` must be desugared before this pass".to_string(),
         )),

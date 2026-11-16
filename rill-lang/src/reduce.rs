@@ -173,15 +173,6 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                 .collect(),
             *span,
         ),
-        // A TUPLE literal's components are ordinary expressions, so a β-reduced
-        // parameter must reach them. Without this arm the tuple fell through to
-        // the catch-all, which CLONES the node unchanged: measured, `f x = (x, x)`
-        // inlined to `(x, x)` with `x` still standing, and lowering reported
-        // "unknown `x` in value lowering".
-        Expr::Tuple(items, span) => Expr::Tuple(
-            items.iter().map(|it| substitute(it, subst)).collect(),
-            *span,
-        ),
         Expr::ListLit(elems, span) => Expr::ListLit(
             elems.iter().map(|el| substitute(el, subst)).collect(),
             *span,
@@ -381,11 +372,6 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
         | Expr::Void(_)
         | Expr::Str(..)
         | Expr::Ref(..) => {}
-        Expr::Tuple(items, _) => {
-            for it in items {
-                f(it);
-            }
-        }
         Expr::Neg(inner, _) => f(inner),
         Expr::Annot { expr, .. } => f(expr),
         Expr::Lambda { body, .. } => f(body),
