@@ -1023,7 +1023,7 @@ impl<'a> Lowerer<'a> {
         // runtime cost (measured: a register move, no allocation), so the
         // constructor exists for the TYPE, and `Value::Int(7)` is at once `7#`
         // and `I# 7#`.
-        if matches!(&target, ValueTy::Int) {
+        if self.env.is_int_ty(&target) {
             let payload = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueConstInt {
                 dst: payload,
@@ -1056,7 +1056,7 @@ impl<'a> Lowerer<'a> {
         //
         // This also removes a runtime `fromInteger` from every integral literal
         // in a `Double` position, which is the common case in a signal program.
-        if matches!(&target, ValueTy::Double) {
+        if self.env.is_double_ty(&target) {
             let payload = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueConstDouble {
                 dst: payload,
@@ -1888,7 +1888,15 @@ impl<'a> Lowerer<'a> {
         }
         let (operand_ty, op) = match kernel {
             crate::ast::Kernel::ShowDouble => (ValueTy::Double, ValueBuiltinOp::ShowDouble),
-            crate::ast::Kernel::ShowInt => (ValueTy::Int, ValueBuiltinOp::ShowInt),
+            // The LIFTED `Int` — the type the signature names and the one
+            // `show` receives. `ValueTy::Int` is the same lifted type written as
+            // a leaf; using the leaf here made `show (7 :: Int)` fault at run
+            // time with "thunk body produced no result", because the operand
+            // arrived as `Con("Int", [])` while the kernel forced it as a leaf.
+            crate::ast::Kernel::ShowInt => (
+                ValueTy::Con(self.env.intern("Int"), vec![]),
+                ValueBuiltinOp::ShowInt,
+            ),
             crate::ast::Kernel::ShowInteger => (
                 ValueTy::Con(self.env.intern("Integer"), vec![]),
                 ValueBuiltinOp::ShowInteger,
@@ -1904,39 +1912,6 @@ impl<'a> Lowerer<'a> {
             args: vec![src],
         });
         Ok((dst, ValueTy::String))
-    }
-
-    /// Lower a primitive box/unbox conversion (`__unbox_int`, `__box_int`,
-    /// `__unbox_double`, `__box_double`).
-    /// The runtime representation is shared (`Int#` and `Int` are one machine
-    /// word, as in GHC), so the instruction is a move and the result type is the
-    /// conversion's target. There is no class variable: the signature is exactly
-    /// one arrow (design §2.3).
-    fn lower_primitive_convert(
-        &mut self,
-        kernel: crate::ast::Kernel,
-        call_args: &[Expr],
-        span: Span,
-    ) -> Result<(usize, ValueTy), CompileError> {
-        let name = kernel.spelling();
-        if call_args.len() != 1 {
-            return Err(CompileError::Type {
-                msg: format!("`{name}` expects 1 argument, got {}", call_args.len()),
-                span,
-            });
-        }
-        let int_hash = || ValueTy::Prim(self.env.intern("Int#"));
-        let double_hash = || ValueTy::Prim(self.env.intern("Double#"));
-        let (operand_ty, result_ty) = match kernel {
-            crate::ast::Kernel::UnboxInt => (ValueTy::Int, int_hash()),
-            crate::ast::Kernel::BoxInt => (int_hash(), ValueTy::Int),
-            crate::ast::Kernel::UnboxDouble => (ValueTy::Double, double_hash()),
-            _ => (double_hash(), ValueTy::Double),
-        };
-        let (src, _) = self.lower_value_expected(&call_args[0], Some(&operand_ty))?;
-        let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValuePrimitiveConvert { dst, src });
-        Ok((dst, result_ty))
     }
 
     /// Lower the byte container's two directions (`__integer_to_bytes`,
@@ -2965,12 +2940,6 @@ impl<'a> Lowerer<'a> {
                 crate::ast::Kernel::IntegerTag | crate::ast::Kernel::IntegerMagnitudeBytes => {
                     self.lower_integer_tag_kernel(*kernel, call_args, *span)
                 }
-                crate::ast::Kernel::UnboxInt
-                | crate::ast::Kernel::BoxInt
-                | crate::ast::Kernel::UnboxDouble
-                | crate::ast::Kernel::BoxDouble => {
-                    self.lower_primitive_convert(*kernel, call_args, *span)
-                }
                 crate::ast::Kernel::IntegerToBytes | crate::ast::Kernel::IntegerFromBytes => {
                     self.lower_byte_container(*kernel, call_args, *span)
                 }
@@ -3142,12 +3111,6 @@ impl<'a> Lowerer<'a> {
                         crate::ast::Kernel::IntegerTag
                         | crate::ast::Kernel::IntegerMagnitudeBytes => {
                             self.lower_integer_tag_kernel(kernel, call_args, *span)
-                        }
-                        crate::ast::Kernel::UnboxInt
-                        | crate::ast::Kernel::BoxInt
-                        | crate::ast::Kernel::UnboxDouble
-                        | crate::ast::Kernel::BoxDouble => {
-                            self.lower_primitive_convert(kernel, call_args, *span)
                         }
                         crate::ast::Kernel::IntegerToBytes
                         | crate::ast::Kernel::IntegerFromBytes => {
@@ -4722,7 +4685,7 @@ impl<'a> Lowerer<'a> {
                             if self.method_lifting.contains(&key) {
                                 return Err(CompileError::Type {
                                     msg: format!(
-                                        "recursive typeclass method `{name}` for type `{ty_name}` [KEY {key:?}] [CV {cv_subst:?}] [ARGVTY {arg_vty:?}]"
+                                        "recursive typeclass method `{name}` for type `{ty_name}`"
                                     ),
                                     span: *span,
                                 });

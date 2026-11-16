@@ -540,19 +540,15 @@ pub const INTEGER_TAG_PRIMITIVE: &str = "__integer_tag";
 /// padding rule lives (design 2026-11-02 §2.6).
 pub const INTEGER_MAGNITUDE_BYTES_PRIMITIVE: &str = "__integer_magnitude_bytes";
 
-/// The four primitive conversions (design 2026-11-02 §2.3). Each is an EXPLICIT
-/// conversion: no program text can build or read an opaque primitive, so the
-/// only way in or out is one of these named functions.
-/// `Int` -> `Int#`: the only way into the opaque primitive. The runtime
-/// representation is shared with `Int` (GHC's `Int = I# Int#`), so the
-/// conversion moves one machine word and invents no second representation.
-pub const UNBOX_INT_PRIMITIVE: &str = "__unbox_int";
-/// `Int#` -> `Int`: the only way out of the opaque primitive.
-pub const BOX_INT_PRIMITIVE: &str = "__box_int";
-/// `Double` -> `Double#`: the only way into the opaque primitive.
-pub const UNBOX_DOUBLE_PRIMITIVE: &str = "__unbox_double";
-/// `Double#` -> `Double`: the only way out of the opaque primitive.
-pub const BOX_DOUBLE_PRIMITIVE: &str = "__box_double";
+// There are NO `__unbox_int`/`__box_int`/`__unbox_double`/`__box_double`
+// spellings. `Int` and `Double` are `data` with `I#`/`D#` constructors
+// (`data Int = I# Int#`), so lifting and projecting are that CONSTRUCTOR and a
+// PATTERN — exactly what GHC's Core shows (`f = \ (ds :: Int#) -> I# ds`).
+//
+// Keeping a second pair of names gave one concept two spellings, and because the
+// runtime shares the word the conversion carried no work at all: it only
+// restated a type. Haskell 2010 has no such functions and GHC spells the pair
+// `I#` / `case n of { I# w -> w }`.
 
 /// The magnitude as a real byte container (`__integer_to_bytes`): big-endian,
 /// zero-padded to whole 8-byte limbs, which is the `ByteArray#` payload's shape.

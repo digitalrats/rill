@@ -2425,11 +2425,11 @@ data STState;
 --  1 = positive beyond `Int#` (`IP`), 2 = negative beyond `Int#` (`IN`). It is a
 --  FUNCTION over the existing `Integer`, not a class method: the choice depends
 --  on the value, never on a type variable.
-integerTag n :: Integer -> Int# = __integer_tag n;
+integerTag n :: Integer -> Int = __integer_tag n;
 
 --  The `ByteArray#` length a value's magnitude would occupy: whole 8-byte limbs,
 --  never a minimal byte string (design §1.2, §2.6).
-integerMagnitudeBytes n :: Integer -> Int# = __integer_magnitude_bytes n;
+integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
 
 --  The four primitive conversions (`unboxInt`, `boxInt`, `unboxDouble`,
 --  `boxDouble`) and the byte-container pair (`integerToBytes`,
@@ -3449,6 +3449,35 @@ impl TypeEnv {
     /// declaration cannot miss a site.
     pub fn is_integer_ty(&self, v: &ValueTy) -> bool {
         matches!(v, ValueTy::Con(n, args) if n.is(self, "Integer") && args.is_empty())
+    }
+
+    /// Whether `v` is the LIFTED `Int` — `data Int = I# Int#`.
+    ///
+    /// Two spellings mean this ONE type: the leaf variant the compiler carries
+    /// internally (`ValueTy::Int`) and the registry spelling a signature
+    /// produces (`Con("Int", [])`). They are the same lifted type, and `Int#`
+    /// (`Prim("Int#")`) is a DIFFERENT one — it is the unboxed payload.
+    ///
+    /// Rewriting the three conditions that name `Int` is not enough: a literal's
+    /// target, a kernel's expected argument and a generic position each arrive
+    /// in one spelling or the other depending on whether a signature was
+    /// written, so the question has to be asked by NAME.
+    pub fn is_int_ty(&self, v: &ValueTy) -> bool {
+        match v {
+            ValueTy::Int => true,
+            ValueTy::Con(n, args) => args.is_empty() && n.is(self, "Int"),
+            _ => false,
+        }
+    }
+
+    /// Whether `v` is the LIFTED `Double` — `data Double = D# Double#`. The
+    /// same two-spelling question as [`Self::is_int_ty`].
+    pub fn is_double_ty(&self, v: &ValueTy) -> bool {
+        match v {
+            ValueTy::Double => true,
+            ValueTy::Con(n, args) => args.is_empty() && n.is(self, "Double"),
+            _ => false,
+        }
     }
 
     /// `(a -> List b) -> List a -> List b`: the result element type for
@@ -6986,19 +7015,24 @@ impl TypeEnv {
     /// private list: `Double` is the only element today, and marking a second
     /// scalar is one edit at the seed.
     pub fn is_buffer_element_ty(&self, v: &ValueTy) -> bool {
-        self.scalars_of()
-            .iter()
-            .any(|(_, s)| s.buffer_element && &s.vty == v)
+        // By TYPE, not by the scalar table: `Double` is `data Double = D# Double#`
+        // now, so it is absent from `scalars_of()` — and every buffer signature
+        // (`foreign sine : … -> FixedBuffer Double`) names it. Asking the scalar
+        // table made `sine` unresolvable: its declared buffer element was not a
+        // "scalar" any more.
+        match v {
+            ValueTy::Double => true,
+            ValueTy::Con(n, args) => args.is_empty() && n.is(self, "Double"),
+            _ => false,
+        }
     }
 
     /// The registered buffer element spellings, in registration order, for a
     /// diagnostic ("the only buffer element is `Double`").
     pub fn buffer_element_names(&self) -> Vec<String> {
-        self.scalars_of()
-            .into_iter()
-            .filter(|(_, s)| s.buffer_element)
-            .map(|(n, _)| n)
-            .collect()
+        // The element is a TYPE (`Double`), not a scalar-table row, so the list
+        // is stated here — the same reason `is_buffer_element` states it.
+        vec!["Double".to_string()]
     }
 
     /// Whether an instance-registry KEY names a buffer type — either the bare

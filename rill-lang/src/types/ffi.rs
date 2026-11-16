@@ -116,6 +116,18 @@ pub fn role_of_vty(
     }
     match ty {
         ValueTy::Int | ValueTy::Double | ValueTy::String => Some(FfiSlot::Scalar),
+        // `Int` and `Double` are DECLARED `data` (`data Int = I# Int#`), so a
+        // signature's `Double` arrives as `Con("Double", [])` and the `Record`
+        // arm below would claim it — measured: `sine 440.0 0.5 0.0` reported
+        // "argument of `sine` must be a record literal", because its `Double`
+        // parameters were classified as RECORDS.
+        //
+        // A numeric `data` type is a host SCALAR: its constructor carries one
+        // unlifted word, which is exactly what crosses the FFI boundary.
+        ValueTy::Con(name, args) if args.is_empty() && name.is(env, "Int") => Some(FfiSlot::Scalar),
+        ValueTy::Con(name, args) if args.is_empty() && name.is(env, "Double") => {
+            Some(FfiSlot::Scalar)
+        }
         ValueTy::Con(name, args)
             if args.is_empty() && env.is_declared_data(&name.as_str(&env), from) =>
         {

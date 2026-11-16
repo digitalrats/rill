@@ -9880,12 +9880,13 @@ fn infer_kernel(
                 msg: format!("`{name}` expects an `Integer` argument: {e}"),
                 span: args[0].span(),
             })?;
-            // The kernel works on WORDS, so its result is the UNLIFTED `Int#`.
-            // Rule 1+2: a `Int` value exists only through its constructor
-            // `I#`, and that constructor takes an unlifted payload. Returning
-            // the lifted `Int` here would be a second way to make one.
-            Ok(ArrowTy::value_channel(ValueTy::Prim(
-                ctx.env.intern("Int#"),
+            // The result is a COUNT (`integerMagnitudeBytes` answers a byte
+            // length) or a TAG (`integerTag` answers a constructor index) — an
+            // ordinary number, not a raw word. So it is the LIFTED `Int`, the
+            // type the signature names; nothing has to be boxed afterwards.
+            Ok(ArrowTy::value_channel(ValueTy::Con(
+                ctx.env.intern("Int"),
+                vec![],
             )))
         }
         // The four primitive conversions. Each is exactly one arrow, so there is
@@ -9964,64 +9965,6 @@ fn infer_kernel(
                 },
             )?;
             Ok(ArrowTy::value_channel(ValueTy::String))
-        }
-        crate::ast::Kernel::UnboxInt | crate::ast::Kernel::BoxInt => {
-            let (from, to, what) = if kernel == crate::ast::Kernel::UnboxInt {
-                (
-                    ValueTy::Con(ctx.env.intern("Int"), vec![]),
-                    ValueTy::Prim(ctx.env.intern("Int#")),
-                    "`Int`",
-                )
-            } else {
-                (
-                    ValueTy::Prim(ctx.env.intern("Int#")),
-                    ValueTy::Int,
-                    "`Int#`",
-                )
-            };
-            if args.len() != 1 {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                    span,
-                });
-            }
-            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
-                |e| CompileError::Type {
-                    msg: format!("`{name}` expects a {what} argument: {e}"),
-                    span: args[0].span(),
-                },
-            )?;
-            Ok(ArrowTy::value_channel(to))
-        }
-        crate::ast::Kernel::UnboxDouble | crate::ast::Kernel::BoxDouble => {
-            let (from, to, what) = if kernel == crate::ast::Kernel::UnboxDouble {
-                (
-                    ValueTy::Double,
-                    ValueTy::Prim(ctx.env.intern("Double#")),
-                    "`Double`",
-                )
-            } else {
-                (
-                    ValueTy::Prim(ctx.env.intern("Double#")),
-                    ValueTy::Double,
-                    "`Double#`",
-                )
-            };
-            if args.len() != 1 {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                    span,
-                });
-            }
-            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
-                |e| CompileError::Type {
-                    msg: format!("`{name}` expects a {what} argument: {e}"),
-                    span: args[0].span(),
-                },
-            )?;
-            Ok(ArrowTy::value_channel(to))
         }
     }
 }
@@ -12856,7 +12799,7 @@ fn infer_collection_call(
                     })
                 }
             }
-            Ok(ValueTy::Int)
+            Ok(ValueTy::Con(ctx.env.intern("Int"), vec![]))
         }
         "cons" => {
             if args.len() != 2 {
