@@ -436,9 +436,22 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     assert!(out.contains("Int(1)"), "got {out}");
 
     // ... and the saturated spelling, unchanged.
+    //
+    // The argument is ANNOTATED, because the unannotated `slf [1, 2]` is
+    // AMBIGUOUS in Haskell 2010: the literal is `Num a => a`, so the constraint
+    // is `Slf [a]` for an unsolved `a` and NO instance is selected. Measured on
+    // GHC 9.10.3 with `instance Slf [Int]` and `instance Slf [Double]` both
+    // declared:
+    //
+    //   Ambiguous type variable 'a1' … prevents the constraint '(Slf [a1])'
+    //   from being solved.
+    //
+    // A test without the annotation asserts a behaviour the Report does not
+    // give — the defect was in the expectation, not in the dispatch.
     let out = compile(
         "typeclass Slf a where { slf: a -> Int; };\ntype LI = [Int];\n\
-         instance Slf LI where { slf xs = length xs; };\nmain = slf [1, 2]",
+         instance Slf LI where { slf xs = length xs; };\n\
+         main = slf ([1, 2] :: [Int])",
     )
     .expect("a saturated synonym head must dispatch");
     assert!(out.contains("Int(2)"), "got {out}");
