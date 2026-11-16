@@ -14,13 +14,20 @@
 use rill_lang::mode::Mode;
 
 /// Every instruction of every fragment plus the entry blocks.
-fn all_instrs(ir: &rill_lang::ir::Ir) -> Vec<String> {
+/// The SUSPENDED instructions of a program, by the IR's own predicate.
+///
+/// Not a `Debug`-text search: the evaluation model is a flag on two
+/// instructions, and a string match for a former variant name stopped matching
+/// the moment four call instructions became one — the test then counted zero in
+/// BOTH modes and its Strict half passed vacuously.
+fn suspended_instrs(ir: &rill_lang::ir::Ir) -> Vec<String> {
     ir.entry_track()
         .expect("entry track")
         .value_blocks
         .iter()
         .chain(ir.fragments.iter().flat_map(|f| f.value_blocks.iter()))
         .flat_map(|b| b.instrs.iter())
+        .filter(|i| i.is_suspended())
         .map(|i| format!("{i:?}"))
         .collect()
 }
@@ -53,10 +60,7 @@ fn a_strict_program_never_contains_a_suspended_call() {
     ];
     for (label, src) in cases {
         let ir = compile(src, Mode::Strict);
-        let lazy: Vec<String> = all_instrs(&ir)
-            .into_iter()
-            .filter(|i| i.starts_with("ValueCallLazy") || i.starts_with("ValueLazy"))
-            .collect();
+        let lazy = suspended_instrs(&ir);
         assert!(
             lazy.is_empty(),
             "`{label}` must emit no lazy call in Strict, got {lazy:?}"
@@ -77,10 +81,7 @@ fn the_same_program_in_complete_does_suspend() {
         "fact n = if n == 0.0 then 1.0 else n * fact (n - 1.0);\nmain = fact 5.0",
         Mode::Complete,
     );
-    let lazy = all_instrs(&ir)
-        .into_iter()
-        .filter(|i| i.starts_with("ValueCallLazy") || i.starts_with("ValueLazy"))
-        .count();
+    let lazy = suspended_instrs(&ir).len();
     assert!(
         lazy > 0,
         "Complete must suspend at least one call, otherwise the Strict assertion \

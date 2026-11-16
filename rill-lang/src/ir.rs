@@ -999,70 +999,34 @@ pub enum ValueInstr {
     /// the first was silently dropped at run time, with the `debug_assert!` that
     /// should have caught it compiled out in release. A single register makes
     /// the n-ary form unrepresentable, so the mistake cannot be written.
-    ValueCallFunc {
+    /// Apply a first-class callable.
+    ///
+    /// ONE instruction for four combinations, because they are the product of
+    /// TWO independent axes and nothing else:
+    ///
+    /// * `arg` — `Some` applies one argument, `None` is a NILADIC call (a CAF,
+    ///   or a body already fully applied when it was suspended). The list is not
+    ///   a slice: every function here is unary (Haskell 2010 §4.3.3 makes
+    ///   application curried), so an n-ary call is unrepresentable and the
+    ///   mistake cannot be written at all.
+    /// * `lazy` — `true` SUSPENDS the application as a thunk (complete mode),
+    ///   `false` runs it now. Leaving the mode out of the node made four
+    ///   instructions out of two flags, and a lazy-mode niladic call that fell
+    ///   through to the eager shape RAN an effect that was supposed to suspend
+    ///   (measured before `ValueCallLazyNullary` existed).
+    ///
+    /// The mode is stated here rather than read from [`EvalPolicy`] so the
+    /// instruction means what it says where it is emitted; it is redundant with
+    /// the policy at every emission site.
+    ValueApply {
         /// Destination value register.
-        dst: usize,
-        /// Value register holding the [`Value::Callable`] to call.
-        closure_slot: usize,
-        /// The argument's value register (passed by value into the fragment).
-        arg: usize,
-    },
-    /// Call a first-class function value that takes NO argument: a CAF, or a
-    /// body that was already fully applied when it was suspended.
-    ///
-    /// A separate instruction rather than an absent field, because "no
-    /// argument" is a different shape, not a degenerate one. Folding it into
-    /// [`ValueCallFunc`](Self::ValueCallFunc) as an `Option` would reintroduce a
-    /// value that a caller can forget to handle.
-    ///
-    /// EAGER, like [`ValueCallFunc`](Self::ValueCallFunc); the lazy counterpart
-    /// is [`ValueCallLazyNullary`](Self::ValueCallLazyNullary). The two modes
-    /// differ ONLY in their evaluation model, and both must cover the niladic
-    /// shape — a lazy-mode call that fell through to the eager instruction would
-    /// run an effect that was supposed to suspend.
-    ValueCallNullary {
-        /// Destination value register.
-        dst: usize,
-        /// Value register holding the zero-argument [`Value::Callable`].
-        closure_slot: usize,
-    },
-    /// Lazily apply a zero-argument callable (complete mode): builds a thunk over
-    /// the callable's fragment with NO argument bound.
-    ///
-    /// The niladic counterpart of [`ValueCallLazy`](Self::ValueCallLazy), and the
-    /// reason both exist: before it, a lazy-mode niladic call was emitted as the
-    /// EAGER [`ValueCallFunc`](Self::ValueCallFunc) with an empty argument list,
-    /// so it ran instead of suspending.
-    ValueCallLazyNullary {
-        /// Destination value register (the thunk).
         dst: usize,
         /// Value register holding the [`Value::Callable`] to apply.
         closure_slot: usize,
-    },
-    /// Lazily apply a first-class function value (complete mode): builds a lazy
-    /// [`Value::Callable`] (a thunk) over the callable's fragment. The
-    /// application does NOT run — it suspends as a thunk and runs on demand.
-    ///
-    /// ONE argument, because every function in this language is UNARY
-    /// (Haskell 2010 §4.3.3 makes application curried: `f a b` IS `(f a) b`).
-    /// Measured on the whole corpus — every emitted `ValueCallLazy` carries
-    /// exactly one argument; a constructor is the only n-ary form and it is not
-    /// a callable.
-    ///
-    /// The ARGUMENT is its own field, NOT a field of `env`. `env` is the
-    /// CLOSURE CONTEXT (the free variables the callee's body captures) and
-    /// nothing else, so its length is exactly the fragment's
-    /// `num_capture_cells`. Carrying the argument inside `env` made the two
-    /// indistinguishable except by that count: `run_call` had to split the
-    /// record at `num_capture_cells`, and a mis-built record silently moved the
-    /// boundary so the callee read a capture as an argument.
-    ValueCallLazy {
-        /// Destination value register (the thunk).
-        dst: usize,
-        /// Value register holding the [`Value::Callable`] to apply.
-        closure_slot: usize,
-        /// The argument value register (stored unforced).
-        arg: usize,
+        /// The argument's value register, or `None` for a niladic call.
+        arg: Option<usize>,
+        /// Whether the application is SUSPENDED (a thunk) rather than run now.
+        lazy: bool,
     },
     /// Construct a first-class function value: a [`Value::Callable`] over an
     /// [`Ir::fragments`] body and the env record in `env`.
@@ -1314,6 +1278,28 @@ pub enum ValueInstr {
         /// Buffer register holding the coefficient `a` (0..=1).
         coef: usize,
     },
+}
+
+impl ValueInstr {
+    /// Whether this instruction SUSPENDS its computation instead of running it.
+    ///
+    /// The evaluation model is a FLAG on two instructions, not a variant of its
+    /// own: `ValueApply` and `ValueMakeClosure` each decide between running now
+    /// and building a thunk. A test — or a report — that asks "does this
+    /// program use the lazy model" must ask THIS, not match on `Debug` text:
+    /// measured, a string search for a former variant name silently stopped
+    /// matching when the four call instructions became one.
+    ///
+    /// No other instruction suspends. A dependency that also needs this
+    /// question answered must extend this match, which is the point of keeping
+    /// it in one place.
+    pub fn is_suspended(&self) -> bool {
+        match self {
+            ValueInstr::ValueApply { lazy, .. } => *lazy,
+            ValueInstr::ValueMakeClosure { lazy, .. } => *lazy,
+            _ => false,
+        }
+    }
 }
 
 /// Layout for value-track persistent storage.

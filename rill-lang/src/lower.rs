@@ -303,8 +303,6 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueReadCell { .. }
             | ValueInstr::ValueUpdateField { .. }
             | ValueInstr::ValueMakeClosure { .. }
-            | ValueInstr::ValueCallFunc { .. }
-            | ValueInstr::ValueCallNullary { .. }
             | ValueInstr::ValueConstVoid { .. }
             | ValueInstr::ValueConstOpaque { .. }
             | ValueInstr::ValueReadParam { .. }
@@ -354,7 +352,7 @@ fn lazy_call_arg_slots(f: &crate::ir::FragmentIr) -> usize {
     f.value_blocks
         .iter()
         .flat_map(|b| &b.instrs)
-        .filter(|i| matches!(i, ValueInstr::ValueCallLazy { .. }))
+        .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
         .count()
 }
 
@@ -1346,34 +1344,12 @@ impl<'a> Lowerer<'a> {
         // the lazy one existed, a niladic call in complete mode was emitted as
         // the eager instruction with an empty argument list, so it ran instead of
         // suspending.
-        let Some(arg) = arg else {
-            let instr = if self.policy.lazy_calls {
-                ValueInstr::ValueCallLazyNullary {
-                    dst,
-                    closure_slot: callee_reg,
-                }
-            } else {
-                ValueInstr::ValueCallNullary {
-                    dst,
-                    closure_slot: callee_reg,
-                }
-            };
-            self.emit_value(instr);
-            return;
-        };
-        if self.policy.lazy_calls {
-            self.emit_value(ValueInstr::ValueCallLazy {
-                dst,
-                closure_slot: callee_reg,
-                arg,
-            });
-        } else {
-            self.emit_value(ValueInstr::ValueCallFunc {
-                dst,
-                closure_slot: callee_reg,
-                arg,
-            });
-        }
+        self.emit_value(ValueInstr::ValueApply {
+            dst,
+            closure_slot: callee_reg,
+            arg,
+            lazy: self.policy.lazy_calls,
+        });
     }
 
     /// The declaration `name` denotes, from the innermost lexical scope out.
@@ -8512,25 +8488,19 @@ impl<'a> Lowerer<'a> {
             // so a method call is an ordinary application: eager in Strict mode,
             // a suspended thunk in Complete mode.
             //
-            // This site emitted `ValueCallFunc` unconditionally, so a program
-            // compiled in Complete mode ran its method calls eagerly — measured
-            // on `q (1::Int) 2` with a one-method class: `complete: eager=5
-            // lazy=0`, i.e. the same IR as Strict. A lazy-mode program must not
-            // have eager applications in it.
-            let instr = if self.policy.lazy_calls {
-                ValueInstr::ValueCallLazy {
-                    dst: out,
-                    closure_slot: callee,
-                    arg: *a,
-                }
-            } else {
-                ValueInstr::ValueCallFunc {
-                    dst: out,
-                    closure_slot: callee,
-                    arg: *a,
-                }
-            };
-            self.emit_value(instr);
+            // This site used to emit the EAGER call instruction
+            // unconditionally, so a program compiled in Complete mode ran its
+            // method calls eagerly — measured on `q (1::Int) 2` with a
+            // one-method class: `complete: eager=5 lazy=0`, i.e. the same IR as
+            // Strict. A lazy-mode program must not have eager applications in
+            // it. With ONE instruction the mode is the flag, so the mistake
+            // cannot be written at this site again.
+            self.emit_value(ValueInstr::ValueApply {
+                dst: out,
+                closure_slot: callee,
+                arg: Some(*a),
+                lazy: self.policy.lazy_calls,
+            });
             callee = out;
             result = out;
         }
@@ -13828,7 +13798,7 @@ fn lower_module(
             .filter_map(|d| d.track.as_ref())
             .flat_map(|t| t.value_blocks.iter())
             .flat_map(|b| &b.instrs)
-            .filter(|i| matches!(i, ValueInstr::ValueCallLazy { .. }))
+            .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
             .count();
     let decl_output_capacity: usize = decl_irs
         .iter()

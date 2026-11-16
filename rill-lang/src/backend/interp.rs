@@ -2674,97 +2674,21 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 None => None,
             };
         }
-        ValueInstr::ValueCallFunc {
+        ValueInstr::ValueApply {
             dst,
             closure_slot,
             arg,
+            lazy,
         } => {
-            // Runtime dispatch: read the callable from `closure_slot`, run the
-            // referenced fragment with a temporary register frame, and copy the
-            // result into `dst`. An unbound slot or a non-eager callable value
-            // (a lazy thunk) yields a detectable `None`.
-            let slot = world
-                .value_regs
-                .get(*closure_slot + base)
-                .copied()
-                .flatten();
-            // A primitive effect closure (`Value::BuiltinCallable`) is applied
-            // to its STState token and run eagerly — effects never suspend.
-            if let Some(callee) = slot {
-                if matches!(world.arena.get(callee), Some(Value::BuiltinCallable { .. })) {
-                    let a = world.value_regs.get(*arg + base).copied().flatten();
-                    world.value_regs[*dst + base] = match a {
-                        Some(a) => apply_callable(ir, world, callee, a, drops),
-                        None => None,
-                    };
-                    return;
-                }
-            }
-            match slot.and_then(|s| world.arena.get(s)) {
-                Some(Value::Callable {
-                    fragment: fragment_id,
-                    env: env_ref,
-                    arg: None,
-                    cell: None,
-                }) => {
-                    // Share the fragment via `Arc` so the world can be borrowed
-                    // mutably inside `run_call` without cloning the body
-                    // (an atomic refcount bump, no heap allocation on the RT
-                    // path). The `Arc::clone` ends the immutable IR borrow.
-                    match ir.fragments.get(*fragment_id as usize).cloned() {
-                        Some(frag) => {
-                            let arg_ref = world.value_regs.get(*arg + base).copied().flatten();
-                            run_call(
-                                ir,
-                                world,
-                                &frag,
-                                *env_ref,
-                                arg_ref,
-                                Some(*dst + base),
-                                drops,
-                            );
-                        }
-                        None => world.value_regs[*dst + base] = None,
-                    }
-                }
-                _ => world.value_regs[*dst + base] = None,
-            }
-        }
-        ValueInstr::ValueCallNullary { dst, closure_slot } => {
-            // A call with NO parameter to bind: a CAF, or a body already fully
-            // applied when it was suspended. `None` is the same
-            // shape the lazy side uses, so the two evaluation models bind
-            // arguments identically.
-            let slot = world
-                .value_regs
-                .get(*closure_slot + base)
-                .copied()
-                .flatten();
-            match slot.and_then(|s| world.arena.get(s)) {
-                Some(Value::Callable {
-                    fragment: fragment_id,
-                    env: env_ref,
-                    arg: None,
-                    cell: None,
-                }) => match ir.fragments.get(*fragment_id as usize).cloned() {
-                    Some(frag) => {
-                        run_call(ir, world, &frag, *env_ref, None, Some(*dst + base), drops);
-                    }
-                    None => world.value_regs[*dst + base] = None,
-                },
-                _ => world.value_regs[*dst + base] = None,
-            }
-        }
-        ValueInstr::ValueCallLazy {
-            dst,
-            closure_slot,
-            arg,
-        } => {
-            // Lazily apply a callable: build a thunk over its fragment and an
-            // env record that concatenates the callable's captured env fields
-            // with the (unforced) argument refs. The application does not run —
-            // `run_call` splits the env into captures + args by the fragment's
-            // `num_capture_cells` when the thunk is forced.
+            // ONE arm for four shapes: {argument, niladic} x {run now, suspend}.
+            //
+            // A primitive effect closure and a thunk callee are NOT suspended —
+            // they are routed through `apply_callable`, which is where "an
+            // effect runs when applied to its token" lives. Every shape needs
+            // that routing, so it is decided ONCE here instead of in four arms
+            // that could drift (measured before: a lazy niladic call fell
+            // through to the eager shape and ran an effect that was supposed to
+            // suspend).
             let Some(cr) = world
                 .value_regs
                 .get(*closure_slot + base)
@@ -2774,30 +2698,77 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 world.value_regs[*dst + base] = None;
                 return;
             };
-            // Only an EAGER function closure is suspended into a thunk. A
-            // primitive effect closure must run (effects are strict), and a
-            // thunk callee is forced before application — both go through
-            // `apply_callable`.
-            //
-            // Trade-off: forcing a THUNK callee here applies it eagerly, i.e. it
-            // removes call deferral for that one shape. That is what makes an
-            // `ST` action reached through a `let` run at all (the `Monad (ST s)`
-            // instance body is inlined at lowering, so its callee can be a
-            // thunk), and it only ever upgrades a call that previously produced
-            // nothing — an infinite structure cannot be applied as a function,
-            // so no terminating program loses an answer that used to be
-            // returned.
-            if !matches!(
-                world.arena.get(cr),
-                Some(Value::Callable { cell: None, .. })
-            ) {
-                let a = world.value_regs.get(*arg + base).copied().flatten();
-                world.value_regs[*dst + base] = match a {
+            // A niladic apply takes no argument: `apply_callable`'s argument is
+            // `Option`, so the non-suspending shapes share one call.
+            let arg_ref = arg.and_then(|a| world.value_regs.get(a + base).copied().flatten());
+            let suspensible = *lazy
+                && matches!(
+                    world.arena.get(cr),
+                    Some(Value::Callable { cell: None, .. })
+                );
+            if !suspensible {
+                // Runs NOW: an eager application, or a shape that cannot be
+                // suspended (an effect closure, a thunk callee).
+                //
+                // The ARGUMENT decides which entry point. `apply_callable`
+                // needs one (it parks it in a scratch slot and passes it to
+                // `run_call`); a NILADIC call binds no parameter, so it runs the
+                // fragment — or the effect — with no argument at all.
+                // `apply_callable` forces the callee itself, so the argument
+                // shape must NOT add a force of its own: an extra `force` is a
+                // second scratch register and a second WHNF walk.
+                world.value_regs[*dst + base] = match arg_ref {
+                    // One argument: `apply_callable` forces the callee and runs
+                    // it. No force of our own — that would be a second scratch
+                    // register and a second WHNF walk.
                     Some(a) => apply_callable(ir, world, cr, a, drops),
-                    None => None,
+                    // NILADIC: no parameter to bind. The callee is forced first
+                    // (a complete-mode `let` may hold it as a thunk), then the
+                    // fragment or the effect runs with no argument.
+                    None => {
+                        // The callee may be a thunk only when it is a `let`
+                        // binding in complete mode; forcing it here would claim
+                        // a value register from the call-scratch tail, which
+                        // `run_call` then finds already spent. A niladic call
+                        // therefore reads the kind from the callee AS IT IS and
+                        // lets `run_call`/`exec_effect` handle a thunk callee
+                        // through their own path.
+                        let kind = match world.arena.get(cr) {
+                            Some(Value::BuiltinCallable { op, env }) => NilKind::Effect(*op, *env),
+                            Some(Value::Callable { fragment, env, .. }) => {
+                                NilKind::Func(*fragment, *env)
+                            }
+                            _ => NilKind::Missing,
+                        };
+                        match kind {
+                            NilKind::Effect(op, env) => {
+                                exec_effect(ir, world, op, env, None, drops)
+                            }
+                            NilKind::Func(fid, env) => {
+                                match ir.fragments.get(fid as usize).cloned() {
+                                    Some(frag) => {
+                                        run_call(
+                                            ir,
+                                            world,
+                                            &frag,
+                                            env,
+                                            None,
+                                            Some(*dst + base),
+                                            drops,
+                                        );
+                                        world.value_regs[*dst + base]
+                                    }
+                                    None => None,
+                                }
+                            }
+                            NilKind::Missing => None,
+                        }
+                    }
                 };
                 return;
             }
+            // SUSPEND: build a thunk over the callee's fragment, its captured
+            // env, and — when there is one — the unforced argument.
             let (env_ref, fid) = match world.arena.get(cr) {
                 Some(Value::Callable {
                     fragment,
@@ -2817,9 +2788,12 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            // Combined env: the closure's captured fields (recounted so both
-            // the closure's env and this record own them) followed by the arg
-            // refs (copied from the caller's registers).
+            // The thunk's env is the callee's CAPTURE RECORD, recounted so both
+            // the callee and this thunk own it. The ARGUMENT is NOT a field of
+            // it: `env` is the closure context (exactly the body's free
+            // variables) and the argument travels in the callable's own `arg`
+            // field, because a mis-built record would silently move the
+            // capture/argument boundary `run_call` splits at.
             let mut fields: Vec<ArenaRef> = match world.arena.get(env_ref) {
                 Some(Value::Record(fs)) => {
                     let fs = fs.clone();
@@ -2830,13 +2804,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 }
                 _ => Vec::new(),
             };
-            // The ARGUMENT is NOT a field of `env`: `env` is the closure
-            // context (exactly the body's free variables), and every function
-            // here is unary, so the argument travels in the callable's own
-            // `arg` field. Keeping it in `env` forced `run_call` to split the
-            // record at `num_capture_cells`, a boundary a mis-built record could
-            // silently move.
-            let arg_ref = match world.value_regs.get(*arg + base).copied().flatten() {
+            let arg_owned = match arg_ref {
                 Some(r) => match world.arena.copy(r) {
                     Ok(c) => Some(c),
                     Err(_) => {
@@ -2848,8 +2816,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         return;
                     }
                 },
-                // An unbound argument register means the application itself has
-                // no value; the caller's fault is already latched.
                 None => None,
             };
             let env_owned = match alloc_owned(ir, world, Value::Record(fields)) {
@@ -2866,111 +2832,12 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 Value::Callable {
                     fragment: fid,
                     env: env_owned,
-                    arg: arg_ref,
+                    arg: arg_owned,
                     cell: Some(cell),
                 },
             );
         }
-        ValueInstr::ValueCallLazyNullary { dst, closure_slot } => {
-            // The niladic counterpart of `ValueCallLazy`: suspend a thunk over
-            // the callable's fragment with NO argument bound. Everything else is
-            // the same — the env record is the closure context alone, and
-            // `run_call` splits nothing.
-            let Some(cr) = world
-                .value_regs
-                .get(*closure_slot + base)
-                .copied()
-                .flatten()
-            else {
-                world.value_regs[*dst + base] = None;
-                return;
-            };
-            // Only an EAGER function closure is suspended; an effect closure is
-            // strict and a thunk callee is forced first (same rule as
-            // `ValueCallLazy`).
-            if !matches!(
-                world.arena.get(cr),
-                Some(Value::Callable { cell: None, .. })
-            ) {
-                // Not a suspensible eager closure: run it now. An EFFECT closure
-                // is strict and takes no argument here (`None`), and a thunk
-                // callee is forced first — the same rule `ValueCallLazy` applies
-                // to its one-argument shape.
-                let head = force(ir, world, cr, drops);
-                world.value_regs[*dst + base] = match world.arena.get(head) {
-                    Some(Value::BuiltinCallable { op, env }) => {
-                        exec_effect(ir, world, *op, *env, None, drops)
-                    }
-                    _ => match ir.fragments.get(match world.arena.get(head) {
-                        Some(Value::Callable { fragment, .. }) => *fragment as usize,
-                        _ => {
-                            world.value_regs[*dst + base] = None;
-                            return;
-                        }
-                    }) {
-                        Some(frag) => {
-                            let (env, frag) = match world.arena.get(head) {
-                                Some(Value::Callable { env, .. }) => (*env, frag.clone()),
-                                _ => {
-                                    world.value_regs[*dst + base] = None;
-                                    return;
-                                }
-                            };
-                            run_call(ir, world, &frag, env, None, Some(*dst + base), drops)
-                        }
-                        None => None,
-                    },
-                };
-                return;
-            }
-            let (env_ref, fid) = match world.arena.get(cr) {
-                Some(Value::Callable {
-                    fragment,
-                    env,
-                    cell: None,
-                    ..
-                }) => (*env, *fragment),
-                _ => {
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            let cell = match world.arena.alloc(Value::ThunkCell(ThunkState::Unforced)) {
-                Ok(c) => c,
-                Err(_) => {
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            let fields: Vec<ArenaRef> = match world.arena.get(env_ref) {
-                Some(Value::Record(fs)) => {
-                    let fs = fs.clone();
-                    for f in &fs {
-                        let _ = world.arena.copy(*f);
-                    }
-                    fs
-                }
-                _ => Vec::new(),
-            };
-            let env_owned = match alloc_owned(ir, world, Value::Record(fields)) {
-                Some(e) => e,
-                None => {
-                    world.arena.drop_ref(cell);
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            world.value_regs[*dst + base] = alloc_owned(
-                ir,
-                world,
-                Value::Callable {
-                    fragment: fid,
-                    env: env_owned,
-                    arg: None,
-                    cell: Some(cell),
-                },
-            );
-        }
+
         ValueInstr::ValueMakeClosure {
             dst,
             env_fields,
@@ -6021,6 +5888,19 @@ enum CallableKind {
 /// The argument ref is only BORROWED: the fragment call copies it into its
 /// frame, and the effect handler copies whatever it stores. The caller keeps
 /// its own ownership.
+/// What a niladic application's forced callee turned out to be.
+///
+/// Extracted before the call so the arena borrow ends: the callee ref is read
+/// out here, and the branch that follows takes `world` mutably.
+enum NilKind {
+    /// A primitive effect: runs when applied, taking no token argument here.
+    Effect(crate::ir::ValueEffectOp, crate::arena::ArenaRef),
+    /// A compiled body, run with no parameter bound.
+    Func(u32, crate::arena::ArenaRef),
+    /// Not a callable (an unbound or faulted slot).
+    Missing,
+}
+
 fn apply_callable<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -6045,20 +5925,12 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
         CallableKind::Effect(op, env) => exec_effect(ir, world, op, env, Some(arg), drops),
         CallableKind::Func(fragment, env) => {
             let frag = ir.fragments.get(fragment as usize).cloned()?;
-            // Park the borrowed argument in its own scratch slot, claiming it
-            // so `run_call`'s frame starts ABOVE it. `run_call` copies the
-            // argument into the fragment frame, so the slot never owns it.
-            let slot = world.value_regs_top;
-            if slot >= world.value_regs.len() {
-                latch_exhaustion(ir, world, "call scratch (max_call_regs)");
-                return None;
-            }
-            world.value_regs[slot] = Some(arg);
-            world.value_regs_top = slot + 1;
-            let out = run_call(ir, world, &frag, env, Some(arg), None, drops);
-            world.value_regs_top = slot;
-            world.value_regs[slot] = None;
-            out
+            // NO scratch slot: `run_call` binds the argument by VALUE into the
+            // fragment's leading register, so parking it in a scratch register
+            // only spent a slot from the call-scratch tail — measured: a
+            // one-argument `show (1 :: Int)` exhausted `max_call_regs` with the
+            // park and fits without it.
+            run_call(ir, world, &frag, env, Some(arg), None, drops)
         }
     }
 }
@@ -8468,9 +8340,11 @@ mod closure_dispatch_tests {
                         fragment: 0,
                         lazy: false,
                     },
-                    ValueInstr::ValueCallNullary {
+                    ValueInstr::ValueApply {
                         dst: 2,
                         closure_slot: 1,
+                        arg: None,
+                        lazy: false,
                     },
                 ],
                 term: ValueTerm::Halt,
@@ -8540,9 +8414,11 @@ mod closure_dispatch_tests {
                             dict: 0,
                             slot: 0,
                         },
-                        ValueInstr::ValueCallNullary {
+                        ValueInstr::ValueApply {
                             dst: 2,
                             closure_slot: 1,
+                            arg: None,
+                            lazy: false,
                         },
                     ],
                     term: ValueTerm::Halt,
@@ -8617,10 +8493,11 @@ mod closure_dispatch_tests {
                             lazy: true,
                         },
                         ValueInstr::ValueConstInt { dst: 3, value: 9 },
-                        ValueInstr::ValueCallLazy {
+                        ValueInstr::ValueApply {
                             dst: 2,
                             closure_slot: 1,
-                            arg: 3,
+                            arg: Some(3),
+                            lazy: true,
                         },
                     ],
                     term: ValueTerm::Halt,
