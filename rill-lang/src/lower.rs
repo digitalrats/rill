@@ -2907,7 +2907,26 @@ impl<'a> Lowerer<'a> {
                     (other, ValueTy::Var(_)) => (other.clone(), other.clone()),
                     _ => (t_ty, e_ty),
                 };
-                if t_ty != e_ty {
+                // The two branches must denote ONE type, and `ValueTy` has two
+                // spellings of the same lifted type: the leaf the compiler
+                // carries internally (`ValueTy::Int`) and the registry spelling
+                // a signature or constructor produces (`Con("Int", [])`). They
+                // are not two types, so comparing the enum variants rejected
+                // programs that had type-checked — measured on the prelude's
+                // `if inRange b ix then index b ix else -1`, whose `then` branch
+                // is the `Int` leaf (`Ix.index`'s declared result) and whose
+                // `else` is `Con("Int")` (from `negate`) . The canonical key
+                // answers for both, and it is the same identity the instance
+                // registry uses.
+                let same_ty = t_ty == e_ty
+                    || match (
+                        crate::types::ty::value_type_key(self.env, &t_ty),
+                        crate::types::ty::value_type_key(self.env, &e_ty),
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    };
+                if !same_ty {
                     return Err(CompileError::Type {
                         msg: "if branches must have the same type".into(),
                         span: *span,
