@@ -1758,8 +1758,23 @@ impl<'a> Lowerer<'a> {
         // and both must agree on it. A literal in an `Integer` field becomes an
         // `Integer` constant here (Haskell 2010 §6.4.1's `fromInteger`
         // polymorphism at this position); a `Ratio Int` field keeps `Int`.
+        // The field type comes from the SHARPEST evidence available, in order:
+        //
+        // 1. the INSTANCE CONTEXT being inlined — `Num (Ratio a)`'s body runs
+        //    with `Integral a` as a given, and at `Ratio Int` that given IS
+        //    `Integral Int`. Measured: `inlining_def` already carried
+        //    `Integral=Con("Int")` and this lookup ignored it, so the kernel
+        //    defaulted the field to `Integer` and then rejected its own operand;
+        // 2. a literal's recorded instance (`literal_instance`);
+        // 3. the selection inference recorded at this span;
+        // 4. `Integer`, which is what an unconstrained `Integral` literal pair
+        //    defaults to (Haskell 2010 §4.3.4).
         let field_exp = self
-            .literal_instance(span)
+            .inlining_def
+            .as_ref()
+            .and_then(|m| m.get("Integral").cloned())
+            .filter(|t| is_concrete_ty(t))
+            .or_else(|| self.literal_instance(span))
             .or_else(|| {
                 self.recorded_selection(span, "Integral").map(|(k, _)| {
                     self.env
@@ -1768,16 +1783,31 @@ impl<'a> Lowerer<'a> {
                 })
             })
             .unwrap_or(ValueTy::Con(self.env.intern("Integer"), vec![]));
+        if std::env::var("RILL_RP2").is_ok() {
+            eprintln!(
+                "RP2 name={name} span={span:?} field_exp={field_exp:?} rec={:?}",
+                self.recorded_selection(span, "Integral").map(|(k, _)| k)
+            );
+        }
         let (a, a_ty) = self.lower_value_expected(&call_args[0], Some(&field_exp))?;
         let (b, b_ty) = self.lower_value_expected(&call_args[1], Some(&field_exp))?;
         for (i, (t, e)) in [(a_ty.clone(), &call_args[0]), (b_ty.clone(), &call_args[1])]
             .into_iter()
             .enumerate()
         {
-            // An `Integral` operand is a numeric LEAF: `Int` or `Integer`. A
-            // floating one means the field type escaped the class, which is the
-            // loud rejection below rather than a silent `f64` computation.
-            if !matches!(t, ValueTy::Int | ValueTy::Var(_)) && !self.env.is_integer_ty(&t) {
+            // An `Integral` operand is `Int` or `Integer`. A floating one means
+            // the field type escaped the class, which is the loud rejection
+            // below rather than a silent `f64` computation.
+            //
+            // Both are tested BY NAME: `Int` is `data Int = I# Int#`, so an
+            // annotated operand arrives as `Con("Int", [])` and the leaf variant
+            // alone rejected it — measured, `r :: Ratio Int; r = 1 % 2` reported
+            // "its field type must be `Int` or `Integer`, but argument 1 is
+            // Con(Int)" and GHC accepts the same program.
+            if !matches!(t, ValueTy::Var(_))
+                && !self.env.is_int_ty(&t)
+                && !self.env.is_integer_ty(&t)
+            {
                 return Err(CompileError::Type {
                     msg: format!(
                         "`{name}` is an `Integral` method: its field type must be `Int` or \
@@ -1788,8 +1818,10 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
-        let field = if matches!(a_ty, ValueTy::Int) || matches!(b_ty, ValueTy::Int) {
-            ValueTy::Int
+        // The kernel's field type is the SAME `Int` the operands are, tested by
+        // name for the reason above.
+        let field = if self.env.is_int_ty(&a_ty) || self.env.is_int_ty(&b_ty) {
+            ValueTy::int_ty(self.env)
         } else {
             ValueTy::Con(self.env.intern("Integer"), vec![])
         };

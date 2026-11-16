@@ -9800,19 +9800,29 @@ fn infer_kernel(
                     });
                 }
             }
-            // The field must BE an `Integral` instance. A literal pair defaults
-            // to `Integer` (§4.3.4), which is what `Rational` needs.
+            // The field must BE an `Integral` instance — and it is only a
+            // QUESTION when it is still unsolved. A field the context already
+            // fixed (`Ratio Int`'s arithmetic runs at `Integral Int`) is settled:
+            // recording it as a residual asked a question with an answer, and a
+            // FRESH variable cannot carry that answer (`Var(fresh)` has no
+            // binding), so the dictionary came out `Integer` — the default — and
+            // `Ratio Int` arithmetic was then rejected by the `Integral` kernel
+            // for an operand GHC accepts.
             let field = ctx.subst.resolve_value(&field);
-            let cv = match field {
-                ValueTy::Var(v) => v,
-                _ => ctx.fresh_id(),
-            };
-            ctx.residual.push(Residual {
-                class: "Integral".to_string(),
-                var: cv,
-                span,
-                literal: false,
-            });
+            if let ValueTy::Var(v) = field {
+                ctx.residual.push(Residual {
+                    class: "Integral".to_string(),
+                    var: v,
+                    span,
+                    literal: false,
+                });
+            }
+            // A CONCRETE field records the instance it demands, so lowering
+            // reaches the same answer instead of defaulting afresh.
+            if matches!(&field, ValueTy::Con(..)) && !contains_unresolved(&field, &ctx.subst) {
+                ctx.dict_selections
+                    .insert((span, "Integral".to_string()), field.clone());
+            }
             let ret = if kernel == crate::ast::Kernel::RatioPercent {
                 ValueTy::Con(ctx.env.intern("Ratio"), vec![field])
             } else {
