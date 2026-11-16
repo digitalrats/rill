@@ -364,9 +364,10 @@ fn bracket_and_list_syntax_build_the_same_tree() {
 
 #[test]
 fn an_ffi_record_schema_reads_a_bracketed_list_field() {
-    // `bands: [MyBand]` must produce the same BandList schema entry the nominal
-    // `bands: List MyBand` produces — the FFI side sees one shape, not two.
-    use rill_lang::types::ffi::FfiScalar;
+    // `bands: [MyBand]` and the nominal `bands: List MyBand` must denote the
+    // SAME TYPE — the FFI side sees one shape, not two. The schema carries the
+    // field's TYPE, so the two spellings are equal exactly when their types are.
+    use rill_lang::types::ty::{ValueTy, LIST_TY};
 
     let schema_of = |field_ty: &str| {
         let src = format!(
@@ -381,21 +382,38 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
         let prog = parse(&toks, src.as_bytes()).unwrap();
         let typed = rill_lang::types::infer::infer_module(&prog, Mode::Strict)
             .expect("the record declarations must typecheck");
-        rill_lang::types::ffi::ffi_record_schema(&typed.type_env, "Cfg", typed.module)
-            .expect("the record schema must be readable")
+        let schema = rill_lang::types::ffi::ffi_record_schema(&typed.type_env, "Cfg", typed.module)
+            .expect("the record schema must be readable");
+        (schema, typed.type_env.clone())
     };
 
-    let nominal = schema_of("[MyBand]");
-    let bracket = schema_of("[MyBand]");
+    let (nominal, _) = schema_of("[MyBand]");
+    let (bracket, bracket_env) = schema_of("[MyBand]");
     assert_eq!(
         bracket, nominal,
         "`[MyBand]` and `[MyBand]` must produce the same record schema"
     );
-    assert!(
-        matches!(&bracket.fields[0].1, FfiScalar::BandList(t) if t == "MyBand"),
-        "the bracketed field must classify as a BandList of `MyBand`, got {:?}",
-        bracket.fields
-    );
+    // The one field is `List MyBand`, stated as a TYPE: a list whose single
+    // argument is the band record. "This field contributes one band's worth of
+    // slots per element" is now read off that type by the flatten, not stored
+    // beside it.
+    let field = &bracket.fields[0];
+    assert_eq!(field.name, "bands");
+    match &field.ty {
+        ValueTy::Con(head, args) => {
+            // The symbols belong to the schema's OWN environment, so the names
+            // are read through it — a fresh `TypeEnv` issues different ids for
+            // the same strings.
+            assert!(head.is(&bracket_env, LIST_TY), "`bands` is a list type");
+            assert_eq!(args.len(), 1, "one element type");
+            assert!(
+                matches!(&args[0], ValueTy::Con(n, a) if a.is_empty() && n.as_str(&bracket_env) == "MyBand"),
+                "the element type is `MyBand`, got {:?}",
+                args[0]
+            );
+        }
+        other => panic!("`bands` must be a list type, got {other:?}"),
+    }
 }
 
 #[test]

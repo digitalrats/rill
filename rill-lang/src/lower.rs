@@ -12444,6 +12444,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Flatten a record argument into the host's FLAT parameter list.
+    ///
+    /// What each field contributes is read off its TYPE, which is the one
+    /// description of it: `Double`/`Int` take one slot, `List R` takes one `R`'s
+    /// worth of slots per element (recursively), and a type with no host form
+    /// contributes nothing. A separate enumeration of "scalar kinds" was a
+    /// second answer that could disagree — measured, it did: `Double` became a
+    /// declared `data` type, the enumeration's leaf arm stopped matching, and a
+    /// band record flattened to NOTHING.
     fn flatten_record_params(
         &self,
         rec_ty: &str,
@@ -12451,9 +12460,6 @@ impl<'a> Lowerer<'a> {
         name: &str,
         param_values: &mut Vec<f64>,
     ) -> Result<(), CompileError> {
-        if std::env::var("RILL_FRP").is_ok() {
-            eprintln!("FRP REACHED rec_ty={rec_ty} name={name}");
-        }
         let resolved = self
             .resolve_record_arg(rec_ty, arg, &mut HashSet::new())
             .ok_or_else(|| CompileError::Type {
@@ -12463,8 +12469,7 @@ impl<'a> Lowerer<'a> {
                 ),
                 span: arg.span(),
             })?;
-        let arg = &resolved;
-        let Expr::Record(fields, field_span) = arg else {
+        let Expr::Record(fields, _) = &resolved else {
             unreachable!("resolve_record_arg returns only a Record")
         };
         let schema = crate::types::ffi::ffi_record_schema(self.env, rec_ty, self.module)
@@ -12472,71 +12477,75 @@ impl<'a> Lowerer<'a> {
                 msg: format!("unknown record type `{rec_ty}` for foreign `{name}`"),
                 span: arg.span(),
             })?;
-        let mut field_values: HashMap<&str, f64> = HashMap::new();
-        for (field_name, field_expr) in fields {
-            if let Some(val) = self.caf_const(field_expr) {
-                field_values.insert(field_name.as_str(), val);
-            }
-        }
-        for (fname, fscalar, default) in &schema.fields {
-            match fscalar {
-                crate::types::ffi::FfiScalar::Double | crate::types::ffi::FfiScalar::Int => {
-                    let val = field_values
-                        .get(fname.as_str())
-                        .copied()
-                        .unwrap_or(default.unwrap_or(0.0));
-                    param_values.push(val);
+        for field in &schema.fields {
+            let Some(field_expr) = fields
+                .iter()
+                .find(|(n, _)| n.as_str() == field.name.as_str())
+                .map(|(_, e)| e)
+            else {
+                // An omitted field takes the declaration's default, if it has
+                // one: the host reads a positional slot either way.
+                if let Some(d) = field.default {
+                    param_values.push(d);
                 }
-                crate::types::ffi::FfiScalar::BandList(band_ty) => {
-                    // The field's value is a list literal of band records.
-                    let field_expr = fields
-                        .iter()
-                        .find(|(n, _)| n == fname)
-                        .map(|(_, e)| e)
-                        .cloned();
-                    if let Some(Expr::ListLit(elems, _)) = field_expr {
-                        let band_schema =
-                            crate::types::ffi::ffi_record_schema(self.env, band_ty, self.module)
-                                .ok_or_else(|| CompileError::Type {
-                                    msg: format!(
-                                        "unknown band record type `{band_ty}` for foreign `{name}`"
-                                    ),
-                                    span: *field_span,
-                                })?;
-                        for elem in elems {
-                            let Expr::Record(band_fields, _) = elem else {
-                                return Err(CompileError::Type {
-                                    msg: format!(
-                                        "band element of `{name}` must be a record literal"
-                                    ),
-                                    span: elem.span(),
-                                });
-                            };
-                            let mut band_values: HashMap<String, f64> = HashMap::new();
-                            for (bf, be) in band_fields {
-                                if let Some(val) = self.caf_const(&be) {
-                                    band_values.insert(bf.clone(), val);
-                                }
-                            }
-                            for (bfname, bfscalar, bdefault) in &band_schema.fields {
-                                match bfscalar {
-                                    crate::types::ffi::FfiScalar::Double
-                                    | crate::types::ffi::FfiScalar::Int => {
-                                        param_values.push(
-                                            band_values
-                                                .get(bfname.as_str())
-                                                .copied()
-                                                .unwrap_or(bdefault.unwrap_or(0.0)),
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
+                continue;
+            };
+            self.flatten_field(&field.ty, field_expr, name, param_values)?;
+        }
+        Ok(())
+    }
+
+    /// One record field's contribution to the flat parameter list, by TYPE.
+    ///
+    /// `List R` recurses through `R`'s own fields per element, which is what
+    /// makes `bands: List EqBand` contribute "width of EqBand" slots per band.
+    fn flatten_field(
+        &self,
+        ty: &ValueTy,
+        expr: &Expr,
+        name: &str,
+        param_values: &mut Vec<f64>,
+    ) -> Result<(), CompileError> {
+        if self.env.is_double_ty(ty) || self.env.is_int_ty(ty) {
+            // A host scalar: one slot. A field the builder cannot fold to a
+            // constant contributes nothing and is reported, because a missing
+            // positional slot would silently shift every later parameter.
+            let Some(v) = self.caf_const(expr) else {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "field of `{name}` must be a constant expression: a foreign call's \
+                         parameters are folded at build time"
+                    ),
+                    span: expr.span(),
+                });
+            };
+            param_values.push(v);
+            return Ok(());
+        }
+        // `List R` where `R` is a declared record: each element contributes
+        // that record's fields, in declaration order.
+        if let ValueTy::Con(head, args) = ty {
+            if head.is(&self.env, crate::types::ty::LIST_TY) && args.len() == 1 {
+                if let ValueTy::Con(elem_ty, _) = &args[0] {
+                    let elem_name = elem_ty.as_str(&self.env);
+                    let Expr::ListLit(elems, _) = expr else {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "field of `{name}` must be a list literal: `{elem_name}` records \
+                                 are flattened at build time"
+                            ),
+                            span: expr.span(),
+                        });
+                    };
+                    for elem in elems {
+                        self.flatten_record_params(&elem_name, elem, name, param_values)?;
                     }
+                    return Ok(());
                 }
             }
         }
+        // A type with no host form (`String`, `Integer`, a function) contributes
+        // NOTHING: a bignum or a byte array is not an f32/i64 parameter.
         Ok(())
     }
 

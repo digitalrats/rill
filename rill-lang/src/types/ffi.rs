@@ -160,29 +160,33 @@ pub fn role_of_vty(
     }
 }
 
-/// A record schema (field name, scalar type, default), mirroring the legacy
-/// `RecordSchema`. Filled from a `data` declaration's fields; the catalog's
-/// `data` syntax carries no defaults, so `default` is sourced from
-/// [`foreign_record_defaults`] (the legacy `RecordField::default` values).
+/// A record schema: the fields a record argument contributes to the host's
+/// FLAT parameter list, in declaration order.
+///
+/// A field is described by its TYPE, not by a separate enumeration of "scalar
+/// kinds": the type already says everything the flatten needs — `Double`/`Int`
+/// take one slot, `List R` takes one `R`'s worth per element, and a type with
+/// no host form contributes nothing. Keeping an enumeration here meant a second
+/// answer that could disagree with the type; measured, it did: `Double` became a
+/// declared `data` type and the enumeration's leaf arm stopped matching, so
+/// `data MyBand = MyBand { freq: Double }` flattened to NOTHING.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FfiRecordSchema {
-    /// Fields in declaration order. A list-of-record field (`bands: List
-    /// EqBand`) is represented as [`FfiScalar::BandList`] carrying the band
-    /// record type name — it flattens to one band-record's fields per element.
-    pub fields: Vec<(String, FfiScalar, Option<f64>)>,
+    /// Fields in declaration order. `default` comes from
+    /// [`foreign_record_defaults`] — a property of the FOREIGN DECLARATION, not
+    /// of the type (a type cannot say that an omitted `freq` means 1000.0).
+    pub fields: Vec<FfiField>,
 }
 
-/// The scalar element type of a record field.
+/// One field of a record argument, as the flat parameter list sees it.
 #[derive(Debug, Clone, PartialEq)]
-pub enum FfiScalar {
-    /// A `Double`-typed field.
-    Double,
-    /// An `Int`-typed field.
-    Int,
-    /// A `List`-typed field of band records (`bands: List EqBand`): a sequence
-    /// of band records, each flattened in schema order. Holds the band record
-    /// type name.
-    BandList(String),
+pub struct FfiField {
+    /// The field's declared name, which is what a call site writes.
+    pub name: String,
+    /// The field's declared type — the ONE description of what it contributes.
+    pub ty: ValueTy,
+    /// The value an omitted field takes, when the declaration supplies one.
+    pub default: Option<f64>,
 }
 
 /// The legacy `RecordField::default` values for the migrated record configs
@@ -269,13 +273,14 @@ pub fn foreign_param_names(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Read a record type's scalar fields through [`TypeEnv::data_of`], converting
-/// `ValueTy::Double` → [`FfiScalar::Double`] and `ValueTy::Int` →
-/// [`FfiScalar::Int`]. A `List`-typed field of band records (`bands: List
-/// EqBand`) becomes [`FfiScalar::BandList`] carrying the band record type
-/// name. Defaults come from [`foreign_record_defaults`] (the legacy
-/// `RecordField::default` values). Returns `None` when the type is not a
-/// declared record.
+/// A record type's fields, as the flat parameter list sees them.
+///
+/// The schema is the DECLARATION itself — each field's name and type, plus the
+/// default the foreign declaration states. What a field CONTRIBUTES (one slot,
+/// a nested record per element, or nothing) is read off its type by the
+/// consumer, so there is one description instead of two.
+///
+/// Returns `None` when the type is not a declared record.
 pub fn ffi_record_schema(
     env: &TypeEnv,
     type_name: &str,
@@ -284,55 +289,24 @@ pub fn ffi_record_schema(
     // A record is the single-constructor case of the ONE data shape; a sum type
     // has no selectors, so it has no record schema.
     let ctor = env.data_of(type_name, module)?.sole_constructor()?;
-    let mut out = Vec::new();
-    for field in &ctor.fields {
-        let name = field.name.as_ref()?;
-        let vty = &field.ty;
-        let default = foreign_record_defaults(type_name, name.as_str());
-        match vty {
-            // BY NAME, not by the leaf variant: `Int` and `Double` are declared
-            // `data Int = I# Int#` / `data Double = D# Double#`, so a record
-            // field's type arrives as `Con("Double", [])` and the leaf arms
-            // below never matched. Measured: `data MyBand = MyBand { freq:
-            // Double }` produced an EMPTY field list, so every band record
-            // flattened to nothing and `eq_parametric` received no config.
-            _ if env.is_double_ty(vty) => {
-                out.push((name.clone(), FfiScalar::Double, default));
-            }
-            _ if env.is_int_ty(vty) => {
-                out.push((name.clone(), FfiScalar::Int, default));
-            }
-            // The leaf spellings are the SAME lifted types written the
-            // compiler's other way, so they answer through the same queries
-            // above and need no arms of their own.
-            ValueTy::String => {
-                // A `String` field has no host scalar form: it is a byte array,
-                // not a number in the flat parameter list.
-            }
-            // `Integer` has no host scalar representation: a bignum record
-            // field cannot cross the FFI boundary as an f32/i64 parameter.
-            // `Integer` is a declared sum now: no host scalar denotes a bignum.
-            _ if env.is_integer_ty(vty) => {}
-            // `bands: List EqBand` — a sequence of band records, each flattened
-            // in the band schema's field order at lowering.
-            ValueTy::Con(head, args)
-                if head.is(&env, crate::types::ty::LIST_TY)
-                    && args.len() == 1
-                    && matches!(&args[0], ValueTy::Con(_band_ty, _)) =>
-            {
-                let ValueTy::Con(band_ty, _) = &args[0] else {
-                    unreachable!()
-                };
-                out.push((
-                    name.clone(),
-                    FfiScalar::BandList(band_ty.as_str(&env)),
-                    default,
-                ));
-            }
-            _ => {} // other non-scalar fields contribute no params.
-        }
-    }
-    Some(FfiRecordSchema { fields: out })
+    // The schema is the DECLARATION, copied: each named field's type, plus the
+    // default the foreign declaration supplies. Nothing is classified here,
+    // because the type already answers what the flatten needs — and a second
+    // classification could disagree (measured: it did).
+    let fields = ctor
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let name = field.name.clone()?;
+            let default = foreign_record_defaults(type_name, name.as_str());
+            Some(FfiField {
+                name,
+                ty: field.ty.clone(),
+                default,
+            })
+        })
+        .collect();
+    Some(FfiRecordSchema { fields })
 }
 
 /// Convert a carried `TypeExpr` (`a -> b -> c -> r`) into an [`FfiSig`].

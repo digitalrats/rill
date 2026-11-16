@@ -690,32 +690,45 @@ fn ffi_sig_param_names_fallback_to_index_for_unknown() {
 #[test]
 fn ffi_record_schema_bandlist_field() {
     // Follow-up B (Task 4 review): `EqConfig = { bands: List EqBand }` — the
-    // list-of-record field must be representable in the schema (a `BandList`
-    // field carrying the band record type name), not silently dropped.
-    use rill_lang::types::ffi::{ffi_record_schema, FfiScalar};
+    // list-of-record field must be representable in the schema, not silently
+    // dropped.
+    //
+    // The schema states the field's TYPE, and the consumer reads "one band's
+    // worth of slots per element" off it. There is no separate kind to disagree
+    // with the type.
+    use rill_lang::types::ffi::ffi_record_schema;
 
     let env = TypeEnv::with_builtins();
     let eq = ffi_record_schema(&env, "EqConfig", catalog(&env)).expect("EqConfig schema");
     assert_eq!(eq.fields.len(), 1);
-    let (fname, fscalar, fdefault) = &eq.fields[0];
-    assert_eq!(*fname, "bands");
-    let band_ty: &str = match fscalar {
-        rill_lang::types::ffi::FfiScalar::BandList(bt) => bt.as_str(),
-        other => panic!("bands field must be a BandList, got {other:?}"),
-    };
-    assert_eq!(band_ty, "EqBand");
-    assert!(fdefault.is_none());
-    // The band schema itself flattens with its legacy defaults.
+    let field = &eq.fields[0];
+    assert_eq!(field.name, "bands");
+    assert!(
+        matches!(&field.ty, ValueTy::Con(_, args) if args.len() == 1),
+        "`bands` must be a list type, got {:?}",
+        field.ty
+    );
+    assert!(field.default.is_none(), "`bands` declares no default");
+    // The band schema itself carries its own fields and legacy defaults.
     let band = ffi_record_schema(&env, "EqBand", catalog(&env)).expect("EqBand schema");
+    let described: Vec<(&str, Option<f64>)> = band
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.default))
+        .collect();
     assert_eq!(
-        band.fields,
+        described,
         vec![
-            ("freq".to_string(), FfiScalar::Double, Some(1000.0)),
-            ("q".to_string(), FfiScalar::Double, Some(1.0)),
-            ("gain_db".to_string(), FfiScalar::Double, Some(0.0)),
-            ("band_type".to_string(), FfiScalar::Int, Some(0.0)),
+            ("freq", Some(1000.0)),
+            ("q", Some(1.0)),
+            ("gain_db", Some(0.0)),
+            ("band_type", Some(0.0)),
         ]
     );
+    // Each field's TYPE is the one its declaration wrote — `Double`/`Int` as
+    // the registry spells them, so the flatten and the type cannot disagree.
+    assert!(env.is_double_ty(&band.fields[0].ty));
+    assert!(env.is_int_ty(&band.fields[3].ty));
 }
 
 #[test]
