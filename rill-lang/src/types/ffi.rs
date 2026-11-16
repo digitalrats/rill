@@ -27,6 +27,29 @@ pub enum FfiSlot {
     Record,
 }
 
+/// Whether `elem` may be the SAMPLE ELEMENT of a buffer on the FFI boundary.
+///
+/// The rule belongs HERE, not in the type registry: it is a statement about what
+/// the host can materialise (the page is `[f32]`, and the lifted value is a
+/// `.Double(…)` boxing of the same word), so it is a property of the BOUNDARY
+/// rather than of the type. `Double` is the only element today — it is the only
+/// one a program can name or observe.
+pub(crate) fn is_ffi_buffer_element(
+    env: &crate::types::ty::TypeEnv,
+    elem: &crate::types::ty::ValueTy,
+) -> bool {
+    // By TYPE, not by a registry row: `Double` is `data Double = D# Double#`, so
+    // it is absent from the scalar table — and every buffer signature
+    // (`foreign sine : … -> FixedBuffer Double`) names it. The leaf spelling is
+    // the same lifted type written the compiler's other way, so both answer.
+    use crate::types::ty::ValueTy;
+    match elem {
+        ValueTy::Double => true,
+        ValueTy::Con(n, args) => args.is_empty() && n.is(env, "Double"),
+        _ => false,
+    }
+}
+
 /// Validate a foreign call's RESULT type.
 ///
 /// A result is ONE value, so this does not count channels — but the element it
@@ -46,7 +69,7 @@ fn validate_result_typeexpr(
         .vty_of_expr(&expanded)?
         .buffer_element_ty(env)
         .cloned()?;
-    if !env.is_buffer_element_ty(&elem) {
+    if !is_ffi_buffer_element(env, &elem) {
         return None;
     }
     Some(())
@@ -267,8 +290,25 @@ pub fn ffi_record_schema(
         let vty = &field.ty;
         let default = foreign_record_defaults(type_name, name.as_str());
         match vty {
-            ValueTy::Double => out.push((name.clone(), FfiScalar::Double, default)),
-            ValueTy::Int => out.push((name.clone(), FfiScalar::Int, default)),
+            // BY NAME, not by the leaf variant: `Int` and `Double` are declared
+            // `data Int = I# Int#` / `data Double = D# Double#`, so a record
+            // field's type arrives as `Con("Double", [])` and the leaf arms
+            // below never matched. Measured: `data MyBand = MyBand { freq:
+            // Double }` produced an EMPTY field list, so every band record
+            // flattened to nothing and `eq_parametric` received no config.
+            _ if env.is_double_ty(vty) => {
+                out.push((name.clone(), FfiScalar::Double, default));
+            }
+            _ if env.is_int_ty(vty) => {
+                out.push((name.clone(), FfiScalar::Int, default));
+            }
+            // The leaf spellings are the SAME lifted types written the
+            // compiler's other way, so they answer through the same queries
+            // above and need no arms of their own.
+            ValueTy::String => {
+                // A `String` field has no host scalar form: it is a byte array,
+                // not a number in the flat parameter list.
+            }
             // `Integer` has no host scalar representation: a bignum record
             // field cannot cross the FFI boundary as an f32/i64 parameter.
             // `Integer` is a declared sum now: no host scalar denotes a bignum.
@@ -398,7 +438,7 @@ fn param_vty(env: &TypeEnv, te: &TypeExpr, module: crate::types::ty::ModuleId) -
     // role, not by a special case.
     let vty = env.vty_of_expr(&expanded)?;
     if let Some(elem) = vty.buffer_element_ty(env) {
-        if !env.is_buffer_element_ty(elem) {
+        if !is_ffi_buffer_element(env, elem) {
             return None;
         }
     }

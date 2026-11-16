@@ -12451,6 +12451,9 @@ impl<'a> Lowerer<'a> {
         name: &str,
         param_values: &mut Vec<f64>,
     ) -> Result<(), CompileError> {
+        if std::env::var("RILL_FRP").is_ok() {
+            eprintln!("FRP REACHED rec_ty={rec_ty} name={name}");
+        }
         let resolved = self
             .resolve_record_arg(rec_ty, arg, &mut HashSet::new())
             .ok_or_else(|| CompileError::Type {

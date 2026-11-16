@@ -182,12 +182,16 @@ fn wrong_buffer_element_is_rejected_and_names_the_requirement() {
 #[test]
 fn the_legal_element_check_is_data_driven() {
     // The rule is a property of the registry ENTRY, not a name list in the
-    // checker: `is_buffer_element` answers for exactly the marked scalar(s).
+    // checker: the question is asked of the TYPE the name resolves to, so two
+    // spellings of `Double` answer alike and nothing else does.
     let env = TypeEnv::with_builtins();
-    assert!(env.is_buffer_element("Double"), "`Double` is the element");
+    assert!(
+        env.is_buffer_element_name("Double"),
+        "`Double` is the element"
+    );
     for other in ["Int", "Bool", "String", "()", "Buffer", "FixedBuffer"] {
         assert!(
-            !env.is_buffer_element(other),
+            !env.is_buffer_element_name(other),
             "`{other}` must not be a buffer element"
         );
     }

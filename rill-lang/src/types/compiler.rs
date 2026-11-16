@@ -35,17 +35,19 @@ use crate::types::ty::{
 /// PRIMITIVES text, a declared sum with an `Int#` payload, and registering it
 /// here too would give one name two types.
 pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
-    let lifted = |vty: ValueTy, ffi_scalar: bool, buffer_element: bool| NameKind::Scalar {
+    // A scalar declaration states the VALUE TYPE it denotes and its LEVITY, and
+    // nothing about how some consumer classifies it: an FFI role is a property
+    // of the TYPE where it is used (`role_of_vty` in `types::ffi`), and a
+    // buffer element is `is_buffer_element_ty`. Keeping a third answer here let
+    // the two disagree — measured: `Double` became a declared `data` type and
+    // the registry still claimed it was not an FFI scalar.
+    let lifted = |vty: ValueTy| NameKind::Scalar {
         vty,
         levity: Levity::Lifted,
-        ffi_scalar,
-        buffer_element,
     };
     let unlifted = |vty: ValueTy| NameKind::Scalar {
         vty,
         levity: Levity::Unlifted,
-        ffi_scalar: false,
-        buffer_element: false,
     };
     vec![
         // `Int` and `Double` are NOT scalar leaves any more: they are `data`
@@ -53,10 +55,10 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
         // PRIMITIVES beside `Integer`. Their UNLIFTED payloads (`Int#`,
         // `Double#`) are the scalars, below. Declaring both gave one name two
         // owners — measured: `Ambiguous occurrence 'Int'` inside the Prelude.
-        ("String".to_string(), lifted(ValueTy::String, true, false)),
+        ("String".to_string(), lifted(ValueTy::String)),
         // `()` is inhabited (Haskell 2010's `data Unit = ()`) but is not a value
         // the host can pass through the FFI boundary.
-        ("()".to_string(), lifted(ValueTy::Unit, false, false)),
+        ("()".to_string(), lifted(ValueTy::Unit)),
         // `Buffer` is deliberately ABSENT: the PRELUDE declares it as a CLASS
         // (`typeclass Buffer a`), and declaring it here too gave one name TWO
         // owners — measured, §5.5.2 reports `Ambiguous occurrence 'Buffer'` at

@@ -464,18 +464,6 @@ pub struct ScalarType {
     pub vty: ValueTy,
     /// Whether the type is lifted (can bind a type variable) or unlifted.
     pub levity: Levity,
-    /// Whether a `foreign` signature may name this type as a SCALAR parameter.
-    pub ffi_scalar: bool,
-    /// Whether this scalar may be the SAMPLE ELEMENT of a buffer
-    /// (`FixedBuffer elem`).
-    ///
-    /// One property of the registry entry, not a list in the checker: a buffer
-    /// element is exactly a registered scalar marked here, and marking a
-    /// second scalar is a one-line change that needs no other edit. `Double` is
-    /// the only marked element today because it is the only element a program
-    /// can name or observe (a buffer's samples enter the language as
-    /// `Value::Double`).
-    pub buffer_element: bool,
 }
 
 /// The registry's answer for one type-level NAME: what, if anything, that name
@@ -660,21 +648,20 @@ pub enum NameKind {
     /// A SCALAR type: `Int`, `Double`, `String`, `()`.
     ///
     /// Its properties are the type's own, not a separate registry's: what the
-    /// name denotes (`vty`), whether it is lifted, whether a `foreign`
-    /// declaration may take it as a scalar parameter, and whether it can be a
-    /// buffer's element. They all describe ONE type, so they live with its
-    /// declaration — `ScalarType` was the same facts in a second place.
+    /// name denotes (`vty`) and whether it is lifted. Both describe ONE type, so
+    /// they live with its declaration.
+    ///
+    /// How a CONSUMER classifies the type is deliberately absent. An FFI role
+    /// is decided where the type is used (`role_of_vty`), and a buffer element
+    /// is `is_buffer_element_ty` — keeping either here as well gave the same
+    /// type two answers that could disagree (measured: `Double` became a
+    /// declared `data` type and the registry still described it as something
+    /// else).
     Scalar {
         /// The value type the name denotes.
         vty: ValueTy,
         /// Whether the type is lifted (can bind a type variable) or unlifted.
         levity: Levity,
-        /// Whether a `foreign` signature may name this type as a scalar
-        /// parameter.
-        ffi_scalar: bool,
-        /// Whether this type may be the SAMPLE ELEMENT of a buffer
-        /// (`FixedBuffer elem`).
-        buffer_element: bool,
     },
 }
 
@@ -5816,16 +5803,9 @@ impl TypeEnv {
     /// living in a second registry that described the same type again.
     pub fn scalar_of(&self, name: &str) -> Option<ScalarType> {
         self.declarations_of(name).find_map(|b| match &b.kind {
-            NameKind::Scalar {
-                vty,
-                levity,
-                ffi_scalar,
-                buffer_element,
-            } => Some(ScalarType {
+            NameKind::Scalar { vty, levity } => Some(ScalarType {
                 vty: vty.clone(),
                 levity: *levity,
-                ffi_scalar: *ffi_scalar,
-                buffer_element: *buffer_element,
             }),
             _ => None,
         })
@@ -5842,20 +5822,12 @@ impl TypeEnv {
                 continue;
             };
             for (n, b) in &syms.declared {
-                if let NameKind::Scalar {
-                    vty,
-                    levity,
-                    ffi_scalar,
-                    buffer_element,
-                } = &b.kind
-                {
+                if let NameKind::Scalar { vty, levity } = &b.kind {
                     out.push((
                         n.clone(),
                         ScalarType {
                             vty: vty.clone(),
                             levity: *levity,
-                            ffi_scalar: *ffi_scalar,
-                            buffer_element: *buffer_element,
                         },
                     ));
                 }
@@ -6922,16 +6894,6 @@ impl TypeEnv {
 
     /// Whether a `foreign` signature may name `name` as a SCALAR parameter.
     /// A typed registry miss (`Foo` not declared) is not a scalar either.
-    pub fn is_ffi_scalar(&self, name: &str) -> bool {
-        matches!(
-            self.type_entry(name),
-            Some(TypeEntry::Scalar(ScalarType {
-                ffi_scalar: true,
-                ..
-            }))
-        )
-    }
-
     /// Whether a buffer may carry the type named `name` as its SAMPLE ELEMENT
     /// (`FixedBuffer name`).
     ///
@@ -6940,17 +6902,6 @@ impl TypeEnv {
     /// one-line change at the seed, not a new list in the checker. `Double` is
     /// the only marked element today — it is the only element a program can
     /// name or observe.
-    pub fn is_buffer_element(&self, name: &str) -> bool {
-        // The buffer's SAMPLE ELEMENT is a property of the TYPE, not of how the
-        // type is represented. `Double` is declared `data Double = D# Double#`
-        // (GHC's own declaration), and a `FixedBuffer Double` still holds unboxed
-        // samples — the page is `[f32]`, and the lifted value is a `.Double(…)`
-        // boxing of the same word. So a `Data` entry answers here exactly like a
-        // `Scalar` one; keying only on `Scalar` broke every buffer signature the
-        // moment `Double` became `data`.
-        name == "Double"
-    }
-
     /// The element type a buffer's samples are checked against: `Double`, the
     /// lifted type a signature spells (`FixedBuffer Double`).
     ///
@@ -7039,21 +6990,16 @@ impl TypeEnv {
     /// The registry decides via [`ScalarType::buffer_element`], so this is not a
     /// private list: `Double` is the only element today, and marking a second
     /// scalar is one edit at the seed.
-    pub fn is_buffer_element_ty(&self, v: &ValueTy) -> bool {
-        // By TYPE, not by the scalar table: `Double` is `data Double = D# Double#`
-        // now, so it is absent from `scalars_of()` — and every buffer signature
-        // (`foreign sine : … -> FixedBuffer Double`) names it. Asking the scalar
-        // table made `sine` unresolvable: its declared buffer element was not a
-        // "scalar" any more.
-        match v {
-            ValueTy::Double => true,
-            ValueTy::Con(n, args) => args.is_empty() && n.is(self, "Double"),
-            _ => false,
-        }
-    }
-
     /// The registered buffer element spellings, in registration order, for a
     /// diagnostic ("the only buffer element is `Double`").
+    pub fn is_buffer_element_name(&self, name: &str) -> bool {
+        // By NAME, resolved to the TYPE it denotes: the rule itself is the FFI
+        // boundary's (`types::ffi::is_ffi_buffer_element`), so this asks the one
+        // authority instead of keeping a second list.
+        self.vty_of_name(name)
+            .is_some_and(|t| crate::types::ffi::is_ffi_buffer_element(self, &t))
+    }
+
     pub fn buffer_element_names(&self) -> Vec<String> {
         // The element is a TYPE (`Double`), not a scalar-table row, so the list
         // is stated here — the same reason `is_buffer_element` states it.
@@ -7510,13 +7456,19 @@ impl TypeEnv {
             TypeExpr::TName(n) if tyvars.iter().any(|v| v == n) || self.is_type_variable(n) => {
                 Ok(())
             }
-            TypeExpr::TName(n) if self.is_buffer_element(n) => Ok(()),
+            // A concrete element is legal exactly when the FFI boundary can
+            // materialise it — the ONE rule, asked of the TYPE the name denotes.
+            // Keeping a registry flag for this gave the same type two answers
+            // that could disagree (measured: the diagnostic named `Double` as
+            // the only legal element while rejecting `Double`, because the flag
+            // said the declared `data Double` was not a scalar).
+            TypeExpr::TName(n) if self.is_buffer_element_name(n) => Ok(()),
             // An UPPERCASE name nothing declares is not an element problem: it
             // is a name that does not exist (Haskell 2010 §3.1), and the
             // diagnostic must say so rather than blame the element rule.
             TypeExpr::TName(n) if !self.is_known_type_name(n) => Err(unknown_type_error(n, span)),
-            // Any other concrete element (a declared type, a newtype, a scalar
-            // the registry does not mark as a buffer element) is wrong.
+            // Any other concrete element (a declared type, a newtype, a type the
+            // boundary cannot materialise) is wrong.
             TypeExpr::TName(n) => Err(wrong_buffer_element_error(self, n, span)),
             other => Err(CompileError::Type {
                 msg: format!(

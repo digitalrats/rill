@@ -159,7 +159,7 @@ fn float_is_undeclared_after_the_rename() {
     assert_eq!(env.type_entry("Float"), None);
     assert_eq!(env.vty_of_name("Float"), None);
     assert!(!env.is_type_name("Float"));
-    assert_eq!(env.vty_of_name("Double"), Some(ValueTy::Double));
+    assert_eq!(env.vty_of_name("Double"), Some(ValueTy::double_ty(&env)));
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     let env = env_of("data Box a = Box { v: a }; type IntBox = Box Int;");
     assert_eq!(
         env.vty_of_name("IntBox"),
-        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::Int]))
+        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)]))
     );
     assert_eq!(
         env.kind_of("IntBox"),
@@ -321,13 +321,13 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     );
     assert_eq!(
         env.vty_of_name("IntBox2"),
-        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::Int]))
+        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)]))
     );
     assert_eq!(
         env.vty_of_name("PairBox"),
         Some(ValueTy::Con(
             env.intern("Box"),
-            vec![ValueTy::Con(env.intern("Box"), vec![ValueTy::Int])]
+            vec![ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)])]
         ))
     );
 
@@ -368,7 +368,7 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
         )),
         Some(ValueTy::Con(
             env.intern(rill_lang::types::ty::LIST_TY),
-            vec![ValueTy::Int]
+            vec![ValueTy::int_ty(&env)]
         ))
     );
 
@@ -383,7 +383,7 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
         )),
         Some(ValueTy::Con(
             env.intern("Tuple2"),
-            vec![ValueTy::Int, ValueTy::bool_ty(&env)]
+            vec![ValueTy::int_ty(&env), ValueTy::bool_ty(&env)]
         ))
     );
     let out = compile(
@@ -467,7 +467,10 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
     .expect("a synonym must not hide a signal signature");
     assert_eq!(
         sig.params,
-        vec![ValueTy::Double, ValueTy::buffer_ty(&env, ValueTy::Double)],
+        vec![
+            ValueTy::double_ty(&env),
+            ValueTy::buffer_ty(&env, ValueTy::double_ty(&env))
+        ],
         "a synonym must denote its target"
     );
     assert_eq!(
@@ -515,9 +518,15 @@ fn the_registry_is_the_single_source() {
     // Add ONE name to the registry and assert every consumer sees it. Each
     // consumer that keeps its own list is a failing assertion below.
     //
-    // `register_scalar` keeps one name per value type, so registering
-    // `MyDouble` for `Double` RENAMES `Double` — otherwise a consumer could keep
-    // answering for the old spelling and this test could pass trivially.
+    // A `Scalar` ENTRY is a leaf type with no constructors. `Double`/`Int`/
+    // `Integer`/`Bool` are NOT leaves any more — each is declared `data … = C# …`
+    // (GHC's own declarations), so the registry answers `Con("Double", [])`.
+    // The names that remain genuine scalars are `String` and `()` plus the
+    // unlifted primitives, so the test drives the mechanism with `String`.
+    //
+    // The mechanism itself is unchanged: one name per value type, so a second
+    // one RENAMES the first — otherwise a consumer could keep answering for the
+    // old spelling and this test could pass trivially.
     let mut baseline = TypeEnv::with_builtins();
     baseline.derive_eq_ord();
     // A scalar is a DECLARATION now, so a second name for one value type is
@@ -529,13 +538,29 @@ fn the_registry_is_the_single_source() {
         "MyDouble",
         m,
         rill_lang::types::ty::NameKind::Scalar {
-            vty: ValueTy::Double,
+            // The DECLARED spelling, which is what the registry answers for the
+            // type's own name: `Double` is `data Double = D# Double#`, so the
+            // value type is the application, not the compiler's leaf. A second
+            // name for the type must denote the SAME type, or two spellings of
+            // one type would disagree — measured, that is exactly what this
+            // assertion caught.
+            vty: env.vty_of_name("Double").expect("Double is a type"),
             levity: rill_lang::types::ty::Levity::Lifted,
-            ffi_scalar: true,
-            buffer_element: true,
         },
     )
     .expect("a scalar declaration is legal");
+    // A SECOND name for `String` — the value type that is still a genuine leaf —
+    // so the "one name per value type" mechanism is exercised on a type the
+    // registry still keeps as a `Scalar` entry.
+    env.bind(
+        "MyString",
+        m,
+        rill_lang::types::ty::NameKind::Scalar {
+            vty: ValueTy::String,
+            levity: rill_lang::types::ty::Levity::Lifted,
+        },
+    )
+    .expect("a second name for a scalar value type is legal");
 
     // 1. The registry itself.
     assert!(matches!(
@@ -545,8 +570,14 @@ fn the_registry_is_the_single_source() {
     // `Double` still exists: it is the `Compiler` module's declaration, and a
     // second module declaring the same VALUE TYPE does not erase it — the two
     // names are two entities (§5.5.2).
+    //
+    // It is no longer a `Scalar` ENTRY, because `Double` is declared `data
+    // Double = D# Double#` (GHC's own declaration) and resolves to
+    // `Con("Double", [])` like every other declared type. What the assertion
+    // cares about is that the name still DENOTES a type, which is what
+    // `vty_of_name` answers below.
     assert!(
-        matches!(env.type_entry("Double"), Some(TypeEntry::Scalar(_))),
+        env.type_entry("Double").is_some(),
         "the compiler's own spelling is untouched"
     );
 
@@ -589,12 +620,21 @@ fn the_registry_is_the_single_source() {
     );
 
     // 3. The resolver.
-    assert_eq!(env.vty_of_name("MyDouble"), Some(ValueTy::Double));
+    //
+    // `MyDouble` denotes the SAME value type `Double` does — the resolver must
+    // agree with the registry rather than keep a private spelling. `Double` is
+    // a declared `data` type, so its own spelling is the application
+    // `Con("Double", [])`; a synonym of it resolves through the SAME
+    // `vty_of_name`, which is what makes the two agree.
+    assert_eq!(env.vty_of_name("MyDouble"), env.vty_of_name("Double"));
     assert_eq!(
         env.vty_of_name("Double"),
-        Some(ValueTy::Double),
-        "the compiler's spelling is untouched"
+        Some(ValueTy::double_ty(&env)),
+        "the compiler's spelling is the declared type"
     );
+    // The genuinely-leaf case: `String` and a second name for it.
+    assert_eq!(env.vty_of_name("MyString"), Some(ValueTy::String));
+    assert_eq!(env.vty_of_name("String"), Some(ValueTy::String));
 
     // 4. The derived `Eq`/`Ord` instance seed.
     env.derive_eq_ord();
@@ -636,8 +676,16 @@ fn the_registry_is_the_single_source() {
     // scalars now: `Double` is the Compiler module's declaration and `MyDouble`
     // is this test module's, and two modules may name one value type (§5.5.2) —
     // there is no in-place rename to observe.
-    assert!(env.is_ffi_scalar("MyDouble"));
-    assert!(env.is_ffi_scalar("Double"));
+    // The FFI role is a property of the TYPE at the boundary
+    // (`types::ffi::role_of_vty`), not a registry flag: two names for one type
+    // therefore classify alike, and a type the registry never marked is not
+    // silently excluded.
+    let role = |n: &str| {
+        env.vty_of_name(n)
+            .and_then(|t| rill_lang::types::ffi::role_of_vty(&env, &t, m))
+    };
+    assert_eq!(role("MyDouble"), role("Double"));
+    assert!(role("Double").is_some(), "`Double` is a host scalar");
     // The INVERSE question (is this name a type variable?) is the same registry
     // arm: `is_builtin_sig_var` — the builtin-signature converter — is one call
     // to `is_type_variable`, so a registered scalar is never mistaken for a
@@ -667,7 +715,7 @@ fn the_registry_is_the_single_source() {
     .expect("FFI sig");
     assert_eq!(
         sig.params,
-        vec![ValueTy::Double],
+        vec![ValueTy::double_ty(&env)],
         "a registered FFI scalar denotes the same leaf value type"
     );
     assert_eq!(
@@ -694,8 +742,11 @@ fn the_registry_is_the_single_source() {
         .is_some(),
         "the compiler's spelling still classifies as a Scalar"
     );
-    assert!(env.is_buffer_element("Double"));
-    assert!(env.is_buffer_element("MyDouble"));
+    // A buffer element is a property of the TYPE at the boundary
+    // (`types::ffi::is_ffi_buffer_element`), so the question is asked of the
+    // name's resolved type — and two names for one type answer alike.
+    assert!(env.is_buffer_element_name("Double"));
+    assert!(env.is_buffer_element_name("MyDouble"));
     // A name NO module declares is the one that cannot convert.
     let bad_elem = TypeExpr::TFunc(
         vec![],
@@ -765,7 +816,7 @@ fn a_synonym_chain_through_an_alias_resolves() {
         env.vty_of_name("L"),
         Some(ValueTy::Con(
             env.intern(rill_lang::types::ty::LIST_TY),
-            vec![ValueTy::Int]
+            vec![ValueTy::int_ty(&env)]
         ))
     );
     let out = compile(
