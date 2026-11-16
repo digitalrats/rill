@@ -2971,18 +2971,47 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 },
             );
         }
-        ValueInstr::ValueMakeClosure { dst, env, fragment } => {
+        ValueInstr::ValueMakeClosure {
+            dst,
+            env,
+            fragment,
+            lazy,
+        } => {
             // A callable is a leaf holding the env record ref, the fragment id,
-            // and no memo cell (eager). The env register is read by value; the
-            // callable COUNTS the env as a child (like a Record counts its
-            // fields), so the creating register keeps its own ownership and
-            // `drop_ref` releases the env when the callable is freed. An
-            // unbound env (v1 named references) falls back to a fresh Void slot
-            // the callable owns outright.
+            // and optionally a memo cell. `lazy` distinguishes the two shapes
+            // this ONE instruction builds, and they differ by nothing else: an
+            // EAGER closure (a function value awaiting application) has no cell,
+            // a LAZY binding (a thunk) has one. Measured: the two former
+            // instructions built the same `Value::Callable` and differed only in
+            // whether they allocated a `ThunkCell(Unforced)` first.
+            //
+            // The cell is created BEFORE the env so a failure below can drop it;
+            // it starts at rc 1 and is referenced only by this callable, so
+            // copies SHARE the slot (`copy_owned`) and forcing mutates it in
+            // place.
+            let memo = if *lazy {
+                match world.arena.alloc(Value::ThunkCell(ThunkState::Unforced)) {
+                    Ok(c) => Some(c),
+                    Err(_) => {
+                        world.value_regs[*dst + base] = None;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            // The env register is read by value; the callable COUNTS the env as
+            // a child (like a Record counts its fields), so the creating
+            // register keeps its own ownership and `drop_ref` releases the env
+            // when the callable is freed. An unbound env (v1 named references)
+            // falls back to a fresh Void slot the callable owns outright.
             let env_ref = match world.value_regs.get(*env + base).copied().flatten() {
                 Some(r) => match world.arena.copy(r) {
                     Ok(c) => c,
                     Err(_) => {
+                        if let Some(m) = memo {
+                            world.arena.drop_ref(m);
+                        }
                         world.value_regs[*dst + base] = None;
                         return;
                     }
@@ -2999,12 +3028,18 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // `[captures…, arguments…]`, so the closure has no value
                     // here instead.
                     if ir.fragments[*fragment].num_capture_cells != 0 {
+                        if let Some(m) = memo {
+                            world.arena.drop_ref(m);
+                        }
                         world.value_regs[*dst + base] = None;
                         return;
                     }
                     match world.arena.alloc(Value::Void) {
                         Ok(v) => v,
                         Err((err, _)) => {
+                            if let Some(m) = memo {
+                                world.arena.drop_ref(m);
+                            }
                             world.value_regs[*dst + base] = None;
                             let _ = err;
                             return;
@@ -3019,7 +3054,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     fragment: *fragment as u32,
                     env: env_ref,
                     arg: None,
-                    cell: None,
+                    cell: memo,
                 },
             );
         }
@@ -3312,65 +3347,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 };
             }
         },
-        ValueInstr::ValueLazy { dst, env, fragment } => {
-            // Create a lazy binding: a fresh memo cell plus a callable value
-            // referencing it and the captured env (a thunk). The env register
-            // is read by value; the callable COUNTS the env as a child (like a
-            // Record), so the creating register keeps its own ownership. An
-            // unbound env (v1 named references) falls back to a fresh Void slot
-            // the callable owns outright. The cell is created with rc 1 and is
-            // referenced only by this callable value — copies of it SHARE the
-            // slot (`copy_owned`), never duplicating the cell, so forcing can
-            // mutate it in place.
-            let cell = match world.arena.alloc(Value::ThunkCell(ThunkState::Unforced)) {
-                Ok(c) => c,
-                Err(_) => {
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            let env_ref = match world.value_regs.get(*env + base).copied().flatten() {
-                Some(r) => match world.arena.copy(r) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        world.arena.drop_ref(cell);
-                        world.value_regs[*dst + base] = None;
-                        return;
-                    }
-                },
-                None => {
-                    // Same rule as `ValueMakeClosure`: a `Void` env is sound only
-                    // for a fragment that captures nothing. With captures
-                    // declared the env could never be split, so the thunk has no
-                    // value (the upstream fault that emptied the capture record
-                    // is the error the run reports).
-                    if ir.fragments[*fragment].num_capture_cells != 0 {
-                        world.arena.drop_ref(cell);
-                        world.value_regs[*dst + base] = None;
-                        return;
-                    }
-                    match world.arena.alloc(Value::Void) {
-                        Ok(v) => v,
-                        Err((err, _)) => {
-                            world.arena.drop_ref(cell);
-                            world.value_regs[*dst + base] = None;
-                            let _ = err;
-                            return;
-                        }
-                    }
-                }
-            };
-            world.value_regs[*dst + base] = alloc_owned(
-                ir,
-                world,
-                Value::Callable {
-                    fragment: *fragment as u32,
-                    env: env_ref,
-                    arg: None,
-                    cell: Some(cell),
-                },
-            );
-        }
         ValueInstr::ValueForce { dst, src } => {
             // Force the source to WHNF and share the head ref with `dst`. The
             // head is borrowed from the source's memo cell (or is the source
@@ -7884,7 +7860,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
 ) -> Option<crate::arena::ArenaRef> {
     // The argument may arrive as a THUNK, not an eager record: lowering
     // re-inlines typeclass instance bodies, so a `let`-bound `ST` value lowers
-    // to a `ValueLazy` thunk whose register is handed straight to `runST`.
+    // to a `ValueMakeClosure` (lazy) thunk whose register is handed straight to `runST`.
     // Force it to WHNF before projecting `unST`. (`force` memoizes in place and
     // the caller keeps ownership of `st_value`, so no drop happens here.)
     let st_ref = force(ir, world, st_value, drops);
@@ -8486,6 +8462,7 @@ mod closure_dispatch_tests {
                         dst: 1,
                         env: 0,
                         fragment: 0,
+                        lazy: false,
                     },
                     ValueInstr::ValueCallNullary {
                         dst: 2,
@@ -8611,7 +8588,7 @@ mod closure_dispatch_tests {
 
     #[test]
     fn lazy_call_forces_a_thunk_callee() {
-        // A `ValueCallLazy` whose callee register holds a THUNK (a `ValueLazy`
+        // A `ValueCallLazy` whose callee register holds a THUNK (a `ValueMakeClosure` (lazy)
         // binding, as produced by a lowering-inlined `let` or a recursive CAF)
         // must force the callee and apply it. The callee thunk's fragment 0
         // returns an EAGER closure over fragment 1, which echoes its argument;
@@ -8629,10 +8606,11 @@ mod closure_dispatch_tests {
                         // same shape `emit_env_snapshot` uses when nothing is
                         // captured).
                         ValueInstr::ValueBindCell { dst: 0 },
-                        ValueInstr::ValueLazy {
+                        ValueInstr::ValueMakeClosure {
                             dst: 1,
                             env: 0,
                             fragment: 0,
+                            lazy: true,
                         },
                         ValueInstr::ValueConstInt { dst: 3, value: 9 },
                         ValueInstr::ValueCallLazy {
@@ -8668,6 +8646,7 @@ mod closure_dispatch_tests {
                                 dst: 1,
                                 env: 0,
                                 fragment: 1,
+                                lazy: false,
                             },
                         ],
                         term: ValueTerm::Halt,
@@ -9638,16 +9617,17 @@ mod lazy_track_tests {
 
     #[test]
     fn strict_add_forces_thunk_operand() {
-        // ValueLazy suspends the const-7 fragment; the strict Add forces the
+        // ValueMakeClosure (lazy) suspends the const-7 fragment; the strict Add forces the
         // operand to WHNF before reading it (7 + 1.5 = 8.5).
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
                     ValueInstr::ValueConstDouble { dst: 2, value: 1.5 },
-                    ValueInstr::ValueLazy {
+                    ValueInstr::ValueMakeClosure {
                         dst: 1,
                         env: 0,
                         fragment: 0,
+                        lazy: true,
                     },
                     ValueInstr::ValueAdd { dst: 3, a: 1, b: 2 },
                 ],
@@ -9701,16 +9681,17 @@ mod lazy_track_tests {
     #[test]
     fn thunk_body_can_create_and_force_nested_thunk() {
         // A thunk whose body itself allocates + forces a nested thunk: forcing
-        // the outer runs fragment 0 (with remapped ValueLazy/ValueForce over an
+        // the outer runs fragment 0 (with remapped ValueMakeClosure(lazy)/ValueForce over an
         // unbound env → fresh Void fallback), which lazily builds the inner
         // thunk over fragment 1 and forces it to Int(7).
         let frag0 = Arc::new(FragmentIr {
             value_blocks: vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueLazy {
+                    ValueInstr::ValueMakeClosure {
                         dst: 1,
                         env: 0,
                         fragment: 1,
+                        lazy: true,
                     },
                     ValueInstr::ValueForce { dst: 2, src: 1 },
                 ],
@@ -9742,10 +9723,11 @@ mod lazy_track_tests {
         // forced to WHNF by the run-end result capture.
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueLazy {
+                instrs: vec![ValueInstr::ValueMakeClosure {
                     dst: 1,
                     env: 0,
                     fragment: 0,
+                    lazy: true,
                 }],
                 term: ValueTerm::Halt,
             }],

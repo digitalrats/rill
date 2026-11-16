@@ -1064,10 +1064,19 @@ pub enum ValueInstr {
         /// The argument value register (stored unforced).
         arg: usize,
     },
-    /// Construct a first-class function value: allocates an eager
-    /// [`Value::Callable`] (no memo cell) referencing an [`Ir::fragments`] body
-    /// and the env record in `env`. Emitted when a function definition
-    /// reference or lambda literal appears in value position.
+    /// Construct a first-class function value: a [`Value::Callable`] over an
+    /// [`Ir::fragments`] body and the env record in `env`.
+    ///
+    /// ONE instruction for both shapes, because they differ by a SINGLE flag:
+    /// an EAGER closure (a function value awaiting application) has no memo
+    /// cell, and a LAZY binding (a thunk) has one. Measured: the interpreter's
+    /// two arms built the same `Value::Callable` and differed only in whether
+    /// they allocated a `Value::ThunkCell(Unforced)` first.
+    ///
+    /// `lazy` names the MODE, not the implementation: a thunk is built exactly
+    /// when calls are suspended ([`EvalPolicy::lazy_calls`]). It stays a field
+    /// rather than being read from the policy so the instruction means what it
+    /// says where it is emitted.
     ValueMakeClosure {
         /// Destination value register.
         dst: usize,
@@ -1076,6 +1085,9 @@ pub enum ValueInstr {
         env: usize,
         /// Index into [`Ir::fragments`].
         fragment: usize,
+        /// Whether this binding is SUSPENDED (a thunk) rather than an eager
+        /// closure awaiting application.
+        lazy: bool,
     },
     /// Drop a value (RC--, free at 0).
     ValueDrop {
@@ -1212,16 +1224,6 @@ pub enum ValueInstr {
         op: ValueEffectOp,
         /// Operand value registers.
         args: Vec<usize>,
-    },
-    /// Create a lazy binding: allocate a lazy [`Value::Callable`] (a thunk with
-    /// a memo cell) + `Value::ThunkCell(Unforced)`.
-    ValueLazy {
-        /// Destination value register.
-        dst: usize,
-        /// Captured environment record register (arena ref).
-        env: usize,
-        /// Index into `Ir::fragments` (the suspended body).
-        fragment: usize,
     },
     /// Force a value to WHNF, result into `dst`.
     ValueForce {
@@ -1688,10 +1690,11 @@ mod value_ir_tests {
 
     #[test]
     fn lazy_and_force_instructions_exist() {
-        let _ = ValueInstr::ValueLazy {
+        let _ = ValueInstr::ValueMakeClosure {
             dst: 0,
             env: 1,
             fragment: 2,
+            lazy: false,
         };
         let _ = ValueInstr::ValueForce { dst: 0, src: 1 };
     }

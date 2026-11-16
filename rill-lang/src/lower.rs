@@ -328,7 +328,6 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueFromRational { .. }
             | ValueInstr::ValueNot { .. }
             | ValueInstr::ValueCallBuiltin { .. }
-            | ValueInstr::ValueLazy { .. }
             | ValueInstr::ValueForce { .. }
             // Primitive effects allocate the effect closure and (for `RunST`)
             // the region's token, pair, and result.
@@ -1950,7 +1949,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower `e` as a LAZY argument: in complete mode, wrap it in a
-    /// [`ValueInstr::ValueLazy`] thunk (a fragment computing `e` capturing its
+    /// [`ValueInstr::ValueMakeClosure`] thunk (built with `lazy: true`) (a fragment computing `e` capturing its
     /// free variables), so the value is NOT forced at the call site — it is
     /// forced on demand by the callee's strict ops. This is the plan's
     /// "application arguments are wrapped in thunks" rule; without it,
@@ -2172,10 +2171,11 @@ impl<'a> Lowerer<'a> {
         )?;
         let (env_reg, _) = self.emit_env_snapshot(&free, e.span(), None)?;
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueLazy {
+        self.emit_value(ValueInstr::ValueMakeClosure {
             dst,
             env: env_reg,
             fragment: fragment_id,
+            lazy: true,
         });
         Ok(dst)
     }
@@ -5385,6 +5385,7 @@ impl<'a> Lowerer<'a> {
                                 dst,
                                 env: env_reg,
                                 fragment: fragment_id,
+                                lazy: false,
                             });
                             let remaining_arg_tys: Vec<ValueTy> =
                                 arg_tys[call_args.len()..].to_vec();
@@ -5667,6 +5668,7 @@ impl<'a> Lowerer<'a> {
                             dst,
                             env: env_reg,
                             fragment: fragment_id,
+                            lazy: false,
                         });
                         return Ok((dst, nest_value_thunk(tys, ret_ty)));
                     }
@@ -5709,6 +5711,7 @@ impl<'a> Lowerer<'a> {
                     dst,
                     env: env_reg,
                     fragment: fragment_id,
+                    lazy: false,
                 });
                 // CURRIED result type: the fragment takes ONE argument (that is
                 // the only arity the execution system applies), so an n-parameter
@@ -5854,10 +5857,11 @@ impl<'a> Lowerer<'a> {
                         )?;
                         let (env_reg, _self_cell) = self.emit_env_snapshot(&free, *span, None)?;
                         let x_reg = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueLazy {
+                        self.emit_value(ValueInstr::ValueMakeClosure {
                             dst: x_reg,
                             env: env_reg,
                             fragment: fragment_id,
+                            lazy: true,
                         });
                         (x_reg, ret_ty)
                     } else {
@@ -10142,6 +10146,7 @@ impl<'a> Lowerer<'a> {
                     dst,
                     env: env_reg,
                     fragment: fragment_id,
+                    lazy: false,
                 });
                 // Strict mode: recursion is rejected, so self_cell is only
                 // ever produced here for the complete-mode path above (which
@@ -11087,16 +11092,18 @@ impl<'a> Lowerer<'a> {
                 dst,
                 env: env_reg,
                 fragment: fragment_id,
+                lazy: false,
             });
         } else {
             // A recursive CAF (`fibs = cons 0.0 (cons 1.0 (... fibs ...))`) is
             // a THUNK over its body fragment, not a closure: the shared cell
             // holds the lazy computation, and the body's self-reference reads
             // the cell (forcing on demand, memoizing the result).
-            self.emit_value(ValueInstr::ValueLazy {
+            self.emit_value(ValueInstr::ValueMakeClosure {
                 dst,
                 env: env_reg,
                 fragment: fragment_id,
+                lazy: true,
             });
         }
         // Complete-mode recursion: fill the shared cell with the just-created
@@ -11208,6 +11215,7 @@ impl<'a> Lowerer<'a> {
             dst: callee_reg,
             env,
             fragment: fid,
+            lazy: false,
         });
         let call_dst = self.fresh_value_reg();
         Ok((callee_reg, call_dst))
