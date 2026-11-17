@@ -36,11 +36,6 @@ use super::ty::{TypeVarId, ValueTy};
 /// happens in the receiving unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundTy {
-    /// A leaf scalar that needs no table (`Int`, `Double`, `String`, `()`).
-    ///
-    /// These are language leaves, not declarations: `Int` is `ValueTy::Int`
-    /// and never a `Con`, so there is nothing to spell.
-    Leaf(Leaf),
     /// A named type applied to arguments — `Pair Double Double`, `List a`.
     ///
     /// The name is the SPELLING, which the receiver resolves in its own table.
@@ -75,18 +70,6 @@ pub enum BoundTy {
     TyConApp(TypeVarId, Vec<BoundTy>),
 }
 
-/// A leaf type that has no name in any table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Leaf {
-    /// `String`.
-    ///
-    /// `()` used to be here too, spelled as a leaf. It is `data Unit = ()` — a
-    /// DECLARED type with a constructor — so it crosses a boundary as
-    /// `Named { name: "()", args: [] }` like every other constructor
-    /// application, and `Leaf` keeps only what has no name in any table.
-    String,
-}
-
 impl BoundTy {
     /// A short structural rendering for diagnostics and test messages.
     ///
@@ -94,7 +77,6 @@ impl BoundTy {
     /// that never saw the sender's table.
     pub fn render(&self) -> String {
         match self {
-            BoundTy::Leaf(Leaf::String) => "String".into(),
             BoundTy::Named { name, args } => {
                 if args.is_empty() {
                     name.clone()
@@ -121,12 +103,9 @@ impl BoundTy {
 /// minted `ty` may be dropped.
 pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
     match ty {
-        // `Int` and `Double` have no leaf spelling to export: each is an
-        // ordinary constructor application (`data Int = I# Int#`), so it takes
-        // the `Named` path with every other data type. `Leaf` keeps only the
-        // variants `ValueTy` still has — a leaf here would be a second boundary
-        // spelling of a type that now has one.
-        ValueTy::String => BoundTy::Leaf(Leaf::String),
+        // EVERY type is a constructor application now (`data Int = I# Int#`,
+        // `type String = [Char]`), so all of them take the `Named` path and a
+        // boundary type never needs a table-free leaf spelling.
         ValueTy::Con(sym, args) => BoundTy::Named {
             name: names.name_of(*sym),
             args: args.iter().map(|a| export_ty(a, names)).collect(),
@@ -155,7 +134,6 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
 /// receiving unit "resolves a name it imported".
 pub fn import_ty(ty: &BoundTy, names: &Interner) -> ValueTy {
     match ty {
-        BoundTy::Leaf(Leaf::String) => ValueTy::String,
         BoundTy::Named { name, args } => ValueTy::Con(
             names.intern(name),
             args.iter().map(|a| import_ty(a, names)).collect(),

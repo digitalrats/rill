@@ -1704,7 +1704,7 @@ impl<'a> Lowerer<'a> {
             });
         }
         let (src, ty) = self.lower_value(&call_args[0])?;
-        if ty != ValueTy::String {
+        if !ty.is_string_ty(&self.env) {
             return Err(CompileError::Type {
                 msg: format!("`{name}` expects a String message, got {ty:?}"),
                 span: call_args[0].span(),
@@ -1921,7 +1921,19 @@ impl<'a> Lowerer<'a> {
                 ValueBuiltinOp::ShowInteger,
             ),
             crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(&self.env), ValueBuiltinOp::ShowBool),
-            _ => (ValueTy::String, ValueBuiltinOp::ShowString),
+            // `Char`: the operand is the DECLARED type `Con("Char", [])`, not a
+            // leaf, because `Char` is `data Char = C# Char#`.
+            crate::ast::Kernel::ShowChar => (
+                ValueTy::Con(self.env.intern("Char"), vec![]),
+                ValueBuiltinOp::ShowChar,
+            ),
+            // The LIST instance: its operand is `[a]`, and the element's own
+            // `show` is applied by the body before this kernel sees the result.
+            crate::ast::Kernel::ShowList => (
+                ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![]),
+                ValueBuiltinOp::ShowList,
+            ),
+            _ => (ValueTy::string_ty(&self.env), ValueBuiltinOp::ShowString),
         };
         let (src, _) = self.lower_value_expected(&call_args[0], Some(&operand_ty))?;
         let dst = self.fresh_value_reg();
@@ -1930,7 +1942,7 @@ impl<'a> Lowerer<'a> {
             op,
             args: vec![src],
         });
-        Ok((dst, ValueTy::String))
+        Ok((dst, ValueTy::string_ty(&self.env)))
     }
 
     /// Lower the byte container's two directions (`__integer_to_bytes`,
@@ -2863,6 +2875,8 @@ impl<'a> Lowerer<'a> {
                 | crate::ast::Kernel::ShowInt
                 | crate::ast::Kernel::ShowInteger
                 | crate::ast::Kernel::ShowBool
+                | crate::ast::Kernel::ShowChar
+                | crate::ast::Kernel::ShowList
                 | crate::ast::Kernel::ShowString => {
                     self.lower_show_kernel(*kernel, call_args, *span)
                 }
@@ -3036,6 +3050,8 @@ impl<'a> Lowerer<'a> {
                         | crate::ast::Kernel::ShowInt
                         | crate::ast::Kernel::ShowInteger
                         | crate::ast::Kernel::ShowBool
+                        | crate::ast::Kernel::ShowChar
+                        | crate::ast::Kernel::ShowList
                         | crate::ast::Kernel::ShowString => {
                             self.lower_show_kernel(kernel, call_args, *span)
                         }
@@ -5602,7 +5618,7 @@ impl<'a> Lowerer<'a> {
                     dst,
                     value: s.clone(),
                 });
-                Ok((dst, ValueTy::String))
+                Ok((dst, ValueTy::string_ty(&self.env)))
             }
             Expr::Ch(c, _) => {
                 // `data Char = C# Char#` — GHC's own declaration. `Char#` is an
@@ -5673,7 +5689,10 @@ impl<'a> Lowerer<'a> {
                 let _ = keys.len();
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueMapLit { dst, keys, vals });
-                let ret = ValueTy::Con(self.env.intern("Map"), vec![ValueTy::String, val_ty]);
+                let ret = ValueTy::Con(
+                    self.env.intern("Map"),
+                    vec![ValueTy::string_ty(&self.env), val_ty],
+                );
                 self.note_container(&ret);
                 Ok((dst, ret))
             }
@@ -6070,7 +6089,7 @@ impl<'a> Lowerer<'a> {
                     span,
                 }),
             },
-            "concat_string" => Ok(ValueTy::String),
+            "concat_string" => Ok(ValueTy::string_ty(&self.env)),
             "list" => Ok(ValueTy::Con(
                 self.env.intern(crate::types::ty::LIST_TY),
                 vec![ValueTy::double_ty(&self.env)],
@@ -6142,7 +6161,7 @@ impl<'a> Lowerer<'a> {
             }
             "empty_map" => Ok(ValueTy::Con(
                 self.env.intern("Map"),
-                vec![ValueTy::String, ValueTy::double_ty(&self.env)],
+                vec![ValueTy::string_ty(&self.env), ValueTy::double_ty(&self.env)],
             )),
             "empty_set" => Ok(ValueTy::Con(
                 self.env.intern("Set"),
@@ -9774,7 +9793,7 @@ impl<'a> Lowerer<'a> {
                 ),
                 ValueBuiltinOp::MapEmpty => ValueTy::Con(
                     self.env.intern("Map"),
-                    vec![ValueTy::String, ValueTy::double_ty(&self.env)],
+                    vec![ValueTy::string_ty(&self.env), ValueTy::double_ty(&self.env)],
                 ),
                 _ => ValueTy::Con(self.env.intern("Set"), vec![ValueTy::double_ty(&self.env)]),
             };
@@ -9788,15 +9807,24 @@ impl<'a> Lowerer<'a> {
         let stdio = match name {
             "stdout" => Some((
                 crate::program::STDOUT_HANDLE,
-                ValueTy::Con(self.env.intern("OutputStream"), vec![ValueTy::String]),
+                ValueTy::Con(
+                    self.env.intern("OutputStream"),
+                    vec![ValueTy::string_ty(&self.env)],
+                ),
             )),
             "stderr" => Some((
                 crate::program::STDERR_HANDLE,
-                ValueTy::Con(self.env.intern("OutputStream"), vec![ValueTy::String]),
+                ValueTy::Con(
+                    self.env.intern("OutputStream"),
+                    vec![ValueTy::string_ty(&self.env)],
+                ),
             )),
             "stdin" => Some((
                 crate::program::STDIN_HANDLE,
-                ValueTy::Con(self.env.intern("InputStream"), vec![ValueTy::String]),
+                ValueTy::Con(
+                    self.env.intern("InputStream"),
+                    vec![ValueTy::string_ty(&self.env)],
+                ),
             )),
             _ => None,
         };
@@ -12277,7 +12305,6 @@ impl<'a> Lowerer<'a> {
     fn subtree_size_impl(&self, vty: &ValueTy, visiting: &mut HashSet<String>) -> usize {
         match vty {
             ValueTy::Prim(_)
-            | ValueTy::String
             | ValueTy::Thunk(_, _)
             | ValueTy::Var(_)
             | ValueTy::TyConVar(_)
@@ -12346,7 +12373,11 @@ impl<'a> Lowerer<'a> {
                     // An unknown key/value type (a bare `empty_map` value, a
                     // partial head) defaults to one slot each; the budget is a
                     // static heuristic, never a type judgement.
-                    let k = args.first().unwrap_or(&ValueTy::String);
+                    let k = args
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| ValueTy::string_ty(&self.env));
+                    let k = &k;
                     let v = args.get(1).cloned().unwrap_or_else(|| ValueTy::double_ty(&self.env));
                     1 + Self::ELEM_EST
                         * (self.subtree_size_impl(k, visiting)
@@ -14103,7 +14134,8 @@ mod tests {
             vec![ValueTy::int_ty(&env)]
         );
         assert!(
-            record_args_from_fields(&fields, &[ValueTy::int_ty(&env), ValueTy::String]).is_empty(),
+            record_args_from_fields(&fields, &[ValueTy::int_ty(&env), ValueTy::string_ty(&env)])
+                .is_empty(),
             "a contradictory field must void the whole record's type arguments"
         );
         // An unresolved field type keeps the parameterized type opaque.
@@ -14801,7 +14833,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern("Map"),
-                vec![ValueTy::String, ValueTy::double_ty(&env)]
+                vec![ValueTy::string_ty(&env), ValueTy::double_ty(&env)]
             )),
             1 + Lowerer::ELEM_EST * 2
         );

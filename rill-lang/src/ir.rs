@@ -137,6 +137,18 @@ pub enum ValueBuiltinOp {
     /// `showLitChar` rule is a one-function change, and no test pins the current
     /// spelling of a non-ASCII string.
     ShowString,
+    /// `__show_char` — `Char`'s `Show`: the character QUOTED, with escapes.
+    ///
+    /// Haskell 2010 §6.1.2 makes a character literal a constructor of `Char`,
+    /// and the Prelude's `Show Char` prints it the way the source writes it
+    /// (`show 'a'` is `"'a'"`). The quoting lives HERE rather than in the list
+    /// instance so `show "ab"` gets it per element.
+    ShowChar,
+    /// `__show_list` — the list `Show`: `[a]` with `Show a`.
+    ///
+    /// The ELEMENT's `show` is supplied by the instance, so this kernel only
+    /// decides the brackets and separators a list prints with.
+    ShowList,
     // ---- Immutable array storage (flat, type-agnostic primitives) ----
     // Every index computation lives in the language (`Ix`); the interpreter
     // only ever sees a stored `Pair i i`, flat element lists and flat offsets.
@@ -522,6 +534,10 @@ pub const SHOW_INTEGER_PRIMITIVE: &str = "__show_integer";
 pub const SHOW_BOOL_PRIMITIVE: &str = "__show_bool";
 /// See [`SHOW_DOUBLE_PRIMITIVE`].
 pub const SHOW_STRING_PRIMITIVE: &str = "__show_string";
+/// `Char`'s `Show` primitive: the character, quoted.
+pub const SHOW_CHAR_PRIMITIVE: &str = "__show_char";
+/// The list `Show` primitive: brackets and separators.
+pub const SHOW_LIST_PRIMITIVE: &str = "__show_list";
 
 /// The literal-constructor choice (`__integer_tag n`): 0 when `n` fits `Int#`
 /// (so a literal would be `IS`), 1 when it is positive and too large (`IP`),
@@ -1714,6 +1730,8 @@ mod value_builtin_tests {
             ValueBuiltinOp::ShowInt,
             ValueBuiltinOp::ShowInteger,
             ValueBuiltinOp::ShowBool,
+            ValueBuiltinOp::ShowChar,
+            ValueBuiltinOp::ShowList,
             ValueBuiltinOp::ShowString,
             ValueBuiltinOp::ArrayFromList,
             ValueBuiltinOp::ArrayBounds,
@@ -1732,6 +1750,6 @@ mod value_builtin_tests {
             ValueBuiltinOp::RatioPercent,
             ValueBuiltinOp::ShowString,
         ];
-        assert_eq!(ops.len(), 40);
+        assert_eq!(ops.len(), 42);
     }
 }

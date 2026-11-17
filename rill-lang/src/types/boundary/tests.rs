@@ -10,7 +10,7 @@
 //! test would only prove that two tables happen to agree.
 
 use crate::error::Span;
-use crate::types::boundary::{export_ty, import_ty, BoundTy, Leaf};
+use crate::types::boundary::{export_ty, import_ty, BoundTy};
 use crate::types::symbol::Interner;
 use crate::types::ty::{Subst, TypeEnv, ValueTy};
 
@@ -159,19 +159,24 @@ fn arrows_and_variables_cross() {
     );
 }
 
+/// EVERY type crosses a boundary by NAME now — there is no leaf spelling left.
+///
+/// `Int`/`Double` are `data` declarations, `()` is `data () = ()`, and
+/// `String` is `type String = [Char]`. A table-free leaf would be a second
+/// spelling of a type that already has one.
 #[test]
-fn leaves_need_no_table() {
+fn every_type_crosses_by_name() {
     let a = Unit::new();
-    // `Int`/`Double` are NOT here: each is a declared data type, so it crosses
-    // the boundary as `Named { name: "Int", args: [] }` — the same shape every
-    // other constructor application uses — and `Leaf` keeps only the variants
-    // `ValueTy` still has.
     let env = TypeEnv::with_builtins();
-    for (ty, leaf) in [(ValueTy::String, Leaf::String)] {
-        assert_eq!(
-            export_ty(&ty, &a.names),
-            BoundTy::Leaf(leaf),
-            "language leaves carry no name"
+    for ty in [
+        ValueTy::string_ty(&env),
+        ValueTy::int_ty(&env),
+        ValueTy::unit_ty(&env),
+    ] {
+        assert!(
+            matches!(export_ty(&ty, &a.names), BoundTy::Named { .. }),
+            "every type carries its name across a boundary, got {:?}",
+            export_ty(&ty, &a.names)
         );
     }
 }

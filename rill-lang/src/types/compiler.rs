@@ -48,7 +48,9 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
         // PRIMITIVES beside `Integer`. Their UNLIFTED payloads (`Int#`,
         // `Double#`) are the scalars, below. Declaring both gave one name two
         // owners — measured: `Ambiguous occurrence 'Int'` inside the Prelude.
-        ("String".to_string(), scalar(ValueTy::String)),
+        // `String` is NOT a scalar: Haskell 2010 §6.1.2 makes it the SYNONYM
+        // `type String = [Char]`, so the registry spells it as that list. The
+        // PRELUDE declares the synonym; there is no `String` declaration here.
         // `()` is NOT here: it is `data Unit = ()`, declared in
         // [`Self::shapes`] and therefore an ordinary SUM — a scalar entry would
         // make it a leaf with no constructors, and `Show ()`/`() == ()` are

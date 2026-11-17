@@ -141,7 +141,6 @@ pub fn role_of_vty(
     match ty {
         // A `String` is still a leaf variant; `Int`/`Double` are the declared
         // data arms below, which is why they are named there and not here.
-        ValueTy::String => Some(FfiSlot::Scalar),
         // `Int` and `Double` are DECLARED `data` (`data Int = I# Int#`), so a
         // signature's `Double` arrives as `Con("Double", [])` and the `Record`
         // arm below would claim it — measured: `sine 440.0 0.5 0.0` reported
@@ -386,7 +385,10 @@ fn param_names_for(env: &TypeEnv, name: &str, params: &[ValueTy]) -> Vec<String>
         // Double#`), so matching `ValueTy::Double` alone found no scalars at all
         // — measured: `biquad`'s names came out empty where the catalog table
         // has `["cutoff","q","gain_db"]`.
-        if env.is_int_ty(p) || env.is_double_ty(p) || matches!(p, ValueTy::String) {
+        // `String` is `[Char]`; it still occupies one FFI SCALAR slot because
+        // the host side sees a string, and the conversion happens at the
+        // boundary (approved: "конверсия на границе FFI для строк допустима").
+        if env.is_int_ty(p) || env.is_double_ty(p) || p.is_string_ty(env) {
             out.push(
                 table
                     .get(next)

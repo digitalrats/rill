@@ -164,7 +164,9 @@ fn wrong_buffer_element_is_rejected_and_names_the_requirement() {
         err.contains("buffer element") && err.contains("Double"),
         "a `Tape Int` declaration must be rejected naming the requirement, got: {err}"
     );
-    for wrong in ["Int", "Bool", "String"] {
+    // `String` is `[Char]` (§6.1.2), so the SPELLING the diagnostic quotes for
+    // it is the list, not the synonym. Each case names its own offending type.
+    for (wrong, named) in [("Int", "Int"), ("Bool", "Bool"), ("String", "[Char]")] {
         let src = format!("f :: FixedBuffer {wrong} -> FixedBuffer {wrong}; f x = x; main = 1.0;");
         let err = compile_err(&src);
         assert!(
@@ -173,8 +175,8 @@ fn wrong_buffer_element_is_rejected_and_names_the_requirement() {
              requirement, got: {err}"
         );
         assert!(
-            err.contains(wrong),
-            "the diagnostic must name the offending element `{wrong}`, got: {err}"
+            err.contains(named),
+            "the diagnostic must name the offending element `{named}`, got: {err}"
         );
     }
 }

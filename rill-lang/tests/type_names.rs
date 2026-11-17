@@ -618,7 +618,7 @@ fn the_registry_is_the_single_source() {
         "MyString",
         m,
         rill_lang::types::ty::NameKind::Scalar {
-            vty: ValueTy::String,
+            vty: ValueTy::string_ty(&env),
         },
     )
     .expect("a second name for a scalar value type is legal");
@@ -694,8 +694,11 @@ fn the_registry_is_the_single_source() {
         "the compiler's spelling is the declared type"
     );
     // The genuinely-leaf case: `String` and a second name for it.
-    assert_eq!(env.vty_of_name("MyString"), Some(ValueTy::String));
-    assert_eq!(env.vty_of_name("String"), Some(ValueTy::String));
+    assert_eq!(
+        env.vty_of_name("MyString"),
+        Some(env.vty_of_name("String").unwrap())
+    );
+    assert_eq!(env.vty_of_name("String"), Some(ValueTy::string_ty(&env)));
 
     // 4. The derived `Eq`/`Ord` instance seed.
     env.derive_eq_ord();

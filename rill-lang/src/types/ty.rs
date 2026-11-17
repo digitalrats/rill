@@ -54,8 +54,10 @@ pub enum ValueTy {
     // lifted, `Prim("Int#")` is not, and they never unify.
     //
     // `Integer` was the same case and was removed first (`774ebed`).
-    /// String value type.
-    String,
+    // `String` is NOT a leaf either: Haskell 2010 §6.1.2 makes it a SYNONYM,
+    // `type String = [Char]`, so its value type is the list application
+    // `Con("[]", [Con("Char", [])])` like any other synonym target. A leaf here
+    // was a second representation of a type the registry already spells.
     // `()` is NOT a leaf either: it is `data Unit = ()` — an ordinary declared
     // sum type with one nullary constructor (Haskell 2010 §3.9), so it is
     // `Con("()", [])` like any other declared type, and `Show`/`Eq` are
@@ -279,6 +281,26 @@ impl ValueTy {
     /// the `gtycon` production, and the Report never spells the type any other
     /// way (measured: `Unit` appears in the whole Report only in the §3.9
     /// section title, never as a type name).
+    /// The value type of `type String = [Char]` — Haskell 2010 §6.1.2.
+    ///
+    /// `String` is a SYNONYM, not a type of its own, so its value type is the
+    /// list application `[Char]`. A dedicated leaf was a second representation
+    /// of the same type.
+    pub fn string_ty(env: &TypeEnv) -> ValueTy {
+        ValueTy::Con(
+            env.intern(crate::types::ty::LIST_TY),
+            vec![ValueTy::Con(env.intern("Char"), Vec::new())],
+        )
+    }
+
+    /// Whether `self` denotes `String` — the list of `Char`.
+    pub fn is_string_ty(&self, env: &TypeEnv) -> bool {
+        matches!(self, ValueTy::Con(n, args)
+            if n.is(env, crate::types::ty::LIST_TY)
+                && args.len() == 1
+                && matches!(&args[0], ValueTy::Con(c, a) if c.is(env, "Char") && a.is_empty()))
+    }
+
     pub fn unit_ty(env: &TypeEnv) -> ValueTy {
         ValueTy::Con(env.intern("()"), Vec::new())
     }
@@ -1911,6 +1933,13 @@ pub(crate) const PRELUDE: &str = r#"
 --  `Maybe`/`Either`. `if`, `&&` and `||` all work through that representation.
 data Bool = False | True;
 
+--  `type String = [Char]` — Haskell 2010 §6.1.2. A SYNONYM, not a type of its
+--  own: every `String` in this file denotes the list of `Char`, and the registry
+--  resolves it through the ordinary alias path. `Char` itself is
+--  `data Char = C# Char#`, declared as a compiler SHAPE (its payload is
+--  unlifted), so only the synonym belongs here.
+type String = [Char];
+
 --  `data () = ()` is a SHAPE in `Compiler::shapes` (the compiler's own
 --  signatures spell `ST s ()`, and `Compiler` loads first). Its INSTANCES
 --  belong here, like every other type's: `()` is an ordinary declared type, so
@@ -2185,7 +2214,17 @@ instance Show Int where { show x = __show_int x; }
 instance Show Integer where { show x = __show_integer x; }
 instance Show Double where { show x = __show_double x; }
 instance Show Bool where { show x = __show_bool x; }
-instance Show String where { show x = __show_string x; }
+--  `String` is `[Char]`, so its `Show` is the LIST instance at `Char`.
+--  §4.3.2 forbids both a synonym head (`instance Show String`) and a concrete
+--  argument (`instance Show [Char]`: `Char` is not a type variable), so the
+--  standard's own shape is the pair below — measured on GHC 9.10.3 with
+--  -XHaskell2010: `instance Sz Char2` and `instance Sz a => Sz [a]` both compile.
+--
+--  `Char`'s instance quotes the character; the LIST instance delegates through
+--  the element's `show`, so `show "ab"` is `""ab""` without a String-specific
+--  kernel.
+instance Show Char where { show c = __show_char c; }
+instance Show a => Show [a] where { show xs = __show_list xs; };
 
 --  `Enum` instances (Report §9 lists them for `Int`, `Integer`, `Float`,
 --  `Double`). Only the two numeric INTEGER types here: `Float`/`Double` need
@@ -2627,7 +2666,6 @@ data OutputStream a;
 (++) a b = append_list a b;
 
 instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
-instance Monoid String where { mempty = ""; mappend a b = concat_string a b; }
 -- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
 -- not the other way round: `++` is the primitive and the instance is the
 -- derived form.
@@ -7865,15 +7903,18 @@ impl TypeEnv {
             // Any other concrete element (a declared type, a newtype, a type the
             // boundary cannot materialise) is wrong.
             TypeExpr::TName(n) => Err(wrong_buffer_element_error(self, n, span)),
+            // A CONCRETE element that is a type application (`String` is
+            // `[Char]`, a nested buffer is `FixedBuffer Double`) must still be
+            // NAMED: a diagnostic that only states the rule leaves the reader to
+            // guess which element was refused.
             other => Err(CompileError::Type {
                 msg: format!(
-                    "a buffer's element must be a scalar type; the only buffer element is `{}`",
+                    "wrong buffer element `{}`: a buffer's element must be a scalar type, and \
+                     the only buffer element is `{}`",
+                    self.type_expr_spelling(other),
                     self.buffer_element_names().join("`, `")
                 ),
-                span: {
-                    let _ = other;
-                    span
-                },
+                span,
             }),
         }
     }
@@ -8137,7 +8178,6 @@ impl TypeEnv {
             // `FixedBuffer Double`. The bare registry name `Buffer` is an
             // alias-level spelling for a buffer value, never a diagnostic that
             // hides which element was expected.
-            ValueTy::String => self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}")),
             // An unboxed primitive is spelled by the name it is registered
             // under (`Int#`), never `Prim("Int#")`.
             ValueTy::Prim(n) => self.name_of(*n),
@@ -8320,7 +8360,6 @@ impl TypeEnv {
             // prelude declares `instance Num (FixedBuffer Double)`, a
             // monomorphic head whose key is the full applied type — see
             // [`value_type_key`]).
-            ValueTy::String => self.scalar_name_of(v),
             ValueTy::Con(n, _) => Some(n.as_str(self)),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
@@ -8817,7 +8856,6 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // — `FixedBuffer Double` — exactly what an `instance Num
             // (FixedBuffer Double)` head renders as. The key therefore
             // distinguishes elements: there is no `Buffer`-spelled key.
-            ValueTy::String => env.scalar_name_of(v)?,
             // A dictionary is never a registry key: it is compiler-side
             // evidence of a constraint, not a type an instance is declared for.
             ValueTy::Dict(_) => return None,
@@ -8887,7 +8925,6 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // (an unlifted payload is not a data form and never interleaves with
         // one).
         ValueTy::Prim(_) => 2,
-        ValueTy::String => 3,
         // One constructor application, one rank. Rank 8 belonged to the retired
         // second application shape (`App`); the slot stays vacant rather than
         // renumbering every later form, exactly as rank 2 did for the retired
@@ -9107,7 +9144,7 @@ mod hkt_value_ty_tests {
             ValueTy::Con(env.intern("Bool"), vec![])
         );
         assert_ne!(ValueTy::bool_ty(&env), ValueTy::double_ty(&env));
-        assert_ne!(ValueTy::String, ValueTy::bool_ty(&env));
+        assert_ne!(ValueTy::string_ty(&env), ValueTy::bool_ty(&env));
     }
 
     #[test]
@@ -9118,7 +9155,7 @@ mod hkt_value_ty_tests {
         // zero-argument `Data` application the prelude registered.
         let env = TypeEnv::with_builtins();
         assert_eq!(env.vty_of_name("Bool"), Some(ValueTy::bool_ty(&env)));
-        assert_eq!(env.vty_of_name("String"), Some(ValueTy::String));
+        assert_eq!(env.vty_of_name("String"), Some(ValueTy::string_ty(&env)));
         // `Double` and `Int` are `data` with one constructor each over an
         // unlifted payload (`data Int = I# Int#`, GHC's own declaration), so a
         // NAME resolves to the application — `Con("Double", [])` — exactly as

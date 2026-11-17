@@ -4735,6 +4735,63 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             world.value_regs[dst] =
                 v.and_then(|s| alloc_owned(ir, world, Value::String(format!("{s:?}"))));
         }
+        ShowChar => {
+            // `show_char c`: the character QUOTED, the way the source writes a
+            // literal (§6.1.2) — `show 'a'` is `"'a'"`, and the escapes are the
+            // lexical ones. The operand is the `Char#` code point, which the
+            // representation stores as an `Int` (the payload IS the char).
+            let cp = world
+                .value_regs
+                .get(base + args[0])
+                .copied()
+                .flatten()
+                .and_then(|r| world.arena.get(r))
+                .and_then(|v| match v {
+                    Value::Int(i) => Some(*i),
+                    _ => None,
+                });
+            let text = match cp.and_then(|i| char::from_u32(i as u32)) {
+                Some(c) => {
+                    let escaped = match c {
+                        '\n' => "\\n".to_string(),
+                        '\t' => "\\t".to_string(),
+                        '\r' => "\\r".to_string(),
+                        '\\' => "\\\\".to_string(),
+                        '\'' => "\\'".to_string(),
+                        '"' => "\\\"".to_string(),
+                        other => other.to_string(),
+                    };
+                    format!("'{escaped}'")
+                }
+                None => "'?'".to_string(),
+            };
+            world.value_regs[dst] = alloc_owned(ir, world, Value::String(text));
+        }
+        ShowList => {
+            // `show_list xs`: the list's OWN rendering — the elements are
+            // supplied through `show`, and this kernel surrounds them with the
+            // brackets a literal uses (§3.7). A `Char` list is `String`, whose
+            // `Show` is the `"\"…\""` form (§6.1.2), so that case quotes.
+            let elems = pooled_elems_of(ir, world, base + args[0], "show_list");
+            let mut rendered: Vec<String> = Vec::new();
+            let mut all_chars = true;
+            if let Some(refs) = elems {
+                for r in refs.iter() {
+                    match world.arena.get(*r) {
+                        Some(Value::String(t)) => {
+                            rendered.push(t.clone());
+                            all_chars = false;
+                        }
+                        other => {
+                            all_chars = false;
+                            rendered.push(format!("{other:?}"));
+                        }
+                    }
+                }
+            }
+            let text = format!("[{}]", rendered.join(","));
+            world.value_regs[dst] = alloc_owned(ir, world, Value::String(text));
+        }
         // ---- Immutable array storage (flat, type-agnostic) ----
         ArrayFromList => {
             // arrayFromList bounds xs: store the bounds value verbatim (an

@@ -3139,7 +3139,7 @@ fn type_shape_with_ids(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usiz
             type_shape_with_ids(env, r, depth + 1)
         ),
         ValueTy::Prim(n) => format!("{}#", n.as_str(env)),
-        ValueTy::String => "String".to_string(),
+
         ValueTy::Dict(c) => format!("Dict {}", c.as_str(env)),
         other => format!("{other:?}"),
     }
@@ -3193,8 +3193,6 @@ fn type_shape(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> Str
             out
         }
         // `Int`/`Double` take the `Con` arm above, which spells them by name.
-        ValueTy::String => "String".to_string(),
-
         ValueTy::Dict(_) => "Dict".to_string(),
         other => format!("{other:?}").chars().take(24).collect(),
     }
@@ -7367,7 +7365,7 @@ fn check_scalar_pattern(
         Pattern::LitStr(_) => unify_value(
             &ctx.env,
             scrutinee_vty,
-            &ValueTy::String,
+            &ValueTy::string_ty(&ctx.env),
             &mut ctx.subst,
             arm_span,
         ),
@@ -7668,7 +7666,7 @@ fn infer_expr_expected(
         // in [`infer_kernel`], shared with the name-based fallback, so this node
         // and a hand-built application of the same kernel cannot disagree.
         Expr::Kernel { kernel, args, span } => infer_kernel(ctx, *kernel, args, *span, expected),
-        Expr::Str(_, _) => Ok(ArrowTy::value_channel(ValueTy::String)),
+        Expr::Str(_, _) => Ok(ArrowTy::value_channel(ValueTy::string_ty(&ctx.env))),
         // `Char` is `data Char = C# Char#` (GHC's own declaration), so a
         // character literal has the declared application, not a leaf.
         Expr::Ch(_, _) => Ok(ArrowTy::value_channel(ValueTy::Con(
@@ -8402,7 +8400,7 @@ fn infer_expr_expected(
                 .unwrap_or(ValueTy::double_ty(&ctx.env));
             Ok(ArrowTy::value_channel(ValueTy::Con(
                 ctx.env.intern("Map"),
-                vec![ValueTy::String, val_ty],
+                vec![ValueTy::string_ty(&ctx.env), val_ty],
             )))
         }
     }?;
@@ -8922,7 +8920,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
         "empty_map" => {
             return Ok(ArrowTy::value_channel(ValueTy::Con(
                 ctx.env.intern("Map"),
-                vec![ValueTy::String, ValueTy::double_ty(&ctx.env)],
+                vec![ValueTy::string_ty(&ctx.env), ValueTy::double_ty(&ctx.env)],
             )))
         }
         "empty_set" => {
@@ -9947,7 +9945,7 @@ fn infer_kernel(
                 });
             }
             let msg = infer_const_value(ctx, &args[0])?;
-            if ctx.subst.resolve_value(&msg) != ValueTy::String {
+            if !ctx.subst.resolve_value(&msg).is_string_ty(&ctx.env) {
                 return Err(CompileError::Type {
                     msg: format!("`{name}` expects a String message, got {msg:?}"),
                     span: args[0].span(),
@@ -10090,6 +10088,8 @@ fn infer_kernel(
         | crate::ast::Kernel::ShowInt
         | crate::ast::Kernel::ShowInteger
         | crate::ast::Kernel::ShowBool
+        | crate::ast::Kernel::ShowChar
+        | crate::ast::Kernel::ShowList
         | crate::ast::Kernel::ShowString => {
             let (from, what) = match kernel {
                 // The LIFTED types, spelled the one way the registry does:
@@ -10107,7 +10107,23 @@ fn infer_kernel(
                     (ValueTy::Con(ctx.env.intern("Integer"), vec![]), "`Integer`")
                 }
                 crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(&ctx.env), "`Bool`"),
-                _ => (ValueTy::String, "`String`"),
+                crate::ast::Kernel::ShowChar => {
+                    (ValueTy::Con(ctx.env.intern("Char"), vec![]), "`Char`")
+                }
+                // The list instance: the operand is a list, and the ELEMENT's
+                // `show` already produced each rendered element.
+                // The operand is `[a]` for the instance's OWN `a`: the kernel
+                // takes whatever element the `Show a` context supplied, so the
+                // element is a FRESH variable rather than an empty application
+                // (an empty `[]` does not unify with `[Char]`).
+                crate::ast::Kernel::ShowList => (
+                    ValueTy::Con(
+                        ctx.env.intern(crate::types::ty::LIST_TY),
+                        vec![ctx.fresh_vty()],
+                    ),
+                    "a list",
+                ),
+                _ => (ValueTy::string_ty(&ctx.env), "`String`"),
             };
             if args.len() != 1 {
                 return Err(CompileError::Type {
@@ -10122,7 +10138,7 @@ fn infer_kernel(
                     span: args[0].span(),
                 },
             )?;
-            Ok(ArrowTy::value_channel(ValueTy::String))
+            Ok(ArrowTy::value_channel(ValueTy::string_ty(&ctx.env)))
         }
     }
 }
@@ -10523,7 +10539,7 @@ fn infer_apply_impl_inner(
             });
         }
         let msg = infer_const_value(ctx, &args[0])?;
-        if ctx.subst.resolve_value(&msg) != ValueTy::String {
+        if !ctx.subst.resolve_value(&msg).is_string_ty(&ctx.env) {
             return Err(CompileError::Type {
                 msg: format!("`error` expects a String message, got {msg:?}"),
                 span: args[0].span(),
@@ -13207,7 +13223,7 @@ fn infer_collection_call(
             }
             let _ = arg_vty(ctx, 0)?;
             let _ = arg_vty(ctx, 1)?;
-            Ok(ValueTy::String)
+            Ok(ValueTy::string_ty(&ctx.env))
         }
         "show_string" => {
             if args.len() != 1 {
@@ -13216,12 +13232,12 @@ fn infer_collection_call(
             let a = arg_vty(ctx, 0)?;
             unify_value(
                 &ctx.env,
-                &ValueTy::String,
+                &ValueTy::string_ty(&ctx.env),
                 &a,
                 &mut ctx.subst,
                 args[0].span(),
             )?;
-            Ok(ValueTy::String)
+            Ok(ValueTy::string_ty(&ctx.env))
         }
         "list" => {
             if !args.is_empty() {
@@ -13332,7 +13348,7 @@ fn infer_collection_call(
             }
             Ok(ValueTy::Con(
                 ctx.env.intern("Map"),
-                vec![ValueTy::String, ValueTy::double_ty(&ctx.env)],
+                vec![ValueTy::string_ty(&ctx.env), ValueTy::double_ty(&ctx.env)],
             ))
         }
         "empty_set" => {

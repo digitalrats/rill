@@ -458,6 +458,10 @@ pub enum Kernel {
     ShowBool,
     /// See [`Kernel::ShowDouble`].
     ShowString,
+    /// `__show_char` — `Char`'s `Show`, quoted.
+    ShowChar,
+    /// `__show_list` — the list `Show`, brackets and separators.
+    ShowList,
 }
 
 impl Kernel {
@@ -480,6 +484,8 @@ impl Kernel {
             Kernel::ShowInteger => crate::ir::SHOW_INTEGER_PRIMITIVE,
             Kernel::ShowBool => crate::ir::SHOW_BOOL_PRIMITIVE,
             Kernel::ShowString => crate::ir::SHOW_STRING_PRIMITIVE,
+            Kernel::ShowChar => crate::ir::SHOW_CHAR_PRIMITIVE,
+            Kernel::ShowList => crate::ir::SHOW_LIST_PRIMITIVE,
         }
     }
 
@@ -502,6 +508,8 @@ impl Kernel {
             crate::ir::SHOW_INTEGER_PRIMITIVE => Some(Kernel::ShowInteger),
             crate::ir::SHOW_BOOL_PRIMITIVE => Some(Kernel::ShowBool),
             crate::ir::SHOW_STRING_PRIMITIVE => Some(Kernel::ShowString),
+            crate::ir::SHOW_CHAR_PRIMITIVE => Some(Kernel::ShowChar),
+            crate::ir::SHOW_LIST_PRIMITIVE => Some(Kernel::ShowList),
             _ => None,
         }
     }

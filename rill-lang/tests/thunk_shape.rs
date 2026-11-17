@@ -54,13 +54,13 @@ fn an_unknown_type_is_a_var_not_a_sentinel_thunk() {
 fn flattening_a_nested_arrow_yields_its_arguments_in_order() {
     let t = ValueTy::thunk(
         ValueTy::int_ty(&env()),
-        ValueTy::thunk(ValueTy::double_ty(&env()), ValueTy::String),
+        ValueTy::thunk(ValueTy::double_ty(&env()), ValueTy::string_ty(&env())),
     );
     let (args, ret) = rill_lang::types::ty::flatten_thunk(&t);
     let e = env();
     let (want_a, want_b) = (ValueTy::int_ty(&e), ValueTy::double_ty(&e));
     assert_eq!(args, vec![&want_a, &want_b]);
-    assert_eq!(ret, &ValueTy::String);
+    assert_eq!(ret, &ValueTy::string_ty(&env()));
 }
 
 #[test]

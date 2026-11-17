@@ -36,7 +36,9 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Thunk(a, r) => mentions_var(a, id) || mentions_var(r, id),
         ValueTy::Con(_, args) => args.iter().any(|a| mentions_var(a, id)),
         // An unboxed primitive is a leaf and mentions no type variable.
-        ValueTy::Prim(_) | ValueTy::String | ValueTy::Dict(_) => false,
+        ValueTy::Prim(_) | ValueTy::Dict(_) => false,
+        // `String` is `[Char]`, an ordinary `Con` application: the `Con` arm above
+        // already folds its argument.
         // The element is part of the buffer type, so a variable inside it is
         // mentioned by the type.
     }
@@ -226,7 +228,7 @@ fn dict_has_no_data_interpretation() {
         ValueTy::double_ty(&env),
         integer_con(&env),
         ValueTy::bool_ty(&env),
-        ValueTy::String,
+        ValueTy::string_ty(&env),
         ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
         ValueTy::unit_ty(&env),
         ValueTy::Con(env.intern("Tuple2"), vec![]),
@@ -314,8 +316,9 @@ fn a_constrained_body_is_type_checked() {
     let msg = type_err(
         "module Test where\nmk p :: Ix i => Tuple2 i i -> Int = \"not an Int\";\nmain = 0.0;",
     );
+    // `String` IS `[Char]` now, so the diagnostic names the list it denotes.
     assert!(
-        msg.contains("String") && msg.contains("Int"),
+        (msg.contains("[Char]") || msg.contains("String")) && msg.contains("Int"),
         "an ill-typed constrained body must be rejected naming both types, got: {msg}"
     );
 

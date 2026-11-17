@@ -81,7 +81,6 @@ fn value_contains_var_impl(
             args.iter()
                 .any(|a| value_contains_var_impl(subst, a, v, occurs_is_ctor, seen))
         }
-        ValueTy::String => false,
         // The element is part of the buffer type: an occurs-check must look
         // inside it, or `a ~ FixedBuffer a` would be accepted.
         _ => false,
@@ -241,7 +240,6 @@ pub fn unify_value(
         // The unlifted types stay distinguished by CONSTRUCTION, not by an arm:
         // `Int#` is `Prim("Int#")`, a different variant, so it never reaches
         // this arm and never unifies with the lifted `Int`.
-        (ValueTy::String, ValueTy::String) => Ok(()),
         // Dictionaries unify by CLASS IDENTITY: a `Num` witness is exactly a
         // `Num` witness and never another class's. A dictionary is not a data
         // type, so every mixed pair (`Dict` vs `Int`/`Con`/…) falls
@@ -573,7 +571,8 @@ mod tests {
         let mut s = Subst::default();
         let b = ValueTy::bool_ty(&env());
         unify_value(&env(), &b, &b, &mut s, sp()).unwrap();
-        unify_value(&env(), &ValueTy::String, &ValueTy::String, &mut s, sp()).unwrap();
+        let st = ValueTy::string_ty(&env());
+        unify_value(&env(), &st, &st, &mut s, sp()).unwrap();
         assert!(unify_value(
             &env(),
             &ValueTy::bool_ty(&env()),
