@@ -4631,17 +4631,19 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     // time rather than leaving them to rot silently.
     validate_instances(&mut ctx)?;
 
-    let visible_bodies = ctx.env.visible_bodies(ctx.module);
-    let cafs = visible_bodies
+    // The CAFs and λ-parameter types of every definition this module can see.
+    //
+    // `ctx.decls` IS that set: `Ctx::for_module` seeds it with every earlier
+    // module's schemes, and the current module's own definitions are added as it
+    // is inferred — so walking the seeds is walking the visible definitions. The
+    // former `env.visible_bodies(module)` built the same list by scanning the
+    // import graph for `Vec<Decl>` COPIES, and every field read from those
+    // copies (`name`, `body`) is already on the scheme.
+    let cafs: HashSet<String> = ctx
+        .decls
         .iter()
-        .filter_map(|decl| match decl {
-            Decl::Eval { name, .. } => ctx
-                .decls
-                .get(name)
-                .filter(|s| s.lam_count == 0)
-                .map(|_| name.clone()),
-            _ => None,
-        })
+        .filter(|(_, s)| s.lam_count == 0)
+        .map(|(n, _)| n.clone())
         .collect();
 
     // Resolve each named lambda-literal definition's λ-parameter value types
@@ -4652,38 +4654,36 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     // constrained it to (an unconstrained parameter stays a structural `Var`,
     // which lowering treats as an untyped scalar).
     let mut fn_param_tys: HashMap<String, Vec<ValueTy>> = HashMap::new();
-    for decl in &visible_bodies {
-        if let Decl::Eval { name, .. } = decl {
-            // A definition with parameters (`f x = …`, which IS `f = \x -> …`
-            // — Haskell 2010 §4.4.3.1) carries them in its scheme. Its scheme is
-            // a NEST of unary thunks (`take = \n -> \xs -> …`); flatten to the
-            // flat λ-parameter list so the nested lambdas in lowering can
-            // consume their own leading slice, then truncate to the decl's own
-            // arity — a body that itself returns a function (`f x = \y -> …`)
-            // flattens PAST the definition's parameters into the inner λ's.
-            let arity = decl_head_arity(decl);
-            if arity == 0 {
-                continue;
+    // A definition with parameters (`f x = …`, which IS `f = \x -> …` —
+    // Haskell 2010 §4.4.3.1) carries them in its SCHEME. It is a NEST of unary
+    // thunks (`take = \n -> \xs -> …`); flatten to the flat λ-parameter list so
+    // the nested lambdas in lowering consume their own leading slice, then
+    // truncate to the definition's own arity — a body that returns a function
+    // (`f x = \y -> …`) flattens PAST the parameters into the inner λ's.
+    //
+    // Read off `ctx.decls` (already seeded with every earlier module's schemes)
+    // rather than off copied `Decl`s: `lam_count` IS the arity and `body` IS the
+    // body, so the copies added nothing but a scan.
+    for (name, scheme) in ctx.decls.clone() {
+        let arity = scheme.lam_count;
+        if arity == 0 {
+            continue;
+        }
+        if let ValueTy::Thunk(..) = &scheme.ty.vty {
+            let (arg_tys, _) = crate::types::ty::flatten_thunk(&scheme.ty.vty);
+            let mut resolved: Vec<ValueTy> =
+                arg_tys.iter().map(|t| ctx.subst.resolve_value(t)).collect();
+            resolved.truncate(arity);
+            // The SAME answer, keyed by the BODY's span as well. A consumer
+            // lowers a lambda at a place; for a module-level definition that
+            // place is its body's span, and this is what makes a Prelude
+            // definition reachable by place (its body is absent from
+            // `value_tys`).
+            if let Some(body) = scheme.body.as_ref() {
+                ctx.decl_param_tys
+                    .insert((body.span().start, body.span().end), resolved.clone());
             }
-            let scheme = ctx.decls.get(name).cloned();
-            if let Some(s) = scheme {
-                if let ValueTy::Thunk(..) = &s.ty.vty {
-                    let (arg_tys, _) = crate::types::ty::flatten_thunk(&s.ty.vty);
-                    let mut resolved: Vec<ValueTy> =
-                        arg_tys.iter().map(|t| ctx.subst.resolve_value(t)).collect();
-                    resolved.truncate(arity);
-                    // The SAME answer, keyed by the BODY's span as well. A
-                    // consumer lowers a lambda at a place; for a module-level
-                    // definition that place is its body's span, and this is what
-                    // makes a Prelude definition reachable by place (its body is
-                    // absent from `value_tys`).
-                    ctx.decl_param_tys.insert(
-                        (decl.body().span().start, decl.body().span().end),
-                        resolved.clone(),
-                    );
-                    fn_param_tys.insert(name.to_string(), resolved);
-                }
-            }
+            fn_param_tys.insert(name, resolved);
         }
     }
     // Resolve the static RESULT value type of every shared-cell decl (a named
@@ -4692,20 +4692,14 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     // fibs` — `fibs` still being compiled) resolves its static type (List)
     // instead of the Double fallback.
     let mut shared_cell_result_tys: HashMap<String, ValueTy> = HashMap::new();
-    for decl in &visible_bodies {
-        // Shared-cell decls: named λ-parameter functions (Anchor) and local
-        // definitions whose body is not a lambda literal (a self-recursive CAF
-        // like `fibs = cons … fibs …`). Collecting every such decl is harmless —
-        // lowering only consults the map for shared-cell references.
-        let is_shared = match decl {
-            // Every value definition is a shared-cell decl: one with parameters
-            // is a name bound to a function value (`f x = e` IS `f = \x -> e`),
-            // and one without is a CAF whose body is evaluated through its cell.
-            Decl::Eval { .. } => true,
-            _ => false,
-        };
-        if is_shared {
-            if let Some(s) = ctx.decls.get(decl.name()).cloned() {
+    // Every VALUE definition is a shared-cell decl: one with parameters is a
+    // name bound to a function value (`f x = e` IS `f = \x -> e`), and one
+    // without is a CAF whose body is evaluated through its cell. `ctx.decls`
+    // holds exactly the value schemes, so it is the same set the former scan of
+    // copied `Decl`s produced.
+    for (decl_name, s) in ctx.decls.clone() {
+        {
+            {
                 let out = &s.ty.vty;
                 let resolved = ctx.subst.resolve_value(out);
                 // The decl's scheme already carries its FULL function type
@@ -4715,7 +4709,7 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
                 // application through the captured value would then return the
                 // leftover function type instead of the result.
                 let capture_ty = resolved;
-                shared_cell_result_tys.insert(decl.name().to_string(), capture_ty);
+                shared_cell_result_tys.insert(decl_name.clone(), capture_ty);
             }
         }
     }

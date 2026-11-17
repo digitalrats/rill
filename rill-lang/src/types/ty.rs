@@ -5395,23 +5395,6 @@ impl TypeEnv {
         order.push(id);
     }
 
-    /// Every module body `from` can SEE, in import-chain order.
-    ///
-    /// The definition-side companion of [`Self::visible_modules`]: lowering and
-    /// inference walk this instead of a merged list, so a body is reachable
-    /// exactly when the module that declares it is reachable (§5.5.2). The
-    /// order puts the reader's OWN bodies last, so a caller folding with
-    /// last-wins gives its own definition precedence.
-    pub fn visible_bodies(&self, from: ModuleId) -> Vec<Decl> {
-        let mut out = Vec::new();
-        for id in self.visible_modules(from) {
-            if let Some(module) = self.modules.get(&id) {
-                out.extend(module.bodies.iter().cloned());
-            }
-        }
-        out
-    }
-
     /// The DECLARATION a value name denotes, read from the module that OWNS it.
     ///
     /// The ONE name→body lookup. A value name is resolved through
@@ -5423,7 +5406,7 @@ impl TypeEnv {
     /// Two things this replaces, both of which answered only by accident:
     ///
     ///  * lowering's flat `HashMap<String, Decl>`, filled from
-    ///    [`Self::visible_bodies`] in MODULE-ID order and read with
+    ///    the module bodies in IMPORT-GRAPH order and read with
     ///    last-write-wins, so a shadow was decided by an id rather than by the
     ///    import chain;
     ///  * the separate `constrained_sig` / `foreign_sig` walks, each of which
@@ -5502,7 +5485,7 @@ impl TypeEnv {
     ///
     /// The recursive getter over [`ModuleInfo::value_tys`]: this module first,
     /// then its imports depth-first — the same order every other name query uses
-    /// ([`Self::resolve`], [`Self::visible_bodies`], [`Self::data_of`]), so a
+    /// ([`Self::resolve`], [`Self::data_of`]), so a
     /// module-level definition's body is reachable exactly like a user
     /// definition's. A Prelude body is not special: it lives in a module, and a
     /// module's resolved types are readable.
@@ -6340,11 +6323,21 @@ impl TypeEnv {
         let mut seen: HashSet<ModuleId> = HashSet::new();
         let mut order: Vec<ModuleId> = Vec::new();
         self.collect_visible(from, &mut seen, &mut order);
-        order.sort_unstable();
         order
     }
 
-    /// Depth-first collection of the visible modules, `seen` guarding a cycle.
+    /// Depth-first collection of the visible modules in POST-ORDER: a module's
+    /// imports come before the module itself, `seen` guarding a cycle.
+    ///
+    /// POST-order, not pre-order, and no sort by `ModuleId`. The order is a fact
+    /// about the IMPORT GRAPH — a dependency precedes its dependent — and the
+    /// reader is therefore the LAST entry. Several consumers fold with
+    /// last-wins to give the reader's OWN declaration precedence
+    /// (a fold with last-wins gives its own definition precedence), and that
+    /// used to hold only by the
+    /// accident that a module is created after the modules it imports, so
+    /// `sort_unstable` happened to put it last. Sorting by id is a statement
+    /// about creation order, which is exactly what the semantics do not mean.
     fn collect_visible(
         &self,
         m: ModuleId,
@@ -6354,10 +6347,10 @@ impl TypeEnv {
         if !seen.insert(m) {
             return;
         }
-        order.push(m);
         for dep in self.imports_of(m).iter().copied() {
             self.collect_visible(dep, seen, order);
         }
+        order.push(m);
     }
 
     /// Every declared DATA TYPE shape `(name, info)` that `from` can see.
