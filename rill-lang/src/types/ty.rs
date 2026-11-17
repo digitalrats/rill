@@ -1620,6 +1620,30 @@ impl<'a> Module<'a> {
         self.env.data_of(name, self.id)
     }
 
+    /// The type-constructor arity `name` has here.
+    ///
+    /// SCOPED, which is the whole point: the answer belongs to ONE declaration,
+    /// so a program's `data Maybe = MyM Double` answers 0 here even though the
+    /// prelude's `Maybe` (arity 1) is also reachable.
+    pub fn type_ctor_arity(&self, name: &str) -> Option<usize> {
+        self.env.type_ctor_arity_in(name, self.id)
+    }
+
+    /// How many visible modules declare `name`.
+    pub fn binding_count(&self, name: &str) -> usize {
+        self.env.binding_count_in(name, self.id)
+    }
+
+    /// Whether more than one visible module declares the TYPE `name`.
+    pub fn type_is_ambiguous(&self, name: &str) -> bool {
+        self.env.type_is_ambiguous_in(name, self.id)
+    }
+
+    /// Every binding of `name` this module can see, in import-graph order.
+    pub fn declarations_of(&self, name: &str) -> Vec<&'a NameBinding> {
+        self.env.declarations_of_graph(name, self.id)
+    }
+
     /// The class `name` denotes here.
     pub fn class_of(&self, name: &str) -> Option<&'a TypeclassInfo> {
         self.env.class_of(name, self.id)
@@ -5871,6 +5895,44 @@ impl TypeEnv {
             .filter_map(move |id| self.symbols.get(&id)?.declared.get(name))
     }
 
+    /// Every binding of `name` that `from` can SEE, in IMPORT-GRAPH order.
+    ///
+    /// A module's OWN declaration comes first and STOPS the descent (Haskell
+    /// 2010 §5.5.2 shadowing — the same rule [`Self::collect_routes`] applies);
+    /// its imports follow in dependency order, depth-first.
+    ///
+    /// NOT a flat set sorted by `ModuleId`. That id is the ORDER OF CREATION, so
+    /// sorting by it answers whichever module happened to be built first, never
+    /// the one the reader names — measured: with `User` importing `Dep` and both
+    /// declaring `X`, the flat scan answered `Dep` while `resolve` (which walks
+    /// the graph) answered `User`'s own binding.
+    pub fn declarations_of_graph<'a>(&'a self, name: &str, from: ModuleId) -> Vec<&'a NameBinding> {
+        let mut out: Vec<&'a NameBinding> = Vec::new();
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        self.collect_declarations(name, from, &mut seen, &mut out);
+        out
+    }
+
+    /// Depth-first collection of `name`'s bindings in `m`'s scope.
+    fn collect_declarations<'a>(
+        &'a self,
+        name: &str,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        out: &mut Vec<&'a NameBinding>,
+    ) {
+        if !seen.insert(m) {
+            return;
+        }
+        if let Some(b) = self.declared_in(m, name) {
+            out.push(b);
+            return;
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            self.collect_declarations(name, dep, seen, out);
+        }
+    }
+
     /// Whether more than one module declares the TYPE `name`.
     ///
     /// GHC reports the collision at every USE (`Ambiguous occurrence`), never at
@@ -5898,6 +5960,16 @@ impl TypeEnv {
     /// An ambiguous name is deliberately not resolved: picking one of two
     /// modules' declarations would be a guess, and GHC's answer is an error at
     /// the use.
+    /// The kind a type name resolves to IN `from`'s scope, or `None` when it is
+    /// unknown. The FIRST graph-ordered type binding is the answer: a module's
+    /// own declaration shadows its imports (§5.5.2).
+    pub fn resolve_type_in<'a>(&'a self, name: &'a str, from: ModuleId) -> Option<&'a NameKind> {
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .find(|b| b.space == NameSpace::Type)
+            .map(|b| &b.kind)
+    }
+
     pub fn resolve_type<'a>(&'a self, name: &'a str) -> Option<&'a NameKind> {
         let mut type_entries = self
             .declarations_of(name)
@@ -5907,6 +5979,29 @@ impl TypeEnv {
             return None;
         }
         Some(&first.kind)
+    }
+
+    /// The declared shape `name` denotes in `from`'s scope.
+    ///
+    /// `data_of` resolves through [`Self::resolve`], which already implements
+    /// §5.5.2 shadowing; this exists so the SHAPE and the ARITY cannot come from
+    /// different declarations of one name.
+    fn data_of_scoped(&self, name: &str, from: ModuleId) -> Option<&DataInfo> {
+        self.data_of(name, from)
+    }
+
+    /// How many VISIBLE modules declare `name`.
+    pub fn binding_count_in(&self, name: &str, from: ModuleId) -> usize {
+        self.declarations_of_graph(name, from).len()
+    }
+
+    /// Whether more than one visible module declares the TYPE `name`.
+    pub fn type_is_ambiguous_in(&self, name: &str, from: ModuleId) -> bool {
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .filter(|b| b.space == NameSpace::Type)
+            .count()
+            > 1
     }
 
     /// The target of the synonym `name` declares, if `name` is one.
@@ -6636,22 +6731,47 @@ impl TypeEnv {
     /// The type-argument arity of a declared type constructor (builtin
     /// container, builtin data shape, `data`, or abstract type). `None` when
     /// `name` is not a constructor.
-    pub fn type_ctor_arity(&self, name: &str) -> Option<usize> {
+    /// The type-constructor arity `name` has IN `from`'s scope.
+    ///
+    /// Scoped, because the answer belongs to ONE declaration: with
+    /// `data Maybe = MyM Double` in a program, the reader's `Maybe` is arity 0
+    /// while the PRELUDE's — which the flat registry-wide scan found first, by
+    /// order of creation — is arity 1. Answering 1 typed `Just 1.0` against a
+    /// one-parameter type the program never declared.
+    pub fn type_ctor_arity_in(&self, name: &str, from: ModuleId) -> Option<usize> {
         // DECLARED types answer from their OWN declaration, not from a second
-        // table: every `NameKind` variant carries its arity. `data_arities` used
-        // to shadow this, and it was a pure copy of what the text already says
-        // (measured: all 11 entries were declared by `PRELUDE`/`PRIMITIVES` and
-        // every one agreed with its `NameKind`).
-        if let Some(arity) = self.declarations_of(name).find_map(|b| b.kind.arity()) {
+        // table: every `NameKind` variant carries its arity.
+        if let Some(arity) = self
+            .declarations_of_graph(name, from)
+            .into_iter()
+            .find_map(|b| b.kind.arity())
+        {
             return Some(arity);
         }
         // A newtype's arity is its parameter list, and a monomorphic one takes
         // none — the same 0 default a `data` declaration gets.
-        if let Some(info) = self.newtype_info(name) {
+        if let Some(info) = self.newtype_of(name, from) {
             return Some(info.arity());
         }
         // A monomorphic declaration (`data Point`, `data World`) has arity 0.
-        // Decided from the NAME's own binding, never a second lookup table.
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .any(|b| {
+                matches!(
+                    b.kind,
+                    NameKind::Record { .. } | NameKind::Sum { .. } | NameKind::Abstract { .. }
+                )
+            })
+            .then_some(0)
+    }
+
+    pub fn type_ctor_arity(&self, name: &str) -> Option<usize> {
+        if let Some(arity) = self.declarations_of(name).find_map(|b| b.kind.arity()) {
+            return Some(arity);
+        }
+        if let Some(info) = self.newtype_info(name) {
+            return Some(info.arity());
+        }
         self.declarations_of(name)
             .any(|b| {
                 matches!(

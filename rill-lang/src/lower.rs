@@ -2333,7 +2333,7 @@ impl<'a> Lowerer<'a> {
                     // builtin record (`Pair a b` in `ctor_kinds`) and a declared
                     // one alike, so the record's type args are fresh vars either
                     // way.
-                    let arity = self.env.type_ctor_arity(&rec_candidates[0]).unwrap_or(0);
+                    let arity = self.m().type_ctor_arity(&rec_candidates[0]).unwrap_or(0);
                     let args = (0..arity)
                         .map(|_| {
                             let v = self.next_tyvar;
@@ -2603,7 +2603,7 @@ impl<'a> Lowerer<'a> {
                     None
                 };
                 let scrutinee_expected: Option<ValueTy> = pre_newtype.or(match &pre_sum {
-                    Some(n) if self.env.type_ctor_arity(n).is_some() => {
+                    Some(n) if self.m().type_ctor_arity(n).is_some() => {
                         let v = self.next_tyvar;
                         self.next_tyvar += 1;
                         Some(ValueTy::Con(self.env.intern(n), vec![ValueTy::Var(v)]))
@@ -2726,7 +2726,7 @@ impl<'a> Lowerer<'a> {
                 // type carries none.
                 let is_builtin_sum = sum_name
                     .as_ref()
-                    .map(|n| self.env.type_ctor_arity(n).is_some())
+                    .map(|n| self.m().type_ctor_arity(n).is_some())
                     .unwrap_or(false);
                 let scrutinee_args: Vec<ValueTy> = match &scrutinee_vty {
                     ValueTy::Con(_, args) if !args.is_empty() => args.clone(),
@@ -10053,7 +10053,7 @@ impl<'a> Lowerer<'a> {
             && !self.env.field_is_ambiguous(name, self.module)
         {
             if let Some((rec_name, _idx, _fty)) = self.env.record_of_field(name, self.module) {
-                let arity = self.env.type_ctor_arity(&rec_name).unwrap_or(0);
+                let arity = self.m().type_ctor_arity(&rec_name).unwrap_or(0);
                 let arg: ValueTy = if arity == 0 {
                     if self.env.is_newtype(&rec_name) {
                         ValueTy::Con(self.env.intern(&rec_name), vec![])
@@ -11577,7 +11577,7 @@ impl<'a> Lowerer<'a> {
             return Some(sum_name);
         }
         // A type constructor name used directly (`List`, `Box`, `Maybe`).
-        if self.env.type_ctor_arity(ctor).is_some() {
+        if self.m().type_ctor_arity(ctor).is_some() {
             return Some(ctor.to_string());
         }
         None
@@ -11747,7 +11747,7 @@ impl<'a> Lowerer<'a> {
                 let Some((sum_name, _, payload)) = self.sum_ctor(name) else {
                     return vec![];
                 };
-                if self.env.type_ctor_arity(&sum_name).is_none() {
+                if self.m().type_ctor_arity(&sum_name).is_none() {
                     // User sum — its payloads are already concrete.
                     return vec![];
                 }
@@ -12088,7 +12088,7 @@ impl<'a> Lowerer<'a> {
                         msg: format!("unknown constructor `{name}`"),
                         span,
                     })?;
-                let is_builtin = self.env.type_ctor_arity(&ctor_sum).is_some();
+                let is_builtin = self.m().type_ctor_arity(&ctor_sum).is_some();
                 // The concrete type args of the scrutinee at this level: a
                 // concrete `App`/`Data` type carries them; a bare construction
                 // (`Data(name, [])`) or an unbound wire falls back to the

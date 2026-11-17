@@ -7215,7 +7215,7 @@ fn bind_pattern(
                 }
                 _ => fallback_sum.to_string(),
             };
-            let is_builtin = ctx.env.type_ctor_arity(&sum_name).is_some();
+            let is_builtin = ctx.m().type_ctor_arity(&sum_name).is_some();
             let scrutinee_args: Vec<ValueTy> = match &resolved {
                 ValueTy::Con(_, a) => a.clone(),
                 _ => vec![],
@@ -7764,7 +7764,7 @@ fn infer_expr_expected(
                 // placeholders share the id space with live inference vars, so
                 // leaking them corrupts the substitution (`p.second` typed as
                 // raw `Var(2)`).
-                let arity = ctx.env.type_ctor_arity(rec_name).unwrap_or(0);
+                let arity = ctx.m().type_ctor_arity(rec_name).unwrap_or(0);
                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect::<Vec<_>>();
                 Some(ValueTy::Con(ctx.env.intern(rec_name), args))
             } else {
@@ -8019,7 +8019,7 @@ fn infer_expr_expected(
             };
             let pre_expected: Option<ValueTy> = pre_newtype.or_else(|| {
                 pre_sum.as_ref().and_then(|n| {
-                    ctx.env.type_ctor_arity(n).map(|arity| {
+                    ctx.m().type_ctor_arity(n).map(|arity| {
                         let mut args: Vec<ValueTy> = Vec::new();
                         while args.len() < arity {
                             args.push(ctx.fresh_vty());
@@ -8200,7 +8200,7 @@ fn infer_expr_expected(
                 // Builtin sums keep their concrete type args (fresh when the
                 // scrutinee carries none); user sums pin to the monomorphic
                 // `Data`.
-                let pin_ty = match ctx.env.type_ctor_arity(&sum_name) {
+                let pin_ty = match ctx.m().type_ctor_arity(&sum_name) {
                     Some(arity) => {
                         let mut args: Vec<ValueTy> = match &scrutinee_vty {
                             ValueTy::Con(_, a) => a.clone(),
@@ -9132,7 +9132,7 @@ fn field_selector_scheme(ctx: &mut Ctx, name: &str) -> Option<ArrowTy> {
         return None;
     }
     let (record, _idx, field_ty) = ctx.env.record_of_field(name, ctx.module)?;
-    let arity = ctx.env.type_ctor_arity(&record).unwrap_or(0);
+    let arity = ctx.m().type_ctor_arity(&record).unwrap_or(0);
     // The record's type arguments: fresh variables, ONE per parameter, so the
     // result type and the argument type share them.
     let args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
@@ -10771,7 +10771,7 @@ fn infer_apply_impl_inner(
                     // space, so resolving `Var(k+1)` yields the concrete type
                     // (m → Maybe, a → Double, b → Double).
                     let ty_for_arity = data_name.as_deref().unwrap_or(name);
-                    match ctx.env.type_ctor_arity(ty_for_arity) {
+                    match ctx.m().type_ctor_arity(ty_for_arity) {
                         Some(arity) if arity > 0 => {
                             let arg_tys: Vec<ValueTy> = (0..arity)
                                 .map(|k| {
