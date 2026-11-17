@@ -1453,23 +1453,50 @@ fn applied_result(ctx: &mut Ctx, vty: &ValueTy, n: usize) -> Option<ValueTy> {
     Some(cur)
 }
 
-/// Names of sum types that declare a constructor with the given name.
-fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<String> {
+/// The sum TYPES that declare a constructor with the given name, each paired
+/// with the MODULE that declares it.
+///
+/// The module is not decoration. A constructor's scheme is built from its OWN
+/// sum's payload, so the lookup must name the DECLARING module: `data Maybe =
+/// MyM Double` in a user module shadows nothing textually, but it puts a second
+/// `Maybe` in the registry, and reading the prelude's payload for the user's
+/// type (or the reverse) yields a scheme whose parameter count belongs to
+/// neither. Measured: `data Maybe = MyM Double; p = Just 1.0` reported
+/// "`constructor `Just`` is applied to more arguments than its type takes",
+/// because the scheme was built from the USER's zero-payload `Maybe` while the
+/// constructor came from the prelude's.
+fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<(String, crate::types::ty::ModuleId)> {
     ctx.env
-        .data_entries_from(ctx.module)
+        .data_entries_from_module(ctx.module)
         .into_iter()
-        .filter_map(|(tname, info)| match info {
-            info if info.constructor(ctor).is_some() => Some(tname),
+        .filter_map(|(tname, info, module)| match info {
+            info if info.constructor(ctor).is_some() => Some((tname, module)),
             _ => None,
         })
         .collect()
 }
 
-/// The payload value types of `ctor` within the sum type `sum_name`.
+/// The payload value types of `ctor` within the sum type `sum_name`, looked up
+/// by the SAME rule as every other type question: through the modules `from`
+/// can see, recursively, and asking each declaration in turn.
+///
+/// `data_of(sum_name)` is the wrong question here. It answers with the
+/// declaration the READER's scope selects, which for a shadowed name is a
+/// DIFFERENT declaration than the one that owns the constructor: measured, with
+/// `data Tuple2 = MyPair Double` in the program, the desugared `do` binds a pair
+/// and asks for `(,)` — a constructor of the PRELUDE's `Tuple2` — while
+/// `data_of("Tuple2")` answered the user's `MyPair`. A constructor and its sum
+/// are one entity, so the lookup must find the declaration that HAS the
+/// constructor, not the one whose name happens to match.
 fn sum_ctor_payload(ctx: &Ctx, sum_name: &str, ctor: &str) -> Option<Vec<ValueTy>> {
-    ctx.data_of(sum_name)?
-        .fields_of(ctor)
-        .map(|fields| fields.iter().map(|f| f.ty.clone()).collect())
+    ctx.env
+        .data_entries_from_module(ctx.module)
+        .into_iter()
+        .filter(|(name, _, _)| name == sum_name)
+        .find_map(|(_, info, _)| {
+            info.fields_of(ctor)
+                .map(|fields| fields.iter().map(|f| f.ty.clone()).collect())
+        })
 }
 
 /// [`sum_ctor_payload`] for a constructor declared in `module`.
@@ -7345,8 +7372,37 @@ fn check_exhaustive_sum(
     arms: &[MatchArm],
     span: Span,
 ) -> Result<(), CompileError> {
-    let ctors: Vec<String> = match ctx.data_of(sum_name) {
+    // The constructors of the declaration that OWNS them, found through the
+    // visible modules (recursively) — never through `data_of`, which answers the
+    // declaration the reader's scope selects. With `data Tuple2 = MyPair Double`
+    // in the program the two differ, and the check then demanded `MyPair` for a
+    // `case` that binds a PAIR (`do`'s desugaring), reporting a match over the
+    // prelude's `(,)` as non-exhaustive.
+    // The declaration that OWNS the constructors this match mentions: a
+    // constructor and its sum are ONE entity, so the arms say which `Tuple2`
+    // they belong to when the name is shadowed.
+    let mentioned: Vec<&str> = arms
+        .iter()
+        .filter_map(|a| match a.pattern.strip_bang() {
+            Pattern::Ctor(n, _) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    let ctors: Vec<String> = match ctx
+        .env
+        .data_entries_from_module(ctx.module)
+        .into_iter()
+        .filter(|(n, _, _)| n == sum_name)
+        .find(|(_, info, _)| {
+            info.constructors()
+                .iter()
+                .any(|c| mentioned.contains(&c.name.as_str()))
+        })
+        .map(|(_, info, _)| info)
+    {
         Some(info) => info.constructors().iter().map(|c| c.name.clone()).collect(),
+        // No arm names a constructor of this sum (an all-wildcard match): there
+        // is nothing to check against a particular declaration.
         _ => return Ok(()),
     };
     let mut covered: HashSet<&str> = HashSet::new();
@@ -7927,7 +7983,13 @@ fn infer_expr_expected(
                         if ctx.env.newtype_of_ctor(name).is_some() {
                             continue;
                         }
-                        let per_ctor = sum_types_with_ctor(ctx, name);
+                        // The CANDIDATE SET is names only: this walk asks which
+                        // sums could the arm belong to, so the declaring module
+                        // is not part of the question here.
+                        let per_ctor: Vec<String> = sum_types_with_ctor(ctx, name)
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect();
                         if per_ctor.is_empty() {
                             ok = false;
                             break;
@@ -8091,7 +8153,13 @@ fn infer_expr_expected(
                         let mut candidates: Option<Vec<String>> = None;
                         for a in arms {
                             if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
-                                let per_ctor = sum_types_with_ctor(ctx, name);
+                                // The CANDIDATE SET is names only: this walk asks which
+                                // sums could the arm belong to, so the declaring module
+                                // is not part of the question here.
+                                let per_ctor: Vec<String> = sum_types_with_ctor(ctx, name)
+                                    .into_iter()
+                                    .map(|(n, _)| n)
+                                    .collect();
                                 if per_ctor.is_empty() {
                                     return Err(CompileError::Type {
                                         msg: format!("unknown constructor `{name}`"),
@@ -8747,6 +8815,12 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
         // payload, resolved from the module that DECLARED them: `Just` lives in
         // `Compiler`, and looking it up from the reader's chain made its type
         // unbuildable (`Maybe a` "is not a function").
+        if std::env::var("ZP2").is_ok() && name == "Just" {
+            println!(
+                "ZP2 owner_of(name=Just, from={}) -> ({owner}, {owner_module})",
+                ctx.module
+            );
+        }
         let (params, ret) = sum_ctor_scheme_from(ctx, &owner, name, owner_module);
         let what = format!("constructor `{name}`");
         return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
@@ -8840,7 +8914,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
         // its sum, so an UNAPPLIED reference is the whole arrow (or, for a
         // nullary constructor, the plain sum value) — exactly what the shared
         // rule returns for zero arguments.
-        let sum_name = if ctor_sums.len() == 1 {
+        let (sum_name, owner_module) = if ctor_sums.len() == 1 {
             ctor_sums[0].clone()
         } else {
             // If the ctor name is shared, the ambiguity is reported rather than
@@ -8850,7 +8924,11 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                 span,
             });
         };
-        let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, ctx.module);
+        // The scheme is built in the module that DECLARES the sum. Passing the
+        // READER's module made the payload lookup ask a different declaration of
+        // the same name (measured: the user's `data Maybe = MyM Double` answered
+        // for the prelude's `Just`, giving a zero-payload scheme).
+        let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, owner_module);
         let what = format!("constructor `{name}`");
         return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
     }
@@ -10791,7 +10869,7 @@ fn infer_apply_impl_inner(
     }
     let ctor_sums = sum_types_with_ctor(ctx, name);
     if !ctor_sums.is_empty() {
-        let sum_name = if ctor_sums.len() == 1 {
+        let (sum_name, owner_module) = if ctor_sums.len() == 1 {
             ctor_sums[0].clone()
         } else {
             return Err(CompileError::Type {
@@ -10808,7 +10886,7 @@ fn infer_apply_impl_inner(
         // parameters, so the argument binds the sum's parameter (`Just 5.0` is
         // `Maybe Double`, `Left 5.0` is `Either Double ?` — the match pin pads
         // the scrutinee to `arity`, so the arities must agree).
-        let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, ctx.module);
+        let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, owner_module);
         let what = format!("constructor `{name}`");
         return apply_args_curried(ctx, &params, &ret, args, span, &what, ArgUnify::Exact);
     }

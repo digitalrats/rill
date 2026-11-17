@@ -6137,6 +6137,36 @@ impl TypeEnv {
     /// type with a shape of its own. Scans ("which type has field `x`") ask
     /// this; a lookup by name asks [`Self::data_of`], which follows a
     /// constructor to its owner.
+    /// Every declared `data` type `from` can see, each with the module that
+    /// DECLARES it.
+    ///
+    /// The module is part of the entry, not context the caller may drop: two
+    /// modules can declare the SAME name (`data Maybe = MyM Double` beside the
+    /// prelude's), and a name alone cannot say which one a caller means. Every
+    /// question about a type — its arity, its constructors, its payload — is a
+    /// question about ONE declaration, so a flat `(name, DataInfo)` list makes
+    /// the two indistinguishable and invites the reader to pick by position.
+    pub fn data_entries_from_module(&self, from: ModuleId) -> Vec<(String, DataInfo, ModuleId)> {
+        let mut out = Vec::new();
+        for id in self.visible_modules(from) {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            let mut names: Vec<&String> = syms.declared.keys().collect();
+            names.sort();
+            for n in names {
+                let data = match &syms.declared[n].kind {
+                    NameKind::Record { data, .. }
+                    | NameKind::Sum { data, .. }
+                    | NameKind::Abstract { data, .. } => data,
+                    _ => continue,
+                };
+                out.push((n.clone(), data.clone(), id));
+            }
+        }
+        out
+    }
+
     pub fn data_entries_from(&self, from: ModuleId) -> Vec<(String, DataInfo)> {
         let mut out = Vec::new();
         for id in self.visible_modules(from) {

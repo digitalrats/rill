@@ -93,3 +93,31 @@ fn a_method_binding_survives_a_second_do_statement() {
         "GHC accepts this program and prints `02`; got: {e:?}"
     );
 }
+
+#[test]
+fn a_user_type_shadows_only_its_own_name_not_the_builtin_constructors() {
+    // A user `data Maybe` / `data Tuple2` puts a SECOND declaration of that name
+    // in the registry. `resolve` handles it correctly (Haskell 2010 §5.5.2: the
+    // prelude's entity is still reachable, GHC reports `Ambiguous occurrence`
+    // only when the NAME is used bare), so a constructor of the prelude's type
+    // must keep working.
+    //
+    // This pins the defect that made it fail: the constructor's scheme was built
+    // from the declaration the READER's scope selected instead of the one that
+    // OWNS the constructor. Measured before the fix: `data Maybe = MyM Double;
+    // p = Just 1.0` reported "`constructor `Just`` is applied to more arguments
+    // than its type takes", and `data Tuple2 = MyPair Double` broke `do`'s
+    // desugared pair with "unknown constructor `(,)` for `Tuple2`".
+    for src in [
+        "data Maybe = MyM Double;\np = Just 1.0;\nmain = 1.0;",
+        "data Maybe = MyM Double;\np = MyM 1.0;\nmain = 1.0;",
+        "data Tuple2 = MyPair Double;\nmain = do { write (Just \"x\") stdout; return () };",
+        "data Tuple3 = MyT Double;\nmain = do { write (Just \"x\") stdout; return () };",
+        "data Tuple2 = MyPair Double;\np = (1, 2);\nmain = 1.0;",
+    ] {
+        assert!(
+            rill_lang::compile_eval::<f32, 256>(src, "main", rill_lang::mode::Mode::Strict).is_ok(),
+            "a user type must not break the builtin constructors: {src}"
+        );
+    }
+}
