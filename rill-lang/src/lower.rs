@@ -14830,12 +14830,16 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             )),
             1 + Lowerer::ELEM_EST
         );
+        // `String` is `[Char]` (§6.1.2), so a `String` KEY is itself a list
+        // container: its estimated subtree is `1 + ELEM_EST`. The Map estimate
+        // therefore counts `(String, Double)` as `(1 + ELEM_EST) + 1` per entry.
+        let string_size = lw.subtree_size(&ValueTy::string_ty(&env));
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern("Map"),
                 vec![ValueTy::string_ty(&env), ValueTy::double_ty(&env)]
             )),
-            1 + Lowerer::ELEM_EST * 2
+            1 + Lowerer::ELEM_EST * (string_size + 1)
         );
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(

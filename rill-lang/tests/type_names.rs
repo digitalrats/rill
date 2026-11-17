@@ -729,8 +729,15 @@ fn the_registry_is_the_single_source() {
         e.instance_of("Eq", n, from).is_some()
     };
     // `()` is the type's name, so its instance is keyed by that spelling —
-    // §6.1.5 derives six classes for it.
-    for keep in ["Int", "Bool", "String", "FixedBuffer", "()"] {
+    // §6.1.5 derives six classes for it. `String` is `[Char]`, so its derived
+    // `Eq` is the LIST instance (keyed by the constructor, §4.3.2).
+    for keep in [
+        "Int",
+        "Bool",
+        rill_lang::types::ty::LIST_TY,
+        "FixedBuffer",
+        "()",
+    ] {
         assert!(has(&env, keep), "`{keep}` must keep its derived instance");
         assert!(
             has(&baseline, keep),

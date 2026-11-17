@@ -9444,7 +9444,10 @@ mod eq_ord_tests {
         assert!(ord("Double"));
         assert!(ord("Int"));
         assert!(ord("Bool"));
-        assert!(ord("String"));
+        // `String` is `[Char]`: its `Ord` is the LIST instance, keyed by the
+        // constructor like every other instance (§4.3.2 forbids naming the
+        // element in a head).
+        assert!(ord(crate::types::ty::LIST_TY));
         // `Point` is `EqOrdTest`'s declaration, so its instance is read from
         // there — that is what ownership means.
         assert!(env.instance_of("Ord", "Point", test_mod).is_some());

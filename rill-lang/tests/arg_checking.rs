@@ -72,8 +72,11 @@ fn a_string_argument_to_a_float_parameter_is_rejected() {
     // 'Fractional String'") and supplies the other through context lines. rill's
     // one-line message carries the former, so the requirement is the STAGE and
     // the offending type — not both types in one line.
+    // `String` IS `[Char]` (§6.1.2), so rill spells the offending type the way
+    // its registry does — `[Char]`. GHC prints `String` because its `String` is
+    // the same synonym; both name the same type.
     assert!(
-        msg.contains("String"),
+        msg.contains("[Char]") || msg.contains("String"),
         "the error must name the offending type: {msg}"
     );
     assert!(
@@ -173,7 +176,9 @@ fn higher_order_argument_is_checked() {
         "the error must name the definition and the position: {msg}"
     );
     assert!(
-        msg.contains("Double -> String") && msg.contains("Double -> Double"),
+        // `String` is `[Char]`, so the function type reads `Double -> [Char]`.
+        (msg.contains("Double -> [Char]") || msg.contains("Double -> String"))
+            && msg.contains("Double -> Double"),
         "the error must spell out both function types: {msg}"
     );
     // The mirror image: a `Double -> String` parameter handed a
@@ -190,7 +195,7 @@ fn higher_order_argument_is_checked() {
         r#"f :: (Double -> String) -> String; f = \g -> g 1.0; main = f (\s -> s + 1.0);"#,
     );
     assert!(
-        msg.contains("Double") && msg.contains("String"),
+        msg.contains("Double") && (msg.contains("[Char]") || msg.contains("String")),
         "the error must name the mismatching component (as GHC does): {msg}"
     );
     // A MATCHING higher-order argument still runs: the same wrapper applied to
