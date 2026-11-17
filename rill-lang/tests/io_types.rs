@@ -28,7 +28,10 @@ fn write_output_types_as_io_void() {
     // `write : Maybe a -> OutputStream a -> IO ()` — the result is `IO Void`.
     let t = arrowty(r#"main = write (Just "x") stdout"#);
     let (env, t) = typed(r#"main = write (Just "x") stdout"#);
-    assert_eq!(t.vty, ValueTy::Con(env.intern("IO"), vec![ValueTy::Unit]));
+    assert_eq!(
+        t.vty,
+        ValueTy::Con(env.intern("IO"), vec![ValueTy::unit_ty(&env)])
+    );
 }
 
 #[test]
@@ -78,5 +81,8 @@ fn do_notation_over_io_uses_monad_instance() {
     // final action's type.
     let t = arrowty(r#"main = do { xs <- fromList [1.0]; write (Just "x") stdout; return () }"#);
     let (env, t) = typed("main = do { write (Just \"x\") stdout; return () }");
-    assert_eq!(t.vty, ValueTy::Con(env.intern("IO"), vec![ValueTy::Unit]));
+    assert_eq!(
+        t.vty,
+        ValueTy::Con(env.intern("IO"), vec![ValueTy::unit_ty(&env)])
+    );
 }

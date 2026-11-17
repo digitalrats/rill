@@ -189,7 +189,9 @@ fn kind_of_is_a_projection_of_the_registry_arity() {
     // Scalar and newtype/alias leaves are `*`.
     assert_eq!(env.kind_of("Int"), Some(Kind::TYPE));
     assert_eq!(env.kind_of("Double"), Some(Kind::TYPE));
-    assert_eq!(env.kind_of("()"), Some(Kind::TYPE));
+    // `()` is BUILT-IN SYNTAX for the unit type, not a registry name: GHC
+    // rejects `data Unit2 = ()` with `Illegal binding of an existing name`.
+    assert_eq!(env.kind_of("Unit"), Some(Kind::TYPE));
     // Builtin containers, derived from `ctor_kinds`.
     assert_eq!(
         env.kind_of(rill_lang::types::ty::LIST_TY),

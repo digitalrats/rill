@@ -275,8 +275,14 @@ fn the_unit_type_is_the_parentheses() {
     assert!(out.contains("Void"), "got {out}");
 
     let env = TypeEnv::with_builtins();
-    assert!(env.is_type_name("()"));
-    assert_eq!(env.vty_of_name("()"), Some(ValueTy::Unit));
+    // The REGISTRY name is `Unit`; `()` is the source spelling that the parser
+    // turns into it (GHC: `data Unit2 = ()` is `Illegal binding of an existing
+    // name: ()`, so `()` is built-in syntax, not a bindable tycon name).
+    assert!(env.is_type_name("Unit"));
+    assert_eq!(
+        env.vty_of_name("Unit"),
+        Some(ValueTy::Con(env.intern("Unit"), Vec::new()))
+    );
     // ... and `Void` is NOT a source-level name: it was the old rill spelling
     // and Haskell 2010 has no such type name.
     assert_eq!(env.type_entry("Void"), None);
@@ -675,7 +681,9 @@ fn the_registry_is_the_single_source() {
             .expect("the registry has a top prelude module");
         e.instance_of("Eq", n, from).is_some()
     };
-    for keep in ["Int", "Bool", "String", "FixedBuffer", "()"] {
+    // `Unit` rather than `()`: `()` is syntax for the type, and instances are
+    // keyed by the registry name every other instance uses.
+    for keep in ["Int", "Bool", "String", "FixedBuffer", "Unit"] {
         assert!(has(&env, keep), "`{keep}` must keep its derived instance");
         assert!(
             has(&baseline, keep),
@@ -792,8 +800,12 @@ fn the_registry_is_the_single_source() {
         )),
         format!("{spelled} -> {spelled}")
     );
-    // The unit type's spelling is the registry's `()` (it has no other name).
-    assert_eq!(env.type_spelling(&ValueTy::Unit), "()");
+    // The unit type is spelled `()` and nothing else: `Unit` is the
+    // GHC-internal name and is NOT in scope for user code (measured).
+    assert_eq!(
+        env.type_spelling(&ValueTy::Con(env.intern("Unit"), Vec::new())),
+        "()"
+    );
 }
 
 #[test]

@@ -79,9 +79,12 @@ pub enum BoundTy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leaf {
     /// `String`.
+    ///
+    /// `()` used to be here too, spelled as a leaf. It is `data Unit = ()` — a
+    /// DECLARED type with a constructor — so it crosses a boundary as
+    /// `Named { name: "Unit", args: [] }` like every other constructor
+    /// application, and `Leaf` keeps only what has no name in any table.
     String,
-    /// `()`.
-    Unit,
 }
 
 impl BoundTy {
@@ -92,7 +95,6 @@ impl BoundTy {
     pub fn render(&self) -> String {
         match self {
             BoundTy::Leaf(Leaf::String) => "String".into(),
-            BoundTy::Leaf(Leaf::Unit) => "()".into(),
             BoundTy::Named { name, args } => {
                 if args.is_empty() {
                     name.clone()
@@ -125,7 +127,6 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
         // variants `ValueTy` still has — a leaf here would be a second boundary
         // spelling of a type that now has one.
         ValueTy::String => BoundTy::Leaf(Leaf::String),
-        ValueTy::Unit => BoundTy::Leaf(Leaf::Unit),
         ValueTy::Con(sym, args) => BoundTy::Named {
             name: names.name_of(*sym),
             args: args.iter().map(|a| export_ty(a, names)).collect(),
@@ -155,7 +156,6 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
 pub fn import_ty(ty: &BoundTy, names: &Interner) -> ValueTy {
     match ty {
         BoundTy::Leaf(Leaf::String) => ValueTy::String,
-        BoundTy::Leaf(Leaf::Unit) => ValueTy::Unit,
         BoundTy::Named { name, args } => ValueTy::Con(
             names.intern(name),
             args.iter().map(|a| import_ty(a, names)).collect(),

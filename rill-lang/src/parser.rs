@@ -804,6 +804,13 @@ impl<'a> Parser<'a> {
             }
             Tok::LParen => {
                 self.bump();
+                // `()` — the UNIT constructor (Haskell 2010 §3.9: the empty tuple
+                // IS the constructor of `data Unit = ()`). A pattern, so
+                // `case () of { () -> … }` matches as `Just x` does.
+                if self.peek().tok == Tok::RParen {
+                    self.bump();
+                    return Ok(Pattern::Ctor("()".to_string(), Vec::new()));
+                }
                 let p = self.parse_pattern()?;
                 // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3). It is a
                 // constructor pattern on the pair type, which rill spells
@@ -1599,7 +1606,17 @@ impl<'a> Parser<'a> {
         // 9.10.3). One loop collects them all into the declaration's `ctors`.
         let mut ctors: Vec<crate::ast::Constructor> = Vec::new();
         loop {
-            let (cname, _) = self.expect_ident()?;
+            // `()` is a CONSTRUCTOR name, not a pun: Haskell 2010 §3.9 makes the
+            // empty tuple the constructor of `data Unit = ()`, and it is that
+            // type's only spelling. Every other constructor is an identifier.
+            let cname = if self.peek().tok == Tok::LParen
+                && self.toks.get(self.pos + 1).map(|t| &t.tok) == Some(&Tok::RParen)
+            {
+                self.pos += 2;
+                "()".to_string()
+            } else {
+                self.expect_ident()?.0
+            };
             if self.peek().tok == Tok::LBrace {
                 let fields = self.parse_record_fields()?;
                 ctors.push(crate::ast::Constructor {
@@ -1738,7 +1755,12 @@ impl<'a> Parser<'a> {
         // internally, so the source-level spelling maps straight onto it.
         if self.peek().tok == Tok::RParen {
             self.bump();
-            return Ok(TypeExpr::TName("()".into()));
+            // `()` in a TYPE position names `Unit` — the declared type
+            // (Haskell 2010 §3.9 makes the empty tuple that type and its only
+            // constructor). Spelling the registry name directly means there is
+            // no second name for one type to resolve, and no `()` entry to keep
+            // in step with `Unit`.
+            return Ok(TypeExpr::TName("Unit".into()));
         }
         // `(,)`, `(,,)`, … — the tuple type CONSTRUCTOR spelled as a section
         // with no operands (Haskell 2010 §3.10: `(,)` is `Tuple2`, `(,,)` is

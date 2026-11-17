@@ -242,7 +242,6 @@ pub fn unify_value(
         // `Int#` is `Prim("Int#")`, a different variant, so it never reaches
         // this arm and never unifies with the lifted `Int`.
         (ValueTy::String, ValueTy::String) => Ok(()),
-        (ValueTy::Unit, ValueTy::Unit) => Ok(()),
         // Dictionaries unify by CLASS IDENTITY: a `Num` witness is exactly a
         // `Num` witness and never another class's. A dictionary is not a data
         // type, so every mixed pair (`Dict` vs `Int`/`Con`/…) falls

@@ -36,7 +36,7 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Thunk(a, r) => mentions_var(a, id) || mentions_var(r, id),
         ValueTy::Con(_, args) => args.iter().any(|a| mentions_var(a, id)),
         // An unboxed primitive is a leaf and mentions no type variable.
-        ValueTy::Prim(_) | ValueTy::String | ValueTy::Unit | ValueTy::Dict(_) => false,
+        ValueTy::Prim(_) | ValueTy::String | ValueTy::Dict(_) => false,
         // The element is part of the buffer type, so a variable inside it is
         // mentioned by the type.
     }
@@ -228,7 +228,7 @@ fn dict_has_no_data_interpretation() {
         ValueTy::bool_ty(&env),
         ValueTy::String,
         ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
-        ValueTy::Unit,
+        ValueTy::unit_ty(&env),
         ValueTy::Con(env.intern("Tuple2"), vec![]),
         ValueTy::Con(env.intern("Wrap"), vec![]),
         ValueTy::Con(env.intern(rill_lang::types::ty::LIST_TY), vec![]),

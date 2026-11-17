@@ -101,6 +101,19 @@ pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
 /// Production keeps instructions on the declaration that owns them; a
 /// hand-written test states the same fact through this helper instead of
 /// re-deriving the ownership rule at every literal.
+/// The type a HAND-BUILT test `DeclIr` carries, when the test only exercises
+/// instruction execution.
+///
+/// `DeclIr::ty` is the entry CONTRACT — `ProgramRunner` reads it to decide
+/// whether `main` is an `IO t` action. These tests call [`exec_entry`] directly,
+/// so no reader ever consults it, and the only honest value is one that names
+/// nothing: a type constructor whose symbol no table resolves. A real
+/// compilation always puts the inferred type here.
+#[allow(dead_code)]
+fn unnamed_ty() -> crate::types::ty::ValueTy {
+    crate::types::ty::ValueTy::Con(crate::types::symbol::Symbol::from_id(0), Vec::new())
+}
+
 #[allow(dead_code)]
 fn entry_decl(
     name: &str,
@@ -111,7 +124,7 @@ fn entry_decl(
     (
         vec![crate::ir::DeclIr {
             name: name.to_string(),
-            ty: crate::types::ty::ValueTy::Unit,
+            ty: unnamed_ty(),
             track: Some(crate::ir::DeclTrack {
                 value_blocks,
                 value_entry: 0,
@@ -8574,7 +8587,7 @@ mod value_track_tests {
     ) -> (Ir, WorldState<f32, 256>) {
         let decls = vec![crate::ir::DeclIr {
             name: "main".to_string(),
-            ty: crate::types::ty::ValueTy::Unit,
+            ty: unnamed_ty(),
             track: Some(crate::ir::DeclTrack {
                 value_blocks,
                 value_entry,

@@ -49,9 +49,10 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
         // `Double#`) are the scalars, below. Declaring both gave one name two
         // owners — measured: `Ambiguous occurrence 'Int'` inside the Prelude.
         ("String".to_string(), scalar(ValueTy::String)),
-        // `()` is inhabited (Haskell 2010's `data Unit = ()`) but is not a value
-        // the host can pass through the FFI boundary.
-        ("()".to_string(), scalar(ValueTy::Unit)),
+        // `()` is NOT here: it is `data Unit = ()`, declared in
+        // [`Self::shapes`] and therefore an ordinary SUM — a scalar entry would
+        // make it a leaf with no constructors, and `Show ()`/`() == ()` are
+        // written as ordinary instances in the Prelude.
         // `Buffer` is deliberately ABSENT: the PRELUDE declares it as a CLASS
         // (`typeclass Buffer a`), and declaring it here too gave one name TWO
         // owners — measured, §5.5.2 reports `Ambiguous occurrence 'Buffer'` at
@@ -241,6 +242,23 @@ impl Compiler {
                     ty: ValueTy::Prim(names.intern("Int#")),
                     strict: false,
                 }],
+            }]),
+        );
+        // `data Unit = ()` — the UNIT TYPE, an ordinary declared sum with one
+        // nullary constructor (Haskell 2010 §3.9: "the empty tuple IS the
+        // constructor"). It lives HERE because the compiler's own signatures
+        // (`modifyArray :: … -> ST s ()`, `toList :: … -> ST s ()`) spell it,
+        // and `Compiler` is loaded before the Prelude — a declaration over there
+        // would not exist yet when those signatures are kind-checked. The
+        // INSTANCES are the Prelude's, beside every other type's.
+        //
+        // A SUM, not a scalar: `Show ()` and `() == ()` are written in the
+        // Prelude like any other type's instances.
+        shapes.insert(
+            "Unit".to_string(),
+            DataInfo::Data(vec![ConstructorInfo {
+                name: "()".to_string(),
+                fields: Vec::new(),
             }]),
         );
         shapes.insert(
@@ -448,8 +466,8 @@ impl Compiler {
         out.push((
             "forkIO".to_string(),
             crate::ast::TypeExpr::TFunc(
-                vec![io(vec![crate::ast::TypeExpr::TName("()".into())])],
-                Box::new(io(vec![crate::ast::TypeExpr::TName("()".into())])),
+                vec![io(vec![crate::ast::TypeExpr::TName("Unit".into())])],
+                Box::new(io(vec![crate::ast::TypeExpr::TName("Unit".into())])),
             ),
         ));
         // STM primitives. The prototype is monomorphic in `Double` for the same
@@ -471,7 +489,7 @@ impl Compiler {
         // `do { writeTVar …; readTVar … }` type as the wrong payload.
         out.push((
             "writeTVar".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tvty, tv("Double")], Box::new(stm(vec![tv("()")]))),
+            crate::ast::TypeExpr::TFunc(vec![tvty, tv("Double")], Box::new(stm(vec![tv("Unit")]))),
         ));
         // The ST cell primitives. Their signatures are `TForall`-bound over the
         // region phantom `s` (and the element type `a`): the ordinary
@@ -518,7 +536,7 @@ impl Compiler {
                 vec!["s".to_string(), "a".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![stref(vec![tv("s"), tv("a")]), tv("a")],
-                    Box::new(st(vec![tv("s"), tv("()")])),
+                    Box::new(st(vec![tv("s"), tv("Unit")])),
                 )),
             ),
         ));
@@ -531,7 +549,7 @@ impl Compiler {
                         stref(vec![tv("s"), tv("a")]),
                         crate::ast::TypeExpr::TFunc(vec![tv("a")], Box::new(tv("a"))),
                     ],
-                    Box::new(st(vec![tv("s"), tv("()")])),
+                    Box::new(st(vec![tv("s"), tv("Unit")])),
                 )),
             ),
         ));
@@ -586,7 +604,7 @@ impl Compiler {
                 vec!["s".to_string(), "e".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![sa_ie(), tv("Int"), tv("e")],
-                    Box::new(st(vec![tv("s"), tv("()")])),
+                    Box::new(st(vec![tv("s"), tv("Unit")])),
                 )),
             ),
         ));
@@ -600,7 +618,7 @@ impl Compiler {
                         tv("Int"),
                         crate::ast::TypeExpr::TFunc(vec![tv("e")], Box::new(tv("e"))),
                     ],
-                    Box::new(st(vec![tv("s"), tv("()")])),
+                    Box::new(st(vec![tv("s"), tv("Unit")])),
                 )),
             ),
         ));
@@ -724,7 +742,7 @@ impl Compiler {
                     crate::ast::TypeExpr::TApp("Maybe".to_string(), vec![tv("a")]),
                     stream("OutputStream", tv("a")),
                 ],
-                Box::new(io(tv("()"))),
+                Box::new(io(tv("Unit"))),
             )),
         ));
         out.push((
@@ -762,7 +780,7 @@ impl Compiler {
             "unread".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![tv("a"), stream("InputStream", tv("a"))],
-                Box::new(io(tv("()"))),
+                Box::new(io(tv("Unit"))),
             )),
         ));
         out.push((
@@ -772,7 +790,7 @@ impl Compiler {
                     stream("InputStream", tv("a")),
                     stream("OutputStream", tv("a")),
                 ],
-                Box::new(io(tv("()"))),
+                Box::new(io(tv("Unit"))),
             )),
         ));
         out.push((
@@ -793,7 +811,7 @@ impl Compiler {
                         "Maybe".to_string(),
                         vec![tv("a")],
                     )],
-                    Box::new(io(tv("()"))),
+                    Box::new(io(tv("Unit"))),
                 )],
                 Box::new(io(stream("OutputStream", tv("a")))),
             )),

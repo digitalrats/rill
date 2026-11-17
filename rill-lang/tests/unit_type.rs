@@ -13,8 +13,21 @@ use rill_lang::types::ValueTy;
 
 #[test]
 fn the_unit_type_is_named_unit() {
+    // `()` is the SOURCE spelling of the unit type, not a registry name —
+    // measured on GHC 9.10.3: `data Unit2 = ()` is `Illegal binding of an
+    // existing name: ()`, so `()` is built-in syntax, while the type it denotes
+    // is `Unit` (`:info ()` prints `data Unit = ()`). The parser therefore
+    // spells a type position `()` as `Unit`, and `Unit` is what the registry
+    // holds.
     let env = TypeEnv::with_builtins();
-    assert_eq!(env.vty_of_name("()"), Some(ValueTy::Unit));
+    assert_eq!(
+        env.vty_of_name("Unit"),
+        Some(ValueTy::Con(env.intern("Unit"), Vec::new()))
+    );
+    // The two spellings denote ONE type: a `()` signature and a `Unit` one are
+    // the same function type, and `()` is what a diagnostic prints back.
+    let unit = ValueTy::Con(env.intern("Unit"), Vec::new());
+    assert_eq!(env.type_spelling(&unit), "()");
 }
 
 #[test]

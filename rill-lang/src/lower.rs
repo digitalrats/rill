@@ -1522,7 +1522,10 @@ impl<'a> Lowerer<'a> {
     fn finish_st_effect(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
         (
             effect,
-            ValueTy::Con(self.env.intern("ST"), vec![ValueTy::Unit, payload]),
+            ValueTy::Con(
+                self.env.intern("ST"),
+                vec![ValueTy::unit_ty(&self.env), payload],
+            ),
         )
     }
 
@@ -1650,7 +1653,7 @@ impl<'a> Lowerer<'a> {
         let payload = if allocates {
             ValueTy::Con(
                 self.env.intern("STArray"),
-                vec![ValueTy::Unit, index.clone(), elem],
+                vec![ValueTy::unit_ty(&self.env), index.clone(), elem],
             )
         } else if matches!(op, ValueEffectOp::ReadArrayFlat) {
             elem
@@ -1660,7 +1663,7 @@ impl<'a> Lowerer<'a> {
             ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
         } else {
             // `writeArrayFlat` / `modifyArrayFlat`.
-            ValueTy::Unit
+            ValueTy::unit_ty(&self.env)
         };
         let effect = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueEffectOp {
@@ -3160,7 +3163,7 @@ impl<'a> Lowerer<'a> {
                         op: ValueEffectOp::Retry,
                         args: vec![],
                     });
-                    return Ok(self.finish_stm(eff, ValueTy::Unit));
+                    return Ok(self.finish_stm(eff, ValueTy::unit_ty(&self.env)));
                 }
                 // `newTVar`/`readTVar`/`writeTVar` — STM primitives, wrapped in
                 // the `STM` record like the ST ones are wrapped in `ST`.
@@ -3199,7 +3202,7 @@ impl<'a> Lowerer<'a> {
                         payload = ValueTy::Con(self.env.intern("TVar"), vec![payload]);
                     }
                     if name == "writeTVar" {
-                        payload = ValueTy::Unit;
+                        payload = ValueTy::unit_ty(&self.env);
                     }
                     let eff = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueEffectOp {
@@ -3223,7 +3226,7 @@ impl<'a> Lowerer<'a> {
                         ValueTy::Con(n, args) if n.is(&self.env, "STM") && args.len() == 1 => {
                             args[0].clone()
                         }
-                        _ => ValueTy::Unit,
+                        _ => ValueTy::unit_ty(&self.env),
                     };
                     let eff = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueEffectOp {
@@ -3248,7 +3251,7 @@ impl<'a> Lowerer<'a> {
                         op: ValueEffectOp::ForkIO,
                         args: vec![r],
                     });
-                    return Ok(self.finish_io(eff, ValueTy::Unit));
+                    return Ok(self.finish_io(eff, ValueTy::unit_ty(&self.env)));
                 }
                 // `atomically st : IO a` — run the transaction. The body is an
                 // `STM a` value; the effect runs it WHOLE per attempt.
@@ -3264,7 +3267,7 @@ impl<'a> Lowerer<'a> {
                         ValueTy::Con(n, args) if n.is(&self.env, "STM") && args.len() == 1 => {
                             args[0].clone()
                         }
-                        _ => ValueTy::Unit,
+                        _ => ValueTy::unit_ty(&self.env),
                     };
                     let eff = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueEffectOp {
@@ -3320,7 +3323,10 @@ impl<'a> Lowerer<'a> {
                                 init,
                                 ValueTy::Con(
                                     self.env.intern("STRef"),
-                                    vec![ValueTy::Unit, concrete_or_double(&self.env, ty)],
+                                    vec![
+                                        ValueTy::unit_ty(&self.env),
+                                        concrete_or_double(&self.env, ty),
+                                    ],
                                 ),
                             ));
                         }
@@ -3342,7 +3348,7 @@ impl<'a> Lowerer<'a> {
                             });
                             return Ok(self.finish_st_effect(read, elem));
                         }
-                        _ => ValueTy::Unit,
+                        _ => ValueTy::unit_ty(&self.env),
                     };
                     let mut regs = Vec::with_capacity(arity);
                     for a in call_args {
@@ -3444,7 +3450,7 @@ impl<'a> Lowerer<'a> {
                             };
                             ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
                         }
-                        _ => ValueTy::Unit,
+                        _ => ValueTy::unit_ty(&self.env),
                     };
                     let effect = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueEffectOp {
@@ -3502,7 +3508,8 @@ impl<'a> Lowerer<'a> {
                         self.next_tyvar += 1;
                         let elem = ValueTy::Var(v);
                         let maybe_elem = ValueTy::Con(self.env.intern("Maybe"), vec![elem.clone()]);
-                        let io_void = ValueTy::Con(self.env.intern("IO"), vec![ValueTy::Unit]);
+                        let io_void =
+                            ValueTy::Con(self.env.intern("IO"), vec![ValueTy::unit_ty(&self.env)]);
                         let expected = match op {
                             ValueEffectOp::StreamMakeInput => {
                                 ValueTy::Con(self.env.intern("IO"), vec![maybe_elem])
@@ -3548,7 +3555,7 @@ impl<'a> Lowerer<'a> {
                             vec![elem.unwrap_or(ValueTy::double_ty(&self.env))],
                         ),
                         ValueEffectOp::StreamAtEnd => ValueTy::bool_ty(&self.env),
-                        _ => ValueTy::Unit,
+                        _ => ValueTy::unit_ty(&self.env),
                     };
                     let effect = self.fresh_value_reg();
                     self.emit_value(ValueInstr::ValueEffectOp {
@@ -5587,7 +5594,7 @@ impl<'a> Lowerer<'a> {
             Expr::Void(_) => {
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueConstVoid { dst });
-                Ok((dst, ValueTy::Unit))
+                Ok((dst, ValueTy::unit_ty(&self.env)))
             }
             Expr::Str(s, _) => {
                 let dst = self.fresh_value_reg();
@@ -12248,7 +12255,6 @@ impl<'a> Lowerer<'a> {
         match vty {
             ValueTy::Prim(_)
             | ValueTy::String
-            | ValueTy::Unit
             | ValueTy::Thunk(_, _)
             | ValueTy::Var(_)
             | ValueTy::TyConVar(_)
@@ -14934,6 +14940,10 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         // approximation must be the correctly rounded nearest double.
         for (literal, ghc) in [
             ("0.1", 0.1f64),
+            // `3.14` is a GHC-printed decimal, not π: the literal below is the
+            // double the lexer must produce, and renaming it to a constant
+            // would test something else.
+            #[allow(clippy::approx_constant)]
             ("3.14", 3.14f64),
             ("1e3", 1000.0f64),
             ("1.5e-2", 0.015f64),

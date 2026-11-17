@@ -167,7 +167,7 @@ fn leaves_need_no_table() {
     // other constructor application uses — and `Leaf` keeps only the variants
     // `ValueTy` still has.
     let env = TypeEnv::with_builtins();
-    for (ty, leaf) in [(ValueTy::String, Leaf::String), (ValueTy::Unit, Leaf::Unit)] {
+    for (ty, leaf) in [(ValueTy::String, Leaf::String)] {
         assert_eq!(
             export_ty(&ty, &a.names),
             BoundTy::Leaf(leaf),

@@ -56,14 +56,10 @@ pub enum ValueTy {
     // `Integer` was the same case and was removed first (`774ebed`).
     /// String value type.
     String,
-    /// The unit type `()`. Its ONLY inhabitant is the unit value (allocated by
-    /// the value track's `ValueConstVoid`); `IO ()` actions carry it.
-    ///
-    /// Measured on GHC 9.10.3: `:kind ()` is `data Unit = ()` — an INHABITED
-    /// type — while `Void` is `data Void`, which is EMPTY, and the two are
-    /// distinct (`f :: () -> Int` and `g :: Void -> Int` both typecheck in one
-    /// module). rill has only the inhabited one, so this variant is `Unit`.
-    Unit,
+    // `()` is NOT a leaf either: it is `data Unit = ()` — an ordinary declared
+    // sum type with one nullary constructor (Haskell 2010 §3.9), so it is
+    // `Con("Unit", [])` like any other declared type, and `Show`/`Eq` are
+    // instances written in the Prelude.
     /// A TYPE CONSTRUCTOR applied to its type arguments — GHC's `TyConApp
     /// TyCon [Type]`: `List Double`, `Pair Int Int`, `Maybe a`, `Bool`, `IO a`.
     ///
@@ -273,6 +269,15 @@ impl ValueTy {
 
     pub fn bool_ty(env: &TypeEnv) -> ValueTy {
         ValueTy::Con(env.intern("Bool"), Vec::new())
+    }
+
+    /// The value type of `data Unit = ()` — the type the source spells `()`.
+    ///
+    /// An ORDINARY declared sum with one nullary constructor (Haskell 2010
+    /// §3.9: "the empty tuple IS the constructor"), which is why it is a `Con`
+    /// and not a leaf: `Show ()` and `() == ()` are instances like any other's.
+    pub fn unit_ty(env: &TypeEnv) -> ValueTy {
+        ValueTy::Con(env.intern("Unit"), Vec::new())
     }
 
     /// The LIFTED `Double` — `data Double = D# Double#`.
@@ -1956,6 +1961,16 @@ pub(crate) const PRELUDE: &str = r#"
 --  `Maybe`/`Either`. `if`, `&&` and `||` all work through that representation.
 data Bool = False | True;
 
+--  `data Unit = ()` is a SHAPE in `Compiler::shapes` (the compiler's own
+--  signatures spell `ST s Unit`, and `Compiler` loads first). Its INSTANCES
+--  belong here, like every other type's: `()` is an ordinary declared type, so
+--  `show ()` and `() == ()` are ordinary instances, not compiler primitives.
+instance Show Unit where { show u = "()" };
+instance Eq Unit where {
+    (==) u v = True;
+    (/=) u v = False;
+};
+
 --  The two boolean operators, written as the Report's equations (§6.1.4/§6.1.5
 --  in the Haskell Prelude). Their short-circuiting is NOT a special mechanism:
 --  `False && _` simply ignores its second argument, and rill already evaluates
@@ -3576,6 +3591,10 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // unlifted primitives. The kind registry is separate and needs the name:
     // without it the Prelude fails to load with `unknown type name 'Integer'`.
     ("Integer", 0),
+    // `data Unit = ()` is a SHAPE in [`Compiler::shapes`]; the kind registry
+    // needs the name too, or a signature spelling `ST s ()` reports
+    // `unknown type name 'Unit'`.
+    ("Unit", 0),
     (LIST_TY, 1),       // `[] a` — the list type constructor
     ("Maybe", 1),       // a
     ("Set", 1),         // a
@@ -8051,9 +8070,7 @@ impl TypeEnv {
             // `FixedBuffer Double`. The bare registry name `Buffer` is an
             // alias-level spelling for a buffer value, never a diagnostic that
             // hides which element was expected.
-            ValueTy::String | ValueTy::Unit => {
-                self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}"))
-            }
+            ValueTy::String => self.scalar_name_of(t).unwrap_or_else(|| format!("{t:?}")),
             // An unboxed primitive is spelled by the name it is registered
             // under (`Int#`), never `Prim("Int#")`.
             ValueTy::Prim(n) => self.name_of(*n),
@@ -8061,16 +8078,17 @@ impl TypeEnv {
             // it as the class witness it is.
             ValueTy::Dict(class) => format!("Dict {}", self.name_of(*class)),
             ValueTy::Con(n, args) => {
-                if args.is_empty() {
-                    self.name_of(*n)
-                } else if let Some(spelling) =
-                    self.source_spelling_named(&self.name_of(*n), args, names)
-                {
-                    // The built-in list/tuple CONSTRUCTORS are spelled with the
-                    // syntax the user wrote (`[Int]`, `(a, b)`), not with the
-                    // internal constructor name — a diagnostic must quote the
-                    // form the signature is written in.
+                // A built-in FORM is spelled with the syntax the user wrote
+                // (`[Int]`, `(a, b)`, `()`), not with the internal constructor
+                // name — a diagnostic must quote the form the signature is
+                // written in. Measured on GHC 9.10.3: `Unit` is NOT in scope for
+                // user code (`f :: Unit -> Int` is `Not in scope: type
+                // constructor or class 'Unit'`), so `()` is the ONLY spelling of
+                // that type.
+                if let Some(spelling) = self.source_spelling_named(&self.name_of(*n), args, names) {
                     spelling
+                } else if args.is_empty() {
+                    self.name_of(*n)
                 } else {
                     let rendered: Vec<String> = args
                         .iter()
@@ -8126,6 +8144,11 @@ impl TypeEnv {
         names: &mut HashMap<TypeVarId, String>,
     ) -> Option<String> {
         match (head, args) {
+            // `data Unit = ()` — Haskell 2010 §3.9 makes the empty tuple the
+            // type's ONLY spelling; `Unit` is the GHC-internal name and is not
+            // in scope for user code (measured: `f :: Unit -> Int` is
+            // `Not in scope: type constructor or class 'Unit'`).
+            ("Unit", []) => Some("()".to_string()),
             (crate::types::ty::LIST_TY, [elem]) => {
                 Some(format!("[{}]", self.type_spelling_named(elem, names)))
             }
@@ -8232,7 +8255,7 @@ impl TypeEnv {
             // prelude declares `instance Num (FixedBuffer Double)`, a
             // monomorphic head whose key is the full applied type — see
             // [`value_type_key`]).
-            ValueTy::String | ValueTy::Unit => self.scalar_name_of(v),
+            ValueTy::String => self.scalar_name_of(v),
             ValueTy::Con(n, _) => Some(n.as_str(self)),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
@@ -8729,7 +8752,7 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // — `FixedBuffer Double` — exactly what an `instance Num
             // (FixedBuffer Double)` head renders as. The key therefore
             // distinguishes elements: there is no `Buffer`-spelled key.
-            ValueTy::String | ValueTy::Unit => env.scalar_name_of(v)?,
+            ValueTy::String => env.scalar_name_of(v)?,
             // A dictionary is never a registry key: it is compiler-side
             // evidence of a constraint, not a type an instance is declared for.
             ValueTy::Dict(_) => return None,
@@ -8800,7 +8823,6 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // one).
         ValueTy::Prim(_) => 2,
         ValueTy::String => 3,
-        ValueTy::Unit => 5,
         // One constructor application, one rank. Rank 8 belonged to the retired
         // second application shape (`App`); the slot stays vacant rather than
         // renumbering every later form, exactly as rank 2 did for the retired
@@ -9052,7 +9074,10 @@ mod hkt_value_ty_tests {
         // typecheck over a type no value can inhabit.
         assert_eq!(env.vty_of_name("Word8"), None);
         assert_eq!(env.vty_of_name("Void"), None);
-        assert_eq!(env.vty_of_name("()"), Some(ValueTy::Unit));
+        assert_eq!(
+            env.vty_of_name("Unit"),
+            Some(ValueTy::Con(env.intern("Unit"), Vec::new()))
+        );
     }
 
     #[test]

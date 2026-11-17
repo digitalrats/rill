@@ -3136,7 +3136,7 @@ fn type_shape(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> Str
         }
         // `Int`/`Double` take the `Con` arm above, which spells them by name.
         ValueTy::String => "String".to_string(),
-        ValueTy::Unit => "()".to_string(),
+
         ValueTy::Dict(_) => "Dict".to_string(),
         other => format!("{other:?}").chars().take(24).collect(),
     }
@@ -7558,7 +7558,7 @@ fn infer_expr_expected(
         }
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
-        Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::Unit)),
+        Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::unit_ty(&ctx.env))),
         Expr::Ref(name, span) => infer_ref_expected(ctx, name, *span, expected),
         // Unary minus keeps the operand's type: `-3` is an `Int`, `-3.0` a
         // `Double`, `-3 :: Integer` an `Integer`. Haskell 2010 spells it
@@ -13451,7 +13451,7 @@ mod tests {
         let t = ty_of("foo = do { write Nothing stdout; return () }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("IO"), vec![ValueTy::Unit])
+            ValueTy::Con(t.type_env.intern("IO"), vec![ValueTy::unit_ty(&t.type_env)])
         );
     }
 
