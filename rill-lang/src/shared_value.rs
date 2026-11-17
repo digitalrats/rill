@@ -33,8 +33,6 @@ pub enum SharedValue {
     Int(i64),
     /// A floating-point value (`Double`).
     Double(f64),
-    /// An arbitrary-precision rational (`Rational`).
-    Rational(Box<num_bigint::BigInt>, Box<num_bigint::BigInt>),
     /// A string.
     String(String),
     /// A record: field order is the declaration's, so a flat vector preserves it.
@@ -116,9 +114,6 @@ pub fn to_shared<'a, T: Transcendental>(
     Ok(match value {
         Value::Int(i) => SharedValue::Int(*i),
         Value::Double(d) => SharedValue::Double(*d),
-        Value::Rational(r) => {
-            SharedValue::Rational(Box::new(r.numer().clone()), Box::new(r.denom().clone()))
-        }
         Value::String(s) => SharedValue::String(s.clone()),
         Value::Record(fields) => SharedValue::Record(
             fields
@@ -194,10 +189,6 @@ pub fn from_shared<T: Transcendental>(
     let v = match value {
         SharedValue::Int(i) => Value::Int(*i),
         SharedValue::Double(d) => Value::Double(*d),
-        SharedValue::Rational(n, d) => Value::Rational(Box::new(num_rational::BigRational::new(
-            (**n).clone(),
-            (**d).clone(),
-        ))),
         SharedValue::String(s) => Value::String(s.clone()),
         SharedValue::Record(fields) => Value::Record(rebuild(fields, alloc)?),
         SharedValue::Sum(tag, fields) => Value::Sum(*tag, rebuild(fields, alloc)?),

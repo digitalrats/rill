@@ -9,8 +9,6 @@
 
 pub use rill_core::memory::{Arena, ArenaError, ArenaRef, ArenaValue, BufferPool};
 
-use num_rational::BigRational;
-
 /// Call-by-need state of a thunk cell.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThunkState {
@@ -53,9 +51,6 @@ pub enum ValueKind {
     Int,
     /// Floating-point value.
     Double,
-    /// Arbitrary-precision rational value (`Rational`): an exact fractional
-    /// literal's payload.
-    Rational,
     /// String value.
     String,
     /// Record with named fields stored as arena refs.
@@ -271,18 +266,6 @@ pub enum Value<T: rill_core::math::Transcendental> {
     // (GHC's `data Integer = IS Int# | IP ByteArray# | IN ByteArray#`). The
     // leaf variant that used to stand here gave one concept two runtime
     // representations, which is the defect this change removes.
-    /// Arbitrary-precision RATIONAL payload — Haskell 2010 `Rational`, the
-    /// exact value a fractional literal denotes.
-    ///
-    /// A leaf like [`Value::Integer`]: no arena children. It exists because
-    /// `fromRational :: Rational -> a` (Report §6.4.1) takes an EXACT rational,
-    /// so the literal's payload must not be rounded to `f64` before the
-    /// instance converts it.
-    ///
-    /// BOXED: a `BigRational` is two `BigInt`s (64 bytes), which would grow the
-    /// `Value` enum past its 48-byte ceiling — the same reason the AST boxes
-    /// `Expr::FractionalLit`'s payload.
-    Rational(Box<BigRational>),
     /// String payload.
     String(String),
     /// Record fields, one arena ref per field.
@@ -344,7 +327,7 @@ pub enum Value<T: rill_core::math::Transcendental> {
     /// The bytes ARE the magnitude, big-endian over whole 8-byte limbs, and they
     /// carry no arithmetic of their own: every operation decodes to `BigInt`
     /// first, so `ByteArray#` and `Integer` cannot disagree about a magnitude.
-    /// Boxed like [`Value::Rational`]: a `Vec<u8>` is 24 bytes and would push the
+    /// Boxed: a `Vec<u8>` is 24 bytes and would push the
     /// enum past its 48-byte ceiling.
     Bytes(Box<Vec<u8>>),
     /// The unit value.
@@ -480,7 +463,6 @@ impl<T: rill_core::math::Transcendental> Value<T> {
         match self {
             Value::Int(_) => ValueKind::Int,
             Value::Double(_) => ValueKind::Double,
-            Value::Rational(_) => ValueKind::Rational,
             Value::Bytes(_) => ValueKind::Bytes,
             Value::String(_) => ValueKind::String,
             Value::Record(_) => ValueKind::Record,

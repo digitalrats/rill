@@ -1303,8 +1303,6 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         // A dictionary is a fresh variant, so it appends after every existing
         // rank; all previously-built values keep their cross-kind order.
         Dictionary { .. } => 19,
-        // `Rational` likewise appends, so every rank above keeps its meaning.
-        Rational(_) => 21,
         // A built-in handle ranks with the other callables: comparing two
         // algorithms is not a user-visible operation, and grouping it here
         // keeps every existing rank stable.
@@ -1441,15 +1439,7 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
             Some(i) => ArithmeticOperand::Integer(i),
             None => ratio_operand(&world.arena, head).unwrap_or(ArithmeticOperand::Absent),
         },
-        Some(Value::Rational(r)) => ArithmeticOperand::Rational((**r).clone()),
         Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
-        // A `Ratio a` is an ordinary RECORD (`data Ratio a = Ratio { num: a, den: a }`),
-        // not the `Value::Rational` payload a fractional LITERAL carries. Without
-        // this arm `fromRational` called as a FUNCTION — `fromRational (1%3) ::
-        // Double`, which GHC answers `0.333…` — read the record as `Absent` and
-        // faulted with "`fromRational` needs a Rational operand". The literal
-        // path hid it: a literal used to emit one fused constant, so this
-        // instruction was never reached with a record (OD-74).
         _ => ArithmeticOperand::Absent,
     }
 }
@@ -1770,32 +1760,19 @@ fn exec_value_unary<T: Transcendental, const BUF: usize>(
             ValueUnOp::Signum => signum_f64(f),
             ValueUnOp::Recip => 1.0 / f,
         }),
-        // An exact `Rational` operand: `recip` is exact (`1 / (n/d) = d/n`),
-        // the other three keep the payload exact. The numeric kernels never
-        // reach a `Ratio` in a well-typed program (its methods are SOURCE
-        // equations), so this arm exists to keep the match exhaustive over the
-        // operand kind rather than to serve a `Ratio` instance.
-        ArithmeticOperand::Rational(r) => Value::Rational(Box::new(match op {
-            ValueUnOp::Negate => -r,
-            ValueUnOp::Abs => {
-                if r < num_rational::BigRational::from_integer(BigInt::from(0)) {
-                    -r
-                } else {
-                    r
-                }
-            }
-            ValueUnOp::Signum => {
-                let zero = num_rational::BigRational::from_integer(BigInt::from(0));
-                if r < zero {
-                    num_rational::BigRational::from_integer(BigInt::from(-1))
-                } else if r > zero {
-                    num_rational::BigRational::from_integer(BigInt::from(1))
-                } else {
-                    zero
-                }
-            }
-            ValueUnOp::Recip => r.recip(),
-        })),
+        // A `Rational` operand is decoded by `ratio_operand` from a declared
+        // `Ratio` value, so the unary kernels can only be handed one that a
+        // `Ratio` produced. `Ratio` has its own SOURCE equations for `negate`,
+        // `abs`, `signum` and `recip` (`Num (Ratio a)` / `Fractional (Ratio a)`),
+        // so no well-typed program routes them here — measured: this arm is not
+        // reached by the suite. It is kept explicit rather than silently
+        // rounding an exact value or inventing a second rational representation
+        // now that `Value::Rational` is gone.
+        ArithmeticOperand::Rational(_) => {
+            latch_fault(ir, world, "exact rational reached a scalar unary kernel");
+            world.value_regs[dst] = None;
+            return;
+        }
     };
     world.value_regs[dst] = alloc_owned(ir, world, result);
 }
@@ -2086,8 +2063,8 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
 /// Execute a [`ValueInstr::ValueFromRational`] conversion and store the result
 /// in `dst`.
 ///
-/// The source is an exact [`Value::Rational`] and `target` names the numeric
-/// track to build. `Double` is the one scalar target — the only `Fractional`
+/// The source is an exact rational decoded from a declared `Ratio` value
+/// (`data Ratio a = a :% a`) and `target` names the numeric track to build. `Double` is the one scalar target — the only `Fractional`
 /// instance without a source body — and it performs the SAME correctly-rounded
 /// conversion `literal_to_f64`/`rational_to_f64` performs, so a literal and a
 /// computed rational agree. The `Buffer` target fills the whole block, the
