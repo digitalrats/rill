@@ -558,7 +558,6 @@ fn the_registry_is_the_single_source() {
             // one type would disagree — measured, that is exactly what this
             // assertion caught.
             vty: env.vty_of_name("Double").expect("Double is a type"),
-            levity: rill_lang::types::ty::Levity::Lifted,
         },
     )
     .expect("a scalar declaration is legal");
@@ -570,7 +569,6 @@ fn the_registry_is_the_single_source() {
         m,
         rill_lang::types::ty::NameKind::Scalar {
             vty: ValueTy::String,
-            levity: rill_lang::types::ty::Levity::Lifted,
         },
     )
     .expect("a second name for a scalar value type is legal");

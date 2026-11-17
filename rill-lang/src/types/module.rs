@@ -47,13 +47,6 @@ pub trait Module {
     /// reason the trait exists.
     fn declares(&self) -> Result<Vec<Decl>, CompileError>;
 
-    /// Whether the module's text may spell `Int#`-style primitives.
-    ///
-    /// Derived from the OWNER, never stated: compiler-carried text may, user
-    /// text may not (Haskell 2010 §2.2 makes `#` a symbol, so `Int#` is not an
-    /// identifier there).
-    fn allows_hash_names(&self) -> bool;
-
     /// The names this import TAKES — GHC's `import M (x, y)` — or `None` for
     /// "everything the module declares".
     fn exports(&self) -> Option<&[&str]>;
@@ -103,15 +96,9 @@ impl Module for TextModule {
     }
 
     fn declares(&self) -> Result<Vec<Decl>, CompileError> {
-        // Tokenize with hash names allowed: the text belongs to the compiler, so
-        // it may spell `Int#`.
-        let tokens = crate::lexer::tokenize_with(self.source, true)?;
+        let tokens = crate::lexer::tokenize(self.source)?;
         let program = crate::parser::parse(&tokens, self.source.as_bytes())?;
         Ok(bound_by_exports(program.decls, self.exports.as_deref()))
-    }
-
-    fn allows_hash_names(&self) -> bool {
-        true
     }
 
     fn exports(&self) -> Option<&[&str]> {
@@ -167,11 +154,6 @@ impl Module for BuiltinModule {
         Ok(self.decls.clone())
     }
 
-    fn allows_hash_names(&self) -> bool {
-        // It is the compiler's own module: `Int#` is its vocabulary.
-        true
-    }
-
     fn exports(&self) -> Option<&[&str]> {
         None
     }
@@ -225,10 +207,6 @@ impl Module for FileModule {
         let tokens = crate::lexer::tokenize(&source)?;
         let program = crate::parser::parse(&tokens, source.as_bytes())?;
         Ok(program.decls)
-    }
-
-    fn allows_hash_names(&self) -> bool {
-        false
     }
 
     fn exports(&self) -> Option<&[&str]> {

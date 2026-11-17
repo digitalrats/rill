@@ -363,7 +363,7 @@ pub(crate) fn decimal_rational(text: &str) -> Option<BigRational> {
 ///
 /// Whitespace is skipped. `//` starts a line comment.
 pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
-    tokenize_with(src, false)
+    tokenize_impl(src)
 }
 
 /// Tokenize an INTERNAL module — one the compiler itself owns.
@@ -374,9 +374,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
 /// primitive modules are different: `ghc-prim:GHC.Prim` spells its types
 /// `Int#`, `Double#`, `ByteArray#`, and `GHC.Types` spells the wrappers `I#`,
 /// `D#`. Those modules are the compiler's, not the user's, so they may use the
-/// primitive spelling. `allow_hash_names` is that distinction and nothing else:
-/// it permits ONE trailing `#` on an identifier.
-pub fn tokenize_with(src: &str, allow_hash_names: bool) -> Result<Vec<Token>, CompileError> {
+fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::new();
@@ -773,15 +771,11 @@ pub fn tokenize_with(src: &str, allow_hash_names: bool) -> Result<Vec<Token>, Co
             while i < bytes.len() && is_ident_cont(bytes[i]) {
                 i += 1;
             }
-            // An INTERNAL module's primitive name (`Int#`, `ByteArray#`) ends in
-            // ONE `#`; a user program's identifier does not (`x#` is `x #`).
-            if allow_hash_names
-                && i < bytes.len()
-                && bytes[i] == b'#'
-                && !bytes[i + 1..].starts_with(b"#")
-            {
-                i += 1;
-            }
+            // `#` is NEVER part of an identifier: it is an operator symbol
+            // (Haskell 2010 §2.2), so `x#` lexes as `x` then `#`. The primitive
+            // names are not vocabulary the language reads — they are values the
+            // compiler BUILDS (`ValueTy::Prim` in Rust), and the shapes that
+            // carry them are assembled in `Compiler`.
             let text = &src[start..i];
             let span = Span::new(start, i);
 

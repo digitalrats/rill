@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use crate::types::symbol::Interner;
 use crate::types::ty::{
-    ConstructorField, ConstructorInfo, DataInfo, Levity, NameKind, ValueTy, BUILTIN_CTOR_KINDS,
+    ConstructorField, ConstructorInfo, DataInfo, NameKind, ValueTy, BUILTIN_CTOR_KINDS,
 };
 
 /// The four SCALAR types the language supplies.
@@ -41,24 +41,17 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
     // buffer element is `is_buffer_element_ty`. Keeping a third answer here let
     // the two disagree — measured: `Double` became a declared `data` type and
     // the registry still claimed it was not an FFI scalar.
-    let lifted = |vty: ValueTy| NameKind::Scalar {
-        vty,
-        levity: Levity::Lifted,
-    };
-    let unlifted = |vty: ValueTy| NameKind::Scalar {
-        vty,
-        levity: Levity::Unlifted,
-    };
+    let scalar = |vty: ValueTy| NameKind::Scalar { vty };
     vec![
         // `Int` and `Double` are NOT scalar leaves any more: they are `data`
         // with one constructor each (`data Int = I# Int#`), declared in
         // PRIMITIVES beside `Integer`. Their UNLIFTED payloads (`Int#`,
         // `Double#`) are the scalars, below. Declaring both gave one name two
         // owners — measured: `Ambiguous occurrence 'Int'` inside the Prelude.
-        ("String".to_string(), lifted(ValueTy::String)),
+        ("String".to_string(), scalar(ValueTy::String)),
         // `()` is inhabited (Haskell 2010's `data Unit = ()`) but is not a value
         // the host can pass through the FFI boundary.
-        ("()".to_string(), lifted(ValueTy::Unit)),
+        ("()".to_string(), scalar(ValueTy::Unit)),
         // `Buffer` is deliberately ABSENT: the PRELUDE declares it as a CLASS
         // (`typeclass Buffer a`), and declaring it here too gave one name TWO
         // owners — measured, §5.5.2 reports `Ambiguous occurrence 'Buffer'` at
@@ -68,15 +61,15 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
         // declaration, and every consumer asks the declaration.
         (
             "Int#".to_string(),
-            unlifted(ValueTy::Prim(names.intern("Int#"))),
+            scalar(ValueTy::Prim(names.intern("Int#"))),
         ),
         (
             "Double#".to_string(),
-            unlifted(ValueTy::Prim(names.intern("Double#"))),
+            scalar(ValueTy::Prim(names.intern("Double#"))),
         ),
         (
             "ByteArray#".to_string(),
-            unlifted(ValueTy::Prim(names.intern("ByteArray#"))),
+            scalar(ValueTy::Prim(names.intern("ByteArray#"))),
         ),
     ]
 }
@@ -1046,7 +1039,6 @@ impl Compiler {
                 },
                 Some(data) => NameKind::Abstract {
                     arity: *arity,
-                    levity: Levity::Lifted,
                     data: data.clone(),
                     // The compiler's own vocabulary names CONTAINERS: `Set`,
                     // `Array`, `FixedBuffer` have no constructors to write down
@@ -1056,7 +1048,6 @@ impl Compiler {
                 },
                 None => NameKind::Abstract {
                     arity: *arity,
-                    levity: Levity::Lifted,
                     data: DataInfo::Opaque,
                     handle: false,
                 },

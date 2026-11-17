@@ -447,6 +447,32 @@ pub struct Subst {
 /// channel type is `FixedBuffer`, not a scalar — and the unit type `()` has no
 /// host representation at all, so both are registered with
 /// `ffi_scalar: false`.
+// LEVITY IS NOT A TYPE OF ITS OWN.
+//
+// An earlier `Levity { Lifted, Unlifted }` enum described one axis of a type,
+// and it travelled in three structures (`ScalarType`, `NameKind::Scalar`,
+// `NameKind::Abstract`) plus `Kind`. Measured: every one of those fields held a
+// value that the NAME or the VALUE TYPE already decided — `String` and `()` are
+// lifted, `Int#`/`Double#`/`ByteArray#` are `ValueTy::Prim` — so the fields had
+// exactly two answers and one of them was derivable. Worse, they could
+// DISAGREE: `NameKind::Scalar { vty, levity }` could claim a `Prim` was lifted.
+//
+// The rule is now asked where the type is:
+//
+//   unlifted(vty) = matches!(vty, ValueTy::Prim(_))
+//
+// which `Kind::of_unlifted` and `require_lifted_type` read. `#` in a primitive's
+// name is the same fact spelled in the name (`Int#`), which is why the language
+// does not need a levity field: `Prim` cannot exist without it.
+
+/// A predefined (compiler-known) scalar type: the value type its NAME denotes,
+/// and whether the FFI layer may name it as a compile-time scalar parameter.
+///
+/// `Double`, `Int`, `Bool` and `String` have a host scalar representation. A
+/// buffer (`Buffer`) is an ordinary value that an FFI channel is made of — the
+/// channel type is `FixedBuffer`, not a scalar — and the unit type `()` has no
+/// host representation at all, so both are registered with
+/// `ffi_scalar: false`.
 /// Whether a type is LIFTED (a pointer to a heap object, so it can be a thunk,
 /// a type variable's value, or a type constructor's argument) or UNLIFTED (a
 /// machine value with no heap representation of its own).
@@ -477,8 +503,6 @@ impl Levity {
 pub struct ScalarType {
     /// The value type the name denotes.
     pub vty: ValueTy,
-    /// Whether the type is lifted (can bind a type variable) or unlifted.
-    pub levity: Levity,
 }
 
 /// The registry's answer for one type-level NAME: what, if anything, that name
@@ -564,8 +588,6 @@ pub enum NameKind {
     Abstract {
         /// Type-constructor arity.
         arity: usize,
-        /// Whether the type is lifted (can bind a type variable) or unlifted.
-        levity: Levity,
         /// The SHAPE the name carries.
         ///
         /// Two quite different declarations arrive here. A HANDLE
@@ -664,9 +686,11 @@ pub enum NameKind {
     /// else).
     Scalar {
         /// The value type the name denotes.
+        ///
+        /// The ONLY fact a scalar needs: whether it is unlifted is a question
+        /// about this value type (`ValueTy::Prim`), not a second field that
+        /// could answer differently.
         vty: ValueTy,
-        /// Whether the type is lifted (can bind a type variable) or unlifted.
-        levity: Levity,
     },
 }
 
@@ -822,21 +846,26 @@ pub struct Kind {
     /// Number of type arguments the entity still expects: `0` is `*`, `1` is
     /// `* -> *`, `2` is `* -> * -> *`.
     arity: usize,
-    /// Whether the result is LIFTED — the axis that decides whether the type
-    /// can occupy a `*` slot (a type variable, a type constructor's argument).
+    /// Whether the type is UNLIFTED — the one axis that decides whether it may
+    /// occupy a `*` slot (a type variable, a type constructor's argument).
     ///
     /// Measured on GHC 9.10.3: `Int` has kind `*`, `Int#` has kind
     /// `TYPE IntRep`, and `(Int# -> Int#)` has kind `*` — an ARROW is lifted
-    /// whatever its parts are. So the arrow's [`Kind::TYPE`] keeps
-    /// [`Levity::Lifted`], and only a primitive's own kind is unlifted.
-    levity: Levity,
+    /// whatever its parts are.
+    ///
+    /// A BOOL, not a `Levity`: unlifted-ness is a property of an UNBOXED type,
+    /// and the only unboxed types are `ValueTy::Prim` (`Int#`, `Double#`,
+    /// `ByteArray#`). A three-variant enum said "there are kinds of liftedness"
+    /// when there are exactly two answers and one of them is derived from the
+    /// type itself.
+    unlifted: bool,
 }
 
 impl Kind {
     /// The kind of a lifted type: `*`.
     pub const TYPE: Kind = Kind {
         arity: 0,
-        levity: Levity::Lifted,
+        unlifted: false,
     };
 
     /// The kind of a constructor expecting `arity` more type arguments
@@ -846,13 +875,19 @@ impl Kind {
     pub fn of_arity(arity: usize) -> Kind {
         Kind {
             arity,
-            levity: Levity::Lifted,
+            unlifted: false,
         }
     }
 
-    /// The kind of a primitive with the given levity (`Int#` is `TYPE IntRep`).
-    pub fn of_levity(levity: Levity) -> Kind {
-        Kind { arity: 0, levity }
+    /// The kind of an UNBOXED primitive (`Int#` is `TYPE IntRep`).
+    ///
+    /// There is no `of_lifted`: a lifted type is [`Kind::TYPE`] or
+    /// [`Kind::of_arity`], and both are the `unlifted: false` case.
+    pub fn of_unlifted() -> Kind {
+        Kind {
+            arity: 0,
+            unlifted: true,
+        }
     }
 
     /// How many type arguments this kind still expects (`0` for `*`).
@@ -868,12 +903,7 @@ impl Kind {
 
     /// Whether this kind is a LIFTED type (`*` exactly).
     pub fn is_lifted(self) -> bool {
-        self.arity == 0 && self.levity.is_lifted()
-    }
-
-    /// The levity axis of this kind.
-    pub fn levity(self) -> Levity {
-        self.levity
+        self.arity == 0 && !self.unlifted
     }
 
     /// Apply this kind to `n` type arguments, if it accepts that many.
@@ -884,7 +914,7 @@ impl Kind {
     pub fn applied_to(self, n: usize) -> Option<Kind> {
         Some(Kind {
             arity: self.arity.checked_sub(n)?,
-            levity: self.levity,
+            unlifted: self.unlifted,
         })
     }
 }
@@ -893,7 +923,7 @@ impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // An unlifted type is not `*`; say so, in GHC's vocabulary, so a
         // diagnostic naming the kind does not claim the type is lifted.
-        if self.arity == 0 && !self.levity.is_lifted() {
+        if self.arity == 0 && self.unlifted {
             return f.write_str("an unlifted type");
         }
         f.write_str("*")?;
@@ -1896,12 +1926,11 @@ pub struct TypeEnv {
 /// `ghc-prim:GHC.Prim` plus the representation wrappers of `GHC.Types` /
 /// `GHC.Num.Integer`.
 ///
-/// It is NOT a language module: it is tokenized with
-/// [`crate::lexer::tokenize_with`]`(…, true)`, because Haskell 2010 (report
-/// §2.2) makes `#` an ordinary symbol character — measured, `x# = 1` is a GHC
-/// parse error without `MagicHash` — while GHC's own primitive modules spell
-/// their types `Int#`/`Double#`/`ByteArray#`. Keeping that spelling here, and
-/// only here, is what lets a user program treat `#` as the operator it is.
+/// It is NOT a language module: Haskell 2010 (report §2.2) makes `#` an ordinary
+/// symbol character — measured, `x# = 1` is a GHC parse error without
+/// `MagicHash` — so NO text the language reads spells `Int#`. The primitive
+/// names are values the compiler BUILDS; their shapes live in
+/// [`crate::types::compiler::Compiler::shapes`].
 ///
 /// Measured on GHC 9.10.3, three facts this module mirrors:
 ///
@@ -2947,15 +2976,6 @@ impl Source {
             Source::Builtin | Source::File(_) => None,
         }
     }
-
-    /// Whether this module's text may spell `Int#`-style primitives.
-    ///
-    /// Derived, never stated: it is the OWNER that decides, not a flag a caller
-    /// can set. `tokenize_with` still enforces it — this only says which mode to
-    /// ask for.
-    pub fn allows_hash_names(&self) -> bool {
-        matches!(self, Source::Embedded(_))
-    }
 }
 
 /// One `import`.
@@ -3423,10 +3443,9 @@ fn import_embedded_module(
     env: &mut TypeEnv,
     module: ModuleId,
     src: &str,
-    allow_hash_names: bool,
     exports: Option<&[&str]>,
 ) -> Vec<crate::ast::Decl> {
-    let toks = crate::lexer::tokenize_with(src, allow_hash_names);
+    let toks = crate::lexer::tokenize(src);
     debug_assert!(toks.is_ok(), "prelude must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
     debug_assert!(
@@ -4389,7 +4408,6 @@ impl TypeEnv {
                         module,
                         NameKind::Abstract {
                             arity: tyvars.len(),
-                            levity: Levity::Lifted,
                             data: DataInfo::Opaque,
                             handle: true,
                         },
@@ -5299,13 +5317,7 @@ impl TypeEnv {
         self.imported_modules.insert(import.name.clone());
 
         // 3. Its own declarations into ITS OWN table.
-        let decls = import_embedded_module(
-            self,
-            id,
-            text,
-            import.source.allows_hash_names(),
-            import.only,
-        );
+        let decls = import_embedded_module(self, id, text, import.only);
         // The module's BODIES, beside the names it owns.
         if let Some(module) = self.modules.get_mut(&id) {
             module.bodies = decls.clone();
@@ -6015,10 +6027,7 @@ impl TypeEnv {
     /// living in a second registry that described the same type again.
     pub fn scalar_of(&self, name: &str) -> Option<ScalarType> {
         self.declarations_of(name).find_map(|b| match &b.kind {
-            NameKind::Scalar { vty, levity } => Some(ScalarType {
-                vty: vty.clone(),
-                levity: *levity,
-            }),
+            NameKind::Scalar { vty } => Some(ScalarType { vty: vty.clone() }),
             _ => None,
         })
     }
@@ -6034,14 +6043,8 @@ impl TypeEnv {
                 continue;
             };
             for (n, b) in &syms.declared {
-                if let NameKind::Scalar { vty, levity } = &b.kind {
-                    out.push((
-                        n.clone(),
-                        ScalarType {
-                            vty: vty.clone(),
-                            levity: *levity,
-                        },
-                    ));
+                if let NameKind::Scalar { vty } = &b.kind {
+                    out.push((n.clone(), ScalarType { vty: vty.clone() }));
                 }
             }
         }
@@ -6423,10 +6426,7 @@ impl TypeEnv {
         self.declarations_of_graph(name, from)
             .into_iter()
             .find_map(|b| match &b.kind {
-                NameKind::Scalar { vty, levity } => Some(ScalarType {
-                    vty: vty.clone(),
-                    levity: *levity,
-                }),
+                NameKind::Scalar { vty } => Some(ScalarType { vty: vty.clone() }),
                 _ => None,
             })
     }
@@ -6818,10 +6818,12 @@ impl TypeEnv {
             return self.type_expr_kind(target, Span::new(0, 0)).ok().flatten();
         }
         match self.type_entry(name)? {
-            // A scalar's kind is its LEVITY: `Int` is `*`, `Int#` is
-            // `TYPE IntRep`. This is the ONE place the registry's levity answer
-            // becomes a kind, so no consumer can disagree with it.
-            TypeEntry::Scalar(s) => Some(Kind::of_levity(s.levity)),
+            // An UNBOXED type is unlifted: `Int` is `*`, `Int#` is
+            // `TYPE IntRep`. ASKED OF THE TYPE, never of a stored flag — the
+            // only unboxed values are `ValueTy::Prim`, so `matches!` IS the
+            // levity rule and cannot disagree with itself.
+            TypeEntry::Scalar(s) if matches!(s.vty, ValueTy::Prim(_)) => Some(Kind::of_unlifted()),
+            TypeEntry::Scalar(_) => Some(Kind::TYPE),
             TypeEntry::Newtype => Some(Kind::of_arity(
                 self.newtype_info(name).map_or(0, |i| i.arity()),
             )),
@@ -9611,7 +9613,6 @@ mod resolution_tests {
             1,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9622,7 +9623,6 @@ mod resolution_tests {
             1,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9684,7 +9684,6 @@ mod resolution_tests {
             lib,
             NameKind::Abstract {
                 arity: 1,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9710,7 +9709,6 @@ mod resolution_tests {
             a,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9722,7 +9720,6 @@ mod resolution_tests {
             b,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9766,7 +9763,6 @@ mod resolution_tests {
             m,
             NameKind::Abstract {
                 arity: 1,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9815,7 +9811,6 @@ mod arity_tests {
             1,
             NameKind::Abstract {
                 arity: 2,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9875,7 +9870,6 @@ mod module_symbols_tests {
             a,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9887,7 +9881,6 @@ mod module_symbols_tests {
             b,
             NameKind::Abstract {
                 arity: 1,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9919,7 +9912,6 @@ mod ownership_resolution_tests {
             d,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9945,7 +9937,6 @@ mod ownership_resolution_tests {
             b,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -9957,7 +9948,6 @@ mod ownership_resolution_tests {
             c,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -10016,7 +10006,6 @@ mod ownership_resolution_tests {
             1,
             NameKind::Abstract {
                 arity: 0,
-                levity: Levity::Lifted,
                 data: DataInfo::Opaque,
                 handle: true,
             },
@@ -10028,7 +10017,6 @@ mod ownership_resolution_tests {
                 1,
                 NameKind::Abstract {
                     arity: 0,
-                    levity: Levity::Lifted,
                     data: DataInfo::Opaque,
                     handle: true,
                 }
