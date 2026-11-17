@@ -360,24 +360,21 @@ fn ffi_distinguishes_buffer_elements() {
 
 #[test]
 fn the_prelude_instances_name_the_legal_element() {
-    // The prelude's `Num`/`Buffer` instances use MONOMORPHIC instance heads
-    // naming `Double` — legal Haskell 2010 §4.3.1 heads that need no dictionary
-    // builder. A variable-headed head would advertise an instance for every
-    // element while the element is checked.
+    // The prelude's `Num`/`Buffer` instances take a VARIABLE argument —
+    // `instance Num a => Num (FixedBuffer a)`, `instance Buffer (FixedBuffer a)`
+    // — because §4.3.2 forbids a concrete argument in a head (measured: GHC
+    // 9.10.3 with -XHaskell2010 rejects `instance Buffer (FixedBuffer Double)`).
+    // The ELEMENT is enforced at its use sites, which is what this file pins.
     let env = TypeEnv::with_builtins();
     let from = catalog(&env);
     for class in ["Num", "Buffer"] {
         assert!(
-            env.instance_of(class, "FixedBuffer Double", from).is_some(),
-            "`instance {class} (FixedBuffer Double)` must register"
+            env.instance_of(class, "FixedBuffer", from).is_some(),
+            "`instance {class} (FixedBuffer a)` must register"
         );
         assert!(
-            env.instance_of(class, "Tape Double", from).is_some(),
-            "`instance {class} (Tape Double)` must register"
-        );
-        assert!(
-            env.instance_of(class, "FixedBuffer", from).is_none(),
-            "no variable-headed `instance {class} (FixedBuffer a)` key may exist"
+            env.instance_of(class, "Tape", from).is_some(),
+            "`instance {class} (Tape a)` must register"
         );
     }
 }

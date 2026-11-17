@@ -23,10 +23,15 @@ fn signal_prelude_registers_fixedbuffer_and_buffer() {
     assert!(env.is_buffer_ctor("FixedBuffer"));
     assert!(env.class_of("Buffer", catalog(&env)).is_some());
     let from = catalog(&env);
+    // The prelude declares `instance Buffer (FixedBuffer a)` — §4.3.2 requires a
+    // VARIABLE argument, so the element cannot be named in the head (GHC
+    // 9.10.3 with -XHaskell2010 rejects `instance Buffer (FixedBuffer Double)`).
+    // The element is enforced where it is used; the instance's key is the
+    // constructor's own name.
+    assert!(env.instance_of("Buffer", "FixedBuffer", from).is_some());
     assert!(env
         .instance_of("Buffer", "FixedBuffer Double", from)
-        .is_some());
-    assert!(env.instance_of("Buffer", "FixedBuffer", from).is_none());
+        .is_none());
 }
 
 #[test]

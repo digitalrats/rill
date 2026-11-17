@@ -123,19 +123,21 @@ fn buffer_is_a_numeric_subclass_and_reuses_the_operators() {
     // Through OWNERSHIP: the instances reachable from the prelude chain.
     let from = top_scope(&e);
     let has = |k: &str| e.instance_of("Buffer", k, from).is_some();
-    // The instance head is MONOMORPHIC in the element and fully concrete, so the
-    // registry key is the whole applied type — `FixedBuffer Double`, not the
-    // bare constructor. That is what makes the element part of the instance:
-    // there is no `Buffer (FixedBuffer Int)` dictionary to select.
-    assert!(
-        has("FixedBuffer Double"),
-        "`FixedBuffer Double` is a Buffer"
-    );
-    assert!(has("Tape Double"), "`Tape Double` is a Buffer");
-    // Control: no element-free / other-element key exists, because the element
-    // is checked and the instance head names the one legal element.
-    assert!(!has("FixedBuffer"), "no element-free key");
-    assert!(!has("FixedBuffer Int"), "no Int-element key");
+    // The head is `Buffer (FixedBuffer a)` — §4.3.2 requires the argument to be
+    // a type VARIABLE, so the element can no longer be named IN the head (GHC
+    // 9.10.3 with -XHaskell2010 rejects `instance Buffer (FixedBuffer Double)`:
+    // `All instance types must be of the form (T a1 ... an)`). The element is
+    // therefore enforced where it is USED — `wrong_buffer_element_error`
+    // (`types/ty.rs`), pinned by `tests/buffer_element.rs`.
+    //
+    // What this test still owns: the instance exists under the constructor's
+    // own key, and no ELEMENT-QUALIFIED key is minted (a `Buffer (FixedBuffer
+    // Int)` registry entry would mean the element had become part of the
+    // instance identity, which it no longer is).
+    assert!(has("FixedBuffer"), "`Buffer (FixedBuffer a)` is registered");
+    assert!(has("Tape"), "`Buffer (Tape a)` is registered");
+    assert!(!has("FixedBuffer Double"), "no element-qualified key");
+    assert!(!has("FixedBuffer Int"), "no element-qualified key");
 }
 
 #[test]
