@@ -121,24 +121,39 @@ fn an_undeclared_type_name_is_rejected() {
         .expect("a registered type name must be accepted");
 }
 
+/// `Char` is `data Char = C# Char#` — a REGISTERED declared type, like `Int`.
+///
+/// This replaced `char_is_still_undeclared_for_now`, which asserted the opposite
+/// because `Char` had no payload yet. That test's guarantee — "an UNREGISTERED
+/// name is rejected, never turned into a phantom" — is unaffected and stays
+/// pinned by `an_undeclared_type_name_is_rejected`; what changed is that `Char`
+/// now has a payload.
 #[test]
-fn char_is_still_undeclared_for_now() {
-    // `Char` is a real Haskell 2010 type, but rill has no `Char` payload yet
-    // (that is a later sub-task). Until it is REGISTERED it must be rejected —
-    // accepting an undeclared name would resurrect the phantom-type defect for
-    // the one name the next task is about to make real. `Integer` shows the
-    // other half of the rule: registered, so accepted.
-    let err = compile_err("f :: Char -> Char; f x = x; main = f 1;");
-    assert!(
-        err.contains("unknown type name `Char`"),
-        "`Char` must be rejected until it is a registered type, got: {err}"
-    );
-
-    // The registry agrees, and knows nothing about a `Char` value type.
+fn char_is_a_registered_declared_type() {
     let env = TypeEnv::with_builtins();
-    assert_eq!(env.type_entry("Char"), None);
-    assert_eq!(env.vty_of_name("Char"), None);
-    assert!(!env.is_type_name("Char"));
+    assert!(env.is_type_name("Char"), "`Char` is a declared type");
+    assert_eq!(
+        env.vty_of_name("Char"),
+        Some(ValueTy::Con(env.intern("Char"), Vec::new())),
+        "`Char` denotes the zero-argument application, like `Int`/`Double`"
+    );
+    // Its constructor is `C#`, and it is NOT a record (no field labels) —
+    // exactly GHC's `data Char = C# Char#`.
+    let from = env
+        .module_named("Compiler")
+        .expect("`Char` is declared by the compiler module");
+    assert!(
+        env.data_of("Char", from).is_some(),
+        "`Char` has a declared shape"
+    );
+    assert!(
+        !env.ctor_is_record("Char", "C#", from),
+        "`C#` is positional, not a record"
+    );
+    assert!(env.is_constructor("C#", from), "`C#` is a constructor name");
+    // A signature naming it compiles, and a literal inhabits it.
+    assert!(compile("f :: Char -> Char; f c = c; main = f 'a'").is_ok());
+    assert_eq!(env.type_entry("Float"), None, "`Float` is still absent");
 }
 
 #[test]

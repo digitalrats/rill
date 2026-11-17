@@ -19,6 +19,12 @@ pub enum Tok {
     Ident(String),
     /// String literal, e.g. `"cutoff"`.
     Str(String),
+    /// Character literal, e.g. `'a'`.
+    ///
+    /// Haskell 2010 §2.6: a char literal names a nullary constructor of the
+    /// type `Char`. The escapes are the ordinary ones (`\n`, `\t`, `\\`,
+    /// `\'`); a literal is ONE character.
+    Ch(char),
     /// `_`
     Wire,
     /// `!` — a bang marker (`!x`) when attached to its operand, otherwise the
@@ -845,6 +851,65 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
                 _ => Tok::Ident(text.to_string()),
             };
             out.push(Token { tok, span });
+            continue;
+        }
+        if c == b'\'' {
+            // `'a'` — a CHARACTER literal (§2.6). One character, with the
+            // escapes a Haskell source may write. `'` never starts anything
+            // else in rill's grammar (there is no name-quoting form), so this
+            // arm is unambiguous.
+            i += 1;
+            if i >= bytes.len() {
+                return Err(CompileError::Lex {
+                    msg: "unterminated character literal".into(),
+                    span: Span::new(start, bytes.len()),
+                });
+            }
+            let ch = if bytes[i] == b'\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    return Err(CompileError::Lex {
+                        msg: "unterminated character escape".into(),
+                        span: Span::new(start, bytes.len()),
+                    });
+                }
+                let esc = match bytes[i] {
+                    b'n' => '\n',
+                    b't' => '\t',
+                    b'r' => '\r',
+                    b'\\' => '\\',
+                    b'\'' => '\'',
+                    b'"' => '"',
+                    b'0' => '\0',
+                    other => {
+                        return Err(CompileError::Lex {
+                            msg: format!("unknown character escape `\\{}`", other as char),
+                            span: Span::new(start, i + 1),
+                        })
+                    }
+                };
+                i += 1;
+                esc
+            } else {
+                let s = &src[i..];
+                let ch = s.chars().next().ok_or_else(|| CompileError::Lex {
+                    msg: "unterminated character literal".into(),
+                    span: Span::new(start, i),
+                })?;
+                i += ch.len_utf8();
+                ch
+            };
+            if i >= bytes.len() || bytes[i] != b'\'' {
+                return Err(CompileError::Lex {
+                    msg: "a character literal holds exactly one character".into(),
+                    span: Span::new(start, i),
+                });
+            }
+            i += 1;
+            out.push(Token {
+                tok: Tok::Ch(ch),
+                span: Span::new(start, i),
+            });
             continue;
         }
         if c == b'"' {

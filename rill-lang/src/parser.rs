@@ -388,6 +388,7 @@ fn is_atom_start(tok: &Tok) -> bool {
             | Tok::Int(_)
             | Tok::FractionalLit(..)
             | Tok::Str(_)
+            | Tok::Ch(_)
             | Tok::LParen
             | Tok::LBrace
             | Tok::LBracket
@@ -467,6 +468,7 @@ fn is_pattern_start(tok: &Tok) -> bool {
             | Tok::Int(_)
             | Tok::FractionalLit(..)
             | Tok::Str(_)
+            | Tok::Ch(_)
             | Tok::Wire
             | Tok::LParen
             | Tok::Bang
@@ -785,6 +787,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(Pattern::LitStr(s.clone()))
             }
+            Tok::Ch(c) => {
+                self.bump();
+                Ok(Pattern::LitCh(*c))
+            }
             Tok::Ident(name) => {
                 // `true` / `false` are ALIASES of the constructors `True` /
                 // `False`, so they are constructor patterns here — a lowercase
@@ -897,7 +903,12 @@ impl<'a> Parser<'a> {
     fn parse_lambda_param(&mut self) -> Result<(Param, Option<Pattern>), CompileError> {
         let starts_pattern = matches!(
             self.peek().tok,
-            Tok::LParen | Tok::LBracket | Tok::Int(_) | Tok::FractionalLit(..) | Tok::Str(_)
+            Tok::LParen
+                | Tok::LBracket
+                | Tok::Int(_)
+                | Tok::FractionalLit(..)
+                | Tok::Str(_)
+                | Tok::Ch(_)
         ) || matches!(&self.peek().tok, Tok::Ident(n) if n.chars().next().is_some_and(char::is_uppercase));
         if !starts_pattern {
             let param = self.parse_param()?;
@@ -1353,7 +1364,9 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::RBracket)?;
                 Ok(Pattern::Ctor("[]".to_string(), Vec::new()))
             }
-            Tok::Int(_) | Tok::FractionalLit(..) | Tok::Str(_) | Tok::Wire => self.parse_pattern(),
+            Tok::Int(_) | Tok::FractionalLit(..) | Tok::Str(_) | Tok::Ch(_) | Tok::Wire => {
+                self.parse_pattern()
+            }
             Tok::Ident(name) => {
                 // An uppercase name is a CONSTRUCTOR pattern here, and a
                 // constructor's arguments are not part of one atom: `f Just x`
@@ -1387,6 +1400,7 @@ impl<'a> Parser<'a> {
             | Tok::Int(_)
             | Tok::FractionalLit(..)
             | Tok::Str(_)
+            | Tok::Ch(_)
             | Tok::Wire
             | Tok::LParen
             // `[]` is a pattern argument: `f [] = …` (Haskell 2010 §3.7).
@@ -3114,6 +3128,9 @@ impl<'a> Parser<'a> {
                 t.span,
             )),
             Tok::Str(s) => Ok(Expr::Str(s, t.span)),
+            // `'a'` — a character literal, `C#` applied to its code point
+            // (Haskell 2010 §6.1.2: the literals are the type's constructors).
+            Tok::Ch(c) => Ok(Expr::Ch(c, t.span)),
             Tok::Question => {
                 let start = t.span.start;
                 let (name, _) = self.expect_ident()?;

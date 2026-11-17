@@ -104,6 +104,8 @@ pub enum Pattern {
     FractionalLit(Box<BigRational>, String),
     /// String literal.
     LitStr(String),
+    /// A character literal pattern (`'a'`), matched against `Char`.
+    LitCh(char),
     /// Constructor application with (possibly nested) argument patterns.
     ///
     /// `True` / `False` are ordinary constructor patterns of the Prelude's
@@ -193,6 +195,9 @@ pub enum Expr {
     Void(Span),
     /// String literal, e.g. `"cutoff"`.
     Str(String, Span),
+    /// Character literal, e.g. `'a'` — Haskell 2010 §6.1.2 makes it a nullary
+    /// constructor of `Char`.
+    Ch(char, Span),
     /// A HANDLE to a name — a definition or a bound parameter.
     ///
     /// This is what GHC Core calls a `Var`: the thing β-reduction substitutes
@@ -675,6 +680,7 @@ impl Expr {
             | Expr::FractionalLit(_, _, s)
             | Expr::Void(s)
             | Expr::Str(_, s)
+            | Expr::Ch(_, s)
             | Expr::Ref(_, s)
             | Expr::Neg(_, s) => *s,
             Expr::Do { span, .. } => *span,

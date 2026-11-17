@@ -502,6 +502,23 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             write!(buf, "{text}").ok();
             Ok(())
         }
+        Expr::Ch(c, _) => {
+            // A char literal is written with single quotes and its escapes.
+            write!(
+                buf,
+                "'{}'",
+                match c {
+                    '\n' => "\\n".to_string(),
+                    '\t' => "\\t".to_string(),
+                    '\r' => "\\r".to_string(),
+                    '\\' => "\\\\".to_string(),
+                    '\'' => "\\'".to_string(),
+                    other => other.to_string(),
+                }
+            )
+            .ok();
+            Ok(())
+        }
         Expr::Str(s, _) => {
             write!(buf, "\"{s}\"").ok();
             Ok(())
@@ -792,6 +809,9 @@ fn render_pattern(p: &Pattern, buf: &mut String) {
         }
         Pattern::LitStr(s) => {
             write!(buf, "\"{s}\"").ok();
+        }
+        Pattern::LitCh(c) => {
+            write!(buf, "'{c}'").ok();
         }
         Pattern::Ctor(n, args) => {
             write!(buf, "{n}").ok();

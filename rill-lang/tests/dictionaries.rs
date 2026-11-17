@@ -1059,9 +1059,11 @@ fn scalar_and_buffer_abs_both_have_an_instruction_now() {
         "buffer `abs` executes too, through the same instruction; report = {:?}",
         missing_kernels(&buffer)
     );
+    // `instance Num a => Num (FixedBuffer a)` — the head's argument is a
+    // VARIABLE (§4.3.2), so the registry key is the constructor's own name.
     assert!(
-        has(&buffer, "Num", "FixedBuffer Double"),
-        "the buffer `Num` dictionary is keyed by its applied head, table = {:?}",
+        has(&buffer, "Num", "FixedBuffer"),
+        "the buffer `Num` dictionary is keyed by the constructor, table = {:?}",
         table(&buffer)
     );
 }

@@ -3537,6 +3537,10 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // `unknown type name` at its first use — measured: the Prelude failed to
     // load with exactly that message once the scalar leaves were removed.
     ("Int", 0),
+    // `data Char = C# Char#` is a SHAPE in [`Compiler::shapes`]; the kind
+    // registry needs the name too, or `f :: Char -> Int` reports
+    // `unknown type name 'Char'` (measured before this entry existed).
+    ("Char", 0),
     ("Double", 0),
     // `Integer` is `data Integer = IS Int# | IP ByteArray# | IN ByteArray#`,
     // declared as a SHAPE in [`Compiler::shapes`] because its payloads are the
@@ -7967,6 +7971,7 @@ impl TypeEnv {
             | Expr::FractionalLit(..)
             | Expr::Void(..)
             | Expr::Str(..)
+            | Expr::Ch(..)
             | Expr::Ref(..) => Ok(()),
         }
     }

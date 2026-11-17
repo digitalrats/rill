@@ -807,6 +807,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
         | Expr::FractionalLit(..)
         | Expr::Void(..)
         | Expr::Str(..)
+        | Expr::Ch(..)
         | Expr::Ref(..)) => other,
     })
 }

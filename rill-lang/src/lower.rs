@@ -5604,6 +5604,18 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok((dst, ValueTy::String))
             }
+            Expr::Ch(c, _) => {
+                // `data Char = C# Char#` — GHC's own declaration. `Char#` is an
+                // unlifted code point, so the payload IS the number: the same
+                // representation `Int` uses (`Value::Int` is simultaneously `7#`
+                // and `I# 7#`). No new arena leaf is needed for the SAME reason.
+                let dst = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstInt {
+                    dst,
+                    value: *c as u32 as i64,
+                });
+                Ok((dst, ValueTy::Con(self.env.intern("Char"), Vec::new())))
+            }
             Expr::ListLit(elems, _) => {
                 // `[]` is `Nil` — the only empty-list representation.
                 if elems.is_empty() {
@@ -10482,7 +10494,8 @@ impl<'a> Lowerer<'a> {
             Expr::IntegerLit(_, _)
             | Expr::FractionalLit(_, _, _)
             | Expr::Void(_)
-            | Expr::Str(_, _) => {}
+            | Expr::Str(_, _)
+            | Expr::Ch(_, _) => {}
             // A kernel is a compiler instruction, not a call to a named
             // definition: the callee contributes no capture (there is no name),
             // and only the arguments can carry free variables.
@@ -11916,6 +11929,16 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
+            Pattern::LitCh(c) => {
+                // The payload IS the code point (`Char#` is unlifted), so the
+                // test compares numbers exactly as an `Int` literal test does.
+                let lit_reg = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstInt {
+                    dst: lit_reg,
+                    value: *c as u32 as i64,
+                });
+                Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
+            }
             Pattern::Ctor(name, args) => {
                 // A NEWTYPE constructor pattern is an unconditional UNWRAP: the
                 // wrapper has one constructor, so there is no tag to compare and
@@ -12866,9 +12889,11 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 .collect(),
             *span,
         ),
-        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Void(_) | Expr::Str(_, _) => {
-            e.clone()
-        }
+        Expr::IntegerLit(_, _)
+        | Expr::FractionalLit(_, _, _)
+        | Expr::Void(_)
+        | Expr::Str(_, _)
+        | Expr::Ch(_, _) => e.clone(),
     }
 }
 
@@ -13041,7 +13066,8 @@ fn body_carries_class_demand(
         | Expr::IntegerLit(..)
         | Expr::FractionalLit(..)
         | Expr::Void(..)
-        | Expr::Str(..) => {}
+        | Expr::Str(..)
+        | Expr::Ch(..) => {}
         Expr::Apply { callee, arg, .. } => {
             kids.push(callee.as_ref());
             kids.push(arg.as_ref());

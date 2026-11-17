@@ -72,6 +72,14 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
             "ByteArray#".to_string(),
             scalar(ValueTy::Prim(names.intern("ByteArray#"))),
         ),
+        // `Char#` is the char's unlifted payload, exactly like `Int#`.
+        // Measured on GHC 9.10.3: `:info Char` is `data Char = C# Char#`, and
+        // §6.1.2 makes `Char` an enumeration whose literals are its nullary
+        // constructors.
+        (
+            "Char#".to_string(),
+            scalar(ValueTy::Prim(names.intern("Char#"))),
+        ),
     ]
 }
 
@@ -267,6 +275,22 @@ impl Compiler {
             DataInfo::Data(vec![ConstructorInfo {
                 name: "()".to_string(),
                 fields: Vec::new(),
+            }]),
+        );
+        // `data Char = C# Char#` — GHC's own declaration (measured: `:info Char`
+        // is `data Char = C# Char#`, defined in ghc-prim:GHC.Types). A DECLARED
+        // sum with one constructor over an unlifted payload, exactly like `Int`
+        // and `Double`; Haskell 2010 §6.1.2 makes the character literals its
+        // constructors.
+        shapes.insert(
+            "Char".to_string(),
+            DataInfo::Data(vec![ConstructorInfo {
+                name: "C#".to_string(),
+                fields: vec![ConstructorField {
+                    name: None,
+                    ty: ValueTy::Prim(names.intern("Char#")),
+                    strict: false,
+                }],
             }]),
         );
         shapes.insert(

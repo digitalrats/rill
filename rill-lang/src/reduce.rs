@@ -356,6 +356,7 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
         // the match exhaustive without a `_` arm.
         Expr::IntegerLit(..)
         | Expr::FractionalLit(..)
+        | Expr::Ch(..)
         | Expr::Void(_)
         | Expr::Str(..)
         | Expr::Ref(..) => {}

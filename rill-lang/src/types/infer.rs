@@ -1914,7 +1914,8 @@ fn collect_static_calls(
         Expr::Ref(_, _)
         | Expr::IntegerLit(_, _)
         | Expr::FractionalLit(_, _, _)
-        | Expr::Str(_, _) => {}
+        | Expr::Str(_, _)
+        | Expr::Ch(_, _) => {}
         Expr::Neg(inner, _) => collect_static_calls(inner, src, bound, nodes, out),
         Expr::Let { decls, body, .. } => {
             let mut inner = bound.clone();
@@ -7281,12 +7282,13 @@ fn bind_pattern(
             }
             Ok(())
         }
-        Pattern::IntegerLit(_) | Pattern::FractionalLit(..) | Pattern::LitStr(_) => {
-            Err(CompileError::Type {
-                msg: "literal pattern requires a scalar scrutinee".into(),
-                span: arm_span,
-            })
-        }
+        Pattern::IntegerLit(_)
+        | Pattern::FractionalLit(..)
+        | Pattern::LitStr(_)
+        | Pattern::LitCh(_) => Err(CompileError::Type {
+            msg: "literal pattern requires a scalar scrutinee".into(),
+            span: arm_span,
+        }),
         // A bang pattern forces the matched value at runtime but does not change
         // its type: bind/check the inner pattern.
         Pattern::Bang(inner) => bind_pattern(ctx, inner, vty, fallback_sum, arm_span),
@@ -7366,6 +7368,13 @@ fn check_scalar_pattern(
             &ctx.env,
             scrutinee_vty,
             &ValueTy::String,
+            &mut ctx.subst,
+            arm_span,
+        ),
+        Pattern::LitCh(_) => unify_value(
+            &ctx.env,
+            scrutinee_vty,
+            &ValueTy::Con(ctx.env.intern("Char"), Vec::new()),
             &mut ctx.subst,
             arm_span,
         ),
@@ -7660,6 +7669,12 @@ fn infer_expr_expected(
         // and a hand-built application of the same kernel cannot disagree.
         Expr::Kernel { kernel, args, span } => infer_kernel(ctx, *kernel, args, *span, expected),
         Expr::Str(_, _) => Ok(ArrowTy::value_channel(ValueTy::String)),
+        // `Char` is `data Char = C# Char#` (GHC's own declaration), so a
+        // character literal has the declared application, not a leaf.
+        Expr::Ch(_, _) => Ok(ArrowTy::value_channel(ValueTy::Con(
+            ctx.env.intern("Char"),
+            Vec::new(),
+        ))),
         Expr::Let {
             decls,
             body,
