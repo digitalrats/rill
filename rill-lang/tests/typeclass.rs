@@ -915,7 +915,7 @@ fn a_nullary_method_inside_a_buffer_operand_still_resolves() {
     let mut ffi = ForeignRegistry::<f32>::new();
     rill_lang::register::register_foreign_generators(&mut ffi);
     let src = "module Test where\ntypeclass Zero a where { zero: a; }\n\
-               instance Zero (FixedBuffer Double) where { zero = sine 440.0 0.5 0.0; }\n\
+               instance Zero (FixedBuffer a) where { zero = sine 440.0 0.5 0.0; }\n\
                x :: FixedBuffer Double = sine 440.0 0.5 0.0 + zero;\n\
                main = 0.0;";
     let ir = rill_lang::compile_eval::<f32, 256>(src, "x", Mode::Complete)
@@ -923,7 +923,7 @@ fn a_nullary_method_inside_a_buffer_operand_still_resolves() {
     assert!(
         ir.dicts
             .iter()
-            .any(|d| d.class == "Zero" && d.ty_key == "FixedBuffer Double"),
+            .any(|d| d.class == "Zero" && d.ty_key == "FixedBuffer"),
         "`zero` must select `Zero (FixedBuffer Double)`; table = {:?}",
         ir.dicts
             .iter()

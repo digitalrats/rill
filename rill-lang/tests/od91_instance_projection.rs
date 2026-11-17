@@ -7,10 +7,15 @@ use rill_lang::ffi::ForeignRegistry;
 
 #[test]
 fn a_field_projection_works_in_an_instance_body_with_an_applied_head() {
+    // `instance R (S Double)` is ILLEGAL under §4.3.2 (a head argument must be a
+    // type VARIABLE; measured on GHC 9.10.3 with -XHaskell2010). The projection
+    // this test is about is expressed over a NOMINAL wrapper, which is legal and
+    // keeps the guarantee: a field projection inside an instance body resolves.
     let src = "data S a b = S { unS: a };\n\
-               typeclass R m where { r: m Double -> Double; }\n\
-               instance R (S Double) where { r x = x.unS; }\n\
-               main = do { write (Just (show (r (S { unS: 7.0 })))) stdout; return () };";
+               newtype SD = SD (S Double Int);\n\
+               typeclass R m where { r: m -> Double; }\n\
+               instance R SD where { r x = case x of { SD s -> s.unS; }; }\n\
+               main = do { write (Just (show (r (SD (S { unS: 7.0 }))))) stdout; return () };";
     let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
         src,
         rill_lang::WorldConfig {

@@ -817,20 +817,26 @@ fn seat_builds_one_dictionary_per_descriptor_in_order() {
 #[test]
 fn a_dictionary_and_its_instance_agree_on_the_type() {
     // `ty_key` is the instance registry's own identity, so a dictionary can
-    // never describe a type its instance does not. `Tuple2 Int Int` is the sharp
-    // case: the full applied spelling, not the bare `Tuple2` head.
+    // never describe a type its instance does not. TWO distinct instance types
+    // are the sharp case: the dictionary must be keyed by the type that was
+    // selected, and each instance by its own key.
+    //
+    // The head used to be `Size (Tuple2 Int Int)`, which GHC 9.10.3 REJECTS
+    // under -XHaskell2010 (a head argument must be a type VARIABLE). A nominal
+    // type is the legal way to name a distinct instance type.
     let decls = r#"
+data PairIdx = PairIdx { pLo: Int, pHi: Int };
 typeclass Size a where { size: a -> Int; }
 instance Size Int where { size x = 1; }
-instance Size (Tuple2 Int Int) where { size p = 2; }
-on_pair p :: Tuple2 Int Int -> Int = size p;
+instance Size PairIdx where { size p = 2; }
+on_pair p :: PairIdx -> Int = size p;
 on_int x :: Int -> Int = size x;
 "#;
-    let src = format!("{decls}\nmain = on_pair ((1, 2)) + on_int 5;");
+    let src = format!("{decls}\nmain = on_pair (PairIdx {{ pLo: 1, pHi: 2 }}) + on_int 5;");
     let ir = ir_of(&src);
     assert!(
-        has(&ir, "Size", "Tuple2 Int Int"),
-        "a concrete instance head keys by its FULL applied type, table = {:?}",
+        has(&ir, "Size", "PairIdx"),
+        "a concrete instance keys by its OWN type, table = {:?}",
         table(&ir)
     );
     assert!(
@@ -850,7 +856,8 @@ on_int x :: Int -> Int = size x;
         2,
         "one dictionary per distinct instance key, not per spelling; got {size_keys:?}"
     );
-    let world = eval(decls, "on_pair ((1, 2)) + on_int 5").expect("the program must run");
+    let world = eval(decls, "on_pair (PairIdx { pLo: 1, pHi: 2 }) + on_int 5")
+        .expect("the program must run");
     assert_eq!(world.dict_consistency(), Vec::<String>::new());
     assert_eq!(
         out_value(&world),
