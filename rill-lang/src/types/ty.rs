@@ -2357,17 +2357,22 @@ instance Eq (Ratio a) where {
 --  that path resolves AFTER the definition-site arms, and a user
 --  `__ratio_percent` answered `a / b` with `7/1` when it did.)
 --
---  INTEGER PAYLOAD ONLY. `__ratio_percent` is `Integer -> Integer -> Ratio
---  Integer` because it goes through `gcd`, which is
---  `Integer -> Integer -> Integer` — rill has no `Integral` class, so the
---  Report's `Integral a => …` cannot be written (design A6 / OD-24). The
---  consequence is DELIBERATE and LOUD: the arithmetic methods that reduce
---  (`+ - * /`, `recip`) are typed at `Integer` fields, and a `Ratio Int`
---  arithmetic call is REJECTED with "cannot unify value type Int with
---  Integer" rather than answering an unreduced pair. GHC accepts
---  `Ratio Int` arithmetic; until `Integral` exists the narrowing is a
---  recorded open defect (A6), not a settled behaviour. `negate` and `abs` do
---  not reduce and stay payload-generic.
+--  PAYLOAD-GENERIC, gated by the instance CONTEXT. `Integral` exists
+--  (`typeclass (Real a, Enum a) => Integral a`, with `instance Integral Int`
+--  and `instance Integral Integer`), so the Report's `Integral a => …` is
+--  writable and the arithmetic methods are polymorphic in the field exactly as
+--  Haskell 2010 Table 6.1 has them. `__ratio_percent` itself is typed
+--  `Integer -> Integer -> Ratio Integer` because `gcd` is, and the methods reach
+--  it through their field's own `gcd`; MEASURED, not assumed:
+--  `(1 % 2 :: Ratio Int) + / * / recip / negate` all answer, and a
+--  `Ratio Double` operation is rejected with "no instance of `Integral` for
+--  type `Double`", which is exactly GHC's `No instance for Integral Double`.
+--  `negate` and `abs` do not reduce and stay payload-generic regardless.
+--
+--  (An earlier revision of this comment claimed `Ratio Int` arithmetic was
+--  rejected for want of an `Integral` class. That was FALSE once `Integral`
+--  landed: `OD-39` records the resolution, and its only open half is the
+--  `Buffer` case, not `Ratio`.)
 --
 --  The alternative — leaving the bodies payload-generic and unreduced — was
 --  measured and rejected: `numerator ((1%2) / ((-3)%4))` answered `-4` where
