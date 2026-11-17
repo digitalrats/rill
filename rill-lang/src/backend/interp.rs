@@ -1389,6 +1389,32 @@ enum ArithmeticOperand {
     Absent,
 }
 
+/// Read a declared two-`Integer`-field value (`data Ratio a = a :% a`) as an
+/// exact rational.
+///
+/// `Ratio` is an ordinary declared `data` type, so a runtime `Ratio` is a
+/// `Sum` with two payload fields — the same shape every other constructor
+/// builds. The zero denominator is `Ratio`'s own bottom; anything whose fields
+/// are not `Integer` constructors is not a ratio at all.
+fn ratio_operand<T: Transcendental>(
+    arena: &Arena<Value<T>>,
+    r: ArenaRef,
+) -> Option<ArithmeticOperand> {
+    let Some(Value::Sum(_, fields)) = arena.get(r) else {
+        return None;
+    };
+    if fields.len() != 2 {
+        return None;
+    }
+    match (integer_of(arena, fields[0]), integer_of(arena, fields[1])) {
+        (Some(num), Some(den)) if den != num_bigint::BigInt::ZERO => {
+            Some(ArithmeticOperand::Rational(BigRational::new(num, den)))
+        }
+        (Some(_), Some(_)) => Some(ArithmeticOperand::Bottom),
+        _ => None,
+    }
+}
+
 /// Force a slot's value and classify it as an arithmetic operand. The operand
 /// is read exactly once (forcing may replace the slot's ref), so callers must
 /// not re-read the same register.
@@ -1405,9 +1431,15 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
     match world.arena.get(head) {
         Some(Value::Bottom) => ArithmeticOperand::Bottom,
         Some(Value::Int(i)) => ArithmeticOperand::Int(*i),
+        // A `Sum` is either the `Integer` family (`I#`/`IP`/`IN`) or a
+        // declared `data` value — and `Ratio` is the latter (`data Ratio a =
+        // a :% a`, tag 0). The Integer test runs FIRST because it reads the
+        // tag, so a Ratio does not answer `None` and stop the dispatch: an
+        // Integer-shaped tag wins, anything else falls through to the
+        // two-field ratio arm below.
         Some(Value::Sum(..)) => match integer_of(&world.arena, head) {
             Some(i) => ArithmeticOperand::Integer(i),
-            None => ArithmeticOperand::Absent,
+            None => ratio_operand(&world.arena, head).unwrap_or(ArithmeticOperand::Absent),
         },
         Some(Value::Rational(r)) => ArithmeticOperand::Rational((**r).clone()),
         Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
@@ -1418,20 +1450,6 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
         // faulted with "`fromRational` needs a Rational operand". The literal
         // path hid it: a literal used to emit one fused constant, so this
         // instruction was never reached with a record (OD-74).
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) if fields.len() == 2 => {
-            match (
-                integer_of(&world.arena, fields[0]),
-                integer_of(&world.arena, fields[1]),
-            ) {
-                (Some(num), Some(den)) if den != num_bigint::BigInt::ZERO => {
-                    ArithmeticOperand::Rational(BigRational::new(num, den))
-                }
-                // A zero denominator is `Ratio`'s own bottom; anything else
-                // whose fields are not `Integer` constructors is not a ratio.
-                (Some(_), Some(_)) => ArithmeticOperand::Bottom,
-                _ => ArithmeticOperand::Absent,
-            }
-        }
         _ => ArithmeticOperand::Absent,
     }
 }
@@ -2499,14 +2517,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueFromRational { dst, src, target } => {
             exec_value_from_rational(ir, world, *dst, *src, *target, base, drops)
-        }
-        ValueInstr::ValueConstructRecord { dst, fields } => {
-            world.value_regs[*dst + base] =
-                if let Some(refs) = read_field_refs(ir, world, fields, base) {
-                    alloc_owned(ir, world, Value::Record(refs))
-                } else {
-                    None
-                };
         }
         ValueInstr::ValueConstructSum { dst, ctor, payload } => {
             world.value_regs[*dst + base] =
@@ -5825,7 +5835,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             };
             fields.push(num_ref);
             fields.push(den_ref);
-            world.value_regs[dst] = alloc_owned(ir, world, Value::Record(fields));
+            // `data Ratio a = a :% a` — ONE constructor, so its tag is 0. A
+            // `Ratio` is an ordinary declared `data` value like any other
+            // (`ValueConstructSum`), not a record: the record shape was a
+            // second representation of the same thing.
+            world.value_regs[dst] = alloc_owned(ir, world, Value::Sum(0, fields));
         }
     }
 }

@@ -165,8 +165,11 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
         })
         .collect();
     assert!(
-        names.iter().any(|n| n == "ValueConstructRecord"),
-        "a `Ratio` literal is a constructed record, got {names:?}"
+        names.iter().any(|n| n == "ValueConstructSum"),
+        "a `Ratio` literal is a CONSTRUCTED value — `data Ratio a = a :% a` has \
+         one constructor, so it builds the same `Sum(tag, payload)` shape every \
+         declared `data` builds and there is no record-specific instruction, \
+         got {names:?}"
     );
     assert!(
         !names.iter().any(|n| n == "ValueConstDouble"),

@@ -297,7 +297,6 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueSub { .. }
             | ValueInstr::ValueMul { .. }
             | ValueInstr::ValueDiv { .. }
-            | ValueInstr::ValueConstructRecord { .. }
             | ValueInstr::ValueConstructSum { .. }
             | ValueInstr::ValueBindCell { .. }
             | ValueInstr::ValueReadCell { .. }
@@ -1186,7 +1185,16 @@ impl<'a> Lowerer<'a> {
             fields.push(part_reg);
         }
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructRecord { dst, fields });
+        // `data Ratio a = a :% a` has ONE constructor, so its tag is 0 — the
+        // same `Sum(tag, payload)` shape every other declared `data` builds.
+        // There is no record-specific construction: `Ratio` is an ordinary
+        // declared type and takes the ordinary path (a separate
+        // `ValueConstructRecord` instruction existed only to bypass it).
+        self.emit_value(ValueInstr::ValueConstructSum {
+            dst,
+            ctor: 0,
+            payload: fields,
+        });
         dst
     }
 
@@ -12482,7 +12490,8 @@ impl<'a> Lowerer<'a> {
     /// Resolve a record-typed ARGUMENT to the record literal it denotes.
     ///
     /// A `data` record is an ordinary value everywhere else in the language
-    /// (`c = Cfg { … }; c.freq` lowers to `ValueConstructRecord`), so an
+    /// (`c = Cfg { … }; c.freq` lowers to a `ValueConstructSum` carrying the
+    /// record's fields), so an
     /// argument that NAMES one must be accepted here too. Two shapes denote a
     /// record literal:
     ///

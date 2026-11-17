@@ -895,13 +895,6 @@ pub enum ValueInstr {
         /// The numeric track to build.
         target: ValueTyTag,
     },
-    /// Construct a record: alloc + write field refs.
-    ValueConstructRecord {
-        /// Destination value register.
-        dst: usize,
-        /// Field value registers (refs).
-        fields: Vec<usize>,
-    },
     /// Construct a sum: alloc + write constructor + payload.
     ValueConstructSum {
         /// Destination value register.
