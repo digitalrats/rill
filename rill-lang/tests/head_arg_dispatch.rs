@@ -55,13 +55,24 @@ fn lambda_body(e: &Expr) -> &Expr {
     cur
 }
 
-/// Three instances of one probe class whose heads share a `Tuple2` prefix — the
-/// exact collision the head-name dispatch cannot resolve.
+/// Three instances of one probe class whose index types are distinct NOMINAL
+/// types — the shape Haskell 2010 §4.3.2 requires.
+///
+/// It used to be `instance C (Tuple2 Int Int)` and
+/// `instance C (Tuple2 Int (Tuple2 Int Int))`: heads with CONCRETE arguments,
+/// which GHC 9.10.3 rejects under `-XHaskell2010` as "All instance types must
+/// be of the form (T a1 ... an) where a1 ... a1 are distinct type variables"
+/// (`FlexibleInstances`). The GUARANTEE this file pins — that an instance is
+/// keyed and dispatched by its FULL index type, not by a shared head
+/// constructor — is unchanged; only the spelling is now the standard's.
 const THREE_INDEX_INSTANCES: &str = r#"
-    typeclass C a where { size: Tuple2 a a -> Double; }
+    data Idx1 = Idx1 { lo1: Int, hi1: Int };
+    data Idx2 = Idx2 { lo2: Int, hi2: Int };
+    data Idx3 = Idx3 { lo3: Int, hi3: Int };
+    typeclass C a where { size: a -> Double; }
     instance C Int where { size p = 1.0; }
-    instance C (Tuple2 Int Int) where { size p = 2.0; }
-    instance C (Tuple2 Int (Tuple2 Int Int)) where { size p = 3.0; }
+    instance C Idx1 where { size p = 2.0; }
+    instance C Idx2 where { size p = 3.0; }
 "#;
 
 #[test]
@@ -75,7 +86,7 @@ fn instance_heads_register_under_distinct_full_type_keys() {
     let from = env
         .module_named("Test")
         .expect("the program module is registered");
-    for key in ["Int", "Tuple2 Int Int", "Tuple2 Int (Tuple2 Int Int)"] {
+    for key in ["Int", "Idx1", "Idx2"] {
         assert!(
             env.instance_of("C", key, from).is_some(),
             "instance `C {key}` must register under its full applied index type; \
@@ -101,8 +112,8 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
         .module_named("Test")
         .expect("the program module is registered");
     let (_, _, body) = env
-        .resolve_method("size", "Tuple2 Int (Tuple2 Int Int)", from)
-        .expect("nested instance resolves by its full type");
+        .resolve_method("size", "Idx2", from)
+        .expect("`C Idx2` resolves by its own index type");
     // The equation's parameters ARE its body's leading λ-nest (Haskell 2010
     // §4.4.3.1), so the literal sits INSIDE the nest: `size p = 3.0` is stored
     // as `\p -> 3.0`. Asserting the literal at the top would only pass while a
@@ -113,8 +124,8 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
         "expected the 3-D instance body, got {body:?}"
     );
     let (_, _, body) = env
-        .resolve_method("size", "Tuple2 Int Int", from)
-        .expect("2-D instance resolves by its full type");
+        .resolve_method("size", "Idx1", from)
+        .expect("`C Idx1` resolves by its own index type");
     let inner = lambda_body(&body);
     assert!(
         matches!(inner, Expr::FractionalLit(_, t, _) if t == "2.0"),
@@ -124,30 +135,22 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
 
 #[test]
 fn dispatch_solves_class_var_from_pair_shaped_index() {
-    // `size` takes one `Tuple2 a a` selector. The class variable is not the
-    // selector's head (`Tuple2`) — it is the type UNIFIED into `a`:
-    //   (0,9)                  :: Tuple2 Int Int                → a := Int
-    //   ((0,0),(2,2))          :: Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)
-    //                                                          → a := Tuple2 Int Int
-    // Annotations are REQUIRED here: without them the call is ambiguous in both
-    // GHC 9.10.3 and rill (two instances accept a `Tuple2`-shaped argument).
-    let one_d = format!("{THREE_INDEX_INSTANCES}\n main = size ((0 :: Int), (9 :: Int));");
-    assert_eq!(run(&one_d), 1.0, "`C Int` must take `size (0,9)`");
+    // The class variable is solved from the SELECTOR argument's type, not from
+    // its head constructor: `size` takes `a` directly, and the three instances
+    // are over `Int`, `Idx1` and `Idx2`. Annotations are unnecessary — the
+    // argument's own type names the instance — which is the point: a nominal
+    // index type makes the call unambiguous where `Tuple2 Int Int` did not.
+    let one_d = format!("{THREE_INDEX_INSTANCES}\n main = size (9 :: Int);");
+    assert_eq!(run(&one_d), 1.0, "`C Int` must take `size 9`");
 
-    let two_d = format!(
-        "{THREE_INDEX_INSTANCES}\n main = size (((0,0) :: Tuple2 Int Int), ((2,2) :: Tuple2 Int Int));"
-    );
-    assert_eq!(
-        run(&two_d),
-        2.0,
-        "`C (Tuple2 Int Int)` must take `size ((0,0),(2,2))`"
-    );
+    let two_d = format!("{THREE_INDEX_INSTANCES}\n main = size (Idx1 {{ lo1: 0, hi1: 2 }});");
+    assert_eq!(run(&two_d), 2.0, "`C Idx1` must take `size (Idx1 {{ … }})`");
 
-    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size (((0,(0,0)) :: Tuple2 Int (Tuple2 Int Int)), ((9,(9,9)) :: Tuple2 Int (Tuple2 Int Int)));");
+    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size (Idx2 {{ lo2: 0, hi2: 9 }});");
     assert_eq!(
         run(&three_d),
         3.0,
-        "`C (Tuple2 Int (Tuple2 Int Int))` must take the nested index"
+        "`C Idx2` must take `size (Idx2 {{ … }})`"
     );
 }
 
@@ -163,12 +166,16 @@ fn dispatch_nullary_method_ref_with_applied_head() {
     // never lowered, so both would hide the dispatch).
     let src = r#"
         typeclass C a where { empty: a; }
-        instance C (Tuple2 Int Int) where { empty = (0,9); }
-        data Holder = Holder { h: Tuple2 Int Int };
-        sum2 p = fst p + snd p;
-        main = sum2 (Holder { h: empty }).h;
+        data Idx = Idx { lo: Int, hi: Int };
+        instance C Idx where { empty = Idx { lo: 0, hi: 9 }; }
+        data Holder = Holder { h: Idx };
+        inner :: Holder -> Idx;
+        inner x = x.h;
+        hiOf :: Idx -> Int;
+        hiOf i = i.hi;
+        main = hiOf (inner (Holder { h: empty }));
     "#;
-    assert_eq!(run(src), 9.0, "`empty` must resolve `C (Tuple2 Int Int)`");
+    assert_eq!(run(src), 9.0, "`empty` must resolve the `C Idx` instance");
 }
 
 #[test]
@@ -177,24 +184,27 @@ fn dispatch_selects_the_class_var_argument_when_it_is_not_first() {
     // at 0 says nothing about the instance. Selecting on the first argument
     // would unify `Tuple2 a a` against `Double`, fail, and fall back to the wrong
     // head — the Haskell-2010-natural `index: Array a -> i -> a` shape.
+    // The heads are `Pick Int` and `Pick Idx`: legal (variable-free arguments
+    // are only legal when the head is a NULLARY constructor, which these are),
+    // and the FIRST method argument is `Double` in both, so a selector that
+    // reads argument 0 cannot tell them apart.
     let src = r#"
-        typeclass Pick a where { pick: Double -> Tuple2 a a -> Double; }
+        data Idx = Idx { lo: Int, hi: Int };
+        typeclass Pick a where { pick: Double -> a -> Double; }
         instance Pick Int where { pick b p = 1.0; }
-        instance Pick (Tuple2 Int Int) where { pick b p = 2.0; }
+        instance Pick Idx where { pick b p = 2.0; }
     "#;
     assert_eq!(
-        run(&format!(
-            "{src}\n main = pick 1.0 ((0 :: Int), (9 :: Int));"
-        )),
+        run(&format!("{src}\n main = pick 1.0 (9 :: Int);")),
         1.0,
-        "`Tuple2 Int Int` must solve the class variable to `Int`"
+        "`Int` must select `Pick Int`"
     );
     assert_eq!(
         run(&format!(
-            "{src}\n main = pick 1.0 (((0,0) :: Tuple2 Int Int), ((2,2) :: Tuple2 Int Int));"
+            "{src}\n main = pick 1.0 (Idx {{ lo: 0, hi: 9 }});"
         )),
         2.0,
-        "the nested index must select `Pick (Tuple2 Int Int)`"
+        "`Idx` must select `Pick Idx`"
     );
 }
 
@@ -207,7 +217,7 @@ fn dispatch_still_uses_the_head_name_for_bare_constructor_instances() {
     let src = r#"
         typeclass C2 a where { describe: a -> Double; }
         instance C2 Double where { describe x = 1.0; }
-        instance C2 [] where { describe xs = 2.0; }
+        instance C2 [b] where { describe xs = 2.0; }
         main = describe [1.0, 2.0] + describe (3.0 :: Double);
     "#;
     assert_eq!(run(src), 3.0);

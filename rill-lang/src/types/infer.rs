@@ -3087,6 +3087,63 @@ struct InlineCall<'a> {
 /// the process died with a stack overflow. The instance's identity is its
 /// CONCRETE arguments; a variable argument is the same "unknown" at every level,
 /// which is exactly what the guard needs to see to stop.
+/// [`type_key_spelling`] with VARIABLE IDS KEPT.
+///
+/// The recursion guard must tell "the same instance re-entered" from "a different
+/// inlining of it". `type_key_spelling` erases every variable id to `(_)` — a
+/// DISPLAY choice — which made the unannotated `Ix` pair call spell
+/// `Tuple2 (_)(_)` at BOTH levels of a legitimate two-step unfolding, so the
+/// instance body's own call was refused as a re-entry (measured: `index ((0, 2)) 1`
+/// → `recursive typeclass method \`index\``). An unresolved variable at dispatch
+/// is the ordinary mid-inference state (Haskell 2010 §4.3.4): its identity is
+/// real information.
+fn type_key_identity(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> String {
+    match t {
+        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => {
+            let mut out = String::new();
+            for a in args {
+                out.push('(');
+                out.push_str(&type_shape_with_ids(env, a, 0));
+                out.push(')');
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn type_shape_with_ids(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> String {
+    if depth > 8 {
+        return "…".to_string();
+    }
+    match t {
+        ValueTy::Var(v) | ValueTy::TyConVar(v) => format!("v{v}"),
+        ValueTy::TyConApp(f, args) => {
+            let mut out = format!("f{f}");
+            for a in args {
+                out.push_str(&format!("({})", type_shape_with_ids(env, a, depth + 1)));
+            }
+            out
+        }
+        ValueTy::Con(n, args) => {
+            let mut out = n.as_str(env);
+            for a in args {
+                out.push_str(&format!("({})", type_shape_with_ids(env, a, depth + 1)));
+            }
+            out
+        }
+        ValueTy::Thunk(a, r) => format!(
+            "({}->{})",
+            type_shape_with_ids(env, a, depth + 1),
+            type_shape_with_ids(env, r, depth + 1)
+        ),
+        ValueTy::Prim(n) => format!("{}#", n.as_str(env)),
+        ValueTy::String => "String".to_string(),
+        ValueTy::Dict(c) => format!("Dict {}", c.as_str(env)),
+        other => format!("{other:?}"),
+    }
+}
+
 fn type_key_spelling(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> String {
     match t {
         ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => {
@@ -3206,7 +3263,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         from_cv
             .as_ref()
             .or(resolved_container.as_ref())
-            .map(|c| type_key_spelling(&ctx.env, c))
+            .map(|c| type_key_identity(&ctx.env, c))
             .unwrap_or_default()
     };
     let key = (

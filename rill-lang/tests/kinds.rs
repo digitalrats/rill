@@ -320,22 +320,35 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     env.register_decls_into(from, &prog.decls)
         .expect("the test class registers");
-    env.check_instance_head(
-        "KindsF",
-        &TypeExpr::TApp("Tuple2".into(), vec![TypeExpr::TName("Int".into())]),
-        from,
-        rill_lang::error::Span::new(0, 0),
-    )
-    .expect("`Tuple2 Int` is `* -> *`, so `instance KindsF (Tuple2 Int)` kind-checks");
+    // A CONCRETE argument is illegal in Haskell 2010 even when the KIND is right:
+    // §4.3.2 requires the head's arguments to be DISTINCT TYPE VARIABLES, and
+    // GHC 9.10.3 with -XHaskell2010 answers `All instance types must be of the
+    // form (T a1 ... an) where a1 ... an are distinct type variables`
+    // (`FlexibleInstances`). The kind of `Tuple2 Int` IS `* -> *`, but kind
+    // agreement is only the third of the three judgements.
+    let err = env
+        .check_instance_head(
+            "KindsF",
+            &TypeExpr::TApp("Tuple2".into(), vec![TypeExpr::TName("Int".into())]),
+            from,
+            rill_lang::error::Span::new(0, 0),
+        )
+        .expect_err(
+            "`instance KindsF (Tuple2 Int)` is illegal: a head argument must be a variable",
+        );
+    assert!(
+        err.to_string().contains("type variable"),
+        "the rejection must name the rule, got: {err}"
+    );
 
-    // The same head with the arg left abstract (`Tuple2 a`) is also `* -> *`.
+    // With a VARIABLE argument the same head is legal and keeps kind `* -> *`.
     env.check_instance_head(
         "KindsF",
         &TypeExpr::TApp("Tuple2".into(), vec![TypeExpr::TName("a".into())]),
         from,
         rill_lang::error::Span::new(0, 0),
     )
-    .expect("`Tuple2 a` is `* -> *`");
+    .expect("`Tuple2 a` is `* -> *` with a variable argument");
 
     // And the over-applied form is still rejected.
     assert!(
@@ -441,15 +454,24 @@ fn a_variable_headed_instance_kind_checks() {
     env.check_instance_head("Monoid", &head, from, rill_lang::error::Span::new(0, 0))
         .expect("`instance Monoid [a]` must kind-check: the head is `*`");
 
-    // The bare-constructor spelling rill uses for the same instance
-    // (`instance Monoid List`) is the same head, saturated.
-    env.check_instance_head(
-        "Monoid",
-        &TypeExpr::TName(rill_lang::types::ty::LIST_TY.into()),
-        from,
-        rill_lang::error::Span::new(0, 0),
-    )
-    .expect("`instance Monoid []` must kind-check as `Monoid [a]`");
+    // A BARE constructor is NOT the saturated head: `instance Monoid []` is
+    // `Expecting one more argument to '[]'` on GHC 9.10.3 with -XHaskell2010,
+    // because `[]` has kind `* -> *` and Monoid's variable has kind `*`. The
+    // test used to assert that this PASSES; measuring GHC showed it is an error,
+    // so the assertion is inverted (§4.3.2, and AGENTS.md: a test that encodes a
+    // divergent behaviour is corrected to the standard's value).
+    let err = env
+        .check_instance_head(
+            "Monoid",
+            &TypeExpr::TName(rill_lang::types::ty::LIST_TY.into()),
+            from,
+            rill_lang::error::Span::new(0, 0),
+        )
+        .expect_err("`instance Monoid []` is ill-kinded: `[]` is `* -> *`, Monoid wants `*`");
+    assert!(
+        err.to_string().contains("kind") || err.to_string().contains("expecting a type"),
+        "the rejection must be a KIND judgement, got: {err}"
+    );
 
     // A head whose argument is a variable is NOT an over-application: `Tuple2 a
     // b` is `*`, so a type-variable class accepts it (`instance C (Tuple2 a b)`).
@@ -479,11 +501,22 @@ fn a_variable_head_bound_by_the_class_kind_passes() {
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     env.register_decls_into(from, &prog.decls)
         .expect("the test class registers");
-    env.check_instance_head(
-        "Probe",
-        &TypeExpr::TName("f".into()),
-        from,
-        rill_lang::error::Span::new(0, 0),
-    )
-    .expect("a variable head binds at the class variable's kind");
+    // A HEAD HEADED BY A VARIABLE is illegal in Haskell 2010, whatever the
+    // class variable's kind: §4.3.2 requires the head to have the form
+    // `(T a1 … an)` with `T` a CONSTRUCTOR. Measured on GHC 9.10.3 with
+    // -XHaskell2010: `instance C (f a)` is `Illegal instance declaration …
+    // All instance types must be of the form (T a1 ... an)`. This test used to
+    // assert the opposite.
+    let err = env
+        .check_instance_head(
+            "Probe",
+            &TypeExpr::TName("f".into()),
+            from,
+            rill_lang::error::Span::new(0, 0),
+        )
+        .expect_err("a head's type constructor may not be a type variable");
+    assert!(
+        err.to_string().contains("type variable"),
+        "the rejection must name the rule, got: {err}"
+    );
 }
