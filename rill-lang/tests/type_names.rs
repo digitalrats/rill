@@ -18,7 +18,7 @@ use rill_lang::arena::Value32 as Value;
 use rill_lang::ast::TypeExpr;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::types::ffi::ffi_sig_from_typeexpr;
-use rill_lang::types::ty::{ScalarType, TypeEntry, TypeEnv, ValueTy};
+use rill_lang::types::ty::{TypeEntry, TypeEnv, ValueTy};
 
 /// Compile `src` (which must bind `main`) and report either the compile error
 /// message or the value the run produced.

@@ -444,71 +444,15 @@ pub struct Subst {
     pub rigid_name: HashMap<TypeVarId, (String, String)>,
 }
 
-/// A predefined (compiler-known) scalar type: the value type its NAME denotes,
-/// and whether the FFI layer may name it as a compile-time scalar parameter.
-///
-/// `Double`, `Int`, `Bool` and `String` have a host scalar representation. A
-/// buffer (`Buffer`) is an ordinary value that an FFI channel is made of — the
-/// channel type is `FixedBuffer`, not a scalar — and the unit type `()` has no
-/// host representation at all, so both are registered with
-/// `ffi_scalar: false`.
-// LEVITY IS NOT A TYPE OF ITS OWN.
+// A SCALAR DECLARATION STATES ITS VALUE TYPE AND NOTHING ELSE.
 //
-// An earlier `Levity { Lifted, Unlifted }` enum described one axis of a type,
-// and it travelled in three structures (`ScalarType`, `NameKind::Scalar`,
-// `NameKind::Abstract`) plus `Kind`. Measured: every one of those fields held a
-// value that the NAME or the VALUE TYPE already decided — `String` and `()` are
-// lifted, `Int#`/`Double#`/`ByteArray#` are `ValueTy::Prim` — so the fields had
-// exactly two answers and one of them was derivable. Worse, they could
-// DISAGREE: `NameKind::Scalar { vty, levity }` could claim a `Prim` was lifted.
-//
-// The rule is now asked where the type is:
-//
-//   unlifted(vty) = matches!(vty, ValueTy::Prim(_))
-//
-// which `Kind::of_unlifted` and `require_lifted_type` read. `#` in a primitive's
-// name is the same fact spelled in the name (`Int#`), which is why the language
-// does not need a levity field: `Prim` cannot exist without it.
-
-/// A predefined (compiler-known) scalar type: the value type its NAME denotes,
-/// and whether the FFI layer may name it as a compile-time scalar parameter.
-///
-/// `Double`, `Int`, `Bool` and `String` have a host scalar representation. A
-/// buffer (`Buffer`) is an ordinary value that an FFI channel is made of — the
-/// channel type is `FixedBuffer`, not a scalar — and the unit type `()` has no
-/// host representation at all, so both are registered with
-/// `ffi_scalar: false`.
-/// Whether a type is LIFTED (a pointer to a heap object, so it can be a thunk,
-/// a type variable's value, or a type constructor's argument) or UNLIFTED (a
-/// machine value with no heap representation of its own).
-///
-/// Measured on GHC 9.10.3: `:kind Int` is `*` and `:kind Int#` is
-/// `TYPE IntRep`; `:kind (Int# -> Int#)` is `*`, because an ARROW is lifted
-/// whatever its argument and result are. So levity is a property of a TYPE, and
-/// the arrow's own levity is always [`Levity::Lifted`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Levity {
-    /// A lifted type: `*` in GHC (`Int`, `Double`, `List a`, `Int# -> Int#`).
-    Lifted,
-    /// An unlifted type: `TYPE IntRep` / `TYPE DoubleRep` / `UnliftedType`
-    /// (`Int#`, `Double#`, `ByteArray#`).
-    Unlifted,
-}
-
-impl Levity {
-    /// Whether this levity can bind a type variable (only [`Levity::Lifted`]).
-    pub fn is_lifted(self) -> bool {
-        matches!(self, Levity::Lifted)
-    }
-}
-
-/// A predefined (compiler-known) scalar type: the value type its NAME denotes,
-/// whether it is lifted, and the two FFI/buffer roles it may play.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScalarType {
-    /// The value type the name denotes.
-    pub vty: ValueTy,
-}
+// `ScalarType` used to be a struct between the declaration and its denotation,
+// and it held exactly one field: the `ValueTy` the name denotes. Every consumer
+// took it apart to reach that field, so the name now resolves straight to it
+// ([`TypeEntry::Scalar`]) and `NameKind::Scalar` still carries the only fact a
+// scalar has. Whether a type is unlifted is asked OF the type
+// (`matches!(vty, ValueTy::Prim(_))`) — `Prim` cannot exist without it, so a
+// second `Levity` field could only ever agree or be wrong.
 
 /// The registry's answer for one type-level NAME: what, if anything, that name
 /// denotes.
@@ -519,9 +463,12 @@ pub struct ScalarType {
 /// names are types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeEntry {
-    /// A predefined scalar/primitive value type (`Int`, `Double`, `Bool`,
-    /// `String`, `Buffer`, `()`).
-    Scalar(ScalarType),
+    /// A predefined scalar/primitive value type (`String`, `Int#`, …): a name
+    /// whose declaration states the VALUE TYPE it denotes and nothing else.
+    ///
+    /// The payload IS that value type — no wrapper sits between the declaration
+    /// and its denotation.
+    Scalar(ValueTy),
     /// A type constructor with its type-argument arity: a builtin container
     /// (`List` → 1), a builtin data shape (`Maybe` → 1), or a program
     /// `data`/abstract declaration (`data Box a` → 1, a monomorphic
@@ -589,7 +536,7 @@ pub enum NameKind {
     ///
     /// Carries its ARITY and LEVITY, so the declaration answers the kind
     /// question itself. `levity` used to live in three places (`Kind`,
-    /// `ScalarType`, `TypeEntry`) describing one type from three directions.
+    /// `TypeEntry`) describing one type from two directions.
     Abstract {
         /// Type-constructor arity.
         arity: usize,
@@ -6038,36 +5985,30 @@ impl TypeEnv {
             .count()
     }
 
-    /// The SCALAR properties `name` declares, if it is a scalar.
+    /// The VALUE TYPE a `NameKind::Scalar` declaration denotes, or `None`.
     ///
-    /// DERIVED from ownership: `Int`, `Double`, `String` and `()` are the
-    /// `Compiler` module's `NameKind::Scalar` declarations, so their levity, FFI
-    /// role and buffer-element role travel WITH the declaration instead of
-    /// living in a second registry that described the same type again.
-    pub fn scalar_of(&self, name: &str) -> Option<ScalarType> {
+    /// A scalar declares exactly one fact — the `ValueTy` its name stands for —
+    /// so this is that fact and nothing else. Unlifted-ness is NOT a second
+    /// answer here: it is asked of the type (`ValueTy::Prim`).
+    pub fn scalar_vty(&self, name: &str) -> Option<ValueTy> {
         self.declarations_of(name).find_map(|b| match &b.kind {
-            NameKind::Scalar { vty } => Some(ScalarType { vty: vty.clone() }),
+            NameKind::Scalar { vty } => Some(vty.clone()),
             _ => None,
         })
     }
 
-    /// Every declared scalar name, in declaration order across modules.
-    /// Every declared scalar, `(name, properties)`, in module order.
-    pub fn scalars_of(&self) -> Vec<(String, ScalarType)> {
-        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
-        ids.sort_unstable();
-        let mut out = Vec::new();
-        for id in ids {
-            let Some(syms) = self.symbols.get(&id) else {
-                continue;
-            };
-            for (n, b) in &syms.declared {
-                if let NameKind::Scalar { vty } = &b.kind {
-                    out.push((n.clone(), ScalarType { vty: vty.clone() }));
-                }
-            }
-        }
-        out
+    /// The same, for the name READER `from` resolves (§5.5.2).
+    ///
+    /// SCOPED, because a scalar is ONE module's declaration: `String` is the
+    /// `Compiler` module's, but a program may declare its own `data String`, and
+    /// then the reader's `String` is that data type.
+    pub fn scalar_vty_in(&self, name: &str, from: ModuleId) -> Option<ValueTy> {
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .find_map(|b| match &b.kind {
+                NameKind::Scalar { vty } => Some(vty.clone()),
+                _ => None,
+            })
     }
 
     pub fn scalar_names(&self) -> Vec<String> {
@@ -6435,21 +6376,6 @@ impl TypeEnv {
 
     /// The scalar properties `name` declares IN `from`'s scope.
     ///
-    /// SCOPED, because a scalar is ONE module's declaration: `String` is the
-    /// `Compiler` module's `NameKind::Scalar`, but a program may declare its own
-    /// `data String`, and then the reader's `String` is that data type. The flat
-    /// scan answered the `Compiler` entry regardless — measured:
-    /// `resolve("String", from = M)` reported the user's module while
-    /// `type_entry("String")` still said `Scalar(String)`.
-    pub fn scalar_of_in(&self, name: &str, from: ModuleId) -> Option<ScalarType> {
-        self.declarations_of_graph(name, from)
-            .into_iter()
-            .find_map(|b| match &b.kind {
-                NameKind::Scalar { vty } => Some(ScalarType { vty: vty.clone() }),
-                _ => None,
-            })
-    }
-
     /// What `name` denotes IN `from`'s scope: scalar, synonym, newtype, type
     /// constructor, or a type variable.
     ///
@@ -6457,8 +6383,8 @@ impl TypeEnv {
     /// should ask: every branch below consults a name query, and each must see
     /// the declaration the READER names.
     pub fn type_entry_in(&self, name: &str, from: ModuleId) -> Option<TypeEntry> {
-        if let Some(scalar) = self.scalar_of_in(name, from) {
-            return Some(TypeEntry::Scalar(scalar));
+        if let Some(vty) = self.scalar_vty_in(name, from) {
+            return Some(TypeEntry::Scalar(vty));
         }
         match self.resolve_type_in(name, from) {
             Some(NameKind::Alias(target)) => {
@@ -6484,8 +6410,8 @@ impl TypeEnv {
     }
 
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
-        if let Some(scalar) = self.scalar_of(name) {
-            return Some(TypeEntry::Scalar(scalar));
+        if let Some(vty) = self.scalar_vty(name) {
+            return Some(TypeEntry::Scalar(vty));
         }
         if self.is_alias(name) {
             // A synonym denotes whatever its FINAL target denotes; a chain that
@@ -6841,7 +6767,7 @@ impl TypeEnv {
             // `TYPE IntRep`. ASKED OF THE TYPE, never of a stored flag — the
             // only unboxed values are `ValueTy::Prim`, so `matches!` IS the
             // levity rule and cannot disagree with itself.
-            TypeEntry::Scalar(s) if matches!(s.vty, ValueTy::Prim(_)) => Some(Kind::of_unlifted()),
+            TypeEntry::Scalar(vty) if matches!(vty, ValueTy::Prim(_)) => Some(Kind::of_unlifted()),
             TypeEntry::Scalar(_) => Some(Kind::TYPE),
             TypeEntry::Newtype => Some(Kind::of_arity(
                 self.newtype_info(name).map_or(0, |i| i.arity()),
@@ -7228,7 +7154,7 @@ impl TypeEnv {
     /// (`FixedBuffer name`).
     ///
     /// Data-driven: the answer is a property of the registry entry
-    /// ([`ScalarType::buffer_element`]), so supporting a second element is a
+    /// (a `NameKind::Scalar` declaration), so supporting a second element is a
     /// one-line change at the seed, not a new list in the checker. `Double` is
     /// the only marked element today — it is the only element a program can
     /// name or observe.
@@ -7316,7 +7242,7 @@ impl TypeEnv {
 
     /// Whether a CONCRETE value type may be a buffer's sample element.
     ///
-    /// The registry decides via [`ScalarType::buffer_element`], so this is not a
+    /// The registry decides via the declared element type, so this is not a
     /// private list: `Double` is the only element today, and marking a second
     /// scalar is one edit at the seed.
     /// The registered buffer element spellings, in registration order, for a
@@ -7924,7 +7850,7 @@ impl TypeEnv {
             return self.vty_of_expr_at(target, 0);
         }
         match self.type_entry(name)? {
-            TypeEntry::Scalar(s) => Some(s.vty),
+            TypeEntry::Scalar(vty) => Some(vty),
             // A synonym never reaches here: the expression arm above answers
             // for every alias name. Kept for exhaustiveness.
             TypeEntry::Alias(target) => self.vty_of_name(&target),
