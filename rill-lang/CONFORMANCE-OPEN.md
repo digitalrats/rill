@@ -187,17 +187,47 @@ Defects that follow:
 * the prefix form cannot be written, so `(->)` cannot appear in a signature, an
   instance head, or an export list — §4.1.2 allows all three;
 * `check_instance_head` sees a function head as a RENDERED STRING, not a
-  constructor, which is why the distinctness rule for `(a -> a)` needed a separate
+  constructor, which is why the distinctness rule for `(a -> a)` needs a separate
   `is_function_head` branch instead of falling out of the general rule;
 * `render_builtin_type_sugar` special-cases `[]` and `Tuple2` only — the arrow is
   absent because it has no `TApp` form to render.
 
-The fix is a REPRESENTATION change, not a patch: `(->)` becomes a registered type
-constructor of kind `* -> * -> *`; `a -> b` desugars **in the parser** to
-`TApp("(->)", [a, b])`, the same place `[t]` becomes `TApp("[]", [t])` and
-`(a, b)` becomes `TApp("Tuple2", [a, b])`; and `TFunc` disappears — exactly as
-`Expr::Tuple` and `Expr::If` were already removed on the expression side. It
-touches every `ValueTy::Thunk` consumer.
+### The fix, and the trap it hides
+
+`(->)` must be a registered type constructor of kind `* -> * -> *`, and
+`a -> b` must desugar **in the parser** to its application — the same place
+`[t]` becomes the list application and `(a, b)` becomes a tuple application.
+
+**The trap, measured on GHC 9.10.3 (`:m +GHC.Core.TyCo.Rep; :i Type`):** GHC
+does NOT represent a function as `TyConApp (->) [a, b]`. Its `Type` has a
+SEPARATE, strictly BINARY constructor:
+
+```text
+data Type
+  = TyVarTy Var
+  | AppTy Type Type
+  | TyConApp TyCon [KindOrType]                  -- n-ary, for type constructors
+  | ForAllTy ForAllTyBinder Type
+  | FunTy { ft_af, ft_mult, ft_arg :: Type, ft_res :: Type }   -- BINARY
+  | LitTy TyLit | CastTy Type KindCoercion | CoercionTy Coercion
+```
+
+`FunTy arg res` has exactly two fields and can never hold a list. So `= Con(_, Vec)`
+would DESTROY the invariant that a function type has exactly one argument and one
+result: `Con` takes a `Vec`, and nothing stops `Con("->", [a])` or
+`Con("->", [a, b, c])` from existing. rill's current `ValueTy::Thunk(Box, Box)`
+holds that invariant by CONSTRUCTION, and replacing it with a `Con` would be a
+regression disguised as uniformity.
+
+The requirement therefore stands as: **`TFunc`/`Thunk` stay as the binary shape**
+(the type-level twin of `FunTy`), while the PREFIX SPELLING `(->)` must be
+nameable as a type constructor so that `f :: (->) Int Bool` parses, and the
+parser must produce the binary shape from both spellings. The application-form
+idea above was attempted on this branch and reverted after this measurement.
+
+Also note what is NOT affected: the EVALUATION side already enforces unarity —
+`ValueInstr::ValueApply` carries ONE `arg: Option<usize>` and one `closure_slot`,
+so `f a b` is two applications. The IR was never part of this defect.
 
 ### D-7 — `String` is a primitive leaf, not `type String = [Char]`
 
