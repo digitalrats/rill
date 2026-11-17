@@ -447,6 +447,16 @@ impl Ctx {
     // shape" has no answer when X is ambiguous, and the ambiguity itself is
     // diagnosed where X is USED.
 
+    /// THIS module, as the unit a name query is asked in.
+    ///
+    /// The ONE way a name query should be written: `ctx.m().data_of(name)`
+    /// instead of `ctx.env.data_of(name, ctx.module)`. The pair cannot be
+    /// split, so no call site can pass an id that disagrees with the
+    /// environment it reads.
+    pub(crate) fn m(&self) -> crate::types::ty::Module<'_> {
+        crate::types::ty::Module::new(&self.env, self.module)
+    }
+
     /// The declared DATA shape of `name`, as visible from this module.
     pub(crate) fn data_of(&self, name: &str) -> Option<&DataInfo> {
         self.env.data_of(name, self.module)

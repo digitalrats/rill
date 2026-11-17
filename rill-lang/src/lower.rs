@@ -8683,6 +8683,11 @@ impl<'a> Lowerer<'a> {
     /// This is the question a DICTIONARY SLOT asks, and it is narrower than
     /// [`Self::free_vars`]'s: a slot has no creation site, so "must be
     /// snapshotted here" and "cannot be resolved" are different failures.
+    /// THIS module, as the unit a name query is asked in.
+    fn m(&self) -> crate::types::ty::Module<'_> {
+        crate::types::ty::Module::new(self.env, self.module)
+    }
+
     fn bound_or_global(&self, name: &str) -> bool {
         self.has_decl(name)
             || self.resolves_at_lowering(name)
