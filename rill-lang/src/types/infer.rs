@@ -3271,9 +3271,6 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         method.to_string(),
     );
     if ctx.method_lifting.contains(&key) {
-        if std::env::var("RILL_REC2").is_ok() {
-            eprintln!("REC2 refuse key={:?}", key);
-        }
         return Err(CompileError::Type {
             msg: format!(
                 "recursive typeclass method `{method}` for type `{ty_name}` [key={key:?}]"

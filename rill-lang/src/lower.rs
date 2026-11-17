@@ -1801,12 +1801,6 @@ impl<'a> Lowerer<'a> {
                 })
             })
             .unwrap_or(ValueTy::Con(self.env.intern("Integer"), vec![]));
-        if std::env::var("RILL_RP2").is_ok() {
-            eprintln!(
-                "RP2 name={name} span={span:?} field_exp={field_exp:?} rec={:?}",
-                self.recorded_selection(span, "Integral").map(|(k, _)| k)
-            );
-        }
         let (a, a_ty) = self.lower_value_expected(&call_args[0], Some(&field_exp))?;
         let (b, b_ty) = self.lower_value_expected(&call_args[1], Some(&field_exp))?;
         for (i, (t, e)) in [(a_ty.clone(), &call_args[0]), (b_ty.clone(), &call_args[1])]
