@@ -8007,10 +8007,13 @@ impl TypeEnv {
                 // A built-in FORM is spelled with the syntax the user wrote
                 // (`[Int]`, `(a, b)`, `()`), not with the internal constructor
                 // name — a diagnostic must quote the form the signature is
-                // written in. Measured on GHC 9.10.3: `Unit` is NOT in scope for
-                // user code (`f :: Unit -> Int` is `Not in scope: type
-                // constructor or class 'Unit'`), so `()` is the ONLY spelling of
-                // that type.
+                // written in. For `Unit` that syntax is the empty tuple: GHC
+                // 9.10.3's `:info ()` prints `data Unit = ()`, and `data Unit2
+                // = ()` is rejected with `Illegal binding of an existing name`,
+                // so `()` is the form a user writes. (GHC also keeps the name
+                // `Unit` OUT of user scope; rill registers it in `Compiler`
+                // beside `Int`/`Double`/`Maybe`, whose names ARE in scope, so
+                // rill accepts both spellings and PRINTS the source one.)
                 if let Some(spelling) = self.source_spelling_named(&self.name_of(*n), args, names) {
                     spelling
                 } else if args.is_empty() {
@@ -8070,10 +8073,11 @@ impl TypeEnv {
         names: &mut HashMap<TypeVarId, String>,
     ) -> Option<String> {
         match (head, args) {
-            // `data Unit = ()` — Haskell 2010 §3.9 makes the empty tuple the
-            // type's ONLY spelling; `Unit` is the GHC-internal name and is not
-            // in scope for user code (measured: `f :: Unit -> Int` is
-            // `Not in scope: type constructor or class 'Unit'`).
+            // `data Unit = ()` — the empty tuple is what a signature WRITES
+            // (GHC 9.10.3: `:info ()` is `data Unit = ()`, and `data Unit2 = ()`
+            // is `Illegal binding of an existing name`). rill also answers to
+            // the registry name `Unit`, because that name lives in `Compiler`
+            // beside `Int`/`Double`; the diagnostic still prints `()`.
             ("Unit", []) => Some("()".to_string()),
             (crate::types::ty::LIST_TY, [elem]) => {
                 Some(format!("[{}]", self.type_spelling_named(elem, names)))

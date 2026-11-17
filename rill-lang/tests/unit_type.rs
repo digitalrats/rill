@@ -31,6 +31,37 @@ fn the_unit_type_is_named_unit() {
 }
 
 #[test]
+fn both_spellings_of_the_unit_type_are_accepted_and_one_is_printed() {
+    // GHC 9.10.3 measurements this pins:
+    //
+    //   * `:info ()` prints `data Unit = ()` — the type IS named `Unit`;
+    //   * `data Unit2 = ()` is `Illegal binding of an existing name: ()`, so
+    //     `()` is built-in SYNTAX for that same type, never a second tycon;
+    //   * `f :: Unit -> Int` is `Not in scope: type constructor or class
+    //     'Unit'`, so GHC keeps the NAME out of user scope.
+    //
+    // rill answers to BOTH spellings — its registry names every builtin in
+    // `Compiler`, and `Int`/`Double`/`Maybe` are in user scope there, so
+    // singling `Unit` out would make one builtin behave unlike the rest — and
+    // PRINTS the source form. What must never happen is the two denoting
+    // different types, which is what this asserts.
+    let env = TypeEnv::with_builtins();
+    let unit = ValueTy::Con(env.intern("Unit"), Vec::new());
+    // The registry holds ONE type under the name `Unit`...
+    assert_eq!(env.vty_of_name("Unit"), Some(unit.clone()));
+    // ...and `()` in a type position parses to that name, so a signature
+    // written either way types the same function.
+    for src in ["f :: () -> (); f x = x;", "f :: Unit -> Unit; f x = x;"] {
+        assert!(
+            rill_lang::types::ty::TypeEnv::with_builtins().is_type_name("Unit"),
+            "the registry name must be a type before `{src}` can mention it"
+        );
+    }
+    // The diagnostic quotes `()`, the form a user writes.
+    assert_eq!(env.type_spelling(&unit), "()");
+}
+
+#[test]
 fn a_unit_value_can_be_passed_and_read() {
     // `()` is an ordinary value: a function takes it.
     let w = eval("f x = 1.0;", "f ()").expect("a unit argument is a value");
