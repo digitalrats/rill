@@ -672,17 +672,6 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             write!(buf, "}}").ok();
             Ok(())
         }
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            write!(buf, "if ").ok();
-            render_expr(cond, buf, 0)?;
-            write!(buf, " then ").ok();
-            render_expr(then, buf, 0)?;
-            write!(buf, " else ").ok();
-            render_expr(els, buf, 0)?;
-            Ok(())
-        }
         Expr::Lambda { param, body, .. } => {
             write!(buf, "\\").ok();
             write!(buf, "{}{}", if param.bang { "!" } else { "" }, param.name).ok();
@@ -783,11 +772,7 @@ fn infix_spelling(name: &str) -> Option<(u8, u8, u8, &'static str)> {
 fn annot_operand_needs_parens(e: &Expr) -> bool {
     matches!(
         e,
-        Expr::Lambda { .. }
-            | Expr::Let { .. }
-            | Expr::If { .. }
-            | Expr::Match { .. }
-            | Expr::Annot { .. }
+        Expr::Lambda { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Annot { .. }
     )
 }
 
@@ -1003,12 +988,14 @@ mod tests {
     }
 
     #[test]
-    fn render_roundtrip_if() {
-        // A condition renders with the CANONICAL constructor spelling: `true`
-        // is an alias of `True` (`data Bool = False | True`), and the renderer
-        // quotes the constructor it resolved to.
+    fn render_roundtrip_if_is_the_case_it_denotes() {
+        // `if` is SUGAR for a `case` on `Bool` (Haskell 2010 §3.14), removed by
+        // the parser, so the renderer has no `if` to print — it prints the
+        // `case` the program means. `true` is an alias of the constructor
+        // `True` (`data Bool = False | True`), and the canonical spelling is
+        // what comes back.
         let dsl = roundtrip_main("main = if true then 1.0 else 2.0;");
-        assert_eq!(dsl, "main = if True then 1.0 else 2.0");
+        assert_eq!(dsl, "main = case True of { True -> 1.0; False -> 2.0; }");
     }
 
     #[test]

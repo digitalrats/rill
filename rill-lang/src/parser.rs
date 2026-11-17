@@ -2630,6 +2630,11 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Neg(Box::new(inner), span))
             }
             Tok::KwIf => {
+                // `if c then a else b` IS `case c of { True -> a; False -> b }`.
+                // The Report spells no `if` construct (Haskell 2010 §3.14 gives
+                // the identity) and GHC 9.10.3 `-ddump-ds` produces the same Core
+                // for both, so the sugar is removed HERE and no later pass has a
+                // second branching form to keep in step.
                 self.bump();
                 let cond = self.parse_expr(0, false)?;
                 self.eat(&Tok::KwThen)?;
@@ -2637,10 +2642,20 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::KwElse)?;
                 let els = self.parse_expr(0, true)?;
                 let span = t.span.merge(els.span());
-                Ok(Expr::If {
-                    cond: Box::new(cond),
-                    then: Box::new(then),
-                    els: Box::new(els),
+                Ok(Expr::Match {
+                    scrutinee: Box::new(cond),
+                    arms: vec![
+                        crate::ast::MatchArm {
+                            pattern: crate::ast::Pattern::Ctor("True".to_string(), Vec::new()),
+                            guards: vec![(None, then)],
+                            span,
+                        },
+                        crate::ast::MatchArm {
+                            pattern: crate::ast::Pattern::Ctor("False".to_string(), Vec::new()),
+                            guards: vec![(None, els)],
+                            span,
+                        },
+                    ],
                     span,
                 })
             }
@@ -3523,13 +3538,6 @@ fn curry_expr(e: &mut Expr) {
                     curry_expr(b);
                 }
             }
-        }
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            curry_expr(cond);
-            curry_expr(then);
-            curry_expr(els);
         }
         Expr::Lambda { body, .. } => curry_expr(body),
         Expr::ListLit(xs, _) => {
@@ -4870,7 +4878,12 @@ mod tests {
     fn parse_if_expression() {
         let p = prog("main = if true then 1.0 else 2.0;");
         let main = p.main_decl().unwrap();
-        assert!(matches!(main.body(), Expr::If { .. }));
+        // `if` is SUGAR: the parser produces the `case` it denotes (Haskell 2010
+        // §3.14), so there is no `Expr::If` to match — the arms are the proof.
+        let Expr::Match { arms, .. } = main.body() else {
+            panic!("`if` must desugar to a `case`, got {:?}", main.body());
+        };
+        assert_eq!(arms.len(), 2, "one arm per Bool constructor");
     }
 
     #[test]

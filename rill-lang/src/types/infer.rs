@@ -1799,13 +1799,6 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
         }
         Expr::Lambda { body, .. } => collect_let_decls(body, out),
         Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => collect_let_decls(inner, out),
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            collect_let_decls(cond, out);
-            collect_let_decls(then, out);
-            collect_let_decls(els, out);
-        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -1979,13 +1972,6 @@ fn collect_static_calls(
                     collect_static_calls(b, src, &inner, nodes, out);
                 }
             }
-        }
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            collect_static_calls(cond, src, bound, nodes, out);
-            collect_static_calls(then, src, bound, nodes, out);
-            collect_static_calls(els, src, bound, nodes, out);
         }
         Expr::Lambda { param, body, .. } => {
             let mut inner = bound.clone();
@@ -4257,9 +4243,6 @@ fn program_has_surface_sugar(program: &Module) -> bool {
                         .iter()
                         .any(|a| a.guards.iter().any(|(_, body)| expr_has_do(body)))
             }
-            Expr::If {
-                cond, then, els, ..
-            } => expr_has_do(cond) || expr_has_do(then) || expr_has_do(els),
             Expr::Lambda { body, .. } => expr_has_do(body),
             Expr::ListLit(elems, _) => elems.iter().any(expr_has_do),
             Expr::ActorParam { default, .. } => default.as_ref().is_some_and(|d| expr_has_do(d)),
@@ -5600,13 +5583,6 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
         }
 
         Expr::Neg(inner, _) => collect_ref_names(inner, out),
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            collect_ref_names(cond, out);
-            collect_ref_names(then, out);
-            collect_ref_names(els, out);
-        }
         // A DEFINITION's body is a λ-nest (Haskell 2010 §4.4.3.1: `f x = e` IS
         // `f = \x -> e`), so a walk that stopped at a λ found NO references for
         // any definition with parameters — which put mutually recursive bindings
@@ -8226,32 +8202,6 @@ fn infer_expr_expected(
                     result.unwrap_or(ValueTy::double_ty(&ctx.env)),
                 ))
             }
-        }
-        Expr::If {
-            cond,
-            then,
-            els,
-            span,
-        } => {
-            let ct = infer_expr(ctx, cond)?;
-            if ct.arity_out() != 1 {
-                return Err(CompileError::Type {
-                    msg: "if condition must be a Bool value".into(),
-                    span: cond.span(),
-                });
-            }
-            if ctx.subst.resolve_value(&ct.vty) != ValueTy::bool_ty(&ctx.env) {
-                return Err(CompileError::Type {
-                    msg: "if condition must be a Bool value".into(),
-                    span: cond.span(),
-                });
-            }
-            let tt = infer_expr_expected(ctx, then, expected.clone())?;
-            let et = infer_expr_expected(ctx, els, expected)?;
-            let tv = arm_result_vty(&ctx.env, tt, then, then.span())?;
-            let ev = arm_result_vty(&ctx.env, et, els, els.span())?;
-            unify_value(&ctx.env, &tv, &ev, &mut ctx.subst, *span)?;
-            Ok(ArrowTy::value_channel(tv))
         }
         Expr::Lambda { param, body, span } => {
             // Bind the parameters as value channels and infer the body; the

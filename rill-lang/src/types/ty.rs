@@ -7839,13 +7839,6 @@ impl TypeEnv {
                 Ok(())
             }
             Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars, from),
-            Expr::If {
-                cond, then, els, ..
-            } => {
-                self.validate_body_type_names(cond, tyvars, from)?;
-                self.validate_body_type_names(then, tyvars, from)?;
-                self.validate_body_type_names(els, tyvars, from)
-            }
             Expr::Record(fields, _) => {
                 for (_, fe) in fields {
                     self.validate_body_type_names(fe, tyvars, from)?;

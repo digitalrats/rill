@@ -62,13 +62,6 @@ fn walk(e: &Expr, bad: &mut Vec<String>) {
                 }
             }
         }
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            walk(cond, bad);
-            walk(then, bad);
-            walk(els, bad);
-        }
         Expr::Neg(x, _) => walk(x, bad),
         Expr::FieldProject { record, .. } => walk(record, bad),
         Expr::FieldUpdate { record, value, .. } => {

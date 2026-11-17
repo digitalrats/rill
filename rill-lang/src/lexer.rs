@@ -830,9 +830,17 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
                 // `followed_by_paren` call-guard must not apply here.
                 "case" => Tok::KwCase,
                 "of" if !followed_by_paren => Tok::KwOf,
-                "if" if !followed_by_paren => Tok::KwIf,
-                "then" if !followed_by_paren => Tok::KwThen,
-                "else" if !followed_by_paren => Tok::KwElse,
+                // `if`/`then`/`else` are ALWAYS keywords. The
+                // `!followed_by_paren` guard was there for names used as call
+                // heads (`if(x)`), but it made the ordinary form
+                // `if (c) then …` lex `if` as an IDENTIFIER — measured: the
+                // parser then read `if` as a definition name and reported
+                // "expected definition name, found `then`". A program that
+                // wants a function named `if` cannot have one: Haskell 2010
+                // §2.4 reserves these words.
+                "if" => Tok::KwIf,
+                "then" => Tok::KwThen,
+                "else" => Tok::KwElse,
                 "do" if !followed_by_paren => Tok::KwDo,
                 _ => Tok::Ident(text.to_string()),
             };
@@ -1299,20 +1307,24 @@ mod tests {
     }
 
     #[test]
-    fn if_then_else_not_keywords_when_followed_by_paren() {
-        // `else(`, `if(`, `then(` are call-style identifiers, not keywords.
+    fn if_then_else_are_always_keywords() {
+        // `if`, `then` and `else` are RESERVED (Haskell 2010 §2.4). A
+        // `followed_by_paren` call-guard used to make `if(...)` an identifier,
+        // which broke the ordinary form `if (c) then …`: measured, the parser
+        // read `if` as a definition name and reported "expected definition
+        // name, found `then`".
         assert_eq!(
             kinds("if(x) then(y) else(z)"),
             vec![
-                Tok::Ident("if".into()),
+                Tok::KwIf,
                 Tok::LParen,
                 Tok::Ident("x".into()),
                 Tok::RParen,
-                Tok::Ident("then".into()),
+                Tok::KwThen,
                 Tok::LParen,
                 Tok::Ident("y".into()),
                 Tok::RParen,
-                Tok::Ident("else".into()),
+                Tok::KwElse,
                 Tok::LParen,
                 Tok::Ident("z".into()),
                 Tok::RParen,

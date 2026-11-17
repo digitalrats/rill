@@ -785,31 +785,6 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
         // block. `ValueTerm` has exactly one conditional terminator, and after
         // this it serves that one construct.
         //
-        // `True`/`False` are the Prelude's `data Bool = False | True`
-        // constructors, so the patterns are ordinary constructor patterns.
-        Expr::If {
-            cond,
-            then,
-            els,
-            span,
-        } => {
-            let scrutinee = desugar_expr(*cond)?;
-            let then_arm = crate::ast::MatchArm {
-                pattern: crate::ast::Pattern::Ctor("True".to_string(), Vec::new()),
-                guards: vec![(None, desugar_expr(*then)?)],
-                span,
-            };
-            let els_arm = crate::ast::MatchArm {
-                pattern: crate::ast::Pattern::Ctor("False".to_string(), Vec::new()),
-                guards: vec![(None, desugar_expr(*els)?)],
-                span,
-            };
-            Expr::Match {
-                scrutinee: Box::new(scrutinee),
-                arms: vec![then_arm, els_arm],
-                span,
-            }
-        }
         Expr::Lambda { param, body, span } => Expr::Lambda {
             param,
             body: Box::new(desugar_expr(*body)?),

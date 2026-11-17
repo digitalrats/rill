@@ -295,16 +295,12 @@ pub enum Expr {
         span: Span,
     },
     /// Conditional expression `if cond then a else b`.
-    If {
-        /// Condition (must be a Bool value).
-        cond: Box<Expr>,
-        /// Taken when the condition is true.
-        then: Box<Expr>,
-        /// Taken when the condition is false.
-        els: Box<Expr>,
-        /// Span.
-        span: Span,
-    },
+    // There is NO `If`: `if c then a else b` IS
+    // `case c of { True -> a; False -> b }`. Haskell 2010 §3.14 states the
+    // identity and GHC 9.10.3 `-ddump-ds` produces the same Core for both, so
+    // the node existed only as a spelling the parser had not removed yet — and
+    // it cost a second branching form in lowering (four blocks joined by
+    // `BranchCtor`/`Fallthrough` against the `case` form's one).
     /// Lambda abstraction: ONE parameter over a body.
     ///
     /// ONE, because application is unary (Haskell 2010 §4.4.3.1: `\x y -> e`
@@ -690,7 +686,6 @@ impl Expr {
             | Expr::FieldProject { span, .. }
             | Expr::FieldUpdate { span, .. }
             | Expr::Match { span, .. }
-            | Expr::If { span, .. }
             | Expr::Lambda { span, .. }
             | Expr::Annot { span, .. }
             | Expr::ListLit(_, span)

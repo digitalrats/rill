@@ -140,17 +140,6 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                 span: *span,
             }
         }
-        Expr::If {
-            cond,
-            then,
-            els,
-            span,
-        } => Expr::If {
-            cond: Box::new(substitute(cond, subst)),
-            then: Box::new(substitute(then, subst)),
-            els: Box::new(substitute(els, subst)),
-            span: *span,
-        },
         Expr::Lambda { param, body, span } => {
             // A lambda rebinds its parameter inside the body: drop it from the
             // substitution so an outer binding of the same spelling is not
@@ -411,13 +400,6 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
                 }
             }
         }
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            f(cond);
-            f(then);
-            f(els);
-        }
         Expr::ListLit(elems, _) => {
             for e in elems {
                 f(e);
@@ -465,9 +447,6 @@ pub(crate) fn expr_nodes(e: &Expr) -> usize {
                     .map(|(_, b)| expr_nodes(b))
                     .sum::<usize>()
         }
-        Expr::If {
-            cond, then, els, ..
-        } => 1 + expr_nodes(cond) + expr_nodes(then) + expr_nodes(els),
         Expr::ListLit(elems, _) => 1 + elems.iter().map(expr_nodes).sum::<usize>(),
         Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => 1 + expr_nodes(inner),
         Expr::FieldProject { record, .. } => 1 + expr_nodes(record),
@@ -529,9 +508,6 @@ fn needs_caller_type(decl: &Decl) -> bool {
             }
             Expr::Apply { callee, arg, .. } => field_bound_let(callee) || field_bound_let(arg),
             Expr::Lambda { body, .. } => field_bound_let(body),
-            Expr::If {
-                cond, then, els, ..
-            } => field_bound_let(cond) || field_bound_let(then) || field_bound_let(els),
             _ => false,
         }
     }

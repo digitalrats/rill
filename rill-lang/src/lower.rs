@@ -2839,129 +2839,6 @@ impl<'a> Lowerer<'a> {
                 self.cur_value_block = join;
                 Ok((out, out_ty.unwrap_or(ValueTy::double_ty(&self.env))))
             }
-            Expr::If {
-                cond,
-                then,
-                els,
-                span,
-            } => {
-                // Static fast path: a condition written as a constructor
-                // REFERENCE (`if True then …`, `if False then …`) selects one
-                // branch at compile time (single block, no branch term).
-                if let Some(b) = static_bool_ctor(cond.as_ref()) {
-                    let (reg, ty) = if b {
-                        self.lower_value_expected(then, expected)?
-                    } else {
-                        self.lower_value_expected(els, expected)?
-                    };
-                    return Ok((reg, ty));
-                }
-                let (cond_reg, cond_ty) = self.lower_value(cond)?;
-                if cond_ty != ValueTy::bool_ty(&self.env) {
-                    return Err(CompileError::Type {
-                        msg: "if condition must be a Bool value".into(),
-                        span: *span,
-                    });
-                }
-                // The condition must be forced before the branch reads it: in
-                // complete mode a `do`-bound Bool (`b <- atEnd s`) is a lazy
-                // thunk, and the block term inspects the register directly.
-                // Same rule as the scrutinee: force unconditionally, because a
-                // non-thunk force is free and the mode question was doing no work.
-                let cond_reg = {
-                    let forced = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueForce {
-                        dst: forced,
-                        src: cond_reg,
-                    });
-                    forced
-                };
-                let then_b = self.new_value_block();
-                let els_b = self.new_value_block();
-                let join = self.new_value_block();
-                let out = self.fresh_value_reg();
-                // A boolean condition is an ordinary `Bool` sum value, so the
-                // branch is the SAME constructor-tag terminator a `case` uses:
-                // `True` is tag 1 (`data Bool = False | True`), so the `then`
-                // block runs when the tag matches it.
-                self.set_value_term(
-                    self.cur_value_block,
-                    ValueTerm::BranchCtor {
-                        slot: cond_reg,
-                        ctor: crate::arena::BOOL_TRUE_TAG,
-                        then: then_b,
-                        els: els_b,
-                    },
-                );
-                self.cur_value_block = then_b;
-                // Both branches are lowered with the `if`'s own expected type:
-                // inside a `make*Stream` handler the surrounding `IO ()` pins a
-                // result-directed method in an arm (`if c then write … stdout
-                // else return ()`), whose instance only the expected type
-                // selects.
-                let (t_reg, t_ty) = self.lower_value_expected(then, expected)?;
-                self.emit_value(ValueInstr::ValueMove {
-                    dst: out,
-                    src: t_reg,
-                });
-                self.set_value_term(self.cur_value_block, ValueTerm::Fallthrough(join));
-                self.cur_value_block = els_b;
-                let (e_reg, e_ty) = self.lower_value_expected(els, expected)?;
-                self.emit_value(ValueInstr::ValueMove {
-                    dst: out,
-                    src: e_reg,
-                });
-                self.set_value_term(self.cur_value_block, ValueTerm::Fallthrough(join));
-                // A branch whose static type lowering never resolved is the
-                // RECURSIVE-call shape (`countdown n = … else countdown (n -
-                // 1.0)`): the placeholder scheme of a decl being lowered carries
-                // a bare variable for its own result, so the recursive branch
-                // has no type of its own. Inference already unified the two
-                // branches, so the branch's type IS the other one's — take it
-                // rather than rejecting a program that type-checked.
-                let (t_ty, e_ty) = match (&t_ty, &e_ty) {
-                    (ValueTy::Var(_), other) => (other.clone(), other.clone()),
-                    (other, ValueTy::Var(_)) => (other.clone(), other.clone()),
-                    _ => (t_ty, e_ty),
-                };
-                // The two branches must denote ONE type, and `ValueTy` has two
-                // spellings of the same lifted type: the leaf the compiler
-                // carries internally (`ValueTy::int_ty(&self.env)`) and the registry spelling
-                // a signature or constructor produces (`Con("Int", [])`). They
-                // are not two types, so comparing the enum variants rejected
-                // programs that had type-checked — measured on the prelude's
-                // `if inRange b ix then index b ix else -1`, whose `then` branch
-                // is the `Int` leaf (`Ix.index`'s declared result) and whose
-                // `else` is `Con("Int")` (from `negate`) . The canonical key
-                // answers for both, and it is the same identity the instance
-                // registry uses.
-                let same_ty = t_ty == e_ty
-                    || match (
-                        crate::types::ty::value_type_key(self.env, &t_ty),
-                        crate::types::ty::value_type_key(self.env, &e_ty),
-                    ) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => false,
-                    };
-                if !same_ty {
-                    return Err(CompileError::Type {
-                        msg: "if branches must have the same type".into(),
-                        span: *span,
-                    });
-                }
-                self.cur_value_block = join;
-                Ok((out, t_ty))
-            }
-            // A Prelude-internal kernel, bound at parse time. There is no NAME
-            // here, so no definition-site arm can run for it and no pass can
-            // substitute a user definition into its place — see
-            // [`Expr::Kernel`] for why a reserved SPELLING (the previous
-            // technique, compared in `infer` and here) was not enough: `reduce`
-            // runs between those two passes and β-reduced a SIGNED user
-            // definition of the spelling into the Prelude's own body.
-            //
-            // Lowered out of line: `lower_value_expected`'s frame is at its
-            // ceiling (Task 3 recorded the same cost for `error`).
             Expr::Kernel {
                 kernel,
                 args: call_args,
@@ -10683,13 +10560,6 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            Expr::If {
-                cond, then, els, ..
-            } => {
-                self.free_vars_impl(cond, bound, out, seen);
-                self.free_vars_impl(then, bound, out, seen);
-                self.free_vars_impl(els, bound, out, seen);
-            }
             Expr::Lambda { param, body, .. } => {
                 let mut inner = bound.clone();
                 inner.insert(param.name.clone());
@@ -12967,17 +12837,6 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 .collect(),
             span: *span,
         },
-        Expr::If {
-            cond,
-            then,
-            els,
-            span,
-        } => Expr::If {
-            cond: Box::new(rename_bound(cond, renames)),
-            then: Box::new(rename_bound(then, renames)),
-            els: Box::new(rename_bound(els, renames)),
-            span: *span,
-        },
         Expr::Lambda { param, body, span } => {
             // A nested lambda rebinds its own parameter: drop it so an inner
             // binder of the same spelling as a method parameter keeps its own
@@ -13081,13 +12940,6 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
         }
         Expr::Neg(inner, _) => collect_decl_ref_names(inner, out),
         Expr::Annot { expr, .. } => collect_decl_ref_names(expr, out),
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            collect_decl_ref_names(cond, out);
-            collect_decl_ref_names(then, out);
-            collect_decl_ref_names(els, out);
-        }
         Expr::Let { decls, body, .. } => {
             for d in decls {
                 if !d.is_type_declaration() {
@@ -13191,13 +13043,6 @@ fn body_carries_class_demand(
         Expr::Kernel { args, .. } => kids.extend(args.iter()),
         Expr::Neg(inner, _) => kids.push(inner),
         Expr::Annot { expr, .. } => kids.push(expr),
-        Expr::If {
-            cond, then, els, ..
-        } => {
-            kids.push(cond);
-            kids.push(then);
-            kids.push(els);
-        }
         Expr::Lambda { body, .. } => kids.push(body),
         Expr::Record(fields, _) => kids.extend(fields.iter().map(|(_, f)| f)),
         Expr::MapLit(entries, _) => kids.extend(entries.iter().map(|(_, v)| v)),
