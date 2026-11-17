@@ -430,19 +430,39 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     // GHC's canonical use of the feature: `type B = []; instance Functor B` is
     // exactly `instance Functor []`. The instance must be keyed by the type the
     // head EXPANDS to, or no dispatch by the real type could find it.
-    let out = compile(
+    // The SYNONYM must NOT be the head: measured on GHC 9.10.3 with
+    // -XHaskell2010, `type B = []; instance Slf B` is `All instance types must
+    // be of the form (T t1 ... tn) where T is not a synonym`
+    // (`TypeSynonymInstances`). The legal spelling names the constructor.
+    let e = compile_err(
         "typeclass Slf f where { slf: f Int -> Int; };\ntype B = [];\n\
          instance Slf B where { slf xs = length xs; };\nmain = slf [1, 2]",
+    );
+    assert!(
+        e.contains("synonym"),
+        "`instance Slf B` is illegal when `B` is a synonym; got: {e}"
+    );
+    // The synonym stays TRANSPARENT everywhere it is legal, including a
+    // class-variable-bearing signature.
+    let out = compile(
+        "typeclass Slf f where { slf: f Int -> Int; };\ntype B = [];\n\
+         fs :: B Int -> Int;\nfs xs = length xs;\nmain = fs [1, 2]",
     )
-    .expect("a synonym head in an instance must dispatch");
+    .expect("a synonym is transparent in a signature");
     assert!(out.contains("Int(2)"), "got {out}");
 
-    let out = compile(
+    // A synonym of a MONOTYPE is no more legal as a head than `B` was: §4.3.2
+    // says `T` must not be a type synonym, with no exception for a nullary one.
+    let e = compile_err(
         "typeclass Slf a where { slf: a -> Int; };\ndata P = MkP;\ntype PAl = P;\n\
          instance Slf PAl where { slf p = 1; };\nmain = slf MkP",
-    )
-    .expect("a synonym of a monotype in an instance must dispatch");
-    assert!(out.contains("Int(1)"), "got {out}");
+    );
+    assert!(
+        e.contains("synonym"),
+        "`instance Slf PAl` is illegal when `PAl` is a synonym; got: {e}"
+    );
+    // The guarantee that MATTERS — a synonym denotes its target in a type
+    // position — is pinned by the signature case above.
 
     // ... and the saturated spelling, unchanged.
     //
@@ -457,13 +477,19 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     //
     // A test without the annotation asserts a behaviour the Report does not
     // give — the defect was in the expectation, not in the dispatch.
-    let out = compile(
+    // A SATURATED synonym head is still a synonym head, so still illegal
+    // (§4.3.2 with no exception). The legitimate way to say the same thing is
+    // the constructor: `instance Slf [Int]` is `instance Slf [a]` specialised at
+    // the call site, which the next case pins.
+    let e = compile_err(
         "typeclass Slf a where { slf: a -> Int; };\ntype LI = [Int];\n\
          instance Slf LI where { slf xs = length xs; };\n\
          main = slf ([1, 2] :: [Int])",
-    )
-    .expect("a saturated synonym head must dispatch");
-    assert!(out.contains("Int(2)"), "got {out}");
+    );
+    assert!(
+        e.contains("synonym"),
+        "`instance Slf LI` is illegal when `LI` is a synonym; got: {e}"
+    );
 }
 
 #[test]

@@ -37,11 +37,29 @@ fn the_list_name_is_not_in_scope() {
 }
 
 /// OD-23: tuple-constructor syntax `(,)` (Haskell 2010 §3.7).
+///
+/// The SYNTAX is available — `(,)` parses as the tuple constructor and can be
+/// named — but `instance F ((,) Int)` is ILLEGAL under §4.3.2: a head argument
+/// must be a type VARIABLE, and `Int` is not. Measured on GHC 9.10.3 with
+/// `-XHaskell2010` as the only flag: `Illegal instance declaration for
+/// 'F ((,) Int)' … All instance types must be of the form (T a1 ... an) where
+/// a1 ... an are distinct type variables`. This test used to assert GHC ACCEPTED
+/// it, which was measured without `-XHaskell2010`.
 #[test]
 fn tuple_constructor_syntax_is_available() {
-    let e = err("typeclass F f where { fm: f Int; }\ninstance F ((,) Int) where { };");
+    // The syntax itself: `(,) a` is the pair constructor applied to ONE
+    // argument, so the head still has kind `* -> *` — exactly `F`'s kind.
+    // Measured on GHC 9.10.3 with -XHaskell2010: `instance F ((,) a)` compiles
+    // while `instance F ((,) a b)` is a KIND error (`()`-saturated is `*`).
+    let e = err("typeclass F f where { fm: f Int; }\ninstance F ((,) a) where { };");
     assert!(
         e.is_empty(),
-        "GHC accepts `instance F ((,) Int)`; got: {e:?}"
+        "`instance F ((,) a)` must be legal: the head has kind `* -> *`; got: {e:?}"
+    );
+    // The CONCRETE-argument form is not.
+    let e = err("typeclass F f where { fm: f Int; }\ninstance F ((,) Int) where { };");
+    assert!(
+        e.contains("not a type variable"),
+        "`instance F ((,) Int)` is illegal under §4.3.2; got: {e:?}"
     );
 }
