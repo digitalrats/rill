@@ -86,9 +86,14 @@ fn signature_less_accessor_works_with_a_2d_index_pair() {
     // accessor does for the annotated case (array_immutable's 2-D spell): the
     // accessor reads the center cell of a 3x3 row-major matrix through a
     // `Tuple2` index.
+    // The bounds are the ordinary tuple `((0,0),(2,2))`. The record spelling
+    // `Tuple2 { first: …, second: … }` that stood here was not Haskell at all:
+    // a tuple has no named fields, and GHC 9.10.3 answers `Not in scope: data
+    // constructor 'Tuple2'`. It also served no purpose — the REPORT form is a
+    // `Pair (Pair Int Int) (Pair Int Int)` just the same, which is what the
+    // `Ix (Tuple2 a b)` head matches.
     let src = "at a i = a ! i;\n\
-                main = at (listArray (Tuple2 { first: (0, 0), \
-                                                  second: (2, 2) }) \
+                main = at (listArray ((0, 0), (2, 2)) \
                            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]) \
                            ((1, 1));";
     assert_eq!(run_num(src), 5.0);

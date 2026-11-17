@@ -51,13 +51,18 @@ fn a_product_pattern_binds_every_field_in_order() {
 
 #[test]
 fn a_pair_pattern_binds_both_halves() {
-    // `Tuple2` is an ordinary declared product — the same rule applies.
+    // A tuple's TYPE is `Tuple2` and its CONSTRUCTOR is `(,)` — two names for
+    // two entities, exactly as `Maybe`/`Just` are (Haskell 2010 §3.8: "The
+    // constructor for an n-tuple is denoted by `(,…,)`"). So a tuple pattern is
+    // spelled `(a, b)`, NOT `Tuple2 a b`: measured on GHC 9.10.3, the latter is
+    // `Not in scope: data constructor 'Tuple2'` while the former evaluates to
+    // `3.0`.
     assert_eq!(
-        value_of("", "case ((1.0, 2.0)) of { Tuple2 a b -> a + b }"),
+        value_of("", "case ((1.0, 2.0)) of { (a, b) -> a + b }"),
         "Some(Double(3.0))"
     );
     assert_eq!(
-        value_of("f (Tuple2 a b) = a + b;", "f ((3.0, 4.0))"),
+        value_of("f (a, b) = a + b;", "f ((3.0, 4.0))"),
         "Some(Double(7.0))"
     );
 }
