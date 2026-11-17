@@ -549,16 +549,6 @@ pub enum NameSpace {
 /// What a name was declared AS.
 #[derive(Debug, Clone)]
 pub enum NameKind {
-    /// `data N = N { … }` — a product with named fields.
-    ///
-    /// Carries its ARITY so the one table answers the kind question, instead of
-    /// a second `data_arities` table that has already drifted from it.
-    Record {
-        /// The constructors and their fields.
-        data: DataInfo,
-        /// Type-constructor arity.
-        arity: usize,
-    },
     /// `data N = A | B` — a sum (a one-constructor sum is also this).
     Sum {
         /// The constructors and their fields.
@@ -708,9 +698,7 @@ impl NameKind {
     /// their arity is not a kind.
     pub fn arity(&self) -> Option<usize> {
         match self {
-            NameKind::Record { arity, .. }
-            | NameKind::Sum { arity, .. }
-            | NameKind::Abstract { arity, .. } => Some(*arity),
+            NameKind::Sum { arity, .. } | NameKind::Abstract { arity, .. } => Some(*arity),
             NameKind::Newtype(n) => Some(n.arity()),
             _ => None,
         }
@@ -1355,7 +1343,7 @@ impl TypeEnv {
                 // `data R = R { … }` declares ONE name twice: the TYPE owns the
                 // spelling and the constructor that shares it is spelled the
                 // same. That name is its own type.
-                NameKind::Record { data, .. } | NameKind::Sum { data, .. }
+                NameKind::Sum { data, .. }
                     if data.constructors().iter().any(|c| c.name == ctor) =>
                 {
                     Some(ctor.to_string())
@@ -1639,6 +1627,12 @@ impl<'a> Module<'a> {
         self.env.type_is_ambiguous_in(name, self.id)
     }
 
+    /// What `name` denotes here: scalar, synonym, newtype, type constructor, or
+    /// a type variable.
+    pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
+        self.env.type_entry_in(name, self.id)
+    }
+
     /// Every binding of `name` this module can see, in import-graph order.
     pub fn declarations_of(&self, name: &str) -> Vec<&'a NameBinding> {
         self.env.declarations_of_graph(name, self.id)
@@ -1920,27 +1914,6 @@ pub struct TypeEnv {
 /// 3. the wrapper constructors (`I#`, `D#`) are declared beside the payload
 ///    type, not in the Prelude.
 ///
-/// The payload types themselves (`Int#`, `Double#`, `ByteArray#`) are
-/// registered as UNLIFTED scalars by [`TypeEnv::with_builtins`], not declared
-/// here: `data Int#;` would make them ordinary LIFTED types, which is the
-/// measured defect that let `List Int#` compile.
-pub(crate) const PRIMITIVES: &str = r#"
-data Integer = IS Int# | IP ByteArray# | IN ByteArray#;
-
---  There are NO `boxInt`/`unboxInt` names. `Int` is `data Int = I# Int#`, so
---  lifting and projecting are the CONSTRUCTOR and a PATTERN — Haskell 2010 does
---  not define any such function (the Report's §9 has no `unboxInt`, and its
---  `data Int` "cannot be expressed directly in Haskell"), and GHC spells them
---  `I#` / `case n of { I# w -> w }`. Keeping a second spelling gave one concept
---  two representations and made `data Int = I# Int#` conflict with itself.
-
---  The byte container's two directions: the magnitude as big-endian bytes over
---  whole 8-byte limbs, and back. `BigInt` owns both sides, so the round trip is
---  exact by construction (design §2.6).
-integerToBytes n :: Integer -> ByteArray# = __integer_to_bytes n;
-integerFromBytes b :: ByteArray# -> Integer = __integer_from_bytes b;
-"#;
-
 pub(crate) const PRELUDE: &str = r#"
 --  --- Bool ----------------------------------------------------------------
 --  Haskell 2010 §4.1.1 declares the boolean type as an ordinary data type
@@ -2589,7 +2562,7 @@ data STState;
 
 --  --- The Integer representation ------------------------------------------
 --  `data Integer = IS Int# | IP ByteArray# | IN ByteArray#` lives in the
---  PRIMITIVE module ([`crate::types::ty::PRIMITIVES`]), exactly as GHC keeps it
+--  compiler's SHAPES ([`crate::types::compiler::Compiler::shapes`]), exactly as GHC keeps it
 --  in `GHC.Num.Integer` while its payload types come from `ghc-prim:GHC.Prim`.
 --  A program does not see the representation: measured on GHC 9.10.3, `IS` is
 --  not exported by `GHC.Num.Integer` under that name and `I#` is "Data
@@ -3060,12 +3033,6 @@ pub fn implicit_imports() -> Vec<Import> {
             only: None,
         },
         Import {
-            name: "primitives".to_string(),
-            source: Source::Embedded(PRIMITIVES),
-            imported_in: None,
-            only: None,
-        },
-        Import {
             name: "prelude".to_string(),
             source: Source::Embedded(PRELUDE),
             imported_in: None,
@@ -3353,7 +3320,7 @@ pub(crate) enum DeclTrust {
     /// A user module: a registration failure is the user's error and is
     /// returned.
     User,
-    /// A compiler-owned fragment (`PRELUDE`, `PRIMITIVES`, the FFI catalog):
+    /// A compiler-owned fragment (`PRELUDE`, the FFI catalog, the `Compiler`
     /// a failure is a bug in the compiler's own source and panics.
     Compiler,
 }
@@ -3585,6 +3552,11 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // load with exactly that message once the scalar leaves were removed.
     ("Int", 0),
     ("Double", 0),
+    // `Integer` is `data Integer = IS Int# | IP ByteArray# | IN ByteArray#`,
+    // declared as a SHAPE in [`Compiler::shapes`] because its payloads are the
+    // unlifted primitives. The kind registry is separate and needs the name:
+    // without it the Prelude fails to load with `unknown type name 'Integer'`.
+    ("Integer", 0),
     (LIST_TY, 1),       // `[] a` — the list type constructor
     ("Maybe", 1),       // a
     ("Set", 1),         // a
@@ -3827,7 +3799,7 @@ impl TypeEnv {
         // constant is fixed) — assert loudly.
         // The compiler's primitive module FIRST: the Prelude's own declarations
         // may name what it introduces. Tokenized with hash names allowed — see
-        // [`PRIMITIVES`] — because those names are the compiler's, not the
+        // `Compiler` module — because those names are the compiler's, not the
         // language's.
         // The IMPLICIT IMPORT: each module this program's mode accepts, in
         // order. There is no separate "prelude" path — a module is a module.
@@ -3905,6 +3877,21 @@ impl TypeEnv {
             env.bind(&name, compiler_module, kind)
                 .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
         }
+        // The compiler's own DEFINITIONS, assembled in Rust (see
+        // [`Compiler::defs`]): they are ordinary `Decl::Eval`s whose bodies are
+        // kernel spellings, so registering them needs no parser and no `#` in
+        // any text.
+        // Registered through the ORDINARY path, which is what puts each name in
+        // the VALUE space (`NameKind::Value`) as well as giving it a body.
+        // Appending to `module.bodies` alone left `resolve(name, Value)` at
+        // `Unknown` — measured: `integerFromBytes` was `unknown … in value
+        // lowering` while its body sat in the module.
+        let compiler_defs = compiler.defs;
+        env.register_decls_into(compiler_module, &compiler_defs)
+            .unwrap_or_else(|e| panic!("a compiler definition is ill-formed: {e}"));
+        if let Some(module) = env.modules.get_mut(&compiler_module) {
+            module.bodies.extend(compiler_defs);
+        }
         // The catalog is assembled in Rust, so it never passes the program-level
         // kind walk — hold it to the SAME contract here.
         if let Err(e) = signatures
@@ -3980,7 +3967,7 @@ impl TypeEnv {
     /// Register one fragment's declarations into `module`.
     ///
     /// THE only registration path. A compiler-owned module (`PRELUDE`,
-    /// `PRIMITIVES`, the FFI catalog) and a user module are fragments in the
+    /// the FFI catalog) and a user module are fragments in the
     /// same sense — Haskell 2010 §5 defines a module by what it declares, not by
     /// who wrote it — so both go through this function, in this order. Any
     /// difference between the two would be a defect, not a design.
@@ -4321,20 +4308,14 @@ impl TypeEnv {
                                 .collect(),
                         })
                         .collect();
-                    // A one-constructor declaration is a RECORD when its fields
-                    // are named; several constructors make a SUM. The KIND only
-                    // describes the shape — every consumer reads `DataInfo`,
-                    // which carries both.
-                    let kind = if ctors.len() == 1 && ctors[0].is_record {
-                        NameKind::Record {
-                            data: DataInfo::Data(ctors_ty.clone()),
-                            arity: tyvars.len(),
-                        }
-                    } else {
-                        NameKind::Sum {
-                            data: DataInfo::Data(ctors_ty.clone()),
-                            arity: tyvars.len(),
-                        }
+                    // ONE kind for every type with constructors: `Sum`. A
+                    // product (`data R = R { … }`) is its one-constructor case,
+                    // and `DataInfo` carries the constructors either way — no
+                    // consumer ever had to tell the two spellings apart, so a
+                    // second variant only invited them to try.
+                    let kind = NameKind::Sum {
+                        data: DataInfo::Data(ctors_ty.clone()),
+                        arity: tyvars.len(),
                     };
                     // The name itself was bound by `register_data_type_names`;
                     // this REPLACES that placeholder with the real shape.
@@ -4394,7 +4375,7 @@ impl TypeEnv {
         for decl in decls {
             match decl {
                 Decl::Data { name, tyvars, .. } => {
-                    let placeholder = NameKind::Record {
+                    let placeholder = NameKind::Sum {
                         data: DataInfo::Opaque,
                         arity: tyvars.len(),
                     };
@@ -5016,9 +4997,7 @@ impl TypeEnv {
             names.sort();
             for n in names {
                 let comparable = match &syms.declared[n].kind {
-                    NameKind::Record { data, .. } | NameKind::Sum { data, .. } => {
-                        self.is_comparable_declaration(data)
-                    }
+                    NameKind::Sum { data, .. } => self.is_comparable_declaration(data),
                     NameKind::Abstract { handle, .. } => !*handle,
                     _ => false,
                 };
@@ -5250,7 +5229,7 @@ impl TypeEnv {
 
     /// Compile one compiler-owned module RECURSIVELY.
     ///
-    /// Compiling a module compiles its imports first, in order — `PRIMITIVES`
+    /// Compiling a module compiles its imports first, in order — `Compiler`
     /// before `PRELUDE`, so the prelude's bodies may name `Integer`. The module
     /// then registers its declarations into ITS OWN `ModuleSymbols` and, once
     /// every implicit import is in place, its bodies are type-checked with that
@@ -5703,7 +5682,7 @@ impl TypeEnv {
             _ => return None,
         };
         match &binding.kind {
-            NameKind::Record { data: d, .. } | NameKind::Sum { data: d, .. } => Some(d),
+            NameKind::Sum { data: d, .. } => Some(d),
             NameKind::Abstract { data: d, .. } => Some(d),
             // A CONSTRUCTOR answers with the shape of the type it BUILDS,
             // resolved in the module that declared it. It is a value-space name,
@@ -5713,9 +5692,7 @@ impl TypeEnv {
                 .get(&binding.module)
                 .and_then(|syms| syms.declared.get(of))
                 .and_then(|b| match &b.kind {
-                    NameKind::Record { data: d, .. }
-                    | NameKind::Sum { data: d, .. }
-                    | NameKind::Abstract { data: d, .. } => Some(d),
+                    NameKind::Sum { data: d, .. } | NameKind::Abstract { data: d, .. } => Some(d),
                     _ => None,
                 }),
             _ => None,
@@ -5729,9 +5706,7 @@ impl TypeEnv {
     /// is how a constructor's shape and an acyclicity walk are resolved.
     pub fn data_of_owned(&self, name: &str, module: ModuleId) -> Option<&DataInfo> {
         match &self.symbols.get(&module)?.declared.get(name)?.kind {
-            NameKind::Record { data: d, .. }
-            | NameKind::Sum { data: d, .. }
-            | NameKind::Abstract { data: d, .. } => Some(d),
+            NameKind::Sum { data: d, .. } | NameKind::Abstract { data: d, .. } => Some(d),
             _ => None,
         }
     }
@@ -5827,7 +5802,7 @@ impl TypeEnv {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Abstract { arity, .. } => Some(*arity),
                 NameKind::Newtype(n) => Some(n.arity()),
-                NameKind::Record { arity, .. } | NameKind::Sum { arity, .. } => Some(*arity),
+                NameKind::Sum { arity, .. } => Some(*arity),
                 _ => None,
             },
             _ => None,
@@ -6264,8 +6239,7 @@ impl TypeEnv {
         match self.resolve(name, NameSpace::Type, from) {
             Resolution::Declared(b) => matches!(
                 b.kind,
-                NameKind::Record { .. }
-                    | NameKind::Sum { .. }
+                NameKind::Sum { .. }
                     | NameKind::Abstract { .. }
                     | NameKind::Newtype(_)
                     | NameKind::Alias(_)
@@ -6296,9 +6270,7 @@ impl TypeEnv {
             };
             for (n, b) in &syms.declared {
                 let data = match &b.kind {
-                    NameKind::Record { data, .. }
-                    | NameKind::Sum { data, .. }
-                    | NameKind::Abstract { data, .. } => data,
+                    NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
                     _ => continue,
                 };
                 out.push((n.clone(), data.clone()));
@@ -6378,9 +6350,7 @@ impl TypeEnv {
             names.sort();
             for n in names {
                 let data = match &syms.declared[n].kind {
-                    NameKind::Record { data, .. }
-                    | NameKind::Sum { data, .. }
-                    | NameKind::Abstract { data, .. } => data,
+                    NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
                     _ => continue,
                 };
                 out.push((n.clone(), data.clone(), id));
@@ -6399,9 +6369,7 @@ impl TypeEnv {
             names.sort();
             for n in names {
                 let data = match &syms.declared[n].kind {
-                    NameKind::Record { data, .. }
-                    | NameKind::Sum { data, .. }
-                    | NameKind::Abstract { data, .. } => data,
+                    NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
                     _ => continue,
                 };
                 out.push((n.clone(), data.clone()));
@@ -6441,6 +6409,59 @@ impl TypeEnv {
                     _ => None,
                 })
         })
+    }
+
+    /// The scalar properties `name` declares IN `from`'s scope.
+    ///
+    /// SCOPED, because a scalar is ONE module's declaration: `String` is the
+    /// `Compiler` module's `NameKind::Scalar`, but a program may declare its own
+    /// `data String`, and then the reader's `String` is that data type. The flat
+    /// scan answered the `Compiler` entry regardless — measured:
+    /// `resolve("String", from = M)` reported the user's module while
+    /// `type_entry("String")` still said `Scalar(String)`.
+    pub fn scalar_of_in(&self, name: &str, from: ModuleId) -> Option<ScalarType> {
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .find_map(|b| match &b.kind {
+                NameKind::Scalar { vty, levity } => Some(ScalarType {
+                    vty: vty.clone(),
+                    levity: *levity,
+                }),
+                _ => None,
+            })
+    }
+
+    /// What `name` denotes IN `from`'s scope: scalar, synonym, newtype, type
+    /// constructor, or a type variable.
+    ///
+    /// The scoped counterpart of [`Self::type_entry`], and the one a resolver
+    /// should ask: every branch below consults a name query, and each must see
+    /// the declaration the READER names.
+    pub fn type_entry_in(&self, name: &str, from: ModuleId) -> Option<TypeEntry> {
+        if let Some(scalar) = self.scalar_of_in(name, from) {
+            return Some(TypeEntry::Scalar(scalar));
+        }
+        match self.resolve_type_in(name, from) {
+            Some(NameKind::Alias(target)) => {
+                let target = target.clone();
+                return match &target {
+                    TypeExpr::TName(n) => match self.type_entry_in(n, from)? {
+                        TypeEntry::Variable | TypeEntry::Alias(_) => None,
+                        _ => Some(TypeEntry::Alias(n.clone())),
+                    },
+                    other => Some(TypeEntry::Alias(self.type_expr_spelling(other))),
+                };
+            }
+            Some(NameKind::Newtype(_)) => return Some(TypeEntry::Newtype),
+            _ => {}
+        }
+        if let Some(arity) = self.type_ctor_arity_in(name, from) {
+            return Some(TypeEntry::TypeCtor { arity });
+        }
+        if name.chars().next().is_some_and(char::is_lowercase) {
+            return Some(TypeEntry::Variable);
+        }
+        None
     }
 
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
@@ -6749,12 +6770,7 @@ impl TypeEnv {
         // A monomorphic declaration (`data Point`, `data World`) has arity 0.
         self.declarations_of_graph(name, from)
             .into_iter()
-            .any(|b| {
-                matches!(
-                    b.kind,
-                    NameKind::Record { .. } | NameKind::Sum { .. } | NameKind::Abstract { .. }
-                )
-            })
+            .any(|b| matches!(b.kind, NameKind::Sum { .. } | NameKind::Abstract { .. }))
             .then_some(0)
     }
 
@@ -6766,12 +6782,7 @@ impl TypeEnv {
             return Some(info.arity());
         }
         self.declarations_of(name)
-            .any(|b| {
-                matches!(
-                    b.kind,
-                    NameKind::Record { .. } | NameKind::Sum { .. } | NameKind::Abstract { .. }
-                )
-            })
+            .any(|b| matches!(b.kind, NameKind::Sum { .. } | NameKind::Abstract { .. }))
             .then_some(0)
     }
 
@@ -6949,9 +6960,7 @@ impl TypeEnv {
         // Read the declared SHAPE through the name registry, which is where a
         // `data` declaration records its constructors and field types.
         let (data, arity) = match self.resolve_type(ctor)? {
-            NameKind::Record { data, arity } | NameKind::Sum { data, arity } => {
-                (data.clone(), *arity)
-            }
+            NameKind::Sum { data, arity } => (data.clone(), *arity),
             _ => return None,
         };
         // The field types are already converted to `ValueTy`s whose parameters
@@ -7269,8 +7278,7 @@ impl TypeEnv {
             Resolution::Declared(b)
                 if matches!(
                     b.kind,
-                    NameKind::Record { .. }
-                        | NameKind::Sum { .. }
+                    NameKind::Sum { .. }
                         | NameKind::Abstract { .. }
                 )
         )
@@ -8311,10 +8319,7 @@ impl TypeEnv {
             let mut names: Vec<&String> = syms.declared.keys().collect();
             names.sort();
             for name in names {
-                if matches!(
-                    syms.declared[name].kind,
-                    NameKind::Record { .. } | NameKind::Sum { .. }
-                ) {
+                if matches!(syms.declared[name].kind, NameKind::Sum { .. }) {
                     self.check_acyclic_name(id, name, &mut visiting)?;
                 }
             }
@@ -8360,9 +8365,7 @@ impl TypeEnv {
                     // walk continues in whichever module declares it.
                     let inner = inner.as_str(self);
                     match self.declaring_module_of(&inner) {
-                        Some((owner, b))
-                            if matches!(b.kind, NameKind::Record { .. } | NameKind::Sum { .. }) =>
-                        {
+                        Some((owner, b)) if matches!(b.kind, NameKind::Sum { .. }) => {
                             self.check_acyclic_name(owner, &inner, visiting)?
                         }
                         _ => self.check_acyclic_newtype(&inner, visiting)?,
@@ -8394,9 +8397,7 @@ impl TypeEnv {
                     // whichever module declares it.
                     let inner = data_name.as_str(self);
                     match self.declaring_module_of(&inner) {
-                        Some((owner, b))
-                            if matches!(b.kind, NameKind::Record { .. } | NameKind::Sum { .. }) =>
-                        {
+                        Some((owner, b)) if matches!(b.kind, NameKind::Sum { .. }) => {
                             self.check_acyclic_name(owner, &inner, visiting)
                         }
                         _ => self.check_acyclic_newtype(&inner, visiting),
@@ -9284,7 +9285,7 @@ mod eq_ord_tests {
         env.bind(
             "Point",
             test_mod,
-            NameKind::Record {
+            NameKind::Sum {
                 data: DataInfo::Data(vec![ConstructorInfo {
                     name: "Point".to_string(),
                     fields: vec![ConstructorField {
@@ -9653,7 +9654,7 @@ mod resolution_tests {
         env.bind(
             "Tuple2",
             m,
-            NameKind::Record {
+            NameKind::Sum {
                 data: DataInfo::Data(vec![]),
                 arity: 0,
             },
@@ -9796,7 +9797,7 @@ mod arity_tests {
         env.bind(
             "Box",
             1,
-            NameKind::Record {
+            NameKind::Sum {
                 data: DataInfo::Data(vec![]),
                 arity: 1,
             },
@@ -9987,7 +9988,7 @@ mod ownership_resolution_tests {
         env.bind(
             "Tuple2",
             m,
-            NameKind::Record {
+            NameKind::Sum {
                 data: DataInfo::Data(vec![]),
                 arity: 2,
             },
@@ -10064,19 +10065,22 @@ mod recursive_compile_tests {
             !env.modules[&prelude_id].imports.is_empty(),
             "the prelude must import its dependencies"
         );
-        let primitives = env
+        // There is no `primitives` module any more: `Integer` is a SHAPE in
+        // `Compiler` (its payloads are the unlifted primitives, which no source
+        // text can spell), so the prelude reaches it through `Compiler` alone.
+        let compiler = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "primitives")
+            .find(|(_, m)| m.name == "Compiler")
             .map(|(id, _)| *id)
-            .expect("primitives compiled");
+            .expect("Compiler exists");
         assert!(
-            env.modules[&prelude_id].imports.contains(&primitives),
-            "the prelude reaches PRIMITIVES through an import route"
+            env.modules[&prelude_id].imports.contains(&compiler),
+            "the prelude reaches the compiler's vocabulary through an import route"
         );
         assert!(
-            env.declared_in(primitives, "Integer").is_some(),
-            "`Integer` is PRIMITIVES' own declaration"
+            env.declared_in(compiler, "Integer").is_some(),
+            "`Integer` is the compiler's own declaration"
         );
     }
 
@@ -10084,7 +10088,7 @@ mod recursive_compile_tests {
     fn a_module_body_reads_its_own_tables() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         // A module's imports come from the CALLER, never from a self-scan: this
-        // user module imports the compiler's prelude and primitives the way
+        // user module imports the compiler's prelude the way
         // `infer_program_with_entry` does for a real program.
         let prelude = env
             .modules
@@ -10092,13 +10096,7 @@ mod recursive_compile_tests {
             .find(|(_, m)| m.name == "prelude")
             .map(|(id, _)| *id)
             .expect("the prelude compiled");
-        let primitives = env
-            .modules
-            .iter()
-            .find(|(_, m)| m.name == "primitives")
-            .map(|(id, _)| *id)
-            .expect("primitives compiled");
-        let main = env.begin_module_with_imports("Main", &[prelude, primitives]);
+        let main = env.begin_module_with_imports("Main", &[prelude]);
         assert!(
             env.data_of("Maybe", main).is_some(),
             "a capability is visible everywhere"

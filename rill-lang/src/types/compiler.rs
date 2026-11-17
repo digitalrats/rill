@@ -86,6 +86,64 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
 pub struct Compiler {
     /// `(name, kind)` in declaration order.
     pub kinds: Vec<(String, NameKind)>,
+    /// The DEFINITIONS the compiler supplies — assembled in Rust, never parsed.
+    ///
+    /// They exist because a kernel has a reserved SPELLING
+    /// (`__integer_to_bytes`) but no user-facing NAME: `integerToBytes` is the
+    /// wrapper that gives it a signature a program can call. Writing that
+    /// wrapper in source text would need the UNLIFTED payloads in the text
+    /// (`ByteArray#`), and `#` is not a lexeme of the language — so the
+    /// definition is built here, where its body is an ordinary
+    /// `Apply { Ref("__integer_to_bytes"), n }` and no lexer sees it.
+    pub defs: Vec<crate::ast::Decl>,
+}
+
+/// The wrapper that gives a kernel a callable name and a signature.
+///
+/// `integerToBytes n :: Integer -> ByteArray# = __integer_to_bytes n` — an
+/// ordinary definition whose BODY is the kernel's reserved spelling. Built in
+/// Rust for one reason: the payload is the UNLIFTED `ByteArray#`, and `#` is
+/// not a lexeme of the language (the lexer stops an identifier at an ASCII
+/// alphanumeric), so that line cannot be parsed. Here the body is
+/// `Apply { Ref("__integer_to_bytes"), Ref("n") }` — the parser never sees it,
+/// and neither does any pass that compares names (`Expr::Kernel` is recognised
+/// from the spelling at parse time only).
+fn integer_bytes_wrapper(
+    kernel: crate::ast::Kernel,
+    name: &str,
+    from: crate::ast::TypeExpr,
+    to: crate::ast::TypeExpr,
+) -> crate::ast::Decl {
+    let span = crate::error::Span::new(0, 0);
+    let param = crate::ast::Param {
+        name: "n".to_string(),
+        span,
+        bang: false,
+    };
+    // An `Expr::Kernel`, NOT a `Ref` to the reserved spelling. A `Ref` would be
+    // resolved as a value name and the kernel is not one — measured:
+    // `unknown __integer_from_bytes in value lowering`. The parser builds this
+    // node from the spelling, so building it directly is the same tree with no
+    // text in between.
+    let body = crate::ast::Expr::Kernel {
+        kernel,
+        args: vec![crate::ast::Expr::Ref("n".to_string(), span)],
+        span,
+    };
+    crate::ast::Decl::Eval {
+        module: 0,
+        name: name.to_string(),
+        body: crate::ast::Expr::Lambda {
+            param: Box::new(param),
+            body: Box::new(body),
+            span,
+        },
+        where_decls: Vec::new(),
+        sig: Some(crate::ast::TypeExpr::TFunc(vec![from], Box::new(to))),
+        bang: false,
+        wrote_params: true,
+        span,
+    }
 }
 
 impl Compiler {
@@ -202,6 +260,46 @@ impl Compiler {
                     strict: false,
                 }],
             }]),
+        );
+        // `Integer` is `data Integer = IS Int# | IP ByteArray# | IN ByteArray#`
+        // (design §2.6): an arbitrary-precision value whose SMALL form is an
+        // unlifted word and whose large form is a byte container.
+        //
+        // Registered HERE, as a shape, rather than written in a source text.
+        // The payloads are the UNLIFTED primitives (`Int#`, `ByteArray#`), and
+        // `#` is not a lexeme of the language at all — the lexer stops an
+        // identifier at an ASCII alphanumeric, so a `data Integer = IS Int#`
+        // line is not merely discouraged, it cannot be tokenized. A shape is
+        // ordinary data in Rust, so the constructors exist without the language
+        // needing a spelling for its own primitives.
+        shapes.insert(
+            "Integer".to_string(),
+            DataInfo::Data(vec![
+                ConstructorInfo {
+                    name: "IS".to_string(),
+                    fields: vec![ConstructorField {
+                        name: None,
+                        ty: ValueTy::Prim(names.intern("Int#")),
+                        strict: false,
+                    }],
+                },
+                ConstructorInfo {
+                    name: "IP".to_string(),
+                    fields: vec![ConstructorField {
+                        name: None,
+                        ty: ValueTy::Prim(names.intern("ByteArray#")),
+                        strict: false,
+                    }],
+                },
+                ConstructorInfo {
+                    name: "IN".to_string(),
+                    fields: vec![ConstructorField {
+                        name: None,
+                        ty: ValueTy::Prim(names.intern("ByteArray#")),
+                        strict: false,
+                    }],
+                },
+            ]),
         );
         // The TUPLE family (Haskell 2010 §6.1.6): each arity is its own type
         // constructor, its fields are positional, and arity 2 answers `Tuple2`
@@ -929,7 +1027,20 @@ impl Compiler {
             let name = &name;
             let arity = &arity;
             let kind = match data_types.get(name.as_str()) {
-                Some(data @ DataInfo::Data(_)) => NameKind::Record {
+                // A one-constructor with NAMED fields is a RECORD; everything
+                // else with constructors is a SUM — the rule a source `data`
+                // declaration follows (`register_decls_into`), applied here so a
+                // builtin shape and a declared one cannot disagree about their
+                // own kind. `Integer` is three unnamed constructors
+                // (`IS`/`IP`/`IN`), so it is a SUM, exactly as Haskell 2010 puts
+                // it (§4.2.1: a type with several constructors).
+                // A builtin shape and a declared one must not disagree about
+                // their own kind, and there is only ONE kind for a type with
+                // constructors: `Sum`. A product with named fields is the
+                // one-constructor case of it, not a separate category —
+                // `DataInfo` carries the constructors either way, and no
+                // consumer ever needed to tell the two spellings apart.
+                Some(data @ DataInfo::Data(_)) => NameKind::Sum {
                     data: data.clone(),
                     arity: *arity,
                 },
@@ -955,7 +1066,7 @@ impl Compiler {
             // `Compiler` used to omit them, so `Just` resolved through the
             // type's shape and `Just "x"` reported "`Maybe a` is not a
             // function".
-            if let NameKind::Record { data, .. } = &kind {
+            if let NameKind::Sum { data, .. } = &kind {
                 for (index, c) in data.constructors().iter().enumerate() {
                     if c.name == *name {
                         continue;
@@ -973,6 +1084,22 @@ impl Compiler {
         for (name, sig) in out {
             kinds.push((name, NameKind::Signature(sig)));
         }
-        Compiler { kinds }
+        Compiler {
+            kinds,
+            defs: vec![
+                integer_bytes_wrapper(
+                    crate::ast::Kernel::IntegerToBytes,
+                    "integerToBytes",
+                    crate::ast::TypeExpr::TName("Integer".to_string()),
+                    crate::ast::TypeExpr::TName("ByteArray#".to_string()),
+                ),
+                integer_bytes_wrapper(
+                    crate::ast::Kernel::IntegerFromBytes,
+                    "integerFromBytes",
+                    crate::ast::TypeExpr::TName("ByteArray#".to_string()),
+                    crate::ast::TypeExpr::TName("Integer".to_string()),
+                ),
+            ],
+        }
     }
 }
