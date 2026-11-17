@@ -32,7 +32,7 @@ fn head_of(class: &str, head: &str) -> Result<(), String> {
     // the head itself can fail.
     // NOTE: rill spells the class declaration `typeclass`, not Haskell 2010's
     // reserved `class` (§2.4, §4.3.1) — recorded as a separate open defect in
-    // `CONFORMANCE-OPEN.md` (D-8). This suite tests the HEAD rule, so it uses
+    // the gap list (OD-138). This suite tests the HEAD rule, so it uses
     // the spelling the parser currently accepts rather than failing for an
     // unrelated reason.
     let decls = [
@@ -42,7 +42,7 @@ fn head_of(class: &str, head: &str) -> Result<(), String> {
     .join("\n");
     // A real synonym, so the "T must not be a synonym" rule is tested on an
     // alias the registry actually has. `String` cannot serve: rill models it as
-    // a primitive leaf rather than `type String = [Char]` (open defect D-7).
+    // a primitive leaf rather than `type String = [Char]` (OD-139).
     let src = format!("{decls}\ntype Alias0 = Int;\ninstance {class} {head} where {{ }};");
     match eval(&src, "1.0") {
         Ok(_) => Ok(()),
