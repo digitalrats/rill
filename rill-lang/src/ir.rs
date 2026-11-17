@@ -717,6 +717,16 @@ pub enum ValueInstr {
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The numeric TRACK to compute on — the instance's own type, carried
+        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
+        ///
+        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
+        /// type), so it cannot answer "add WHAT". The type answers that, and
+        /// lowering already knows it: it just solved `Num a` at the call site.
+        /// Deriving it again at run time is what made a declared `data`
+        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
+        /// `Sum`, and they are told apart by TYPE, never by shape.
+        target: ValueTyTag,
     },
     /// See [`ValueInstr::ValueAdd`].
     ValueSub {
@@ -726,6 +736,16 @@ pub enum ValueInstr {
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The numeric TRACK to compute on — the instance's own type, carried
+        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
+        ///
+        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
+        /// type), so it cannot answer "add WHAT". The type answers that, and
+        /// lowering already knows it: it just solved `Num a` at the call site.
+        /// Deriving it again at run time is what made a declared `data`
+        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
+        /// `Sum`, and they are told apart by TYPE, never by shape.
+        target: ValueTyTag,
     },
     /// See [`ValueInstr::ValueAdd`].
     ValueMul {
@@ -735,6 +755,16 @@ pub enum ValueInstr {
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The numeric TRACK to compute on — the instance's own type, carried
+        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
+        ///
+        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
+        /// type), so it cannot answer "add WHAT". The type answers that, and
+        /// lowering already knows it: it just solved `Num a` at the call site.
+        /// Deriving it again at run time is what made a declared `data`
+        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
+        /// `Sum`, and they are told apart by TYPE, never by shape.
+        target: ValueTyTag,
     },
     /// `quot a b`: integer division truncated TOWARD ZERO (Report §6.4.2).
     ///
@@ -749,6 +779,9 @@ pub enum ValueInstr {
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
+        /// so the read of each operand follows the instance's own type.
+        target: ValueTyTag,
     },
     /// `rem a b`: the remainder of `quot`, carrying the DIVIDEND's sign.
     ValueRem {
@@ -758,6 +791,9 @@ pub enum ValueInstr {
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
+        /// so the read of each operand follows the instance's own type.
+        target: ValueTyTag,
     },
     /// `div a b`: integer division truncated toward NEGATIVE INFINITY.
     ValueIntDiv {
@@ -767,6 +803,9 @@ pub enum ValueInstr {
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
+        /// so the read of each operand follows the instance's own type.
+        target: ValueTyTag,
     },
     /// `mod a b`: the remainder of `div`, carrying the DIVISOR's sign.
     ValueMod {
@@ -776,15 +815,28 @@ pub enum ValueInstr {
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
+        /// so the read of each operand follows the instance's own type.
+        target: ValueTyTag,
     },
     /// See [`ValueInstr::ValueAdd`].
     ValueDiv {
-        /// Destination value register (a `Double`: division is float division).
+        /// Destination value register (on the operands' track).
         dst: usize,
         /// Left operand value register.
         a: usize,
         /// Right operand value register.
         b: usize,
+        /// The numeric TRACK to compute on — the instance's own type, carried
+        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
+        ///
+        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
+        /// type), so it cannot answer "add WHAT". The type answers that, and
+        /// lowering already knows it: it just solved `Num a` at the call site.
+        /// Deriving it again at run time is what made a declared `data`
+        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
+        /// `Sum`, and they are told apart by TYPE, never by shape.
+        target: ValueTyTag,
     },
     /// `negate x`: the additive inverse, on the operand's own numeric track.
     ///

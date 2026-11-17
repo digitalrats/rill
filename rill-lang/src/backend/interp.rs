@@ -1413,6 +1413,51 @@ fn ratio_operand<T: Transcendental>(
     }
 }
 
+/// Read a slot as an arithmetic operand of a KNOWN numeric track.
+///
+/// This is the type-directed read: the instruction says which type the instance
+/// computes on (`Int`, `Integer`, `Double`, `Buffer`), and the value is decoded
+/// as THAT type. It replaces the shape-guessing read for arithmetic, which could
+/// not tell a declared `data` (`Sum(tag, fields)` — `Ratio`, a user type) from
+/// `Integer` (`Sum(tag, fields)` with an `IS`/`IP`/`IN` tag), because both are
+/// the same runtime shape and are distinguished only by TYPE.
+///
+/// `Buffer` has no scalar operand, so it falls through to the untagged read; the
+/// instruction family that reaches here is scalar arithmetic, and a buffer
+/// operand takes the element-wise instruction instead.
+fn arithmetic_operand_as<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    reg: usize,
+    target: crate::ir::ValueTyTag,
+    drops: &mut Vec<ArenaRef>,
+) -> ArithmeticOperand {
+    let Some(r) = world.value_regs.get(reg).copied().flatten() else {
+        return ArithmeticOperand::Absent;
+    };
+    let head = force(ir, world, r, drops);
+    match world.arena.get(head) {
+        Some(Value::Bottom) => ArithmeticOperand::Bottom,
+        Some(Value::Int(i)) => ArithmeticOperand::Int(*i),
+        Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
+        Some(Value::Sum(..)) => match target {
+            crate::ir::ValueTyTag::Int => integer_of(&world.arena, head)
+                .and_then(|i| i64::try_from(i).ok())
+                .map(ArithmeticOperand::Int)
+                .unwrap_or(ArithmeticOperand::Absent),
+            crate::ir::ValueTyTag::Integer => integer_of(&world.arena, head)
+                .map(ArithmeticOperand::Integer)
+                .unwrap_or(ArithmeticOperand::Absent),
+            // A `Sum` on the `Double` track is not a `Double`: the type said
+            // otherwise, so this is a lowering bug, not a number.
+            crate::ir::ValueTyTag::Double | crate::ir::ValueTyTag::Buffer => {
+                ArithmeticOperand::Absent
+            }
+        },
+        _ => ArithmeticOperand::Absent,
+    }
+}
+
 /// Force a slot's value and classify it as an arithmetic operand. The operand
 /// is read exactly once (forcing may replace the slot's ref), so callers must
 /// not re-read the same register.
@@ -1493,10 +1538,16 @@ fn exec_value_arith<T: Transcendental, const BUF: usize>(
     dst: usize,
     a: usize,
     b: usize,
+    target: crate::ir::ValueTyTag,
     drops: &mut Vec<ArenaRef>,
 ) {
-    let av = arithmetic_operand(ir, world, a, drops);
-    let bv = arithmetic_operand(ir, world, b, drops);
+    // The instance's own type DECIDES how the operands are read. It is not a
+    // hint and not a hint-checked-against-shape: a declared `data` value and an
+    // `Integer` are both `Sum(tag, fields)` at run time, so shape alone cannot
+    // tell `Ratio` from `Integer`. The instruction carries the type, so the
+    // read follows it.
+    let av = arithmetic_operand_as(ir, world, a, target, drops);
+    let bv = arithmetic_operand_as(ir, world, b, target, drops);
     // Release the previous `dst` occupant AFTER the operands are read/forced,
     // so `dst` may alias an operand without losing its value.
     if let Some(r) = world.value_regs.get_mut(dst).and_then(|r| r.take()) {
@@ -2391,76 +2442,96 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueConstDouble { dst, value } => {
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(*value));
         }
-        ValueInstr::ValueAdd { dst, a, b } => exec_value_arith(
+        ValueInstr::ValueAdd { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::Add,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
-        ValueInstr::ValueSub { dst, a, b } => exec_value_arith(
+        ValueInstr::ValueSub { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::Sub,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
-        ValueInstr::ValueMul { dst, a, b } => exec_value_arith(
+        ValueInstr::ValueMul { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::Mul,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
-        ValueInstr::ValueDiv { dst, a, b } => exec_value_arith(
+        ValueInstr::ValueDiv { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::Div,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
-        ValueInstr::ValueQuot { dst, a, b } => exec_value_arith(
+        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
+        // §6.4.1); the instruction carries which, so there is no float track to
+        // confuse it with.
+        ValueInstr::ValueQuot { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::Quot,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
-        ValueInstr::ValueRem { dst, a, b } => exec_value_arith(
+        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
+        // §6.4.1); the instruction carries which, so there is no float track to
+        // confuse it with.
+        ValueInstr::ValueRem { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::Rem,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
-        ValueInstr::ValueIntDiv { dst, a, b } => exec_value_arith(
+        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
+        // §6.4.1); the instruction carries which, so there is no float track to
+        // confuse it with.
+        ValueInstr::ValueIntDiv { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::IntDiv,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
-        ValueInstr::ValueMod { dst, a, b } => exec_value_arith(
+        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
+        // §6.4.1); the instruction carries which, so there is no float track to
+        // confuse it with.
+        ValueInstr::ValueMod { dst, a, b, target } => exec_value_arith(
             ir,
             world,
             ValueArith::Mod,
             *dst + base,
             *a + base,
             *b + base,
+            *target,
             drops,
         ),
         ValueInstr::ValueNegate { dst, src } => {
@@ -8785,9 +8856,24 @@ mod value_track_tests {
                 instrs: vec![
                     ValueInstr::ValueConstInt { dst: 0, value: 3 },
                     ValueInstr::ValueConstDouble { dst: 1, value: 2.0 },
-                    ValueInstr::ValueAdd { dst: 2, a: 0, b: 1 },
-                    ValueInstr::ValueMul { dst: 3, a: 1, b: 2 },
-                    ValueInstr::ValueDiv { dst: 4, a: 3, b: 1 },
+                    ValueInstr::ValueAdd {
+                        dst: 2,
+                        a: 0,
+                        b: 1,
+                        target: crate::ir::ValueTyTag::Double,
+                    },
+                    ValueInstr::ValueMul {
+                        dst: 3,
+                        a: 1,
+                        b: 2,
+                        target: crate::ir::ValueTyTag::Double,
+                    },
+                    ValueInstr::ValueDiv {
+                        dst: 4,
+                        a: 3,
+                        b: 1,
+                        target: crate::ir::ValueTyTag::Double,
+                    },
                 ],
                 term: ValueTerm::Halt,
             }],
@@ -9026,7 +9112,12 @@ mod value_track_tests {
                 instrs: vec![
                     ValueInstr::ValueConstInt { dst: 0, value: 42 },
                     ValueInstr::ValueConstDouble { dst: 1, value: 2.0 },
-                    ValueInstr::ValueMul { dst: 0, a: 0, b: 1 },
+                    ValueInstr::ValueMul {
+                        dst: 0,
+                        a: 0,
+                        b: 1,
+                        target: crate::ir::ValueTyTag::Double,
+                    },
                 ],
                 term: ValueTerm::Halt,
             }],
@@ -9540,7 +9631,12 @@ mod lazy_track_tests {
             vec![ValueBlock {
                 instrs: vec![
                     ValueInstr::ValueConstInt { dst: 0, value: 3 },
-                    ValueInstr::ValueAdd { dst: 2, a: 0, b: 1 },
+                    ValueInstr::ValueAdd {
+                        dst: 2,
+                        a: 0,
+                        b: 1,
+                        target: crate::ir::ValueTyTag::Double,
+                    },
                 ],
                 term: ValueTerm::Halt,
             }],
@@ -9573,7 +9669,12 @@ mod lazy_track_tests {
                         fragment: 0,
                         lazy: true,
                     },
-                    ValueInstr::ValueAdd { dst: 3, a: 1, b: 2 },
+                    ValueInstr::ValueAdd {
+                        dst: 3,
+                        a: 1,
+                        b: 2,
+                        target: crate::ir::ValueTyTag::Double,
+                    },
                 ],
                 term: ValueTerm::Halt,
             }],

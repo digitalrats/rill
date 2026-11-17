@@ -1164,6 +1164,39 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The numeric TRACK an instance key names, for a typed kernel instruction.
+    ///
+    /// This is the ONE answer to "which type does this kernel compute on", taken
+    /// from the instance that was SELECTED (`ty_name`) rather than re-derived
+    /// from operand types or from a defaulting rule. Both alternatives are
+    /// wrong here for a measured reason:
+    ///
+    /// * re-deriving from `arg_tys` picks the `Double` fallback while an
+    ///   operand is still unresolved — measured
+    ///   `(numerator (2 % 3)) - (numerator (2 % 3))` arrives as
+    ///   `arg_tys = [Integer, Var(281)]`, and the instruction was issued with
+    ///   `target = Double` over `Integer` operands, which faulted;
+    /// * `concrete_or_double` is a SECOND defaulting rule that always answers
+    ///   `Double` where Haskell 2010 §4.3.4 Rule 3 answers the first default
+    ///   that satisfies the constraints (`Integer` for `Num`/`Integral`) — see
+    ///   `TypeEnv::default_for` and OD-131.
+    ///
+    /// The key is already the decision, so the kernel does not decide again.
+    fn instance_key_tag(&self, ty_name: &str) -> crate::ir::ValueTyTag {
+        if self.env.instance_key_is_integer(ty_name) {
+            crate::ir::ValueTyTag::Integer
+        } else if self.env.instance_key_is_buffer(ty_name) {
+            crate::ir::ValueTyTag::Buffer
+        } else if self
+            .env
+            .is_int_ty(&ValueTy::Con(self.env.intern(ty_name), Vec::new()))
+        {
+            crate::ir::ValueTyTag::Int
+        } else {
+            crate::ir::ValueTyTag::Double
+        }
+    }
+
     /// Emit the `Ratio` payload for a fractional literal: `num :% den`, each
     /// field an `Integer` constructor (or a bare `Int` when the ratio's field is
     /// `Int`). This is GHC's `:% (IS 1#) (IS 10#)` — the ARGUMENT a literal
@@ -5465,10 +5498,12 @@ impl<'a> Lowerer<'a> {
                             });
                         }
                         let dst = self.fresh_value_reg();
+                        let target = self.conversion_tag(&inner_ty);
                         self.emit_value(ValueInstr::ValueSub {
                             dst,
                             a: zero,
                             b: ir,
+                            target,
                         });
                         Ok((dst, inner_ty))
                     }
@@ -9403,11 +9438,24 @@ impl<'a> Lowerer<'a> {
                 };
                 let dst = self.fresh_value_reg();
                 let (a, b) = (arg_regs[0], arg_regs[1]);
+                // The instance's own type travels INTO the instruction: it is
+                // what the kernel computes on, and the ONE thing the runtime
+                // cannot re-derive from the operands (a declared `data` and an
+                // `Integer` are both `Sum`).
+                //
+                // It comes from the SOLVED INSTANCE KEY, not from `ret`: the
+                // operands may still be unresolved variables at this point
+                // (measured `(numerator (2 % 3)) - (numerator (2 % 3))` →
+                // `arg_tys = [Integer, Var(281)]`), so re-deriving the track
+                // from them picks the `Double` fallback while the instance that
+                // was actually selected is `Num Integer`. The key IS the
+                // decision, and recomputing it here was a second decision.
+                let target = self.instance_key_tag(ty_name);
                 self.emit_value(match arith_op {
-                    KernelId::Add => ValueInstr::ValueAdd { dst, a, b },
-                    KernelId::Sub => ValueInstr::ValueSub { dst, a, b },
-                    KernelId::Mul => ValueInstr::ValueMul { dst, a, b },
-                    KernelId::Div => ValueInstr::ValueDiv { dst, a, b },
+                    KernelId::Add => ValueInstr::ValueAdd { dst, a, b, target },
+                    KernelId::Sub => ValueInstr::ValueSub { dst, a, b, target },
+                    KernelId::Mul => ValueInstr::ValueMul { dst, a, b, target },
+                    KernelId::Div => ValueInstr::ValueDiv { dst, a, b, target },
                     _ => unreachable!("only the arithmetic kernels reach here"),
                 });
                 Ok((dst, ret))
@@ -9507,11 +9555,12 @@ impl<'a> Lowerer<'a> {
                 };
                 let dst = self.fresh_value_reg();
                 let (a, b) = (arg_regs[0], arg_regs[1]);
+                let target = self.instance_key_tag(ty_name);
                 self.emit_value(match div_op {
-                    KernelId::Quot => ValueInstr::ValueQuot { dst, a, b },
-                    KernelId::Rem => ValueInstr::ValueRem { dst, a, b },
-                    KernelId::IntDiv => ValueInstr::ValueIntDiv { dst, a, b },
-                    KernelId::Mod => ValueInstr::ValueMod { dst, a, b },
+                    KernelId::Quot => ValueInstr::ValueQuot { dst, a, b, target },
+                    KernelId::Rem => ValueInstr::ValueRem { dst, a, b, target },
+                    KernelId::IntDiv => ValueInstr::ValueIntDiv { dst, a, b, target },
+                    KernelId::Mod => ValueInstr::ValueMod { dst, a, b, target },
                     _ => unreachable!("only the four division kernels reach here"),
                 });
                 Ok((dst, ret))
