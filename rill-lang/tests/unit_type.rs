@@ -1,10 +1,12 @@
-//! `()` is the UNIT type: it has exactly one inhabitant, so its name must say
-//! unit, not `Void`.
+//! The unit type: `data () = ()`.
 //!
-//! Measured on GHC 9.10.3: `:kind ()` is `data Unit = ()` (inhabited) while
-//! `Void` is `data Void` (EMPTY), and both `f :: () -> Int` and
-//! `g :: Void -> Int` typecheck in one module — they are different types. rill
-//! has only the unit type, so the variant is misnamed.
+//! Haskell 2010 names it `()` and nothing else — §4.1.2 puts it in the `gtycon`
+//! production ("The trivial type is written as `()` … it denotes the 'nullary
+//! tuple' type"), §3.9 makes `()` its only value, and §6.1.5 derives six
+//! classes for it. The word `Unit` occurs in the whole Report exactly once, in
+//! the §3.9 section TITLE, and never as a type name; it is GHC's internal name
+//! (`:info ()` prints `data Unit = ()`), and GHC answers `f :: Unit -> Int`
+//! with `Not in scope: type constructor or class 'Unit'`.
 
 pub mod common;
 use common::*;
@@ -12,53 +14,49 @@ use rill_lang::types::ty::TypeEnv;
 use rill_lang::types::ValueTy;
 
 #[test]
-fn the_unit_type_is_named_unit() {
-    // `()` is the SOURCE spelling of the unit type, not a registry name —
-    // measured on GHC 9.10.3: `data Unit2 = ()` is `Illegal binding of an
-    // existing name: ()`, so `()` is built-in syntax, while the type it denotes
-    // is `Unit` (`:info ()` prints `data Unit = ()`). The parser therefore
-    // spells a type position `()` as `Unit`, and `Unit` is what the registry
-    // holds.
+fn the_unit_type_is_named_parentheses_and_nothing_else() {
+    // Haskell 2010, measured against the Report itself:
+    //
+    //   * §4.1.2 puts the unit type in the `gtycon` production — "The trivial
+    //     type is written as `()` and has kind ∗ ... it denotes the 'nullary
+    //     tuple' type" — so `()` IS the type's name;
+    //   * §3.9 makes `()` its only value except ⊥;
+    //   * the word `Unit` appears in the whole Report exactly ONCE, in the §3.9
+    //     section title, and never as a type name.
+    //
+    // GHC agrees: `:info ()` prints `data Unit = ()` (an internal ghc-prim
+    // name), while `f :: Unit -> Int` is `Not in scope: type constructor or
+    // class 'Unit'`. So a language conforming to the Report has ONE spelling.
     let env = TypeEnv::with_builtins();
-    assert_eq!(
-        env.vty_of_name("Unit"),
-        Some(ValueTy::Con(env.intern("Unit"), Vec::new()))
+    let unit = ValueTy::Con(env.intern("()"), Vec::new());
+    assert_eq!(env.vty_of_name("()"), Some(unit.clone()));
+    assert!(
+        env.is_type_name("()"),
+        "the type's name must resolve as a type"
     );
-    // The two spellings denote ONE type: a `()` signature and a `Unit` one are
-    // the same function type, and `()` is what a diagnostic prints back.
-    let unit = ValueTy::Con(env.intern("Unit"), Vec::new());
+    assert_eq!(
+        env.type_entry("Unit"),
+        None,
+        "`Unit` is GHC's internal name, never a Haskell 2010 type name"
+    );
+    // A diagnostic quotes the same spelling.
     assert_eq!(env.type_spelling(&unit), "()");
 }
 
 #[test]
-fn both_spellings_of_the_unit_type_are_accepted_and_one_is_printed() {
-    // GHC 9.10.3 measurements this pins:
-    //
-    //   * `:info ()` prints `data Unit = ()` — the type IS named `Unit`;
-    //   * `data Unit2 = ()` is `Illegal binding of an existing name: ()`, so
-    //     `()` is built-in SYNTAX for that same type, never a second tycon;
-    //   * `f :: Unit -> Int` is `Not in scope: type constructor or class
-    //     'Unit'`, so GHC keeps the NAME out of user scope.
-    //
-    // rill answers to BOTH spellings — its registry names every builtin in
-    // `Compiler`, and `Int`/`Double`/`Maybe` are in user scope there, so
-    // singling `Unit` out would make one builtin behave unlike the rest — and
-    // PRINTS the source form. What must never happen is the two denoting
-    // different types, which is what this asserts.
-    let env = TypeEnv::with_builtins();
-    let unit = ValueTy::Con(env.intern("Unit"), Vec::new());
-    // The registry holds ONE type under the name `Unit`...
-    assert_eq!(env.vty_of_name("Unit"), Some(unit.clone()));
-    // ...and `()` in a type position parses to that name, so a signature
-    // written either way types the same function.
-    for src in ["f :: () -> (); f x = x;", "f :: Unit -> Unit; f x = x;"] {
-        assert!(
-            rill_lang::types::ty::TypeEnv::with_builtins().is_type_name("Unit"),
-            "the registry name must be a type before `{src}` can mention it"
-        );
-    }
-    // The diagnostic quotes `()`, the form a user writes.
-    assert_eq!(env.type_spelling(&unit), "()");
+fn the_unit_type_name_is_rejected_by_the_compiler_that_ghc_rejects() {
+    // The other half of the same guarantee: it is not enough for the registry to
+    // omit `Unit` — a signature naming it must FAIL, exactly as GHC does.
+    let err = match eval("f :: Unit -> Int;\nf x = 1;", "f 1") {
+        Ok(_) => panic!("`Unit` is GHC's internal name, never a Haskell 2010 type name"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("unknown type name `Unit`"),
+        "a signature naming `Unit` must be rejected: {err}"
+    );
+    // Control: the Report's spelling compiles.
+    assert!(eval("f :: () -> ();\nf x = x;", "f ()").is_ok());
 }
 
 #[test]

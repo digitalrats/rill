@@ -189,7 +189,7 @@ pub enum Expr {
     /// nested program (the same ceiling earlier stages hit).
     FractionalLit(Box<BigRational>, String, Span),
     /// Imaginary literal is gone (Haskell 2010 has no imaginary literal).
-    /// Unit literal `()` — the sole inhabitant of `ValueTy::Unit`.
+    /// Unit literal `()` — the sole inhabitant of the unit type, `Con("()", [])`.
     Void(Span),
     /// String literal, e.g. `"cutoff"`.
     Str(String, Span),

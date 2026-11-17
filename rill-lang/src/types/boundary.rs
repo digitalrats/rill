@@ -82,7 +82,7 @@ pub enum Leaf {
     ///
     /// `()` used to be here too, spelled as a leaf. It is `data Unit = ()` — a
     /// DECLARED type with a constructor — so it crosses a boundary as
-    /// `Named { name: "Unit", args: [] }` like every other constructor
+    /// `Named { name: "()", args: [] }` like every other constructor
     /// application, and `Leaf` keeps only what has no name in any table.
     String,
 }

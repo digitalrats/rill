@@ -275,14 +275,17 @@ fn the_unit_type_is_the_parentheses() {
     assert!(out.contains("Void"), "got {out}");
 
     let env = TypeEnv::with_builtins();
-    // The REGISTRY name is `Unit`; `()` is the source spelling that the parser
-    // turns into it (GHC: `data Unit2 = ()` is `Illegal binding of an existing
-    // name: ()`, so `()` is built-in syntax, not a bindable tycon name).
-    assert!(env.is_type_name("Unit"));
+    // `()` IS the type's name (Haskell 2010 §4.1.2 `gtycon → ()`), so the
+    // registry holds exactly that spelling.
+    assert!(env.is_type_name("()"));
     assert_eq!(
-        env.vty_of_name("Unit"),
-        Some(ValueTy::Con(env.intern("Unit"), Vec::new()))
+        env.vty_of_name("()"),
+        Some(ValueTy::Con(env.intern("()"), Vec::new()))
     );
+    // ... and `Unit` is NOT a name in this language: GHC 9.10.3 answers
+    // `f :: Unit -> Int` with `Not in scope: type constructor or class
+    // 'Unit'`, and the Report never uses the word as a type name.
+    assert_eq!(env.type_entry("Unit"), None);
     // ... and `Void` is NOT a source-level name: it was the old rill spelling
     // and Haskell 2010 has no such type name.
     assert_eq!(env.type_entry("Void"), None);
@@ -681,9 +684,9 @@ fn the_registry_is_the_single_source() {
             .expect("the registry has a top prelude module");
         e.instance_of("Eq", n, from).is_some()
     };
-    // `Unit` rather than `()`: `()` is syntax for the type, and instances are
-    // keyed by the registry name every other instance uses.
-    for keep in ["Int", "Bool", "String", "FixedBuffer", "Unit"] {
+    // `()` is the type's name, so its instance is keyed by that spelling —
+    // §6.1.5 derives six classes for it.
+    for keep in ["Int", "Bool", "String", "FixedBuffer", "()"] {
         assert!(has(&env, keep), "`{keep}` must keep its derived instance");
         assert!(
             has(&baseline, keep),
@@ -800,10 +803,10 @@ fn the_registry_is_the_single_source() {
         )),
         format!("{spelled} -> {spelled}")
     );
-    // The unit type is spelled `()` and nothing else: `Unit` is the
-    // GHC-internal name and is NOT in scope for user code (measured).
+    // The unit type is spelled `()` and nothing else — that IS its name
+    // (Haskell 2010 §4.1.2 `gtycon → ()`).
     assert_eq!(
-        env.type_spelling(&ValueTy::Con(env.intern("Unit"), Vec::new())),
+        env.type_spelling(&ValueTy::Con(env.intern("()"), Vec::new())),
         "()"
     );
 }

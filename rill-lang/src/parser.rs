@@ -1749,18 +1749,16 @@ impl<'a> Parser<'a> {
     /// Only the binary tuple is supported. The opening `LParen` must already be
     /// consumed; this eats the closing `RParen`.
     fn parse_paren_type(&mut self) -> Result<TypeExpr, CompileError> {
-        // `()` — the unit type. Haskell 2010 spells the unit type as the empty
-        // tuple; `ValueTy::Unit`'s type name is already `"()"` (see
-        // `TypeEnv::vty_of_name`), which is what the builtin ST signatures use
-        // internally, so the source-level spelling maps straight onto it.
+        // `()` — the unit TYPE, and `()` is its NAME: Haskell 2010 §4.1.2 puts
+        // it in the `gtycon` production ("The trivial type is written as `()` …
+        // it denotes the 'nullary tuple' type"), and §3.9 makes `()` its only
+        // value. The Report never gives this type another spelling — measured:
+        // the word `Unit` occurs in the whole Report once, in the §3.9 section
+        // TITLE, never as a type name. (`Unit` is GHC's internal name, in
+        // ghc-prim:GHC.Tuple, and out of scope for user code.)
         if self.peek().tok == Tok::RParen {
             self.bump();
-            // `()` in a TYPE position names `Unit` — the declared type
-            // (Haskell 2010 §3.9 makes the empty tuple that type and its only
-            // constructor). Spelling the registry name directly means there is
-            // no second name for one type to resolve, and no `()` entry to keep
-            // in step with `Unit`.
-            return Ok(TypeExpr::TName("Unit".into()));
+            return Ok(TypeExpr::TName("()".into()));
         }
         // `(,)`, `(,,)`, … — the tuple type CONSTRUCTOR spelled as a section
         // with no operands (Haskell 2010 §3.10: `(,)` is `Tuple2`, `(,,)` is
@@ -2398,6 +2396,28 @@ impl<'a> Parser<'a> {
                 return Err(self.error("expected ')' or ',' in instance constraint list"));
             }
             self.eat(&Tok::FatArrow)?;
+        } else if let (Tok::Ident(class), Tok::Ident(var)) = (
+            self.peek().tok.clone(),
+            self.toks
+                .get(self.pos + 1)
+                .map(|t| t.tok.clone())
+                .unwrap_or(Tok::Eof),
+        ) {
+            // `Num a =>` — the context of ONE constraint needs no parentheses.
+            // Haskell 2010 §4.1.3: "The outer parentheses may be omitted when
+            // n = 1." Measured on GHC 9.10.3 with -XHaskell2010:
+            // `instance Num e => Num (FB e) where` compiles, while the
+            // parenthesised and unparenthesised spellings are the same context.
+            // Requiring the parentheses rejected a legal instance head with
+            // `expected KwWhere, found FatArrow`.
+            if matches!(
+                self.toks.get(self.pos + 2).map(|t| &t.tok),
+                Some(Tok::FatArrow)
+            ) {
+                self.pos += 2;
+                constraints.push((class, var));
+                self.eat(&Tok::FatArrow)?;
+            }
         }
         let (class, _) = self.expect_ident()?;
         // Head: either a bare type (`List`, `Int`) or a parenthesized applied
@@ -2412,9 +2432,26 @@ impl<'a> Parser<'a> {
         let head = match self.peek().tok {
             Tok::LParen => {
                 self.bump();
-                let h = self.parse_type_atom()?;
-                self.eat(&Tok::RParen)?;
-                h
+                // `()` — the unit type as a whole instance head. Its own name is
+                // `()` (Haskell 2010 §4.1.2 `gtycon → ()`), and §6.1.5 derives
+                // six instances for it, so `instance Show ()` must parse. Without
+                // this arm the `(` was consumed and `parse_type_atom` reported
+                // `expected type expression, found RPar`.
+                if self.peek().tok == Tok::RParen {
+                    self.bump();
+                    TypeExpr::TName("()".to_string())
+                } else {
+                    // `parse_paren_type` reads everything up to AND INCLUDING
+                    // the closing `)`, which is exactly the state the `(` left
+                    // us in: `(a, b)` becomes `Tuple2 a b`, `(Pair Int)` an
+                    // application, a bare `(Kleisli m)` an application too.
+                    // `parse_type_atom` was wrong here — it reads ONE atom and
+                    // stopped at the comma (`expected RParen, found Comma`), so
+                    // a pair head was unparsable. Measured on GHC 9.10.3 with
+                    // -XHaskell2010: `instance M0 (a, b) where` compiles.
+                    let h = self.parse_paren_type()?;
+                    h
+                }
             }
             Tok::LBracket => self.parse_type_atom()?,
             _ => {

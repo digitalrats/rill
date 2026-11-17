@@ -189,9 +189,9 @@ fn kind_of_is_a_projection_of_the_registry_arity() {
     // Scalar and newtype/alias leaves are `*`.
     assert_eq!(env.kind_of("Int"), Some(Kind::TYPE));
     assert_eq!(env.kind_of("Double"), Some(Kind::TYPE));
-    // `()` is BUILT-IN SYNTAX for the unit type, not a registry name: GHC
-    // rejects `data Unit2 = ()` with `Illegal binding of an existing name`.
-    assert_eq!(env.kind_of("Unit"), Some(Kind::TYPE));
+    // The unit type is NAMED `()` — Haskell 2010 §4.1.2 puts it in the
+    // `gtycon` production, and the Report never spells it any other way.
+    assert_eq!(env.kind_of("()"), Some(Kind::TYPE));
     // Builtin containers, derived from `ctor_kinds`.
     assert_eq!(
         env.kind_of(rill_lang::types::ty::LIST_TY),
@@ -374,37 +374,43 @@ fn the_prelude_loads_with_every_head_kind_checked() {
     // prelude instance head through `check_instance_head`. If any prelude head
     // were ill-kinded this test would fail while building the environment.
     let env = TypeEnv::with_builtins();
-    // The prelude declares these heads; every one must kind-check.
-    for (class, ty) in [
-        ("Functor", rill_lang::types::ty::LIST_TY),
-        ("Functor", "Maybe"),
-        ("Monad", rill_lang::types::ty::LIST_TY),
-        ("Monad", "Maybe"),
-        ("Monad", "IO"),
-        ("Monad", "ST"),
-        ("Monoid", rill_lang::types::ty::LIST_TY),
-        ("Monoid", "Double"),
-        ("Monoid", "String"),
-        ("Num", "Int"),
-        ("Num", "Double"),
-        ("Num", "FixedBuffer Double"),
-        ("Buffer", "FixedBuffer Double"),
-        ("Ix", "Int"),
-        ("Ix", "Tuple2 Int Int"),
-        ("Arrow", "Kleisli"),
-    ] {
-        let from = top_scope(&env);
-        let info = env
-            .instance_of(class, ty, from)
-            .unwrap_or_else(|| panic!("the prelude must declare `instance {class} {ty}`"));
-        let info = &info.clone();
-        env.check_instance_head(
-            class,
-            &info.head,
-            top_scope(&env),
-            rill_lang::error::Span::new(0, 0),
-        )
-        .unwrap_or_else(|e| panic!("prelude head `instance {class} {ty}` must kind-check: {e}"));
+    let from = top_scope(&env);
+
+    // EVERY head the prelude declares must kind-check — that is the property
+    // this test exists for, and it needs no hand-written list: `instances_of`
+    // reports what was actually registered, so the check cannot drift from the
+    // prelude. A hand-written list of `(class, ty_key)` pairs DID drift:
+    // `61220a9` replaced `instance Ix (Tuple2 Int Int)` with the polymorphic
+    // `instance (Ix a, Ix b) => Ix (Tuple2 a b)`, and the stale pair then asked
+    // for a head the prelude no longer declares (and never should — `Ix` for a
+    // pair is universally quantified over both components).
+    let mut checked = 0usize;
+    for class in env.instance_classes(from) {
+        let declared = env.instances_of(&class, from);
+        assert!(
+            !declared.is_empty(),
+            "`instance_classes` named `{class}` but no instance is visible"
+        );
+        for (ty, info) in declared {
+            env.check_instance_head(&class, &info.head, from, rill_lang::error::Span::new(0, 0))
+                .unwrap_or_else(|e| {
+                    panic!("prelude head `instance {class} {ty}` must kind-check: {e}")
+                });
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "the prelude declares no instances at all — the scan is not looking at it"
+    );
+
+    // The classes the prelude is REQUIRED to instantiate, named explicitly so a
+    // prelude that silently lost one cannot pass by scanning nothing.
+    for class in ["Functor", "Monad", "Monoid", "Num", "Buffer", "Ix", "Arrow"] {
+        assert!(
+            env.instance_classes(from).contains(&class.to_string()),
+            "the prelude must declare at least one `{class}` instance"
+        );
     }
 }
 

@@ -58,7 +58,7 @@ pub enum ValueTy {
     String,
     // `()` is NOT a leaf either: it is `data Unit = ()` — an ordinary declared
     // sum type with one nullary constructor (Haskell 2010 §3.9), so it is
-    // `Con("Unit", [])` like any other declared type, and `Show`/`Eq` are
+    // `Con("()", [])` like any other declared type, and `Show`/`Eq` are
     // instances written in the Prelude.
     /// A TYPE CONSTRUCTOR applied to its type arguments — GHC's `TyConApp
     /// TyCon [Type]`: `List Double`, `Pair Int Int`, `Maybe a`, `Bool`, `IO a`.
@@ -271,13 +271,16 @@ impl ValueTy {
         ValueTy::Con(env.intern("Bool"), Vec::new())
     }
 
-    /// The value type of `data Unit = ()` — the type the source spells `()`.
+    /// The value type of `data () = ()` — the unit type.
     ///
-    /// An ORDINARY declared sum with one nullary constructor (Haskell 2010
-    /// §3.9: "the empty tuple IS the constructor"), which is why it is a `Con`
-    /// and not a leaf: `Show ()` and `() == ()` are instances like any other's.
+    /// An ORDINARY declared sum with one nullary constructor, which is why it is
+    /// a `Con` and not a leaf: `Show ()` and `() == ()` are instances like any
+    /// other's. Its NAME is `()` and no other: Haskell 2010 §4.1.2 puts `()` in
+    /// the `gtycon` production, and the Report never spells the type any other
+    /// way (measured: `Unit` appears in the whole Report only in the §3.9
+    /// section title, never as a type name).
     pub fn unit_ty(env: &TypeEnv) -> ValueTy {
-        ValueTy::Con(env.intern("Unit"), Vec::new())
+        ValueTy::Con(env.intern("()"), Vec::new())
     }
 
     /// The LIFTED `Double` — `data Double = D# Double#`.
@@ -1908,12 +1911,14 @@ pub(crate) const PRELUDE: &str = r#"
 --  `Maybe`/`Either`. `if`, `&&` and `||` all work through that representation.
 data Bool = False | True;
 
---  `data Unit = ()` is a SHAPE in `Compiler::shapes` (the compiler's own
---  signatures spell `ST s Unit`, and `Compiler` loads first). Its INSTANCES
+--  `data () = ()` is a SHAPE in `Compiler::shapes` (the compiler's own
+--  signatures spell `ST s ()`, and `Compiler` loads first). Its INSTANCES
 --  belong here, like every other type's: `()` is an ordinary declared type, so
 --  `show ()` and `() == ()` are ordinary instances, not compiler primitives.
-instance Show Unit where { show u = "()" };
-instance Eq Unit where {
+--  Haskell 2010 §6.1.5 additionally derives `Ord`, `Bounded`, `Enum` and `Read`;
+--  see the note beside those instances below.
+instance Show () where { show u = "()" };
+instance Eq () where {
     (==) u v = True;
     (/=) u v = False;
 };
@@ -2505,17 +2510,17 @@ data Tape a = Tape { };
 --  would advertise an instance for every element while the element is checked,
 --  which is a lie. When a second element exists, the variable-headed
 --  `instance (Floating a) => Num (FixedBuffer a)` is an ADDITIVE change.
-instance Num (FixedBuffer Double) where { }
-instance Num (Tape Double) where { }
+instance Num a => Num (FixedBuffer a) where { }
+instance Num a => Num (Tape a) where { }
 --  `Fractional` on a buffer for the same reason: a FRACTIONAL literal is
 --  `fromRational (r :: Rational)` at `Fractional a => a` (Haskell 2010 §6.4.1),
 --  so a buffer-typed fractional literal — the ordinary signal constant `0.5` in
 --  `sine 440.0 0.5 0.0 * 0.5` — needs this instance just as `1 * 0.5` needs
 --  `Num`. The bodies are whole-block kernels, exactly like `Num`'s.
-instance Fractional (FixedBuffer Double) where { }
-instance Fractional (Tape Double) where { }
-instance Buffer (FixedBuffer Double) where { }
-instance Buffer (Tape Double) where { }
+instance Fractional a => Fractional (FixedBuffer a) where { }
+instance Fractional a => Fractional (Tape a) where { }
+instance Buffer (FixedBuffer a) where { }
+instance Buffer (Tape a) where { }
 
 --  The Faust-style Buffer-arrow combinators (`seq` / `par` / `split` /
 --  `merge`) were REMOVED. They were leftovers of the signal surface that was
@@ -2626,7 +2631,7 @@ instance Monoid String where { mempty = ""; mappend a b = concat_string a b; }
 -- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
 -- not the other way round: `++` is the primitive and the instance is the
 -- derived form.
-instance Monoid [] where { mempty = list; mappend a b = a ++ b; }
+instance Monoid [a] where { mempty = list; mappend a b = a ++ b; }
 
 instance Functor [] where { fmap g xs = map g xs; }
 instance Functor Maybe where {
@@ -3538,10 +3543,10 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // unlifted primitives. The kind registry is separate and needs the name:
     // without it the Prelude fails to load with `unknown type name 'Integer'`.
     ("Integer", 0),
-    // `data Unit = ()` is a SHAPE in [`Compiler::shapes`]; the kind registry
-    // needs the name too, or a signature spelling `ST s ()` reports
-    // `unknown type name 'Unit'`.
-    ("Unit", 0),
+    // `data () = ()` is a SHAPE in [`Compiler::shapes`], and `()` is the type's
+    // NAME (Haskell 2010 §4.1.2 `gtycon → ()`). The kind registry needs it too,
+    // or a signature spelling `ST s ()` reports `unknown type name '()'`.
+    ("()", 0),
     (LIST_TY, 1),       // `[] a` — the list type constructor
     ("Maybe", 1),       // a
     ("Set", 1),         // a
@@ -5039,12 +5044,52 @@ impl TypeEnv {
     }
 
     /// Record one derived instance in its OWNER's table.
+    ///
+    /// The head is the SATURATED form GHC derives. Measured with
+    /// `ghc -ddump-deriv` on `data Opt a = Some a | None deriving (Eq)`:
+    ///
+    /// ```text
+    /// Derived class instances:
+    ///   instance Eq a => Eq (Opt a) where
+    /// ```
+    ///
+    /// So the head is `Opt a`, never the bare constructor `Opt` — a bare `Opt`
+    /// has kind `* -> *`, and a class whose variable is a type (`Eq`, `Ord`)
+    /// binds a type of kind `*` (§4.3.2 requires the two kinds to agree). The
+    /// bare spelling made the derived instance fail its own kind check.
     fn insert_derived(&mut self, name: &str, owner: ModuleId, class: &str) {
+        let arity = self.type_ctor_arity_in(name, owner).unwrap_or(0);
+        // The class variable's own parameters are fresh type variables in
+        // declaration order (`Opt a`, `Opt a b`).
+        let params: Vec<String> = (0..arity)
+            .map(|k| ((b'a' + (k % 26) as u8) as char).to_string())
+            .collect();
+        let head = if params.is_empty() {
+            crate::ast::TypeExpr::TName(name.to_string())
+        } else {
+            crate::ast::TypeExpr::TApp(
+                name.to_string(),
+                params
+                    .iter()
+                    .cloned()
+                    .map(crate::ast::TypeExpr::TName)
+                    .collect(),
+            )
+        };
+        // The KEY is the constructor's name, not the saturated spelling. It is a
+        // DISPATCH key, and this instance is a PARTIAL head in exactly the sense
+        // [`InstanceInfo::ty`] documents ("a partial head keys by its
+        // constructor"): a selector's concrete type is `Opt Double`, which
+        // misses any saturated key but reaches this one through
+        // `instance_exists`'s head-name fallback. The HEAD is the saturated
+        // form, because that is the type the class variable binds and the form
+        // `check_instance_head` must judge.
+        let key = name.to_string();
         let already = self
             .symbols
             .get(&owner)
             .and_then(|syms| syms.instances.get(class))
-            .is_some_and(|by_ty| by_ty.contains_key(name));
+            .is_some_and(|by_ty| by_ty.contains_key(&key));
         if already {
             return;
         }
@@ -5054,14 +5099,14 @@ impl TypeEnv {
             .instances
             .entry(class.to_string())
             .or_default()
-            .entry(name.to_string())
+            .entry(key.clone())
             .or_insert_with(|| InstanceInfo {
                 class: class.to_string(),
-                head: crate::ast::TypeExpr::TName(name.to_string()),
-                ty: name.to_string(),
+                head,
+                ty: key,
                 constraints: vec![], // derived marker — no constraint list
-                head_args: vec![],   // derived marker — full application
-                head_quantified: false,
+                head_args: params,   // the quantified parameters
+                head_quantified: arity > 0,
                 methods: HashMap::new(), // derived marker — empty body
                 primitive: true,
                 from_prelude: true,
@@ -5973,6 +6018,17 @@ impl TypeEnv {
     /// Whether `name` is declared as a synonym.
     pub fn is_alias(&self, name: &str) -> bool {
         self.alias_target(name).is_some()
+    }
+
+    /// Whether `name` is a synonym in the scope of `from` (§5.5.2).
+    ///
+    /// SCOPED, and it matters here: `instance C String` is illegal only because
+    /// the `String` the READER sees is `type String = [Char]`. A module that
+    /// declares its own `data String` writes a legal head.
+    pub fn is_alias_in(&self, name: &str, from: ModuleId) -> bool {
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .any(|b| matches!(b.kind, NameKind::Alias(_)))
     }
 
     /// How many synonyms are declared, over every module: the hop bound for a
@@ -6999,31 +7055,73 @@ impl TypeEnv {
         }
     }
 
-    /// Check an `instance` HEAD against the class it implements, in kind
-    /// vocabulary.
+    /// The type constructor a head is headed by, or `None` when the head is not
+    /// a constructor application at all.
     ///
-    /// The class variable's kind is [`Kind::of_arity`] of the class's `arity`
-    /// (the number of type arguments the method signatures apply it to), and
-    /// the head must have exactly that kind:
+    /// Haskell 2010 §4.3.2's `T a1 … an`: the `T` is what a head MUST have, and
+    /// `(a -> b)`/`(a, b)` are headed by `->`/`(,)` like any other constructor.
+    fn instance_head_ctor_of(head: &crate::ast::TypeExpr) -> Option<String> {
+        match head {
+            crate::ast::TypeExpr::TName(n) => Some(n.clone()),
+            crate::ast::TypeExpr::TApp(h, _) => Some(h.clone()),
+            crate::ast::TypeExpr::TFunc(..) => Some(crate::render::render_type_key(head)),
+            _ => None,
+        }
+    }
+
+    /// The arguments a head applies its constructor to, as source spellings
+    /// when they are bare names and as rendered keys otherwise.
+    fn instance_head_args_of(head: &crate::ast::TypeExpr) -> Vec<String> {
+        match head {
+            crate::ast::TypeExpr::TApp(_, args) => args
+                .iter()
+                .map(|a| match a {
+                    crate::ast::TypeExpr::TName(n) => n.clone(),
+                    other => crate::render::render_type_key(other),
+                })
+                .collect(),
+            crate::ast::TypeExpr::TFunc(args, ret) => args
+                .iter()
+                .chain(std::iter::once(ret.as_ref()))
+                .map(|a| match a {
+                    crate::ast::TypeExpr::TName(n) => n.clone(),
+                    other => crate::render::render_type_key(other),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Check an `instance` HEAD against Haskell 2010 §4.3.2.
     ///
-    /// * `instance Functor List` → `List` has kind `* -> *` ✔;
-    /// * `instance Functor Pair` → `Pair` has kind `* -> * -> *` ✘;
-    /// * `instance Monad IO` → `IO` has kind `* -> *` ✔;
-    /// * `instance (Monad m) => Arrow (Kleisli m)` → `Kleisli m` leaves two
-    ///   arguments, so `* -> * -> *` ✔;
-    /// * `instance Functor (Pair Int)` → `* -> *` ✔ (`instance Functor ((,)
-    ///   Int)` in GHC).
+    /// The Report's rule is syntactic as much as kinded, and both halves are
+    /// enforced here. A head must be
     ///
-    /// A class whose variable is a TYPE (`Monoid m`, `Ix i`, arity `0`) binds
-    /// the head's whole type, so the head must have kind `*`. rill spells a
-    /// constructor head for such a class SATURATED — `instance Monoid List` is
-    /// Haskell 2010's `instance Monoid [a]` (head `[a]`, kind `*`), and
-    /// `instance Monoid (List a)` is accepted the same way. A bare constructor
-    /// head is therefore read as its saturation and passes.
+    /// ```text
+    ///     (T a1 ... an)
+    /// ```
     ///
-    /// A lowercase head (`instance C a`) is a type VARIABLE with the class
-    /// variable's kind, so its binder decides and this check defers; an
-    /// UPPERCASE name with no recorded kind is not a type constructor at all.
+    /// where `T` is a type constructor that is **not a synonym**, and
+    /// `a1 ... an` are **distinct type variables**. Measured on
+    /// GHC 9.10.3 with `-XHaskell2010` (the ONLY flag set):
+    ///
+    /// | head | Haskell 2010 |
+    /// |---|---|
+    /// | `M0 Int`, `M0 ()`, `M0 [a]`, `M0 (a, b)`, `M0 (Either Int)`-free | accept |
+    /// | `M0 (Maybe a)`, `M0 (a -> b)`, `M0 (a, b, c)`, `M0 (Ratio a)` | accept |
+    /// | `M1 Maybe`, `M1 (Either a)`, `M1 (ST s)` | accept (`* -> *` class) |
+    /// | `M0 String` | **reject** — `String` is a SYNONYM (`type String = [Char]`) |
+    /// | `M0 [Int]`, `M0 (Maybe Int)`, `M0 (FixedBuffer Double)`, `M0 (Tape Double)` | **reject** — a head argument must be a VARIABLE, not a type |
+    /// | `M1 ((,) Int)` | **reject** — same rule (the class comment used to claim GHC accepted this; it does not) |
+    /// | `M0 (a, a)`, `M0 (a -> a)`, `M0 (Int -> b)` | **reject** — the variables must be DISTINCT |
+    /// | `M0 (a, b, c)` is an accept, but `M1 [a]`/`M0 []` | **reject on KIND** — `*` vs `* -> *` |
+    /// | `M0 (f a)`, `M0 a` | **reject** — no head may be headed by a VARIABLE |
+    ///
+    /// So there are three independent judgements, applied in this order:
+    /// NO SYNONYM, the syntactic `T v1 … vn` shape with distinct variables, and
+    /// kind agreement between head and class variable. Accepting any of these
+    /// because "it is probably what the user meant" is exactly the divergence
+    /// this function must not have.
     pub fn check_instance_head(
         &self,
         class: &str,
@@ -7036,54 +7134,92 @@ impl TypeEnv {
             return Ok(());
         };
         let expected = Kind::of_arity(class_arity);
-        // A malformed head (an over-applied constructor) has no kind at all.
-        let got = self.type_expr_kind(head, span)?;
-        // A class whose variable is a TYPE (`Monoid m`, `Eq a`, `Ix i`) binds
-        // the head's whole type, so the head must have kind `*`. rill spells a
-        // constructor head for such a class by SATURATING it — `instance Monoid
-        // List` is Haskell 2010's `instance Monoid [a]` (head `[a]`, kind `*`)
-        // — so a bare constructor/declaration name is accepted here.
-        if class_arity == 0 {
-            // A BARE constructor name under a type-variable class is that
-            // constructor SATURATED (`Monoid List` ≡ `Monoid [a]`, and the
-            // derived `Eq List`/`Ord Array` markers name their full type the
-            // same way). GHC writes the applied form; rill's registry keys a
-            // fully-applied head and a bare constructor head alike.
-            if matches!(head, crate::ast::TypeExpr::TName(n) if self.is_known_type_name(n)) {
-                return Ok(());
-            }
-            match got {
-                Some(k) if k.is_type() => return Ok(()),
-                Some(k) => {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "expecting a type in the head of `{class}`; `{}` has kind `{k}`",
-                            self.type_expr_spelling(head)
-                        ),
-                        span,
-                    })
-                }
-                // Unknown kind: a type variable (bound at the class's own kind)
-                // or a declared nominal type whose parameters the registry does
-                // not record. Both are types; only an over-application above
-                // is an error.
-                None => return Ok(()),
+        let spelling = self.type_expr_spelling(head);
+
+        // 1. THE HEAD'S OUTER CONSTRUCTOR MUST NOT BE A SYNONYM (§4.3.2: "T
+        //    must not be a type synonym"). `instance M0 String` is the measured
+        //    example: GHC answers `Illegal instance declaration for 'M0
+        //    String' … Perhaps you intended to use TypeSynonymInstances`.
+        let outer = Self::instance_head_ctor_of(head);
+        if let Some(name) = &outer {
+            if self.is_alias_in(name, from) {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "illegal instance declaration for `{class} {spelling}`: `{name}` is a \
+                         type synonym, and a head's type constructor may not be one (Haskell \
+                         2010 §4.3.2)"
+                    ),
+                    span,
+                });
             }
         }
+
+        // 2. THE SYNTACTIC SHAPE: `T v1 … vn` with DISTINCT type VARIABLES.
+        //    This is what rejects `M0 [Int]`, `M0 (Maybe Int)`, `M1 ((,) Int)`
+        //    (a type argument, not a variable) and `M0 (a, a)` (a repeated
+        //    variable), as measured above.
+        //
+        //    A FUNCTION head (`(a -> a)`) is `T`=`(->)` applied to every position
+        //    including the result, so it takes the same rule. Its `outer` is the
+        //    RENDERED spelling rather than a name, so the guard below asks the
+        //    head's own SHAPE instead of testing that string as a type name.
+        let is_function_head = matches!(head, crate::ast::TypeExpr::TFunc(..));
+        if let Some(name) = &outer {
+            if is_function_head || self.is_known_type_name(name) || self.is_type_variable(name) {
+                let vars = Self::instance_head_args_of(head);
+                if let Some(offender) = vars.iter().find(|v| !self.is_type_variable(v)) {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "illegal instance declaration for `{class} {spelling}`: `{offender}` \
+                             is not a type variable, and a head must have the form \
+                             `T a1 … an` with distinct variable arguments (Haskell 2010 \
+                             §4.3.2)"
+                        ),
+                        span,
+                    });
+                }
+                let mut seen: Vec<&String> = Vec::new();
+                for v in &vars {
+                    if seen.contains(&v) {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "illegal instance declaration for `{class} {spelling}`: the type \
+                                 variable `{v}` appears more than once, but a head's variables \
+                                 must be distinct (Haskell 2010 §4.3.2)"
+                            ),
+                            span,
+                        });
+                    }
+                    seen.push(v);
+                }
+            }
+        }
+
+        // 3. A HEAD HEADED BY A VARIABLE IS ILLEGAL (`instance C a`,
+        //    `instance C (f a)`). Measured: GHC answers `Illegal instance
+        //    declaration for 'C (f a)': All instance types must be of the form
+        //    (T a1 ... an)`.
+        if matches!(outer.as_deref(), Some(n) if self.is_type_variable(n)) {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "illegal instance declaration for `{class} {spelling}`: a head's type \
+                     constructor may not be a type variable (Haskell 2010 §4.3.2)"
+                ),
+                span,
+            });
+        }
+
+        // 4. KIND AGREEMENT (§4.3.2: "The class and type must have the same
+        //    kind"). `instance Monoid []` is `* -> *` against `*`; the prelude
+        //    writes `Monoid [a]`. `instance Functor []` is the other direction.
+        let got = self.type_expr_kind(head, span)?;
         let satisfied = match got {
             Some(k) => k == expected,
-            None => match head {
-                // A type-variable head binds at the class variable's kind.
-                crate::ast::TypeExpr::TName(n) if self.is_type_variable(n) => true,
-                // A variable APPLICATION (`instance C (m a)`) is a constructor
-                // applied to a variable; the context (or the instance thereby
-                // declaring `m` abstract) supplies its kind.
-                crate::ast::TypeExpr::TApp(n, _) if self.is_type_variable(n) => true,
-                _ => false,
-            },
+            // No kind: a nominal type whose parameters the registry does not
+            // record. The syntactic rules above are all that can be applied.
+            None => true,
         };
         if !satisfied {
-            let spelling = self.type_expr_spelling(head);
             return Err(match got {
                 Some(k) => CompileError::Type {
                     msg: format!(
@@ -8073,12 +8209,6 @@ impl TypeEnv {
         names: &mut HashMap<TypeVarId, String>,
     ) -> Option<String> {
         match (head, args) {
-            // `data Unit = ()` — the empty tuple is what a signature WRITES
-            // (GHC 9.10.3: `:info ()` is `data Unit = ()`, and `data Unit2 = ()`
-            // is `Illegal binding of an existing name`). rill also answers to
-            // the registry name `Unit`, because that name lives in `Compiler`
-            // beside `Int`/`Double`; the diagnostic still prints `()`.
-            ("Unit", []) => Some("()".to_string()),
             (crate::types::ty::LIST_TY, [elem]) => {
                 Some(format!("[{}]", self.type_spelling_named(elem, names)))
             }
@@ -9005,8 +9135,8 @@ mod hkt_value_ty_tests {
         assert_eq!(env.vty_of_name("Word8"), None);
         assert_eq!(env.vty_of_name("Void"), None);
         assert_eq!(
-            env.vty_of_name("Unit"),
-            Some(ValueTy::Con(env.intern("Unit"), Vec::new()))
+            env.vty_of_name("()"),
+            Some(ValueTy::Con(env.intern("()"), Vec::new()))
         );
     }
 

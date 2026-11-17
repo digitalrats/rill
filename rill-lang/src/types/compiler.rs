@@ -244,18 +244,26 @@ impl Compiler {
                 }],
             }]),
         );
-        // `data Unit = ()` — the UNIT TYPE, an ordinary declared sum with one
-        // nullary constructor (Haskell 2010 §3.9: "the empty tuple IS the
-        // constructor"). It lives HERE because the compiler's own signatures
+        // `data () = ()` — the UNIT TYPE, an ordinary declared sum with one
+        // nullary constructor. Its NAME IS `()`: Haskell 2010 §4.1.2 puts `()`
+        // in the `gtycon` production ("The trivial type is written as `()` …
+        // it denotes the 'nullary tuple' type"), and the Report never gives
+        // that type any other spelling — measured: the word `Unit` occurs in
+        // the whole Report exactly once, in the §3.9 SECTION TITLE, and never
+        // as a type name. (`Unit` is GHC's internal name, defined in
+        // ghc-prim:GHC.Tuple and not in scope for user code.)
+        //
+        // It lives HERE because the compiler's own signatures
         // (`modifyArray :: … -> ST s ()`, `toList :: … -> ST s ()`) spell it,
-        // and `Compiler` is loaded before the Prelude — a declaration over there
-        // would not exist yet when those signatures are kind-checked. The
+        // and `Compiler` is loaded before the Prelude — a declaration over
+        // there would not exist yet when those signatures are kind-checked. The
         // INSTANCES are the Prelude's, beside every other type's.
         //
         // A SUM, not a scalar: `Show ()` and `() == ()` are written in the
-        // Prelude like any other type's instances.
+        // Prelude like any other type's instances. The type and its single
+        // constructor share the one spelling, exactly as `data P = P` does.
         shapes.insert(
-            "Unit".to_string(),
+            "()".to_string(),
             DataInfo::Data(vec![ConstructorInfo {
                 name: "()".to_string(),
                 fields: Vec::new(),
@@ -466,8 +474,8 @@ impl Compiler {
         out.push((
             "forkIO".to_string(),
             crate::ast::TypeExpr::TFunc(
-                vec![io(vec![crate::ast::TypeExpr::TName("Unit".into())])],
-                Box::new(io(vec![crate::ast::TypeExpr::TName("Unit".into())])),
+                vec![io(vec![crate::ast::TypeExpr::TName("()".into())])],
+                Box::new(io(vec![crate::ast::TypeExpr::TName("()".into())])),
             ),
         ));
         // STM primitives. The prototype is monomorphic in `Double` for the same
@@ -489,7 +497,7 @@ impl Compiler {
         // `do { writeTVar …; readTVar … }` type as the wrong payload.
         out.push((
             "writeTVar".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tvty, tv("Double")], Box::new(stm(vec![tv("Unit")]))),
+            crate::ast::TypeExpr::TFunc(vec![tvty, tv("Double")], Box::new(stm(vec![tv("()")]))),
         ));
         // The ST cell primitives. Their signatures are `TForall`-bound over the
         // region phantom `s` (and the element type `a`): the ordinary
@@ -536,7 +544,7 @@ impl Compiler {
                 vec!["s".to_string(), "a".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![stref(vec![tv("s"), tv("a")]), tv("a")],
-                    Box::new(st(vec![tv("s"), tv("Unit")])),
+                    Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
         ));
@@ -549,7 +557,7 @@ impl Compiler {
                         stref(vec![tv("s"), tv("a")]),
                         crate::ast::TypeExpr::TFunc(vec![tv("a")], Box::new(tv("a"))),
                     ],
-                    Box::new(st(vec![tv("s"), tv("Unit")])),
+                    Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
         ));
@@ -604,7 +612,7 @@ impl Compiler {
                 vec!["s".to_string(), "e".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![sa_ie(), tv("Int"), tv("e")],
-                    Box::new(st(vec![tv("s"), tv("Unit")])),
+                    Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
         ));
@@ -618,7 +626,7 @@ impl Compiler {
                         tv("Int"),
                         crate::ast::TypeExpr::TFunc(vec![tv("e")], Box::new(tv("e"))),
                     ],
-                    Box::new(st(vec![tv("s"), tv("Unit")])),
+                    Box::new(st(vec![tv("s"), tv("()")])),
                 )),
             ),
         ));
@@ -682,7 +690,7 @@ impl Compiler {
         ));
         // IO / io-streams primitives. `IO` is the state-threading monad
         // declared in `PRELUDE` (`IO a = { unIO: World -> Pair World a }`);
-        // `()` is `ValueTy::Unit` (`TName "()"` resolves to it in
+        // `()` is `Con("()", [])` (`TName "()"` resolves to it in
         // `type_expr_to_vty`). The element type of a memory stream is generic,
         // so each polymorphic signature is a `TForall`: the ordinary
         // builtin-sig path instantiates the binder once per call site (Task 1),
@@ -742,7 +750,7 @@ impl Compiler {
                     crate::ast::TypeExpr::TApp("Maybe".to_string(), vec![tv("a")]),
                     stream("OutputStream", tv("a")),
                 ],
-                Box::new(io(tv("Unit"))),
+                Box::new(io(tv("()"))),
             )),
         ));
         out.push((
@@ -780,7 +788,7 @@ impl Compiler {
             "unread".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![tv("a"), stream("InputStream", tv("a"))],
-                Box::new(io(tv("Unit"))),
+                Box::new(io(tv("()"))),
             )),
         ));
         out.push((
@@ -790,7 +798,7 @@ impl Compiler {
                     stream("InputStream", tv("a")),
                     stream("OutputStream", tv("a")),
                 ],
-                Box::new(io(tv("Unit"))),
+                Box::new(io(tv("()"))),
             )),
         ));
         out.push((
@@ -811,7 +819,7 @@ impl Compiler {
                         "Maybe".to_string(),
                         vec![tv("a")],
                     )],
-                    Box::new(io(tv("Unit"))),
+                    Box::new(io(tv("()"))),
                 )],
                 Box::new(io(stream("OutputStream", tv("a")))),
             )),

@@ -515,18 +515,32 @@ fn nominal_spellings_behave_exactly_as_before() {
             ),
         }
     }
-    // The bare-constructor instance head the prelude uses still kind-checks.
+    // The class variable of `Monoid` is a TYPE (`mempty :: m`), so §4.3.2
+    // requires the head to have kind `*`. A BARE `[]` has kind `* -> *` and must
+    // therefore be REJECTED — measured on GHC 9.10.3:
+    //
+    //     instance Monoid []    -- Expecting one more argument to '[]'
+    //     instance Monoid [a]   -- compiles (this is what the prelude writes)
+    //
+    // Accepting the bare form here was the exemption that made
+    // `check_instance_head` unable to reject any ill-kinded bare head.
     let bare_list = TypeExpr::TName(rill_lang::types::ty::LIST_TY.into());
     let env = TypeEnv::with_builtins();
-    env.check_instance_head(
-        "Monoid",
-        &bare_list,
-        top_scope(&env),
-        rill_lang::error::Span::new(0, 0),
-    )
-    .expect("`instance Monoid []` must still kind-check");
-    // `[]` parses to exactly that same constructor, so it kind-checks
-    // identically — the reason `instance Monoid []` needs no second check.
+    let err = env
+        .check_instance_head(
+            "Monoid",
+            &bare_list,
+            top_scope(&env),
+            rill_lang::error::Span::new(0, 0),
+        )
+        .expect_err("`instance Monoid []` is ill-kinded: `[]` is `* -> *`, `Monoid` wants `*`");
+    assert!(
+        err.to_string().contains("kind") || err.to_string().contains("expecting a type"),
+        "the rejection must be about the kind: {err}"
+    );
+    // `[]` parses to exactly that same constructor, so a type POSITION spelling
+    // `[]` denotes the same ill-kinded head — the rejection is not about how the
+    // source was written.
     assert_eq!(
         sig_of("f :: [] -> Int; f x = 1; main = 1.0;", "f").arg_types()[0],
         bare_list
