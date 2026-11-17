@@ -1572,6 +1572,140 @@ fn substitute_tyvars(
     }
 }
 
+/// ONE MODULE, seen as the unit a name query is asked IN.
+///
+/// `ModuleId` alone is a POSITION — the order a module happened to be created
+/// in — so passing it as a separate argument let every intermediate layer
+/// forward a number it could not interpret, while nothing forced the query to
+/// respect the scope that number names. A `Module` binds the environment and
+/// the id TOGETHER: "resolve this name here" becomes ONE value that cannot be
+/// half-supplied.
+///
+/// `Copy`, and built on demand (`Ctx::m()`), so no structure has to carry a
+/// lifetime for it.
+#[derive(Clone, Copy)]
+pub struct Module<'a> {
+    env: &'a TypeEnv,
+    id: ModuleId,
+}
+
+impl<'a> Module<'a> {
+    /// The module `id`, read in `env`.
+    pub fn new(env: &'a TypeEnv, id: ModuleId) -> Self {
+        Self { env, id }
+    }
+
+    /// The id this module was registered under.
+    pub fn id(&self) -> ModuleId {
+        self.id
+    }
+
+    /// The environment this module is read in.
+    pub fn env(&self) -> &'a TypeEnv {
+        self.env
+    }
+
+    /// The module's name, for diagnostics.
+    pub fn name(&self) -> &str {
+        self.env.module_name(self.id)
+    }
+
+    /// What `name` denotes in THIS module's scope (Haskell 2010 §5.5.2).
+    pub fn resolve(&self, name: &str, space: NameSpace) -> Resolution<'a> {
+        self.env.resolve(name, space, self.id)
+    }
+
+    /// The declared `data`/abstract shape `name` denotes here.
+    pub fn data_of(&self, name: &str) -> Option<&'a DataInfo> {
+        self.env.data_of(name, self.id)
+    }
+
+    /// The class `name` denotes here.
+    pub fn class_of(&self, name: &str) -> Option<&'a TypeclassInfo> {
+        self.env.class_of(name, self.id)
+    }
+
+    /// The class declaring `method`, as visible here.
+    pub fn class_of_method(&self, method: &str) -> Option<String> {
+        self.env.class_of_method(method, self.id)
+    }
+
+    /// The instance of `class` at `ty_key` visible here.
+    pub fn instance_of(&self, class: &str, ty_key: &str) -> Option<&'a InstanceInfo> {
+        self.env.instance_of(class, ty_key, self.id)
+    }
+
+    /// The `(owner type, owner module)` of `name` when it is a constructor.
+    pub fn constructor_owner_of(&self, name: &str) -> Option<(String, ModuleId)> {
+        self.env.constructor_owner_of(name, self.id)
+    }
+
+    /// The type-constructor arity `name` has here.
+    pub fn arity_of(&self, name: &str) -> Option<usize> {
+        self.env.arity_of(name, self.id)
+    }
+
+    /// The declared signature `name` carries here.
+    pub fn signature_of(&self, name: &str) -> Option<&'a TypeExpr> {
+        self.env.signature_of(name, self.id)
+    }
+
+    /// The constrained-definition signature `name` carries here.
+    pub fn constrained_sig(&self, name: &str) -> Option<&'a TypeExpr> {
+        self.env.constrained_sig(name, self.id)
+    }
+
+    /// Whether `name` is a class-constrained definition here.
+    pub fn is_constrained(&self, name: &str) -> bool {
+        self.env.is_constrained(name, self.id)
+    }
+
+    /// Every declared `data` type this module can see, with its declaring module.
+    pub fn data_entries(&self) -> Vec<(String, DataInfo, ModuleId)> {
+        self.env.data_entries_from_module(self.id)
+    }
+
+    /// Every declared class `(name, info)` this module can see.
+    pub fn class_entries(&self) -> Vec<(String, TypeclassInfo)> {
+        self.env.class_entries_from(self.id)
+    }
+
+    /// Every declared newtype `(name, info)` this module can see.
+    pub fn newtype_entries(&self) -> Vec<(String, &'a NewtypeInfo)> {
+        self.env.newtype_entries_from(self.id).collect()
+    }
+
+    /// Every instance `(ty_key, info)` of `class` this module can see.
+    pub fn instances_of(&self, class: &str) -> Vec<(String, InstanceInfo)> {
+        self.env.instances_of(class, self.id)
+    }
+
+    /// The value declaration `name` denotes here, with its module.
+    pub fn value_decl(&self, name: &str) -> Option<(ModuleId, &Decl)> {
+        self.env.value_decl(name, self.id)
+    }
+
+    /// The inferred type of the expression at `span`, as this module typed it.
+    pub fn value_ty_at(&self, span: (usize, usize)) -> Option<&'a ValueTy> {
+        self.env.value_ty_at(span, self.id)
+    }
+
+    /// The declared newtype `name` denotes here, if it is one.
+    pub fn newtype_of(&self, name: &str) -> Option<&'a NewtypeInfo> {
+        self.env.newtype_of(name, self.id)
+    }
+
+    /// Whether `name` is a declared type here.
+    pub fn is_declared_type(&self, name: &str) -> bool {
+        self.env.is_declared_type(name, self.id)
+    }
+
+    /// Whether `name` is a declared constructor here.
+    pub fn is_constructor(&self, name: &str) -> bool {
+        self.env.is_constructor(name, self.id)
+    }
+}
+
 /// The compile-time type environment: aliases, newtypes, data-type shapes, and
 /// the typeclass/instance dictionary.
 ///
