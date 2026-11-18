@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use crate::types::symbol::Interner;
 use crate::types::ty::{
-    ConstructorField, ConstructorInfo, DataInfo, NameKind, ValueTy, BUILTIN_CTOR_KINDS,
+    ConstructorField, ConstructorInfo, DataInfo, NameKind, TypeVarId, ValueTy, BUILTIN_CTOR_KINDS,
 };
 
 /// The four SCALAR types the language supplies.
@@ -357,7 +357,7 @@ impl Compiler {
             let fields = (1..=arity)
                 .map(|i| ConstructorField {
                     name: None,
-                    ty: ValueTy::Var(i as u32),
+                    ty: ValueTy::Var(i as TypeVarId),
                     strict: false,
                 })
                 .collect();

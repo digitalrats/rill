@@ -905,7 +905,7 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
         let Some(id) = g.id else {
             continue;
         };
-        let mut next = 0u32;
+        let mut next: TypeVarId = 0;
         let pattern = crate::types::infer::class_var_pattern_vty(
             &ctx.env,
             &class_var,
@@ -1580,7 +1580,7 @@ fn sum_ctor_scheme_from(
 /// The largest placeholder index a declared field/payload type mentions (`1`
 /// for `a`, `2` for `m b` in `data K m a b`), or `0` when it has none. Used to
 /// size the substitution list for [`sum_ctor_scheme`].
-fn max_placeholder(ty: &ValueTy) -> u32 {
+fn max_placeholder(ty: &ValueTy) -> TypeVarId {
     match ty {
         ValueTy::Var(k) | ValueTy::TyConVar(k) => *k,
         ValueTy::TyConApp(f, xs) => xs.iter().map(max_placeholder).fold(*f, |acc, x| acc.max(x)),
@@ -1628,7 +1628,7 @@ pub(crate) fn data_field_vty_with_free(
 ) -> ValueTy {
     match te {
         crate::ast::TypeExpr::TName(n) => match tyvars.iter().position(|t| t == n) {
-            Some(k) => ValueTy::Var((k + 1) as u32),
+            Some(k) => ValueTy::Var((k + 1) as TypeVarId),
             None => match env.vty_of_name(n) {
                 Some(t) => t,
                 // An unbound name is a free type variable: give it the next
@@ -1641,7 +1641,7 @@ pub(crate) fn data_field_vty_with_free(
                             free.len() - 1
                         }
                     };
-                    ValueTy::Var((tyvars.len() + 1 + idx) as u32)
+                    ValueTy::Var((tyvars.len() + 1 + idx) as TypeVarId)
                 }
             },
         },
@@ -1657,7 +1657,7 @@ pub(crate) fn data_field_vty_with_free(
             // `data K m a b`) becomes a type-constructor application whose head
             // is the parameter's var id. A concrete constructor stays `App`.
             if let Some(k) = tyvars.iter().position(|t| *t == head) {
-                ValueTy::TyConApp((k + 1) as u32, vargs)
+                ValueTy::TyConApp((k + 1) as TypeVarId, vargs)
             } else {
                 ValueTy::Con(env.intern(&head), vargs)
             }
@@ -2539,7 +2539,7 @@ pub(crate) fn first_arg_solves_class_var(
     // A class-variable placeholder id outside any id the unification supply
     // issues; it never escapes this probe.
     const PROBE_VAR: TypeVarId = TypeVarId::MAX;
-    let mut next = 0u32;
+    let mut next: TypeVarId = 0;
     let mut fresh = || {
         next += 1;
         ValueTy::Var(next)
@@ -2693,7 +2693,7 @@ fn conv(
             // placeholder ids never reach the unifier.
             Some(_) => {
                 let shape = resolve_type_name(env, n);
-                let mut bindings: HashMap<u32, ValueTy> = HashMap::new();
+                let mut bindings: HashMap<TypeVarId, ValueTy> = HashMap::new();
                 freshen_placeholders(&shape, &mut bindings, fresh)
             }
         },
@@ -2839,14 +2839,14 @@ fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
 /// meant — the `Unit` vs `Double` failures on every `IO`/`ST`/`STM` bind.
 fn freshen_placeholders(
     ty: &ValueTy,
-    bindings: &mut HashMap<u32, ValueTy>,
+    bindings: &mut HashMap<TypeVarId, ValueTy>,
     fresh: &mut impl FnMut() -> ValueTy,
 ) -> ValueTy {
     fn fresh_id(
-        k: u32,
-        bindings: &mut HashMap<u32, ValueTy>,
+        k: TypeVarId,
+        bindings: &mut HashMap<TypeVarId, ValueTy>,
         fresh: &mut impl FnMut() -> ValueTy,
-    ) -> u32 {
+    ) -> TypeVarId {
         match bindings.get(&k) {
             Some(ValueTy::Var(f)) | Some(ValueTy::TyConVar(f)) => *f,
             Some(_) => unreachable!("placeholder binding is a fresh var"),
@@ -2890,16 +2890,17 @@ fn wrapper_args_from_field(env: &TypeEnv, name: &str, field: &ValueTy) -> Vec<Va
     // Rebuild the field with each parameter as a distinguishable probe, then
     // read each probe's position back out of the resolved type.
     let probes: Vec<ValueTy> = (0..info.tyvars.len())
-        .map(|i| ValueTy::Var(u32::MAX - i as u32))
+        .map(|i| ValueTy::Var(-(i as TypeVarId)))
         .collect();
     let probed = env
         .newtype_field_vty_with(name, &probes)
         .unwrap_or_else(|| field.clone());
     let mut out: Vec<ValueTy> = Vec::with_capacity(info.tyvars.len());
     for (i, _) in info.tyvars.iter().enumerate() {
-        let probe = u32::MAX - i as u32;
+        let probe = -(i as TypeVarId);
         out.push(
-            field_at_var(&probed, field, probe).unwrap_or_else(|| ValueTy::Var((i + 1) as u32)),
+            field_at_var(&probed, field, probe)
+                .unwrap_or_else(|| ValueTy::Var((i + 1) as TypeVarId)),
         );
     }
     out
@@ -2908,7 +2909,7 @@ fn wrapper_args_from_field(env: &TypeEnv, name: &str, field: &ValueTy) -> Vec<Va
 /// Read the sub-type standing where `probe` sits in `probed`, taking the same
 /// position from `concrete`. `None` when the probe does not occur (the
 /// parameter is phantom) or the shapes disagree.
-fn field_at_var(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
+fn field_at_var(probed: &ValueTy, concrete: &ValueTy, probe: TypeVarId) -> Option<ValueTy> {
     match (probed, concrete) {
         (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
         (ValueTy::Con(_, pa), ValueTy::Con(_, ca)) | (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
@@ -4021,7 +4022,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // whether `a` landed on id 1 depended on how many variables earlier
             // bodies had burned.
             let shape = info.class_var_ty(&ctx.env);
-            let mut bindings: HashMap<u32, ValueTy> = HashMap::new();
+            let mut bindings: HashMap<TypeVarId, ValueTy> = HashMap::new();
             ClassVarSubst::Ty(freshen_placeholders(&shape, &mut bindings, &mut || {
                 ValueTy::Var(ctx.bump())
             }))
@@ -10705,12 +10706,12 @@ fn infer_apply_impl_inner(
                     // parameter `fn x -> Just x`) would otherwise collide
                     // with the record's placeholder ids (`data Kleisli m a b`
                     // uses ids 1..3), corrupting the parameter bindings.
-                    let mut placeholder_bindings: HashMap<u32, ValueTy> = HashMap::new();
+                    let mut placeholder_bindings: HashMap<TypeVarId, ValueTy> = HashMap::new();
                     fn fresh_placeholder_id(
-                        k: u32,
-                        bindings: &mut HashMap<u32, ValueTy>,
+                        k: TypeVarId,
+                        bindings: &mut HashMap<TypeVarId, ValueTy>,
                         ctx: &mut Ctx,
-                    ) -> u32 {
+                    ) -> TypeVarId {
                         match bindings.get(&k) {
                             Some(ValueTy::Var(f)) | Some(ValueTy::TyConVar(f)) => *f,
                             Some(_) => unreachable!("placeholder binding is a fresh var"),
@@ -10724,7 +10725,7 @@ fn infer_apply_impl_inner(
                     }
                     fn freshen_placeholder(
                         fty: &ValueTy,
-                        bindings: &mut HashMap<u32, ValueTy>,
+                        bindings: &mut HashMap<TypeVarId, ValueTy>,
                         ctx: &mut Ctx,
                     ) -> ValueTy {
                         match fty {
@@ -10783,7 +10784,7 @@ fn infer_apply_impl_inner(
                         };
                         if let Some(eargs) = eargs {
                             for (k, t) in eargs.into_iter().enumerate() {
-                                let pid = (k + 1) as u32;
+                                let pid = (k + 1) as TypeVarId;
                                 let f = fresh_placeholder_id(pid, &mut placeholder_bindings, ctx);
                                 unify_value(&ctx.env, &ValueTy::Var(f), &t, &mut ctx.subst, span)?;
                             }
@@ -10823,7 +10824,7 @@ fn infer_apply_impl_inner(
                         Some(arity) if arity > 0 => {
                             let arg_tys: Vec<ValueTy> = (0..arity)
                                 .map(|k| {
-                                    let pid = (k + 1) as u32;
+                                    let pid = (k + 1) as TypeVarId;
                                     match placeholder_bindings.get(&pid) {
                                         // A field mentioned this parameter, so its
                                         // placeholder was freshened to a LIVE var.
@@ -10902,7 +10903,7 @@ fn infer_apply_impl_inner(
             .env
             .newtype_field_vty(&name, &[])
             .unwrap_or(ValueTy::double_ty(&ctx.env));
-        let mut field_bindings: HashMap<u32, ValueTy> = HashMap::new();
+        let mut field_bindings: HashMap<TypeVarId, ValueTy> = HashMap::new();
         let inner = freshen_placeholders(&field_shape, &mut field_bindings, &mut || {
             ValueTy::Var(ctx.bump())
         });

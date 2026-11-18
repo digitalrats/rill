@@ -151,7 +151,7 @@ fn the_matrix_has_the_rows_the_plan_names() {
     );
 }
 
-use rill_lang::types::ty::{ModuleId, Selected, TypeEnv, ValueTy};
+use rill_lang::types::ty::{ModuleId, Selected, TypeEnv, TypeVarId, ValueTy};
 
 /// The widest reading scope `with_builtins` builds.
 fn top_scope(env: &TypeEnv) -> ModuleId {
@@ -187,7 +187,7 @@ fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
         from,
         || {
             next += 1;
-            ValueTy::Var(10_000 + next as u32)
+            ValueTy::Var(10_000 + next as TypeVarId)
         },
     )
 }
@@ -246,7 +246,7 @@ fn a_class_with_several_instances_selects_by_argument() {
             .expect("the prelude module exists"),
         || {
             next += 1;
-            ValueTy::Var(20_000 + next)
+            ValueTy::Var(20_000 + next as TypeVarId)
         },
     );
     assert!(
