@@ -2466,6 +2466,43 @@ pub(crate) fn method_dispatch_key(
                 }
             }
         }
+        // The class variable solved to ANOTHER VARIABLE: still an answer.
+        //
+        // `class_var_solved_ty` answers "which INSTANCE is this", so it rejects a
+        // variable solution — no instance is keyed by `Var(6)`. But the same
+        // solve also answers "what does the class variable MEAN here", and a
+        // variable is a perfectly good meaning: with `showList :: [a] -> String`
+        // at a selector `[Var(6)]` the class variable is the ELEMENT `Var(6)`.
+        //
+        // Discarding it and falling through to the head fallback below set the
+        // class variable to the WHOLE applied type instead. Substituting `[v]`
+        // into the signature's own `[a]` then produced the self-referential
+        // `[[v]]`, which the unifier rejected as `recursive function type: type
+        // variable 6 cannot unify with Con(#0, [Var(6)])` — the defect that made
+        // `show [1,2]` (and every `showList` the Prelude's `Show [a]` delegates
+        // to) fail while `show ([1,2] :: [Int])` happened to work.
+        //
+        // MEASURED on GHC 9.10.3 with -XHaskell2010: `sl ([1,2] :: [Int])` with
+        // `sl :: [a] -> String` reaches the instance for `a = Int`, and
+        // `sl ([[1],[2]] :: [[Int]])` the one for `a = [Int]` — the element at
+        // every level, decided by the signature's own structure.
+        if let Some(head) = env.type_name_of_vty(selector_ty) {
+            if env.instance_of(class_name, head.as_str(), from).is_some() {
+                let mut n = 0u32;
+                if let Some(element) = env.class_var_of_instance(
+                    sig,
+                    class_var,
+                    selector_ty,
+                    class_var_var,
+                    &mut || {
+                        n += 1;
+                        ValueTy::Var(n)
+                    },
+                ) {
+                    return Some((head, ClassVarSubst::Ty(element)));
+                }
+            }
+        }
     }
     let head = env.type_name_of_vty(selector_ty)?;
     // The LEADING arguments the instance head binds: `instance Arrow (Kleisli

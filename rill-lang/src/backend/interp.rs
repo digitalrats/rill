@@ -3093,7 +3093,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(v));
         }
         ValueInstr::ValueConstString { dst, value } => {
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::String(value.clone()));
+            world.value_regs[*dst + base] = chars_to_chain(ir, world, value);
         }
         ValueInstr::ValueListLit { dst, elems } => {
             world.value_regs[*dst + base] =
@@ -3199,18 +3199,16 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueFault { dst, src } => {
             // `error msg` (Haskell 2010 §9.1): the value track's only
-            // source-level bottom. Read the message out of the operand (a
-            // `Value::String`) and latch it as the run's fault; `dst` is left
-            // unset because a faulting expression has no value — the same shape
-            // the absent-operand path uses, and the reason a downstream reader
-            // sees "absent" rather than a plausible `0`.
+            // source-level bottom. The message is a `String`, i.e. a `[Char]`
+            // cons chain, read back as text at this diagnostic boundary; `dst`
+            // is left unset because a faulting expression has no value — the
+            // same shape the absent-operand path uses, and the reason a
+            // downstream reader sees "absent" rather than a plausible `0`.
             let msg = match world.value_regs.get(*src + base).copied().flatten() {
                 Some(r) => {
                     let head = force(ir, world, r, drops);
-                    match world.arena.get(head) {
-                        Some(Value::String(s)) => s.clone(),
-                        _ => "error: the message is not a String".to_string(),
-                    }
+                    chain_to_text(world, head)
+                        .unwrap_or_else(|| "error: the message is not a String".to_string())
                 }
                 None => "error: the message operand is absent".to_string(),
             };
@@ -3585,6 +3583,86 @@ fn alloc_cons_chain<T: Transcendental, const BUF: usize>(
         }
     }
     Some(tail)
+}
+
+/// Build a language-side `String` — a `[Char]` CONS CHAIN — from host text.
+///
+/// THE ONLY way a kernel may produce a `String` value. `String` is the synonym
+/// `[Char]` (Haskell 2010 §6.1.2), so its values are built from the type's OWN
+/// constructors (`:` and `[]`), exactly as a user `data` is. A kernel that
+/// allocated `Value::String` instead was bypassing the constructor path — the
+/// same defect shape as the retired `Value::Rational` leaf and the retired
+/// `ValueConstructRecord`: a second representation of a declared type.
+///
+/// MEASURED consequence of the bypass: `show ("a", 2)` faulted with
+/// `show_list: operand is not a list`, because `ShowString` produced
+/// `Value::String` while the element's own `show` (and `append_list`) read a
+/// `Cons` chain — one type, two representations, and the operations disagreed.
+///
+/// Host text still exists at the FFI BOUNDARY (reading stdin, writing stdout);
+/// [`chain_to_text`] is the way back.
+fn chars_to_chain<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    text: &str,
+) -> Option<ArenaRef> {
+    let mut elems: Vec<ArenaRef> = Vec::with_capacity(text.chars().count());
+    for ch in text.chars() {
+        // A `Char` is `C# Char#` — a DECLARED constructor over an unlifted
+        // payload — never a bare `Int`. Building the tag here is what lets
+        // `Show`'s list kernel tell a character from a number.
+        let payload = alloc_owned(ir, world, Value::Int(ch as u32 as i64))?;
+        let cell = match alloc_owned(ir, world, Value::Sum(0, vec![payload])) {
+            Some(c) => c,
+            None => {
+                world.arena.drop_ref(payload);
+                return None;
+            }
+        };
+        elems.push(cell);
+    }
+    alloc_cons_chain(ir, world, elems)
+}
+
+/// Read a language-side `String` (a `[Char]` cons chain) as host TEXT.
+///
+/// The FFI-boundary conversion, and the mirror of [`chars_to_chain`].
+fn chain_to_text<T: Transcendental, const BUF: usize>(
+    world: &WorldState<T, BUF>,
+    r: ArenaRef,
+) -> Option<String> {
+    match world.arena.get(r) {
+        Some(Value::Nil) => Some(String::new()),
+        Some(Value::Cons(_, _)) => {
+            let mut out = String::new();
+            let mut cur = Some(r);
+            while let Some(c) = cur {
+                match world.arena.get(c) {
+                    Some(Value::Nil) => break,
+                    Some(Value::Cons(head, tail)) => {
+                        match world.arena.get(*head) {
+                            // A `Char` element is `C# Char#`: tag 0 over the
+                            // unlifted code point. Nothing else is a Char.
+                            Some(Value::Sum(0, fields)) if !fields.is_empty() => {
+                                match world.arena.get(fields[0]) {
+                                    Some(Value::Int(cp)) => out.push(
+                                        char::from_u32(*cp as u32)
+                                            .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                    ),
+                                    _ => return None,
+                                }
+                            }
+                            _ => return None,
+                        }
+                        cur = Some(*tail);
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Walk a lazy `Value::Cons` chain and copy its element refs into a pooled
@@ -4689,30 +4767,27 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             world.value_regs[dst] = alloc_cons_chain(ir, world, out);
         }
         ConcatString => {
-            let a = world
+            // `String` is `[Char]`, so concatenation IS list append: read both
+            // sides as text at the boundary, then REBUILD the result as a cons
+            // chain. Producing `Value::String` here was a second representation
+            // of the same type, and the operations that read one form faulted on
+            // the other.
+            let text = world
                 .value_regs
                 .get(base + args[0])
                 .copied()
                 .flatten()
-                .and_then(|r| world.arena.get(r))
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    _ => None,
-                });
-            let b = world
-                .value_regs
-                .get(base + args[1])
-                .copied()
-                .flatten()
-                .and_then(|r| world.arena.get(r))
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    _ => None,
-                });
-            world.value_regs[dst] = match (a, b) {
-                (Some(x), Some(y)) => alloc_owned(ir, world, Value::String(format!("{x}{y}"))),
-                _ => None,
-            };
+                .and_then(|r| chain_to_text(world, r))
+                .zip(
+                    world
+                        .value_regs
+                        .get(base + args[1])
+                        .copied()
+                        .flatten()
+                        .and_then(|r| chain_to_text(world, r)),
+                )
+                .map(|(a, b)| format!("{a}{b}"));
+            world.value_regs[dst] = text.and_then(|t| chars_to_chain(ir, world, &t));
         }
         ShowDouble => {
             let v = world
@@ -4722,8 +4797,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 .flatten()
                 .and_then(|r| world.arena.get(r))
                 .and_then(value_to_f64);
-            world.value_regs[dst] =
-                v.and_then(|x| alloc_owned(ir, world, Value::String(format!("{x:?}"))));
+            world.value_regs[dst] = v.and_then(|x| chars_to_chain(ir, world, &format!("{x:?}")));
         }
         ShowInt => {
             // `show_int 3` renders `3` (decimal, no fractional part). A Double
@@ -4739,8 +4813,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     Value::Double(f) => Some(*f as i64),
                     _ => None,
                 });
-            world.value_regs[dst] =
-                v.and_then(|i| alloc_owned(ir, world, Value::String(i.to_string())));
+            world.value_regs[dst] = v.and_then(|i| chars_to_chain(ir, world, &i.to_string()));
         }
         ShowInteger => {
             // Exact decimal expansion: no truncation fallback, because
@@ -4754,7 +4827,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
                 None => None,
             };
-            world.value_regs[dst] = v.and_then(|s| alloc_owned(ir, world, Value::String(s)));
+            world.value_regs[dst] = v.and_then(|s| chars_to_chain(ir, world, &s));
         }
         ShowBool => {
             // Booleans are the `true`/`false` keywords in source, but they
@@ -4767,31 +4840,25 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 .flatten()
                 .and_then(|r| world.arena.get(r))
                 .and_then(|v| v.as_bool());
-            world.value_regs[dst] = v.and_then(|b| {
-                alloc_owned(
-                    ir,
-                    world,
-                    Value::String(if b { "True" } else { "False" }.to_string()),
-                )
-            });
+            world.value_regs[dst] =
+                v.and_then(|b| chars_to_chain(ir, world, if b { "True" } else { "False" }));
         }
         ShowString => {
-            // `show_string s`: the Rust `{:?}` form — quoted, with `"`, `\` and
-            // control characters escaped. NON-ASCII stays as UTF-8 TEXT, which
-            // is a measured divergence from GHC (`show "λ"` there is `"\955"`);
-            // see the kernel's doc comment for why the payload's encoding wins.
-            let v = world
+            // `show_string s`: the operand is a `[Char]` CONS CHAIN (that is
+            // what `String` is), and the result is a chain too — the literal
+            // form (§6.1.2), i.e. the text between quotes.
+            //
+            // Reading `Value::String` here was the reader half of the same
+            // defect the producers had: `show ("a", 2)` faulted because this
+            // kernel looked for a representation the language no longer built.
+            let text = world
                 .value_regs
                 .get(base + args[0])
                 .copied()
                 .flatten()
-                .and_then(|r| world.arena.get(r))
-                .and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    _ => None,
-                });
+                .and_then(|r| chain_to_text(world, r));
             world.value_regs[dst] =
-                v.and_then(|s| alloc_owned(ir, world, Value::String(format!("{s:?}"))));
+                text.and_then(|t| chars_to_chain(ir, world, &format!("{:?}", t.as_str())));
         }
         ShowChar => {
             // `show_char c`: the character QUOTED, the way the source writes a
@@ -4805,7 +4872,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 .flatten()
                 .and_then(|r| world.arena.get(r))
                 .and_then(|v| match v {
-                    Value::Int(i) => Some(*i),
+                    // `Char` is `C# Char#` — tag 0 over the unlifted code
+                    // point. Nothing else is a Char.
+                    Value::Sum(0, fields) if !fields.is_empty() => {
+                        world.arena.get(fields[0]).and_then(|p| match p {
+                            Value::Int(i) => Some(*i),
+                            _ => None,
+                        })
+                    }
                     _ => None,
                 });
             let text = match cp.and_then(|i| char::from_u32(i as u32)) {
@@ -4823,32 +4897,35 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
                 None => "'?'".to_string(),
             };
-            world.value_regs[dst] = alloc_owned(ir, world, Value::String(text));
+            world.value_regs[dst] = chars_to_chain(ir, world, &text);
         }
         ShowList => {
-            // `show_list xs`: the list's OWN rendering — the elements are
-            // supplied through `show`, and this kernel surrounds them with the
-            // brackets a literal uses (§3.7). A `Char` list is `String`, whose
-            // `Show` is the `"\"…\""` form (§6.1.2), so that case quotes.
+            // `__show_list` is `Show [a]`'s `showList`: the ELEMENTS arrive
+            // already rendered, because `Show [a]` upstream is
+            // `show xs = showList (map show xs)`. This kernel only supplies the
+            // brackets and separators (Haskell 2010 §6.1.2's `showList`), so it
+            // reads each element as TEXT and never inspects its type.
+            //
+            // MEASURED on GHC 9.10.3: `show [1.0,2.0]` is `[1.0,2.0]`,
+            // `show ["ab"]` is `["ab"]`, and `show "ab"` is `"ab"` — the last
+            // one because `Show Char`'s own `showList` renders a Char list as a
+            // quoted string, which is why that instance forwards here too.
             let elems = pooled_elems_of(ir, world, base + args[0], "show_list");
             let mut rendered: Vec<String> = Vec::new();
-            let mut all_chars = true;
             if let Some(refs) = elems {
                 for r in refs.iter() {
-                    match world.arena.get(*r) {
-                        Some(Value::String(t)) => {
-                            rendered.push(t.clone());
-                            all_chars = false;
-                        }
-                        other => {
-                            all_chars = false;
-                            rendered.push(format!("{other:?}"));
+                    match chain_to_text(world, *r) {
+                        Some(t) => rendered.push(t),
+                        None => {
+                            latch_fault(ir, world, "show_list: an element is not rendered text");
+                            world.value_regs[dst] = None;
+                            return;
                         }
                     }
                 }
             }
             let text = format!("[{}]", rendered.join(","));
-            world.value_regs[dst] = alloc_owned(ir, world, Value::String(text));
+            world.value_regs[dst] = chars_to_chain(ir, world, &text);
         }
         // ---- Immutable array storage (flat, type-agnostic) ----
         ArrayFromList => {
@@ -7340,7 +7417,7 @@ fn stream_read<T: Transcendental, const BUF: usize>(
         // The popped pushback ref already transfers ownership to the caller.
         Step::Owned(r) => ReadOutcome::Elem(r),
         // A console line: the interpreter allocates the `String` element.
-        Step::Line(line) => match alloc_owned(ir, world, Value::String(line)) {
+        Step::Line(line) => match chars_to_chain(ir, world, &line) {
             Some(r) => ReadOutcome::Elem(r),
             None => ReadOutcome::Fault,
         },
@@ -7538,10 +7615,10 @@ fn write_console<T: Transcendental, const BUF: usize>(
     let Some(r) = item else {
         return true;
     };
-    let text = match world.arena.get(r) {
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => None,
-    };
+    // THE FFI BOUNDARY: `String` is `[Char]` (Haskell 2010 §6.1.2), so a
+    // language-side value arrives as a CONS CHAIN and the host side wants text.
+    // `chain_to_text` is the one conversion.
+    let text = chain_to_text(world, r);
     world.arena.drop_ref(r);
     let Some(text) = text else {
         latch_fault(ir, world, "stdio stream expects a String element");

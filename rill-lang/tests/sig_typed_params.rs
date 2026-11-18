@@ -26,6 +26,21 @@ fn run_value(src: &str) -> Value {
     prog.arena().get(v).unwrap().clone()
 }
 
+/// The same run, read as TEXT: a `String` is `[Char]` (a cons chain of
+/// `C# Char#` cells), never a host `Value::String`, so the one conversion to
+/// compare against is the same `text_of` the `write` sink uses.
+fn run_text(src: &str) -> String {
+    let (decls, expr) = src
+        .rsplit_once("main = ")
+        .expect("the source must bind `main` to the evaluated expression");
+    let expr = expr.trim().trim_end_matches(';');
+    let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
+    let prog = eval_with(decls, expr, ffi).expect("the program must compile and run");
+    let v = prog.result().expect("the run must produce a single result");
+    prog.text_of(v)
+        .unwrap_or_else(|| panic!("the result is not a String (a [Char] cons chain), src:\n{src}"))
+}
+
 /// Compile and run `src`, returning `main`'s value as a number.
 ///
 /// An unconstrained arithmetic result is NOT a fixed spelling: the three stages
@@ -69,7 +84,7 @@ fn multi_parameter_signature_drives_the_body_too() {
     // typing, not just the scheme: `show (n :: Int)` and `concat_string` only
     // type-check when `s` is bound as a `String`.
     let src = "join3 s n :: String -> Int -> String = concat_string s (show (n :: Int));\nmain = join3 \"x\" 7;";
-    assert_eq!(run_value(src), Value::String("x7".into()));
+    assert_eq!(run_text(src), "x7");
 }
 
 #[test]

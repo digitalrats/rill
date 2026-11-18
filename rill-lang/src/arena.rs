@@ -496,6 +496,52 @@ impl<T: rill_core::math::Transcendental> Value<T> {
         Value::Sum(if b { BOOL_TRUE_TAG } else { BOOL_FALSE_TAG }, Vec::new())
     }
 
+    /// The host TEXT this value denotes, when it is a language-side `String`.
+    ///
+    /// `String` is the synonym `[Char]` (Haskell 2010 §6.1.2), so a string value
+    /// is a cons chain of `C# Char#` cells — never a host `String`. This is the
+    /// ONE conversion to host text, the mirror of [`Value::text`], and the only
+    /// place that knows the chain's shape. Every reader (the I/O boundary, a
+    /// fault message, `Show Char`, a test) goes through it, so the
+    /// representation can change without any of them learning about it.
+    ///
+    /// `None` when the value is not a well-formed chain — a phantom character or
+    /// a cell that is not `C#`-tagged. A reader must never guess text from a
+    /// malformed chain; that would turn a defect into plausible output.
+    pub fn text_of(arena: &Arena<Value<T>>, r: crate::arena::ArenaRef) -> Option<String> {
+        match arena.get(r)? {
+            Value::Nil => Some(String::new()),
+            Value::Cons(_, _) => {
+                let mut out = String::new();
+                let mut cur = Some(r);
+                while let Some(c) = cur {
+                    let next = match arena.get(c)? {
+                        Value::Nil => break,
+                        Value::Cons(head, tail) => {
+                            match arena.get(*head)? {
+                                Value::Sum(0, fields) if !fields.is_empty() => {
+                                    match arena.get(fields[0])? {
+                                        Value::Int(cp) => out.push(
+                                            char::from_u32(*cp as u32)
+                                                .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                        ),
+                                        _ => return None,
+                                    }
+                                }
+                                _ => return None,
+                            }
+                            *tail
+                        }
+                        _ => return None,
+                    };
+                    cur = Some(next);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     /// The host boolean this value denotes, when it is a `Bool` constructor.
     ///
     /// `None` for every other value — including a `Sum` of another type, which

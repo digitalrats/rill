@@ -1964,8 +1964,17 @@ impl<'a> Lowerer<'a> {
             ),
             // The LIST instance: its operand is `[a]`, and the element's own
             // `show` is applied by the body before this kernel sees the result.
+            // `__show_list` is `showList`'s DEFAULT, and its operand is the
+            // ELEMENTS ALREADY RENDERED (`map show xs`), so the list is
+            // `List String` — `[Char]` is `String`. Spelling it `List` with no
+            // argument made the kernel's operand an unresolved variable, and
+            // `map show xs` (a `List String`) then could not unify with it
+            // (the occurs-check reported a self-referential `Con(#0, [Var])`).
             crate::ast::Kernel::ShowList => (
-                ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![]),
+                ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    vec![ValueTy::string_ty(&self.env)],
+                ),
                 ValueBuiltinOp::ShowList,
             ),
             _ => (ValueTy::string_ty(&self.env), ValueBuiltinOp::ShowString),
@@ -5658,14 +5667,32 @@ impl<'a> Lowerer<'a> {
                 Ok((dst, ValueTy::string_ty(&self.env)))
             }
             Expr::Ch(c, _) => {
-                // `data Char = C# Char#` — GHC's own declaration. `Char#` is an
-                // unlifted code point, so the payload IS the number: the same
-                // representation `Int` uses (`Value::Int` is simultaneously `7#`
-                // and `I# 7#`). No new arena leaf is needed for the SAME reason.
-                let dst = self.fresh_value_reg();
+                // `data Char = C# Char#` — GHC's own declaration, so a character
+                // literal is `C#` applied to an unlifted `Char#` payload.
+                //
+                // MEASURED on GHC 9.10.3: `Char#` and `Int#` are DISTINCT types
+                // (`bad :: Char# -> Int#` is `Couldn't match expected type
+                // 'Int#' with actual type 'Char#'`), even though `ord# :: Char#
+                // -> Int#` exists as a CONVERSION. Emitting the code point as a
+                // bare `Value::Int` — the shape this arm used — made a `Char`
+                // indistinguishable from an `Int` at run time, which is the same
+                // defect as the retired `Value::Rational` leaf and the retired
+                // `ValueConstructRecord`: one declared type with a SECOND,
+                // untagged representation.
+                //
+                // The consequence was observable: `Show`'s list kernel could not
+                // tell a `Char` element from an `Int` one and printed
+                // `[Some(Int(97)), …]` for `show "ab"`.
+                let payload = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueConstInt {
-                    dst,
+                    dst: payload,
                     value: *c as u32 as i64,
+                });
+                let dst = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueConstructSum {
+                    dst,
+                    ctor: 0,
+                    payload: vec![payload],
                 });
                 Ok((dst, ValueTy::Con(self.env.intern("Char"), Vec::new())))
             }
@@ -13931,8 +13958,25 @@ fn lower_module(
         .filter_map(|d| d.track.as_ref())
         .flat_map(|t| t.value_blocks.iter())
         .flat_map(|b| &b.instrs)
-        .filter(|i| is_alloc_producing(i))
-        .count()
+        .map(|i| match i {
+            // A STRING literal is charged by its LENGTH, not as one allocation.
+            //
+            // `String` is `[Char]`, so `ValueConstString` builds a cons chain —
+            // `chars_to_chain` — of ONE `Int` payload, ONE `C# Char#` tag and
+            // ONE `Cons` cell PER CHARACTER, plus a single `Nil` tail. Counting
+            // the instruction once (`is_alloc_producing` answers `bool`) sized
+            // the arena for 1 slot where 1 + 3N are live, and the shortfall is
+            // the whole length of the text: MEASURED, `write` of a literal is
+            // fine at 100 characters and latches "value arena capacity" at
+            // 1000 under a bounded arena, while `growable` hides it entirely.
+            //
+            // The bound is computed from the literal's own bytes, so it is
+            // exact rather than estimated: no program can make this chain
+            // longer than the literal it was built from.
+            ValueInstr::ValueConstString { value, .. } => 1 + 3 * value.chars().count(),
+            other => usize::from(is_alloc_producing(other)),
+        })
+        .sum::<usize>()
         // The same `ValueCallLazy` argument copy as above, for the tracks that
         // are not fragments (a top-level declaration's own body).
         + decl_irs

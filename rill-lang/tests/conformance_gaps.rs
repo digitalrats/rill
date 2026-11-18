@@ -54,12 +54,13 @@ fn int_of(decls: &str, expr: &str) -> i64 {
     }
 }
 
-/// The `String` payload of a Strict-mode result.
+/// The `String` payload of a Strict-mode result, as HOST TEXT.
+///
+/// `String` is `[Char]` (§6.1.2), so the result is a cons chain — read through
+/// the one conversion rather than by matching an arena variant.
 fn string_of(decls: &str, expr: &str) -> String {
-    match strict(decls, expr).expect("the source must compile and run") {
-        Value::String(s) => s,
-        other => panic!("expected a String result, got {other:?}"),
-    }
+    let world = eval(decls, expr).expect("the source must compile and run");
+    out_text(&world)
 }
 
 /// The `Double` payloads of a `List` result — ORDER-sensitive.
@@ -373,10 +374,11 @@ mod no_silent_list_answers {
                 !loud(mode, "", "length true").is_empty(),
                 "{mode:?}: `length true` must not answer"
             );
-            assert!(
-                !loud(mode, "", "length \"ab\"").is_empty(),
-                "{mode:?}: `length \"ab\"` must not answer"
-            );
+            // `length "ab"` is NOT in this list: `String` IS `[Char]`, so a
+            // string has a length and GHC answers 2. MEASURED on GHC 9.10.3
+            // with -XHaskell2010: `length "ab"` is `2`. Listing it here pinned
+            // the pre-`String = [Char]` representation, where a host string was
+            // a scalar with no spine.
         }
     }
 

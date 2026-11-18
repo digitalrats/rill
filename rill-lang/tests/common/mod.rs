@@ -85,6 +85,18 @@ pub fn out_value(world: &WorldState<f32, 256>) -> Value32 {
         .clone()
 }
 
+/// The run result as HOST TEXT.
+///
+/// `String` is `[Char]` (§6.1.2), so the value is a cons chain of `C# Char#`
+/// cells; this is the ONE conversion a test needs. Asserting the arena VARIANT
+/// instead would pin the implementation rather than the language.
+pub fn out_text(world: &WorldState<f32, 256>) -> String {
+    let r = world.result().expect("the program produced no result");
+    world
+        .text_of(r)
+        .expect("the result is not a String (a [Char] cons chain)")
+}
+
 /// Copy the run result buffer into `dst`; `false` when the result is not a
 /// whole-buffer value.
 pub fn buffers(world: &WorldState<f32, 256>, dst: &mut [f32]) -> bool {

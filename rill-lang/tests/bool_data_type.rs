@@ -240,22 +240,10 @@ fn if_branches_on_the_constructor_tag() {
 
 #[test]
 fn show_renders_the_constructor_spelling() {
-    let world = eval("", "show True").unwrap();
-    match out_value(&world) {
-        Value::String(s) => assert_eq!(s, "True"),
-        other => panic!("expected a String, got {other:?}"),
-    }
-    let world = eval("", "show false").unwrap();
-    match out_value(&world) {
-        Value::String(s) => assert_eq!(s, "False"),
-        other => panic!("expected a String, got {other:?}"),
-    }
+    assert_eq!(out_text(&eval("", "show True").unwrap()), "True");
+    assert_eq!(out_text(&eval("", "show false").unwrap()), "False");
     // A computed boolean is still the constructor the renderer names.
-    let world = eval("", "show (1.0 > 2.0)").unwrap();
-    match out_value(&world) {
-        Value::String(s) => assert_eq!(s, "False"),
-        other => panic!("expected a String, got {other:?}"),
-    }
+    assert_eq!(out_text(&eval("", "show (1.0 > 2.0)").unwrap()), "False");
 }
 
 // ---------------------------------------------------------------------------

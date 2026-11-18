@@ -31,6 +31,24 @@ fn run_value(src: &str) -> Value {
     prog.arena().get(v).expect("the result ref is live").clone()
 }
 
+/// The same run, read as TEXT.
+///
+/// A `String` is `[Char]` — a cons chain of `C# Char#` cells — so a result that
+/// is a string is NOT a host `Value::String` anyone can compare against. The
+/// one conversion is [`WorldState::text_of`], the same one `write` uses.
+fn run_text(src: &str) -> String {
+    let (decls, expr) = src
+        .rsplit_once("main = ")
+        .expect("the source must bind `main` to the evaluated expression");
+    let expr = expr.trim().trim_end_matches(';');
+    let ffi = ForeignRegistry::<f32>::new();
+    let prog =
+        eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let v = prog.result().expect("the run must produce a single result");
+    prog.text_of(v)
+        .unwrap_or_else(|| panic!("the result is not a String (a [Char] cons chain), src:\n{src}"))
+}
+
 /// Compile `src` and return the compile error, panicking when it compiles.
 fn compile_err(src: &str) -> String {
     let (decls, expr) = src
@@ -74,8 +92,8 @@ fn annotation_pins_a_literal() {
     // `(1 :: Int)` is an Int: `show` (Int -> String) accepts it and renders
     // "1". Also assert the Int TRACK survives the annotation — `(1 :: Int) + 2`
     // is `Value::Int(3)`, not a Double promoted through the erased node.
-    let shown = run_value("main = show (1 :: Int);");
-    assert_eq!(shown, Value::String("1".into()));
+    let shown = run_text("main = show (1 :: Int);");
+    assert_eq!(shown, "1");
 
     let summed = run_value("main = (1 :: Int) + 2;");
     assert_eq!(summed, Value::Int(3), "the annotation keeps the Int track");
@@ -96,26 +114,27 @@ fn annotation_binds_looser_than_application() {
     // tighter reading `show (1 :: String)` is a type error, because that
     // would annotate the Int literal as a String. Only the loose grouping can
     // produce "1".
+    assert_eq!(run_text("main = show (1 :: Int) :: String;"), "1");
     assert_eq!(
-        run_value("main = show (1 :: Int) :: String;"),
-        Value::String("1".into())
-    );
-    assert_eq!(
-        run_value("main = show (1 :: Int);"),
-        Value::String("1".into()),
+        run_text("main = show (1 :: Int);"),
+        "1",
         "the un-annotated call is the same value, so the annotation adds nothing runtime"
     );
 
     // The tighter grouping is still expressible explicitly, and there it fails.
     //
     // The message names the LITERAL's instance, not the Show dispatch: the
-    // annotation fixes the literal at `String`, so `Num String` is what is
-    // missing. GHC 9.10.3 measures the same program as
-    // `No instance for 'Num String' arising from the literal '1'`, so asserting
-    // the older "String and Int" spelling pinned a message GHC never produced.
+    // annotation fixes the literal at `String`, so a missing `Num` is what is
+    // reported. GHC 9.10.3 measures the same program as
+    // `No instance for 'Num String' arising from the literal '1'`.
+    //
+    // rill spells the type `[Char]`, because that IS what `String` denotes
+    // (Haskell 2010 §6.1.3: `type String = [Char]`) and §4.1.2 makes a synonym
+    // transparent. A diagnostic may therefore name either spelling; what must
+    // not be lost is that the missing instance is `Num` at the STRING type.
     let tight = compile_err("main = show (1 :: String);");
     assert!(
-        tight.contains("String") && tight.contains("Num"),
+        (tight.contains("[Char]") || tight.contains("String")) && tight.contains("Num"),
         "expected `show (1 :: String)` to be rejected for a missing `Num String`, got: {tight}"
     );
 }
@@ -168,8 +187,8 @@ fn annotation_ast_groups_the_application_inside() {
 fn annotation_tighter_than_arithmetic() {
     // A parenthesized annotation inside an arithmetic operand parses and
     // evaluates: `x + (y :: Int)` is 3 + 4 = 7.
-    let operand = run_value("x = 3;\ny = 4;\nmain = show (x + (y :: Int));");
-    assert_eq!(operand, Value::String("7".into()));
+    let operand = run_text("x = 3;\ny = 4;\nmain = show (x + (y :: Int));");
+    assert_eq!(operand, "7");
 
     // Unparenthesized, the annotation takes the WHOLE infix expression:
     // `1 < 2 :: Bool` is `(1 < 2) :: Bool`. This is DISCRIMINATING — the
@@ -190,10 +209,7 @@ fn annotation_tighter_than_arithmetic() {
 
     // The same split at the arithmetic level: `3 + 4 :: Int` annotates the sum
     // (and is 7), while annotating the right operand alone is a mismatch.
-    assert_eq!(
-        run_value("main = show (3 + 4 :: Int);"),
-        Value::String("7".into())
-    );
+    assert_eq!(run_text("main = show (3 + 4 :: Int);"), "7");
 }
 
 #[test]

@@ -18,10 +18,7 @@ use common::*;
 
 fn shown(src: &str) -> String {
     let world = eval("", src).expect("must compile and run");
-    match out_value(&world) {
-        rill_lang::arena::Value::String(s) => s,
-        other => panic!("expected a String, got {other:?}"),
-    }
+    out_text(&world)
 }
 
 /// The transformer works on a ratio the user BUILT, not on a literal payload.

@@ -171,13 +171,19 @@ pub struct WorldConfig<T: Transcendental> {
     /// when a run outgrows the IR's build-time bound.
     ///
     /// `false` keeps the bound hard: an overrun latches a `ProcessError`
-    /// (RT-safe). `true` is the non-RT interpreter policy: an overrun appends
-    /// pages to the arena instead of failing. **Caveat:** the growth path
-    /// currently panics for a non-power-of-two IR capacity — a pre-existing
-    /// `ChunkedVec` page-door limitation tracked as follow-up FU-1 — so
-    /// `growable: true` is not yet safe for arbitrary programs. The default is
-    /// `cfg!(feature = "growable-arena")` (`false` in default builds), the
-    /// safe bounded-memory path.
+    /// (RT-safe). `true` appends pages instead of failing. The default is
+    /// `cfg!(feature = "growable-arena")`.
+    ///
+    /// **Growth is safe on the RT path and needs no heap allocation.** A page
+    /// comes from the world's [`PageSource`](rill_core::memory::PageSource), the
+    /// one byte allocator every paged consumer shares, and pages are carved from
+    /// fixed-size, address-stable blocks — appending one neither moves an
+    /// existing page nor copies the slots already in the arena. The earlier
+    /// caveat that growth panics for a non-power-of-two capacity (FU-1) is
+    /// RESOLVED and MEASURED: `Arena::alloc_slots` derives the page size with
+    /// `capacity.next_power_of_two().min(256)`, so `chunk_cap` is always a power
+    /// of two, and a grown arena at capacity 300 (`2` pages, the last holding
+    /// 44) keeps every pre-growth value readable and returns the new slot.
     pub growable: bool,
     /// The built-in factory registry as a world-owned value.
     ///
@@ -1187,6 +1193,51 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// output register.
     pub fn result(&self) -> Option<crate::arena::ArenaRef> {
         self.main
+    }
+
+    /// A `String` value rendered as HOST TEXT.
+    ///
+    /// `String` is the synonym `[Char]` (Haskell 2010 §6.1.2), so a language-side
+    /// string is a CONS CHAIN of `C# Char#` cells — never a host `String`. A
+    /// reader that wants the text of a result therefore needs this ONE
+    /// conversion, exactly as the I/O boundary does.
+    ///
+    /// Exposed so a test can ask "what does this program print" without caring
+    /// which representation the compiler chose: the representation is an
+    /// internal detail, and pinning it in a test pins the implementation instead
+    /// of the language.
+    pub fn text_of(&self, r: crate::arena::ArenaRef) -> Option<String> {
+        let arena = self.arena();
+        match arena.get(r)? {
+            Value::Nil => Some(String::new()),
+            Value::Cons(_, _) => {
+                let mut out = String::new();
+                let mut cur = Some(r);
+                while let Some(c) = cur {
+                    match arena.get(c)? {
+                        Value::Nil => break,
+                        Value::Cons(head, tail) => {
+                            match arena.get(*head)? {
+                                Value::Sum(0, fields) if !fields.is_empty() => {
+                                    match arena.get(fields[0])? {
+                                        Value::Int(cp) => out.push(
+                                            char::from_u32(*cp as u32)
+                                                .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                        ),
+                                        _ => return None,
+                                    }
+                                }
+                                _ => return None,
+                            }
+                            cur = Some(*tail);
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
     }
 
     /// The last run's `IO` result: what `main :: IO t` returned.

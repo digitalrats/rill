@@ -57,6 +57,21 @@ fn run_num(src: &str) -> f64 {
     }
 }
 
+/// The same run, read as TEXT: a `String` is `[Char]` (a cons chain of
+/// `C# Char#` cells), never a host `Value::String`, so the one conversion to
+/// compare against is the same `text_of` the `write` sink uses.
+fn run_text(src: &str) -> String {
+    let (decls, expr) = src
+        .rsplit_once("main = ")
+        .expect("the source must bind `main` to the evaluated expression");
+    let expr = expr.trim().trim_end_matches(';');
+    let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
+    let prog = eval_with(decls, expr, ffi).expect("the program must compile and run");
+    let v = prog.result().expect("the run must produce a single result");
+    prog.text_of(v)
+        .unwrap_or_else(|| panic!("the result is not a String (a [Char] cons chain), src:\n{src}"))
+}
+
 #[test]
 fn a_string_argument_to_a_float_parameter_is_rejected() {
     // The defect from the brief, reduced: `f`'s parameter is pinned to `Double`
@@ -135,8 +150,8 @@ fn an_unresolved_argument_defers() {
     // an unresolved type variable and the check must DEFER: `id2 "str"` is
     // valid Haskell and must keep compiling and evaluating to the string.
     assert_eq!(
-        run_value(r#"id2 x = x; main = id2 "str";"#),
-        Value::String("str".into()),
+        run_text(r#"id2 x = x; main = id2 "str";"#),
+        "str",
         "a polymorphic definition must accept a String argument"
     );
     // The same holds for a body-constrained-but-still-polymorphic definition
@@ -148,8 +163,8 @@ fn an_unresolved_argument_defers() {
         "a List-parameter definition must accept a List of Strings"
     );
     assert_eq!(
-        run_value(r#"id3 x :: a -> a = x; main = id3 "str";"#),
-        Value::String("str".into()),
+        run_text(r#"id3 x :: a -> a = x; main = id3 "str";"#),
+        "str",
         "a forall-constrained `a -> a` definition must stay polymorphic"
     );
     // Polymorphism survives instantiation at DIFFERENT types in ONE program:
@@ -157,8 +172,8 @@ fn an_unresolved_argument_defers() {
     // (`if id2 true …` cannot express this — a pre-existing limitation of
     // `if`-condition typing, unrelated to argument checking.)
     assert_eq!(
-        run_value(r#"id2 x = x; main = concat_string (id2 "a") (show ((id2 1.0) :: Double));"#),
-        Value::String("a1.0".into()),
+        run_text(r#"id2 x = x; main = concat_string (id2 "a") (show ((id2 1.0) :: Double));"#),
+        "a1.0",
         "the same definition must instantiate at String and Double in one program"
     );
 }
@@ -207,11 +222,11 @@ fn higher_order_argument_is_checked() {
     );
     // And the function-typed parameter's own RESULT is part of the contract.
     assert_eq!(
-        run_value(
+        run_text(
             r#"f :: (Double -> String) -> String; f = \g -> g 2.0;
                main = f (\x -> concat_string (show (x :: Double)) "!");"#
         ),
-        Value::String("2.0!".into()),
+        "2.0!",
         "a matching String-returning closure must run"
     );
 }
