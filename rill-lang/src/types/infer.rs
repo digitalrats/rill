@@ -4804,6 +4804,25 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     if let Some(m) = env.modules.get_mut(&ctx.module) {
         m.value_tys = ctx.value_tys.clone();
     }
+    // The recorded dictionary evidence leaves inference SUBSTITUTED.
+    //
+    // A selection is recorded where the call is typed, which is often BEFORE the
+    // variable it names is solved: measured, `(1 % 2) == (2 % 4)` records
+    // `Eq (47,48) = Ratio Var(64)` while the same pass later solves
+    // `Var(64) := Integer`. Lowering has no substitution of its own; it reads the
+    // record and takes it literally, so the un-substituted `Ratio Var(64)` made
+    // it re-derive the instance from a type it could not resolve, and the run
+    // faulted on an unbound operand (`Eq Double` selected over `Ratio` values).
+    //
+    // Applying the final substitution HERE is the one place that fixes every
+    // record at once, instead of teaching each reader to resolve what it finds.
+    // A record that still mentions a variable after this genuinely has no
+    // solution — that is a different defect, and leaving it visible is right.
+    let dict_selections: HashMap<(Span, String), ValueTy> = ctx
+        .dict_selections
+        .iter()
+        .map(|(k, t)| (k.clone(), ctx.subst.resolve_value(t)))
+        .collect();
     Ok(TypedProgram {
         program: program.clone(),
         module: ctx.module,
@@ -4815,7 +4834,7 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
         shared_cell_result_tys,
         runst_payload_tys: ctx.runst_payload_tys.clone(),
         mode,
-        dict_selections: ctx.dict_selections.clone(),
+        dict_selections,
         literal_tys,
         literal_instances: ctx.literal_instances.clone(),
         // The PROGRAM's own entries are stored on ITS module (below), so every

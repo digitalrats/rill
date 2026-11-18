@@ -52,3 +52,6 @@ docs/src/src/
 
 # Superpowers session records
 .superpowers/
+
+# OpenCode local state (session scratch, gate baselines)
+.opencode/
