@@ -269,20 +269,29 @@ fn instance_body_accepts_value_expression() {
 }
 
 #[test]
-fn user_instance_redefining_a_prelude_class_is_validated() {
-    // A user-declared instance whose `(class, type)` key matches a PRELUDE one
-    // (`Monad IO`) replaces the prelude entry in the instance table. It must
-    // then be validated exactly like any other user instance — otherwise a
-    // program could silently redefine how every `do`-block sequences effects,
-    // with neither the kind/method-signature check nor the self-inlining
-    // recursion guard running. The body below is the case only the validator
-    // rejects (main never calls `return`, so no call-site check fires).
-    // The method is `(>>=)`: `Monad` declares `return`, `>>=` and `>>`, and
-    // Haskell 2010 has NO `bind` name at all (measured on GHC 9.10.3:
-    // `` `bind` `` is `Variable not in scope`, and `Control.Monad` does not
-    // export it). Spelling it `bind` made this test report `unknown identifier`
-    // instead of the recursion it exists to catch — the message depended on
-    // which declaration was visited first.
+fn user_instance_for_a_prelude_class_is_a_duplicate() {
+    // A user-declared instance whose `(class, type)` matches a PRELUDE one
+    // (`Monad IO`) is a DUPLICATE, not an override, and Haskell 2010 §4.3.2
+    // makes it an error because instance selection is global.
+    //
+    // MEASURED on GHC 9.10.3 with `-XHaskell2010` as the only flag
+    // (`instance Monad IO where …` under the implicit Prelude import):
+    //
+    //   Duplicate instance declarations:
+    //     instance Monad IO -- Defined at dupmon.hs:2:10
+    //     instance Monad IO -- Defined in ‘GHC.Internal.Base’
+    //
+    // so the standard's answer is a DUPLICATE diagnostic and never a verdict
+    // about the body. This test used to require `recursive typeclass method`,
+    // which was the message the compiler produced while duplicates went
+    // undetected — it validated the wrong program shape (the body was reached
+    // because the conflicting declaration was silently accepted first).
+    //
+    // The check that produces the standard answer compares the CLASS's owning
+    // module with the visible instance's owner: for `Monad IO` both are the
+    // Prelude's module, so it is the same class; for a user's own
+    // `typeclass Arrow` plus `instance Arrow (Kleisli m)` the owners differ and
+    // the declaration is legal.
     let src = r#"
         instance Monad IO where { return x = return x; (>>=) a k = (>>=) a k; }
         main = 1.0;
@@ -290,13 +299,13 @@ fn user_instance_redefining_a_prelude_class_is_validated() {
     let res = compile_eval::<f32, 256>(src, "main", Mode::Strict);
     assert!(
         res.is_err(),
-        "a user instance overwriting the prelude's must be validated, got success"
+        "a user instance for a Prelude (class, type) is a duplicate, got success"
     );
     match res.expect_err("compile failed") {
         rill_lang::CompileError::Type { msg, .. } => {
             assert!(
-                msg.contains("recursive typeclass method"),
-                "expected recursive-method message, got: {msg}",
+                msg.contains("Duplicate instance declarations"),
+                "GHC: `Duplicate instance declarations: instance Monad IO`; got: {msg}",
             );
         }
         other => panic!("expected a Type error, got {other:?}"),

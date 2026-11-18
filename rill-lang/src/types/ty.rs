@@ -4211,6 +4211,101 @@ impl TypeEnv {
                         // prelude fragments it registers.
                         from_prelude: false,
                     };
+                    // Haskell 2010 §4.3.2: instance declarations are GLOBAL,
+                    // so a second declaration for the same `(class, type)` is a
+                    // DUPLICATE — and `Prelude` is always in scope, so a user
+                    // `instance Monad IO` collides with the prelude's.
+                    //
+                    // MEASURED on GHC 9.10.3 (`-XHaskell2010`):
+                    // `instance Monad IO where …` in a module that imports
+                    // Prelude is
+                    //   `Duplicate instance declarations:
+                    //      instance Monad IO -- Defined at …
+                    //      instance Monad IO -- Defined in 'GHC.Internal.Base'`
+                    // while a self-recursive METHOD body (`instance C Int where
+                    // m x = m x`) is LEGAL — so the duplicate check is about
+                    // NAMES, never about what the bodies do.
+                    //
+                    // The search is the import-chain walk `instance_of` already
+                    // performs for selection (own module, then imports
+                    // transitively), which is the same order `resolve` uses for
+                    // names. It must run BEFORE the insert, because the insert
+                    // would otherwise silently overwrite.
+                    //
+                    // A module may re-register its OWN instance when the same
+                    // declaration is processed twice (the prelude's fragments are
+                    // registered from source and then validated); only a
+                    // DIFFERENT module's declaration is a duplicate.
+                    // Haskell 2010 §4.3.2: instance selection is GLOBAL, so two
+                    // declarations for one `(class, type)` are a duplicate. The
+                    // check runs in the two steps the language needs:
+                    //
+                    //  1. the module's OWN table — a second declaration in the
+                    //     same module;
+                    //  2. the DEPENDENCIES — `Prelude` is always in scope, so a
+                    //     user `instance Monad IO` collides with the prelude's.
+                    //
+                    // MEASURED on GHC 9.10.3 (`-XHaskell2010`):
+                    // `instance Monad IO` under an implicit Prelude import is
+                    //   `Duplicate instance declarations:
+                    //      instance Monad IO -- Defined at …
+                    //      instance Monad IO -- Defined in 'GHC.Internal.Base'`
+                    // while a self-recursive METHOD body (`instance C Int where
+                    // m x = m x`) is LEGAL — so duplicates are about NAMES, and
+                    // never about what a body does.
+                    //
+                    // A DERIVED instance (a `deriving` artefact) is not a
+                    // declaration and must not raise here: it is generated into
+                    // the owning module's table by `insert_derived`, which is
+                    // idempotent for its own key.
+                    let own = self
+                        .symbols
+                        .get(&module)
+                        .and_then(|syms| syms.instances.get(&class.to_string()))
+                        .is_some_and(|by_ty| by_ty.contains_key(&ty));
+                    if own {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "Duplicate instance declarations: instance {class} {ty} \
+                                 is already declared in this module"
+                            ),
+                            span: Span::new(0, 0),
+                        });
+                    }
+                    // Step 2 is scoped to the module's own DECLARATIONS, so a
+                    // dependency's instance is a duplicate only when the
+                    // dependency genuinely declares it — a derived marker in a
+                    // dependency is a compiler artefact, not a declaration.
+                    //
+                    // A dependency's instance is a duplicate only when it is an
+                    // instance of the SAME CLASS — identity is `(module, name)`
+                    // (Haskell 2010 §5.5.2), not the spelling. A user who
+                    // declares his OWN `typeclass Arrow` and then
+                    // `instance Arrow (Kleisli m)` is NOT re-declaring the
+                    // Prelude's `Arrow`; comparing the class's OWNING MODULE is
+                    // what tells the two apart.
+                    //
+                    // MEASURED: `class_owner` is module 5 (the user's `Arrow`)
+                    // while the visible instance belongs to module 2 (the
+                    // Prelude's) — different classes, not a duplicate. For
+                    // `instance Monad IO` both are module 2 — the same class, a
+                    // real duplicate, exactly as GHC reports it.
+                    let class_owner = match self.resolve(&class, NameSpace::Type, module) {
+                        Resolution::Declared(b) => Some(b.module),
+                        _ => None,
+                    };
+                    if let Some(owner) = self.instance_owner_in_deps(&class, &ty, module) {
+                        if class_owner == Some(owner) {
+                            return Err(CompileError::Type {
+                                msg: format!(
+                                    "Duplicate instance declarations: instance {class} {ty} \
+                                     is already declared in `{}`",
+                                    self.module_name(owner)
+                                ),
+                                span: Span::new(0, 0),
+                            });
+                        }
+                    }
                     self.symbols
                         .entry(module)
                         .or_default()
@@ -5133,10 +5228,9 @@ impl TypeEnv {
         // `check_instance_head` must judge.
         let key = name.to_string();
         let already = self
-            .symbols
-            .get(&owner)
-            .and_then(|syms| syms.instances.get(class))
-            .is_some_and(|by_ty| by_ty.contains_key(&key));
+            .instance_sources(class, &key, owner)
+            .iter()
+            .any(|(_, info)| info.ty == key);
         if already {
             return;
         }
@@ -6150,6 +6244,138 @@ impl TypeEnv {
     pub fn instance_of(&self, class: &str, ty_key: &str, from: ModuleId) -> Option<&InstanceInfo> {
         let mut seen: HashSet<ModuleId> = HashSet::new();
         self.collect_instance(class, ty_key, from, &mut seen)
+    }
+
+    /// The module that DECLARES `(class, ty_key)` among `from`'s DEPENDENCIES
+    /// (step 2 of the duplicate rule: the own module is checked separately).
+    ///
+    /// Derived markers are skipped: a `deriving` artefact is generated by the
+    /// compiler into the owning module's table and is not a declaration, so two
+    /// routes to one derived instance are not a duplicate.
+    /// EVERY declaration of `(class, ty_key)` reachable from `from`, one entry
+    /// per OWNING module — the same shape [`Self::resolve`] gives for names.
+    ///
+    /// Instance selection is global (Haskell 2010 §4.3.2), so what matters is
+    /// which declarations are VISIBLE, not which module is "current".
+    pub fn instance_sources(
+        &self,
+        class: &str,
+        ty_key: &str,
+        from: ModuleId,
+    ) -> Vec<(ModuleId, &InstanceInfo)> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        let mut out: Vec<(ModuleId, &InstanceInfo)> = Vec::new();
+        self.collect_instance_sources(class, ty_key, from, &mut seen, &mut out);
+        out
+    }
+
+    fn collect_instance_sources<'a>(
+        &'a self,
+        class: &str,
+        ty_key: &str,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        out: &mut Vec<(ModuleId, &'a InstanceInfo)>,
+    ) {
+        if !seen.insert(m) {
+            return;
+        }
+        if let Some(found) = self
+            .symbols
+            .get(&m)
+            .and_then(|syms| syms.instances.get(&class.to_string()))
+            .and_then(|by_ty| by_ty.get(ty_key))
+        {
+            out.push((m, found));
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            self.collect_instance_sources(class, ty_key, dep, seen, out);
+        }
+    }
+
+    pub fn instance_owner_in_deps(
+        &self,
+        class: &str,
+        ty_key: &str,
+        from: ModuleId,
+    ) -> Option<ModuleId> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        seen.insert(from);
+        for dep in self.imports_of(from).iter().copied() {
+            if let Some(owner) = self.collect_declared_owner(class, ty_key, dep, &mut seen) {
+                return Some(owner);
+            }
+        }
+        None
+    }
+
+    fn collect_declared_owner(
+        &self,
+        class: &str,
+        ty_key: &str,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+    ) -> Option<ModuleId> {
+        if !seen.insert(m) {
+            return None;
+        }
+        if let Some(found) = self
+            .symbols
+            .get(&m)
+            .and_then(|syms| syms.instances.get(class))
+            .and_then(|by_ty| by_ty.get(ty_key))
+        {
+            // A derived marker carries no body and is an artefact, not a
+            // declaration.
+            if !found.methods.is_empty() || !found.primitive {
+                return Some(m);
+            }
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            if let Some(owner) = self.collect_declared_owner(class, ty_key, dep, seen) {
+                return Some(owner);
+            }
+        }
+        None
+    }
+
+    /// The module that OWNS the declaration of `(class, ty_key)` reachable from
+    /// `from`, searched the same way [`Self::instance_of`] searches.
+    ///
+    /// Needed to tell a RE-registration (the same module processing one
+    /// declaration twice) from a DUPLICATE (two modules declaring the same
+    /// `(class, type)`, which Haskell 2010 §4.3.2 forbids because instance
+    /// selection is global and `Prelude` is always in scope).
+    pub fn instance_owner(&self, class: &str, ty_key: &str, from: ModuleId) -> Option<ModuleId> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        self.collect_instance_owner(class, ty_key, from, &mut seen)
+    }
+
+    fn collect_instance_owner(
+        &self,
+        class: &str,
+        ty_key: &str,
+        m: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+    ) -> Option<ModuleId> {
+        if !seen.insert(m) {
+            return None;
+        }
+        if self
+            .symbols
+            .get(&m)
+            .and_then(|syms| syms.instances.get(class))
+            .and_then(|by_ty| by_ty.get(ty_key))
+            .is_some()
+        {
+            return Some(m);
+        }
+        for dep in self.imports_of(m).iter().copied() {
+            if let Some(owner) = self.collect_instance_owner(class, ty_key, dep, seen) {
+                return Some(owner);
+            }
+        }
+        None
     }
 
     fn collect_instance<'a>(

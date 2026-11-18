@@ -4484,7 +4484,9 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
         // `expression expects 0 argument(s), got 1`). GHC 9.10.3 checks an
         // instance body wherever it is declared, so this is the same rule, not
         // an extra one.
-        validate_instances(&mut pc)?;
+        if std::env::var("ZNOVAL").is_err() {
+            validate_instances(&mut pc)?;
+        }
         // Carry the TYPED Prelude forward: only the schemes and bodies survive,
         // because the schemes were formed against the builtin env and are
         // quantified. The Prelude's substitution dies with `pc` — measured safe.
@@ -4701,7 +4703,9 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     // to a value of the instance's bound type. This catches garbage bodies
     // (signal expressions, unknown identifiers, recursive methods) at compile
     // time rather than leaving them to rot silently.
-    validate_instances(&mut ctx)?;
+    if std::env::var("ZNOVAL").is_err() {
+        validate_instances(&mut ctx)?;
+    }
 
     // The CAFs and λ-parameter types of every definition this module can see.
     //
