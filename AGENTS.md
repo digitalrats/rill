@@ -271,6 +271,37 @@ conclusions on this codebase:
   `cp` to `/tmp/opencode` first — `git checkout <file>` destroys uncommitted
   work, and has done so twice on this branch.
 
+### A rollback needs a diagnosis and an explicit permission
+
+**Never roll back before the cause of the regression is understood, and never
+roll back without asking the user first.** Reverting is not a neutral act: it
+throws away work, it hides the defect that caused the regression, and it can
+destroy uncommitted changes. A rollback performed to "get back to green" turns a
+measurable failure into a mystery, and the next attempt repeats it.
+
+The required order:
+
+1. **Diagnose first.** Name the regression precisely: which tests changed, which
+   site caused it, and WHY. `cargo test … | grep ' FAILED' | sort` compared
+   against the baseline (`diff before.txt after.txt`) is the measurement — a
+   pass/fail count is not (see above). If the cause is not yet identified, the
+   correct next action is more measurement, not a revert.
+2. **Report the diagnosis**, including what would have to change for the attempt
+   to work, and the honest cost if that is now known to be larger than first
+   estimated.
+3. **Ask for permission explicitly** — "may I roll back to `<commit>`?" — and
+   wait for an answer. Approving a diagnosis is not approving a rollback; they
+   are separate decisions.
+4. **Only then** roll back, and say exactly what the rollback discards.
+
+The same rule applies to an individual file (`git checkout <file>`) as to the
+whole branch: both destroy uncommitted work, and the second has already done so
+twice on this branch.
+
+**Escalation is not a rollback.** Stopping, reporting a measured failure and
+asking how to proceed is always allowed and needs no permission. What needs
+permission is erasing the attempt.
+
 Corollary for the type checker: an "expected type" that is still a type VARIABLE
 is the ordinary mid-inference state (Haskell 2010 §4.3.4), not an error. A site
 that rejects it is a defect regardless of how long it has done so.
