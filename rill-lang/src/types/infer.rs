@@ -3221,6 +3221,19 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // absent head).
     if let Some(container) = container {
         bind_constraint_instance(ctx, class_name, ty_name, container, span)?;
+        // `instance (Ix a, Ix b) => Ix (Tuple2 a b)` discharges its context by
+        // asking the BODY's nested `Ix a` / `Ix b` calls. The head binding is
+        // only useful if `a` and `b` are DISTINCT, so they must be the instance
+        // head's OWN parameters — never the container's components re-used as if
+        // they were the parameters.
+        //
+        // MEASURED (`index ((0,2),(1,3)) (1,2)`): level 1 bound
+        // `a := Tuple2 V7 V8`, `b := Tuple2 V11 V12`, and level 2 arrived with
+        // `container = Tuple2 V8 V12` — the INNER components — so the body's
+        // `Ix a` was discharged against `V8` while the given stack still held
+        // `Ix` for the OUTER `Tuple2`. The nested `index ((lo1,hi1)) i1` then
+        // re-selected THIS instance, and each level cost fresh variables until
+        // the stack overflowed.
     }
     // 2. Recursion guard on BODY re-entry only.
     //
@@ -3310,11 +3323,34 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     );
     for (i, p) in params.iter().enumerate() {
         let ty = match param_bindings {
-            ParamBindings::Arguments => arg_vtys
-                .get(i)
-                .cloned()
-                .or_else(|| param_tys.get(i).cloned())
-                .unwrap_or_else(|| ctx.fresh_vty()),
+            // The caller's INFERRED argument type is more specific than the
+            // signature's (`return ()` gives `Void` where the signature says
+            // `a`), so it is preferred — but it must be UNIFIED with the
+            // signature type, never substituted for it.
+            //
+            // MEASURED (`index ((0,2),(1,3)) (1,2)`, `Ix (Tuple2 a b)`): the
+            // nested call's argument arrived as `Tuple2 V8 V12` — its halves
+            // taken from DIFFERENT axes of the bounds — and, taking the argument
+            // type verbatim, the body's `(hi1, hi2)` pattern was bound against
+            // that mismatched pair. `hi1` then held `V12` instead of `a`, so the
+            // next `index ((lo1,hi1)) i1` was dispatched at `Ix (Tuple2 V8 V12)`
+            // while the given stack held `Ix` for the OUTER pair: no witness
+            // matched, the same instance was re-selected, and the stack
+            // overflowed. Unifying the two makes the argument type agree with
+            // the signature, which is what GHC's application rule does.
+            ParamBindings::Arguments => {
+                let arg = arg_vtys.get(i).cloned();
+                let sig_ty = param_tys.get(i).cloned();
+                match (arg, sig_ty) {
+                    (Some(a), Some(pt)) => {
+                        unify_value(&ctx.env, &a, &pt, &mut ctx.subst, span)?;
+                        a
+                    }
+                    (Some(a), None) => a,
+                    (None, Some(pt)) => pt,
+                    (None, None) => ctx.fresh_vty(),
+                }
+            }
             ParamBindings::Signature => {
                 param_tys.get(i).cloned().unwrap_or_else(|| ctx.fresh_vty())
             }
@@ -7277,6 +7313,27 @@ fn bind_pattern(
                     span: arm_span,
                 });
             }
+            // A builtin payload entry is a PARAMETER POSITION (`Var(1)` is the
+            // first parameter), and `scrutinee_args[k-1]` is what that parameter
+            // IS at this match site — for `case b of ((lo1,lo2),(hi1,hi2))`
+            // against `b :: Tuple2 (Tuple2 a b) (Tuple2 a b)`, the OUTER tuple's
+            // parameters are the two inner `Tuple2 a b`s, so `lo1 :: Tuple2 a b`
+            // and `hi1 :: Tuple2 a b` — the same type, as GHC requires.
+            //
+            // MEASURED on GHC 9.10.3 (`-XHaskell2010`), for
+            // `((Int,Char),(Int,Char))`: `(lo1 :: Int, lo2 :: Char)` and
+            // `(hi1 :: Int, hi2 :: Char)` both typecheck, while
+            // `(lo1 :: Int, hi1 :: Char)` is rejected — so the split is
+            // `lo1,hi1 :: a` and `lo2,hi2 :: b`, i.e. each AXIS keeps one pair.
+            //
+            // MEASURED in rill (`index ((0,2),(1,3)) (1,2)`): the payloads are
+            // read from `scrutinee_args` correctly at every level, but the
+            // instance head binding arrives with the CONTAINER'ы components
+            // (`a := Var(8)`) instead of the head's own parameters, so the
+            // nested `index ((lo1,hi1)) i1` is dispatched at
+            // `Ix (Tuple2 Var8 Var12)` while the given stack holds
+            // `Ix (Tuple2 V7 V8)` — no witness matches, the SAME instance is
+            // re-selected, and the process dies of a stack overflow.
             for (arg, pt) in args.iter().zip(payload.iter()) {
                 // Builtin payloads carry placeholder type params; resolve them
                 // against the scrutinee args (a fresh var when the scrutinee has
@@ -8855,12 +8912,6 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
         // payload, resolved from the module that DECLARED them: `Just` lives in
         // `Compiler`, and looking it up from the reader's chain made its type
         // unbuildable (`Maybe a` "is not a function").
-        if std::env::var("ZP2").is_ok() && name == "Just" {
-            println!(
-                "ZP2 owner_of(name=Just, from={}) -> ({owner}, {owner_module})",
-                ctx.module
-            );
-        }
         let (params, ret) = sum_ctor_scheme_from(ctx, &owner, name, owner_module);
         let what = format!("constructor `{name}`");
         return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
