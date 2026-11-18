@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedProgram;
-use crate::types::ty::{concrete_or_double, DataInfo, Subst, TypeEnv, TypeVarId, ValueTy};
+use crate::types::ty::{concrete_or_double, DataInfo, Subst, TypeEnv, ValueTy};
 use crate::types::unify::unify_value;
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -31,7 +31,7 @@ use num_traits::ToPrimitive;
 fn match_field_expected(
     pattern: &ValueTy,
     concrete: &ValueTy,
-    bindings: &mut Vec<(TypeVarId, ValueTy)>,
+    bindings: &mut Vec<(u32, ValueTy)>,
 ) -> bool {
     match pattern {
         ValueTy::Var(v) => {
@@ -87,7 +87,7 @@ fn match_field_expected(
 /// The highest type-parameter placeholder id appearing in a declared field type:
 /// `Pair`'s `first: Var(1)` → 1, `Kleisli m a b`'s `unKleisli` → 3. Used to size
 /// a record's type-argument vector ([`record_args_from_fields`]).
-fn param_placeholder_max(ty: &ValueTy) -> TypeVarId {
+fn param_placeholder_max(ty: &ValueTy) -> u32 {
     match ty {
         ValueTy::Var(k) | ValueTy::TyConVar(k) => *k,
         ValueTy::TyConApp(f, args) => args.iter().fold(*f, |m, a| m.max(param_placeholder_max(a))),
@@ -149,7 +149,7 @@ fn result_is_class_var(
 /// the argument's own span says (`Tuple2 Integer Integer`). A variable already
 /// solved keeps the first answer that is more concrete, so the result does not
 /// depend on argument order.
-fn collect_var_solutions(pat: &ValueTy, actual: &ValueTy, out: &mut HashMap<TypeVarId, ValueTy>) {
+fn collect_var_solutions(pat: &ValueTy, actual: &ValueTy, out: &mut HashMap<u32, ValueTy>) {
     match (pat, actual) {
         (ValueTy::Var(v), ty) => match out.get(v) {
             Some(prev) if tyvar_weight(prev) <= tyvar_weight(ty) => {}
@@ -181,7 +181,7 @@ fn collect_var_solutions(pat: &ValueTy, actual: &ValueTy, out: &mut HashMap<Type
 }
 
 /// Replace every solved variable in `t`.
-fn apply_var_solution(t: &ValueTy, solved: &HashMap<TypeVarId, ValueTy>) -> ValueTy {
+fn apply_var_solution(t: &ValueTy, solved: &HashMap<u32, ValueTy>) -> ValueTy {
     match t {
         ValueTy::Var(v) => solved.get(v).cloned().unwrap_or_else(|| t.clone()),
         ValueTy::TyConVar(v) => solved.get(v).cloned().unwrap_or_else(|| t.clone()),
@@ -245,7 +245,7 @@ fn record_args_from_fields(
     fields: &[(String, ValueTy, bool)],
     field_tys: &[ValueTy],
 ) -> Vec<ValueTy> {
-    let mut bindings: Vec<(TypeVarId, ValueTy)> = Vec::new();
+    let mut bindings: Vec<(u32, ValueTy)> = Vec::new();
     let mut arity = 0;
     for ((_, fty, _), aty) in fields.iter().zip(field_tys.iter()) {
         arity = arity.max(param_placeholder_max(fty));
@@ -531,16 +531,16 @@ fn builtin_param_tys(env: &TypeEnv, name: &str) -> Vec<ValueTy> {
         return Vec::new();
     };
     let mut vars: HashMap<String, ValueTy> = HashMap::new();
-    let mut next: TypeVarId = 0;
+    let mut next = 0u32;
     let mut fresh = || {
         next += 1;
-        ValueTy::Var(-next)
+        ValueTy::Var(u32::MAX - next)
     };
     sig.arg_types()
         .iter()
         .map(|te| {
             crate::types::infer::sig_ty_to_vty(env, te, &HashMap::new(), &mut vars, &mut fresh)
-                .unwrap_or(ValueTy::Var(TypeVarId::MIN))
+                .unwrap_or(ValueTy::Var(u32::MAX))
         })
         .collect()
 }
@@ -605,7 +605,7 @@ fn pin_ret_head_types(
 /// Replace a type-constructor variable (`hv`) with `repl` throughout `t`: bare
 /// occurrences (`Kleisli m a b` → `Kleisli Maybe a b`) and applied heads
 /// (`m b` → `Maybe b`).
-fn subst_tycon_head(t: &ValueTy, hv: TypeVarId, repl: &ValueTy) -> ValueTy {
+fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
     match t {
         ValueTy::Var(v) | ValueTy::TyConVar(v) if *v == hv => repl.clone(),
         ValueTy::TyConApp(f, args) => {
@@ -707,7 +707,7 @@ struct Lowerer<'a> {
     next_value_reg: usize,
     /// Fresh type-variable counter (for `signature_param_tys_conv` in the
     /// typeclass method-call lowering, which threads expected types).
-    next_tyvar: TypeVarId,
+    next_tyvar: u32,
     /// The dictionary the type checker SELECTED at each method call, keyed by
     /// the call's span AND the class whose method is called (from
     /// `TypedProgram::dict_selections`). Lowering has no
@@ -2411,7 +2411,7 @@ impl<'a> Lowerer<'a> {
                             .and_then(|info| info.field_named(field))
                             .map(|(_, f)| f.ty.clone());
                         let bound = fty.and_then(|ft| {
-                            let mut bindings: Vec<(TypeVarId, ValueTy)> = Vec::new();
+                            let mut bindings: Vec<(u32, ValueTy)> = Vec::new();
                             let pat = crate::types::infer::substitute_field_params(&ft, rargs);
                             if match_field_expected(&pat, exp, &mut bindings) {
                                 Some(
@@ -2637,10 +2637,8 @@ impl<'a> Lowerer<'a> {
                             let wrapper = self.env.newtype_of_ctor(name).unwrap().to_string();
                             let arity = self.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
                             let v = self.next_tyvar;
-                            self.next_tyvar += arity as TypeVarId;
-                            let args = (0..arity)
-                                .map(|k| ValueTy::Var(v + k as TypeVarId))
-                                .collect();
+                            self.next_tyvar += arity as u32;
+                            let args = (0..arity).map(|k| ValueTy::Var(v + k as u32)).collect();
                             Some(ValueTy::Con(self.env.intern(&wrapper), args))
                         }
                         _ => None,
@@ -6747,7 +6745,7 @@ impl<'a> Lowerer<'a> {
         //
         // A scheme is instantiated as a UNIT (Haskell 2010 §4.6): `forall a b. a
         // -> b` becomes `t1 -> t2`, never `t1 -> b`.
-        let mut inst: HashMap<TypeVarId, TypeVarId> = HashMap::new();
+        let mut inst: HashMap<u32, u32> = HashMap::new();
         let param_tys: Vec<ValueTy> = recorded
             .iter()
             .map(|t| self.instantiate_one(t, &mut inst))
@@ -7580,7 +7578,7 @@ impl<'a> Lowerer<'a> {
         // (`bind_sig_type_vars` over the lowered arguments); it runs here
         // because a signature-less definition has no `TypeExpr` pattern to bind
         // against — its shape IS the recovered `ValueTy`.
-        let mut solved: HashMap<TypeVarId, ValueTy> = HashMap::new();
+        let mut solved: HashMap<u32, ValueTy> = HashMap::new();
         for (i, a) in call_args.iter().enumerate() {
             let Some(rec) = self.value_ty_at((a.span().start, a.span().end)) else {
                 continue;
@@ -7752,7 +7750,7 @@ impl<'a> Lowerer<'a> {
     /// concrete `Con` head keeps its identity, so `Tuple2 Var Var` becomes
     /// `Tuple2 Var' Var'` and `Double` stays `Double`.
     fn instantiate_param_tys(&mut self, tys: &[ValueTy]) -> Vec<ValueTy> {
-        let mut map: HashMap<TypeVarId, TypeVarId> = HashMap::new();
+        let mut map: HashMap<u32, u32> = HashMap::new();
         let fresh: Vec<ValueTy> = tys
             .iter()
             .map(|t| self.instantiate_one(t, &mut map))
@@ -7760,7 +7758,7 @@ impl<'a> Lowerer<'a> {
         fresh
     }
 
-    fn instantiate_one(&mut self, t: &ValueTy, map: &mut HashMap<TypeVarId, TypeVarId>) -> ValueTy {
+    fn instantiate_one(&mut self, t: &ValueTy, map: &mut HashMap<u32, u32>) -> ValueTy {
         match t {
             ValueTy::Var(v) => {
                 let next = *map.entry(*v).or_insert_with(|| {
@@ -10346,7 +10344,7 @@ impl<'a> Lowerer<'a> {
         match self.fn_param_tys.get(name).filter(|tys| tys.len() == arity) {
             Some(tys) => tys.clone(),
             None => (0..arity)
-                .map(|k| ValueTy::Var(-1 - k as TypeVarId))
+                .map(|k| ValueTy::Var(u32::MAX - 1 - k as u32))
                 .collect(),
         }
     }
@@ -10363,10 +10361,10 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let mut vars: HashMap<String, ValueTy> = HashMap::new();
-        let mut next: TypeVarId = 0;
+        let mut next = 0u32;
         let mut fresh = || {
             next += 1;
-            ValueTy::Var(-next)
+            ValueTy::Var(u32::MAX - next)
         };
         crate::types::infer::sig_ty_to_vty(self.env, sig, &HashMap::new(), &mut vars, &mut fresh)
             .ok()

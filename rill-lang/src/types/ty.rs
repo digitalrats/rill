@@ -18,7 +18,7 @@ use crate::types::symbol::Symbol;
 use super::unify::unify_value;
 
 /// A unification variable identifier.
-pub type TypeVarId = i32;
+pub type TypeVarId = u32;
 
 /// Upper bound on `resolve_value` chain-following depth. Legitimate nesting —
 /// function types (`Func([Func([...])], ...)`) and the argument lists of
@@ -1127,9 +1127,7 @@ impl InstanceInfo {
                 // live variables freshens them.
                 ValueTy::Con(
                     name,
-                    (0..arity)
-                        .map(|i| ValueTy::Var((i + 1) as TypeVarId))
-                        .collect(),
+                    (0..arity).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
                 )
             }
             other => other,
@@ -1262,7 +1260,7 @@ impl NewtypeInfo {
     /// `Var(k)` placeholder — the shape a selector's type substitutes into.
     pub fn field_type(&self, env: &TypeEnv) -> ValueTy {
         let placeholders: Vec<ValueTy> = (0..self.arity())
-            .map(|i| ValueTy::Var((i + 1) as TypeVarId))
+            .map(|i| ValueTy::Var((i + 1) as u32))
             .collect();
         substitute_tyvars(&self.target, &self.tyvars, &placeholders, env)
     }
@@ -1307,13 +1305,13 @@ impl TypeEnv {
             return Vec::new();
         };
         let probes: Vec<ValueTy> = (0..info.arity())
-            .map(|k| ValueTy::Var(-(k as TypeVarId)))
+            .map(|k| ValueTy::Var(u32::MAX - k as u32))
             .collect();
         let probed = substitute_tyvars(&info.target, &info.tyvars, &probes, self);
         (0..info.arity())
             .map(|i| {
-                probe_slot(&probed, field, -(i as TypeVarId))
-                    .unwrap_or(ValueTy::Var((i + 1) as TypeVarId))
+                probe_slot(&probed, field, u32::MAX - i as u32)
+                    .unwrap_or(ValueTy::Var((i + 1) as u32))
             })
             .collect()
     }
@@ -1487,11 +1485,7 @@ impl TypeEnv {
         // its placeholder position.
         let mut bound: Vec<ValueTy> = Vec::with_capacity(info.tyvars.len());
         for (i, _) in info.tyvars.iter().enumerate() {
-            bound.push(
-                args.get(i)
-                    .cloned()
-                    .unwrap_or(ValueTy::Var((i + 1) as TypeVarId)),
-            );
+            bound.push(args.get(i).cloned().unwrap_or(ValueTy::Var((i + 1) as u32)));
         }
         Some(substitute_tyvars(&info.target, &info.tyvars, &bound, self))
     }
@@ -1500,7 +1494,7 @@ impl TypeEnv {
 /// The sub-type standing where `probe` sits in `probed`, taken from the SAME
 /// position in `concrete`. `None` when the probe does not occur there (a phantom
 /// parameter) or the shapes disagree.
-fn probe_slot(probed: &ValueTy, concrete: &ValueTy, probe: TypeVarId) -> Option<ValueTy> {
+fn probe_slot(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
     match (probed, concrete) {
         (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
         (ValueTy::Con(_, pa), ValueTy::Con(_, ca)) | (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
@@ -1535,7 +1529,7 @@ fn substitute_tyvars(
             Some(k) => bound
                 .get(k)
                 .cloned()
-                .unwrap_or(ValueTy::Var((k + 1) as TypeVarId)),
+                .unwrap_or(ValueTy::Var((k + 1) as u32)),
             None => env
                 .vty_of_name(n)
                 .unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new())),
@@ -1546,7 +1540,7 @@ fn substitute_tyvars(
                 Some(k) => bound
                     .get(k)
                     .cloned()
-                    .unwrap_or(ValueTy::Var((k + 1) as TypeVarId)),
+                    .unwrap_or(ValueTy::Var((k + 1) as u32)),
                 None => ValueTy::Con(env.intern(head), Vec::new()),
             };
             let arg_tys: Vec<ValueTy> = args
@@ -7022,7 +7016,7 @@ impl TypeEnv {
         // The field types are already converted to `ValueTy`s whose parameters
         // are the placeholders `Var(1..=arity)`, so the applied depth of a
         // parameter is readable without the source spelling.
-        fn depth(v: &ValueTy, idx: TypeVarId, out: &mut usize) {
+        fn depth(v: &ValueTy, idx: u32, out: &mut usize) {
             match v {
                 ValueTy::TyConApp(h, args) => {
                     if *h == idx {
@@ -7048,7 +7042,7 @@ impl TypeEnv {
         for c in data.constructors() {
             for f in &c.fields {
                 for (k, slot) in arities.iter_mut().enumerate() {
-                    depth(&f.ty, (k + 1) as TypeVarId, slot);
+                    depth(&f.ty, (k + 1) as u32, slot);
                 }
             }
         }
@@ -8052,9 +8046,7 @@ impl TypeEnv {
                 // says so, exactly as it does for a bare `List` or a bare
                 // `data Box a`. A wrapper with no parameters is monomorphic.
                 let args: Vec<ValueTy> = match self.type_ctor_arity(name) {
-                    Some(k) if k > 0 => {
-                        (0..k).map(|i| ValueTy::Var((i + 1) as TypeVarId)).collect()
-                    }
+                    Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
                     _ => Vec::new(),
                 };
                 Some(ValueTy::Con(self.intern(name), args))
