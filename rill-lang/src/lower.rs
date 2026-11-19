@@ -8768,16 +8768,6 @@ impl<'a> Lowerer<'a> {
                 bang: false,
             })
             .collect();
-        if std::env::var("ZD").is_ok() {
-            println!(
-                "ZDICT class={} m={} arity={} names={:?} body={}",
-                plan.class,
-                method,
-                arity,
-                names,
-                format!("{:?}", body).chars().take(60).collect::<String>()
-            );
-        }
         let bound: HashSet<String> = names.iter().cloned().collect();
         // A name the body mentions is a CAPTURE only if it is not reachable from
         // this module at all. A top-level definition — `double_it`, or the

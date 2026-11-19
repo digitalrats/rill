@@ -4923,66 +4923,6 @@ impl TypeEnv {
         }
     }
 
-    /// The response of a method's signature to the type its INSTANCE was
-    /// selected for: the type the class variable stands for at that site.
-    ///
-    /// This is the inverse of [`Self::class_var_solved_ty`] and exists because
-    /// the two questions differ, though one value used to answer both:
-    ///
-    /// * "which instance is this?" is keyed by the WHOLE applied type
-    ///   (`[Int]` selects `instance Show [a]`), and
-    /// * "what does `a` mean inside this body" is what the SIGNATURE says, and
-    ///   `showList :: [a] -> …` puts `a` UNDER the `[]`, so it means the
-    ///   ELEMENT (`Int`), not the list.
-    ///
-    /// Substituting the whole instance type for the class variable conflated
-    /// the two: `a := [Int]` into `[a]` yields `[[Int]]`, which is the
-    /// self-referential `[a] ~ [[a]]` the unifier rejects. MEASURED on GHC
-    /// 9.10.3 with -XHaskell2010, `[[1],[2]] :: [[Int]]` passed to
-    /// `sl :: [a] -> String` reaches the instance for `a = [Int]` — i.e. the
-    /// element — while `[1,2] :: [Int]` reaches `a = Int`. Same class, two
-    /// levels, all decided by the signature's own structure.
-    ///
-    /// `instance_ty` is the type the instance was selected for (`[Int]`). The
-    /// pattern is the signature argument that mentions the class variable
-    /// (`[a]`); unifying the two solves `a`. A pattern that does not match
-    /// yields `None`, and the caller keeps whatever it had.
-    pub(crate) fn class_var_of_instance(
-        &self,
-        sig: &crate::ast::TypeExpr,
-        class_var: &str,
-        instance_ty: &ValueTy,
-        class_var_var: TypeVarId,
-        fresh: impl FnMut() -> ValueTy,
-    ) -> Option<ValueTy> {
-        let idx = class_var_param_pattern(sig, class_var)?;
-        let sig = match sig {
-            crate::ast::TypeExpr::TConstrained(_, inner)
-            | crate::ast::TypeExpr::TForall(_, inner) => inner.as_ref(),
-            other => other,
-        };
-        let arg = match sig {
-            crate::ast::TypeExpr::TFunc(args, _) => args.get(idx)?,
-            _ => return None,
-        };
-        // A pattern that IS the class variable (`show :: a -> String`) says the
-        // instance type is the class variable outright — no unification needed,
-        // and unifying `Var` against it would succeed while also being the
-        // answer.
-        let pattern =
-            crate::types::infer::class_var_pattern_vty(self, class_var, class_var_var, arg, fresh);
-        let mut subst = Subst::default();
-        unify_value(
-            self,
-            &normalize_ctor_app(&pattern),
-            &normalize_ctor_app(instance_ty),
-            &mut subst,
-            Span::new(0, 0),
-        )
-        .ok()?;
-        Some(subst.resolve_value(&ValueTy::Var(class_var_var)))
-    }
-
     pub(crate) fn class_var_solved_ty(
         &self,
         sig: &crate::ast::TypeExpr,

@@ -708,10 +708,26 @@ struct GivenVar {
     class: String,
     /// The class variable's name, as the definition's signature spells it.
     name: String,
-    /// The variable's id in the signature-converted body parameter types.
-    /// `None` for a CONSTRUCTOR class (`Functor f`, `Monad m`), whose variable
-    /// the signature conversion spells as an application HEAD by name
-    /// (`App("m", [a])`) rather than as a bare variable id.
+    /// The type this given witnesses.
+    ///
+    /// A given is NOT reducible to a type-variable id. Haskell 2010 §4.3.2's
+    /// instance context is a constraint over the head's OWN parameters, and for
+    /// `instance (Ix a, Ix b) => Ix (Tuple2 a b)` that means `Ix a` and `Ix b`
+    /// where `a`/`b` are CONCRETE COMPONENT types once the container is known
+    /// (`Tuple2 V4 V5`), not bare variables. Keeping only an id discarded
+    /// exactly those, and the body then re-selected its own instance with the
+    /// whole container substituted for the class variable — each level adding
+    /// one more level of nesting, which never terminates.
+    ///
+    /// MEASURED on GHC 9.10.3 (`-ddump-simpl`, -XHaskell2010): the body of
+    /// `instance (Ix a, Ix b) => Ix (a, b)` is `\ @a @b $dIx1 $dIx2 …` and its
+    /// recursive calls apply THOSE dictionaries —
+    /// `($dIx1 `cast` …) (lo1, hi1) i1`. The component types travel as the
+    /// dictionaries' own parameters; nothing is re-substituted.
+    ty: ValueTy,
+    /// The variable id, when the given IS a bare variable (a definition's
+    /// signature constraint or a constructor class). `None` for a decomposed
+    /// instance context, whose witness is a concrete component type.
     id: Option<TypeVarId>,
 }
 
@@ -726,6 +742,15 @@ impl GivenVar {
     /// class variable (`f a`), which the signature conversion spells with the
     /// variable's name.
     fn witness_of(&self, env: &TypeEnv, t: &ValueTy) -> bool {
+        // A decomposed instance context witnesses a CONCRETE component type
+        // (`Ix a` with `a := Tuple2 V4 V5`), and there is no id to look for: the
+        // question is whether the call site's type IS that component. Unifying is
+        // the honest test, and it is decisive where an id search cannot be.
+        if self.id.is_none() && !matches!(self.ty, ValueTy::Con(_, _) if self.ty_is_bare_name(env))
+        {
+            let mut probe = Subst::default();
+            return unify_value(env, &self.ty, t, &mut probe, Span::new(0, 0)).is_ok();
+        }
         match self.id {
             // Every class variable is witnessed by its ID occurring in the type,
             // whatever the class's arity. `m a` is `TyConApp(m, [a])` and `a` is
@@ -742,16 +767,29 @@ impl GivenVar {
         }
     }
 
-    /// The abstract type this given stands for, in the spelling the signature
-    /// conversion gives the class variable: a bare variable id for an arity-0
-    /// class, the named application head for a constructor class.
+    /// Whether this given's type is just the bare NAME the signature spells (a
+    /// constructor class `Functor f`), rather than a concrete component type.
+    fn ty_is_bare_name(&self, env: &TypeEnv) -> bool {
+        matches!(&self.ty, ValueTy::Con(n, args) if args.is_empty() && n.is(env, &self.name))
+    }
+
+    /// The type this given stands for, in the spelling the signature conversion
+    /// gives the class variable.
+    ///
+    /// A bare variable given answers `Var(id)`: `ClassVarSubst::Ty` then splices
+    /// its own arguments, so `m a` becomes `TyConApp(m, [a])` and unifies with
+    /// `Maybe Double` by binding `m := Maybe`.
+    ///
+    /// A decomposed instance context answers the COMPONENT type it was built
+    /// from. That is the whole point of keeping `ty`: `rangeSize ((lo1, hi1))`
+    /// inside `instance (Ix a, Ix b) => Ix (Tuple2 a b)` must be typed at the
+    /// component (`Tuple2 V4 V5`), which is also what makes the call a GIVEN one
+    /// instead of a fresh instance selection.
     fn abstract_ty(&self, env: &TypeEnv) -> ValueTy {
         match self.id {
-            // The class variable as a TYPE VARIABLE. `ClassVarSubst::Ty` then
-            // splices its own arguments, so `m a` becomes `TyConApp(m, [a])` and
-            // unifies with `Maybe Double` by binding `m := Maybe`.
             Some(id) => ValueTy::Var(id),
-            None => ValueTy::Con(env.intern(&self.name), Vec::new()),
+            None if self.ty_is_bare_name(env) => ValueTy::Con(env.intern(&self.name), Vec::new()),
+            None => self.ty.clone(),
         }
     }
 }
@@ -900,9 +938,16 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
         if !ctx.env.entails(&g.class, &class_name, ctx.module) {
             continue;
         }
-        // A constructor-class given (`Functor f`) carries no variable id, so it
-        // can never witness an arity-0 class method's variable.
+        // A DECOMPOSED instance context (`instance (Ix a, Ix b) => Ix (Tuple2 a
+        // b)`) witnesses a CONCRETE component type, so it has no variable id —
+        // the component itself is the evidence, matched by unifying it with the
+        // selector. Skipping it here left such a body re-selecting its own
+        // instance, which never terminates.
         let Some(id) = g.id else {
+            let mut probe = Subst::default();
+            if unify_value(&ctx.env, &g.ty, selector_ty, &mut probe, Span::new(0, 0)).is_ok() {
+                return true;
+            }
             continue;
         };
         let mut next = 0u32;
@@ -2466,43 +2511,6 @@ pub(crate) fn method_dispatch_key(
                 }
             }
         }
-        // The class variable solved to ANOTHER VARIABLE: still an answer.
-        //
-        // `class_var_solved_ty` answers "which INSTANCE is this", so it rejects a
-        // variable solution — no instance is keyed by `Var(6)`. But the same
-        // solve also answers "what does the class variable MEAN here", and a
-        // variable is a perfectly good meaning: with `showList :: [a] -> String`
-        // at a selector `[Var(6)]` the class variable is the ELEMENT `Var(6)`.
-        //
-        // Discarding it and falling through to the head fallback below set the
-        // class variable to the WHOLE applied type instead. Substituting `[v]`
-        // into the signature's own `[a]` then produced the self-referential
-        // `[[v]]`, which the unifier rejected as `recursive function type: type
-        // variable 6 cannot unify with Con(#0, [Var(6)])` — the defect that made
-        // `show [1,2]` (and every `showList` the Prelude's `Show [a]` delegates
-        // to) fail while `show ([1,2] :: [Int])` happened to work.
-        //
-        // MEASURED on GHC 9.10.3 with -XHaskell2010: `sl ([1,2] :: [Int])` with
-        // `sl :: [a] -> String` reaches the instance for `a = Int`, and
-        // `sl ([[1],[2]] :: [[Int]])` the one for `a = [Int]` — the element at
-        // every level, decided by the signature's own structure.
-        if let Some(head) = env.type_name_of_vty(selector_ty) {
-            if env.instance_of(class_name, head.as_str(), from).is_some() {
-                let mut n = 0u32;
-                if let Some(element) = env.class_var_of_instance(
-                    sig,
-                    class_var,
-                    selector_ty,
-                    class_var_var,
-                    &mut || {
-                        n += 1;
-                        ValueTy::Var(n)
-                    },
-                ) {
-                    return Some((head, ClassVarSubst::Ty(element)));
-                }
-            }
-        }
     }
     let head = env.type_name_of_vty(selector_ty)?;
     // The LEADING arguments the instance head binds: `instance Arrow (Kleisli
@@ -3026,15 +3034,26 @@ fn set_instance_given(ctx: &mut Ctx, class: &str, ctor: &str) -> Vec<GivenVar> {
         let Some(bound) = ctx.head_arg(&cvar).cloned() else {
             continue;
         };
-        if let ValueTy::Var(v) | ValueTy::TyConVar(v) | ValueTy::TyConApp(v, _) =
-            ctx.subst.resolve_value(&bound)
-        {
-            ctx.given.push(GivenVar {
-                class: cclass,
-                name: cvar,
-                id: Some(v),
-            });
-        }
+        // The bound is the type the instance head binds to this parameter, and
+        // it is a CONCRETE COMPONENT once the container is known —
+        // `instance (Ix a, Ix b) => Ix (Tuple2 a b)` at `Tuple2 (Tuple2 V4 V5)
+        // (Tuple2 V8 V9)` binds `a := Tuple2 V4 V5`. Accepting only a bare
+        // `Var` dropped those, so the body had no given for `Ix a`/`Ix b` and
+        // re-selected its own instance with the whole container substituted for
+        // the class variable: the parameter then demanded one more level of
+        // nesting at every call, which never terminates (measured: the
+        // `rangeSize` equation of the Prelude's tuple instance).
+        let resolved = ctx.subst.resolve_value(&bound);
+        let id = match &resolved {
+            ValueTy::Var(v) | ValueTy::TyConVar(v) | ValueTy::TyConApp(v, _) => Some(*v),
+            _ => None,
+        };
+        ctx.given.push(GivenVar {
+            class: cclass,
+            name: cvar,
+            ty: resolved,
+            id,
+        });
     }
     saved
 }
@@ -5087,18 +5106,21 @@ fn decl_given_constraints(
         // available for both arities. Using `None` here made `abstract_ty()`
         // return `Con("m", [])` — the NAME used as a concrete constructor — and
         // `m Double` could never unify with `Maybe Double`.
-        let id = match vars.get(var).map(|t| ctx.subst.resolve_value(t)) {
-            Some(ValueTy::Var(v)) | Some(ValueTy::TyConVar(v)) => Some(v),
-            Some(ValueTy::TyConApp(v, _)) => Some(v),
+        let resolved = vars.get(var).map(|t| ctx.subst.resolve_value(t));
+        let id = match &resolved {
+            Some(ValueTy::Var(v)) | Some(ValueTy::TyConVar(v)) => Some(*v),
+            Some(ValueTy::TyConApp(v, _)) => Some(*v),
             // Solved to a concrete type: already discharged by that instance, so
             // no dictionary parameter is needed.
             Some(_) => continue,
             // The signature never mentions the variable.
             None => continue,
         };
+        let Some(ty) = resolved else { continue };
         given.push(GivenVar {
             class: class.clone(),
             name: var.clone(),
+            ty,
             id,
         });
     }
@@ -12153,15 +12175,6 @@ fn infer_apply_impl_inner(
                 },
             };
             if params.len() != args.len() {
-                if std::env::var("ZAR").is_ok() {
-                    println!(
-                        "ZAR method={} params={:?} args={} body={}",
-                        name,
-                        params,
-                        args.len(),
-                        format!("{:?}", body).chars().take(80).collect::<String>()
-                    );
-                }
                 return Err(CompileError::Type {
                     msg: format!(
                         "method `{name}` of `{class_name}` expects {} argument(s), got {}",
