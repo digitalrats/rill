@@ -10784,7 +10784,28 @@ impl<'a> Lowerer<'a> {
             // inner level then read an unbound name.
             let rest = Param::lambda_wrap(&params[1..], body.clone());
             let head_bound: HashSet<String> = std::iter::once(params[0].name.clone()).collect();
-            let head_free = self.free_vars(&rest, &head_bound);
+            // The split may REMOVE names (the parameters it moves into the nest
+            // are bound there) but it must never ADD one. `free` is the caller's
+            // judgement about what this fragment may capture at all, and a
+            // caller that has already established "nothing" — a dictionary
+            // slot, whose body has no enclosing scope because Haskell 2010 §4
+            // puts `class` and `instance` in `topdecls` only — must not be
+            // overruled by a recomputation.
+            //
+            // MEASURED: `Ix (Tuple2 a b)`'s `inRange` is a two-parameter method,
+            // so it splits here. `compile_dict_method` had already filtered its
+            // free set to empty (every name the body mentions resolves at seat),
+            // but this recomputation reported the Prelude's own `(&&)`: in
+            // Strict mode a top-level decl is INLINED, so `free_vars` answers it
+            // as free. The slot then carried `num_capture_cells == 1`,
+            // `dict_slot_available` refuses a capturing slot, and the method
+            // fell back to the separate inline path — so a method and a free
+            // function produced different IR for the same shape.
+            let head_free: Vec<String> = self
+                .free_vars(&rest, &head_bound)
+                .into_iter()
+                .filter(|n| free.contains(n))
+                .collect();
             let head_capture_tys = self.capture_tys(&head_free);
             let head_ty = param_tys
                 .first()
