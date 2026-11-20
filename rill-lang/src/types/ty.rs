@@ -2032,6 +2032,26 @@ class (Eq a) => Ord a where {
     max  : a -> a -> a = \ x -> \ y -> if x <= y then y else x;
 }
 
+--  The list renderer `Show [a]` uses, written IN THE LANGUAGE.
+--
+--  Haskell 2010 §6.1.2 gives `showList :: [a] -> ShowS`: `show` of a list is
+--  `showList xs ""`, and `showList` puts the brackets and separators around the
+--  ELEMENTS rendered by the element's own dictionary. That is a fold over
+--  already-rendered text, which the language expresses directly — `fold` walks
+--  the spine and `concat_string` joins — so no kernel is needed.
+--
+--  MEASURED end to end through the real pipeline (both modes agree):
+--  `render (map show [1.0,2.0])` = `[1.0,2.0]`, `render (map show ["ab"])` =
+--  `["ab"]`.
+--
+--  The separator decision is a `case` on the accumulator rather than
+--  `acc == ""`: the empty string is matchable as the `[]` constructor, and
+--  asking `Eq [Char]` here would make the renderer depend on an instance it has
+--  no business requiring.
+show_list_join acc s =
+    case acc of { e -> case e of { [] -> s; _ -> concat_string e (concat_string "," s) } };
+show_list_render xs = concat_string "[" (concat_string (fold show_list_join "" xs) "]");
+
 --  Haskell 2010 §6.3.3 / the Prelude: `class Show a where { showsPrec, show, … }`.
 --  Only `show` is provided here: `showsPrec` and the `ShowS` type it returns
 --  exist for PRECEDENCE-aware rendering of nested data, which enters with
@@ -2065,7 +2085,7 @@ class Show a where {
     --
     --  `map show xs` is the ELEMENT dispatch: each element is rendered by ITS
     --  dictionary (`Show Bool`, `Show Int`, …), which is exactly `showList__` in
-    --  GHC (`showList__ shows xs`). The kernel on the right then only supplies
+    --  GHC (`showList__ shows xs`). `show_list_render` above then only supplies
     --  the brackets and separators over already-rendered text — it never
     --  inspects an element type, so it cannot re-enter this default.
     --
@@ -2074,12 +2094,14 @@ class Show a where {
     --  `show "ab"` = `"ab"`, `show ([1,2]::[Int])` = `[1,2]`,
     --  `show [True,False]` = `[True,False]`.
     --
-    --  A spine recursion DEFINED IN THIS MODULE cannot replace `map show`: its
-    --  `[b]` is a fresh variable with no instance context, so `show y` reaches
-    --  `Show [a]` instead of the element's instance and the compiler reports
-    --  `no instance of 'Show' for type '()'`. MEASURED — that is why the
-    --  element dispatch goes through `map`, where `a` is still bound.
-    showList : [a] -> String = \ xs -> __show_list (map show xs);
+    --  A spine recursion taking the ELEMENT type as a parameter cannot replace
+    --  `map show`: its `[b]` is a fresh variable with no instance context, so
+    --  `show y` reaches `Show [a]` instead of the element's instance and the
+    --  compiler reports `no instance of 'Show' for type '()'`. MEASURED — that
+    --  is why the element dispatch goes through `map`, where `a` is still bound,
+    --  and the renderer works on the resulting `[String]`, where no class
+    --  variable is left.
+    showList : [a] -> String = \ xs -> show_list_render (map show xs);
 }
 
 --  --- Rational numbers (`Data.Ratio`) ---------------------------------------
