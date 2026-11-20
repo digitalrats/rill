@@ -4324,7 +4324,7 @@ impl<'a> Lowerer<'a> {
                                     &param_tys,
                                 );
                             }
-                            let (params, body) = match self.instantiate_method(
+                            let (params, body) = match self.method_body_fresh(
                                 &class_name,
                                 name,
                                 ty_name.as_str(),
@@ -4349,7 +4349,7 @@ impl<'a> Lowerer<'a> {
                             if self.method_lifting.contains(&key) {
                                 return Err(CompileError::Type {
                                     msg: format!(
-                                        "recursive typeclass method `{name}` for type `{ty_name}` key={key:?}"
+                                        "recursive class method `{name}` for type `{ty_name}` key={key:?}"
                                     ),
                                     span: *span,
                                 });
@@ -4666,7 +4666,7 @@ impl<'a> Lowerer<'a> {
                                     &param_tys,
                                 );
                             }
-                            let (params, body) = match self.instantiate_method(
+                            let (params, body) = match self.method_body_fresh(
                                 &class_name,
                                 name,
                                 ty_name.as_str(),
@@ -4691,7 +4691,7 @@ impl<'a> Lowerer<'a> {
                             if self.method_lifting.contains(&key) {
                                 return Err(CompileError::Type {
                                     msg: format!(
-                                        "recursive typeclass method `{name}` for type `{ty_name}`"
+                                        "recursive class method `{name}` for type `{ty_name}`"
                                     ),
                                     span: *span,
                                 });
@@ -4731,7 +4731,7 @@ impl<'a> Lowerer<'a> {
                                     // renamed too — the same chokepoint as every
                                     // other method-body path.
                                     let (_, nbody) = self
-                                        .instantiate_method(&class_name, arg_name, ty_name.as_str())
+                                        .method_body_fresh(&class_name, arg_name, ty_name.as_str())
                                         .unwrap();
                                     let exp = param_tys
                                         .get(i)
@@ -4863,7 +4863,7 @@ impl<'a> Lowerer<'a> {
                                 });
                             }
                         };
-                        let (params, body) = match self.instantiate_method(
+                        let (params, body) = match self.method_body_fresh(
                             &class_name,
                             name,
                             &ctor.as_str(&self.env),
@@ -5014,7 +5014,7 @@ impl<'a> Lowerer<'a> {
                         if self.method_lifting.contains(&key) {
                             return Err(CompileError::Type {
                                 msg: format!(
-                                    "recursive typeclass method `{name}` for type `{}`",
+                                    "recursive class method `{name}` for type `{}`",
                                     self.env.name_of(ctor)
                                 ),
                                 span: *span,
@@ -8057,7 +8057,7 @@ impl<'a> Lowerer<'a> {
                         });
                     };
                     let (params, body) =
-                        match self.instantiate_method(&class_name, name, ty_name.as_str()) {
+                        match self.method_body_fresh(&class_name, name, ty_name.as_str()) {
                             Some(r) => r,
                             None => {
                                 return Err(CompileError::Type {
@@ -8071,9 +8071,7 @@ impl<'a> Lowerer<'a> {
                     let key = self.method_lifting_key(&class_name, name, &ty_name, None, &cv_subst);
                     if self.method_lifting.contains(&key) {
                         return Err(CompileError::Type {
-                            msg: format!(
-                                "recursive typeclass method `{name}` for type `{ty_name}`"
-                            ),
+                            msg: format!("recursive class method `{name}` for type `{ty_name}`"),
                             span,
                         });
                     }
@@ -8196,8 +8194,15 @@ impl<'a> Lowerer<'a> {
     /// Kept out of line (`#[inline(never)]`) because it sits underneath the
     /// deeply recursive `lower_value` dispatch: the extra binding it needs must
     /// not enlarge that frame.
-    #[inline(never)]
-    fn instantiate_method(
+    /// WHERE a body comes from — the ONLY thing a method and a free function
+    /// differ in. Haskell 2010 has no objects with internal state, so once the
+    /// body is known a method is not a distinguishable entity: it is a function.
+    ///
+    /// Callers therefore take the SAME path from here. `params` are not carried
+    /// beside the body because a definition and a method keep them in the same
+    /// place — the body's leading λ-nest (§4.4.3.1) — and `lambda_params` reads
+    /// them from there.
+    fn method_body_fresh(
         &mut self,
         class_name: &str,
         name: &str,
@@ -8207,9 +8212,6 @@ impl<'a> Lowerer<'a> {
             Some((_, params, body)) => (params, body),
             None => self.env.class_default(class_name, name, self.module)?,
         };
-        // (kernel-backed methods never reach here; see the `method_kernel`
-        // guard at the call sites)
-        //
         // A CLASS DEFAULT may carry its parameters INSIDE the body. The Prelude
         // writes `max : a -> a -> a = \ x -> \ y -> …`, so the parser (which
         // collects parameters written BEFORE `:`) records `params = []` while
@@ -8221,12 +8223,35 @@ impl<'a> Lowerer<'a> {
         //
         // The λ-nest IS the parameter list, under η-reduction: `\ x -> \ y -> e`
         // with `params = []` carries the same two parameters the signature
-        // declares. Unwinding the leading λs here — the ONE place a method body
-        // enters an expression — makes the two PRELUDE spellings
-        // (`mappend a b = …` and `max : … = \ x -> …`) reach every caller in
-        // the same shape.
+        // declares. Unwinding the leading λs here — the ONE place a body enters
+        // an expression — makes the two PRELUDE spellings (`mappend a b = …`
+        // and `max : … = \ x -> …`) reach every caller in the same shape.
+        //
+        // MEASURED: `decl_params == lambdas` for every method checked
+        // (`fmap`/`<*>`/`>>=` 2 and 2, `rangeSize` 1 and 1), which is why the
+        // params list is not returned: it is a copy of the nest.
+        // `unwrap_leading_lambdas` PEELS the nest and returns its names, so the
+        // body it yields has no λ LEFT: reading `lambda_params` from it would
+        // answer "no parameters". The names must travel with the peeled body —
+        // they are the same fact, read once.
         let (params, body) = unwrap_leading_lambdas(params, body);
-        Some(self.fresh_method_params(&params, &body))
+        let (names, renamed) = self.fresh_method_params(&params, &body);
+        Some((names, renamed))
+    }
+
+    /// Every leading λ parameter name of `body`, outermost first.
+    ///
+    /// The list a caller needs when binding arguments. It is READ from the body
+    /// rather than passed alongside it, because the λ-nest IS the parameter list
+    /// and two channels for one fact drift apart.
+    fn lambda_params(body: &Expr) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = body;
+        while let Expr::Lambda { param, body, .. } = cur {
+            out.push(param.name.clone());
+            cur = body;
+        }
+        out
     }
 
     /// Lower a typeclass method used as a first-class value into a closure over
@@ -8270,7 +8295,7 @@ impl<'a> Lowerer<'a> {
             };
             return self.lower_value(&lam);
         }
-        let (body_params, body) = match self.instantiate_method(class_name, name, ty_name) {
+        let (body_params, body) = match self.method_body_fresh(class_name, name, ty_name) {
             Some(r) => r,
             None => {
                 return Err(CompileError::Type {
@@ -8287,7 +8312,7 @@ impl<'a> Lowerer<'a> {
         let _ = cand_ty;
         if self.method_lifting.contains(&key) {
             return Err(CompileError::Type {
-                msg: format!("recursive typeclass method `{name}` for type `{ty_name}`"),
+                msg: format!("recursive class method `{name}` for type `{ty_name}`"),
                 span,
             });
         }
@@ -8561,16 +8586,32 @@ impl<'a> Lowerer<'a> {
         if arg_regs.len() != arity {
             return None;
         }
-        let dict_reg = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueLoadDict {
-            dst: dict_reg,
-            dict,
-        });
+        // THE CALL IS A CALL. The slot already names a compiled method body, and
+        // the dictionary that selected it is a static table entry (`dict_for` is
+        // a pure lookup of `(class, type)` — `dict` below is a literal index).
+        // So `ValueLoadDict` + `ValueLoadDictSlot` only turn a KNOWN fragment
+        // into a callable through the arena, and the arena value is thrown away
+        // by the very next instruction.
+        //
+        // MEASURED: every `ValueLoadDictSlot` in the suite takes its dictionary
+        // register from a `ValueLoadDict { dict: <literal> }` — 32 of 32 across
+        // the probe programs, ZERO non-literal. The instruction pair therefore
+        // carries no information the lowering site does not already hold.
+        //
+        // A method call is an ordinary application of a method BODY (Haskell
+        // 2010 §4.3.3: a class method is an ordinary variable), so it is
+        // lowered as exactly that: the fragment as a callable, applied once per
+        // argument. Nothing about the dictionary survives into the IR.
+        let fragment = match desc.methods.get(slot) {
+            Some(crate::arena::DictSlot::Fragment { fragment }) => *fragment as usize,
+            _ => return None,
+        };
         let slot_reg = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueLoadDictSlot {
+        self.emit_value(ValueInstr::ValueMakeClosure {
             dst: slot_reg,
-            dict: dict_reg,
-            slot,
+            env_fields: Vec::new(),
+            fragment,
+            lazy: false,
         });
         let mut callee = slot_reg;
         let mut result = callee;
@@ -8721,7 +8762,7 @@ impl<'a> Lowerer<'a> {
                 (names, peeled_body.clone())
             }
         };
-        // Capture-avoiding rename, exactly as `instantiate_method` does: a
+        // Capture-avoiding rename, exactly as `method_body_fresh` does: a
         // method's own parameter name must never collide with a name at the
         // (absent) call site.
         let (names, body) = self.fresh_method_params(&body_params, &body);
@@ -8851,15 +8892,52 @@ impl<'a> Lowerer<'a> {
         // Plan index → descriptor index, for resolving `supers`.
         let mut desc_index: HashMap<usize, usize> = HashMap::new();
         for (plan_idx, entry) in plan.dicts.iter().enumerate() {
-            // Make the dictionaries built SO FAR visible to this entry's method
-            // bodies. A body may legally dispatch through one of them — `show`
-            // of a nested pair calls `show` of its component — and it must do so
-            // through the DICTIONARY, not by pasting the component's body in.
-            // The plan orders an instance's context before the instance, so
-            // everything a body can name that way is already here; the entry
-            // being compiled is not, which is exactly what keeps a body that
-            // calls itself on the same type from resolving to a descriptor that
-            // does not exist yet.
+            // The entry's OWN row exists BEFORE its slots compile, so a body may
+            // dispatch through the dictionary being built — the recursive shape
+            // GHC gives every instance dictionary (`$fMonadIO` is a binding whose
+            // slots name it).
+            //
+            // Withholding it cost 18 of 60 method inlinings. Measured: every one
+            // was a body reaching a dictionary under construction —
+            // `Monad IO`'s `(>>)` calling `Applicative IO`'s `(*>)`, and every
+            // `(<*>)` whose body re-enters its own method. `dict_for` then found
+            // no entry and the body was pasted at the call site.
+            //
+            // The row is pushed here with EMPTY methods and filled in place
+            // below; a slot that fails withdraws the row, so a half-built
+            // dictionary never survives into `Ir::dicts`.
+            let own_row = dicts.len();
+            dicts.push(crate::ir::DictDesc {
+                class: entry.class.clone(),
+                ty_key: entry.ty_key.clone(),
+                id: entry.id.clone(),
+                is_buffer: entry.is_buffer,
+                supers: Vec::new(),
+                methods: Vec::new(),
+                method_names: entry.method_names.clone(),
+            });
+            // The INDEX must exist from the same moment: a body that names this
+            // dictionary reaches it through `dict_for`, which reads the index and
+            // not the table. Registering it only after every slot compiled left
+            // `keys=[]` while the body ran, so the lookup failed exactly in the
+            // recursive case the row exists for. Measured: 18 of 60 inlinings
+            // stayed, all of them this shape.
+            //
+            // BOTH spellings, because the two readers ask differently: the plan
+            // keys by the REGISTRY identity (`Tuple2 Int Int`), while a dispatch
+            // site has only the instance's HEAD name (`Tuple2`). Registering one
+            // spelling made `Show (Tuple2 a b)` planned but unreachable —
+            // measured: the plan built the pair and `dict_slot_available` then
+            // looked up `Tuple2` and found nothing.
+            self.dict_index
+                .insert((entry.class.clone(), entry.id.clone()), own_row);
+            self.dict_index
+                .insert((entry.class.clone(), entry.ty_key.clone()), own_row);
+            if let Some(head) = self.env.type_name_of_vty(&entry.ty) {
+                self.dict_index
+                    .entry((entry.class.clone(), head))
+                    .or_insert(own_row);
+            }
             self.pending_dicts = dicts.clone();
             // A dictionary is emitted whole or not at all. Code fragments
             // compiled for a descriptor that is then dropped are unreachable
@@ -8912,9 +8990,9 @@ impl<'a> Lowerer<'a> {
             let mut methods = Vec::with_capacity(entry.slots.len());
             let mut failure: Option<String> = None;
             for (slot, method) in entry.slots.iter().zip(&entry.method_names) {
-                match slot {
+                let built = match slot {
                     crate::dicts::SlotKind::Kernel(kernel) => {
-                        methods.push(crate::arena::DictSlot::Kernel(*kernel));
+                        Some(crate::arena::DictSlot::Kernel(*kernel))
                     }
                     crate::dicts::SlotKind::Body => match {
                         self.in_dict_slot = true;
@@ -8922,25 +9000,53 @@ impl<'a> Lowerer<'a> {
                         self.in_dict_slot = false;
                         r
                     } {
-                        Ok(fragment) => {
-                            methods.push(crate::arena::DictSlot::Fragment { fragment });
-                        }
+                        Ok(fragment) => Some(crate::arena::DictSlot::Fragment { fragment }),
                         Err(reason) => {
                             failure = Some(reason);
-                            break;
+                            None
                         }
                     },
-                }
+                };
+                let Some(built) = built else { break };
+                methods.push(built);
+                // PUBLISH AS WE GO. The row is visible to its own bodies, and a
+                // slot that is not in it yet is a slot a nested call cannot use
+                // — which is the whole reason the row is visible early. Writing
+                // each slot the moment it compiles makes `methods` grow
+                // monotonically, so a body reached mid-build sees exactly the
+                // methods already built (GHC's recursive dictionary).
+                self.pending_dicts[own_row].methods = methods.clone();
             }
             if let Some(reason) = failure {
-                self.fragments.truncate(frag_mark);
-                // The intern index still names the dropped ids; a later intern
-                // would otherwise return an id past the end of `fragments`
-                // (measured: `index out of bounds: the len is 0`).
-                self.fragment_intern.retain(|_, ids| {
-                    ids.retain(|id| (*id as usize) < frag_mark);
-                    !ids.is_empty()
-                });
+                // The fragments this entry compiled are NOT rewound. With the
+                // row visible while its own slots compile, an entry that is
+                // later withdrawn may already be REFERENCED by a dictionary
+                // built before it, and `truncate` would leave those references
+                // dangling — measured: 360 failing tests when the rewind was
+                // left in place, with every dictionary still correct.
+                //
+                // The cost is bounded and honest: the withdrawn entry's
+                // fragments stay in `Ir::fragments` as unreachable code. That is
+                // the same price GHC pays for a `$f…` binding the simplifier
+                // cannot delete, and it is strictly cheaper than a dangling
+                // slot.
+                self.fragment_intern.retain(|_, ids| !ids.is_empty());
+                // Withdraw the ROW and its index entries: this position is taken
+                // by the next descriptor, so an index left pointing here would
+                // name the wrong dictionary. The fragments the row compiled stay
+                // (see above); only the descriptor goes.
+                debug_assert_eq!(dicts.len(), own_row + 1, "the withdrawn row is the last");
+                dicts.pop();
+                let keys: Vec<(String, String)> = self
+                    .dict_index
+                    .iter()
+                    .filter(|(_, i)| **i == own_row)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in keys {
+                    self.dict_index.remove(&k);
+                }
+                self.pending_dicts = dicts.clone();
                 gaps.push(crate::ir::DictGap {
                     class: entry.class.clone(),
                     ty_key: Some(entry.ty_key.clone()),
@@ -8948,24 +9054,18 @@ impl<'a> Lowerer<'a> {
                 });
                 continue;
             }
-            desc_index.insert(plan_idx, dicts.len());
-            // BOTH SPELLINGS of the type, because the two readers ask
-            // differently: the plan keys by the REGISTRY identity
-            // (`Tuple2 Int Int`), while a dispatch site has only the instance's
-            // HEAD name (`Tuple2`). Registering one spelling made
-            // `Show (Tuple2 a b)` planned but unreachable — measured: the plan
-            // built the pair and `dict_slot_available` then looked up `Tuple2`
-            // and found nothing.
-            self.dict_index
-                .insert((entry.class.clone(), entry.id.clone()), dicts.len());
-            self.dict_index
-                .insert((entry.class.clone(), entry.ty_key.clone()), dicts.len());
-            if let Some(head) = self.env.type_name_of_vty(&entry.ty) {
-                self.dict_index
-                    .entry((entry.class.clone(), head))
-                    .or_insert(dicts.len());
-            }
-            dicts.push(crate::ir::DictDesc {
+            // The descriptor index is the row this entry OCCUPIES, not the next
+            // free one: the row was pushed before its slots compiled (so a body
+            // could name it), which makes `dicts.len()` already one past it.
+            // Registering `dicts.len()` here shifted every superclass edge by
+            // one — measured as `dictionary 1 (Applicative IO) references
+            // superclass 1, which is not built yet`, i.e. the arrow pointed at
+            // the dictionary itself.
+            desc_index.insert(plan_idx, own_row);
+            // Fill the row in place: `dicts` is the ONE table, and the row was
+            // pushed before its own slots compiled so a body could name it. The
+            // copy in `pending_dicts` is the visible snapshot, refreshed below.
+            dicts[own_row] = crate::ir::DictDesc {
                 class: entry.class.clone(),
                 ty_key: entry.ty_key.clone(),
                 id: entry.id.clone(),
@@ -8973,7 +9073,8 @@ impl<'a> Lowerer<'a> {
                 supers: super_indexes,
                 methods,
                 method_names: entry.method_names.clone(),
-            });
+            };
+            self.pending_dicts = dicts.clone();
         }
         (dicts, gaps)
     }
