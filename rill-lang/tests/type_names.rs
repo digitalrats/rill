@@ -450,7 +450,7 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     // be of the form (T t1 ... tn) where T is not a synonym`
     // (`TypeSynonymInstances`). The legal spelling names the constructor.
     let e = compile_err(
-        "typeclass Slf f where { slf: f Int -> Int; };\ntype B = [];\n\
+        "class Slf f where { slf: f Int -> Int; };\ntype B = [];\n\
          instance Slf B where { slf xs = length xs; };\nmain = slf [1, 2]",
     );
     assert!(
@@ -460,7 +460,7 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     // The synonym stays TRANSPARENT everywhere it is legal, including a
     // class-variable-bearing signature.
     let out = compile(
-        "typeclass Slf f where { slf: f Int -> Int; };\ntype B = [];\n\
+        "class Slf f where { slf: f Int -> Int; };\ntype B = [];\n\
          fs :: B Int -> Int;\nfs xs = length xs;\nmain = fs [1, 2]",
     )
     .expect("a synonym is transparent in a signature");
@@ -469,7 +469,7 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     // A synonym of a MONOTYPE is no more legal as a head than `B` was: §4.3.2
     // says `T` must not be a type synonym, with no exception for a nullary one.
     let e = compile_err(
-        "typeclass Slf a where { slf: a -> Int; };\ndata P = MkP;\ntype PAl = P;\n\
+        "class Slf a where { slf: a -> Int; };\ndata P = MkP;\ntype PAl = P;\n\
          instance Slf PAl where { slf p = 1; };\nmain = slf MkP",
     );
     assert!(
@@ -497,7 +497,7 @@ fn a_synonym_is_transparent_in_an_instance_head() {
     // the constructor: `instance Slf [Int]` is `instance Slf [a]` specialised at
     // the call site, which the next case pins.
     let e = compile_err(
-        "typeclass Slf a where { slf: a -> Int; };\ntype LI = [Int];\n\
+        "class Slf a where { slf: a -> Int; };\ntype LI = [Int];\n\
          instance Slf LI where { slf xs = length xs; };\n\
          main = slf ([1, 2] :: [Int])",
     );

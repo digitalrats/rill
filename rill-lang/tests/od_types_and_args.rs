@@ -51,13 +51,13 @@ fn tuple_constructor_syntax_is_available() {
     // argument, so the head still has kind `* -> *` — exactly `F`'s kind.
     // Measured on GHC 9.10.3 with -XHaskell2010: `instance F ((,) a)` compiles
     // while `instance F ((,) a b)` is a KIND error (`()`-saturated is `*`).
-    let e = err("typeclass F f where { fm: f Int; }\ninstance F ((,) a) where { };");
+    let e = err("class F f where { fm: f Int; }\ninstance F ((,) a) where { };");
     assert!(
         e.is_empty(),
         "`instance F ((,) a)` must be legal: the head has kind `* -> *`; got: {e:?}"
     );
     // The CONCRETE-argument form is not.
-    let e = err("typeclass F f where { fm: f Int; }\ninstance F ((,) Int) where { };");
+    let e = err("class F f where { fm: f Int; }\ninstance F ((,) Int) where { };");
     assert!(
         e.contains("not a type variable"),
         "`instance F ((,) Int)` is illegal under §4.3.2; got: {e:?}"

@@ -89,10 +89,10 @@ fn mixed_value_signal_tuple_is_error() {
 #[test]
 fn tuple_type_desugars_to_pair() {
     // `(Double, Double)` in type position is sugar for `Tuple2 Double Double`.
-    // Compilation alone proves the typeclass signature parses and resolves —
+    // Compilation alone proves the class signature parses and resolves —
     // `main` is a trivial 1.0.
     let src = r#"
-        typeclass T a where { m: a (Double, Double) -> Double; }
+        class T a where { m: a (Double, Double) -> Double; }
         main = 1.0;
     "#;
     let _prog = run(src);
@@ -106,7 +106,7 @@ fn constraint_instance_container_arg_discharges() {
     // discharges (strictly, by instance lookup), and the class pattern matches
     // the container args AFTER the bound head (`[Double, Double]`).
     let src = r"
-        typeclass Unwrap a where { unwrap: a b c -> c; }
+        class Unwrap a where { unwrap: a b c -> c; }
         -- `Kleisli` is a PRELUDE type, so a program that re-declares it is
         -- `Ambiguous occurrence` at every use (GHC 9.10.3). This test needs its
         -- OWN constructor class, so it uses a private name.
@@ -190,7 +190,7 @@ fn parses_constraint_instance_head() {
     // constraint syntax PARSES and the instance REGISTERS without a parse
     // error.
     let src = r#"
-        typeclass Arrow a where { arr: (b -> c) -> a b c; }
+        class Arrow a where { arr: (b -> c) -> a b c; }
         instance (Monad m) => Arrow (Kleisli m) where { arr f = f; }
         main = 1.0;
     "#;
@@ -219,7 +219,7 @@ fn constraint_instance_resolves() {
     // `lifted` is a top-level def so reduce β-reduces the `apply` call
     // (a def-call inside a match scrutinee is not β-reduced).
     let src = r"
-        typeclass Arrow a where { arr: (b -> c) -> a b c; }
+        class Arrow a where { arr: (b -> c) -> a b c; }
         -- `Kleisli` is a PRELUDE type, so a program that re-declares it is
         -- `Ambiguous occurrence` at every use (GHC 9.10.3). This test needs its
         -- OWN constructor class, so it uses a private name.
@@ -278,7 +278,7 @@ fn arrow_default_both_composes() {
         };
     ";
     // PRIMARY bar: `both` must COMPILE — before the recursion-guard fix this
-    // fails with "recursive typeclass method `compose` for type `Kleisli`"
+    // fails with "recursive class method `compose` for type `Kleisli`"
     // (the key was held while `second g`'s default body re-entered `compose`).
     //
     // NOTE: the program passes a `Tuple2` input and projects `.first` because

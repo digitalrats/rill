@@ -979,7 +979,7 @@ mod io_program_path {
     }
 }
 
-/// OD-9: capture-avoiding instantiation of typeclass method bodies.
+/// OD-9: capture-avoiding instantiation of class method bodies.
 ///
 /// An instance method body is spliced into the caller's expression, so the
 /// method's OWN parameter names become caller-visible identifiers. The Prelude

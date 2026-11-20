@@ -143,7 +143,7 @@ fn stage_3_fires_only_where_the_variable_is_ambiguous() {
     // A NON-numeric ambiguity gets no default: a user class the default list
     // cannot discharge must be reported, never silently defaulted.
     let e = err(
-        "typeclass K a where { k: a; }\ninstance K Int where { k = 1; }\nmain = do { write (Just (show ((k + 0) :: Int))) stdout; return () };",
+        "class K a where { k: a; }\ninstance K Int where { k = 1; }\nmain = do { write (Just (show ((k + 0) :: Int))) stdout; return () };",
     );
     assert!(
         e.contains("mbiguous") || e.contains("cannot resolve") || e.contains("no instance"),

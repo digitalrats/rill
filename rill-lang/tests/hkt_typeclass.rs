@@ -25,7 +25,7 @@ fn run(src: &str) -> WorldState<f32, 256> {
 #[test]
 fn bump_over_maybe_matches() {
     let src = r"
-        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        class BumpF f where { bump: (a -> b) -> f a -> f b; }
         instance BumpF Maybe where { bump g m = case m of { Nothing -> Nothing; Just x -> Just (g x); }; }
         main = case (bump (\x -> x + 1.0) (Just 1.0)) of { Nothing -> 0.0; Just x -> x; };
     ";
@@ -40,7 +40,7 @@ fn bump_over_maybe_matches() {
 #[test]
 fn bump_over_list_is_compile_time_inlined() {
     let src = r"
-        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        class BumpF f where { bump: (a -> b) -> f a -> f b; }
         instance BumpF [] where { bump g xs = map g xs; }
         main = length (bump (\x -> x * 2.0) [1.0, 2.0, 3.0, 4.0]);
     ";
@@ -60,7 +60,7 @@ fn kind_mismatch_is_compile_error() {
     // the KIND vocabulary rather than a bare arity count (an arity-worded
     // check would satisfy the older assertion without ever naming a kind).
     let src = r#"
-        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        class BumpF f where { bump: (a -> b) -> f a -> f b; }
         instance BumpF Tuple2 where { bump g p = p; }
         main = 1.0;
     "#;
@@ -84,7 +84,7 @@ fn parameterized_user_sum_instance_is_accepted() {
     // now, the arity table records the declaration's parameters, and the
     // instance is accepted and runs.
     let src = r#"
-        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        class BumpF f where { bump: (a -> b) -> f a -> f b; }
         data Opt a = Some a | None;
         instance BumpF Opt where {
             bump g o = case o of { Some x -> Some (g x); None -> None; };
@@ -108,7 +108,7 @@ fn parameterized_user_sum_instance_is_accepted() {
 #[test]
 fn foldable_over_list() {
     let src = r"
-        typeclass Foldable f where { foldr: (a -> b -> b) -> b -> f a -> b; }
+        class Foldable f where { foldr: (a -> b -> b) -> b -> f a -> b; }
         instance Foldable [] where { foldr f z xs = fold f z xs; }
         main = foldr (\a -> \b -> a + b) 0.0 [1.0, 2.0, 3.0];
     ";
@@ -124,7 +124,7 @@ fn foldable_over_list() {
 fn bump_over_user_parameterized_data() {
     let src = r"
         data Box a = Box { value: a };
-        typeclass BumpF f where { bump: (a -> b) -> f a -> f b; }
+        class BumpF f where { bump: (a -> b) -> f a -> f b; }
         instance BumpF Box where { bump g b = Box { value: g b.value }; }
         main = (bump (\x -> x * 10.0) (Box { value: 3.0 })).value;
     ";

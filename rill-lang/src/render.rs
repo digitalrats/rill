@@ -180,7 +180,7 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             methods,
             ..
         } => {
-            write!(buf, "{pad}typeclass ").ok();
+            write!(buf, "{pad}class ").ok();
             // A superclass context renders in the same shape the parser reads
             // back: `(C1 a, C2 a) =>`.
             if !supers.is_empty() {

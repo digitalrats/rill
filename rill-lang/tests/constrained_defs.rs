@@ -35,7 +35,7 @@ use rill_lang::types::ty::TypeEnv;
 const PROBE_IX: &str = r#"
     data Ix2 = Ix2 { lo2: Int, hi2: Int };
     data Ix4 = Ix4 { a4: Ix2, b4: Ix2 };
-    typeclass ProbeIx i where { probeSize: i -> Double; }
+    class ProbeIx i where { probeSize: i -> Double; }
     instance ProbeIx Int where { probeSize b = 1.0; }
     instance ProbeIx Ix2 where { probeSize b = 2.0; }
     instance ProbeIx Ix4 where { probeSize b = 3.0; }
@@ -260,7 +260,7 @@ fn the_position_solves_a_class_variable_the_arguments_leave_open() {
     // `ProbeIx` residual stayed open, and the program was rejected as ambiguous
     // although the annotation determines the instance.
     let ix = r#"
-        typeclass LabIx i where { labSize: Double -> i; }
+        class LabIx i where { labSize: Double -> i; }
         instance LabIx Int where { labSize x = 7; }
     "#;
     // Positive: the annotation determines the instance, so this must compile.

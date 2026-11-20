@@ -22,7 +22,7 @@ fn verdict(decls: &str, entry: &str) -> (bool, bool) {
 }
 
 /// A user class with ONE instance, so `c` at a non-`Int` type must be rejected.
-const ONE_INSTANCE: &str = "typeclass C a where { c: a -> String; }\n\
+const ONE_INSTANCE: &str = "class C a where { c: a -> String; }\n\
                             instance C Int where { c n = \"i\"; }";
 
 /// An empty `Array Integer Integer` — the case where the structurally derived

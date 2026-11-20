@@ -234,7 +234,7 @@ mod operator_sections {
     }
 }
 
-/// A typeclass method is a first-class value, resolved by its class dictionary
+/// A class method is a first-class value, resolved by its class dictionary
 /// (Haskell 2010 §4.3.3: class methods are ordinary variables).
 mod method_values {
     use super::*;

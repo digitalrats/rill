@@ -13,7 +13,7 @@ fn a_field_projection_works_in_an_instance_body_with_an_applied_head() {
     // keeps the guarantee: a field projection inside an instance body resolves.
     let src = "data S a b = S { unS: a };\n\
                newtype SD = SD (S Double Int);\n\
-               typeclass R m where { r: m -> Double; }\n\
+               class R m where { r: m -> Double; }\n\
                instance R SD where { r x = case x of { SD s -> s.unS; }; }\n\
                main = do { write (Just (show (r (SD (S { unS: 7.0 }))))) stdout; return () };";
     let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(

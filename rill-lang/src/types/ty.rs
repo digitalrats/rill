@@ -1961,7 +1961,7 @@ instance Eq () where {
 (||) True  _ = True;
 (||) False y = y;
 
-typeclass Functor f where {
+class Functor f where {
     fmap: (a -> b) -> f a -> f b;
     --  GHC 9.10.3 also declares the "fmap-replace" operator here, with the
     --  default `a (fmap-replace) fb = fmap (const a) fb`. It is NOT declared
@@ -1974,7 +1974,7 @@ typeclass Functor f where {
 --  so `(<*>) f x`, `f <*> x` and a section all denote the same method — the
 --  rule `Num`'s `(+)` already follows. `(*>)` and `(<*)` are `infixl 4` and have
 --  DEFAULTS, so an instance needs only `pure` and `(<*>)`.
-typeclass (Functor f) => Applicative f where {
+class (Functor f) => Applicative f where {
     pure: a -> f a;
     (<*>): f (a -> b) -> f a -> f b;
     liftA2: (a -> b -> c) -> f a -> f b -> f c;
@@ -2001,28 +2001,28 @@ typeclass (Functor f) => Applicative f where {
 --  Report (GHC 9.10.3: `:t bind` is `Variable not in scope: bind`). `(>>)` is
 --  ALSO a method — modern `base` defaults it to `m *> k` — so an instance that
 --  defines only `(>>=)` inherits both it and `return`.
-typeclass (Applicative m) => Monad m where {
+class (Applicative m) => Monad m where {
     return: a -> m a;
     (>>=): m a -> (a -> m b) -> m b;
     (>>): m a -> m b -> m b;
     --  GHC 9.10.3 class default: `m >> k = m >>= \_ -> k`.
     (>>) m k = (>>=) m (\_ -> k);
 }
-typeclass Monoid m where { mempty: m; mappend: m -> m -> m; }
+class Monoid m where { mempty: m; mappend: m -> m -> m; }
 
 --  Equality and ordering. Haskell 2010: `class Eq a` with `==`/`/=`, and
 --  `class Eq a => Ord a` with `compare`/`<`/`<=`/`>`/`>=`/`min`/`max`. The
 --  operator spellings ARE the method names, so an infix `a == b` and a bare
 --  `(==)` resolve to the same binding — that is what makes operators sugar
 --  over methods.
-typeclass Eq a where {
+class Eq a where {
     (==) : a -> a -> Bool;
     (/=) : a -> a -> Bool = \ x -> \ y -> if x == y then False else True;
 }
 --  `compare` returns an ORDER ENCODING: -1 / 0 / 1 (see DOCS-GAPS). The
 --  defaults are written against it, so an instance need only provide
 --  `compare`.
-typeclass (Eq a) => Ord a where {
+class (Eq a) => Ord a where {
     compare : a -> a -> Int;
     (<)  : a -> a -> Bool = \ x -> \ y -> compare x y < 0;
     (<=) : a -> a -> Bool = \ x -> \ y -> compare x y <= 0;
@@ -2048,7 +2048,7 @@ typeclass (Eq a) => Ord a where {
 --  (`types::infer`), so `show 1.0` resolves the literal by the Report's
 --  `default (Integer, Double)` exactly as GHC does — measured, both answer
 --  `"1.0"` with no annotation.
-typeclass Show a where {
+class Show a where {
     show : a -> String;
     --  Haskell 2010 §6.1.2 declares `showList :: [a] -> ShowS` on `Show` itself,
     --  and `Show [a]`'s `show` is `showList xs ""`. rill spells the missing
@@ -2104,7 +2104,7 @@ type Rational = Ratio Integer;
 --  INTERSECTION of the two sources, because that is the only choice with no
 --  "compiles in rill, rejected by GHC" direction: `Num` declares no
 --  superclasses. Ordering lives on `Real`, one level UP, exactly as §9 has it.
-typeclass Num a where {
+class Num a where {
     (+) : a -> a -> a;
     (-) : a -> a -> a;
     (*) : a -> a -> a;
@@ -2120,7 +2120,7 @@ typeclass Num a where {
 --  This is the ONLY place `Ord` enters the numeric tower. `toRational` gives
 --  the exact rational value of its argument, which is what `realToFrac` and
 --  `Ratio`'s arithmetic are built on.
-typeclass (Num a, Ord a) => Real a where {
+class (Num a, Ord a) => Real a where {
     toRational : a -> Rational;
 }
 --  `Integral a` (Report §9): `class (Real a, Enum a) => Integral a`. It is the
@@ -2135,7 +2135,7 @@ typeclass (Num a, Ord a) => Real a where {
 --  `(x quot y)*y + (x rem y) == x` / `(x div y)*y + (x mod y) == x` hold by the
 --  kernel implementation, measured against GHC 9.10.3:
 --  `(-7) quot 2 = -3`, `(-7) rem 2 = -1`, `(-7) div 2 = -4`, `(-7) mod 2 = 1`.
-typeclass (Real a, Enum a) => Integral a where {
+class (Real a, Enum a) => Integral a where {
     quot      : a -> a -> a;
     rem       : a -> a -> a;
     div       : a -> a -> a;
@@ -2143,7 +2143,7 @@ typeclass (Real a, Enum a) => Integral a where {
     toInteger : a -> Integer;
 }
 
-typeclass (Num a) => Fractional a where {
+class (Num a) => Fractional a where {
     (/) : a -> a -> a;
     recip : a -> a;
     --  `fromRational (r :: Rational)`, the `Fractional` companion of
@@ -2166,7 +2166,7 @@ typeclass (Num a) => Fractional a where {
 --  (`succ = toEnum . (+1) . fromEnum`, `enumFrom x = map toEnum [fromEnum x ..]`),
 --  so an instance need only provide `toEnum` and `fromEnum` — §9's "minimal
 --  complete definition".
-typeclass Enum a where {
+class Enum a where {
     succ           : a -> a = \ x -> toEnum (fromEnum x + 1);
     pred           : a -> a = \ x -> toEnum (fromEnum x - 1);
     toEnum         : Int -> a;
@@ -2191,7 +2191,7 @@ typeclass Enum a where {
 --  required element count of `listArray`. Instances are declared in the
 --  standard prelude, and every offset they compute is an `Int`,
 --  so the flat array primitives only ever see integers.
-typeclass Ix i where {
+class Ix i where {
     range: Tuple2 i i -> [i];
     index: Tuple2 i i -> i -> Int;
     inRange: Tuple2 i i -> i -> Bool;
@@ -2200,7 +2200,7 @@ typeclass Ix i where {
 
 data Kleisli m a b = Kleisli { unKleisli: a -> m b };
 
-typeclass Arrow a where {
+class Arrow a where {
     arr: (b -> c) -> a b c;
     first: a b c -> a (Tuple2 b d) (Tuple2 c d);
     compose: a b c -> a c d -> a b d;
@@ -2580,7 +2580,7 @@ fromIntegral a :: (Integral a, Num b) => a -> b = fromInteger (toInteger a);
 --  `Num` (and therefore of `Eq`/`Ord`), so it uses the SAME operator vocabulary
 --  with no re-declaration and no possibility of a name collision. An instance's
 --  body emits the whole-buffer kernel. There is no buffer-specific operator.
-typeclass (Num b) => Buffer b where { }
+class (Num b) => Buffer b where { }
 --
 --  `Tape` is a SECOND buffer type, not a channel: a shared-buffer handle
 --  reached by a resource argument, whose samples live outside the value. It

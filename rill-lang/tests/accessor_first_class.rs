@@ -3,7 +3,7 @@
 //! specialize per call site in lowering, exactly like a class-constrained def.
 //!
 //! Today the specialized lowering does not exist: the accessor body reaches
-//! the `Ix` typeclass dispatch with an unsolved index var and dies in lowering
+//! the `Ix` class dispatch with an unsolved index var and dies in lowering
 //! with `no instance of `Ix` for type `Tuple2` and no default for `inRange``.
 //! The first six tests pin the target behavior (Task 2's per-call-site
 //! specialization made them pass); the last two pin Task 3: the definition's

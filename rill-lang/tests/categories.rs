@@ -145,7 +145,7 @@ fn monoid_mempty_left_identity() {
 /// The divergence is recorded rather than fixed: making the call ambiguous
 /// requires the residual store to carry a CONSTRRAINED-DEFINITION call, and
 /// three attempts at that broke seven legal programs
-/// (`runst_forces_a_thunk_argument`, `method_values::…`, `typeclass.rs`'s
+/// (`runst_forces_a_thunk_argument`, `method_values::…`, `class.rs`'s
 /// routed-arity and recursion cases). The proper home for it is Task 10's single
 /// value-site, where an ambiguous variable is reported once, from one place.
 #[test]

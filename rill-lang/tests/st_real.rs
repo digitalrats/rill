@@ -98,7 +98,7 @@ fn nested_region_cannot_use_an_outer_region_cell() {
 
 #[test]
 fn runst_forces_a_thunk_argument() {
-    // A typeclass instance body is re-inlined at LOWERING (`method_lifting`), so
+    // A class instance body is re-inlined at LOWERING (`method_lifting`), so
     // its `let` survives `reduce` and lowers to `Expr::Let` → a `ValueLazy`
     // thunk. The register handed to `runST` therefore holds a THUNK, not the
     // `ST` record. (`runST` must force it to WHNF before projecting `unST`;
@@ -106,7 +106,7 @@ fn runst_forces_a_thunk_argument() {
     // unbound.) A top-level `let` would be inlined by `reduce` and never reach
     // this path, which is why the body lives in an instance method.
     let v = run_value_output(
-        "{-# MODE complete #-}\ntypeclass Hold a where { hold: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST { unST: \\t -> (t, x) } in act); }\nmain = hold (5.0 :: Double);",
+        "{-# MODE complete #-}\nclass Hold a where { hold: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST { unST: \\t -> (t, x) } in act); }\nmain = hold (5.0 :: Double);",
     );
     assert_eq!(v, Value::Double(5.0));
 }

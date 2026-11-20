@@ -51,7 +51,7 @@ fn a_user_class_variable_behaves_the_same_way() {
     // `Monad` case above did not, the defect would be `Monad`-specific — it is
     // not.
     assert_eq!(
-        run("typeclass Wrap w where { wrapv: a -> w a; }\n\
+        run("class Wrap w where { wrapv: a -> w a; }\n\
              data Boxed a = Boxed { unBoxed: a };\n\
              instance Wrap Boxed where { wrapv x = Boxed { unBoxed: x }; }\n\
              f :: Wrap w => Double -> w Double;\n\

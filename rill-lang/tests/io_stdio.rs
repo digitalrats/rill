@@ -101,7 +101,7 @@ main = do {
 #[test]
 fn reference_program_runs() {
     // The spec §7 reference program, adapted to the settled surface: no `++`
-    // (use `concat_string`), no `Show` typeclass (use the scalar renderers),
+    // (use `concat_string`), no `Show` class (use the scalar renderers),
     // and list rendering is out of scope — the `runST` result is rendered.
     //
     // Two adaptations of the spec text:

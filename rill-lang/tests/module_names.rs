@@ -44,7 +44,7 @@ fn every_declaration_kind_reaches_the_one_table() {
     // declared name has exactly one binding, whatever kind it is.
     let env = env_of(
         "data R = R { x: Double };\ndata S = A | B;\ndata O;\nnewtype N = N Double;\n\
-         type Al = Double;\ntypeclass C a where { m: a; };",
+         type Al = Double;\nclass C a where { m: a; };",
     );
     for name in ["R", "S", "O", "N", "Al", "C", "A", "B"] {
         assert_eq!(

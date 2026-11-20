@@ -30,14 +30,14 @@ fn head_of(class: &str, head: &str) -> Result<(), String> {
     // One class declaration line per shape; `{{`/`}}` are literal braces in a
     // format string. The instance body is EMPTY (`where { }`), so nothing but
     // the head itself can fail.
-    // NOTE: rill spells the class declaration `typeclass`, not Haskell 2010's
+    // NOTE: rill spells the class declaration `class`, not Haskell 2010's
     // reserved `class` (§2.4, §4.3.1) — recorded as a separate open defect in
     // the gap list (OD-138). This suite tests the HEAD rule, so it uses
     // the spelling the parser currently accepts rather than failing for an
     // unrelated reason.
     let decls = [
-        "typeclass Size0 a where { size0: a -> Int; }",
-        "typeclass Wrap1 f where { wrap1: f a -> Int; }",
+        "class Size0 a where { size0: a -> Int; }",
+        "class Wrap1 f where { wrap1: f a -> Int; }",
     ]
     .join("\n");
     // A real synonym, so the "T must not be a synonym" rule is tested on an

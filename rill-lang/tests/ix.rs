@@ -1,4 +1,4 @@
-//! Data.Array language surface (Task 9): the `Ix` typeclass with its `Int` and
+//! Data.Array language surface (Task 9): the `Ix` class with its `Int` and
 //! `Tuple2 Int Int` instances, and the constrained immutable/ST array vocabulary
 //! built on the flat storage primitives (Tasks 7-8).
 //!

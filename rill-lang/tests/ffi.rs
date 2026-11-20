@@ -14,7 +14,7 @@ fn catalog(env: &TypeEnv) -> ModuleId {
 #[test]
 fn signal_prelude_registers_fixedbuffer_and_buffer() {
     // `FixedBuffer elem` is a builtin signal-channel ctor (kind `* -> *`), and
-    // `Buffer` a builtin typeclass over buffer types. The prelude's instance
+    // `Buffer` a builtin class over buffer types. The prelude's instance
     // head is MONOMORPHIC in the element (`FixedBuffer Double`), so it registers
     // under the full applied type — the element is part of the instance, and
     // there is no element-free `FixedBuffer` key.
@@ -36,11 +36,11 @@ fn signal_prelude_registers_fixedbuffer_and_buffer() {
 
 #[test]
 fn buffer_typeclass_registers_from_signal_prelude() {
-    // `Buffer` is a builtin typeclass over buffer types, `FixedBuffer a` the
+    // `Buffer` is a builtin class over buffer types, `FixedBuffer a` the
     // signal-channel type. `main` is trivial — this proves the SIGNAL_PRELUDE
     // parses, registers, and the instance kind-checks.
     let src = r#"
-        typeclass UsesBuffer a where { use_buf: FixedBuffer a -> FixedBuffer a; }
+        class UsesBuffer a where { use_buf: FixedBuffer a -> FixedBuffer a; }
         main = 1.0;
     "#;
     // Compile + single run must succeed: the SIGNAL_PRELUDE parses, registers,

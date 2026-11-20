@@ -2511,6 +2511,25 @@ pub(crate) fn method_dispatch_key(
                 }
             }
         }
+        // An arity-0 class dispatches on the CLASS VARIABLE, never on the
+        // selector's head: the selector is a PARAMETER of the method, so its
+        // head belongs to the signature's shape, not to the instance. Reaching
+        // here means the class variable did not solve to a concrete type.
+        //
+        // MEASURED (`Ix`, `rangeSize (0, 2)`): the signature is
+        // `rangeSize : Tuple2 i i -> Int`, so the pattern is `Tuple2 i i` and
+        // the selector is `Tuple2 Var(3) Var(4)` — the literals are still
+        // `Num`-open. Solving binds `i` to a VARIABLE, no key is found, and the
+        // fallback below took the selector's head `Tuple2` and its leading
+        // arguments, so `i` was substituted by `Tuple2 Var Var`. The instance's
+        // body then unified `i` with its own container and the occurs-check
+        // reported `recursive function type: type variable 3 cannot unify with
+        // Con(#13, [Var(3), Var(4)])`. The same program with a pinned literal
+        // (`(0 :: Int, 2 :: Int)`) compiled, which is what isolates the fallback
+        // rather than instance selection. DEFER exactly as the open-selector
+        // arm above does; the residual settles `i := Int` once the literals are
+        // solved, and the call site is dispatched then.
+        return None;
     }
     let head = env.type_name_of_vty(selector_ty)?;
     // The LEADING arguments the instance head binds: `instance Arrow (Kleisli
@@ -2581,31 +2600,31 @@ pub(crate) fn first_arg_solves_class_var(
     else {
         return false;
     };
-    // A class-variable placeholder id outside any id the unification supply
-    // issues; it never escapes this probe.
-    const PROBE_VAR: TypeVarId = TypeVarId::MAX;
+    // The id the class variable carries INSIDE the signature pattern this
+    // question builds. It lies outside the range the unification supply issues,
+    // so no variable the call site mentions can collide with it, and the `Subst`
+    // that binds it is local — it never escapes.
+    //
+    // Not a debug aid: this is the identity the solver is asked about.
+    const CLASS_VAR_MARKER: TypeVarId = TypeVarId::MAX;
     let mut next = 0u32;
     let mut fresh = || {
         next += 1;
         ValueTy::Var(next)
     };
-    let mut solved_for_debug: Option<ValueTy> = None;
     let key = if info.arity == 0 {
-        env.class_var_solved_ty(&sig, &class_var, selector_ty, PROBE_VAR, &mut fresh)
+        env.class_var_solved_ty(&sig, &class_var, selector_ty, CLASS_VAR_MARKER, &mut fresh)
             .and_then(|solved| {
-                solved_for_debug = Some(solved.clone());
+                debug_assert!(
+                    !value_has_var(&solved, CLASS_VAR_MARKER),
+                    "the class-variable marker leaked into a method dispatch key"
+                );
                 crate::types::ty::value_type_key(env, &solved)
             })
     } else {
         // A constructor class (`Functor f`) dispatches by the container head.
         env.type_name_of_vty(selector_ty)
     };
-    if let Some(solved) = solved_for_debug {
-        debug_assert!(
-            !value_has_var(&solved, PROBE_VAR),
-            "probe class-var id leaked into method dispatch key"
-        );
-    }
     let Some(key) = key else {
         return false;
     };
@@ -3044,6 +3063,7 @@ fn set_instance_given(ctx: &mut Ctx, class: &str, ctor: &str) -> Vec<GivenVar> {
         // nesting at every call, which never terminates (measured: the
         // `rangeSize` equation of the Prelude's tuple instance).
         let resolved = ctx.subst.resolve_value(&bound);
+
         let id = match &resolved {
             ValueTy::Var(v) | ValueTy::TyConVar(v) | ValueTy::TyConApp(v, _) => Some(*v),
             _ => None,
@@ -3341,9 +3361,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     );
     if ctx.method_lifting.contains(&key) {
         return Err(CompileError::Type {
-            msg: format!(
-                "recursive typeclass method `{method}` for type `{ty_name}` [key={key:?}]"
-            ),
+            msg: format!("recursive class method `{method}` for type `{ty_name}` [key={key:?}]"),
             span,
         });
     }
@@ -4152,7 +4170,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             let key = (class.clone(), instance_id.clone(), mname.clone());
             if ctx.method_lifting.contains(&key) {
                 return Err(CompileError::Type {
-                    msg: format!("recursive typeclass method `{mname}` for type `{ty_name}`"),
+                    msg: format!("recursive class method `{mname}` for type `{ty_name}`"),
                     span: body.span(),
                 });
             }
@@ -8589,6 +8607,36 @@ fn infer_ref_expected(
                 Some(s) => sig_result_directed(s, &class_var),
                 None => false,
             };
+            // EXPERIMENT: a method whose class variable sits in a PARAMETER is
+            // an ordinary reference — the signature alone decides its type, so
+            // the SCHEME path (`infer_ref_inner`, the one every free function
+            // takes) is the right answer. Inlining an instance body here is
+            // what made the same program depend on how the reference was
+            // spelled: `map show (["ab"] :: [String])` was rejected while
+            // `let g = show in map g ["ab"]` compiled.
+            if !result_directed {
+                // Fall through to the ORDINARY REFERENCE path. A method of
+                // this shape has its class variable in a PARAMETER, so its
+                // signature is a real SCHEME (`Show a => a -> String`) and the
+                // reference is an ordinary variable — the same category as a
+                // free function (Haskell 2010 §4.3.3). Inlining an instance body
+                // here is what made the same program depend on how the
+                // reference was spelled: `map show (["ab"] :: [String])` was
+                // rejected while `let g = show in map g ["ab"]` compiled.
+                let scheme = infer_ref_inner(ctx, name, span)?;
+                if let Some(exp) = expected.as_ref() {
+                    // The position's demand is the SCHEME's meaning here: its
+                    // argument variable must BECOME the expected argument type
+                    // (`Var` -> `[Int]` for `map show xs`). Without this the
+                    // variable stayed free, the element instance could not be
+                    // selected, and stage 3 defaulted it to `Double` — measured:
+                    // `show ([[1,2]] :: [[Int]])` printed `[[1.0,2.0]]` (the
+                    // ELEMENT's `show` at `Double`) and `show ["ab"]` printed
+                    // `[[]]` (not a `Char` at all).
+                    unify_value(&ctx.env, &scheme.vty, exp, &mut ctx.subst, span)?;
+                }
+                return Ok(scheme);
+            }
             if result_directed {
                 let Some(exp) = expected else {
                     return Err(CompileError::Type {
@@ -11969,6 +12017,10 @@ fn infer_apply_impl_inner(
                     );
                     ret
                 };
+                let container_for_head = match &cv_subst {
+                    ClassVarSubst::Ty(t) => ctx.subst.resolve_value(t),
+                    _ => selector_ty.clone(),
+                };
                 let body_vty = inline_instance_body(
                     ctx,
                     InlineCall {
@@ -11980,7 +12032,7 @@ fn infer_apply_impl_inner(
                         // `List a`, `head_args = ["a"]`). Passing the selector
                         // type lets the shared inline bind those arguments — a
                         // `None` here lost them.
-                        container: Some(&selector_ty),
+                        container: Some(&container_for_head),
                         method: name,
                         class_var: &class_var,
                         cv_subst,

@@ -44,7 +44,7 @@ fn sum_match_selects_second_arm() {
 #[test]
 fn parameterized_user_sum_still_constructs_and_matches() {
     // Parameterized user sums are NOT registered in `data_arities` (only
-    // parameterized RECORDS are) — they cannot be typeclass instances in v1,
+    // parameterized RECORDS are) — they cannot be class instances in v1,
     // but they must still work as ordinary data types: construction + match.
     let src =
         r"data Opt a = Some a | None; s = Some 1.5; main = case s of { Some x -> x; None -> 0.0; }";

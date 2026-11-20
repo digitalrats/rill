@@ -88,8 +88,8 @@ pub enum Tok {
     KwType,
     /// `newtype` keyword — distinct wrapper type declaration.
     KwNewtype,
-    /// `typeclass` keyword — method dictionary declaration.
-    KwTypeclass,
+    /// `class` keyword — method dictionary declaration (Haskell 2010 §4.3.1).
+    KwClass,
     /// `instance` keyword — concrete typeclass instance.
     KwInstance,
     /// `foreign` keyword — foreign declaration.
@@ -820,11 +820,16 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
                 "deriving" => Tok::KwDeriving,
                 "type" if !followed_by_paren => Tok::KwType,
                 "newtype" if !followed_by_paren => Tok::KwNewtype,
-                // `typeclass` is a DECLARATION keyword only: the
-                // `(C a) =>` superclass form puts a `(` right after it, so no
-                // call-guard may apply here (unlike `where`/`let`, which are
-                // also usable as call heads).
-                "typeclass" => Tok::KwTypeclass,
+                // `class` is a DECLARATION keyword only: the `(C a) =>`
+                // superclass form puts a `(` right after it, so no call-guard
+                // may apply here (unlike `where`/`let`, which are also usable
+                // as call heads).
+                //
+                // Haskell 2010 §2.4 reserves `class`; `typeclass` is not in the
+                // Report at all and GHC rejects it (`parse error on input
+                // 'typeclass'`, measured on 9.10.3 with -XHaskell2010). rill used
+                // the non-standard spelling, so this is the standard one.
+                "class" => Tok::KwClass,
                 // `instance` is always a keyword — its head may start with a
                 // parenthesized constraint list (`instance (Monad m) => …`), so
                 // the `followed_by_paren` call-guard must not apply here.
@@ -1270,12 +1275,12 @@ mod tests {
     #[test]
     fn lexes_new_declaration_keywords() {
         assert_eq!(
-            kinds("data type newtype typeclass instance foreign of"),
+            kinds("data type newtype class instance foreign of"),
             vec![
                 Tok::KwData,
                 Tok::KwType,
                 Tok::KwNewtype,
-                Tok::KwTypeclass,
+                Tok::KwClass,
                 Tok::KwInstance,
                 Tok::KwForeign,
                 Tok::KwOf,

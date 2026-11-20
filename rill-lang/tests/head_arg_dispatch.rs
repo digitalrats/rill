@@ -69,7 +69,7 @@ const THREE_INDEX_INSTANCES: &str = r#"
     data Idx1 = Idx1 { lo1: Int, hi1: Int };
     data Idx2 = Idx2 { lo2: Int, hi2: Int };
     data Idx3 = Idx3 { lo3: Int, hi3: Int };
-    typeclass C a where { size: a -> Double; }
+    class C a where { size: a -> Double; }
     instance C Int where { size p = 1.0; }
     instance C Idx1 where { size p = 2.0; }
     instance C Idx2 where { size p = 3.0; }
@@ -165,7 +165,7 @@ fn dispatch_nullary_method_ref_with_applied_head() {
     // record type reaches lowering as a bare `Tuple2`, and an unused parameter is
     // never lowered, so both would hide the dispatch).
     let src = r#"
-        typeclass C a where { empty: a; }
+        class C a where { empty: a; }
         data Idx = Idx { lo: Int, hi: Int };
         instance C Idx where { empty = Idx { lo: 0, hi: 9 }; }
         data Holder = Holder { h: Idx };
@@ -190,7 +190,7 @@ fn dispatch_selects_the_class_var_argument_when_it_is_not_first() {
     // reads argument 0 cannot tell them apart.
     let src = r#"
         data Idx = Idx { lo: Int, hi: Int };
-        typeclass Pick a where { pick: Double -> a -> Double; }
+        class Pick a where { pick: Double -> a -> Double; }
         instance Pick Int where { pick b p = 1.0; }
         instance Pick Idx where { pick b p = 2.0; }
     "#;
@@ -215,7 +215,7 @@ fn dispatch_still_uses_the_head_name_for_bare_constructor_instances() {
     // selector's recovered full type is applied (`[] Double`). Resolution must
     // fall back to the head name.
     let src = r#"
-        typeclass C2 a where { describe: a -> Double; }
+        class C2 a where { describe: a -> Double; }
         instance C2 Double where { describe x = 1.0; }
         instance C2 [b] where { describe xs = 2.0; }
         main = describe [1.0, 2.0] + describe (3.0 :: Double);

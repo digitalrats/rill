@@ -1158,7 +1158,7 @@ impl<'a> Parser<'a> {
             Tok::KwData => return self.parse_data_def(),
             Tok::KwType => return self.parse_type_alias_def(),
             Tok::KwNewtype => return self.parse_newtype_def(),
-            Tok::KwTypeclass => return self.parse_typeclass_def(),
+            Tok::KwClass => return self.parse_class_def(),
             Tok::KwInstance => return self.parse_instance_def(),
             Tok::KwForeign => return self.parse_foreign_def(),
             _ => {}
@@ -2216,7 +2216,7 @@ impl<'a> Parser<'a> {
     /// The Haskell 2010 superclass form carries a context before the class
     /// head: `typeclass (C1 a, C2 a) => D a where { … }`. The context is
     /// stored on the declaration; the plain form leaves it empty.
-    fn parse_typeclass_def(&mut self) -> Result<Decl, CompileError> {
+    fn parse_class_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         // Superclass context. The `(C1 a, C2 a) =>` prefix is a class context
         // exactly like a signature's, so it reuses the same reader. A
@@ -4626,13 +4626,13 @@ mod tests {
 
     #[test]
     fn parses_typeclass_declaration() {
-        let p = prog("typeclass Envelope a where { slope: a; }; main = 1.0");
+        let p = prog("class Envelope a where { slope: a; }; main = 1.0");
         assert!(p.decls.iter().any(|d| matches!(d, Decl::Typeclass { .. })));
     }
 
     #[test]
     fn parses_parameterized_data_and_typeclass() {
-        let p = prog("data Box a = Box { value: a }; typeclass Functor f where { fmap: (a -> b) -> f a -> f b; }; main = 1.0");
+        let p = prog("data Box a = Box { value: a }; class Functor f where { fmap: (a -> b) -> f a -> f b; }; main = 1.0");
         match &p.decls[0] {
             Decl::Data {
                 name,
@@ -4688,7 +4688,7 @@ mod tests {
     fn parses_typeclass_default_bodies() {
         // `mname : sig = p1 p2 body;` — a class-level default body the
         // instances may omit. Params bind between `=` and the body.
-        let p = prog("typeclass Arrow a where { arr: (b -> c) -> a b c; second: a b c -> a (Pair d b) (Pair d c) = k (compose (first k)); both: a b c -> a d e -> a (Pair b d) (Pair c e) = f g (compose (first f) (second g)); }; main = 1.0");
+        let p = prog("class Arrow a where { arr: (b -> c) -> a b c; second: a b c -> a (Pair d b) (Pair d c) = k (compose (first k)); both: a b c -> a d e -> a (Pair b d) (Pair c e) = f g (compose (first f) (second g)); }; main = 1.0");
         match &p.decls[0] {
             Decl::Typeclass { name, defaults, .. } => {
                 assert_eq!(name, "Arrow");
@@ -4715,7 +4715,7 @@ mod tests {
         // `(Double, Double)` in type position must desugar to `TApp("Tuple2", …)` —
         // typeclass decls store the raw TypeExpr (no resolution), so compilation
         // alone cannot catch a wrong desugar target.
-        let p = prog("typeclass T a where { m: a (Double, Double) -> Double; }; main = 1.0");
+        let p = prog("class T a where { m: a (Double, Double) -> Double; }; main = 1.0");
         match &p.decls[0] {
             Decl::Typeclass { methods, .. } => {
                 assert_eq!(

@@ -1,4 +1,4 @@
-//! Typeclass tests: `typeclass`/`instance` declare polymorphic methods that
+//! Typeclass tests: `class`/`instance` declare polymorphic methods that
 //! resolve **at compile time** to the concrete instance's body. The method
 //! argument's static type selects the instance; the body is β-substituted at
 //! compile time (zero runtime dispatch — typeclasses and instances produce no
@@ -56,7 +56,7 @@ fn typeclass_method_resolves_at_compile_time() {
     // literal stays ambiguous, as Haskell 2010 §4.3.4 defaults only the
     // Prelude's class set (GHC 9.10.3: `Ambiguous type variable`).
     let src = r#"
-        typeclass Probe a where { probe: a; }
+        class Probe a where { probe: a; }
         instance Probe Double where { probe f = f; }
         main = probe (1.0 :: Double);
     "#;
@@ -80,7 +80,7 @@ fn typeclass_selects_instance_by_argument_type() {
     // (OD-47/OD-33). The pinned form is the legal Haskell module, and it is what
     // measures the claim this test is about.
     let src = r#"
-        typeclass Probe a where { probe: a -> Double; }
+        class Probe a where { probe: a -> Double; }
         instance Probe Double where { probe _f = 1.5; }
         instance Probe Int where { probe _f = 2.5; }
         main = probe (1 :: Int);
@@ -93,7 +93,7 @@ fn typeclass_selects_instance_by_argument_type() {
     // The unpinned call is genuinely ambiguous and must NOT compile — the
     // divergence OD-47 recorded was this acceptance, not a wrong value.
     let ambiguous = r#"
-        typeclass Probe a where { probe: a -> Double; }
+        class Probe a where { probe: a -> Double; }
         instance Probe Double where { probe _f = 1.5; }
         instance Probe Int where { probe _f = 2.5; }
         main = probe 1;
@@ -119,7 +119,7 @@ fn recursive_typeclass_method_is_compile_error() {
     // A method body that inlines itself must be a compile error, not a stack
     // overflow / SIGABRT of the compiler.
     let src = r#"
-        typeclass Show a where { show: a; }
+        class Show a where { show: a; }
         instance Show Double where { show f = show f; }
         main = show 1.0;
     "#;
@@ -128,7 +128,7 @@ fn recursive_typeclass_method_is_compile_error() {
     match res.expect_err("compile failed") {
         rill_lang::CompileError::Type { msg, .. } => {
             assert!(
-                msg.contains("recursive typeclass method"),
+                msg.contains("recursive class method"),
                 "expected recursive-method message, got: {msg}",
             );
         }
@@ -141,7 +141,7 @@ fn transitive_recursive_typeclass_methods_are_compile_error() {
     // `a` inlines `b` which inlines `a` — the recursion guard must catch the
     // cycle through the chain, not just a method inlining itself.
     let src = r#"
-        typeclass C a where { a: a; b: a; }
+        class C a where { a: a; b: a; }
         instance C Double where { a f = b f; b f = a f; }
         main = a (1.0 :: Double);
     "#;
@@ -150,7 +150,7 @@ fn transitive_recursive_typeclass_methods_are_compile_error() {
     match res.expect_err("compile failed") {
         rill_lang::CompileError::Type { msg, .. } => {
             assert!(
-                msg.contains("recursive typeclass method"),
+                msg.contains("recursive class method"),
                 "expected recursive-method message, got: {msg}",
             );
         }
@@ -166,7 +166,7 @@ fn recursive_constructor_class_method_is_compile_error() {
     // defaults legitimately re-enter other methods' bodies through arguments),
     // so genuine body self-re-entry must still trip it.
     let src = r"
-        typeclass A a where { f: a b c -> a b c; }
+        class A a where { f: a b c -> a b c; }
         data K m a b = K { unK: a -> m b };
         instance (Monad m) => A (K m) where { f k = f k; }
         apply k x = let u = k.unK in u x;
@@ -177,7 +177,7 @@ fn recursive_constructor_class_method_is_compile_error() {
     match res.expect_err("compile failed") {
         rill_lang::CompileError::Type { msg, .. } => {
             assert!(
-                msg.contains("recursive typeclass method"),
+                msg.contains("recursive class method"),
                 "expected recursive-method message, got: {msg}",
             );
         }
@@ -206,7 +206,7 @@ fn buffer_value_does_not_select_scalar_instance() {
     // `Ambiguous type variable`), which is a different defect and not what this
     // test is about.
     let src = r#"
-        typeclass Probe a where { probe: a; }
+        class Probe a where { probe: a; }
         instance Probe Double where { probe f = f; }
         main = probe (sin (1.0 :: Double));
     "#;
@@ -235,7 +235,7 @@ fn buffer_value_does_not_select_scalar_instance() {
     // defaulting applies only to the Prelude's class set — GHC 9.10.3 answers
     // `Ambiguous type variable` even with `default (Double)` in force (measured).
     let ok = r#"
-        typeclass Probe a where { probe: a; }
+        class Probe a where { probe: a; }
         instance Probe Double where { probe f = f; }
         main = probe (1.0 :: Double);
     "#;
@@ -256,11 +256,11 @@ fn buffer_value_does_not_select_scalar_instance() {
 #[test]
 fn instance_body_accepts_value_expression() {
     // A Buffer computation (`sin 1.0 : Buffer`) is an ordinary value: a
-    // typeclass method body may now be a buffer-value expression (the block
+    // class method body may now be a buffer-value expression (the block
     // track is gone; buffers are values). The body is validated as a value
     // channel at compile time even when the instance is never called.
     let src = r#"
-        typeclass Show a where { show: a; }
+        class Show a where { show: a; }
         instance Show Double where { show f = sin 1.0; }
         main = 1.0;
     "#;
@@ -282,7 +282,7 @@ fn user_instance_for_a_prelude_class_is_a_duplicate() {
     //     instance Monad IO -- Defined in ‘GHC.Internal.Base’
     //
     // so the standard's answer is a DUPLICATE diagnostic and never a verdict
-    // about the body. This test used to require `recursive typeclass method`,
+    // about the body. This test used to require `recursive class method`,
     // which was the message the compiler produced while duplicates went
     // undetected — it validated the wrong program shape (the body was reached
     // because the conflicting declaration was silently accepted first).
@@ -290,7 +290,7 @@ fn user_instance_for_a_prelude_class_is_a_duplicate() {
     // The check that produces the standard answer compares the CLASS's owning
     // module with the visible instance's owner: for `Monad IO` both are the
     // Prelude's module, so it is the same class; for a user's own
-    // `typeclass Arrow` plus `instance Arrow (Kleisli m)` the owners differ and
+    // `class Arrow` plus `instance Arrow (Kleisli m)` the owners differ and
     // the declaration is legal.
     let src = r#"
         instance Monad IO where { return x = return x; (>>=) a k = (>>=) a k; }
@@ -495,7 +495,7 @@ fn a_routed_site_keeps_its_arity_wording() {
     // A source-instance method under its own name, over-applied.
     assert_eq!(
         msg(
-            "module Test where\ntypeclass Add a where { add: a -> a -> a; }\n\
+            "module Test where\nclass Add a where { add: a -> a -> a; }\n\
              instance Add Double where { add x y = x + y; }\n\
              x :: Double = add 1.0 2.0 3.0;\nmain = 0.0;"
         ),
@@ -505,7 +505,7 @@ fn a_routed_site_keeps_its_arity_wording() {
     // And a two-parameter source method is curried: a partial application is a
     // function value, not an error (the property the drifted copies lost).
     let hs = "\
-        typeclass Add a where { add: a -> a -> a; }\n\
+        class Add a where { add: a -> a -> a; }\n\
         instance Add Double where { add x y = x + y; }\n";
     assert!(
         infer_err(&format!(
@@ -530,7 +530,7 @@ fn a_forall_signature_reports_its_real_arity() {
     // `signature_param_and_result_tys_conv` did not strip the quantifier, and
     // the two disagreed: the arity message said 1 for a 2-argument method.
     let src = "module Test where\n\
-        typeclass C a where { f: forall b. a -> b -> a; }\n\
+        class C a where { f: forall b. a -> b -> a; }\n\
         instance C Int where { f x y = x; }\n\
         x :: Int = f 1 2 3;\n\
         main = 0.0;";
@@ -546,7 +546,7 @@ fn a_forall_signature_reports_its_real_arity() {
     }
     // A partial application of the same quantified method is a function value.
     let partial = "module Test where\n\
-        typeclass C a where { f: forall b. a -> b -> a; }\n\
+        class C a where { f: forall b. a -> b -> a; }\n\
         instance C Int where { f x y = x; }\n\
         h :: Int -> Int;\n\
         h = f 1;\n\
@@ -894,8 +894,7 @@ fn an_open_expectation_defers_instead_of_failing() {
     );
     // A USER class is still not defaultable (§4.3.4's standard-class rule):
     // GHC rejects `z + 0.5` for `z :: Z a => a`, and so must rill.
-    let user =
-        "typeclass Z a where { z: a; }\ninstance Z Double where { z = 1.5; }\nmain = z + 0.5;";
+    let user = "class Z a where { z: a; }\ninstance Z Double where { z = 1.5; }\nmain = z + 0.5;";
     let (decls, expr) = user.rsplit_once("main = ").unwrap();
     let err = match eval_with(
         decls,
@@ -923,7 +922,7 @@ fn a_nullary_method_inside_a_buffer_operand_still_resolves() {
     // requirement here; the operator's own result type is checked too.
     let mut ffi = ForeignRegistry::<f32>::new();
     rill_lang::register::register_foreign_generators(&mut ffi);
-    let src = "module Test where\ntypeclass Zero a where { zero: a; }\n\
+    let src = "module Test where\nclass Zero a where { zero: a; }\n\
                instance Zero (FixedBuffer a) where { zero = sine 440.0 0.5 0.0; }\n\
                x :: FixedBuffer Double = sine 440.0 0.5 0.0 + zero;\n\
                main = 0.0;";
