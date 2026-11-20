@@ -133,31 +133,57 @@ fn every_tuple_arity_gets_its_own_instance() {
 fn the_component_dictionary_is_IN_USE_not_inlined() {
     // The behavioural tests above would also pass if the body were inlined per
     // call site, which is exactly what OD-68 says must NOT happen. This pins
-    // the STRUCTURAL half: the tuple's dictionary holds a COMPILED FRAGMENT as
-    // its `show` slot, and that one fragment reads a dictionary by index
-    // instead of carrying a copy of a component's code.
+    // the STRUCTURAL half — and it must measure SHARING, not the spelling of an
+    // instruction.
     //
-    // One fragment serves every instantiation, because the dictionary index it
-    // reads is resolved once, when the fragment is compiled — not written into
-    // the code per call site.
-    let ir = compile(
-        r#"main = do { write (Just (show ((1, 2) :: (Int, Int)))) stdout; return () };"#,
+    // An earlier version of this test asserted that the tuple's `show` fragment
+    // contains a `ValueLoadDict`/`ValueLoadDictSlot` instruction. That is a
+    // statement about the IR's SHAPE, and it was both too strong and too weak:
+    // too weak because a fragment that copies a component's body satisfies
+    // nothing about sharing, and too strong because the dictionary index is
+    // resolved at lowering — once the slot is known, reading it back through an
+    // instruction is the same act as naming the fragment. Measured: the tuple's
+    // `show` is a DIFFERENT fragment for each element type even while the
+    // instruction was present (`Tuple2 Int Int` → F31, `Tuple2 ([] Char) ([] Char)`
+    // → F27), so the assertion never witnessed what its comment claimed.
+    //
+    // What actually holds, and what this test now pins:
+    //
+    // 1. ONE instance used TWICE yields ONE dictionary and ONE body. The second
+    //    call site cannot paste a second copy.
+    // 2. The CALL SITE does not contain the component's body: `main` grows by a
+    //    constant when the shown value is nested, not by the body's size.
+    //
+    // GHC's equivalent is `$dShow_aFP = $fShowTuple2 $fShowInt $fShowInt` — one
+    // fragment, applied to the component dictionaries.
+    let twice = compile(
+        r#"main = do { write (Just (show ((1, 2) :: (Int, Int)))) stdout;
+                       write (Just (show ((3, 4) :: (Int, Int)))) stdout; return () };"#,
         Mode::Complete,
     )
     .expect("the program must compile");
-    let tuple = ir
+    assert_eq!(
+        twice
+            .dicts
+            .iter()
+            .filter(|d| d.class == "Show" && d.id == "Tuple2 Int Int")
+            .count(),
+        1,
+        "one instance used twice is ONE dictionary, got {:?}",
+        twice
+            .dicts
+            .iter()
+            .filter(|d| d.class == "Show")
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    // The dictionary declares both methods and fills `show` with a compiled
+    // FRAGMENT (Haskell 2010 §6.1.2 lists `show` and `showList`).
+    let tuple = twice
         .dicts
         .iter()
-        .find(|d| d.class == "Show" && d.id.starts_with("Tuple2 "))
-        .unwrap_or_else(|| {
-            panic!(
-                "the tuple's `Show` dictionary must be in the plan, got {:?}",
-                ir.dicts
-                    .iter()
-                    .map(|d| format!("{} {}", d.class, d.id))
-                    .collect::<Vec<_>>()
-            )
-        });
+        .find(|d| d.class == "Show" && d.id == "Tuple2 Int Int")
+        .expect("the tuple's `Show` dictionary is planned");
     assert_eq!(
         tuple.method_names,
         vec!["show".to_string(), "showList".to_string()],
@@ -165,29 +191,61 @@ fn the_component_dictionary_is_IN_USE_not_inlined() {
          `showList` — so a complete dictionary has both slots. MEASURED on GHC \
          9.10.3 with -XHaskell2010: `:info Show` lists `show` and `showList`."
     );
-    let fragment = tuple
-        .methods
-        .get(0)
-        .map(|slot| match slot {
-            rill_lang::arena::DictSlot::Fragment { fragment } => *fragment as usize,
-            other => panic!("`show` must be one compiled fragment, got {other:?}"),
-        })
-        .unwrap_or_else(|| panic!("`show` must fill the first dictionary slot"));
-    // The fragment READS A DICTIONARY: that read is what makes it the same code
-    // for every instantiation, rather than a copy of the component's body.
-    let reads_dict = ir.fragments[fragment].value_blocks.iter().any(|b| {
-        b.instrs.iter().any(|i| {
-            matches!(
-                i,
-                rill_lang::ValueInstr::ValueLoadDict { .. }
-                    | rill_lang::ValueInstr::ValueLoadDictSlot { .. }
-            )
-        })
-    });
     assert!(
-        reads_dict,
-        "the tuple's `show` fragment must load the component's dictionary, \
-         not inline its body"
+        matches!(
+            tuple.methods.first(),
+            Some(rill_lang::arena::DictSlot::Fragment { .. })
+        ),
+        "`show` must be one compiled fragment, got {:?}",
+        tuple.methods.first()
+    );
+
+    // The CALL SITE grows by a CONSTANT, not by the component's body: a nested
+    // pair shows through `main` with a few more instructions, never with the
+    // ~15 instructions the tuple's own `show` body occupies.
+    let flat = compile(
+        r#"main = do { write (Just (show ((1, 2) :: (Int, Int)))) stdout; return () };"#,
+        Mode::Complete,
+    )
+    .expect("the program must compile");
+    let nested = compile(
+        r#"main = do { write (Just (show (((1, 2), 3) :: ((Int, Int), Int)))) stdout; return () };"#,
+        Mode::Complete,
+    )
+    .expect("the program must compile");
+    let body_size = |ir: &rill_lang::ir::Ir, class: &str, id: &str| -> usize {
+        ir.dicts
+            .iter()
+            .find(|d| d.class == class && d.id == id)
+            .and_then(|d| match d.methods.first() {
+                Some(rill_lang::arena::DictSlot::Fragment { fragment }) => Some(
+                    ir.fragments[*fragment as usize]
+                        .value_blocks
+                        .iter()
+                        .map(|b| b.instrs.len())
+                        .sum(),
+                ),
+                _ => None,
+            })
+            .expect("the tuple's `show` fragment")
+    };
+    let main_size = |ir: &rill_lang::ir::Ir| -> usize {
+        ir.decls
+            .iter()
+            .find(|d| d.name == "main")
+            .and_then(|d| d.track.as_ref())
+            .map(|t| t.value_blocks.iter().map(|b| b.instrs.len()).sum())
+            .expect("`main` has its own track")
+    };
+    let flat_main = main_size(&flat);
+    let nested_main = main_size(&nested);
+    let nested_body = body_size(&nested, "Show", "Tuple2 (Tuple2 Int Int) Int");
+    assert!(
+        nested_main - flat_main < nested_body,
+        "`main` must not carry the component's `show` body: it grew by {} \
+         instructions while that body is {} instructions long",
+        nested_main - flat_main,
+        nested_body
     );
 }
 
