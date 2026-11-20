@@ -169,7 +169,7 @@ fn the_component_dictionary_is_IN_USE_not_inlined() {
         .methods
         .get(0)
         .map(|slot| match slot {
-            rill_lang::arena::DictSlot::Fragment { fragment, .. } => *fragment as usize,
+            rill_lang::arena::DictSlot::Fragment { fragment } => *fragment as usize,
             other => panic!("`show` must be one compiled fragment, got {other:?}"),
         })
         .unwrap_or_else(|| panic!("`show` must fill the first dictionary slot"));

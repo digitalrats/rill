@@ -2700,51 +2700,26 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // the parameter's own slot. Reading a dictionary is therefore a
             // plain lookup, and the runtime value carries no context at all —
             // which is what keeps `Value` from growing a third `Vec`.
-            // The slot names both the body AND the dictionaries that body
-            // captures — its instance context. GHC keeps the same thing in the
-            // dictionary itself (`$fShowList @Char $fShowChar` is one DICTIONARY
-            // value whose `showList` field closes over `$fShowChar`), and rill
-            // stores the context as indices into the world's dictionary table.
-            let slot_parts = dict_ref.and_then(|d| match world.arena.get(d) {
-                Some(crate::arena::Value::Dictionary { methods, .. }) => match methods.get(*slot) {
-                    Some(crate::arena::DictSlot::Fragment { fragment, env }) => {
-                        Some((*fragment, env.clone()))
+            let fragment = dict_ref.and_then(|d| match world.arena.get(d) {
+                Some(crate::arena::Value::Dictionary { methods, .. }) => {
+                    match methods.get(*slot).copied() {
+                        Some(crate::arena::DictSlot::Fragment { fragment }) => Some(fragment),
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
                 _ => None,
             });
-            world.value_regs[*dst + base] = match slot_parts {
-                Some((fragment, child_indices)) => {
-                    // BUILD the capture record from the children this slot
-                    // names: one arena ref per child dictionary, in the body's
-                    // capture order. An empty list is the ordinary
-                    // non-parameterised instance and allocates an empty record,
-                    // exactly as before.
-                    let mut fields: Vec<crate::arena::ArenaRef> =
-                        Vec::with_capacity(child_indices.len());
-                    for idx in child_indices {
-                        match world.dicts.get(idx).copied() {
-                            Some(r) => match world.arena.copy(r) {
-                                Ok(c) => fields.push(c),
-                                Err(_) => {
-                                    for f in fields {
-                                        world.arena.drop_ref(f);
-                                    }
-                                    return;
-                                }
-                            },
-                            None => {
-                                for f in fields {
-                                    world.arena.drop_ref(f);
-                                }
-                                return;
-                            }
-                        }
-                    }
-                    let env = match alloc_owned(ir, world, crate::arena::Value::Sum(0, fields)) {
+            world.value_regs[*dst + base] = match fragment {
+                Some(fragment) => {
+                    // A dictionary method captures nothing: the class's type
+                    // arguments are fixed by the dictionary that selected it,
+                    // not by an environment.
+                    let env = match alloc_owned(ir, world, crate::arena::Value::Sum(0, Vec::new()))
+                    {
                         Some(r) => r,
-                        None => return,
+                        None => {
+                            return;
+                        }
                     };
                     alloc_owned(
                         ir,
@@ -8676,10 +8651,7 @@ mod closure_dispatch_tests {
                 id: "Int".to_string(),
                 is_buffer: false,
                 supers: Vec::new(),
-                methods: vec![crate::arena::DictSlot::Fragment {
-                    fragment: 0,
-                    env: Vec::new(),
-                }],
+                methods: vec![crate::arena::DictSlot::Fragment { fragment: 0 }],
                 method_names: vec!["probe".to_string()],
             }],
             dict_gaps: Vec::new(),
@@ -10057,14 +10029,8 @@ mod dictionary_walker_tests {
         Value::Dictionary {
             supers: vec![super_ref],
             methods: vec![
-                DictSlot::Fragment {
-                    fragment: 0,
-                    env: Vec::new(),
-                },
-                DictSlot::Fragment {
-                    fragment: 1,
-                    env: Vec::new(),
-                },
+                DictSlot::Fragment { fragment: 0 },
+                DictSlot::Fragment { fragment: 1 },
                 DictSlot::Kernel(KernelId::Compare),
             ],
         }
@@ -10166,40 +10132,28 @@ mod dictionary_walker_tests {
             .arena
             .alloc(Value::Dictionary {
                 supers: vec![eq],
-                methods: vec![DictSlot::Fragment {
-                    fragment: 1,
-                    env: Vec::new(),
-                }],
+                methods: vec![DictSlot::Fragment { fragment: 1 }],
             })
             .unwrap();
         let same = w
             .arena
             .alloc(Value::Dictionary {
                 supers: vec![eq],
-                methods: vec![DictSlot::Fragment {
-                    fragment: 1,
-                    env: Vec::new(),
-                }],
+                methods: vec![DictSlot::Fragment { fragment: 1 }],
             })
             .unwrap();
         let other_method = w
             .arena
             .alloc(Value::Dictionary {
                 supers: vec![eq],
-                methods: vec![DictSlot::Fragment {
-                    fragment: 2,
-                    env: Vec::new(),
-                }],
+                methods: vec![DictSlot::Fragment { fragment: 2 }],
             })
             .unwrap();
         let no_supers = w
             .arena
             .alloc(Value::Dictionary {
                 supers: Vec::new(),
-                methods: vec![DictSlot::Fragment {
-                    fragment: 1,
-                    env: Vec::new(),
-                }],
+                methods: vec![DictSlot::Fragment { fragment: 1 }],
             })
             .unwrap();
         let int = w.arena.alloc(Value::Int(0)).unwrap();

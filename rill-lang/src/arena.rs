@@ -92,7 +92,7 @@ pub enum ValueKind {
 /// [`TypeclassInfo::methods`](crate::types::ty::TypeclassInfo::methods), decided
 /// statically by the compiler. There are no names here — names live in the
 /// compiler, never in the runtime value.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DictSlot {
     /// A compiled method fragment (a user instance equation, a class default
     /// body, or a selector). Indexes the existing `Ir::fragments` table,
@@ -100,18 +100,6 @@ pub enum DictSlot {
     Fragment {
         /// Index into [`Ir::fragments`](crate::ir::Ir::fragments).
         fragment: u32,
-        /// The dictionaries this method's body captures, in the fragment's
-        /// capture order — the instance CONTEXT.
-        ///
-        /// `instance (Show a, Eq a) => Show [a]` compiles `showList`'s body into
-        /// a fragment that names `show`-at-`a` and `(==)`-at-`a`; those resolves
-        /// are this instance's own context, so the slot must carry them or the
-        /// body would have to re-select them (which is the defect OD-140
-        /// records). Empty for a method whose body captures nothing — every
-        /// non-parameterised instance.
-        ///
-        /// Indices into [`Ir::dicts`], in the same order the body reads them.
-        env: Vec<usize>,
     },
     /// A primitive kernel: comparison, scalar arithmetic, buffer element-wise.
     /// A primitive method has no source body, so its slot names the operation

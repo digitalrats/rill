@@ -34,10 +34,7 @@ fn leaf_dict(method: KernelId) -> Value {
 fn ord_dict(eq: u32) -> Value {
     Value::Dictionary {
         supers: vec![eq],
-        methods: vec![DictSlot::Fragment {
-            fragment: 3,
-            env: Vec::new(),
-        }],
+        methods: vec![DictSlot::Fragment { fragment: 3 }],
     }
 }
 
@@ -50,10 +47,7 @@ fn a_dictionary_is_a_value() {
         .alloc(Value::Dictionary {
             supers: vec![eq],
             methods: vec![
-                DictSlot::Fragment {
-                    fragment: 3,
-                    env: Vec::new(),
-                },
+                DictSlot::Fragment { fragment: 3 },
                 DictSlot::Kernel(KernelId::Compare),
             ],
         })
@@ -65,10 +59,7 @@ fn a_dictionary_is_a_value() {
             assert_eq!(
                 methods,
                 &vec![
-                    DictSlot::Fragment {
-                        fragment: 3,
-                        env: Vec::new()
-                    },
+                    DictSlot::Fragment { fragment: 3 },
                     DictSlot::Kernel(KernelId::Compare),
                 ],
                 "method slots are positional and read back intact"
@@ -220,10 +211,7 @@ fn comparison_is_defined() {
     let no_supers = a
         .alloc(Value::Dictionary {
             supers: Vec::new(),
-            methods: vec![DictSlot::Fragment {
-                fragment: 3,
-                env: Vec::new(),
-            }],
+            methods: vec![DictSlot::Fragment { fragment: 3 }],
         })
         .unwrap();
 

@@ -633,7 +633,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                 supers.push(r);
             }
             for slot in &desc.methods {
-                if let crate::arena::DictSlot::Fragment { fragment, .. } = slot {
+                if let crate::arena::DictSlot::Fragment { fragment } = slot {
                     if (*fragment as usize) >= ir.fragments.len() {
                         return Err(CompileError::Unsupported(format!(
                             "dictionary {idx} (`{} {}`) names fragment {fragment}, but \
