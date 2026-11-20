@@ -1301,11 +1301,29 @@ pub enum ValueInstr {
     /// [`Value::Builtin`]), not by an index into a compile-time table: an
     /// instance is created by execution, where the program creates it. Its
     /// named parameters are written before `process`.
+    ///
+    /// The operand is ONE `Option<usize>`, not a `Vec`: every `foreign`
+    /// declaration in the catalog is
+    /// `a1 -> … -> aN -> FixedBuffer elem -> FixedBuffer elem`, so the arrow has
+    /// exactly one buffer parameter once the scalars are bound by currying.
+    /// That is the same unary shape every other application has (Haskell 2010
+    /// §4.3.3), and stating it here is what lets the interpreter FORCE the
+    /// operand like `apply_callable` does — the `Vec` form read the registers
+    /// directly and so missed a suspended operand in `Mode::Complete`.
     ValueCallForeign {
         /// Destination value register (first output; holds `Value::Buffer(dst)`).
         dst: usize,
-        /// Source Buffer value registers (the arrow's explicit Buffer args).
-        srcs: Vec<usize>,
+        /// The operand's value register, or `None` when the arrow has NO buffer
+        /// parameter.
+        ///
+        /// `None` is a real state, not a formality: a GENERATOR is
+        /// `Double -> … -> FixedBuffer elem` — its buffers are the RESULT, so
+        /// `square 0.0 1.0 0.0` has no operand at all — while a FILTER is
+        /// `… -> FixedBuffer elem -> FixedBuffer elem` and has exactly one
+        /// (measured: the catalog's only two shapes). The scalars are bound by
+        /// currying, so there is never more than one, which is what keeps the
+        /// instruction unary and n-ary application reserved for constructors.
+        arg: Option<usize>,
         /// Value register holding the `Value::Builtin` handle to run.
         callee: usize,
     },

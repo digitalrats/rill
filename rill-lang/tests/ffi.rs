@@ -337,9 +337,14 @@ fn foreign_fn_lowers_to_callblock() {
         "the program must CREATE the `gain` instance by execution"
     );
 
-    // The APPLIED call is the arrow fragment whose `srcs` are the caller's
-    // Buffer registers; the fully-applied arrow the entry derives has zero
-    // sources (its operand comes from the frame).
+    // The APPLIED call is the arrow fragment whose `arg` is the caller's Buffer
+    // register; the fully-applied arrow the entry derives has NO operand (its
+    // buffer parameter is the call frame's first register, so `arg` names
+    // register 0 of the frame).
+    //
+    // One operand, never a vector: n-ary application is reserved for
+    // CONSTRUCTORS, and a foreign arrow has at most one buffer parameter (a
+    // filter); a GENERATOR has none and its `arg` is `None`.
     let call = ir
         .fragments
         .iter()
@@ -347,14 +352,19 @@ fn foreign_fn_lowers_to_callblock() {
         .find(|i| {
             matches!(
                 i,
-                rill_lang::ir::ValueInstr::ValueCallForeign { srcs, .. } if srcs.len() == 1
+                rill_lang::ir::ValueInstr::ValueCallForeign { arg: Some(_), .. }
             )
         })
         .expect("the applied call carries the Buffer input");
-    let rill_lang::ir::ValueInstr::ValueCallForeign { srcs, .. } = call else {
+    let rill_lang::ir::ValueInstr::ValueCallForeign { arg, .. } = call else {
         unreachable!()
     };
-    assert_eq!(srcs.len(), 1, "one Buffer input; scalar params are folded");
+    assert_eq!(
+        *arg,
+        Some(0),
+        "one Buffer input, bound to the fragment's leading register; the scalar \
+         params are folded into the instance by currying"
+    );
 }
 
 #[test]

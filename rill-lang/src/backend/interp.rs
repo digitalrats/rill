@@ -752,17 +752,20 @@ enum Unboxed<'a, T> {
     Scalar(&'a [T]),
 }
 
-/// Unbox `reg`, or `None` when the value is not something an algorithm can
-/// consume. A `None` is a lowering bug, so the caller faults rather than
+/// Unbox `value_ref`, or `None` when the value is not something an algorithm
+/// can consume. A `None` is a lowering bug, so the caller faults rather than
 /// inventing samples.
+///
+/// It takes the VALUE, not a register: the caller has already read the register
+/// and forced it to WHNF, exactly as `apply_callable` does before `run_call`.
+/// Reading a register here instead made the boundary miss a suspended operand
+/// (`Value::Callable { cell: Some(_) }` in `Mode::Complete`).
 fn unbox_samples<'a, T: Transcendental, const BUF: usize>(
     world: &WorldState<T, BUF>,
-    reg: usize,
-    base: usize,
+    value_ref: crate::arena::ArenaRef,
     len: usize,
     scratch: &'a mut [T; BUF],
 ) -> Option<Unboxed<'a, T>> {
-    let value_ref = world.value_regs.get(reg + base).copied().flatten()?;
     match world.arena.get(value_ref)? {
         Value::Buffer(handle) => Some(Unboxed::Page(handle.clone())),
         Value::Double(x) => {
@@ -3432,7 +3435,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 }
             }
         }
-        ValueInstr::ValueCallForeign { dst, srcs, callee } => {
+        ValueInstr::ValueCallForeign { dst, arg, callee } => {
             // The callee is a VALUE (a `Value::Builtin` handle), not a table
             // index: an instance exists because the program created it.
             let handle = world.value_regs.get(*callee + base).copied().flatten();
@@ -3444,7 +3447,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 latch_fault(ir, world, "foreign callee is not a built-in value");
                 return;
             };
-            exec_value_foreign(ir, world, *dst, srcs, instance, base);
+            exec_value_foreign(ir, world, *dst, *arg, instance, base, drops);
         }
     }
 }
@@ -8376,24 +8379,31 @@ fn memoize_bottom<T: Transcendental, const BUF: usize>(
 
 /// Execute a whole-buffer foreign built-in over `Value::Buffer` operands.
 ///
-/// The `ValueCallForeign` arm. UNBOXES every `srcs` value into samples (a
-/// buffer's own page, or a scalar broadcast), calls
-/// `Algorithm::process`, and BOXES the single result into `dst` as one arena
-/// value. The algorithm keeps its plain-slice API: everything about how a value
-/// becomes samples lives on this side of the call.
+/// The `ValueCallForeign` arm. UNBOXES the operand into samples (a buffer's
+/// own page, or a scalar broadcast), calls `Algorithm::process`, and BOXES the
+/// single result into `dst` as one arena value. The algorithm keeps its
+/// plain-slice API: everything about how a value becomes samples lives on this
+/// side of the call.
+///
+/// The operand is FORCED first. A foreign arrow is an ordinary function value,
+/// so in `Mode::Complete` the register may hold a suspended call
+/// (`Value::Callable { cell: Some(_) }`); `unbox_samples` knows only real
+/// values. MEASURED before this: `onepole 200.0 (square 0.0 1.0 0.0)` under
+/// `ProgramRunner` (which always compiles `Mode::Complete`) faulted with
+/// "foreign operand is not a sample value" while the same expression under
+/// `Mode::Strict` ran — the same missing force `apply_callable` already does.
+#[allow(clippy::too_many_arguments)]
 fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
     first_dst: usize,
-    srcs: &[usize],
+    arg: Option<usize>,
     instance: usize,
     base: usize,
+    drops: &mut Vec<crate::arena::ArenaRef>,
 ) {
     let bi = &ir.builtins[instance];
     let name = bi.name.clone();
-    // The INPUT count is the instruction's own argument count — there is no
-    // separate channel counter to disagree with it.
-    let n_in = srcs.len();
     let n = world.block_len;
 
     // UNBOX every operand BEFORE the algorithm runs: a buffer yields its page, a
@@ -8404,18 +8414,30 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     let mut src_pages: [Option<rill_core::memory::RegionHandle<T>>; MAX_BUILTIN_CHANNELS] =
         std::array::from_fn(|_| None);
     let mut src_scalars: [bool; MAX_BUILTIN_CHANNELS] = [false; MAX_BUILTIN_CHANNELS];
-    for (i, &r) in srcs.iter().enumerate().take(MAX_BUILTIN_CHANNELS) {
-        let mut scratch: [T; BUF] = [T::ZERO; BUF];
-        match unbox_samples(world, r, base, n, &mut scratch) {
-            Some(Unboxed::Page(p)) => src_pages[i] = Some(p),
-            Some(Unboxed::Scalar(s)) => {
-                scratches[i][..n].copy_from_slice(s);
-                src_scalars[i] = true;
-            }
-            None => {
-                world.value_regs[first_dst + base] = None;
-                latch_fault(ir, world, "foreign operand is not a sample value");
-                return;
+    // The operand follows the ARGUMENT rule `ValueApply` uses: read its
+    // register ONCE, FORCE it (a complete-mode call is suspended, and an
+    // algorithm needs real samples), and pass the VALUE on. Nothing is written
+    // back to the register — `apply_callable` does not do that either, and
+    // parking a copy would spend a call-scratch slot the bound does not expect.
+    let mut scratch: [T; BUF] = [T::ZERO; BUF];
+    match arg {
+        // NILADIC: a GENERATOR (`Double -> … -> FixedBuffer elem`) has no buffer
+        // parameter — its buffers are the RESULT. Nothing to unbox.
+        None => {}
+        Some(a) => {
+            let held = world.value_regs.get(a + base).copied().flatten();
+            let operand = held.map(|h| force(ir, world, h, drops));
+            match operand.map(|r| unbox_samples(world, r, n, &mut scratch)) {
+                Some(Some(Unboxed::Page(p))) => src_pages[0] = Some(p),
+                Some(Some(Unboxed::Scalar(sv))) => {
+                    scratches[0][..n].copy_from_slice(sv);
+                    src_scalars[0] = true;
+                }
+                _ => {
+                    world.value_regs[first_dst + base] = None;
+                    latch_fault(ir, world, "foreign operand is not a sample value");
+                    return;
+                }
             }
         }
     }
@@ -8433,7 +8455,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     // (a built-in IS an `Algorithm`), so the fast path is the whole story; the
     // scalar broadcast means an input may be a constant.
     let input_owned;
-    let input_slice: Option<&[T]> = if n_in == 0 {
+    let input_slice: Option<&[T]> = if arg.is_none() {
         None
     } else if src_scalars[0] {
         input_owned = scratches[0].clone();

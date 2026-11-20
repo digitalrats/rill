@@ -11293,9 +11293,17 @@ impl<'a> Lowerer<'a> {
             cell: 0,
         });
         let fst = operands + 1;
+        // AT MOST ONE operand: a FILTER takes one buffer, a GENERATOR takes
+        // none (its buffers are the result), and the scalars are bound by
+        // currying — so the call is unary or niladic, never n-ary (n-ary is
+        // reserved for constructors).
+        debug_assert!(
+            operands <= 1,
+            "a foreign call takes at most one buffer operand, got {operands}"
+        );
         self.emit_value(ValueInstr::ValueCallForeign {
             dst: fst,
-            srcs: (0..operands).collect(),
+            arg: (operands == 1).then_some(0),
             callee,
         });
         let frag = FragmentIr {
