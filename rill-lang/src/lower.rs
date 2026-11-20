@@ -8511,7 +8511,7 @@ impl<'a> Lowerer<'a> {
         // (its inner level closes over the head parameter), so it stays on the
         // inline path until the slot shape can carry an env.
         let fragment_id = match desc.methods.get(slot) {
-            Some(crate::arena::DictSlot::Fragment { fragment }) => *fragment as usize,
+            Some(crate::arena::DictSlot::Fragment { fragment, .. }) => *fragment as usize,
             _ => return false,
         };
         if self
@@ -8923,7 +8923,10 @@ impl<'a> Lowerer<'a> {
                         r
                     } {
                         Ok(fragment) => {
-                            methods.push(crate::arena::DictSlot::Fragment { fragment });
+                            methods.push(crate::arena::DictSlot::Fragment {
+                                fragment,
+                                env: Vec::new(),
+                            });
                         }
                         Err(reason) => {
                             failure = Some(reason);

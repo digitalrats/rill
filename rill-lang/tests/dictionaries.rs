@@ -578,7 +578,7 @@ main = pick 2.0;
         );
         for (slot, method) in desc.methods.iter().zip(&desc.method_names) {
             match slot {
-                DictSlot::Fragment { fragment } => assert!(
+                DictSlot::Fragment { fragment, .. } => assert!(
                     (*fragment as usize) < ir.fragments.len(),
                     "`{}.{method}` names fragment {fragment}, but the program has {} \
                      fragments",
@@ -889,7 +889,7 @@ fn every_fragment_slot_takes_its_methods_arguments() {
     );
     for desc in &ir.dicts {
         for (slot, method) in desc.methods.iter().zip(&desc.method_names) {
-            let DictSlot::Fragment { fragment } = slot else {
+            let DictSlot::Fragment { fragment, .. } = slot else {
                 continue;
             };
             let frag = &ir.fragments[*fragment as usize];
