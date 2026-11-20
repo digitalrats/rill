@@ -419,7 +419,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
         // accepts either the raw closure or (for compatibility with a value
         // that reached here inside a `Sum`) its sole field.
         let un_io = match world.arena.get(action) {
-            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
+            Some(Value::Sum(_, fields)) => fields.first().copied(),
             _ => Some(action),
         };
         if let Some(un_io) = un_io {
@@ -457,9 +457,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                     // final effect must be materialized before the pair (and
                     // the closure environment it pins) is released.
                     let payload = match world.arena.get(pair) {
-                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
-                            fields.get(1).copied()
-                        }
+                        Some(Value::Sum(_, fields)) => fields.get(1).copied(),
                         _ => None,
                     };
                     applied = payload.is_some();
@@ -625,10 +623,6 @@ fn value_reg_ctor<T: Transcendental, const BUF: usize>(
         .and_then(|r| world.arena.get(r))
     {
         Some(Value::Sum(c, _)) => Some(*c),
-        // A tagless product is constructor 0, so a `BranchCtor` test against 0
-        // must succeed for it — the tag it never carried is implied by the
-        // shape.
-        Some(Value::Record(_)) => Some(0),
         // `List` keeps a LAZY spine in its own arena variants rather than a
         // `Sum` (the tail is a thunk, which is what makes infinite lists
         // representable), so its two constructors report their DECLARED index:
@@ -799,7 +793,7 @@ fn recount_children<T: Transcendental, const BUF: usize>(
     // A buffer clone already increments the page's `Rc`, so duplicating a
     // buffer value needs no bookkeeping here: ownership IS the handle's count.
     match v {
-        Value::Record(fields) | Value::Sum(_, fields) => {
+        Value::Sum(_, fields) => {
             for f in fields {
                 _ = world.arena.copy(*f);
             }
@@ -962,14 +956,13 @@ fn pool_clone_value<T: Transcendental, const BUF: usize>(
     v: &Value<T>,
 ) -> Value<T> {
     match v {
-        Value::Record(fields) | Value::Sum(_, fields) => {
+        Value::Sum(_, fields) => {
             let mut out = match world.arena.take_buf(fields.len()) {
                 Ok(b) => b,
                 Err(_) => return v.clone(),
             };
             out.extend_from_slice(fields);
             match v {
-                Value::Record(_) => Value::Record(out),
                 Value::Sum(c, _) => Value::Sum(*c, out),
                 _ => unreachable!(),
             }
@@ -1059,7 +1052,7 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
     v: &Value<T>,
 ) {
     match v {
-        Value::Record(fields) | Value::Sum(_, fields) => {
+        Value::Sum(_, fields) => {
             for f in fields {
                 world.arena.drop_ref(*f);
             }
@@ -1197,7 +1190,6 @@ fn value_cmp_ref<T: Transcendental>(arena: &Arena<Value<T>>, a: &Value<T>, b: &V
             }
             cmp_ref_slices(arena, px, py)
         }
-        (Record(fx), Record(fy)) => cmp_ref_slices(arena, fx, fy),
         (Set { elems: ex, .. }, Set { elems: ey, .. }) => cmp_ref_slices(arena, ex, ey),
         (
             Array {
@@ -1283,7 +1275,6 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         Double(_) => 2,
         String(_) => 3,
         Bytes(_) => 3,
-        Record(_) => 4,
         Sum(..) => 5,
         Map { .. } => 8,
         Set { .. } => 9,
@@ -2604,9 +2595,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                             write_bottom(ir, world, *dst + base, drops);
                             return;
                         }
-                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
-                            fields.get(*field).cloned()
-                        }
+                        Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
                         _ => None,
                     };
                     // A project result is a new owner: share the field ref.
@@ -2637,15 +2626,13 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // before touching the record, so the field write below is
                     // a clean replacement.
                     let old_field: Option<ArenaRef> = match world.arena.get(new_rec) {
-                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
-                            fields.get(*field).cloned()
-                        }
+                        Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
                         _ => None,
                     };
                     let new_field = copy_owned(ir, world, sr);
                     let wrote = match new_field {
                         Some(nf) => match world.arena.get_mut(new_rec) {
-                            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
+                            Some(Value::Sum(_, fields)) => {
                                 fields[*field] = nf;
                                 true
                             }
@@ -2724,7 +2711,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // A dictionary method captures nothing: the class's type
                     // arguments are fixed by the dictionary that selected it,
                     // not by an environment.
-                    let env = match alloc_owned(ir, world, crate::arena::Value::Record(Vec::new()))
+                    let env = match alloc_owned(ir, world, crate::arena::Value::Sum(0, Vec::new()))
                     {
                         Some(r) => r,
                         None => {
@@ -2868,7 +2855,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // field, because a mis-built record would silently move the
             // capture/argument boundary `run_call` splits at.
             let mut fields: Vec<ArenaRef> = match world.arena.get(env_ref) {
-                Some(Value::Record(fs)) => {
+                Some(Value::Sum(_, fs)) => {
                     let fs = fs.clone();
                     for f in &fs {
                         let _ = world.arena.copy(*f);
@@ -2891,7 +2878,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 },
                 None => None,
             };
-            let env_owned = match alloc_owned(ir, world, Value::Record(fields)) {
+            let env_owned = match alloc_owned(ir, world, Value::Sum(0, fields)) {
                 Some(e) => e,
                 None => {
                     world.arena.drop_ref(cell);
@@ -2981,7 +2968,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 }
                 return;
             }
-            let env_ref = match alloc_owned(ir, world, Value::Record(captures)) {
+            let env_ref = match alloc_owned(ir, world, Value::Sum(0, captures)) {
                 Some(r) => r,
                 None => {
                     if let Some(m) = memo {
@@ -3041,7 +3028,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     Some(Value::Sum(c, fields)) if *c == *ctor => Some(fields.clone()),
                     // A PRODUCT is constructor 0 with no tag of its own: the
                     // `Record` shape it may still carry IS payload of tag 0.
-                    Some(Value::Record(fields)) if *ctor == 0 => Some(fields.clone()),
+                    Some(Value::Sum(0, fields)) if *ctor == 0 => Some(fields.clone()),
                     // `List`'s lazy spine: `:` carries head and tail as its two
                     // fields, and `[]` has none — the same tuple a `Sum` would
                     // hold, read from the dedicated variants.
@@ -3282,7 +3269,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         }
                     }
                 }
-                let env = alloc_owned(ir, world, Value::Record(fields));
+                let env = alloc_owned(ir, world, Value::Sum(0, fields));
                 world.value_regs[*dst + base] = match env {
                     Some(env) => alloc_owned(ir, world, Value::BuiltinCallable { op: *op, env }),
                     None => None,
@@ -3805,7 +3792,7 @@ fn indexed_assoc<T: Transcendental, const BUF: usize>(
     pair: ArenaRef,
 ) -> Result<(ArenaRef, ArenaRef), &'static str> {
     let fields = match world.arena.get(pair) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) if fields.len() == 2 => fields,
+        Some(Value::Sum(_, fields)) if fields.len() == 2 => fields,
         _ => return Err("association is not a Pair"),
     };
     Ok((fields[0], fields[1]))
@@ -3843,9 +3830,7 @@ fn array_shape<T: Transcendental, const BUF: usize>(
     // Copy the two bound field refs out of the borrow before any `&mut world`
     // call below.
     let (b0, b1) = match world.arena.get(bounds) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) if fields.len() == 2 => {
-            (fields[0], fields[1])
-        }
+        Some(Value::Sum(_, fields)) if fields.len() == 2 => (fields[0], fields[1]),
         _ => return Err("unsupported index type"),
     };
     let f0 = force(ir, world, b0, drops);
@@ -3875,7 +3860,6 @@ fn array_shape<T: Transcendental, const BUF: usize>(
             format!(
                 "{}",
                 match v {
-                    Value::Record(f) => format!("Record/{}", f.len()),
                     Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
                     Value::Int(i) => format!("Int({i})"),
                     other => format!("OTHER-{other:?}").chars().take(20).collect(),
@@ -3886,7 +3870,6 @@ fn array_shape<T: Transcendental, const BUF: usize>(
             format!(
                 "{}",
                 match v {
-                    Value::Record(f) => format!("Record/{}", f.len()),
                     Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
                     Value::Int(i) => format!("Int({i})"),
                     other => format!("OTHER-{other:?}").chars().take(20).collect(),
@@ -3903,9 +3886,7 @@ fn array_shape<T: Transcendental, const BUF: usize>(
         // `update`/`accum` fault with "unsupported index type" while 1-D and
         // `listArray` kept working.
         (Some(Value::Sum(_, lf)), Some(Value::Sum(_, hf)))
-        | (Some(Value::Record(lf)), Some(Value::Sum(_, hf)))
-        | (Some(Value::Sum(_, lf)), Some(Value::Record(hf)))
-        | (Some(Value::Record(lf)), Some(Value::Record(hf)))
+        | (Some(Value::Sum(_, lf)), Some(Value::Sum(_, hf)))
             if lf.len() == 2 && hf.len() == 2 =>
         {
             // Copy the four nested field refs out of the borrow, then resolve.
@@ -3966,7 +3947,7 @@ impl ArrayShape {
             // caller reports an out-of-range / unsupported fault).
             (ArrayShape::Dim2 { lo1, lo2, hi1, hi2 }, _) => {
                 let (x0, x1) = match world.arena.get(index) {
-                    Some(Value::Record(f)) | Some(Value::Sum(_, f)) if f.len() == 2 => (f[0], f[1]),
+                    Some(Value::Sum(_, f)) if f.len() == 2 => (f[0], f[1]),
                     _ => return None,
                 };
                 let i1 = forced_i64(ir, world, x0, drops);
@@ -4009,7 +3990,7 @@ impl ArrayShape {
             }
             ArrayShape::Dim2 { .. } => {
                 let fields = match world.arena.get(index) {
-                    Some(Value::Record(f)) | Some(Value::Sum(_, f)) if f.len() == 2 => [f[0], f[1]],
+                    Some(Value::Sum(_, f)) if f.len() == 2 => [f[0], f[1]],
                     _ => return "association index is not a Pair of Ints",
                 };
                 if forced_i64(ir, world, fields[0], drops).is_some()
@@ -4056,7 +4037,7 @@ fn alloc_int_bounds<T: Transcendental, const BUF: usize>(
             };
             fields.push(l);
             fields.push(h);
-            alloc_owned(ir, world, Value::Record(fields))
+            alloc_owned(ir, world, Value::Sum(0, fields))
         }
         (l, h) => {
             if let Some(l) = l {
@@ -5080,7 +5061,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     world.value_regs[dst] = None;
                     return;
                 };
-                let Some(env) = alloc_owned(ir, world, Value::Record(vec![])) else {
+                let Some(env) = alloc_owned(ir, world, Value::Sum(0, vec![])) else {
                     world.arena.drop_ref(cell);
                     world.arena.put_buf(elems);
                     world.value_regs[dst] = None;
@@ -5149,11 +5130,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut aborted = false;
             for pair in &assocs {
                 let fields = match world.arena.get(*pair) {
-                    Some(Value::Record(fields)) | Some(Value::Sum(_, fields))
-                        if fields.len() == 2 =>
-                    {
-                        [fields[0], fields[1]]
-                    }
+                    Some(Value::Sum(_, fields)) if fields.len() == 2 => [fields[0], fields[1]],
                     _ => {
                         fault = Some(String::from("arrayFromAssocs: association is not a Pair"));
                         aborted = true;
@@ -5301,7 +5278,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     world.value_regs[dst] = None;
                     return;
                 };
-                let Some(env) = alloc_owned(ir, world, Value::Record(vec![])) else {
+                let Some(env) = alloc_owned(ir, world, Value::Sum(0, vec![])) else {
                     world.arena.drop_ref(cell);
                     world.arena.put_buf(elems);
                     world.value_regs[dst] = None;
@@ -5371,7 +5348,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 .map(|v| match v {
                     // A `Pair` is a product — constructor 0 of its type — so it
                     // may arrive as a tagless `Record` or a `Sum(0, …)`.
-                    Value::Record(fields) | Value::Sum(_, fields) => fields.clone(),
+                    Value::Sum(_, fields) => fields.clone(),
                     _ => Vec::new(),
                 });
             let Some(fields) = bounds_fields else {
@@ -6452,7 +6429,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
     let region_id = token;
     // The captured operands, borrowed from the env record.
     let args: Vec<crate::arena::ArenaRef> = match world.arena.get(env) {
-        Some(Value::Record(fields)) => fields.clone(),
+        Some(Value::Sum(0, fields)) => fields.clone(),
         _ => Vec::new(),
     };
     // The cell handle is the first captured operand of the ref operations. A
@@ -6748,7 +6725,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                     world.arena.put_buf(elems);
                     return None;
                 };
-                let Some(env) = alloc_owned(ir, world, Value::Record(vec![])) else {
+                let Some(env) = alloc_owned(ir, world, Value::Sum(0, vec![])) else {
                     world.arena.drop_ref(cell);
                     world.arena.put_buf(elems);
                     return None;
@@ -6928,7 +6905,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
         latch_exhaustion(ir, world, "value arena (effect token)");
         return None;
     };
-    let pair = alloc_owned(ir, world, Value::Record(vec![next_state, result]));
+    let pair = alloc_owned(ir, world, Value::Sum(0, vec![next_state, result]));
     if pair.is_none() {
         latch_exhaustion(ir, world, "value arena (effect result)");
     }
@@ -7659,7 +7636,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
     };
     let pair = force_owned(ir, world, pair, drops)?;
     let payload = match world.arena.get(pair) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.get(1).copied(),
+        Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     };
     let out = payload.and_then(|p| {
@@ -7708,7 +7685,7 @@ fn newtype_payload<T: Transcendental, const BUF: usize>(
     r: crate::arena::ArenaRef,
 ) -> Option<crate::arena::ArenaRef> {
     match world.arena.get(r) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.first().copied(),
+        Some(Value::Sum(_, fields)) => fields.first().copied(),
         // The newtype's field IS the value: no node was built.
         _ => Some(r),
     }
@@ -7854,7 +7831,7 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
         .and_then(|(f, s)| apply_callable(ir, world, f, s, drops))
         .and_then(|p| force_owned(ir, world, p, drops));
     let out = pair.and_then(|p| match world.arena.get(p) {
-        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.get(1).copied(),
+        Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     });
     let out = out.and_then(|r| copy_owned(ir, world, r));
@@ -7914,7 +7891,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         // free the value being read (measured: an `orElse` whose first branch
         // succeeded lost its result — "thunk body produced no result").
         let out = pair.and_then(|p| match world.arena.get(p) {
-            Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => fields.get(1).copied(),
+            Some(Value::Sum(_, fields)) => fields.get(1).copied(),
             _ => None,
         });
         let out = out.and_then(|r| copy_owned(ir, world, r));
@@ -7983,9 +7960,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
                     // boundary, so the payload must be materialized while its
                     // cells are still alive.
                     let forced = match world.arena.get(pair) {
-                        Some(Value::Record(fields)) | Some(Value::Sum(_, fields)) => {
-                            fields.get(1).copied()
-                        }
+                        Some(Value::Sum(_, fields)) => fields.get(1).copied(),
                         _ => None,
                     };
                     let forced = forced.map(|r| force(ir, world, r, drops));
@@ -8149,7 +8124,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    variables and the REST are the function's arguments. The boundary is
     //    the fragment's own capture count — an exact number, not a difference.
     let cell_base = world.frag_cells.len();
-    if let Some(Value::Record(fields)) = world.arena.get(env_ref) {
+    if let Some(Value::Sum(0, fields)) = world.arena.get(env_ref) {
         // Clone the field refs so the arena can be borrowed mutably while the
         // capture cells are allocated below.
         let fields = fields.clone();
@@ -8979,7 +8954,7 @@ mod value_track_tests {
         let (ir, mut world) = prog_with(vec![], 0, 0);
         let lo = world.arena.alloc(Value::Int(0)).unwrap();
         let hi = world.arena.alloc(Value::Int(2)).unwrap();
-        let bounds = world.arena.alloc(Value::Record(vec![lo, hi])).unwrap();
+        let bounds = world.arena.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
         let e0 = world.arena.alloc(Value::Int(10)).unwrap();
         let e1 = world.arena.alloc(Value::Int(20)).unwrap();
         let arr = world
@@ -9156,7 +9131,7 @@ mod value_track_tests {
             world.arena.alloc(Value::Int(1)).unwrap(),
             world.arena.alloc(Value::Int(1)).unwrap(),
         );
-        let cell = world.arena.alloc(Value::Record(vec![a, b])).unwrap();
+        let cell = world.arena.alloc(Value::Sum(0, vec![a, b])).unwrap();
         assert_eq!(
             dim2.offset(&ir, &mut world, cell, &mut drops),
             Some(3),
@@ -9169,7 +9144,7 @@ mod value_track_tests {
             world.arena.alloc(Value::Int(0)).unwrap(),
             world.arena.alloc(Value::Int(2)).unwrap(),
         );
-        let bad = world.arena.alloc(Value::Record(vec![c1, c2])).unwrap();
+        let bad = world.arena.alloc(Value::Sum(0, vec![c1, c2])).unwrap();
         assert_eq!(
             dim2.offset(&ir, &mut world, bad, &mut drops),
             None,
@@ -9482,8 +9457,8 @@ mod value_cmp_tests {
         );
 
         // Record: field order.
-        let r1 = a.alloc(Value::Record(vec![f1])).unwrap();
-        let r2 = a.alloc(Value::Record(vec![f2])).unwrap();
+        let r1 = a.alloc(Value::Sum(0, vec![f1])).unwrap();
+        let r2 = a.alloc(Value::Sum(0, vec![f2])).unwrap();
         assert!(value_cmp(&a, r1, r2) < 0, "record field order");
 
         // List: lexicographic, shorter is less when prefixes match.
@@ -9617,7 +9592,7 @@ mod lazy_track_tests {
     }
 
     fn empty_env(_ir: &Ir, world: &mut WorldState<f32, 256>) -> ArenaRef {
-        world.arena.alloc(Value::Record(vec![])).unwrap()
+        world.arena.alloc(Value::Sum(0, vec![])).unwrap()
     }
 
     fn alloc_thunk(
@@ -9893,7 +9868,7 @@ mod lazy_track_tests {
         // rc > 1), so this also exercises the shared-cell mutation path that
         // used to debug-assert on rc == 1.
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![self_ref_fragment()]);
-        let env = world.arena.alloc(Value::Record(vec![])).unwrap();
+        let env = world.arena.alloc(Value::Sum(0, vec![])).unwrap();
         let cell = world
             .arena
             .alloc(Value::ThunkCell(ThunkState::Unforced))
@@ -9909,7 +9884,7 @@ mod lazy_track_tests {
             .unwrap();
         // The env record holds the thunk itself (its field 0 is `t`), so the
         // body's capture read of field 0 produces a self-referential copy.
-        if let Value::Record(fields) = world.arena.get_mut(env).unwrap() {
+        if let Value::Sum(_, fields) = world.arena.get_mut(env).unwrap() {
             fields.push(t);
         }
         let mut drops = Vec::new();
@@ -9935,7 +9910,7 @@ mod lazy_track_tests {
         // forcing either must not assert on the cell's rc and both see the
         // memoized result.
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![const7_fragment()]);
-        let env = world.arena.alloc(Value::Record(vec![])).unwrap();
+        let env = world.arena.alloc(Value::Sum(0, vec![])).unwrap();
         let cell = world
             .arena
             .alloc(Value::ThunkCell(ThunkState::Unforced))

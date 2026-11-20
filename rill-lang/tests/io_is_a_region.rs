@@ -122,9 +122,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
                 continue;
             }
             match world.arena().get(r) {
-                Some(Value::Record(fs))
-                | Some(Value::Sum(_, fs))
-                | Some(Value::Set { elems: fs }) => {
+                Some(Value::Sum(_, fs)) | Some(Value::Set { elems: fs }) => {
                     stack.extend(fs.iter().copied());
                 }
                 Some(Value::Sum(_, ps)) => stack.extend(ps.iter().copied()),

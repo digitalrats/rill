@@ -2,8 +2,10 @@
 //! its constructor builds has to be the shape its pattern destructures.
 //!
 //! Measured on the tree before this file: `data P = P { x: Double }` built a
-//! tagless `Value::Record`, while `ValueMatch`/`BranchCtor` read a constructor
-//! TAG. `f (P r) = 1.0` therefore passed (the body never reads `r`) while
+//! TAGLESS value, while `ValueMatch`/`BranchCtor` read a constructor TAG. (That
+//! second representation, `Value::Record`, has since been removed: a product is
+//! `Value::Sum(0, fields)` like every other constructor, so there is one shape
+//! to read and no tag/field disagreement to have.) `f (P r) = 1.0` therefore passed (the body never reads `r`) while
 //! `f (P r) = r` silently produced no value and the first use of it faulted
 //! with "operand is absent". `data S = MkS Double` — the same program as a
 //! one-constructor sum — worked, so the defect was the representation, not the

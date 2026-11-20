@@ -71,7 +71,7 @@ fn map_combinator_over_fixed_shape() {
          main = pair_map double (Tuple2 { x: 1.0, y: 2.0 })");
     let v = prog.result().unwrap();
     match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Record(fields) | rill_lang::arena::Value::Sum(_, fields) => {
+        rill_lang::arena::Value::Sum(_, fields) => {
             assert_eq!(fields.len(), 2);
             let x = prog.arena().get(fields[0]).unwrap();
             let y = prog.arena().get(fields[1]).unwrap();

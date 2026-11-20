@@ -53,8 +53,6 @@ pub enum ValueKind {
     Double,
     /// String value.
     String,
-    /// Record with named fields stored as arena refs.
-    Record,
     /// Sum-type constructor invocation with a payload of arena refs.
     Sum,
     /// A callable value (unified closure/thunk): captured environment record,
@@ -268,8 +266,6 @@ pub enum Value<T: rill_core::math::Transcendental> {
     // representations, which is the defect this change removes.
     /// String payload.
     String(String),
-    /// Record fields, one arena ref per field.
-    Record(Vec<ArenaRef>),
     /// Constructor index plus one arena ref per constructor argument.
     ///
     /// Every Haskell 2010 data value is this shape, `Bool` included: a
@@ -465,7 +461,6 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::Double(_) => ValueKind::Double,
             Value::Bytes(_) => ValueKind::Bytes,
             Value::String(_) => ValueKind::String,
-            Value::Record(_) => ValueKind::Record,
             Value::Sum(_, _) => ValueKind::Sum,
             Value::Callable { .. } => ValueKind::Callable,
             Value::Map { .. } => ValueKind::Map,
@@ -558,7 +553,7 @@ impl<T: rill_core::math::Transcendental> Value<T> {
 impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
     fn visit_refs(&self, mut f: impl FnMut(ArenaRef)) {
         match self {
-            Value::Record(fields) | Value::Sum(_, fields) => {
+            Value::Sum(_, fields) => {
                 for &x in fields {
                     f(x);
                 }
@@ -620,7 +615,6 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
     fn clone_pooled(&self, pool: &mut BufferPool) -> Result<Self, ArenaError> {
         // Pool-aware clone: read the shape, borrow a payload buffer, copy refs.
         let shape: Option<(u8, usize)> = match self {
-            Value::Record(fields) => Some((0, fields.len())),
             Value::Sum(_, fields) => Some((1, fields.len())),
             Value::Set { elems } => Some((3, elems.len())),
             // The pooled buffer serves the element refs, exactly like the List/Set
@@ -636,10 +630,6 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
         }
         let mut buf = pool.take(n).ok_or(ArenaError::CapacityExceeded)?;
         match (kind, self) {
-            (0, Value::Record(fields)) => {
-                buf.extend_from_slice(fields);
-                Ok(Value::Record(buf))
-            }
             (1, Value::Sum(c, fields)) => {
                 buf.extend_from_slice(fields);
                 Ok(Value::Sum(*c, buf))
@@ -661,7 +651,7 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
 
     fn detach_payload(&mut self) -> Option<Vec<ArenaRef>> {
         match self {
-            Value::Record(fields) | Value::Sum(_, fields) => Some(std::mem::take(fields)),
+            Value::Sum(_, fields) => Some(std::mem::take(fields)),
             Value::Set { elems } => Some(std::mem::take(elems)),
             // The pooled payload is EXACTLY the element refs: `bounds` is
             // copied by value, never pooled — symmetric with the shape arm in
@@ -691,7 +681,7 @@ mod tests {
     #[test]
     fn thunk_visits_env_and_cell() {
         let mut a: Arena<Value<f32>> = Arena::with_capacity(16);
-        let env = a.alloc(Value::Record(vec![])).unwrap();
+        let env = a.alloc(Value::Sum(0, vec![])).unwrap();
         let cell = a.alloc(Value::ThunkCell(ThunkState::Unforced)).unwrap();
         let t = a
             .alloc(Value::Callable {
@@ -723,7 +713,7 @@ mod tests {
         let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
         let lo = a.alloc(Value::Int(0)).unwrap();
         let hi = a.alloc(Value::Int(2)).unwrap();
-        let bounds = a.alloc(Value::Record(vec![lo, hi])).unwrap();
+        let bounds = a.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
         let e0 = a.alloc(Value::Int(10)).unwrap();
         let e1 = a.alloc(Value::Int(20)).unwrap();
         let e2 = a.alloc(Value::Int(30)).unwrap();
@@ -745,7 +735,7 @@ mod tests {
         a.pool = BufferPool::new(8, false); // budget one class-0 buffer
         let lo = a.alloc(Value::Int(0)).unwrap();
         let hi = a.alloc(Value::Int(2)).unwrap();
-        let bounds = a.alloc(Value::Record(vec![lo, hi])).unwrap();
+        let bounds = a.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
         let e0 = a.alloc(Value::Int(10)).unwrap();
         let e1 = a.alloc(Value::Int(20)).unwrap();
         let e2 = a.alloc(Value::Int(30)).unwrap();
@@ -780,7 +770,7 @@ mod tests {
         let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
         let lo = a.alloc(Value::Int(0)).unwrap();
         let hi = a.alloc(Value::Int(2)).unwrap();
-        let bounds = a.alloc(Value::Record(vec![lo, hi])).unwrap();
+        let bounds = a.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
         let e0 = a.alloc(Value::Int(10)).unwrap();
         let e1 = a.alloc(Value::Int(20)).unwrap();
         let e2 = a.alloc(Value::Int(30)).unwrap();

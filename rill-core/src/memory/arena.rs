@@ -354,8 +354,8 @@ impl<V: ArenaValue> Arena<V> {
 mod tests {
     use super::*;
 
-    /// Test payload: a "record" owning child refs, with a pool-backed payload
-    /// Vec (mirrors `Value::Record`).
+    /// Test payload: a value owning child refs, with a pool-backed payload
+    /// Vec (mirrors `Value::Sum`).
     #[derive(Debug, Clone, PartialEq)]
     struct Node {
         kids: Vec<ArenaRef>,

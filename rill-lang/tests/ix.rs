@@ -105,7 +105,7 @@ fn fault(src: &str) -> String {
 /// The two field VALUES of a `Tuple2` record output, resolved through the arena.
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
-        Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
+        Value::Sum(_, fields) if fields.len() == 2 => fields,
         other => panic!("expected a Tuple2 record, got {other:?}"),
     };
     (
@@ -123,9 +123,7 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 /// field as a LIST must take the ref rather than the clone.
 fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
     match v {
-        Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => {
-            (fields[0], fields[1])
-        }
+        Value::Sum(_, fields) if fields.len() == 2 => (fields[0], fields[1]),
         other => panic!("expected a Tuple2 record, got {other:?}"),
     }
 }

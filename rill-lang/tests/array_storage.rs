@@ -57,9 +57,7 @@ fn fault(src: &str) -> String {
 /// The two field refs of a `Tuple2` record output.
 fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
     match v {
-        Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => {
-            (fields[0], fields[1])
-        }
+        Value::Sum(_, fields) if fields.len() == 2 => (fields[0], fields[1]),
         other => panic!("expected a Tuple2 record, got {other:?}"),
     }
 }

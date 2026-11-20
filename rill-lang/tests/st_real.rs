@@ -47,7 +47,7 @@ fn two_runst_regions_are_isolated() {
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().unwrap();
     let fields = match prog.arena().get(v).unwrap() {
-        Value::Record(fields) | Value::Sum(_, fields) => fields.clone(),
+        Value::Sum(_, fields) => fields.clone(),
         other => panic!("expected the Tuple2 record, got {other:?}"),
     };
     assert_eq!(fields.len(), 2, "the Tuple2 must have two fields");

@@ -35,8 +35,6 @@ pub enum SharedValue {
     Double(f64),
     /// A string.
     String(String),
-    /// A record: field order is the declaration's, so a flat vector preserves it.
-    Record(Vec<SharedValue>),
     /// A sum-type constructor: its tag plus the payload values.
     Sum(u32, Vec<SharedValue>),
     /// A list, in `Cons`/`Nil` shape (so a lazy spine keeps its structure).
@@ -115,12 +113,6 @@ pub fn to_shared<'a, T: Transcendental>(
         Value::Int(i) => SharedValue::Int(*i),
         Value::Double(d) => SharedValue::Double(*d),
         Value::String(s) => SharedValue::String(s.clone()),
-        Value::Record(fields) => SharedValue::Record(
-            fields
-                .iter()
-                .map(|f| deref(*f, get))
-                .collect::<Result<_, _>>()?,
-        ),
         Value::Sum(tag, fields) => SharedValue::Sum(
             *tag,
             fields
@@ -190,7 +182,6 @@ pub fn from_shared<T: Transcendental>(
         SharedValue::Int(i) => Value::Int(*i),
         SharedValue::Double(d) => Value::Double(*d),
         SharedValue::String(s) => Value::String(s.clone()),
-        SharedValue::Record(fields) => Value::Record(rebuild(fields, alloc)?),
         SharedValue::Sum(tag, fields) => Value::Sum(*tag, rebuild(fields, alloc)?),
         SharedValue::Cons(h, t) => Value::Cons(from_shared(h, alloc)?, from_shared(t, alloc)?),
         SharedValue::Nil => Value::Nil,

@@ -111,7 +111,7 @@ fn fault(src: &str) -> String {
 /// The two field VALUES of a `Tuple2` record, resolved through the arena.
 fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
-        Value::Record(fields) | Value::Sum(_, fields) if fields.len() == 2 => fields,
+        Value::Sum(_, fields) if fields.len() == 2 => fields,
         other => panic!("expected a Tuple2 record, got {other:?}"),
     };
     (
