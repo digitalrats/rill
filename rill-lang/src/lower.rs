@@ -4556,8 +4556,9 @@ impl<'a> Lowerer<'a> {
                                 });
                             };
                             // THE DICTIONARY PATH comes FIRST, and it is the
-                            // SAME mechanism a constructor-class method uses
-                            // (`ValueLoadDict` + slot + `ValueCallFunc`).
+                            // SAME mechanism a constructor-class method uses:
+                            // the table picks the body, and the call is an
+                            // ordinary application of it.
                             //
                             // GHC passes a method's dictionary as a PARAMETER and
                             // compiles a class default ONCE (`succ = toEnum . (+1)
@@ -8527,12 +8528,12 @@ impl<'a> Lowerer<'a> {
         ) {
             no!("slot not a fragment");
         }
-        // The slot's FRAGMENT must capture NOTHING. `ValueLoadDictSlot` builds
-        // its callable with an EMPTY env ("a dictionary method captures nothing:
-        // the class's type arguments are fixed by the dictionary that selected
-        // it"), so a slot whose body closes over a parameter would be called with
-        // no environment and read an unbound capture — measured as a `run_call`
-        // capture-count mismatch. A multi-parameter method is exactly that case
+        // The slot's FRAGMENT must capture NOTHING: a dictionary method's body
+        // is applied with an EMPTY env, because the class's type arguments are
+        // fixed by the dictionary that selected it. A slot whose body closes
+        // over a parameter would read an unbound capture — measured as a
+        // `run_call` capture-count mismatch. A multi-parameter method is exactly
+        // that case
         // (its inner level closes over the head parameter), so it stays on the
         // inline path until the slot shape can carry an env.
         let fragment_id = match desc.methods.get(slot) {
@@ -8588,15 +8589,15 @@ impl<'a> Lowerer<'a> {
         }
         // THE CALL IS A CALL. The slot already names a compiled method body, and
         // the dictionary that selected it is a static table entry (`dict_for` is
-        // a pure lookup of `(class, type)` — `dict` below is a literal index).
-        // So `ValueLoadDict` + `ValueLoadDictSlot` only turn a KNOWN fragment
-        // into a callable through the arena, and the arena value is thrown away
-        // by the very next instruction.
+        // a pure lookup of `(class, type)`). A method is therefore an ordinary
+        // function once the table has chosen it (Haskell 2010 has no objects
+        // with internal state, so nothing distinguishes it from a free
+        // function), and it is lowered as exactly that: the fragment as a
+        // callable, applied once per argument.
         //
-        // MEASURED: every `ValueLoadDictSlot` in the suite takes its dictionary
-        // register from a `ValueLoadDict { dict: <literal> }` — 32 of 32 across
-        // the probe programs, ZERO non-literal. The instruction pair therefore
-        // carries no information the lowering site does not already hold.
+        // MEASURED: every dispatch site of the suite resolves its dictionary
+        // from a table index known at compile time — ZERO dynamic ones — so no
+        // dictionary value survives into the IR.
         //
         // A method call is an ordinary application of a method BODY (Haskell
         // 2010 §4.3.3: a class method is an ordinary variable), so it is

@@ -137,15 +137,16 @@ fn the_component_dictionary_is_IN_USE_not_inlined() {
     // instruction.
     //
     // An earlier version of this test asserted that the tuple's `show` fragment
-    // contains a `ValueLoadDict`/`ValueLoadDictSlot` instruction. That is a
-    // statement about the IR's SHAPE, and it was both too strong and too weak:
-    // too weak because a fragment that copies a component's body satisfies
-    // nothing about sharing, and too strong because the dictionary index is
-    // resolved at lowering — once the slot is known, reading it back through an
-    // instruction is the same act as naming the fragment. Measured: the tuple's
-    // `show` is a DIFFERENT fragment for each element type even while the
-    // instruction was present (`Tuple2 Int Int` → F31, `Tuple2 ([] Char) ([] Char)`
-    // → F27), so the assertion never witnessed what its comment claimed.
+    // contains a dictionary-loading instruction. That was a statement about the
+    // IR's SHAPE, and it was both too strong and too weak: too weak because a
+    // fragment that copies a component's body satisfies nothing about sharing,
+    // and too strong because the dictionary index is resolved at lowering —
+    // once the slot is known, naming the fragment IS the dispatch. Measured:
+    // the tuple's `show` is a DIFFERENT fragment for each element type even
+    // while the instruction was present (`Tuple2 Int Int` → F31,
+    // `Tuple2 ([] Char) ([] Char)` → F27), so the assertion never witnessed
+    // what its comment claimed. The instruction pair is gone now, and this test
+    // measures the property instead.
     //
     // What actually holds, and what this test now pins:
     //

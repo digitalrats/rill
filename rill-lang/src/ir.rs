@@ -1010,39 +1010,6 @@ pub enum ValueInstr {
         /// Newtype value register.
         src: usize,
     },
-    /// Load the dictionary built for `dict` into a value register.
-    ///
-    /// `dict` indexes [`Ir::dicts`]. [`WorldState::seat`](crate::program::WorldState::seat)
-    /// materialises the table once, before execution, so this instruction only
-    /// reads an existing arena slot — it allocates nothing and is safe on the
-    /// RT path.
-    ///
-    /// This is the first half of dictionary dispatch (System FC: a method call
-    /// receives its dictionary as an argument): the second half reads a method
-    /// slot out of the loaded dictionary with [`ValueLoadDictSlot`].
-    ValueLoadDict {
-        /// Destination value register.
-        dst: usize,
-        /// Index into [`Ir::dicts`].
-        dict: usize,
-    },
-    /// Read one method slot out of a dictionary value.
-    ///
-    /// The result is a first-class callable: a slot holding a compiled
-    /// fragment becomes a [`Value::Callable`](crate::arena::Value::Callable)
-    /// over that fragment with no captured environment, and a slot holding a
-    /// kernel becomes a [`Value::BuiltinCallable`](crate::arena::Value::BuiltinCallable)
-    /// for it. Both are then applied with [`ValueApply`](Self::ValueApply), so
-    /// dispatch needs no call instruction of its own.
-    ValueLoadDictSlot {
-        /// Destination value register.
-        dst: usize,
-        /// Value register holding the dictionary.
-        dict: usize,
-        /// Slot index in the class's declaration order (the same order
-        /// [`DictDesc::methods`] uses).
-        slot: usize,
-    },
     /// Apply a first-class callable.
     ///
     /// ONE argument, because every function in this language is UNARY
