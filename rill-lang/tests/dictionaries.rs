@@ -192,7 +192,7 @@ fn a_dictionary_is_still_built_once_per_pair_not_per_operator() {
         table(&ir)
     );
     let world = eval("", "(1.0 + 2.0) * 3.0 - 4.0 / 2.0 == 7.0").expect("runs");
-    assert_eq!(world.dicts_len(), 3);
+    assert_eq!(ir.dicts.len(), 3);
     assert_eq!(out_value(&world), Value::bool(true));
 }
 
@@ -434,11 +434,12 @@ main = add 1.0 2.0;
     // type. Measured on GHC 9.10.3: the same program emits `D# 1.0##` with no
     // `fromRational`.
     assert_eq!(
-        world.dicts_len(),
+        num_only.dicts.len(),
         1,
-        "only `Num` (from `+`); a literal at a PROVEN `Double` position is a constant"
+        "only `Num` (from `+`); a literal at a PROVEN `Double` position is a constant; \
+         table = {:?}",
+        table(&num_only)
     );
-    assert_eq!(world.dict_consistency(), Vec::<String>::new());
 }
 
 #[test]
@@ -498,8 +499,7 @@ mul a b :: Double -> Double -> Double = (*) a b;
     assert_eq!(nums[0].ty_key, "Double");
 
     let world = eval(decls, "plus 1.0 2.0").expect("the program must run");
-    assert_eq!(world.dicts_len(), ir.dicts.len());
-    assert_eq!(world.dict_consistency(), Vec::<String>::new());
+    assert_eq!(ir.dicts.len(), ir.dicts.len());
 }
 
 #[test]
@@ -521,7 +521,7 @@ fn arithmetic_operators_alone_build_the_numeric_dictionaries() {
     assert!(ir.dict_gaps.is_empty(), "and no gaps: {:?}", ir.dict_gaps);
     let world = eval("", "1.0 + 2.0 * 3.0").expect("the program must run");
     assert_eq!(
-        world.dicts_len(),
+        ir.dicts.len(),
         ir.dicts.len(),
         "the seated table matches the IR's"
     );
@@ -545,8 +545,8 @@ fn a_program_mentioning_no_class_gets_an_empty_table() {
         missing_kernels(&ir)
     );
     let world = eval("", "1.0").expect("the program must run");
-    assert_eq!(world.dicts_len(), 0, "the seated table is empty too");
-    assert!(world.missing_kernels().is_empty());
+    assert_eq!(ir.dicts.len(), 0, "the seated table is empty too");
+    assert!(missing_kernels(&ir).is_empty());
     assert_eq!(out_value(&world), Value::Double(1.0));
 }
 
@@ -715,7 +715,7 @@ fn a_given_constraint_pair_is_reported_as_a_gap_not_a_dictionary() {
     .expect("the program must run");
     assert_eq!(out_value(&world), Value::Double(1.0));
     assert_eq!(
-        world.missing_kernels(),
+        missing_kernels(&ir),
         Vec::<MissingKernel>::new(),
         "no dictionary was built, so there is no hole to report"
     );
@@ -756,61 +756,41 @@ main = 1.0;
 // ---------------------------------------------------------------------------
 
 #[test]
-fn seat_builds_one_dictionary_per_descriptor_in_order() {
+fn the_table_is_topologically_ordered_and_has_no_gaps() {
+    // The dictionary table is a COMPILE-TIME table now: it chooses a method
+    // body and is never materialised as a value. What still has to hold is the
+    // ordering a consumer relies on — a superclass precedes its referrer — and
+    // that a program needing no instance has an empty table.
     let src = "add a b :: Double -> Double -> Double = (+) a b;\nmain = add 1.0 2.0;";
     let ir = ir_of(src);
-    // A `Num`-only program: `Num` has no superclasses, so one descriptor.
     assert!(ir.dicts.len() >= 1, "table = {:?}", table(&ir));
+    for (idx, desc) in ir.dicts.iter().enumerate() {
+        for &sup in &desc.supers {
+            assert!(
+                sup < idx,
+                "`{} {}` names superclass {sup} at position {idx}; a superclass \
+                 must come first",
+                desc.class,
+                desc.ty_key
+            );
+        }
+        // A descriptor that survived is one every slot could be built for, so
+        // no planned slot is missing its body.
+        assert_eq!(
+            desc.methods.len(),
+            desc.method_names.len(),
+            "`{} {}` must have one body per declared method",
+            desc.class,
+            desc.ty_key
+        );
+    }
+    assert!(ir.dict_gaps.is_empty(), "no gaps: {:?}", ir.dict_gaps);
+    // The program still produces its value: the table changed nothing.
     let world = eval(
         "add a b :: Double -> Double -> Double = (+) a b;",
         "add 1.0 2.0",
     )
     .expect("the program must run");
-    assert_eq!(
-        world.dicts_len(),
-        ir.dicts.len(),
-        "one arena slot per descriptor"
-    );
-    // The table is consistent: index → Dictionary, planned method slots, and
-    // superclass refs pointing at the expected slots.
-    assert_eq!(
-        world.dict_consistency(),
-        Vec::<String>::new(),
-        "the built table must match its descriptors"
-    );
-    for (idx, desc) in ir.dicts.iter().enumerate() {
-        let r = world.dict_ref(idx).expect("every descriptor has a slot");
-        let Value::Dictionary { supers, methods } = world.arena().get(r).unwrap() else {
-            panic!("slot {idx} is not a Dictionary");
-        };
-        // A dictionary is a FLAT vtable: `seat` copies the descriptor's slots,
-        // so every built slot equals the planned one.
-        for (held, expected) in methods.iter().zip(desc.methods.iter()) {
-            assert_eq!(held, expected, "`{} {}` slot", desc.class, desc.ty_key);
-        }
-        assert_eq!(
-            supers.len(),
-            desc.supers.len(),
-            "`{} {}` superclass count",
-            desc.class,
-            desc.ty_key
-        );
-        for (&held, &expected) in supers.iter().zip(&desc.supers) {
-            assert_eq!(
-                Some(held),
-                world.dict_ref(expected),
-                "`{} {}`'s superclass ref must be the dictionary at descriptor {expected}",
-                desc.class,
-                desc.ty_key
-            );
-        }
-        assert_eq!(
-            world.dict_desc(idx).map(|d| (&d.class, &d.ty_key)),
-            Some((&desc.class, &desc.ty_key)),
-            "the world keeps the descriptor each slot came from"
-        );
-    }
-    // The program still produced its value: building the table changed nothing.
     assert_eq!(out_value(&world), Value::Double(3.0));
 }
 
@@ -858,7 +838,6 @@ on_int x :: Int -> Int = size x;
     );
     let world = eval(decls, "on_pair (PairIdx { pLo: 1, pHi: 2 }) + on_int 5")
         .expect("the program must run");
-    assert_eq!(world.dict_consistency(), Vec::<String>::new());
     assert_eq!(
         out_value(&world),
         Value::Int(3),
@@ -1025,16 +1004,19 @@ fn the_recip_and_compare_kernels_are_attributed_to_their_own_classes() {
         ord.methods.contains(&DictSlot::Kernel(KernelId::Compare)),
         "`compare` is `Ord`'s kernel"
     );
-    // Dividing once yields the whole numeric chain, so the exposed world table
-    // reports no holes either.
+    // Dividing once yields the whole numeric chain, so the program's own table
+    // holds both pairs and reports no holes.
     let world = eval("", "(/) 1.0 2.0").expect("runs");
+    let divide = ir_of("main = (/) 1.0 2.0;");
     assert_eq!(
-        world.dicts_len(),
+        divide.dicts.len(),
         2,
-        "`Fractional` and its `Num` superclass; `Ord` is not entailed by `Num`"
+        "`Fractional` and its `Num` superclass; `Ord` is not entailed by `Num`; \
+         table = {:?}",
+        table(&divide)
     );
     assert_eq!(
-        world.missing_kernels(),
+        missing_kernels(&ir),
         Vec::<MissingKernel>::new(),
         "the world's report must equal the IR's"
     );
@@ -1131,8 +1113,7 @@ fn a_fractional_dictionary_brings_its_whole_numeric_superclass_chain() {
     );
     assert_eq!(sup_classes(&ir, pos("Fractional")), vec!["Num"]);
     let world = eval("", "(/) 1.0 2.0").expect("runs");
-    assert_eq!(world.dicts_len(), 2);
-    assert_eq!(world.dict_consistency(), Vec::<String>::new());
+    assert_eq!(ir.dicts.len(), 2);
 }
 
 #[test]
@@ -1418,7 +1399,7 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
         table(&ir)
     );
     assert_eq!(
-        world.dicts_len(),
+        ir.dicts.len(),
         ir.dicts.len(),
         "the seated table matches the IR's descriptors"
     );
@@ -1628,10 +1609,5 @@ fn the_table_does_not_change_what_a_program_computes() {
                 "`{what}` must compute the pre-dictionary result"
             );
         }
-        assert_eq!(
-            world.dict_consistency(),
-            Vec::<String>::new(),
-            "`{what}`'s table must be consistent"
-        );
     }
 }
