@@ -2311,6 +2311,32 @@ fn instr_name(i: &ValueInstr) -> String {
 }
 
 impl Ir {
+    /// Whether this program SUSPENDS any call, i.e. was lowered under the
+    /// lazy (`Mode::Complete`) model.
+    ///
+    /// This is the question a memory policy must ask, not "which mode did the
+    /// caller name": a program with no suspended call has no thunks, so it needs
+    /// no room to keep them alive, whatever mode was requested. MEASURED on
+    /// `main = do { return () }`: the IR carries no suspending instruction in
+    /// strict mode and does in complete mode.
+    ///
+    /// The answer lives on the IR (not in a config) because it is a property of
+    /// the CODE: two worlds seating the same `Ir` must reach the same conclusion.
+    pub fn suspends_calls(&self) -> bool {
+        let in_fragment = |f: &FragmentIr| {
+            f.value_blocks
+                .iter()
+                .flat_map(|b| &b.instrs)
+                .any(ValueInstr::is_suspended)
+        };
+        self.fragments.iter().any(|f| in_fragment(f))
+            || self
+                .decls
+                .iter()
+                .filter_map(|d| d.fragment.as_ref())
+                .any(in_fragment)
+    }
+
     /// The declaration named `name`, if `module Main` declares one.
     ///
     /// This is how a runner chooses its entry: the compiler no longer does.

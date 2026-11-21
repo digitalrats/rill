@@ -92,7 +92,7 @@ struct Slot {
 
 /// A monotonic-with-reuse byte arena that hands out 8-aligned pages by size
 /// class.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PageSource {
     /// Indexed by class (`log2(bytes)`); an entry exists once its class is first
     /// requested, so a world that never asks for large pages never reserves them.
@@ -101,12 +101,61 @@ pub struct PageSource {
     live: usize,
     /// Page slots ever created (live or free).
     slots: usize,
+    /// Ceiling on [`capacity_bytes`](Self::capacity_bytes): once the created
+    /// slots reach it, a request for a NEW page answers `None` and the caller
+    /// (the arena, the buffer pool) reports its own exhaustion.
+    ///
+    /// This is the one limit that means "bytes": every page is
+    /// `1 << class` bytes and a class never mixes sizes, so a page count and a
+    /// byte total describe the same budget up to the size-class rounding.
+    /// `usize::MAX` is "no ceiling" and is what [`new`](Self::new) uses.
+    ///
+    /// The limit is charged on CREATION, never on reuse: a released slot stays
+    /// allocated and is handed back for free, so a program that recycles pages
+    /// is never refused for having been large once.
+    limit_bytes: usize,
+}
+
+impl Default for PageSource {
+    fn default() -> Self {
+        Self {
+            classes: Vec::new(),
+            live: 0,
+            slots: 0,
+            limit_bytes: usize::MAX,
+        }
+    }
 }
 
 impl PageSource {
     /// A source with no pages; each class is created on its first request.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// [`new`](Self::new) with a ceiling of `bytes` on created pages.
+    pub fn with_limit(bytes: usize) -> Self {
+        Self {
+            limit_bytes: bytes,
+            ..Self::default()
+        }
+    }
+
+    /// The ceiling on created pages (`usize::MAX` when unlimited).
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    /// Whether one more page of `bytes` would fit under the ceiling.
+    ///
+    /// A caller that can do something else with a refusal (the arena returns
+    /// `CapacityExceeded` and the run latches a clean `ProcessError`) asks this
+    /// BEFORE growing, so the "no budget" path never panics.
+    pub fn has_room(&self, bytes: usize) -> bool {
+        match Self::page_bytes(bytes) {
+            Some(page) => self.capacity_bytes().saturating_add(page) <= self.limit_bytes,
+            None => false,
+        }
     }
 
     /// The class a request of `bytes` maps to: the request rounded up to a power
@@ -128,7 +177,8 @@ impl PageSource {
     }
 
     /// A fresh page of at least `bytes` bytes, reusing a released slot of the
-    /// same class first. `None` when `bytes` exceeds the page limit.
+    /// same class first. `None` when `bytes` exceeds the page limit or the
+    /// source's byte ceiling would be crossed.
     ///
     /// The caller receives a page whose contents are **zero**, so a constructor
     /// never exposes a previous owner's samples.
@@ -138,6 +188,10 @@ impl PageSource {
         if self.classes.len() <= idx {
             self.classes.resize_with(idx + 1, || None);
         }
+        // Read the ceiling BEFORE borrowing the class entry: the check needs
+        // `&self` and the entry borrow is `&mut`.
+        let limit_bytes = self.limit_bytes;
+        let created = self.capacity_bytes();
         let entry = self.classes[idx].get_or_insert_with(Class::default);
         let slot = match entry.free.pop() {
             Some(reused) => {
@@ -148,6 +202,13 @@ impl PageSource {
                 reused
             }
             None => {
+                // The ceiling is charged on CREATION. Reuse above is free: the
+                // slot is already counted in `capacity_bytes`, so a recycling
+                // program can never be refused for having been large once.
+                let page_bytes_total = 1usize << class;
+                if created.saturating_add(page_bytes_total) > limit_bytes {
+                    return None;
+                }
                 let words = (1usize << class) / core::mem::size_of::<u64>();
                 entry.slots.push(Slot {
                     data: vec![0u64; words].into_boxed_slice(),

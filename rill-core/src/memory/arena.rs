@@ -303,18 +303,31 @@ impl<V: ArenaValue> Arena<V> {
 
     /// Allocate a slot holding `val`. `Err((.., val))` when the arena is full —
     /// the value is returned so the caller can release its children.
+    ///
+    /// Full means either "no free slot and growth is disabled" or "no free slot
+    /// and the page source's byte ceiling would be crossed by another page". The
+    /// two answer the same way on purpose: the caller latches ONE exhaustion
+    /// outcome, and growing past the ceiling must not become a panic.
     pub fn alloc(&mut self, val: V) -> Result<ArenaRef, (ArenaError, V)> {
         let idx = match self.free {
             Some(idx) => idx,
             None if self.pool.growable => {
                 // `growable-arena` (non-RT): append a page and link its slots.
+                // The append can still be REFUSED — a byte ceiling is a budget,
+                // not an absence of one — so it answers `false` rather than
+                // panicking.
+                //
+                // `try_push_chunk` hands `make` a GLOBAL slot index, so the
+                // chunk's last slot is `base + chunk_cap - 1` and it must end
+                // the free list; a `Some` there would walk off the last page.
                 let base = self.slots.len();
-                let page_cap = self.slots.chunk_cap();
-                let last = base + page_cap;
-                self.slots.push_chunk(|i| Slot::Free {
-                    next: (i + 1 < last).then_some((i + 1) as ArenaRef),
-                });
-                self.capacity += page_cap;
+                let last = base + self.slots.chunk_cap() - 1;
+                if !self.slots.try_push_chunk(|i| Slot::Free {
+                    next: (i < last).then_some((i + 1) as ArenaRef),
+                }) {
+                    return Err((ArenaError::CapacityExceeded, val));
+                }
+                self.capacity += self.slots.chunk_cap();
                 base as ArenaRef
             }
             None => return Err((ArenaError::CapacityExceeded, val)),

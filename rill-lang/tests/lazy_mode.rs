@@ -440,19 +440,26 @@ main = case (head (cons (1.0 + a) [])) of { Nothing -> 0.0; Just x -> x }";
 }
 
 #[test]
-fn deep_recursion_is_latched_error_not_panic() {
-    // I1 regression: a deep-but-finite recursion exceeds the pre-allocated
-    // call-scratch/arena, which must surface as a latched ProcessError (plan
-    // §10), not a debug panic or a silent `None`/`Bottom`. Under the single-run
-    // surface the latched error surfaces as `CompileError::Unsupported`.
-    let src = "{-# MODE complete #-}\ncountdown n = if n == 0.0 then 0.0 else countdown (n - 1.0)\nmain = countdown 2000.0";
+fn divergence_is_latched_error_not_panic() {
+    // I1 regression: a DIVERGENT computation must surface as a latched
+    // ProcessError (plan §10), not a debug panic, not a silent `None`/`Bottom`,
+    // and not an out-of-memory process death. Under the single-run surface the
+    // latched error surfaces as `CompileError::Unsupported`.
+    //
+    // `spin` is used instead of a deep-but-finite recursion because a FINITE
+    // recursion is not a divergence: GHC 9.10.3 answers `countdown 2000.0` with
+    // a value, and a lazy program's arena is allowed to grow, so the finite form
+    // now succeeds here too (MEASURED — the old test failed for that reason).
+    // What must stay impossible is a value that does not exist: `spin` unfolds
+    // forever, so growth reaches the page ceiling and the run must report.
+    let src = "{-# MODE complete #-}\nspin x = spin x\nmain = spin 1.0";
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
     let err = eval_mode::<256>(decls, expr, ffi, Mode::Complete)
         .err()
-        .expect("deep recursion must exhaust the pre-allocated budget and latch an error");
+        .expect("a divergent program must latch an error rather than exhaust the machine");
     let msg = err.to_string();
     assert!(
         msg.contains("exhausted"),

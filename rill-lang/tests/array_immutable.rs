@@ -736,25 +736,35 @@ fn the_accessor_feeds_a_condition() {
 // The documented Q1 split: READS (`listArray` + `!`) call the `Ix` instance
 // methods in the language, so a USER instance with trivial bodies runs and
 // computes the offsets; CONSTRUCTION (`array` = `arrayFromAssocs`) resolves the
-// bounds shape in the INTERPRETER, which only knows the two prelude index
-// shapes (`Int`, `Tuple2 Int Int`) — so a custom index type faults cleanly
-// ("unsupported index type") instead of being flattened.
+// bounds shape in the INTERPRETER, which only knows the prelude index
+// shapes — so a custom index type faults cleanly ("unsupported index type")
+// instead of being flattened.
 #[test]
 fn q1_user_ix_instances_keep_reads_working_but_array_construction_faults() {
-    // A user `Ix (Tuple2 Int (Tuple2 Int Int))` with deliberately trivial bodies.
-    // The read is driven entirely by these bodies: `listArray` takes its size
-    // from `rangeSize` (1) and `!` takes its offset from `index` (0) through
-    // `checkedOffset` — never from the interpreter's shape table.
+    // A user `Ix Idx` over a NULLARY type with deliberately trivial bodies.
+    //
+    // Haskell 2010 §4.3.2 requires every instance head to have the form
+    // `T a1 … an` with DISTINCT type VARIABLES, so `instance Ix (Tuple2 Int
+    // (Tuple2 Int Int))` is illegal — GHC 9.10.3 measures `Illegal instance
+    // declaration`. A nullary data type is the legal shape (n = 0, no variables
+    // to repeat), and it is the one this test needs: the read is driven entirely
+    // by the user bodies, never by the interpreter's shape table, because the
+    // interpreter does not know `Idx` at all.
+    //
+    // The read is forced through those bodies: `listArray` takes its size from
+    // `rangeSize` (1) and `!` takes its offset from `index` (0) through
+    // `checkedOffset`.
     let ix = r#"
-        instance Ix (Tuple2 Int (Tuple2 Int Int)) where {
+        data Idx = Idx Double Double;
+        instance Ix Idx where {
             range b = [fst b];
             index b i = 0;
             inRange b i = true;
             rangeSize b = 1;
         }
     "#;
-    let bounds = "((0, (0, 0)), (0, (0, 0)))";
-    let index = "(0, (0, 0))";
+    let bounds = "(Idx 0.0 0.0, Idx 0.0 0.0)";
+    let index = "Idx 0.0 0.0";
 
     // Read: `listArray bounds [7.5]` demands `rangeSize bounds` == 1 element,
     // then `! index` reads flat offset `index bounds index` == 0 -> 7.5.

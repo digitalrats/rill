@@ -219,14 +219,59 @@ impl<T> ChunkedVec<T> {
 
     /// Append a chunk of `chunk_cap` elements produced by `make(base_index)`.
     /// Existing elements keep their addresses.
+    ///
+    /// # Panics
+    /// Panics when a carved page cannot be obtained, which is why callers that
+    /// can be refused (`Arena::alloc`) use a page source with no ceiling (or
+    /// ask [`Pages::has_room`] first). A growth that would cross the source's
+    /// byte ceiling is a caller bug, not a program outcome.
     pub fn push_chunk(&mut self, mut make: impl FnMut(usize) -> T) {
         self.push_page(&mut make);
         self.len += self.chunk_cap;
     }
 
+    /// Append a chunk, reporting whether a carved page was available.
+    ///
+    /// `false` means the source refused the page (its byte ceiling is reached):
+    /// nothing was appended and the store is unchanged. This is the growth path
+    /// a program can reach, so it must answer rather than panic.
+    pub fn try_push_chunk(&mut self, mut make: impl FnMut(usize) -> T) -> bool {
+        if self.push_page_checked(&mut make) {
+            self.len += self.chunk_cap;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether one more chunk of this store fits in a carved source.
+    ///
+    /// Always `true` for an owned store (it owns its bytes, so nothing else
+    /// competes for them). A growth path that can be
+    /// REFUSED asks this first, so "no budget" is a reported outcome rather than
+    /// a panic.
+    pub fn has_room(&self) -> bool {
+        match &self.pages {
+            Pages::Owned => true,
+            Pages::Carved { source, _elem } => {
+                // SAFETY: single-threaded; the `&mut` ends with the statement.
+                #[allow(unsafe_code)]
+                let src = unsafe { &*source.get() };
+                src.has_room(self.chunk_cap * core::mem::size_of::<T>())
+            }
+        }
+    }
+
     /// Allocate one chunk page, fill it, and append it. `len` is NOT advanced:
     /// the callers decide when the elements become logical.
     fn push_page(&mut self, make: &mut impl FnMut(usize) -> T) {
+        let ok = self.push_page_checked(make);
+        assert!(ok, "a chunk page must be available");
+    }
+
+    /// [`push_page`](Self::push_page), answering `false` when a carved source
+    /// refused the page.
+    fn push_page_checked(&mut self, make: &mut impl FnMut(usize) -> T) -> bool {
         let base = self.chunks.len() * self.chunk_cap;
         let chunk = match &self.pages {
             Pages::Owned => {
@@ -238,14 +283,14 @@ impl<T> ChunkedVec<T> {
                 // while we carve (the borrow ends with this statement), and the
                 // returned page never moves.
                 #[allow(unsafe_code)]
-                let page = unsafe { &mut *source.get() }
+                let page = match unsafe { &mut *source.get() }
                     .page(self.chunk_cap * core::mem::size_of::<T>())
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "page source cannot carve {} bytes for one chunk",
-                            self.chunk_cap * core::mem::size_of::<T>()
-                        )
-                    });
+                {
+                    Some(page) => page,
+                    // The source's byte ceiling: growth is refused, and the
+                    // caller turns that into its own exhaustion report.
+                    None => return false,
+                };
                 let len = self.chunk_cap;
                 // SAFETY: the page holds at least `len * size_of::<T>()` bytes
                 // and is 8-aligned; `T` in this family is at most 8-aligned
@@ -263,6 +308,7 @@ impl<T> ChunkedVec<T> {
             }
         };
         self.chunks.push(chunk);
+        true
     }
 
     /// A store whose single chunk IS one page of `source`.

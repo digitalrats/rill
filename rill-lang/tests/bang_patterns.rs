@@ -1,18 +1,25 @@
 //! Bang patterns (`!x`): WHNF forcing at parameters, `let` bindings, and
 //! `case` arm patterns.
 //!
-//! The observable used throughout is a lazy thunk that fails only when it is
-//! actually forced: `countdown 2000.0` exhausts the pre-allocated call scratch
-//! (a latched `ProcessError`, see `tests/lazy_mode.rs`), so a run that forces
-//! it fails and a run that leaves it thunked succeeds.
+//! The observable throughout is a genuinely DIVERGENT thunk — `spin x = spin x`
+//! — which never produces a value however much room it is given. A run that
+//! forces it latches a `ProcessError`; a run that leaves it thunked succeeds.
+//!
+//! The earlier version of this file used `countdown 2000.0` (a finite recursion
+//! deep enough to overrun the build-time arena bound) as the "divergence". That
+//! was measuring the BUDGET, not the forcing: GHC 9.10.3 answers
+//! `countdown 2000.0` with a value, so once the arena is allowed to grow for a
+//! lazy program the finite recursion simply completes and the tests failed for a
+//! reason that had nothing to do with `!`. `spin` is inexhaustible, so the
+//! observable is the one the tests claim to be measuring.
 pub mod common;
 
 use common::*;
 use rill_lang::mode::Mode;
 
-/// A `countdown` definition that diverges by exhausting the call budget, plus
-/// `tail` — the rest of the program follows in each test's source.
-const DIVERGENT_DEF: &str = "countdown n = if n == 0.0 then 0.0 else countdown (n - 1.0)";
+/// A definition that diverges without ever exhausting anything: every unfolding
+/// is another application of itself, so no amount of memory produces a value.
+const DIVERGENT_DEF: &str = "spin x = spin x";
 
 /// Compile and run `src` in complete (lazy) mode, returning the `main` value.
 fn run(src: &str) -> Result<f64, String> {
@@ -42,7 +49,7 @@ fn run_with(src: &str, mode: Mode) -> Result<f64, String> {
     }
 }
 
-/// Complete-mode source with a `countdown` and a `main` body.
+/// Complete-mode source with the divergent `spin` and a `main` body.
 fn complete(main_body: &str) -> String {
     format!("{{-# MODE complete #-}}\n{DIVERGENT_DEF};\n{main_body}")
 }
@@ -57,13 +64,13 @@ fn assert_forces_argument(src: &str) {
 
 #[test]
 fn bang_param_forces_argument() {
-    let lazy = complete("f x = 1.0;\nmain = let bad = countdown 2000.0 in f bad");
+    let lazy = complete("f x = 1.0;\nmain = let bad = spin 1.0 in f bad");
     assert_eq!(
         run(&lazy).unwrap(),
         1.0,
         "an unused lazy argument is not forced"
     );
-    let bang = complete("f !x = 1.0;\nmain = let bad = countdown 2000.0 in f bad");
+    let bang = complete("f !x = 1.0;\nmain = let bad = spin 1.0 in f bad");
     assert_forces_argument(&bang);
 }
 
@@ -71,17 +78,17 @@ fn bang_param_forces_argument() {
 fn bang_lambda_param_forces_argument() {
     // The divergent thunk is passed straight to the lambda: a lambda is a value
     // and applying it does not force its argument unless the parameter is bang.
-    let lazy = complete("main = (\\x -> 1.0) (countdown 2000.0)");
+    let lazy = complete("main = (\\x -> 1.0) (spin 1.0)");
     assert_eq!(run(&lazy).unwrap(), 1.0);
-    let bang = complete("main = (\\ !x -> 1.0) (countdown 2000.0)");
+    let bang = complete("main = (\\ !x -> 1.0) (spin 1.0)");
     assert_forces_argument(&bang);
 }
 
 #[test]
 fn bang_let_binding_forces_rhs() {
-    let lazy = complete("main = let bad = countdown 2000.0 in 1.0");
+    let lazy = complete("main = let bad = spin 1.0 in 1.0");
     assert_eq!(run(&lazy).unwrap(), 1.0);
-    let bang = complete("main = let !bad = countdown 2000.0 in 1.0");
+    let bang = complete("main = let !bad = spin 1.0 in 1.0");
     assert_forces_argument(&bang);
 }
 
@@ -124,10 +131,10 @@ fn bang_let_rhs_is_forced_once_and_shared() {
     );
     // A shared, divergent right-hand side is forced once at the binding point:
     // the latched error surfaces even though the body never reads the name.
-    assert_forces_argument(&complete("main = let !x = countdown 2000.0 in 1.0"));
+    assert_forces_argument(&complete("main = let !x = spin 1.0 in 1.0"));
     // The non-bang form stays lazy: neither use forces it.
     assert_eq!(
-        run(&complete("main = let x = countdown 2000.0 in 1.0")).unwrap(),
+        run(&complete("main = let x = spin 1.0 in 1.0")).unwrap(),
         1.0
     );
 }
@@ -155,12 +162,11 @@ fn bang_case_pattern_forces_payload() {
     // The statically-known constructor selects the arm at compile time and the
     // case scrutinee is not forced on that path — only the bang pattern forces
     // the payload.
-    let lazy = complete(
-        "main = let bad = countdown 2000.0 in case Just bad of { Just x -> 1.0; Nothing -> 0.0 }",
-    );
+    let lazy =
+        complete("main = let bad = spin 1.0 in case Just bad of { Just x -> 1.0; Nothing -> 0.0 }");
     assert_eq!(run(&lazy).unwrap(), 1.0);
     let bang = complete(
-        "main = let bad = countdown 2000.0 in case Just bad of { Just !x -> 1.0; Nothing -> 0.0 }",
+        "main = let bad = spin 1.0 in case Just bad of { Just !x -> 1.0; Nothing -> 0.0 }",
     );
     assert_forces_argument(&bang);
 }

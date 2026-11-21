@@ -155,6 +155,20 @@ impl StreamHandle {
 
 /// Caller-supplied configuration for a [`WorldState`].
 ///
+/// The default ceiling on a world's paged memory, in bytes.
+///
+/// Sized to hold a FINITE lazy computation comfortably while still refusing a
+/// divergent one. The arena's build-time bound is already generous (MEASURED:
+/// `show 1.5` allocates 79 728 slots, `show [1.0,2.0,3.0]` 157 544), and this
+/// ceiling is several times the largest bound measured, so a program that merely
+/// needs more room than its build-time estimate gets it, while `loop x = loop x`
+/// reaches the ceiling and latches the `ProcessError` the language promises
+/// instead of exhausting the machine.
+///
+/// A `Slot<Value>` is 56 bytes and the arena pages at 256 slots, so this is
+/// 64 MiB of slots plus room for payload and sample pages.
+pub const DEFAULT_PAGE_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
 /// The config carries **policy and external wiring only — no storage sizes**.
 /// Every structural size is read from the compiled [`Ir`] at
 /// [`seat`](WorldState::seat) time (the register store from
@@ -163,16 +177,34 @@ impl StreamHandle {
 /// disagrees with the program it runs. Buffer pages are NOT sized from the IR:
 /// a page is taken by the constructor that builds a buffer.
 ///
-/// [`Default`] carries the caller-independent policy: arena growth follows the
-/// `growable-arena` crate feature, no FFI registry is attached, and the
-/// parameter bag is empty.
+/// [`Default`] carries the caller-independent policy: no ceiling override beyond
+/// [`DEFAULT_PAGE_LIMIT_BYTES`], no FFI registry is attached, and the parameter
+/// bag is empty. Whether the arena may GROW is read from the program at seat
+/// time, not fixed here — a lazy program's bound cannot be predicted and a
+/// strict program's should stay hard.
 pub struct WorldConfig<T: Transcendental> {
     /// Whether the value arena and its payload-buffer pool may append pages
     /// when a run outgrows the IR's build-time bound.
     ///
     /// `false` keeps the bound hard: an overrun latches a `ProcessError`
-    /// (RT-safe). `true` appends pages instead of failing. The default is
-    /// `cfg!(feature = "growable-arena")`.
+    /// (RT-safe). `true` appends pages instead of failing, up to
+    /// [`page_limit_bytes`](Self::page_limit_bytes).
+    ///
+    /// **The default follows the PROGRAM, not the build.** A program lowered
+    /// under the lazy model ([`Ir::suspends_calls`](crate::ir::Ir::suspends_calls))
+    /// keeps every thunk's memo cell and forced result live for the thunk's
+    /// lifetime, so a build-time bound cannot predict its peak. MEASURED on
+    /// `countdown 2000.0` in complete mode, which succeeds under GHC but latched
+    /// "resource exhausted" here. A strict program has no such state, so its
+    /// bound is exact and growth buys nothing while hiding an overrun that
+    /// should be reported. A caller can override either way.
+    ///
+    /// **A ceiling is still required.** Growth with no limit turns divergence
+    /// into an OOM instead of the latched `ProcessError` the language promises:
+    /// MEASURED with `growable-arena` and no ceiling, two tests that exhaust a
+    /// bounded arena on purpose (`bool_data_type::od_25_short_circuit_comes_from_
+    /// laziness`, `io_runner::bounded_memory_overflow_is_a_clean_error`)
+    /// allocated past 100 GiB and the process was killed.
     ///
     /// **Growth is safe on the RT path and needs no heap allocation.** A page
     /// comes from the world's [`PageSource`](rill_core::memory::PageSource), the
@@ -185,6 +217,25 @@ pub struct WorldConfig<T: Transcendental> {
     /// of two, and a grown arena at capacity 300 (`2` pages, the last holding
     /// 44) keeps every pre-growth value readable and returns the new slot.
     pub growable: bool,
+    /// Ceiling, in BYTES, on every page the world's one
+    /// [`PageSource`](rill_core::memory::PageSource) creates.
+    ///
+    /// The arena's slots, payload buffers and sample buffers all carve their
+    /// pages from that source, so this is a ceiling on the world's paged memory
+    /// as a whole. [`DEFAULT_PAGE_LIMIT_BYTES`] is the default.
+    ///
+    /// It exists because [`growable`](Self::growable) alone turns a divergent
+    /// program into an OOM instead of the latched `ProcessError` the language
+    /// promises: MEASURED on `bool_data_type::od_25_short_circuit_comes_from_
+    /// laziness` and `io_runner::bounded_memory_overflow_is_a_clean_error`,
+    /// which exhaust a bounded arena on purpose — with unbounded growth those
+    /// two allocated past 100 GiB and the process died. A ceiling keeps growth
+    /// useful for a FINITE program (a deep recursion that needs more room) while
+    /// leaving divergence an error.
+    ///
+    /// The limit is charged on page CREATION, never on reuse, so a program that
+    /// recycles pages is never refused for having been large once.
+    pub page_limit_bytes: usize,
     /// The built-in factory registry as a world-owned value.
     ///
     /// [`WorldState::seat`] resolves every `foreign`-declared built-in against
@@ -215,7 +266,12 @@ pub struct WorldConfig<T: Transcendental> {
 impl<T: Transcendental> Default for WorldConfig<T> {
     fn default() -> Self {
         Self {
+            // A lazy program's bound cannot be predicted at build time, so it
+            // grows; a strict program's can, so growth would only hide an
+            // overrun that must be reported. `seat` overrides this from the IR —
+            // see `WorldConfig::growable` — because the program is what decides.
             growable: cfg!(feature = "growable-arena"),
+            page_limit_bytes: DEFAULT_PAGE_LIMIT_BYTES,
             ffi: None,
             stm: None,
             params: rill_core::Params::default(),
@@ -389,6 +445,10 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // The config's parameter bag is the world's initial state; the seat
         // seeds declared defaults only where it carries no value.
         let params = config.params.clone();
+        // Every paged consumer in this world — arena slots, payload buffers,
+        // sample buffers — carves from THIS source, so the ceiling applies once
+        // to all of them.
+        let page_limit_bytes = config.page_limit_bytes;
         Self {
             config,
             streams: vec![
@@ -417,7 +477,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             params_meta: Vec::new(),
             param_names: HashMap::new(),
             pages: std::rc::Rc::new(std::cell::UnsafeCell::new(
-                rill_core::memory::PageSource::new(),
+                rill_core::memory::PageSource::with_limit(page_limit_bytes),
             )),
             arena: Arena::with_capacity(0),
             value_regs: Vec::new(),
@@ -568,15 +628,24 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         }
         // The arena is sized EXACTLY from the IR's build-time capacity bound
         // (computed during lowering); the page door appends pages only when a
-        // run outgrows it and the world's `growable` policy allows it.
+        // run outgrows it and growth is allowed.
+        //
+        // GROWTH IS THE PROGRAM'S ANSWER, not the build's. A lazy program keeps
+        // every thunk's memo cell and forced result alive, so its peak cannot be
+        // predicted at build time and a hard bound reports "exhausted" for a
+        // finite computation GHC completes (MEASURED: `countdown 2000.0` in
+        // complete mode). A strict program has no thunks, so its bound IS exact
+        // and growth would only hide an overrun that must be reported. The
+        // ceiling below keeps divergence an error either way.
         //
         // Its slot pages come from the world's page source, so the arena and
         // every later paged consumer share one allocator. The arena never
         // returns a page (logical slot indices map to pages by shift); an `ST`
         // region's `drop_ref` recycles SLOTS, which is unaffected.
+        let growable = self.config.growable || ir.suspends_calls();
         let mut arena =
             Arena::with_source(ir.value_state.capacity, std::rc::Rc::clone(&self.pages));
-        arena.pool = BufferPool::new(ir.value_state.buffer_budget, self.config.growable);
+        arena.pool = BufferPool::new(ir.value_state.buffer_budget, growable);
         self.arena = arena;
         Ok(())
     }
