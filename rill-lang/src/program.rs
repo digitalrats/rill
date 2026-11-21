@@ -686,6 +686,15 @@ pub(crate) struct BuiltinInst<T: Transcendental> {
 /// base-mark truncation, release was LIFO by construction.
 #[derive(Debug, Default)]
 pub(crate) struct RegionState {
+    /// This region's ARENA TAG: every slot allocated while it was open carries
+    /// it, and closing the region destroys them all regardless of refcount.
+    ///
+    /// This is the region's reason to exist. The lists below are NOT ownership:
+    /// they only keep the tables that live OUTSIDE the arena (`st_cells`,
+    /// `streams`, `builtins`) consistent with it, and they shrink to nothing as
+    /// those tables learn to store materialized Rust values instead of arena
+    /// refs.
+    pub(crate) id: u32,
     /// Ids of the `STRef`/`STArray` cells this region allocated.
     pub(crate) cells: Vec<u32>,
     /// Stream-table slots this region created (`fromList`, `makeInputStream`,

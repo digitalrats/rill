@@ -382,7 +382,16 @@ fn world_token_ref<T: Transcendental, const BUF: usize>(
     if let Some(t) = world.world_token {
         return world.arena.copy(t).ok();
     }
-    let t = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN))?;
+    // The token belongs to the WORLD, not to the region whose boundary happens
+    // to be open when the first action runs. Allocating it under the region's
+    // tag would let that region destroy it, and every later run would copy a
+    // dangling slot — MEASURED as "`main` is not an executable `IO ()` action"
+    // on the SECOND run of an otherwise fine program.
+    let saved = world.arena.current_region();
+    world.arena.set_region(rill_core::memory::arena::NO_REGION);
+    let t = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN));
+    world.arena.set_region(saved);
+    let t = t?;
     world.world_token = Some(t);
     world.arena.copy(t).ok()
 }
@@ -407,8 +416,29 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), ProcessError> {
+    // ENTER THE REGION BEFORE THE ACTION IS BUILT.
+    //
+    // `main :: IO t` is a VALUE, and constructing it is an allocation like any
+    // other: `write x h` builds the `IO` record, its arguments, the closures
+    // `(>>=)` threads. All of that belongs to the run's region, exactly as
+    // everything inside a `ST` computation belongs to its region. MEASURED with
+    // the region opened only at the application: 13 slots of `main = do { write
+    // (Just "a") stdout; return () }` were tagged NO_REGION and survived the
+    // close, so the region released 2 slots and `live` never moved.
+    let io_region = world.next_region;
+    world.next_region += 1;
+    world.region_ids.push(io_region);
+    world.regions.push(crate::program::RegionState {
+        id: io_region,
+        ..Default::default()
+    });
+    world.arena.set_region(io_region);
+
     // Run the entry once: `main`'s value (the IO action) lands in `world.main`.
-    exec_entry(ir, world, "main")?;
+    if let Err(e) = exec_entry(ir, world, "main") {
+        finish_region(ir, world);
+        return Err(e);
+    }
 
     let mut drops = std::mem::take(&mut world.drops_scratch);
     let mark = drops.len();
@@ -434,10 +464,6 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
             // Before this, the IO driver applied `unIO` with NO region, so an
             // IO action's allocations were never scoped to anything and only the
             // end-of-run register/instance cleanup collected them.
-            let io_region = world.next_region;
-            world.next_region += 1;
-            world.region_ids.push(io_region);
-            world.regions.push(crate::program::RegionState::default());
             // NO TOKEN IS ALLOCATED. `World` is the ARENA ITSELF: GHC measures
             // `State# RealWorld :: ZeroBitType` (zero bits, and nothing at the
             // value level accepts one), and rill expresses the same fact as a
@@ -7530,7 +7556,11 @@ fn run_forked<T: Transcendental, const BUF: usize>(
             let region_id = world.next_region;
             world.next_region += 1;
             world.region_ids.push(region_id);
-            world.regions.push(crate::program::RegionState::default());
+            world.regions.push(crate::program::RegionState {
+                id: region_id,
+                ..Default::default()
+            });
+            world.arena.set_region(region_id);
             if let Some(token_ref) = world_token_ref(ir, world) {
                 let pair = apply_callable(ir, world, un_io, token_ref, drops);
                 world.arena.drop_ref(token_ref);
@@ -7605,7 +7635,11 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         let region_id = world.next_region;
         world.next_region += 1;
         world.region_ids.push(region_id);
-        world.regions.push(crate::program::RegionState::default());
+        world.regions.push(crate::program::RegionState {
+            id: region_id,
+            ..Default::default()
+        });
+        world.arena.set_region(region_id);
         let Some(state) = alloc_owned(ir, world, Value::Opaque(region_id)) else {
             finish_region(ir, world);
             return None;
@@ -7643,6 +7677,13 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         if let Some(p) = pair {
             world.arena.drop_ref(p);
         }
+        // The transaction RETURNS a value, and returning it is the one thing
+        // that crosses the boundary — `atomically (newTVar 9.0)` hands back a
+        // handle a later transaction still uses. Without the retag the handle
+        // dies with the region that made it (MEASURED: "a handle that escapes
+        // its transaction still names the shared variable" failed with "thunk
+        // body produced no result").
+        let out = escape_region(world, out);
         finish_region(ir, world);
         // Commit: validate the read set and apply the writes, atomically.
         let log = world.tx.take().unwrap_or_default();
@@ -7682,7 +7723,11 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
     let region_id = world.next_region;
     world.next_region += 1;
     world.region_ids.push(region_id);
-    world.regions.push(crate::program::RegionState::default());
+    world.regions.push(crate::program::RegionState {
+        id: region_id,
+        ..Default::default()
+    });
+    world.arena.set_region(region_id);
     let result = match un_st {
         Some(un_st) => {
             // Allocate the region token only once there is computation to run;
@@ -7722,6 +7767,9 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
         }
         None => None,
     };
+    // The result CROSSES the boundary, so it belongs to the enclosing region
+    // before this one is destroyed.
+    let result = escape_region(world, result);
     finish_region(ir, world);
     result
 }
@@ -7763,11 +7811,56 @@ fn freeze_starray<T: Transcendental, const BUF: usize>(
 /// truncate the cell table back to the region's mark. Regions nest LIFO, so no
 /// outer cell is lost. The caller supplies the region's result; this only
 /// unwinds.
+/// Hand a value that CROSSES a region boundary to the enclosing region.
+///
+/// A region returns a value, and returning it is the one thing that survives the
+/// boundary: `runST (do { r <- newSTRef 1.0; readSTRef r })` is `1.0` outside.
+/// The value was allocated inside, so its tag must move before the region is
+/// destroyed — otherwise `release_region` frees what the caller is about to use
+/// (MEASURED: every `ST` test failed with "copy of a DANGLING arena ref").
+fn escape_region<T: Transcendental, const BUF: usize>(
+    world: &mut WorldState<T, BUF>,
+    r: Option<crate::arena::ArenaRef>,
+) -> Option<crate::arena::ArenaRef> {
+    let r = r?;
+    // `regions` still holds the region being closed as its LAST entry, so the
+    // enclosing one is the entry BELOW it. Taking `last()` would retag the
+    // value into the region about to be destroyed — MEASURED: the result was
+    // freed by the close that followed it.
+    let enclosing = world
+        .regions
+        .iter()
+        .rev()
+        .nth(1)
+        .map(|region| region.id)
+        .unwrap_or(rill_core::memory::arena::NO_REGION);
+    world.arena.retag(r, enclosing);
+    Some(r)
+}
+
 fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut WorldState<T, BUF>) {
     let Some(region) = world.regions.pop() else {
         return;
     };
     world.region_ids.pop();
+    // THE REGION BOUNDARY: destroy every arena slot this region allocated,
+    // ignoring reference counts. "Nothing may outlive the context it was created
+    // in" is the whole reason a region exists, so an escaped ref must not keep
+    // its storage alive.
+    //
+    // This runs BEFORE the table cleanup below, so a table entry that still
+    // names a ref sees a dangling slot rather than a recycled one, and the
+    // tables themselves are corrected by the lists the region recorded.
+    let released = world.arena.release_region(region.id);
+    // Restore the enclosing region's tag, so allocations made after this
+    // boundary belong to whoever opened the region we are inside of.
+    world.arena.set_region(
+        world
+            .regions
+            .last()
+            .map(|r| r.id)
+            .unwrap_or(rill_core::memory::arena::NO_REGION),
+    );
     // Release exactly what THIS region created, by id. No base mark and no
     // truncation: a region need not be the innermost one, so two live regions
     // release independently.
@@ -7923,7 +8016,10 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    into `dst` when one is given and the fragment declares an output.
     let result: Option<ArenaRef> = match frag.result_reg {
         Some(or) => match world.value_regs.get(base + or).copied().flatten() {
-            Some(sr) => copy_owned(ir, world, sr),
+            Some(sr) => {
+                let c = copy_owned(ir, world, sr);
+                c
+            }
             None => None,
         },
         None => None,

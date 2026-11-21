@@ -12,6 +12,13 @@ use super::pool::BufferPool;
 /// Opaque index into an [`Arena`] slot. Stable across slot reuse.
 pub type ArenaRef = u32;
 
+/// The region tag of a value that belongs to the WORLD rather than to a
+/// `ST`/`IO` boundary.
+///
+/// Seat-time and post-run values carry it; it is never released by
+/// [`Arena::release_region`], so the world outlives every region.
+pub const NO_REGION: u32 = u32::MAX;
+
 /// Errors returned by arena operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArenaError {
@@ -52,8 +59,20 @@ pub trait ArenaValue: Clone + std::fmt::Debug {
 /// requiring `V: Default` (the arena is generic over the payload).
 #[derive(Debug, Clone)]
 enum Slot<V> {
-    /// A live value with a reference count.
-    Occupied { rc: u32, val: Option<V> },
+    /// A live value with a reference count and the REGION that allocated it.
+    ///
+    /// The region tag is what lets a `ST`/`IO` boundary destroy everything it
+    /// created regardless of reference counts: "nothing may outlive the context
+    /// it was created in". It is deliberately NOT an allocation serial number —
+    /// a serial (a "watermark") cannot survive slot REUSE, because `alloc` hands
+    /// out freed slots from the free list, so a later value can land in a slot
+    /// numbered below a still-open region's mark. The tag names an owner, not a
+    /// position.
+    Occupied {
+        rc: u32,
+        region: u32,
+        val: Option<V>,
+    },
     /// A freed slot holding the index of the next free slot.
     Free { next: Option<ArenaRef> },
 }
@@ -78,6 +97,12 @@ pub struct Arena<V: ArenaValue> {
     capacity: usize,
     /// Reserved for future debug/abort-safety support; not yet read.
     next_gen: u32,
+    /// The region every `alloc` is currently tagged with.
+    ///
+    /// [`NO_REGION`] means "owned by the world", which is the state outside any
+    /// `ST`/`IO` boundary and at seat time. A region closes with
+    /// [`Self::release_region`], which frees every slot carrying its id.
+    current_region: u32,
     /// Payload buffer pool for container payloads.
     pub pool: BufferPool,
 }
@@ -130,6 +155,7 @@ impl<V: ArenaValue> Arena<V> {
             live: 0,
             capacity,
             next_gen: 0,
+            current_region: NO_REGION,
             pool: BufferPool::new(0, false),
         }
     }
@@ -142,6 +168,126 @@ impl<V: ArenaValue> Arena<V> {
     /// Number of live (allocated) slots.
     pub fn live(&self) -> usize {
         self.live
+    }
+
+    /// The region subsequent allocations are tagged with.
+    pub fn current_region(&self) -> u32 {
+        self.current_region
+    }
+
+    /// Tag subsequent allocations with `region`.
+    ///
+    /// Entering a `ST`/`IO` boundary sets this; leaving it restores the
+    /// enclosing tag. Values allocated in between are destroyed as a group by
+    /// [`Self::release_region`].
+    pub fn set_region(&mut self, region: u32) {
+        self.current_region = region;
+    }
+
+    /// Retag `r` and its whole owned subtree as belonging to `region`.
+    ///
+    /// A region RETURNS a value, and that value leaves the boundary: `runST
+    /// (do { r <- newSTRef 1.0; readSTRef r })` yields `1.0`, which the caller
+    /// owns. Without this retag the returned value would carry the region's tag
+    /// and be destroyed by [`Self::release_region`] — MEASURED as "copy of a
+    /// DANGLING arena ref" in every `ST` test.
+    ///
+    /// Only slots still tagged with a region OTHER than the target move, so an
+    /// escaping value cannot pull an enclosing region's values into this one.
+    pub fn retag(&mut self, r: ArenaRef, region: u32) {
+        let mut stack = vec![r];
+        let mut seen: Vec<ArenaRef> = Vec::new();
+        while let Some(cur) = stack.pop() {
+            if seen.contains(&cur) {
+                continue;
+            }
+            seen.push(cur);
+            let (children, cur_region) = match Self::slot_ref_in(&self.slots, cur) {
+                Some(Slot::Occupied {
+                    region: sr,
+                    val: Some(v),
+                    ..
+                }) => {
+                    let mut kids = Vec::new();
+                    v.visit_refs(|c| kids.push(c));
+                    (kids, *sr)
+                }
+                _ => continue,
+            };
+            // A value is retagged TOGETHER WITH THE SUBTREE THAT BELONGS TO THE
+            // SAME REGION. Descending into a slot that already belongs to the
+            // target region would be harmless, but descending into one that
+            // belongs to an ENCLOSING region would steal it from its owner:
+            // `runST` must not retag the `main` region's values just because the
+            // result happens to point at them.
+            if cur_region == region {
+                continue;
+            }
+            if let Some(Slot::Occupied {
+                region: slot_region,
+                ..
+            }) = Self::slot_mut_in(&mut self.slots, cur)
+            {
+                *slot_region = region;
+            }
+            stack.extend(children);
+        }
+    }
+
+    /// Destroy every slot allocated in `region`, IGNORING reference counts.
+    ///
+    /// This is the `ST`/`IO` boundary rule: nothing may outlive the context it
+    /// was created in, so an escaped reference cannot keep the storage alive.
+    /// Returns how many slots were released.
+    ///
+    /// Regions nest, and a region may close while another is open (a fork runs
+    /// in its own region beside the run's region), so the scan is by TAG and not
+    /// by position — a watermark would be wrong the moment `alloc` reuses a
+    /// freed slot below an open region's mark.
+    pub fn release_region(&mut self, region: u32) -> usize {
+        if region == NO_REGION {
+            // The world's own slots are not a region; releasing them would
+            // invalidate the tables that point at them.
+            return 0;
+        }
+        let mut released = 0usize;
+        for idx in 0..self.slots.len() {
+            let mine = match Self::slot_ref_in(&self.slots, idx as ArenaRef) {
+                Some(Slot::Occupied { region: r, .. }) => *r == region,
+                _ => false,
+            };
+            if !mine {
+                continue;
+            }
+            let mut val = match Self::slot_mut_in(&mut self.slots, idx as ArenaRef) {
+                Some(Slot::Occupied { val, .. }) => match val.take() {
+                    Some(v) => v,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            // Children are released by the SAME rule: a child allocated in this
+            // region is freed here too, and one that belongs to an enclosing
+            // region is left for that region to destroy.
+            val.visit_refs(|child| {
+                let child_mine = match Self::slot_ref_in(&self.slots, child) {
+                    Some(Slot::Occupied { region: r, .. }) => *r == region,
+                    _ => false,
+                };
+                if child_mine {
+                    self.drop_ref(child);
+                }
+            });
+            if let Some(buf) = val.detach_payload() {
+                self.put_buf(buf);
+            }
+            *Self::slot_mut_in(&mut self.slots, idx as ArenaRef).expect("slot must exist") =
+                Slot::Free { next: self.free };
+            self.free = Some(idx as ArenaRef);
+            self.live -= 1;
+            released += 1;
+        }
+        released
     }
 
     /// Borrow a payload buffer of at least `n` refs from the pool (RT-safe in
@@ -179,6 +325,7 @@ impl<V: ArenaValue> Arena<V> {
         };
         *Self::slot_mut_in(&mut self.slots, idx).expect("slot must exist") = Slot::Occupied {
             rc: 1,
+            region: self.current_region,
             val: Some(val),
         };
         self.next_gen = self.next_gen.wrapping_add(1);
