@@ -459,12 +459,20 @@ fn a_buffer_from_integer_reached_through_a_function_definition_fills_its_own_blo
     // known there, so no annotation is needed and the two must agree sample for
     // sample. Comparing through a `show (… == …)` would assert buffer
     // equality, which is answered by identity (open defect, Task 5b).
+    //
+    // The parameter is `Integer`, not `Int`: `fromInteger :: Integer -> a` takes
+    // an `Integer` (Haskell 2010 §6.4.1), so `b + fromInteger n` with
+    // `n :: Int` is a TYPE ERROR. GHC 9.10.3 measures "Couldn't match expected
+    // type ‘Integer’ with actual type ‘Int’"; the earlier version of this test
+    // declared `Int` and only passed because lowering was laxer than the
+    // Report. The defect under test is `fromInteger`'s buffer FILL, which has
+    // nothing to do with the argument's integer track.
     let got = run_block_with(
-        "f :: FixedBuffer Double -> Int -> FixedBuffer Double;\nf b n = b + fromInteger n;\n",
+        "f :: FixedBuffer Double -> Integer -> FixedBuffer Double;\nf b n = b + fromInteger n;\n",
         "f (square 0.0 1.0 0.0) 2",
     );
     let want = run_block_with(
-        "g :: FixedBuffer Double -> Int -> FixedBuffer Double;\ng b n = b + fromInteger n;\n",
+        "g :: FixedBuffer Double -> Integer -> FixedBuffer Double;\ng b n = b + fromInteger n;\n",
         "(square 0.0 1.0 0.0) + fromInteger 2",
     );
     assert_eq!(

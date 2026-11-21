@@ -8452,11 +8452,63 @@ impl TypeEnv {
     /// (`a`, `b`, …) so a partially-resolved function type still reads like a
     /// type.
     ///
+    /// A type that a SYNONYM in scope denotes is spelled with BOTH names —
+    /// ``[Char] (String)`` — because the two are the same type: Haskell 2010
+    /// §6.1.2 declares `type String = [Char]`, so a user who wrote `String`
+    /// must recognise their own spelling in the diagnostic it produced. GHC
+    /// 9.10.3 does exactly that (`Couldn't match type ‘[Char]’ with ‘Double’`
+    /// plus `Actual: String`); printing only the expansion tells the reader the
+    /// error is about a type they never wrote.
+    ///
     /// The scalar spellings come from [`Self::scalars`], so a name added to the
     /// registry renders under that name with no separate table to update.
     pub fn type_spelling(&self, t: &ValueTy) -> String {
         let mut names: HashMap<TypeVarId, String> = HashMap::new();
-        self.type_spelling_named(t, &mut names)
+        let base = self.type_spelling_named(t, &mut names);
+        match self.synonym_for(t) {
+            Some(alias) if alias != base => format!("{base} ({alias})"),
+            _ => base,
+        }
+    }
+
+    /// A synonym IN SCOPE whose target is exactly `t`, spelled the way a user
+    /// writes it.
+    ///
+    /// Derived from the alias bindings themselves, so no second table can drift
+    /// from them, and ordered by module id so the answer never depends on hash
+    /// order. `None` for a type no synonym denotes — the common case, which
+    /// keeps an ordinary diagnostic free of decoration.
+    fn synonym_for(&self, t: &ValueTy) -> Option<String> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            // `continue`, not `?`: one module the table does not hold is not a
+            // reason to abandon the search for a synonym.
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            let mut spelled: Vec<&String> = syms
+                .declared
+                .iter()
+                .filter(|(_, b)| matches!(b.kind, NameKind::Alias(_)))
+                .map(|(n, _)| n)
+                .collect();
+            spelled.sort();
+            for name in spelled {
+                if let Some(NameKind::Alias(target)) = syms.declared.get(name).map(|b| &b.kind) {
+                    // The TARGET is a `TypeExpr`, and `vty_of_expr_at` is the one
+                    // reader that turns one into a value type (a parameterized
+                    // target resolves as an application), so the comparison is
+                    // against the same fact the type checker used.
+                    if let Some(denoted) = self.vty_of_expr_at(target, 0) {
+                        if &denoted == t {
+                            return Some(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// [`Self::type_spelling`] with a shared variable-naming map, so the same

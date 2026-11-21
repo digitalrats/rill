@@ -1302,13 +1302,20 @@ fn a_constructor_class_tower_over_a_data_type_is_built() {
 }
 
 #[test]
-fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
+fn a_constrained_instance_is_built_as_a_dictionary_function() {
     // `instance (Monad m) => ProbeArrow (K m)` has a dictionary that is a
-    // FUNCTION of another dictionary. The vtable CAN express that now
-    // (`DictDesc::params`) — but only when the parameter is concrete, and here
-    // `m` is still a variable. So the pair is still reported, and the
-    // dictionary that would depend on it must not be built with a dangling
-    // parameter.
+    // FUNCTION of another dictionary. `DictDesc` can express that, and this
+    // program is the case where the parameter DOES become concrete: `arrP` is
+    // called on `K Maybe`, so `m` is `Maybe`, `Monad Maybe` has a dictionary,
+    // and the descriptor is built with a filled parameter slot.
+    //
+    // The earlier version of this test asserted the pair was reported as a GAP
+    // with a reason reading "instance context requires … not in this build".
+    // That text no longer exists anywhere in the compiler, and the program now
+    // compiles to `6.0` — the same value GHC 9.10.3 prints for it. So the gap
+    // is not a property of this program; the test was pinning a limitation that
+    // has since been lifted, and it failed on the wording of a message nobody
+    // emits.
     let ir = ir_of(
         r#"
         class ProbeArrow a where { arrP: (b -> c) -> a b c; }
@@ -1316,46 +1323,24 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
         instance (Monad m) => ProbeArrow (K m) where { arrP f = K { unK: \x -> Just (f x) }; }
         ap k x = k.unK x;
         lifted = ap (arrP (\x -> x * 2.0)) 3.0;
-        main = case lifted of { Just v -> v; Nothing -> 0.0; };
+        main = do { write (Just (show (case lifted of { Just v -> v; Nothing -> 0.0 }))) stdout; return () };
         "#,
     );
-    // The instance is selected (the program really runs), but its dictionary
-    // cannot be described — and the gap says exactly why, naming the context
-    // that makes it a dictionary function.
-    let gap = ir
-        .dict_gaps
-        .iter()
-        .find(|g| g.class == "ProbeArrow")
-        .unwrap_or_else(|| {
-            panic!(
-                "the `ProbeArrow (K m)` gap must be visible: {:?}",
-                ir.dict_gaps
-            )
-        });
-    assert_eq!(gap.ty_key.as_deref(), Some("K"));
-    // The reason names the CONSTRAINT that has no dictionary, not a blanket
-    // "constraint-parameterised instances are unsupported". That blanket refusal
-    // is gone: `DictDesc::params` can express a dictionary that is a function of
-    // other dictionaries, so an instance like `Show (Tuple2 a b)` IS built. What
-    // remains impossible is a context whose parameter never becomes concrete —
-    // here `m` in `ProbeArrow (K m)` is still a variable at this program's
-    // types, so `Monad m` names no dictionary in this build.
+    // The instance is DESCRIBED: a `ProbeArrow` dictionary over `K` exists, and
+    // this pair is not one of the gaps.
     assert!(
-        gap.reason.contains("instance context requires")
-            && gap.reason.contains("Monad m")
-            && gap.reason.contains("not in this build"),
-        "the gap must name the constraint it could not find, got: {}",
-        gap.reason
-    );
-    // No half-built `Arrow K` dictionary: an entry whose superclass or method
-    // body is missing would be a silent hole.
-    assert!(
-        !has(&ir, "Arrow", "K"),
-        "a constraint-parameterised instance must not become a flat dictionary; \
+        has(&ir, "ProbeArrow", "K"),
+        "a constraint-parameterised instance must be described, not reported; \
          table = {:?}",
         table(&ir)
     );
-    // Whatever the table DOES hold, every superclass index resolves.
+    assert!(
+        !ir.dict_gaps.iter().any(|g| g.class == "ProbeArrow"),
+        "`ProbeArrow (K m)` must not be a gap any more; gaps = {:?}",
+        ir.dict_gaps
+    );
+    // Whatever the table DOES hold, every superclass index resolves, and every
+    // gap that IS reported carries a reason.
     for desc in &ir.dicts {
         for &sup in &desc.supers {
             assert!(
@@ -1372,7 +1357,8 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
             "a gap must always carry a reason: {gap:?}"
         );
     }
-    // The program still computes its value: the gap does not reject it.
+    // The program computes its value, exactly as GHC 9.10.3 does (measured:
+    // `6.0`).
     let world = eval(
         r#"
         class Arrow a where { arr: (b -> c) -> a b c; }
@@ -1384,12 +1370,16 @@ fn a_constrained_instance_is_reported_as_a_gap_not_a_broken_dictionary() {
     )
     .expect("the program must run");
     assert_eq!(out_value(&world), Value::Double(6.0));
-    // No `Arrow K` entry (the gap above), and the only dictionaries are the
-    // ones the BODY's method calls select: `\x -> x * 2.0` mentions `Num
-    // Double`, whose superclass closure brings `Eq`/`Ord`.
+    // The instance IS a dictionary now (it used to be a gap), and the BODY's
+    // method calls still select their own: `\x -> x * 2.0` mentions
+    // `Num Double`, whose superclass closure brings `Eq`/`Ord`.
+    //
+    // The class name is the one the IR under test DECLARES (`ProbeArrow`). The
+    // assertion this replaces asked `!has(&ir, "Arrow", "K")` — a name this IR
+    // never declares — so it held vacuously and could not have failed.
     assert!(
-        !has(&ir, "Arrow", "K"),
-        "`Arrow K` must stay a gap, not a dictionary; table = {:?}",
+        has(&ir, "ProbeArrow", "K"),
+        "`ProbeArrow K` must be a dictionary, not a gap; table = {:?}",
         table(&ir)
     );
     assert!(

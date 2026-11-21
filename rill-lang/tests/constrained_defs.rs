@@ -292,12 +292,29 @@ fn specialized_body_result_must_match_the_signature() {
     // §3.0), so a body of another type is rejected at LOAD — before any call
     // site exists. This is stronger than the old per-specialization check in
     // lowering: the mismatch is now a plain inference error naming both types.
+    //
+    // The diagnostic spells the string type with BOTH its names, `[Char]
+    // (String)`: `type String = [Char]` is a SYNONYM (Haskell 2010 §6.1.2), so
+    // the two are one type and neither alone tells a reader who wrote the other
+    // that the error is about their code. GHC 9.10.3 prints both for the same
+    // program (`Couldn't match type ‘[Char]’ with ‘Double’` plus
+    // `Actual: String`). The assertion requires both spellings and the
+    // conflicting type, not one exact rendering.
     let src =
         format!("{PROBE_IX}\nmk p :: ProbeIx i => Tuple2 i i -> Double = \"nope\";\nmain = mk 9;");
     let msg = compile_err(&src);
     assert!(
-        msg.contains("cannot unify value type String with Double"),
-        "expected the body/signature result mismatch, got: {msg}"
+        msg.contains("cannot unify value type")
+            && msg.contains("[Char]")
+            && msg.contains("String")
+            && msg.contains("Double"),
+        "expected the body/signature result mismatch naming both types, got: {msg}"
+    );
+    // The canonical spelling stays first, so the message still reads as
+    // "`[Char]` (also written `String`) is not `Double`".
+    assert!(
+        msg.contains("[Char] (String)"),
+        "a synonym must be named after the form it abbreviates, got: {msg}"
     );
 }
 
