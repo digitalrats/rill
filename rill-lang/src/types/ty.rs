@@ -3659,10 +3659,13 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // NAME (Haskell 2010 §4.1.2 `gtycon → ()`). The kind registry needs it too,
     // or a signature spelling `ST s ()` reports `unknown type name '()'`.
     ("()", 0),
-    (LIST_TY, 1),       // `[] a` — the list type constructor
-    ("Maybe", 1),       // a
-    ("Set", 1),         // a
-    ("Map", 2),         // k v
+    (LIST_TY, 1), // `[] a` — the list type constructor
+    ("Maybe", 1), // a
+    // `Map`/`Set` are NOT here: Haskell 2010 §6.3 gives no `Map` or `Set`, and
+    // they were rill extensions whose operations carried the arity in their
+    // SEMANTICS (`insert` meant "map insert" at 3 arguments and "set insert" at
+    // 2). They return as ordinary modules declared in the language, with their
+    // operations as CLASS METHODS, so that one name means one thing.
     ("Tuple2", 2),      // a b — the TUPLE family continues below
     ("Either", 2),      // a b
     ("Array", 2),       // i e
@@ -9633,8 +9636,13 @@ mod ctor_table_tests {
         let env = TypeEnv::with_builtins();
         assert_eq!(env.type_ctor_arity(crate::types::ty::LIST_TY), Some(1)); // elem
         assert_eq!(env.type_ctor_arity("Maybe"), Some(1));
-        assert_eq!(env.type_ctor_arity("Set"), Some(1));
-        assert_eq!(env.type_ctor_arity("Map"), Some(2));
+        // Haskell 2010 §6.3 declares no `Map` and no `Set`. They used to be
+        // seeded here, and `insert` then had to mean two different operations
+        // depending on how many arguments it saw. Measured: with the seed gone
+        // this answers `None`, which is the honest answer — a name no module
+        // declares is not a type.
+        assert_eq!(env.type_ctor_arity("Set"), None);
+        assert_eq!(env.type_ctor_arity("Map"), None);
         assert_eq!(env.type_ctor_arity("Tuple2"), Some(2));
         assert_eq!(env.type_ctor_arity("Either"), Some(2));
         assert_eq!(env.type_ctor_arity("Array"), Some(2)); // i e
@@ -9934,21 +9942,19 @@ mod seeded_tier_tests {
     }
 
     #[test]
-    fn an_arity_only_seeded_name_has_no_shape() {
+    fn a_collection_seeded_name_has_no_shape() {
+        // `Set`/`Map` USED to be seeded here as arity-only names with an
+        // `Opaque` shape. They are no longer part of the language (Haskell 2010
+        // §6.3 has neither), so the tier must answer "no such type" — the
+        // distinction this test exists for is now carried by `STRef`, a real
+        // opaque handle declared by the Prelude's own text.
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let c = compiler(&env);
-        assert_eq!(
-            env.arity_of("Set", c),
-            Some(1),
-            "`Set a` takes one argument"
-        );
-        // `Set` carries `DataInfo::Opaque`: it is nameable and has no
-        // constructors, which is exactly what `Opaque` says. Before the shape
-        // moved into `NameKind::Abstract` this answered `None`, and a reader
-        // could not tell "no such type" from "a type with nothing to build".
+        assert_eq!(env.arity_of("Set", c), None, "`Set` is not a type any more");
+        assert_eq!(env.arity_of("Map", c), None, "`Map` is not a type any more");
         assert!(
-            matches!(env.data_of("Set", c), Some(DataInfo::Opaque)),
-            "Set has an OPAQUE shape: nameable, not constructible"
+            env.data_of("Set", c).is_none(),
+            "a removed type has no shape at all — not even `Opaque`"
         );
     }
 

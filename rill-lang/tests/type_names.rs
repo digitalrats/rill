@@ -272,10 +272,12 @@ fn a_declared_data_type_is_accepted() {
         env.type_entry(rill_lang::types::ty::LIST_TY),
         Some(TypeEntry::TypeCtor { arity: 1 })
     );
-    assert_eq!(
-        env.type_entry("Map"),
-        Some(TypeEntry::TypeCtor { arity: 2 })
-    );
+    // `Map`/`Set` are NOT builtin constructors: Haskell 2010 §6.3 declares no
+    // such types, and while they were seeded here `insert` had to mean two
+    // different operations depending on its argument count. They come back as
+    // ordinary modules, declared in the language.
+    assert_eq!(env.type_entry("Map"), None);
+    assert_eq!(env.type_entry("Set"), None);
 
     // An unknown type in a `data` FIELD is rejected too (the same rule, at the
     // declaration site rather than a signature).
