@@ -219,6 +219,66 @@ pub enum ValueBuiltinOp {
     RatioPercent,
 }
 
+impl ValueEffectOp {
+    /// How many OPERANDS this effect consumes from source.
+    ///
+    /// The region token (`World`/`STState`) is supplied by the call site, not by
+    /// a source argument, so it is NOT counted. Lowering asks this to check a
+    /// call's argument count and to know when a curried callable has received
+    /// enough to run.
+    ///
+    /// This used to be spelled THREE times in `lower.rs` (once for the STArray
+    /// family, once for STM, once for the streams). One table now, and the
+    /// interpeter's own reads agree with it.
+    pub fn operand_arity(self) -> usize {
+        use ValueEffectOp::*;
+        match self {
+            // Niladic.
+            Retry => 0,
+            // Unary: the region entry, the single-handle readers, and the
+            // one-argument stream/STM constructors.
+            RunST | RunSTArray | NewStRef | ReadStRef | NewTVar | ReadTVar | Atomically
+            | GetArrayBounds | GetArrayElems | StreamMakeInput | StreamMakeOutput
+            | StreamToList | StreamFromList | StreamRead | StreamUnread | StreamAtEnd | ForkIO => 1,
+            // Binary.
+            WriteStRef | ModifyStRef | WriteTVar | OrElse | StreamWrite | StreamConnect
+            | ReadArrayFlat => 2,
+            // Ternary.
+            NewArrayFlat | NewArrayFromListFlat | WriteArrayFlat | ModifyArrayFlat => 3,
+        }
+    }
+}
+
+impl ValueBuiltinOp {
+    /// How many arguments this operation consumes.
+    ///
+    /// MEASURED from the interpreter's own reads: the highest `args[i]` each arm
+    /// touches, plus one. An operation of arity `n` is `n` UNARY applications
+    /// (`f a b` is `(f a) b`, Haskell 2010 §4.3.3), so this number says when a
+    /// curried `BuiltinCallable` has received enough to RUN — not how wide an
+    /// instruction is.
+    ///
+    /// Exhaustive on purpose: adding a variant fails to compile until its arity
+    /// is stated, so the table cannot silently drift from the interpreter.
+    pub fn arity(self) -> usize {
+        use ValueBuiltinOp::*;
+        match self {
+            // Niladic: the empty containers.
+            Nil | ListEmpty | MapEmpty | SetEmpty => 0,
+            // Unary.
+            Length | Head | Tail | ArrayBounds | ArrayElems | ListRange | ArrayFromBuffer
+            | BufferFromArray | BufferFromDouble | ShowDouble | ShowInt | ShowInteger
+            | ShowBool | ShowString | ShowChar | ShowList => 1,
+            // Binary.
+            Cons | LazyCons | Map | Filter | Lookup | Member | InsertSet | ConcatMap
+            | AppendList | ConcatString | ArrayFromList | ArraySeed | ArrayFromAssocs
+            | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate => 2,
+            // Ternary.
+            Fold | InsertMap | ArrayFromListChecked | ArrayAccum => 3,
+        }
+    }
+}
+
 /// A value-track effect operation (the ST/region and IO-stream primitives).
 ///
 /// The ST operations are first-class: lowered to

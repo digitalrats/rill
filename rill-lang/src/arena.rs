@@ -83,6 +83,38 @@ pub enum ValueKind {
     Opaque,
 }
 
+/// The primitive a [`Value::BuiltinCallable`] runs.
+///
+/// Two families share ONE callable shape, because both are curried primitives:
+/// an effect (the ST/region operations, which take the region token last) and a
+/// built-in value operation (`map`, `cons`, `head`, …). What a caller observes
+/// is the same — apply it once per argument, and the last application runs it —
+/// so the distinction is the interpreter's, not the value's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimOp {
+    /// A value-track built-in (`ValueBuiltinOp`): `map`, `cons`, `show_int`, …
+    Value(crate::ir::ValueBuiltinOp),
+    /// An effect operation (`ValueEffectOp`): `runST`, `newSTRef`, …
+    Effect(crate::ir::ValueEffectOp),
+}
+
+impl PrimOp {
+    /// How many arguments this primitive consumes before it runs.
+    ///
+    /// The two families answer from their own tables; this is the ONE place a
+    /// caller asks, so "has this callable received enough?" cannot disagree
+    /// between them.
+    pub fn arity(self) -> usize {
+        match self {
+            // Effect operations take their operands and then the region token;
+            // the token is supplied by the call site, not by a source argument,
+            // so the count is the OPERAND count.
+            PrimOp::Effect(op) => op.operand_arity(),
+            PrimOp::Value(op) => op.arity(),
+        }
+    }
+}
+
 /// One method slot of a [`DictDesc`](crate::ir::DictDesc).
 ///
 /// A slot is **positional**: its index is the method's index in
@@ -362,9 +394,12 @@ pub enum Value<T: rill_core::math::Transcendental> {
     /// value owns its env ref). Applying it to its final argument — the STState
     /// token threading the region — runs the effect in the interpreter.
     BuiltinCallable {
-        /// The primitive effect to run when applied.
-        op: crate::ir::ValueEffectOp,
-        /// Captured argument record (owns its field refs).
+        /// The primitive this callable will run once it has all its arguments.
+        op: PrimOp,
+        /// Captured argument record, in APPLICATION order (owns its field refs).
+        ///
+        /// A curried primitive gains one field per application, so this list is
+        /// exactly `arity()`-long when the call finally runs.
         env: ArenaRef,
     },
     /// The `retry` signal inside an STM transaction.

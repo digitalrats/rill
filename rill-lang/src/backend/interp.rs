@@ -2723,9 +2723,15 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                             _ => NilKind::Missing,
                         };
                         match kind {
-                            NilKind::Effect(op, env) => {
-                                exec_effect(ir, world, op, env, None, drops)
-                            }
+                            NilKind::Effect(op, env) => match op {
+                                crate::arena::PrimOp::Effect(e) => {
+                                    exec_effect(ir, world, e, env, None, drops)
+                                }
+                                // A value built-in is never niladic here: its
+                                // arity drives the application count, and a
+                                // niladic one has no operand to run on.
+                                crate::arena::PrimOp::Value(_) => None,
+                            },
                             NilKind::Func(fid, env) => {
                                 match ir.fragments.get(fid as usize).cloned() {
                                     Some(frag) => {
@@ -3193,7 +3199,14 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 }
                 let env = alloc_owned(ir, world, Value::Sum(0, fields));
                 world.value_regs[*dst + base] = match env {
-                    Some(env) => alloc_owned(ir, world, Value::BuiltinCallable { op: *op, env }),
+                    Some(env) => alloc_owned(
+                        ir,
+                        world,
+                        Value::BuiltinCallable {
+                            op: crate::arena::PrimOp::Effect(*op),
+                            env,
+                        },
+                    ),
                     None => None,
                 };
             }
@@ -5980,8 +5993,8 @@ type ArgsSource = Option<crate::arena::ArenaRef>;
 
 /// What an [`apply_callable`] callee resolves to after forcing.
 enum CallableKind {
-    /// A primitive effect closure with its captured argument record.
-    Effect(crate::ir::ValueEffectOp, crate::arena::ArenaRef),
+    /// A primitive closure with its captured argument record.
+    Effect(crate::arena::PrimOp, crate::arena::ArenaRef),
     /// An ordinary function closure: fragment id + captured env record.
     Func(u32, crate::arena::ArenaRef),
 }
@@ -6003,8 +6016,8 @@ enum CallableKind {
 /// Extracted before the call so the arena borrow ends: the callee ref is read
 /// out here, and the branch that follows takes `world` mutably.
 enum NilKind {
-    /// A primitive effect: runs when applied, taking no token argument here.
-    Effect(crate::ir::ValueEffectOp, crate::arena::ArenaRef),
+    /// A primitive: runs when applied, taking no token argument here.
+    Effect(crate::arena::PrimOp, crate::arena::ArenaRef),
     /// A compiled body, run with no parameter bound.
     Func(u32, crate::arena::ArenaRef),
     /// Not a callable (an unbound or faulted slot).
@@ -6032,7 +6045,10 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
         _ => return None,
     };
     match kind {
-        CallableKind::Effect(op, env) => exec_effect(ir, world, op, env, Some(arg), drops),
+        CallableKind::Effect(op, env) => match op {
+            crate::arena::PrimOp::Effect(e) => exec_effect(ir, world, e, env, Some(arg), drops),
+            crate::arena::PrimOp::Value(_) => None,
+        },
         CallableKind::Func(fragment, env) => {
             let frag = ir.fragments.get(fragment as usize).cloned()?;
             // NO scratch slot: `run_call` binds the argument by VALUE into the
