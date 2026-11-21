@@ -253,6 +253,49 @@ impl ValueBuiltinOp {
     ///
     /// Exhaustive on purpose: adding a variant fails to compile until its arity
     /// is stated, so the table cannot silently drift from the interpreter.
+    /// The operation a source NAME denotes, with no arity involved.
+    ///
+    /// ONE table, for the two passes that must agree about a primitive's shape:
+    /// inference (to type a PARTIAL application: `map f` is `[a] -> [b]`) and
+    /// lowering (to build the chain). Before this, lowering carried its own
+    /// `(name, nargs)` pairs and inference its own `match args.len()`, so
+    /// "how many arguments does `fold` take" was answered twice and could
+    /// disagree.
+    ///
+    /// `nargs` is deliberately absent: an operation's arity is the length of
+    /// its signature, stated once in [`Self::arity`], not a property of a
+    /// particular call site.
+    pub fn of_name(name: &str) -> Option<ValueBuiltinOp> {
+        use ValueBuiltinOp::*;
+        Some(match name {
+            "cons" => LazyCons,
+            "head" => Head,
+            "tail" => Tail,
+            "length" => Length,
+            "map" => Map,
+            "fold" => Fold,
+            "filter" => Filter,
+            "concat_map" => ConcatMap,
+            "append_list" => AppendList,
+            "concat_string" => ConcatString,
+            "show_string" => ShowString,
+            "arrayFromList" => ArrayFromList,
+            "arrayBounds" => ArrayBounds,
+            "arrayElems" => ArrayElems,
+            "arrayIndexFlat" => ArrayIndexFlat,
+            "arrayUpdate" => ArrayUpdate,
+            "arrayAccum" => ArrayAccum,
+            "arrayFromBuffer" => ArrayFromBuffer,
+            "bufferFromArray" => BufferFromArray,
+            "bufferFromDouble" => BufferFromDouble,
+            "arrayFromAssocs" => ArrayFromAssocs,
+            "arraySeed" => ArraySeed,
+            "listRange" => ListRange,
+            "arrayFromListChecked" => ArrayFromListChecked,
+            _ => return None,
+        })
+    }
+
     pub fn arity(self) -> usize {
         use ValueBuiltinOp::*;
         match self {

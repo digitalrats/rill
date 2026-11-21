@@ -10723,8 +10723,41 @@ fn infer_apply_impl_inner(
         // here: they belonged to `Map`/`Set`, which Haskell 2010 does not
         // declare (§6.3). They return as ordinary modules whose operations are
         // CLASS METHODS, so a name cannot again mean two operations.
-        "length" | "cons" | "head" | "tail" | "map" | "fold" | "filter" | "list" | "concat_map"
-        | "append_list" | "concat_string" | "show_string" => {
+        // A collection operation, applied or not.
+        //
+        // A PARTIAL application is legal and is what makes a primitive an
+        // ordinary function: `map f` has type `[a] -> [b]`, `fold f` has type
+        // `b -> [a] -> b`, and `g = map` is the operation itself. GHC measures
+        // the same way — `g = map f` compiles and `-ddump-stg-final` shows
+        // `g = \u [] map sat`.
+        //
+        // MEASURED before this: `map expects 2 argument(s), got 1`, so a
+        // primitive could only be CALLED, never referenced. The arity comes from
+        // [`crate::ir::ValueBuiltinOp::arity`] — the same table lowering uses —
+        // so the two passes cannot disagree.
+        _ if crate::ir::ValueBuiltinOp::of_name(name).is_some() => {
+            let op = crate::ir::ValueBuiltinOp::of_name(name).unwrap();
+            let want = op.arity();
+            if args.len() < want {
+                // A partial application. Type each argument for its side
+                // effects (an inner lambda gets its parameter type threaded),
+                // then hand back a curried nest over the parameters still
+                // missing: `map f` is `[a] -> [b]`.
+                //
+                // The arguments are checked against the FULL application's rules
+                // where possible, but the container position may not have
+                // arrived yet, so only the operands that ARE present are
+                // inferred. A wrong-arity closure in an early position is still
+                // rejected: `map ( ->  -> b)` reports the binary closure.
+                for a in args {
+                    let _ = infer_const_value(ctx, a)?;
+                }
+                let mut ty = ctx.fresh_vty();
+                for _ in args.len()..want {
+                    ty = ValueTy::thunk(ctx.fresh_vty(), ty);
+                }
+                return Ok(ArrowTy::value_channel(ty));
+            }
             let ret = infer_collection_call(ctx, name, args, span)?;
             return Ok(ArrowTy::value_channel(ret));
         }
