@@ -4223,9 +4223,6 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             };
             return alloc_owned(ir, world, Value::Cons(xr, tr));
         }
-        Nil => {
-            return alloc_owned(ir, world, Value::Nil);
-        }
         _ => {}
     }
     // Demand: force every collection argument to WHNF before dispatch, and
@@ -4280,7 +4277,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         }
         // Handled before the demand loop (they must not force their tail / have
         // no arguments); unreachable here.
-        LazyCons | Nil => unreachable!("LazyCons/Nil handled before the demand loop"),
+        LazyCons => unreachable!("LazyCons is handled before the demand loop"),
         Length => {
             // The IR doc says Length covers list/set/map: each container
             // reports its entry count. An immutable array reports its FLAT

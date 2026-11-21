@@ -7,7 +7,7 @@ use rill_lang::ffi::ForeignRegistry;
 #[test]
 fn deep_non_tail_recursion_same_result() {
     let src = r#"{-# MODE complete #-}
-take n xs = if n == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
 from n = cons n (from (n + 1.0));
 main = do { xs <- fromList (take 3.0 (from 10.0));
     ys <- toList xs;

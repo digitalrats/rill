@@ -56,7 +56,7 @@ fn a_leading_underscore_name_is_still_a_bind() {
     // wildcard: it binds a usable value.
     assert_eq!(
         run(
-            r#"main = do { _x <- fromList (cons "hello" (list)); foo <- toList _x; write (Just "ok") stdout; return () };"#
+            r#"main = do { _x <- fromList (cons "hello" []); foo <- toList _x; write (Just "ok") stdout; return () };"#
         ),
         Ok(vec!["ok".into()]),
         "`_x` is an identifier, so the block that binds it runs"

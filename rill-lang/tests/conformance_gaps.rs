@@ -252,7 +252,7 @@ mod method_values {
         );
         // List dispatch: `mappend` on lists delegates to `++` (Prelude).
         assert_eq!(
-            list_of("", "fold mappend list [[1.0],[2.0],[3.0]]"),
+            list_of("", "fold mappend [] [[1.0],[2.0],[3.0]]"),
             vec![1.0, 2.0, 3.0]
         );
     }
@@ -281,12 +281,12 @@ mod append_is_monomorphic_to_lists {
     #[test]
     fn conformant_fold_append_works() {
         assert_eq!(
-            list_of("", "fold (++) list [[1.0],[2.0],[3.0]]"),
+            list_of("", "fold (++) [] [[1.0],[2.0],[3.0]]"),
             vec![1.0, 2.0, 3.0]
         );
-        assert_eq!(list_of("", "fold (++) list [[1.0],[2.0]]"), vec![1.0, 2.0]);
+        assert_eq!(list_of("", "fold (++) [] [[1.0],[2.0]]"), vec![1.0, 2.0]);
         // An empty input list is the seed, unchanged.
-        assert_eq!(list_of("", "fold (++) list list"), Vec::<f64>::new());
+        assert_eq!(list_of("", "fold (++) [] []"), Vec::<f64>::new());
     }
 
     #[test]
@@ -296,10 +296,10 @@ mod append_is_monomorphic_to_lists {
         // to `list` (a list of List). Both modes must be LOUD — the old
         // behaviour was a silent `0` once the absent result reached `length`.
         for mode in [Mode::Strict, Mode::Complete] {
-            let msg = loud(mode, "", "fold (++) list [1.0,2.0]");
+            let msg = loud(mode, "", "fold (++) [] [1.0,2.0]");
             assert!(
                 !msg.is_empty(),
-                "{mode:?}: `fold (++) list [1.0,2.0]` must be a loud type error, \
+                "{mode:?}: `fold (++) [] [1.0,2.0]` must be a loud type error, \
                  not a silent result"
             );
         }
@@ -307,8 +307,8 @@ mod append_is_monomorphic_to_lists {
         // runtime and answer `None`.
         for mode in [Mode::Strict, Mode::Complete] {
             assert!(
-                !loud(mode, "", "list ++ 1.0").is_empty(),
-                "{mode:?}: `list ++ 1.0` must be rejected — `++` is [a] -> [a] -> [a]"
+                !loud(mode, "", "[] ++ 1.0").is_empty(),
+                "{mode:?}: `[] ++ 1.0` must be rejected — `++` is [a] -> [a] -> [a]"
             );
             assert!(
                 !loud(mode, "", "[1.0] ++ 2.0").is_empty(),
@@ -331,21 +331,21 @@ mod no_silent_list_answers {
         // for every such chain. Strict already worked, so this test is
         // only meaningful in Complete — hence the explicit mode.
         assert_eq!(
-            complete("", "length (cons 1.0 (cons 2.0 list))").expect("must compile and run"),
+            complete("", "length (cons 1.0 (cons 2.0 []))").expect("must compile and run"),
             Value::Int(2)
         );
         assert_eq!(
-            complete("", "length (cons 1.0 list)").expect("must compile and run"),
+            complete("", "length (cons 1.0 [])").expect("must compile and run"),
             Value::Int(1)
         );
         assert_eq!(
-            complete("", "length (cons 1.0 (cons 2.0 (cons 3.0 list)))")
+            complete("", "length (cons 1.0 (cons 2.0 (cons 3.0 [])))")
                 .expect("must compile and run"),
             Value::Int(3)
         );
         // `list` (the empty lazy list) is still 0.
         assert_eq!(
-            complete("", "length list").expect("must compile and run"),
+            complete("", "length []").expect("must compile and run"),
             Value::Int(0)
         );
     }
@@ -355,7 +355,7 @@ mod no_silent_list_answers {
         // The same rule reached through a lambda parameter and a handler, so
         // the fix is in `length`, not in one call site.
         assert_eq!(
-            complete("n = length (cons 4.0 (cons 5.0 list));", "n").expect("must compile and run"),
+            complete("n = length (cons 4.0 (cons 5.0 []));", "n").expect("must compile and run"),
             Value::Int(2)
         );
     }
@@ -395,7 +395,7 @@ mod no_silent_list_answers {
             );
             // An ABSENT result (an unbound operand) must fault too, not zero.
             assert!(
-                !loud(mode, "", "length (head list)").is_empty(),
+                !loud(mode, "", "length (head [])").is_empty(),
                 "{mode:?}: `length Nothing` must not answer 0"
             );
         }
@@ -446,7 +446,7 @@ mod io_executable_path {
     fn length_of_a_cons_chain_prints_the_real_count() {
         assert_eq!(
             stdout_of(
-                "main = write (Just (show ((length (cons 1.0 (cons 2.0 list))) :: Int))) stdout;"
+                "main = write (Just (show ((length (cons 1.0 (cons 2.0 []))) :: Int))) stdout;"
             ),
             ["2"]
         );
@@ -457,7 +457,7 @@ mod io_executable_path {
         // `fold (++) list [1.0,2.0]` is ill-typed in Haskell 2010; the program
         // must be REJECTED at compile time rather than print "0".
         let err = rill_lang::compile(
-            "main = write (Just (show ((length (fold (++) list [1.0,2.0])) :: Int))) stdout;",
+            "main = write (Just (show ((length (fold (++) [] [1.0,2.0])) :: Int))) stdout;",
             rill_lang::mode::Mode::Complete,
         )
         .err()
@@ -484,7 +484,7 @@ mod io_executable_path {
             stdout_of(
                 "{-# MODE complete #-}\n\
                  main = do { write (Just (show (((fold (\\a -> \\x -> a + x) 0.0 \
-                 (cons 1.0 (cons 2.0 (list)))) * 2.0) :: Double))) stdout; return () };"
+                 (cons 1.0 (cons 2.0 []))) * 2.0) :: Double))) stdout; return () };"
             ),
             ["6.0"],
             "Complete must compute the real fold ((0+1+2) * 2.0), not a coerced 0.0"
@@ -496,7 +496,7 @@ mod io_executable_path {
         let strict_out = stdout_of(
             "{-# MODE strict #-}\n\
              main = do { write (Just (show (((fold (\\a -> \\x -> a + x) 0.0 \
-             (cons 1.0 (cons 2.0 (list)))) * 2.0) :: Double))) stdout; return () };",
+             (cons 1.0 (cons 2.0 []))) * 2.0) :: Double))) stdout; return () };",
         );
         assert!(
             !strict_out.is_empty() && strict_out.iter().all(|s| s == "6.0"),
@@ -524,7 +524,7 @@ mod io_executable_path {
         .expect("the program itself type-checks");
         let err = runner
             .run()
-            .expect_err("an unconsumable list operand must FAULT, not answer 0");
+            .expect_err("an unconsumable [] operand must FAULT, not answer 0");
         assert!(
             err.to_string().contains("fault"),
             "the failure must use the value-track fault channel, got: {err}"

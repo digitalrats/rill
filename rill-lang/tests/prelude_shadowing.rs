@@ -87,7 +87,7 @@ fn user_recursive_from_still_shadows_prelude_from_in_complete_mode() {
     // definition), the value would be the Prelude's 10/11/12 chain.
     let src = r#"{-# MODE complete #-}
 from n = cons (n + 100.0) (from (n + 1.0));
-first_two xs = cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (cons (case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) (list));
+first_two xs = cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (cons (case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) []);
 main = do { xs <- fromList (first_two (from 10.0));
     ys <- toList xs;
     write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
@@ -151,7 +151,7 @@ fn capacity_bound_does_not_count_prelude_definition_bodies() {
     // `take n (from 1)` compiles to the SAME capacity for every `n`.
     fn capacity(n: usize) -> (usize, usize) {
         let src = format!(
-            r#"take k xs = if k == 0.0 then list else cons (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) (take (k - 1.0) (tail xs));
+            r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) (take (k - 1.0) (tail xs));
 main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Just (show ((fold (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
         );
         let ir = rill_lang::compile_eval::<f32, 256>(&src, "main", rill_lang::mode::Mode::Complete)
@@ -167,7 +167,7 @@ main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Jus
     // demand-independent. Pinning both is what keeps the `lower.rs` capacity
     // comment honest about which expression owns which numbers.
     fn length_capacity(n: usize) -> (usize, usize) {
-        let decls = r#"take k xs = if k == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));"#;
+        let decls = r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));"#;
         let expr = format!("length (take {n}.0 (from 1.0))");
         let ir = rill_lang::compile_eval::<f32, 256>(decls, &expr, rill_lang::mode::Mode::Complete)
             .expect("program must compile");
@@ -230,7 +230,7 @@ main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Jus
 fn benchmark_size_take_64_runs_within_the_arena_budget() {
     // The GHC-parity benchmark list size. The arena is a fixed budget, so this
     // pins that `n = 64` stays inside it (the measured wall is n = 84).
-    let src = r#"take k xs = if k == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));
+    let src = r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));
 main = do { xs <- fromList (take 64.0 (from 1.0)); ys <- toList xs;
     write (Just (show ((fold (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout;
     return () };

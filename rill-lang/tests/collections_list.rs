@@ -29,7 +29,7 @@ fn list_literal_length_and_head() {
 
 #[test]
 fn cons_builds_list_and_head_is_maybe() {
-    let prog = run(r"main = case (head (cons 1.0 (list))) of { Nothing -> 0.0; Just x -> x; };");
+    let prog = run(r"main = case (head (cons 1.0 [])) of { Nothing -> 0.0; Just x -> x; };");
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -63,7 +63,7 @@ fn list_grows_past_literal_capacity() {
 fn cons_list_fold_sum() {
     // End-to-end: `list` gives an empty List; cons builds
     // 9 : 1 : [] and `fold (+)` reduces it to 10.0.
-    let prog = run(r"main = fold (\a -> \b -> a + b) 0.0 (cons 9.0 (cons 1.0 (list)));");
+    let prog = run(r"main = fold (\a -> \b -> a + b) 0.0 (cons 9.0 (cons 1.0 []));");
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -76,7 +76,7 @@ fn cons_prepends_new_head() {
     // `cons x xs = x : xs` — the new element becomes the head. `head` of
     // `cons 9.0 (cons 1.0 (list))` must be `Just 9.0`; append semantics would
     // leave the old head 1.0 first.
-    let prog = run("main = head (cons 9.0 (cons 1.0 (list)));");
+    let prog = run("main = head (cons 9.0 (cons 1.0 []));");
     let v = prog.result().unwrap();
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Sum(0, payload) => {
@@ -93,12 +93,12 @@ fn cons_prepends_new_head() {
 fn colon_is_cons_for_list_operands() {
     // `x : xs` — Haskell-style cons via the `:` overload. `:` is right-
     // associative for a List rhs: `1.0 : 2.0 : list` ≡ `1.0 : (2.0 : list)`.
-    let prog = run("main = length (1.0 : 2.0 : list);");
+    let prog = run("main = length (1.0 : 2.0 : []);");
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
         &rill_lang::arena::Value::Int(2),
-        "1.0 : 2.0 : list must build a 2-element list"
+        "1.0 : 2.0 : [] must build a 2-element []"
     );
 }
 
@@ -107,7 +107,7 @@ fn colon_cons_chains_right_associatively() {
     // The parser builds `:` LEFT-associatively; a List-terminated chain is
     // re-associated right: `1.0 : 2.0 : 3.0 : list` ≡ 1.0 : (2.0 : (3.0 :
     // list)). Head must be the first element.
-    let prog = run("main = head (1.0 : 2.0 : 3.0 : list);");
+    let prog = run("main = head (1.0 : 2.0 : 3.0 : []);");
     let v = prog.result().unwrap();
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Sum(0, payload) => {
@@ -196,7 +196,7 @@ fn map_rejects_wrong_arity_closure_at_compile_time() {
 #[test]
 fn list_empty_has_zero_length() {
     // `list` (no capacity arg) is an empty list with length 0.
-    let prog = run("main = length (list);");
+    let prog = run("main = length [];");
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
@@ -239,7 +239,7 @@ fn map_result_element_type_comes_from_the_whole_expression() {
             Mode::Strict,
         )
         .is_ok(),
-        "an unannotated list literal is fixed by the closure's Fractional \
+        "an unannotated [] literal is fixed by the closure's Fractional \
          demand: GHC infers `[Double]` and compiles"
     );
     // The ANNOTATED form is the one that must be rejected: `Int` is imposed,
@@ -256,9 +256,8 @@ fn map_result_element_type_comes_from_the_whole_expression() {
     );
     // End-to-end length 4: the source needs spare capacity for the cons (map
     // preserves the source cap).
-    let prog = run(
-        r"main = length (cons 4.0 (map (\x -> x + 0.5) (cons 3.0 (cons 2.0 (cons 1.0 (list))))));",
-    );
+    let prog =
+        run(r"main = length (cons 4.0 (map (\x -> x + 0.5) (cons 3.0 (cons 2.0 (cons 1.0 [])))));");
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),

@@ -28,7 +28,7 @@ const ONE_INSTANCE: &str = "class C a where { c: a -> String; }\n\
 /// An empty `Array Integer Integer` — the case where the structurally derived
 /// `Eq Array` (keyed by the bare HEAD) answers a fully applied request.
 const EMPTY_ARRAY: &str = "a :: Array Integer Integer;\n\
-                           a = array ((0, 0)) (list);";
+                           a = array ((0, 0)) [];";
 
 /// The frozen matrix. Measured on `970c885`; `true` means the program typechecks.
 ///

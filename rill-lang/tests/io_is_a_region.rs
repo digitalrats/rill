@@ -48,7 +48,7 @@ fn an_io_run_enters_and_closes_one_region() {
 #[test]
 fn a_stream_lives_for_the_whole_io_region() {
     let (out, (next, open)) = run(
-        r#"main = do { x <- fromList (cons "a" (list)); l <- toList x; write (Just "b") stdout; return () };"#,
+        r#"main = do { x <- fromList (cons "a" []); l <- toList x; write (Just "b") stdout; return () };"#,
     );
     assert_eq!(
         out,
@@ -174,7 +174,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
         r#"main = do { write (Just "a") stdout; return (42.5 :: Double) };"#,
         r#"main = do { write (Just "a") stdout; return (listArray ((0, 2)) [1.0,2.0,3.0]) };"#,
         r#"main = do { write (Just "a") stdout; return [1.0,2.0,3.0] };"#,
-        r#"main = do { write (Just "a") stdout; return (concat_map (\x -> cons x (list)) [1.0,2.0]) };"#,
+        r#"main = do { write (Just "a") stdout; return (concat_map (\x -> cons x []) [1.0,2.0]) };"#,
     ] {
         let (live, open, subtree) = live_after_with_dicts(src);
         assert_eq!(open, 0, "`{src}`: the run must close its region");
@@ -206,7 +206,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
 fn a_stream_does_not_survive_its_run() {
     let mut runner: ProgramRunner<f32, 256> =
         ProgramRunner::from_source(
-            r#"main = do { x <- fromList (cons "a" (list)); l <- toList x; write (Just "ok") stdout; return () };"#,
+            r#"main = do { x <- fromList (cons "a" []); l <- toList x; write (Just "ok") stdout; return () };"#,
             rill_lang::WorldConfig {
                 ffi: Some(ForeignRegistry::new()),
                 ..Default::default()

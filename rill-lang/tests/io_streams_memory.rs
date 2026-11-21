@@ -83,7 +83,7 @@ fn from_list_to_list_preserves_order() {
 
 #[test]
 fn to_list_on_empty_stream_is_empty() {
-    assert_eq!(render("fromList list"), vec![""]);
+    assert_eq!(render("fromList []"), vec![""]);
 }
 
 #[test]

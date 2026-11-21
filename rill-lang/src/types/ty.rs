@@ -2739,7 +2739,7 @@ instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
 -- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
 -- not the other way round: `++` is the primitive and the instance is the
 -- derived form.
-instance Monoid [a] where { mempty = list; mappend a b = a ++ b; }
+instance Monoid [a] where { mempty = []; mappend a b = a ++ b; }
 
 instance Functor [] where { fmap g xs = map g xs; }
 instance Functor Maybe where {
@@ -2774,11 +2774,11 @@ instance Monad Maybe where {
     (>>=) m f = case m of { Nothing -> Nothing; Just x -> f x; };
 }
 instance Applicative [] where {
-    pure x = cons x (list);
+    pure x = cons x [];
     (<*>) fs xs = concat_map (\ g -> map g xs) fs;
 }
 instance Monad [] where {
-    return x = cons x (list);
+    return x = cons x [];
     (>>=) xs f = concat_map f xs;
 }
 

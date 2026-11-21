@@ -5900,7 +5900,6 @@ impl<'a> Lowerer<'a> {
             "map",
             "fold",
             "filter",
-            "list",
             "concat_map",
             "append_list",
             "concat_string",
@@ -5968,7 +5967,6 @@ impl<'a> Lowerer<'a> {
             // forced), which is what makes infinite sequences productive.
             ("cons", _) => LazyCons,
             // In complete mode `list`/`[]` is the empty lazy list (Nil).
-            ("list", _) => Nil,
             ("head", _) => Head,
             ("tail", _) => Tail,
             ("length", _) => Length,
@@ -6141,10 +6139,6 @@ impl<'a> Lowerer<'a> {
                 }),
             },
             "concat_string" => Ok(ValueTy::string_ty(&self.env)),
-            "list" => Ok(ValueTy::Con(
-                self.env.intern(crate::types::ty::LIST_TY),
-                vec![ValueTy::double_ty(&self.env)],
-            )),
             // Immutable array storage (flat, type-agnostic): the static types
             // mirror the builtin signatures. Index types fall back to the
             // builtin `Int` (never a numeric `Double`), element types to the
@@ -9858,20 +9852,6 @@ impl<'a> Lowerer<'a> {
         // is an empty-container builtin call (the capacity argument was removed
         // — open collections). `empty_map`/`empty_set` used to be here and are
         // gone with `Map`/`Set`: Haskell 2010 declares neither type.
-        if name == "list" {
-            let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueCallBuiltin {
-                dst,
-                op: ValueBuiltinOp::ListEmpty,
-                args: vec![],
-            });
-            let ret = ValueTy::Con(
-                self.env.intern(crate::types::ty::LIST_TY),
-                vec![ValueTy::double_ty(&self.env)],
-            );
-            self.note_container(&ret);
-            return Ok((dst, ret));
-        }
         // The realized stdio handles: opaque stream handles the runner's World
         // owns. Programs cannot construct opaque values, so each handle is a
         // lowering-time constant (`stdout`/`stderr` are output sinks, `stdin`
@@ -11607,7 +11587,6 @@ impl<'a> Lowerer<'a> {
                     // an empty list stays empty (a non-empty source may still
                     // produce an empty tail, so that case is unknown).
                     "cons" => Some(true),
-                    "list" => Some(false),
                     "map" => args
                         .get(1)
                         .and_then(|xs| self.static_list_nonempty(xs, visited)),

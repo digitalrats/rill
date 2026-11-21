@@ -39,7 +39,7 @@ fn nonrecursive_value_func_types_as_value() {
     // A non-recursive function returning a cons (List) must type as a VALUE
     // function; if this fails, `from`-style recursion fails for the same
     // rate-resolution reason even before the recursion matters.
-    let src = "{-# MODE complete #-}\nwrap n = cons n (list)\nmain = wrap 0.0";
+    let src = "{-# MODE complete #-}\nwrap n = cons n []\nmain = wrap 0.0";
     match compile_eval::<f32, 256>(src, "main", rill_lang::mode::Mode::Complete) {
         Ok(_) => {}
         Err(e) => panic!("non-recursive value func must compile in complete, got: {e}"),
@@ -105,7 +105,7 @@ main = headv (tail (tail (tail (from 10.0))));";
 #[test]
 fn match_maybe_syntax_works() {
     let src = r"{-# MODE complete #-}
-main = case head (cons 1.0 (list)) of { Nothing -> 0.0; Just x -> x }";
+main = case head (cons 1.0 []) of { Nothing -> 0.0; Just x -> x }";
     match compile_eval::<f32, 256>(src, "main", rill_lang::mode::Mode::Complete) {
         Ok(_) => {}
         Err(e) => panic!(r"case syntax must compile, got: {e}"),
@@ -114,7 +114,7 @@ main = case head (cons 1.0 (list)) of { Nothing -> 0.0; Just x -> x }";
 
 #[test]
 fn simple_headv_def_parses() {
-    let src = "headv xs = head xs\nmain = headv (cons 1.0 (list))";
+    let src = "headv xs = head xs\nmain = headv (cons 1.0 [])";
     match compile_eval::<f32, 256>(src, "main", Mode::Strict) {
         Ok(_) => {}
         Err(e) => panic!("simple headv def must parse, got: {e}"),
@@ -124,7 +124,7 @@ fn simple_headv_def_parses() {
 #[test]
 fn headv_match_def_parses() {
     let src = r"headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x }
-main = headv (cons 1.0 (list))";
+main = headv (cons 1.0 [])";
     match compile_eval::<f32, 256>(src, "main", Mode::Strict) {
         Ok(_) => {}
         Err(e) => panic!(r"headv case def must parse, got: {e}"),
@@ -148,7 +148,7 @@ fn complete_from_produce_cons() {
 
 #[test]
 fn complete_lazy_cons_finite() {
-    let src = "{-# MODE complete #-}\nmain = cons 10.0 (list);";
+    let src = "{-# MODE complete #-}\nmain = cons 10.0 [];";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
@@ -178,7 +178,7 @@ fn complete_from_head() {
 
 #[test]
 fn complete_def_cons_no_recursion() {
-    let src = "{-# MODE complete #-}\ngen n = cons n (list);\nmain = gen 10.0;";
+    let src = "{-# MODE complete #-}\ngen n = cons n [];\nmain = gen 10.0;";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
@@ -197,7 +197,7 @@ fn value_track_minus_and_negative_literal() {
     // `cons` forces `sub` value-rate; `-2.0` is a negative literal, `n - 1.0`
     // infix subtraction in the value track.
     let src = r"{-# MODE complete #-}
-sub n = cons (n - 1.0) (list);
+sub n = cons (n - 1.0) [];
 main = case (head (sub -2.0)) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
@@ -254,7 +254,7 @@ fn complete_take_self_recursive_list() {
     // recursive call suspends as a thunk.
     let src = r"{-# MODE complete #-}
 from n = cons n (from (n + 1.0));
-take n xs = if n == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
 main = take 2.0 (from 10.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
@@ -309,7 +309,7 @@ fn complete_fibs_zipwith_infinite() {
     // fibs). Requires: self-referential local thunk, lazy application args
     // (`tail fibs` suspends, not forces), and shared cells for recursion.
     let src = r"{-# MODE complete #-}
-zipWith f xs ys = if case (head xs) of { Nothing -> 1.0; Just x -> x } == 999.0 then list else cons (f (case (head xs) of { Nothing -> 0.0; Just x -> x }) (case (head ys) of { Nothing -> 0.0; Just x -> x })) (zipWith f (tail xs) (tail ys));
+zipWith f xs ys = if case (head xs) of { Nothing -> 1.0; Just x -> x } == 999.0 then [] else cons (f (case (head xs) of { Nothing -> 0.0; Just x -> x }) (case (head ys) of { Nothing -> 0.0; Just x -> x })) (zipWith f (tail xs) (tail ys));
 fibs = cons 0.0 (cons 1.0 (zipWith (\a -> \b -> a + b) fibs (tail fibs)));
 main = case (head (tail (tail (tail (tail fibs))))) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
@@ -325,7 +325,7 @@ main = case (head (tail (tail (tail (tail fibs))))) of { Nothing -> 0.0; Just x 
 fn complete_repeat_take() {
     let src = r"{-# MODE complete #-}
 repeat x = cons x (repeat x);
-take n xs = if n == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
 main = take 3.0 (repeat 42.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
@@ -343,7 +343,7 @@ main = take 3.0 (repeat 42.0);";
 fn complete_iterate_take() {
     let src = r"{-# MODE complete #-}
 iterate f x = cons x (iterate f (f x));
-take n xs = if n == 0.0 then list else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
 main = take 4.0 (iterate (\x -> x + 1.0) 0.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
@@ -362,7 +362,7 @@ fn complete_bottom_propagates_not_hang() {
     // 1 + a where a = a → Bottom (divergence detected, not a hang).
     let src = r"{-# MODE complete #-}
 a = a;
-main = case (head (cons (1.0 + a) (list))) of { Nothing -> 0.0; Just x -> x };";
+main = case (head (cons (1.0 + a) [])) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Bottom => {}
@@ -431,7 +431,7 @@ fn mutual_local_recursion_is_bottom() {
     let src = r"{-# MODE complete #-}
 a = b;
 b = a;
-main = case (head (cons (1.0 + a) (list))) of { Nothing -> 0.0; Just x -> x }";
+main = case (head (cons (1.0 + a) [])) of { Nothing -> 0.0; Just x -> x }";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Bottom => {}

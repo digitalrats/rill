@@ -78,8 +78,9 @@ pub enum ValueBuiltinOp {
     /// is the constructor behind `:` in complete mode and enables infinite
     /// sequences.
     LazyCons,
-    /// The empty lazy list (`Value::Nil`).
-    Nil,
+    // `Nil` was here: the `list` primitive, an rill extension Haskell 2010 does
+    // not declare (GHC: `Variable not in scope: list`). The empty list is `[]`,
+    // built by the `ValueConstructNil` INSTRUCTION, which stays.
     /// Read the first element of a list (a `Maybe`).
     Head,
     /// Drop the first element of a list.
@@ -256,7 +257,7 @@ impl ValueBuiltinOp {
         use ValueBuiltinOp::*;
         match self {
             // Niladic: the empty containers.
-            Nil | ListEmpty => 0,
+            ListEmpty => 0,
             // Unary.
             Length | Head | Tail | ArrayBounds | ArrayElems | ListRange | ArrayFromBuffer
             | BufferFromArray | BufferFromDouble | ShowDouble | ShowInt | ShowInteger
@@ -2330,7 +2331,6 @@ mod value_builtin_tests {
         let ops = [
             ValueBuiltinOp::Cons,
             ValueBuiltinOp::LazyCons,
-            ValueBuiltinOp::Nil,
             ValueBuiltinOp::Head,
             ValueBuiltinOp::Tail,
             ValueBuiltinOp::Length,
@@ -2369,6 +2369,7 @@ mod value_builtin_tests {
         // and `SetEmpty` are gone with `Map`/`Set`, which Haskell 2010 §6.3 does
         // not declare. The count is pinned so the removal cannot be undone by
         // accident — an operation comes back only with a test that says why.
-        assert_eq!(ops.len(), 36);
+        // 35: `Nil` (the `list` primitive) is gone with the extension.
+        assert_eq!(ops.len(), 35);
     }
 }
