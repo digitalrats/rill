@@ -7936,9 +7936,19 @@ impl<'a> Lowerer<'a> {
         // a partial application and keeps its function value).
         if self.env.is_constrained(name, self.module) && position_solves {
             // A NULLARY constrained definition has no parameter λ at all.
+            // The declaration is looked up the way EVERY other lowering path
+            // looks it up: the module's own table first, then the type
+            // environment's. Reading `self.decls` alone missed a top-level
+            // binding entirely, because that map holds only the body being
+            // lowered — so `h :: Num b => b; h = 1` looked like a definition
+            // with no declaration, `nullary` was false, and the reference fell
+            // through to the generic path with an UNSOLVED class variable.
+            // MEASURED: the literal in `h`'s body then carried `target = a`
+            // instead of `Double` and `conversion_tag` silently chose
+            // `Integer`, so `show (h :: Double)` ran out of thunks while
+            // `show (h :: Integer)` looked correct by coincidence.
             let nullary = self
-                .decls
-                .get(name)
+                .decl_of(name)
                 .map(|d: &crate::ast::Decl| crate::types::infer::decl_head_params(d).is_empty())
                 .unwrap_or(false);
             if nullary {
