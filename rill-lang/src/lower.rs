@@ -325,6 +325,12 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueFromRational { .. }
             | ValueInstr::ValueNot { .. }
             | ValueInstr::ValueCallBuiltin { .. }
+            // A created callable allocates TWO slots: the empty argument record
+            // and the `BuiltinCallable` value itself. Omitting it left the arena
+            // short by exactly that much per primitive application, which turned
+            // `length []` into "value arena capacity" — measured after primitive
+            // applications became curried values.
+            | ValueInstr::ValueCreateBuiltinCallable { .. }
             | ValueInstr::ValueForce { .. }
             // Primitive effects allocate the effect closure and (for `RunST`)
             // the region's token, pair, and result.
@@ -1879,11 +1885,13 @@ impl<'a> Lowerer<'a> {
         } else {
             (ValueBuiltinOp::Gcd, field)
         };
-        self.emit_value(ValueInstr::ValueCallBuiltin {
-            dst,
-            op,
-            args: vec![a, b],
-        });
+        // Two arguments applied ONE AT A TIME: a primitive is a curried value.
+        let callee = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
+        let part = self.fresh_value_reg();
+        self.emit_call_one(part, callee, Some(a));
+        let dst = self.fresh_value_reg();
+        self.emit_call_one(dst, part, Some(b));
         Ok((dst, ret))
     }
 
@@ -1980,12 +1988,11 @@ impl<'a> Lowerer<'a> {
             _ => (ValueTy::string_ty(&self.env), ValueBuiltinOp::ShowString),
         };
         let (src, _) = self.lower_value_expected(&call_args[0], Some(&operand_ty))?;
+        // One argument, one application.
+        let callee = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueCallBuiltin {
-            dst,
-            op,
-            args: vec![src],
-        });
+        self.emit_call_one(dst, callee, Some(src));
         Ok((dst, ValueTy::string_ty(&self.env)))
     }
 
@@ -3896,13 +3903,39 @@ impl<'a> Lowerer<'a> {
                     }
                     let ret = self.value_builtin_ty(name, &arg_tys, *span)?;
                     self.note_container(&ret);
-                    let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueCallBuiltin {
-                        dst,
-                        op,
-                        args: arg_regs,
-                    });
-                    return Ok((dst, ret));
+                    // ONE ARGUMENT PER APPLICATION. A primitive is a curried
+                    // value like every other function, so `fold f z xs` is
+                    // three `ValueApply`s rather than one instruction naming
+                    // three operand registers.
+                    //
+                    // MEASURED before this change: 774 `ValueCallBuiltin` sites,
+                    // 664 of them at arity 2 or 3 (560 and 104) — an n-ary
+                    // application was expressible, which the language forbids.
+                    //
+                    // The callee is built FIRST and every intermediate is
+                    // allocated AFTER all operands have been lowered: giving an
+                    // intermediate a register before an operand is lowered let
+                    // the two collide.
+                    let callee = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
+                    if arg_regs.is_empty() {
+                        // A niladic operation: one application with no
+                        // argument, which is what completes it.
+                        let out = self.fresh_value_reg();
+                        self.emit_call_one(out, callee, None);
+                        return Ok((out, ret));
+                    }
+                    let n = arg_regs.len();
+                    let mut cur = callee;
+                    for (i, arg) in arg_regs.into_iter().enumerate() {
+                        let out = self.fresh_value_reg();
+                        self.emit_call_one(out, cur, Some(arg));
+                        cur = out;
+                        if i + 1 == n {
+                            return Ok((out, ret));
+                        }
+                    }
+                    unreachable!("the loop returns on its last iteration")
                 }
                 // Record constructor: `Point { x: 1.0 }`. The lookup is by
                 // CONSTRUCTOR: `data R = Mk { x }` spells its constructor `Mk`

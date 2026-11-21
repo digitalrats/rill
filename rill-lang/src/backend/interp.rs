@@ -4209,6 +4209,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         _ => Vec::new(),
     };
     let args: &[ArenaRef] = &args;
+    if let Some(&a0) = args.first() {}
     // LazyCons is the lazy list constructor (`:` in complete mode): it must
     // NOT force its tail (that is the laziness), so it bypasses the blanket
     // demand loop below. Nil has no arguments to demand.
