@@ -83,7 +83,10 @@ fn partial_application_keeps_scalars_folded() {
     let one = ir
         .fragments
         .iter()
-        .find(|f| f.output_value_regs.len() == 1)
+        .find(|f| f.result_reg.is_some())
         .expect("arrow fragment");
-    assert_eq!(one.output_value_regs.len(), 1);
+    assert!(
+        one.result_reg.is_some(),
+        "the arrow fragment yields a value"
+    );
 }

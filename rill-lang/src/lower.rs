@@ -4132,10 +4132,11 @@ impl<'a> Lowerer<'a> {
                     // `length ((:) 9.0 xs)` fault with "operand is not a list",
                     // because every list consumer reads the dedicated variants.
                     if sum_name == crate::types::ty::LIST_TY {
-                        self.emit_value(ValueInstr::ValueCallBuiltin {
+                        debug_assert_eq!(payload_regs.len(), 2, "`(:)` takes a head and a tail");
+                        self.emit_value(ValueInstr::ValueConstructCons {
                             dst,
-                            op: ValueBuiltinOp::LazyCons,
-                            args: payload_regs,
+                            head: payload_regs[0],
+                            tail: payload_regs[1],
                         });
                     } else {
                         self.emit_value(ValueInstr::ValueConstructSum {
@@ -5713,11 +5714,7 @@ impl<'a> Lowerer<'a> {
                         _ => ValueTy::double_ty(&self.env),
                     };
                     let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueCallBuiltin {
-                        dst,
-                        op: ValueBuiltinOp::Nil,
-                        args: Vec::new(),
-                    });
+                    self.emit_value(ValueInstr::ValueConstructNil { dst });
                     return Ok((
                         dst,
                         ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem]),
@@ -10093,11 +10090,7 @@ impl<'a> Lowerer<'a> {
             if payload.is_empty() {
                 let dst = self.fresh_value_reg();
                 if sum_name == crate::types::ty::LIST_TY {
-                    self.emit_value(ValueInstr::ValueCallBuiltin {
-                        dst,
-                        op: ValueBuiltinOp::Nil,
-                        args: vec![],
-                    });
+                    self.emit_value(ValueInstr::ValueConstructNil { dst });
                 } else {
                     self.emit_value(ValueInstr::ValueConstructSum {
                         dst,
@@ -11017,7 +11010,7 @@ impl<'a> Lowerer<'a> {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: self.next_value_reg,
-            output_value_regs: vec![result_reg],
+            result_reg: Some(result_reg),
             num_capture_cells: free.len(),
         };
         let id = self.intern_fragment(frag) as usize;
@@ -11433,7 +11426,7 @@ impl<'a> Lowerer<'a> {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: fst + 1,
-            output_value_regs: vec![fst],
+            result_reg: Some(fst),
             num_capture_cells: 1,
         };
         let fid = self.intern_fragment(frag) as usize;
@@ -11501,7 +11494,7 @@ impl<'a> Lowerer<'a> {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs,
-            output_value_regs: vec![call_dst],
+            result_reg: Some(call_dst),
             num_capture_cells: 1 + applied,
         };
         let id = self.intern_fragment(frag) as usize;
@@ -13840,6 +13833,11 @@ fn lower_module(
     // another's. Fragments and built-ins stay shared — an interned function is
     // one function whoever calls it.
     let mut decl_irs: Vec<crate::ir::DeclIr> = Vec::new();
+    // Each track's LOWERER pointer, kept OUT of the IR: `finished_in` says which
+    // block the body stopped in, which matters only to the hand-off that
+    // restores `cur_value_block` below. A reader of `Ir` has no lowerer, so the
+    // field does not belong there.
+    let mut finished_in_by_name: HashMap<String, usize> = HashMap::new();
     // The ENTRY goes FIRST: its body inlines what it uses, so it must start
     // from a clean scratch. Every other declaration is visited afterwards and
     // may fail speculatively without affecting it. Measured: `at a i = a ! i;
@@ -13929,13 +13927,17 @@ fn lower_module(
                     // Lowerer back on a block that exists in the list it
                     // restored — without it the next `set_value_term` indexes
                     // the discarded list («len is 1 but the index is 3»).
-                    let finished_in = lw.cur_value_block;
-                    Some(crate::ir::DeclTrack {
+                    // `finished_in` is the LOWERER's pointer, not the IR's: it
+                    // exists only so the hand-off below can put `cur_value_block`
+                    // back on a block that survives into the restored list. It
+                    // travels beside the fragment, in `finished_in_by_name`.
+                    finished_in_by_name.insert(name.clone(), lw.cur_value_block);
+                    Some(crate::ir::FragmentIr {
                         value_blocks: lw.value_blocks.clone(),
-                        value_entry: lw.value_entry,
-                        finished_in,
+                        entry: lw.value_entry,
                         num_value_regs: lw.next_value_reg,
-                        result_reg: lw.value_regs_out.first().copied().unwrap_or(0),
+                        result_reg: lw.value_regs_out.first().copied(),
+                        num_capture_cells: 0,
                     })
                 }
                 // The requested entry is not speculative: whatever fails in
@@ -13964,7 +13966,7 @@ fn lower_module(
         decl_irs.push(crate::ir::DeclIr {
             name: name.clone(),
             ty: scheme.ty.vty.clone(),
-            track,
+            fragment: track,
         });
     }
     // The legacy single-track fields describe the SELECTED entry, so a caller
@@ -13983,14 +13985,14 @@ fn lower_module(
     // Checked for ALL exports, not just the first: a module may export several
     // (`module Test (a, b) where …`), and silently validating only one lets a
     // broken surface through.
-    let mut selected_tracks: Vec<(String, crate::ir::DeclTrack)> = Vec::new();
+    let mut selected_tracks: Vec<(String, crate::ir::FragmentIr)> = Vec::new();
     for want in exports {
         let found = decl_irs.iter().find(|d| &d.name == want).ok_or_else(|| {
             CompileError::Unsupported(format!(
                 "exported name `{want}` is not a declaration of this module"
             ))
         })?;
-        let track = found.track.clone().ok_or_else(|| {
+        let track = found.fragment.clone().ok_or_else(|| {
             CompileError::Unsupported(format!(
                 "`{want}` has no standalone lowering: its type is solved per call site"
             ))
@@ -14001,22 +14003,25 @@ fn lower_module(
     // an executable runner selects. A module exporting several keeps all of
     // them in `decls`/`exports`; only a caller that has not moved to those needs
     // one, and the first is the Report's order (the header's own list).
-    if let Some((_, entry_track)) = selected_tracks.first() {
-        let entry_track = entry_track.clone();
-        lw.value_blocks = entry_track.value_blocks.clone();
-        lw.value_entry = entry_track.value_entry;
+    if let Some((_, entry_body)) = selected_tracks.first() {
+        let entry_body = entry_body.clone();
+        lw.value_blocks = entry_body.value_blocks.clone();
+        lw.value_entry = entry_body.entry;
         // Resume on the block the ENTRY's own lowering ended in: `value_blocks`
         // above was just replaced with THAT track's list, so any other index
         // points outside it.
-        lw.cur_value_block = entry_track.finished_in;
+        lw.cur_value_block = selected_tracks
+            .first()
+            .and_then(|(name, _)| finished_in_by_name.get(name).copied())
+            .unwrap_or(0);
         // `cur_value_block` must follow the track it was cloned FROM: the
         // loop above leaves it on whichever block the last declaration
         // finished in, and that index belongs to a list this assignment just
         // discarded. Measured: `g = 1.0; entry = if g > 0.5 then 1.0 else 2.0`
         // panicked with «len is 1 but the index is 3» on the next
         // `set_value_term`.
-        lw.next_value_reg = entry_track.num_value_regs;
-        lw.value_regs_out = vec![entry_track.result_reg];
+        lw.next_value_reg = entry_body.num_value_regs;
+        lw.value_regs_out = entry_body.result_reg.into_iter().collect();
     }
     // The program's result is exactly this one value register. There is no
     // output-channel count to check: a program produces a VALUE, and the entry's
@@ -14058,7 +14063,7 @@ fn lower_module(
                 // the run faulted).
                 + lazy_call_arg_slots(f)
                 + f.num_capture_cells
-                + f.output_value_regs.len()
+                + usize::from(f.result_reg.is_some())
         })
         .sum::<usize>();
     // Container-typed subexpressions pin their element slots while live. Open
@@ -14076,7 +14081,7 @@ fn lower_module(
     // whichever declaration the loop happened to end on.
     let decl_instr_capacity: usize = decl_irs
         .iter()
-        .filter_map(|d| d.track.as_ref())
+        .filter_map(|d| d.fragment.as_ref())
         .flat_map(|t| t.value_blocks.iter())
         .flat_map(|b| &b.instrs)
         .map(|i| match i {
@@ -14102,14 +14107,14 @@ fn lower_module(
         // are not fragments (a top-level declaration's own body).
         + decl_irs
             .iter()
-            .filter_map(|d| d.track.as_ref())
+            .filter_map(|d| d.fragment.as_ref())
             .flat_map(|t| t.value_blocks.iter())
             .flat_map(|b| &b.instrs)
             .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
             .count();
     let decl_output_capacity: usize = decl_irs
         .iter()
-        .filter_map(|d| d.track.as_ref())
+        .filter_map(|d| d.fragment.as_ref())
         .count()
         .max(1);
     let value_capacity = decl_instr_capacity
@@ -14188,7 +14193,7 @@ fn lower_module(
             }],
             entry: 0,
             num_value_regs: 1,
-            output_value_regs: vec![],
+            result_reg: None,
             num_capture_cells: 0,
         }));
         lw.array_hole_frag = Some(hole_id);
@@ -14245,7 +14250,7 @@ fn lower_module(
     // happened to leave it.
     let widest_track = decl_irs
         .iter()
-        .filter_map(|d| d.track.as_ref())
+        .filter_map(|d| d.fragment.as_ref())
         .map(|t| t.num_value_regs)
         .max()
         .unwrap_or(0);
@@ -14297,11 +14302,11 @@ mod tests {
     /// not a contract and must not be one — a test that indexed
     /// `value_blocks[0]` was measuring the export list's order, not the
     /// lowering it asked about.
-    fn track_of<'a>(ir: &'a Ir, name: &str) -> &'a crate::ir::DeclTrack {
+    fn track_of<'a>(ir: &'a Ir, name: &str) -> &'a crate::ir::FragmentIr {
         ir.decls
             .iter()
             .find(|d| d.name == name)
-            .and_then(|d| d.track.as_ref())
+            .and_then(|d| d.fragment.as_ref())
             .unwrap_or_else(|| panic!("`{name}` must have a standalone track"))
     }
 
@@ -14424,7 +14429,7 @@ mod tests {
     fn has_instr(ir: &Ir, pred: impl Fn(&ValueInstr) -> bool) -> bool {
         let in_blocks = |blocks: &[ValueBlock]| blocks.iter().any(|b| b.instrs.iter().any(&pred));
         let entry_blocks = ir
-            .entry_track()
+            .entry_body()
             .map(|t| t.value_blocks.as_slice())
             .unwrap_or(&[]);
         in_blocks(entry_blocks) || ir.fragments.iter().any(|f| in_blocks(&f.value_blocks))
@@ -14629,7 +14634,7 @@ entry = smooth (sine 440.0 1.0 0.0) 10.0 44100.0;",
 entry = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;",
         );
         let scans = ir
-            .entry_track()
+            .entry_body()
             .expect("entry track")
             .value_blocks
             .iter()
@@ -14937,7 +14942,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(arms.len(), 1, "one arm is statically selected");
         assert_eq!(
             track_of(&ir, "entry").result_reg,
-            arms[0],
+            Some(arms[0]),
             "the output must be the selected (Circle) arm's payload register"
         );
     }
@@ -15024,7 +15029,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         // block, no branch term at all.
         let ir = ir_of("module Test where\nentry = if false then 1.0 else 2.0;");
         assert!(
-            !ir.entry_track()
+            !ir.entry_body()
                 .expect("entry track")
                 .value_blocks
                 .iter()
@@ -15268,7 +15273,7 @@ mod gap_od64_double_is_a_constructor {
     }
 
     fn instrs(ir: &crate::ir::Ir) -> Vec<String> {
-        ir.entry_track()
+        ir.entry_body()
             .expect("entry track")
             .value_blocks
             .iter()

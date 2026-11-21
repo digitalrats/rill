@@ -116,7 +116,7 @@ fn compile_ir(src: &str, mode: Mode) -> rill_lang::Ir {
 
 /// Count the `ValueForce` instructions in a lowered program, fragments included.
 fn force_count(ir: &rill_lang::Ir) -> usize {
-    ir.entry_track()
+    ir.entry_body()
         .expect("entry track")
         .value_blocks
         .iter()

@@ -432,7 +432,7 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         // call lives in one of the program's fragments rather than the main
         // value block.
         assert!(
-            ir.entry_track()
+            ir.entry_body()
                 .map(|t| t.value_blocks.as_slice())
                 .unwrap_or(&[])
                 .iter()

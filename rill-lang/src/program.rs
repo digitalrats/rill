@@ -642,7 +642,7 @@ fn max_drops(ir: &Ir) -> usize {
     // export several, and each contributes instructions to drop.
     ir.decls
         .iter()
-        .filter_map(|d| d.track.as_ref())
+        .filter_map(|d| d.fragment.as_ref())
         .flat_map(|t| t.value_blocks.iter())
         .map(instrs)
         .sum::<usize>()

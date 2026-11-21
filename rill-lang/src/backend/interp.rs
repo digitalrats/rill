@@ -125,12 +125,12 @@ fn entry_decl(
         vec![crate::ir::DeclIr {
             name: name.to_string(),
             ty: unnamed_ty(),
-            track: Some(crate::ir::DeclTrack {
+            fragment: Some(crate::ir::FragmentIr {
                 value_blocks,
-                value_entry: 0,
-                finished_in: 0,
+                entry: 0,
                 num_value_regs,
-                result_reg,
+                result_reg: Some(result_reg),
+                num_capture_cells: 0,
             }),
         }],
         vec![name.to_string()],
@@ -194,7 +194,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // THE FRAME IS THE TRACK, not the module.
     //
     // A value register belongs to the body being executed: this track's slots
-    // occupy `0..track.num_value_regs`, and a nested call reserves its own frame
+    // occupy `0..fragment.num_value_regs`, and a nested call reserves its own frame
     // ABOVE this watermark (`run_call` reads `value_regs_top`). The base is 0
     // because the track is walked at offset 0, so the watermark must start at
     // the width of THIS track — not at `ir.num_value_regs`, which is a
@@ -210,7 +210,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // to the WIDEST track plus the call scratch, so this track's frame always
     // fits.
     world.value_regs_top = track.num_value_regs;
-    let entry_block = track.value_entry;
+    let entry_block = track.entry;
     run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
     let value_res = match world.value_error.take() {
         Some(err) => Err(err),
@@ -224,7 +224,10 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // it survives the register clear below. The previous terminal was already
     // released at the start of this run (see above), so nothing leaks across
     // runs.
-    let result: Option<ArenaRef> = match world.value_regs.get(track.result_reg).copied().flatten() {
+    let result: Option<ArenaRef> = match track
+        .result_reg
+        .and_then(|r| world.value_regs.get(r).copied().flatten())
+    {
         Some(sr) => copy_owned(ir, world, sr),
         None => None,
     };
@@ -283,7 +286,7 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
         ir,
         world,
         t.map(|t| t.value_blocks.as_slice()).unwrap_or(&[]),
-        t.map(|t| t.value_entry).unwrap_or(0),
+        t.map(|t| t.entry).unwrap_or(0),
         0,
         &mut drops,
     );
@@ -2529,6 +2532,26 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 } else {
                     None
                 };
+        }
+        ValueInstr::ValueConstructCons { dst, head, tail } => {
+            // A CONSTRUCTOR, so it OWNS its two refs. `copy` (not a move) so an
+            // operand register keeps its value: `(:) x xs` may name a variable
+            // that a later expression reads again.
+            let head_ref = world.value_regs[*head + base].and_then(|r| world.arena.copy(r).ok());
+            let Some(head_ref) = head_ref else {
+                world.value_regs[*dst + base] = None;
+                return;
+            };
+            let tail_ref = world.value_regs[*tail + base].and_then(|r| world.arena.copy(r).ok());
+            let Some(tail_ref) = tail_ref else {
+                drops.push(head_ref);
+                world.value_regs[*dst + base] = None;
+                return;
+            };
+            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Cons(head_ref, tail_ref));
+        }
+        ValueInstr::ValueConstructNil { dst } => {
+            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Nil);
         }
         // `I# payload` / `D# payload`: the LIFTING constructor. Measured on GHC
         // 9.10.3, it has NO runtime cost — `h n = I# (unbox n)` is a register
@@ -8075,14 +8098,14 @@ fn run_call<T: Transcendental, const BUF: usize>(
     }
     // 5. Copy the fragment's result out (a fresh owner via `copy`) and write it
     //    into `dst` when one is given and the fragment declares an output.
-    let result: Option<ArenaRef> = match frag.output_value_regs.first() {
-        Some(or) => match world.value_regs.get(base + *or).copied().flatten() {
+    let result: Option<ArenaRef> = match frag.result_reg {
+        Some(or) => match world.value_regs.get(base + or).copied().flatten() {
             Some(sr) => copy_owned(ir, world, sr),
             None => None,
         },
         None => None,
     };
-    if let (Some(d), true) = (dst, !frag.output_value_regs.is_empty()) {
+    if let (Some(d), Some(_)) = (dst, frag.result_reg) {
         world.value_regs[d] = result;
     }
     // 6. Drain the scratch slice (dropping every fragment-local register's
@@ -8482,7 +8505,7 @@ mod closure_dispatch_tests {
                 }],
                 entry: 0,
                 num_value_regs: 1,
-                output_value_regs: vec![0],
+                result_reg: Some(0),
                 num_capture_cells: 0,
             })],
             array_hole_frag: None,
@@ -8562,7 +8585,7 @@ mod closure_dispatch_tests {
                     }],
                     entry: 0,
                     num_value_regs: 2,
-                    output_value_regs: vec![1],
+                    result_reg: Some(1),
                     num_capture_cells: 0,
                 }),
                 // Applied body: echo the single argument.
@@ -8573,7 +8596,7 @@ mod closure_dispatch_tests {
                     }],
                     entry: 0,
                     num_value_regs: 1,
-                    output_value_regs: vec![0],
+                    result_reg: Some(0),
                     num_capture_cells: 0,
                 }),
             ],
@@ -8595,18 +8618,18 @@ mod value_track_tests {
 
     fn prog_with(
         value_blocks: Vec<ValueBlock>,
-        value_entry: usize,
+        entry: usize,
         num_value_regs: usize,
     ) -> (Ir, WorldState<f32, 256>) {
         let decls = vec![crate::ir::DeclIr {
             name: "main".to_string(),
             ty: unnamed_ty(),
-            track: Some(crate::ir::DeclTrack {
+            fragment: Some(crate::ir::FragmentIr {
                 value_blocks,
-                value_entry,
-                finished_in: 0,
+                entry,
                 num_value_regs,
-                result_reg: 0,
+                result_reg: Some(0),
+                num_capture_cells: 0,
             }),
         }];
         let ir = Ir {
@@ -9394,7 +9417,7 @@ mod lazy_track_tests {
             }],
             entry: 0,
             num_value_regs: 1,
-            output_value_regs: vec![0],
+            result_reg: Some(0),
             num_capture_cells: 0,
         })
     }
@@ -9638,7 +9661,7 @@ mod lazy_track_tests {
             }],
             entry: 0,
             num_value_regs: 3,
-            output_value_regs: vec![2],
+            result_reg: Some(2),
             num_capture_cells: 0,
         });
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![frag0, const7_fragment()]);
@@ -9698,7 +9721,7 @@ mod lazy_track_tests {
             }],
             entry: 0,
             num_value_regs: 1,
-            output_value_regs: vec![0],
+            result_reg: Some(0),
             num_capture_cells: 1,
         })
     }

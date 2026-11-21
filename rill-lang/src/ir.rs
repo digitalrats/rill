@@ -956,6 +956,31 @@ pub enum ValueInstr {
         /// Payload value registers.
         payload: Vec<usize>,
     },
+    /// Build one lazy cons cell: `Value::Cons(head, tail)`, with the tail NOT
+    /// forced.
+    ///
+    /// A CONSTRUCTOR, so it is n-ary by right (Haskell 2010 §4.1.3:
+    /// `data [a] = [] | a : [a]`, and a constructor's payload is a fixed field
+    /// list). It is its own instruction rather than `ValueConstructSum` because
+    /// a list is a DEDICATED arena variant, not a `Sum`: every list consumer
+    /// reads `Cons`/`Nil`, and routing `(:)` through `Sum` made `length ((:) 9.0
+    /// xs)` fault with "operand is not a list".
+    ValueConstructCons {
+        /// Destination value register.
+        dst: usize,
+        /// The head element.
+        head: usize,
+        /// The tail — NOT forced, which is what makes an infinite list
+        /// representable.
+        tail: usize,
+    },
+    /// Build the empty lazy list: `Value::Nil`.
+    ///
+    /// The niladic constructor of the same declaration (`[]`).
+    ValueConstructNil {
+        /// Destination value register.
+        dst: usize,
+    },
     /// Apply a LIFTING constructor over an unboxed payload: `I#` for `Int`,
     /// `D#` for `Double` (GHC's `data Int = I# Int#`, `data Double = D# Double#`).
     ///
@@ -1370,8 +1395,17 @@ pub struct FragmentIr {
     pub entry: usize,
     /// Number of value registers (args + temps).
     pub num_value_regs: usize,
-    /// Value register(s) holding the result.
-    pub output_value_regs: Vec<usize>,
+    /// The register holding the result, or `None` for a body that yields no
+    /// value (the synthetic array-hole fragment, which always faults).
+    ///
+    /// ONE register, not a list: every call in this language applies exactly
+    /// one argument and produces exactly one value, so a body with several
+    /// outputs is unrepresentable — the same reason [`ValueInstr::ValueApply`]
+    /// carries one `arg` rather than a vector. MEASURED before the change:
+    /// every construction site wrote `vec![x]` (ten of them) or `vec![]` (the
+    /// hole fragment), never more than one, and both readers took
+    /// `.first()`/`.is_empty()`.
+    pub result_reg: Option<usize>,
     /// Number of env capture cells the call's temporary frame must hold
     /// (the lambda's free variables, one per env Record field). Drives the
     /// build-time arena capacity bound.
@@ -1508,8 +1542,7 @@ pub struct DictGap {
     pub reason: String,
 }
 
-/// ONE top-level declaration's value track: its body's instructions and the
-/// register its result lands in.
+/// ONE top-level declaration: its name, its type, and its compiled BODY.
 ///
 /// A program is a SET of these — every declaration in `module Main` gets one —
 /// so a runner picks the declaration it wants by name instead of the compiler
@@ -1526,7 +1559,12 @@ pub struct DeclIr {
     /// `ProgramRunner` accepts a declaration whose type is `IO t` (Haskell 2010
     /// §5.1 — `t` is free, and the payload is the region's result).
     pub ty: crate::types::ty::ValueTy,
-    /// This declaration's own value track, when it HAS one.
+    /// This declaration's compiled body, when it HAS one.
+    ///
+    /// The same [`FragmentIr`] a method body compiles to: a declaration's body
+    /// and a method's body are the same kind of thing — a fragment of the value
+    /// track — and differ only in WHERE the source came from. A lambda body is
+    /// the third holder of the same struct.
     ///
     /// `Some` for a declaration that stands on its own: every free variable in
     /// its type is quantified by its own scheme, so its body lowers without a
@@ -1538,31 +1576,19 @@ pub struct DeclIr {
     /// it", "if branches must have the same type") while `f x = x * 2.0`,
     /// `g = 1.5` and a SIGNED `f :: Num b => b -> b` all succeed.
     ///
-    /// A declaration without a track is still LISTED: the module's shape is
+    /// A declaration without a body is still LISTED: the module's shape is
     /// `Ir::decls`, complete, and the caller can see that the name exists and
     /// what its type is. It simply is not an entry a runner may select.
-    pub track: Option<DeclTrack>,
+    pub fragment: Option<FragmentIr>,
 }
 
-/// The executable half of a [`DeclIr`]: its body's blocks and result register.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeclTrack {
-    /// This declaration's value-track blocks, walked once per run at base 0.
-    pub value_blocks: Vec<ValueBlock>,
-    /// Entry block of this declaration's value track.
-    pub value_entry: usize,
-    /// The block this declaration's body FINISHED in.
-    ///
-    /// Distinct from [`Self::value_entry`] (the START of the track): a
-    /// consumer that restores these blocks into a live lowerer must resume on
-    /// a block that exists in the restored list, and only this one does. It is
-    /// not a walk entry — the walk begins at `value_entry`.
-    pub finished_in: usize,
-    /// Value registers this declaration's body needs.
-    pub num_value_regs: usize,
-    /// The register where this declaration's value landed.
-    pub result_reg: usize,
-}
+// `DeclTrack` used to exist beside [`FragmentIr`] and carried the same five
+// facts under different names (`value_entry`/`entry`, `result_reg`/a one-element
+// `Vec`), plus one that was not the IR's at all: `finished_in`, the block the
+// LOWERER stopped on so it could resume. A declaration's body and a method's
+// body are the same thing — a fragment of the value track — so they share the
+// one struct. `finished_in` moved out of the IR entirely; only `lower.rs` keeps
+// it, in the hand-off list it restores the lowerer from.
 
 /// A complete lowered program.
 ///
@@ -1683,26 +1709,26 @@ impl Ir {
         self.decls.iter().find(|d| d.name == name)
     }
 
-    /// The declaration `name`, when it has a TRACK (`Some`). A declaration
+    /// The declaration `name`, when it has a BODY (`Some`). A declaration
     /// whose body needs a call site's context is declared but not runnable.
-    pub fn runnable(&self, name: &str) -> Option<(&DeclIr, &DeclTrack)> {
+    pub fn runnable(&self, name: &str) -> Option<(&DeclIr, &FragmentIr)> {
         let d = self.decl(name)?;
-        d.track.as_ref().map(|t| (d, t))
+        d.fragment.as_ref().map(|f| (d, f))
     }
 
-    /// The track a RUNNER drives when it is handed this module without naming
-    /// a declaration: the FIRST export that has one.
+    /// The body a RUNNER drives when it is handed this module without naming a
+    /// declaration: the FIRST export that has one.
     ///
     /// A module may export several declarations and each owns an independent
-    /// track, so "the entry" is a per-caller question — [`Self::runnable`] is
+    /// body, so "the entry" is a per-caller question — [`Self::runnable`] is
     /// the exact form. This accessor exists for the callers that hold a module
-    /// and want its primary track (tests inspecting instructions, the value
+    /// and want its primary body (tests inspecting instructions, the value
     /// surface whose module has exactly one export); it is a SELECTION over
     /// `decls`, not a separate stored field.
-    pub fn entry_track(&self) -> Option<&DeclTrack> {
+    pub fn entry_body(&self) -> Option<&FragmentIr> {
         self.exports
             .iter()
-            .find_map(|name| self.runnable(name).map(|(_, t)| t))
+            .find_map(|name| self.runnable(name).map(|(_, f)| f))
     }
 
     /// Whether `name` appears in [`Self::exports`].

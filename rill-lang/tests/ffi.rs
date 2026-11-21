@@ -321,7 +321,7 @@ fn foreign_fn_lowers_to_callblock() {
     // The creation lives wherever the call is materialised: on the entry track
     // for a fully-applied call, or inside the arrow fragment for a partial one.
     let creates = ir
-        .entry_track()
+        .entry_body()
         .expect("entry track")
         .value_blocks
         .iter()

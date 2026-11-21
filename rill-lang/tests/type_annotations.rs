@@ -65,8 +65,7 @@ fn compile_err(src: &str) -> String {
 fn entry_instrs(expr: &str) -> usize {
     let ir = compile_eval::<f32, 256>("", expr, Mode::Strict)
         .unwrap_or_else(|e| panic!("`{expr}` must compile: {e}"));
-    ir.entry_track().expect("entry track").value_blocks
-        [ir.entry_track().expect("entry track").value_entry]
+    ir.entry_body().expect("entry track").value_blocks[ir.entry_body().expect("entry track").entry]
         .instrs
         .len()
 }

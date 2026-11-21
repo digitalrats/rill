@@ -21,7 +21,7 @@ use rill_lang::mode::Mode;
 /// the moment four call instructions became one — the test then counted zero in
 /// BOTH modes and its Strict half passed vacuously.
 fn suspended_instrs(ir: &rill_lang::ir::Ir) -> Vec<String> {
-    ir.entry_track()
+    ir.entry_body()
         .expect("entry track")
         .value_blocks
         .iter()

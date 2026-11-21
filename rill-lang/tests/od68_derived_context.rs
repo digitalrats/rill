@@ -234,7 +234,7 @@ fn the_component_dictionary_is_IN_USE_not_inlined() {
         ir.decls
             .iter()
             .find(|d| d.name == "main")
-            .and_then(|d| d.track.as_ref())
+            .and_then(|d| d.fragment.as_ref())
             .map(|t| t.value_blocks.iter().map(|b| b.instrs.len()).sum())
             .expect("`main` has its own track")
     };

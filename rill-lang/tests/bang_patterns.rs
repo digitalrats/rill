@@ -184,7 +184,7 @@ fn bang_bindings_keep_their_values() {
 
 /// Count the `ValueForce` instructions in a lowered program, fragments included.
 fn value_force_count(ir: &rill_lang::ir::Ir) -> usize {
-    ir.entry_track()
+    ir.entry_body()
         .expect("entry track")
         .value_blocks
         .iter()
