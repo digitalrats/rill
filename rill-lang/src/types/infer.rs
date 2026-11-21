@@ -9095,18 +9095,6 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                 vec![ctx.fresh_vty()],
             )));
         }
-        "empty_map" => {
-            return Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern("Map"),
-                vec![ValueTy::string_ty(&ctx.env), ValueTy::double_ty(&ctx.env)],
-            )))
-        }
-        "empty_set" => {
-            return Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern("Set"),
-                vec![ValueTy::double_ty(&ctx.env)],
-            )))
-        }
         _ => {}
     }
     let ctor_sums = sum_types_with_ctor(ctx, name);
@@ -10731,9 +10719,12 @@ fn infer_apply_impl_inner(
     // definitions/builtins (mirrors lowering), so a collection op can never be
     // shadowed by a definition of the same name.
     match name {
-        "length" | "cons" | "head" | "tail" | "map" | "fold" | "filter" | "list" | "insert"
-        | "lookup" | "member" | "empty_map" | "empty_set" | "concat_map" | "append_list"
-        | "concat_string" | "show_string" => {
+        // `insert`, `lookup`, `member`, `empty_map` and `empty_set` are NOT
+        // here: they belonged to `Map`/`Set`, which Haskell 2010 does not
+        // declare (§6.3). They return as ordinary modules whose operations are
+        // CLASS METHODS, so a name cannot again mean two operations.
+        "length" | "cons" | "head" | "tail" | "map" | "fold" | "filter" | "list" | "concat_map"
+        | "append_list" | "concat_string" | "show_string" => {
             let ret = infer_collection_call(ctx, name, args, span)?;
             return Ok(ArrowTy::value_channel(ret));
         }
@@ -13418,118 +13409,6 @@ fn infer_collection_call(
             }
             Ok(ValueTy::Con(
                 ctx.env.intern(crate::types::ty::LIST_TY),
-                vec![ValueTy::double_ty(&ctx.env)],
-            ))
-        }
-        "insert" => match args.len() {
-            3 => {
-                let kt = arg_vty(ctx, 0)?;
-                let vt = arg_vty(ctx, 1)?;
-                let _ = arg_vty(ctx, 2)?;
-                // The `Ord` check runs LAST: the map operand may be what
-                // solves the key's type when the key is a literal
-                // (`insert 1 2 m` with `m : Map Int Double`), and the literal's
-                // variable is unresolved until then.
-                check_ord(ctx, &kt, "key")?;
-                Ok(ValueTy::Con(ctx.env.intern("Map"), vec![kt, vt]))
-            }
-            2 => {
-                let kt = arg_vty(ctx, 0)?;
-                let st = arg_vty(ctx, 1)?;
-                // `insert x s`: the SET solves the element type, so a literal
-                // element takes the set's own type (`insert 5 (empty_set)`
-                // with `empty_set : Set Double` is `Set Double`, as in GHC)
-                // instead of staying an unconstrained variable that `check_ord`
-                // then rejects.
-                let elem = match &st {
-                    ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") => inner
-                        .first()
-                        .cloned()
-                        .unwrap_or(ValueTy::double_ty(&ctx.env)),
-                    ValueTy::Con(n, inner) if n.is(&ctx.env, crate::types::ty::LIST_TY) => inner
-                        .first()
-                        .cloned()
-                        .unwrap_or(ValueTy::double_ty(&ctx.env)),
-                    _ => kt.clone(),
-                };
-                unify_value(&ctx.env, &kt, &elem, &mut ctx.subst, args[0].span())?;
-                check_ord(ctx, &elem, "element")?;
-                Ok(ValueTy::Con(ctx.env.intern("Set"), vec![elem]))
-            }
-            _ => Err(arity_err("2 or 3", args.len())),
-        },
-        "lookup" => {
-            if args.len() != 2 {
-                return Err(arity_err("2", args.len()));
-            }
-            // The CONTAINER is typed first: its element type is what a literal
-            // key takes (`lookup 1 m` with `m : Map Int v`), and checking the
-            // key's `Ord` before that unification sees an unresolved variable
-            // and rejects a program GHC accepts.
-            let mt = arg_vty(ctx, 1)?;
-            let kt = arg_vty(ctx, 0)?;
-            let (key_ty, v) = match &mt {
-                ValueTy::Con(n, inner) if n.is(&ctx.env, "Map") => (
-                    inner.first().cloned().unwrap_or(ValueTy::int_ty(&ctx.env)),
-                    inner
-                        .get(1)
-                        .cloned()
-                        .unwrap_or(ValueTy::double_ty(&ctx.env)),
-                ),
-                ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") => (
-                    inner.first().cloned().unwrap_or(ValueTy::int_ty(&ctx.env)),
-                    ValueTy::bool_ty(&ctx.env),
-                ),
-                _ => (kt.clone(), ValueTy::double_ty(&ctx.env)),
-            };
-            // Check the KEY's `Ord` BEFORE unifying it against the container's
-            // key type: a function key fails BOTH, and the `Ord` answer is the
-            // one that explains the program (GHC 9.10.3: "No instance for
-            // 'Ord (Int -> Int)' arising from a use of 'lookup'"). Reported the
-            // other way round, the user saw a bare
-            // "cannot unify value type Thunk(Var(6), Var(7)) with String",
-            // which names neither the class nor the user's function.
-            check_ord(ctx, &kt, "key")?;
-            unify_value(&ctx.env, &kt, &key_ty, &mut ctx.subst, args[0].span())?;
-            check_ord(ctx, &key_ty, "key")?;
-            Ok(ValueTy::Con(ctx.env.intern("Maybe"), vec![v]))
-        }
-        "member" => {
-            if args.len() != 2 {
-                return Err(arity_err("2", args.len()));
-            }
-            // Same order as `lookup`: the container solves the literal.
-            let ct = arg_vty(ctx, 1)?;
-            let kt = arg_vty(ctx, 0)?;
-            let elem = match &ct {
-                ValueTy::Con(n, inner) if n.is(&ctx.env, "Set") || n.is(&ctx.env, "Map") => {
-                    inner.first().cloned().unwrap_or(ValueTy::int_ty(&ctx.env))
-                }
-                ValueTy::Con(n, inner) if n.is(&ctx.env, crate::types::ty::LIST_TY) => inner
-                    .first()
-                    .cloned()
-                    .unwrap_or(ValueTy::double_ty(&ctx.env)),
-                _ => kt.clone(),
-            };
-            unify_value(&ctx.env, &kt, &elem, &mut ctx.subst, args[0].span())?;
-            check_ord(ctx, &elem, "element")?;
-            Ok(ValueTy::bool_ty(&ctx.env))
-        }
-        "empty_map" => {
-            if !args.is_empty() {
-                return Err(arity_err("0", args.len()));
-            }
-            Ok(ValueTy::Con(
-                ctx.env.intern("Map"),
-                vec![ValueTy::string_ty(&ctx.env), ValueTy::double_ty(&ctx.env)],
-            ))
-        }
-        "empty_set" => {
-            if !args.is_empty() {
-                return Err(arity_err("0", args.len()));
-            }
-            Ok(ValueTy::Con(
-                ctx.env.intern("Set"),
                 vec![ValueTy::double_ty(&ctx.env)],
             ))
         }

@@ -269,9 +269,9 @@ fn otherwise_is_the_true_constructor() {
 
 #[test]
 fn compiler_produced_booleans_are_constructors() {
-    // `member` and a comparison both produce the `Bool` constructor.
-    assert!(boolean("s = insert 5 (empty_set);", "member 5 s"));
-    assert!(!boolean("s = insert 5 (empty_set);", "member 6 s"));
+    // A comparison produces the `Bool` constructor. The `member` half of this
+    // test is gone with `Map`/`Set`: Haskell 2010 §6.3 declares neither type,
+    // and they return as ordinary modules whose operations are class methods.
     assert!(boolean("", "1.0 < 2.0"));
     assert!(!boolean("", "1.0 > 2.0"));
 }

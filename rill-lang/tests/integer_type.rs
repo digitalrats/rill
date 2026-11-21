@@ -604,40 +604,46 @@ fn a_user_record_field_literal_takes_the_declared_field_type_in_both_modes() {
     // A NEWTYPE's declared target is the constructor argument's expected type,
     // so its literal converts as a declaration does.
     //
-    // This assertion PROJECTS the value (a `Map` key comparison). A
-    // `write (Just "ok")` body would prove nothing: it never forces the
-    // binding, so the constructor is never lowered and neither
-    // `lower_newtype_constructor` nor its target threading is exercised — the
-    // reviewer proved exactly that. A `Map` probe DOES force it: a key built
-    // from `9223372036854775808` matches the correctly converted
-    // `9.223372036854776e18` and does NOT match the low-64-bit truncation
-    // `-9.223372036854776e18`, so a regression to the `Int` track flips both
-    // rows. Every expected value was measured with GHC 9.10.3
-    // (`Data.Map.insert`/`member` on a `deriving (Eq, Ord)` newtype).
+    // This assertion PROJECTS the value, which forces it: the newtype has no
+    // runtime node, so a `write (Just "ok")` body would prove nothing (it never
+    // forces the binding, and neither `lower_newtype_constructor` nor its
+    // target threading is exercised). The two directions below are
+    // falsifiable: `9223372036854775808` converts to `9.223372036854776e18`
+    // and, if the literal regressed to the `Int` track, to its low-64-bit
+    // truncation `-9.223372036854776e18`, so the third row flips.
+    //
+    // The probe used to be a `Map` key comparison (`Data.Map.insert`/`member`),
+    // which forced the value just as well but tied this test to a type the
+    // language no longer has. Every expected value below was MEASURED with GHC
+    // 9.10.3 (`-XHaskell2010`) on this exact program shape, `f (Hz n)` where
+    // `f (Hz v) = v`.
     assert_both_modes(
-        "newtype Hz = Hz Double deriving (Eq, Ord);\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 9.223372036854776e18) m))) stdout; return () };",
-        "True",
-        "True",
+        "newtype Hz = Hz Double;
+h = Hz 9223372036854775808;
+f :: Hz -> Double;\nf (Hz v) = v;\nmain = do { write (Just (show (f h))) stdout; return () };",
+        "9.223372036854776e18",
+        "9.223372036854776e18",
     );
-    // The sign-flipped twin: the truncation WOULD match this key, so `False`
-    // here is the falsifiable direction (the defect printed `True`).
+    // The sign-flipped twin: the TRUNCATION would produce this value, so a
+    // regression to the `Int` track makes the two rows agree and the pair
+    // inconsistent.
     assert_both_modes(
-        "newtype Hz = Hz Double deriving (Eq, Ord);\nm = insert (Hz 9223372036854775808) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz (-9.223372036854776e18)) m))) stdout; return () };",
-        "False",
-        "False",
+        "newtype Hz = Hz Double;\nh = Hz (-9223372036854775808);\nf :: Hz -> Double;\nf (Hz v) = v;\nmain = do { write (Just (show (f h))) stdout; return () };",
+        "-9.223372036854776e18",
+        "-9.223372036854776e18",
     );
-    // The 30-digit literal through the same target: the correct
+    // The 30-digit literal through the same target: the correctly rounded
     // `1.2345678901234568e29` matches.
     assert_both_modes(
-        "newtype Hz = Hz Double deriving (Eq, Ord);\nm = insert (Hz 123456789012345678901234567890) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 1.2345678901234568e29) m))) stdout; return () };",
-        "True",
-        "True",
+        "newtype Hz = Hz Double;\nh = Hz 123456789012345678901234567890;\nf :: Hz -> Double;\nf (Hz v) = v;\nmain = do { write (Just (show (f h))) stdout; return () };",
+        "1.2345678901234568e29",
+        "1.2345678901234568e29",
     );
     // Control: an in-range literal is unchanged.
     assert_both_modes(
-        "newtype Hz = Hz Double deriving (Eq, Ord);\nm = insert (Hz 2) 1.0 (empty_map);\nmain = do { write (Just (show (member (Hz 2.0) m))) stdout; return () };",
-        "True",
-        "True",
+        "newtype Hz = Hz Double;\nh = Hz 2;\nf :: Hz -> Double;\nf (Hz v) = v;\nmain = do { write (Just (show (f h))) stdout; return () };",
+        "2.0",
+        "2.0",
     );
 }
 

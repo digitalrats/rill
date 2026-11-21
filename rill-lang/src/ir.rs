@@ -95,18 +95,10 @@ pub enum ValueBuiltinOp {
     Filter,
     /// Allocate an empty list with a capacity.
     ListEmpty,
-    /// Insert a (key, value) pair into a map.
-    InsertMap,
-    /// Look up a key in a map (a `Maybe`).
-    Lookup,
-    /// Test whether an element belongs to a map/set.
-    Member,
-    /// Insert an element into a set.
-    InsertSet,
-    /// Allocate an empty map with a capacity.
-    MapEmpty,
-    /// Allocate an empty set with a capacity.
-    SetEmpty,
+    // `InsertMap`, `Lookup`, `Member`, `InsertSet`, `MapEmpty` and `SetEmpty`
+    // were here. Haskell 2010 §6.3 declares no `Map` and no `Set`, and carrying
+    // them forced `insert` to mean one operation at two arguments and another at
+    // three. They return as ordinary modules whose operations are CLASS METHODS.
     /// Bind (concat-map) a function over a list, splicing the results
     /// (`bind xs f` for the `Monad List` instance).
     ConcatMap,
@@ -264,17 +256,17 @@ impl ValueBuiltinOp {
         use ValueBuiltinOp::*;
         match self {
             // Niladic: the empty containers.
-            Nil | ListEmpty | MapEmpty | SetEmpty => 0,
+            Nil | ListEmpty => 0,
             // Unary.
             Length | Head | Tail | ArrayBounds | ArrayElems | ListRange | ArrayFromBuffer
             | BufferFromArray | BufferFromDouble | ShowDouble | ShowInt | ShowInteger
             | ShowBool | ShowString | ShowChar | ShowList => 1,
             // Binary.
-            Cons | LazyCons | Map | Filter | Lookup | Member | InsertSet | ConcatMap
-            | AppendList | ConcatString | ArrayFromList | ArraySeed | ArrayFromAssocs
-            | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate => 2,
+            Cons | LazyCons | Map | Filter | ConcatMap | AppendList | ConcatString
+            | ArrayFromList | ArraySeed | ArrayFromAssocs | ArrayIndexFlat | Gcd | RatioPercent
+            | ArrayUpdate => 2,
             // Ternary.
-            Fold | InsertMap | ArrayFromListChecked | ArrayAccum => 3,
+            Fold | ArrayFromListChecked | ArrayAccum => 3,
         }
     }
 }
@@ -2324,12 +2316,6 @@ mod value_builtin_tests {
             ValueBuiltinOp::Fold,
             ValueBuiltinOp::Filter,
             ValueBuiltinOp::ListEmpty,
-            ValueBuiltinOp::InsertMap,
-            ValueBuiltinOp::Lookup,
-            ValueBuiltinOp::Member,
-            ValueBuiltinOp::InsertSet,
-            ValueBuiltinOp::MapEmpty,
-            ValueBuiltinOp::SetEmpty,
             ValueBuiltinOp::ConcatMap,
             ValueBuiltinOp::AppendList,
             ValueBuiltinOp::ConcatString,
@@ -2357,6 +2343,10 @@ mod value_builtin_tests {
             ValueBuiltinOp::RatioPercent,
             ValueBuiltinOp::ShowString,
         ];
-        assert_eq!(ops.len(), 42);
+        // 36, not 42: `InsertMap`, `Lookup`, `Member`, `InsertSet`, `MapEmpty`
+        // and `SetEmpty` are gone with `Map`/`Set`, which Haskell 2010 §6.3 does
+        // not declare. The count is pinned so the removal cannot be undone by
+        // accident — an operation comes back only with a test that says why.
+        assert_eq!(ops.len(), 36);
     }
 }

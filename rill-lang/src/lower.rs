@@ -5901,11 +5901,6 @@ impl<'a> Lowerer<'a> {
             "fold",
             "filter",
             "list",
-            "insert",
-            "lookup",
-            "member",
-            "empty_map",
-            "empty_set",
             "concat_map",
             "append_list",
             "concat_string",
@@ -5980,12 +5975,6 @@ impl<'a> Lowerer<'a> {
             ("map", _) => Map,
             ("fold", _) => Fold,
             ("filter", _) => Filter,
-            ("insert", 3) => InsertMap,
-            ("insert", 2) => InsertSet,
-            ("lookup", _) => Lookup,
-            ("member", _) => Member,
-            ("empty_map", _) => MapEmpty,
-            ("empty_set", _) => SetEmpty,
             ("concat_map", 2) => ConcatMap,
             ("append_list", 2) => AppendList,
             ("concat_string", 2) => ConcatString,
@@ -6154,79 +6143,6 @@ impl<'a> Lowerer<'a> {
             "concat_string" => Ok(ValueTy::string_ty(&self.env)),
             "list" => Ok(ValueTy::Con(
                 self.env.intern(crate::types::ty::LIST_TY),
-                vec![ValueTy::double_ty(&self.env)],
-            )),
-            "insert" => match args.len() {
-                3 => {
-                    check_ord(
-                        &args
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
-                        "key",
-                    )?;
-                    Ok(ValueTy::Con(
-                        self.env.intern("Map"),
-                        vec![
-                            args.first()
-                                .cloned()
-                                .unwrap_or(ValueTy::double_ty(&self.env)),
-                            args.get(1)
-                                .cloned()
-                                .unwrap_or(ValueTy::double_ty(&self.env)),
-                        ],
-                    ))
-                }
-                _ => {
-                    check_ord(
-                        &args
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
-                        "element",
-                    )?;
-                    Ok(ValueTy::Con(
-                        self.env.intern("Set"),
-                        vec![args
-                            .first()
-                            .cloned()
-                            .unwrap_or(ValueTy::double_ty(&self.env))],
-                    ))
-                }
-            },
-            "lookup" => {
-                check_ord(
-                    &args
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
-                    "key",
-                )?;
-                let v = match args.get(1) {
-                    Some(ValueTy::Con(name, inner)) if name.is(self.env, "Map") => inner
-                        .get(1)
-                        .cloned()
-                        .unwrap_or(ValueTy::double_ty(&self.env)),
-                    _ => ValueTy::double_ty(&self.env),
-                };
-                Ok(ValueTy::Con(self.env.intern("Maybe"), vec![v]))
-            }
-            "member" => {
-                check_ord(
-                    &args
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
-                    "key",
-                )?;
-                Ok(ValueTy::bool_ty(&self.env))
-            }
-            "empty_map" => Ok(ValueTy::Con(
-                self.env.intern("Map"),
-                vec![ValueTy::string_ty(&self.env), ValueTy::double_ty(&self.env)],
-            )),
-            "empty_set" => Ok(ValueTy::Con(
-                self.env.intern("Set"),
                 vec![ValueTy::double_ty(&self.env)],
             )),
             // Immutable array storage (flat, type-agnostic): the static types
@@ -9938,32 +9854,21 @@ impl<'a> Lowerer<'a> {
         if matches!(name, "+" | "-" | "*" | "/") && !self.has_decl(name) {
             return self.lower_operator_value(name, span);
         }
-        // Bare zero-argument collection constructors: `list`, `empty_map`,
-        // `empty_set` in value position are empty-container builtin calls (the
-        // capacity argument was removed — open collections).
-        if let Some(op) = match name {
-            "list" => Some(ValueBuiltinOp::ListEmpty),
-            "empty_map" => Some(ValueBuiltinOp::MapEmpty),
-            "empty_set" => Some(ValueBuiltinOp::SetEmpty),
-            _ => None,
-        } {
+        // A bare zero-argument collection constructor: `list` in value position
+        // is an empty-container builtin call (the capacity argument was removed
+        // — open collections). `empty_map`/`empty_set` used to be here and are
+        // gone with `Map`/`Set`: Haskell 2010 declares neither type.
+        if name == "list" {
             let dst = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueCallBuiltin {
                 dst,
-                op,
+                op: ValueBuiltinOp::ListEmpty,
                 args: vec![],
             });
-            let ret = match op {
-                ValueBuiltinOp::ListEmpty => ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
-                    vec![ValueTy::double_ty(&self.env)],
-                ),
-                ValueBuiltinOp::MapEmpty => ValueTy::Con(
-                    self.env.intern("Map"),
-                    vec![ValueTy::string_ty(&self.env), ValueTy::double_ty(&self.env)],
-                ),
-                _ => ValueTy::Con(self.env.intern("Set"), vec![ValueTy::double_ty(&self.env)]),
-            };
+            let ret = ValueTy::Con(
+                self.env.intern(crate::types::ty::LIST_TY),
+                vec![ValueTy::double_ty(&self.env)],
+            );
             self.note_container(&ret);
             return Ok((dst, ret));
         }
@@ -11592,19 +11497,6 @@ impl<'a> Lowerer<'a> {
                                 "Nothing".to_string()
                             }
                         }),
-                    "lookup" => {
-                        if let (Some(Expr::Str(k, _)), Some(map)) = (args.first(), args.get(1)) {
-                            self.static_map_has_key(map, k, visited).map(|present| {
-                                if present {
-                                    "Just".to_string()
-                                } else {
-                                    "Nothing".to_string()
-                                }
-                            })
-                        } else {
-                            None
-                        }
-                    }
                     _ => None,
                 }
             }
@@ -11736,84 +11628,6 @@ impl<'a> Lowerer<'a> {
                 if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
                     visited.insert(name.clone());
                     let r = self.static_list_nonempty(&body, visited);
-                    visited.remove(name);
-                    return r;
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    /// Statically determine whether a map expression contains `key`:
-    /// `Some(true)`/`Some(false)` when the keys are statically known, `None`
-    /// otherwise. Follows inlined value definitions and `insert`/`empty_map`
-    /// chains.
-    fn static_map_has_key(
-        &self,
-        e: &Expr,
-        key: &str,
-        visited: &mut HashSet<String>,
-    ) -> Option<bool> {
-        match e {
-            Expr::MapLit(entries, _) => {
-                let present = entries.iter().any(|(k, _)| k == key);
-                Some(present)
-            }
-            Expr::Apply { callee, .. }
-                if callee.as_ref().callee_ref_name() == Some("insert")
-                    && e.flatten_apply().1.len() == 3 =>
-            {
-                let (_, args) = e.flatten_apply();
-                // Resolve the insert key through the same Ref inlining used for
-                // the map argument: a let-bound key (`k = "a"`) is a concrete
-                // string the analysis can compare. A genuinely non-literal key
-                // is unknown — the analysis must not claim it present/absent.
-                match self.static_string_literal(&args[0], visited) {
-                    Some(k) => {
-                        if k == key {
-                            Some(true)
-                        } else {
-                            self.static_map_has_key(&args[2], key, visited)
-                        }
-                    }
-                    None => None,
-                }
-            }
-            Expr::Apply { callee, .. }
-                if callee.as_ref().callee_ref_name() == Some("empty_map") =>
-            {
-                Some(false)
-            }
-            Expr::Ref(name, _) => {
-                if visited.contains(name) {
-                    return None;
-                }
-                if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
-                    visited.insert(name.clone());
-                    let r = self.static_map_has_key(&body, key, visited);
-                    visited.remove(name);
-                    return r;
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    /// Resolve an expression to a string literal, following inlined value
-    /// definitions (cycle-guarded). `Some(s)` when the string is statically
-    /// known, `None` otherwise.
-    fn static_string_literal(&self, e: &Expr, visited: &mut HashSet<String>) -> Option<String> {
-        match e {
-            Expr::Str(s, _) => Some(s.clone()),
-            Expr::Ref(name, _) => {
-                if visited.contains(name) {
-                    return None;
-                }
-                if let Some(Decl::Eval { body, .. }) = self.decl_of_cloned(name) {
-                    visited.insert(name.clone());
-                    let r = self.static_string_literal(&body, visited);
                     visited.remove(name);
                     return r;
                 }

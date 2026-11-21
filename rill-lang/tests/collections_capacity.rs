@@ -29,3 +29,16 @@ fn map_result_capacity_is_accounted() {
         &rill_lang::arena::Value::Int(20)
     );
 }
+
+#[test]
+fn tail_and_filter_preserve_capacity() {
+    // `tail` drops the head (2.0 and 3.0 survive), `filter` keeps the elements
+    // satisfying the predicate (both do), so the length is 2 — the point is
+    // that tail/filter work end-to-end and preserve the source capacity.
+    let prog = run(r"main = length (filter (\x -> x > 1.0) (tail [1.0, 2.0, 3.0]));");
+    let v = prog.result().unwrap();
+    assert_eq!(
+        prog.arena().get(v).unwrap(),
+        &rill_lang::arena::Value::Int(2)
+    );
+}

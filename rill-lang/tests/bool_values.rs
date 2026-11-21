@@ -31,14 +31,3 @@ fn comparisons_and_logic() {
         &rill_lang::arena::Value::bool(true)
     );
 }
-
-#[test]
-fn not_combines_with_member() {
-    let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_with("s = insert 5 (empty_set);", "not (member 9 s)", ffi).unwrap();
-    let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::bool(true)
-    );
-}

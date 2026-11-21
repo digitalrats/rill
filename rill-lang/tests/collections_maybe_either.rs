@@ -90,20 +90,6 @@ fn nullary_match_is_arm_order_independent() {
 }
 
 #[test]
-fn lookup_key_via_let_binding_is_not_statically_misjudged() {
-    // The static lookup analysis must NOT claim the key is absent when it
-    // comes through a let-bound variable (would silently pick Nothing).
-    let prog = run(
-        r#"k = "a"; m = insert k 5.0 (empty_map); main = case (lookup "a" m) of { Nothing -> 0.0; Just x -> x; };"#,
-    );
-    let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(5.0)
-    );
-}
-
-#[test]
 fn match_builtin_sum_with_compound_payload_projects() {
     let prog = run(r"main = case (Just ((1.0, 2.0))) of { Just p -> fst p; Nothing -> 0.0; };");
     let v = prog.result().unwrap();
