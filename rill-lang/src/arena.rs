@@ -81,12 +81,9 @@ pub enum ValueKind {
     /// An opaque primitive handle (`World`, `STState`, `STRef`). Source code
     /// can neither construct nor inspect one; only compiler primitives do.
     Opaque,
-    /// A runtime class dictionary — the vtable of a type (see
-    /// [`Value::Dictionary`]).
-    Dictionary,
 }
 
-/// One method slot of a [`Value::Dictionary`].
+/// One method slot of a [`DictDesc`](crate::ir::DictDesc).
 ///
 /// A slot is **positional**: its index is the method's index in
 /// [`TypeclassInfo::methods`](crate::types::ty::TypeclassInfo::methods), decided
@@ -401,23 +398,6 @@ pub enum Value<T: rill_core::math::Transcendental> {
         /// `drop_value_children`.
         refs: crate::arena::BuiltinRefCount,
     },
-    /// A runtime class dictionary — the vtable of a type.
-    ///
-    /// Layout follows C++ vtables and GHC's dictionary constructors: the
-    /// SUPERCLASS dictionaries come first (base-class pointers), then the
-    /// class's own method slots in declaration order. There are no names here:
-    /// a method is addressed by slot index, decided statically by the compiler.
-    /// A dictionary is an aggregate value: it owns its `supers` refs (RC
-    /// children) and its `methods` are code indices, not refs.
-    Dictionary {
-        /// Superclass dictionaries, in the order the class declares them.
-        /// `Ord a`'s dictionary holds `[Eq a]`; `Num a` holds `[Eq a, Ord a]`.
-        supers: Vec<ArenaRef>,
-        /// Method slots in `TypeclassInfo::methods` order. A slot is a
-        /// compiled fragment (a user instance equation), a primitive kernel, or
-        /// a forwarding reference into [`Self::params`].
-        methods: Vec<DictSlot>,
-    },
 }
 
 /// The `f32` view of a value.
@@ -476,7 +456,6 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::BuiltinCallable { .. } => ValueKind::Callable,
             Value::Retry => ValueKind::Callable,
             Value::Builtin { .. } => ValueKind::Callable,
-            Value::Dictionary { .. } => ValueKind::Dictionary,
         }
     }
 
@@ -598,15 +577,6 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
             Value::Cons(h, t) => {
                 f(*h);
                 f(*t);
-            }
-            // A dictionary owns its SUPERCLASS dictionaries; `methods` are code
-            // indices (`DictSlot::Fragment` indexes `Ir::fragments`), not refs,
-            // so they are never visited — a `drop_ref` must not treat a
-            // fragment index as an arena ref.
-            Value::Dictionary { supers, .. } => {
-                for &s in supers {
-                    f(s);
-                }
             }
             _ => {}
         }

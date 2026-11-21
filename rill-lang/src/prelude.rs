@@ -13,7 +13,7 @@ pub use crate::program_runner::{run_on_stack, ProgramRunner};
 pub use crate::test_eval;
 
 // The runtime dictionary value's slot and kernel vocabulary (see
-// `Value::Dictionary`).
+// a `DictDesc`).
 pub use crate::arena::{DictSlot, KernelId};
 // The dictionary table's compile-time description and the one kernel table.
 pub use crate::ir::DictDesc;

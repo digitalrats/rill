@@ -7,7 +7,7 @@
 //! one code fragment each [`SlotKind::Body`] slot needs and emits the IR's
 //! descriptor list ([`DictDesc`](crate::ir::DictDesc)), which
 //! [`WorldState::seat`](crate::program::WorldState::seat) materialises into
-//! [`Value::Dictionary`](crate::arena::Value::Dictionary) values.
+//! method bodies, compiled once.
 //!
 //! Three rules make the result usable by seat in one forward pass:
 //!

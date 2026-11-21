@@ -1433,7 +1433,7 @@ pub struct ParamDef {
 ///
 /// A dictionary is the vtable of a `(class, type)` pair (design §3.1), built
 /// once at [`WorldState::seat`](crate::program::WorldState::seat) into a
-/// [`Value::Dictionary`](crate::arena::Value::Dictionary). The descriptor is
+/// descriptors. The descriptor is
 /// the compile-time half: it carries exactly what seat needs to assemble the
 /// value, and nothing that a runtime dispatch would have to look up (no
 /// names in the dispatch path — the strings here are metadata for the table,
@@ -1653,11 +1653,15 @@ pub struct Ir {
     /// is derived from the program's value-register count, so it is deliberately
     /// GENEROUS rather than exact — no program carves this many pages.
     pub num_buffers: usize,
-    /// The program's runtime dictionaries, in **topological** order: every
-    /// descriptor's supers point at already-earlier entries, so
-    /// [`WorldState::seat`](crate::program::WorldState::seat) builds them in
-    /// one forward pass. One `Value::Dictionary` arena slot per entry, in this
-    /// order (see [`WorldState::dicts`](crate::program::WorldState::dicts)).
+    /// The program's dictionary TABLE: one descriptor per `(class, type)` pair
+    /// the program mentions plus each one's superclass closure, in
+    /// **topological** order (a superclass index always names an earlier
+    /// entry).
+    ///
+    /// A COMPILE-TIME table, not a runtime value: lowering reads it to choose a
+    /// method's body (`dict_for` → slot → fragment), and nothing survives into
+    /// the value track. A method is an ordinary function once this table has
+    /// chosen it.
     ///
     /// Populated by lowering from
     /// [`TypedProgram::dict_selections`](crate::types::infer::TypedProgram::dict_selections)

@@ -73,7 +73,6 @@ pub enum NotShared {
     /// An unforced thunk: forcing it would run code in the wrong thread.
     Thunk,
     /// A string of a runtime dictionary: thread-local vtables.
-    Dictionary,
     /// A primitive effect closure.
     Effect,
     /// Divergence (bottom) has no `Send` form.
@@ -91,7 +90,6 @@ impl NotShared {
             NotShared::Builtin => "a built-in instance is stateful and arena-bound",
             NotShared::Callable => "a closure captures thread-local arena refs",
             NotShared::Thunk => "forcing a thunk would run in the wrong thread",
-            NotShared::Dictionary => "a dictionary is a thread-local vtable",
             NotShared::Effect => "a primitive effect closure is thread-local",
             NotShared::Bottom => "divergence has no value to send",
             NotShared::Retry => "`retry` never leaves its transaction",
@@ -150,7 +148,6 @@ pub fn to_shared<'a, T: Transcendental>(
         Value::Builtin { .. } => return Err(NotShared::Builtin),
         Value::Callable { .. } | Value::ThunkCell(_) => return Err(NotShared::Callable),
         Value::BuiltinCallable { .. } => return Err(NotShared::Effect),
-        Value::Dictionary { .. } => return Err(NotShared::Dictionary),
         Value::Bottom => return Err(NotShared::Bottom),
         Value::Retry => return Err(NotShared::Retry),
     })
