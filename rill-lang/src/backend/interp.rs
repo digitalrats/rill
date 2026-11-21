@@ -679,11 +679,21 @@ fn alloc_owned<T: Transcendental, const BUF: usize>(
 /// `base + reg` can exceed it. A buffer op inside a fragment therefore keeps
 /// addressing its fragment-relative index; the guard keeps that from becoming an
 /// out-of-bounds table access.
+/// The `ArenaRef` a register holds, for a buffer operand.
+///
+/// Buffer ops still address registers; this is the ONE bridge from the old
+/// addressing to the value they need. It disappears with the register file.
+fn buffer_operand<T: Transcendental, const BUF: usize>(
+    world: &WorldState<T, BUF>,
+    reg: usize,
+) -> Option<ArenaRef> {
+    world.value_regs.get(reg).copied().flatten()
+}
+
 fn buffer_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    reg: usize,
-    base: usize,
+    r: Option<ArenaRef>,
 ) -> rill_core::memory::RegionHandle<T> {
     // A buffer operand's PAGE is the only thing that identifies its samples.
     // There is deliberately NO register-number fallback: deriving an id from
@@ -691,19 +701,13 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
     // call frame read outside the table (`index out of bounds: the len is 12
     // but the index is 19`, OD-77). A register that holds no buffer is a
     // lowering bug, so it faults instead of inventing a page.
-    let found = world
-        .value_regs
-        .get(reg + base)
-        .copied()
-        .flatten()
-        .and_then(|r| match world.arena.get(r) {
-            Some(Value::Buffer(handle)) => Some(handle.clone()),
-            _ => None,
-        });
+    let found = match r.and_then(|r| world.arena.get(r)) {
+        Some(Value::Buffer(handle)) => Some(handle.clone()),
+        _ => None,
+    };
     match found {
         Some(handle) => handle,
         None => {
-            world.value_regs[reg + base] = None;
             latch_fault(ir, world, "buffer operand is not a buffer value");
             // A dangling handle over a zero-length page: the caller's op then
             // does nothing useful, and the latched fault ends the tick.
@@ -1420,13 +1424,25 @@ fn arithmetic_operand_as<T: Transcendental, const BUF: usize>(
 /// Force a slot's value and classify it as an arithmetic operand. The operand
 /// is read exactly once (forcing may replace the slot's ref), so callers must
 /// not re-read the same register.
+/// The `ArenaRef` a register holds, as the `Option` the value helpers expect.
+///
+/// The ONE bridge from register addressing to value addressing. Call sites that
+/// still name a register go through it; the stack rewrite deletes them by
+/// passing the value directly.
+fn operand_ref<T: Transcendental, const BUF: usize>(
+    world: &WorldState<T, BUF>,
+    reg: usize,
+) -> Option<ArenaRef> {
+    world.value_regs.get(reg).copied().flatten()
+}
+
 fn arithmetic_operand<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    reg: usize,
+    r: Option<ArenaRef>,
     drops: &mut Vec<ArenaRef>,
 ) -> ArithmeticOperand {
-    let Some(r) = world.value_regs.get(reg).copied().flatten() else {
+    let Some(r) = r else {
         return ArithmeticOperand::Absent;
     };
     let head = force(ir, world, r, drops);
@@ -1690,7 +1706,7 @@ fn exec_value_unary<T: Transcendental, const BUF: usize>(
     src: usize,
     drops: &mut Vec<ArenaRef>,
 ) {
-    let v = arithmetic_operand(ir, world, src, drops);
+    let v = arithmetic_operand(ir, world, operand_ref(world, src), drops);
     // Release the previous `dst` occupant AFTER the operand is read/forced, so
     // `dst` may alias `src` (hand-written IR) without losing its value.
     if let Some(r) = world.value_regs.get_mut(dst).and_then(|r| r.take()) {
@@ -1959,7 +1975,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
     base: usize,
     drops: &mut Vec<ArenaRef>,
 ) {
-    let v = arithmetic_operand(ir, world, src + base, drops);
+    let v = arithmetic_operand(ir, world, operand_ref(world, src + base), drops);
     // Release the previous `dst` occupant AFTER the operand is read.
     if let Some(r) = world.value_regs.get_mut(dst + base).and_then(|r| r.take()) {
         drops.push(r);
@@ -2088,7 +2104,7 @@ fn exec_value_from_rational<T: Transcendental, const BUF: usize>(
     base: usize,
     drops: &mut Vec<ArenaRef>,
 ) {
-    let v = arithmetic_operand(ir, world, src + base, drops);
+    let v = arithmetic_operand(ir, world, operand_ref(world, src + base), drops);
     // Release the previous `dst` occupant AFTER the operand is read.
     if let Some(r) = world.value_regs.get_mut(dst + base).and_then(|r| r.take()) {
         drops.push(r);
@@ -3139,8 +3155,71 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // bottom into the shared cell, and the fault surfaces at tick end.
             latch_fault(ir, world, "array: undefined array element");
         }
+        ValueInstr::ValueCreateBuiltinCallable { dst, op } => {
+            // An EMPTY env: the callable has received no arguments yet. Each
+            // `ValueApply` appends one, and the NATIVE `ValueCallBuiltin` path
+            // stays for the fully-applied form until lowering emits this shape.
+            let empty = match world.arena.alloc(Value::Sum(0, Vec::new())) {
+                Ok(e) => e,
+                Err(_) => {
+                    world.value_regs[*dst + base] = None;
+                    return;
+                }
+            };
+            world.value_regs[*dst + base] = alloc_owned(
+                ir,
+                world,
+                Value::BuiltinCallable {
+                    op: crate::arena::PrimOp::Value(*op),
+                    env: empty,
+                },
+            );
+        }
         ValueInstr::ValueCallBuiltin { dst, op, args } => {
-            exec_value_call_builtin(ir, world, *op, args, *dst + base, base, drops);
+            {
+                // The env must OWN its fields: each operand register keeps its
+                // own claim, so the record takes a COPY (RC++). Collecting the
+                // raw refs would leave the record borrowing slots that the
+                // instruction's own demand step drops, and the operation then
+                // read a released slot ("index out of bounds: the len is 0").
+                let mut fields: Vec<ArenaRef> = Vec::with_capacity(args.len());
+                let mut faulted = false;
+                for a in args {
+                    match world.value_regs.get(*a + base).copied().flatten() {
+                        Some(r) => match world.arena.copy(r) {
+                            Ok(c) => fields.push(c),
+                            Err(_) => {
+                                faulted = true;
+                                break;
+                            }
+                        },
+                        None => {
+                            faulted = true;
+                            break;
+                        }
+                    }
+                }
+                if faulted {
+                    for f in &fields {
+                        world.arena.drop_ref(*f);
+                    }
+                    world.value_regs[*dst + base] = None;
+                    return;
+                }
+                match alloc_owned(ir, world, Value::Sum(0, fields)) {
+                    Some(env) => {
+                        exec_value_call_builtin(ir, world, *op, env, *dst + base, drops);
+                        // The env was this instruction's OWN temporary: the
+                        // callable shape holds an env, so building one to hand
+                        // it the arguments is necessary, but it must not
+                        // outlive the call. Without this, every builtin call
+                        // leaked its argument record (measured: 9 slots from one
+                        // `listArray`).
+                        world.arena.drop_ref(env);
+                    }
+                    None => world.value_regs[*dst + base] = None,
+                }
+            }
         }
         ValueInstr::ValueEffectOp { dst, op, args } => match op {
             crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray => {
@@ -3262,11 +3341,11 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 world.value_regs[*dst + base] = None;
                 return;
             }
-            let si = buffer_page(ir, world, *src, base);
+            let si = buffer_page(ir, world, buffer_operand(world, *src + base));
             // The coefficient is a whole-block BUFFER constant (lowering builds
             // it that way from the sample rate), so read its first sample.
             let mut a = 0.0f64;
-            buffer_page(ir, world, *coef, base).with_data(|c| {
+            buffer_page(ir, world, buffer_operand(world, *coef + base)).with_data(|c| {
                 if let Some(v) = c.first() {
                     a = v.to_f64();
                 }
@@ -3291,7 +3370,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueBufferUn { dst, op, src } => {
             let n = world.block_len;
-            let si = buffer_page(ir, world, *src, base);
+            let si = buffer_page(ir, world, buffer_operand(world, *src + base));
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
@@ -3304,8 +3383,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueBufferBin { dst, op, a, b } => {
             let n = world.block_len;
-            let ai = buffer_page(ir, world, *a, base);
-            let bi = buffer_page(ir, world, *b, base);
+            let ai = buffer_page(ir, world, buffer_operand(world, *a + base));
+            let bi = buffer_page(ir, world, buffer_operand(world, *b + base));
             let Some(di) = take_buffer_page(ir, world) else {
                 return;
             };
@@ -3439,13 +3518,9 @@ fn sorted_insert_pos<T: Transcendental, const BUF: usize>(
 fn pooled_elems_of<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    reg: usize,
+    r: ArenaRef,
     what: &str,
 ) -> Option<Vec<ArenaRef>> {
-    let Some(r) = world.value_regs[reg] else {
-        latch_fault(ir, world, &format!("{what}: absent list operand"));
-        return None;
-    };
     // Snapshot the flat elements FIRST: the pool borrow below needs the arena
     // mutably, so an immutable borrow cannot span it. A `Set` shares the
     // flat-buffer shape; a `List` no longer exists (every list is a `Cons` chain).
@@ -3672,9 +3747,8 @@ fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
 fn pooled_array_elems_of<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    reg: usize,
+    r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
-    let r = world.value_regs[reg]?;
     let len = match world.arena.get(r) {
         Some(Value::Array { elems, .. }) => elems.len(),
         _ => return None,
@@ -3705,9 +3779,9 @@ fn pooled_array_elems_of<T: Transcendental, const BUF: usize>(
 fn copy_array_elems<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    reg: usize,
+    r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
-    let out = pooled_array_elems_of(ir, world, reg)?;
+    let out = pooled_array_elems_of(ir, world, r)?;
     for e in &out {
         // `copy` shares the same ref with a fresh claim (RC++).
         _ = world.arena.copy(*e);
@@ -4028,11 +4102,11 @@ enum IntegralTrack {
 fn integral_operand<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    reg: usize,
+    r: Option<ArenaRef>,
     what: &'static str,
     drops: &mut Vec<ArenaRef>,
 ) -> Result<(BigInt, IntegralTrack), &'static str> {
-    match arithmetic_operand(ir, world, reg, drops) {
+    match arithmetic_operand(ir, world, r, drops) {
         ArithmeticOperand::Integer(v) => Ok((v, IntegralTrack::Integer)),
         ArithmeticOperand::Int(v) => Ok((BigInt::from(v), IntegralTrack::Int)),
         ArithmeticOperand::Bottom | ArithmeticOperand::Absent => Err(what),
@@ -4100,24 +4174,30 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
     op: ValueBuiltinOp,
-    args: &[usize],
+    env: ArenaRef,
     dst: usize,
-    base: usize,
     drops: &mut Vec<ArenaRef>,
 ) {
     use ValueBuiltinOp::*;
+    // The ARGUMENTS are the callable's env fields, already `ArenaRef`s in
+    // application order. Reading them from the env instead of from registers is
+    // what removes the register from a primitive's call: `map f xs` cannot name
+    // two registers because it no longer has any to name.
+    let args: Vec<ArenaRef> = match world.arena.get(env) {
+        Some(Value::Sum(_, fs)) => fs.clone(),
+        _ => Vec::new(),
+    };
+    let args: &[ArenaRef] = &args;
     // LazyCons is the lazy list constructor (`:` in complete mode): it must
     // NOT force its tail (that is the laziness), so it bypasses the blanket
     // demand loop below. Nil has no arguments to demand.
     match op {
         LazyCons => {
-            let Some(xr) = world.value_regs[base + args[0]].and_then(|r| world.arena.copy(r).ok())
-            else {
+            let Some(xr) = Some(args[0]).and_then(|r| world.arena.copy(r).ok()) else {
                 world.value_regs[dst] = None;
                 return;
             };
-            let Some(tr) = world.value_regs[base + args[1]].and_then(|r| world.arena.copy(r).ok())
-            else {
+            let Some(tr) = Some(args[1]).and_then(|r| world.arena.copy(r).ok()) else {
                 world.arena.drop_ref(xr);
                 world.value_regs[dst] = None;
                 return;
@@ -4137,26 +4217,22 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     // op bodies below read the heads unchanged. A bottom argument releases the
     // original claim (the bottom slot survives via its cell) and writes bottom
     // to the dst. In strict mode no thunks exist, so this is a no-op modulo RC.
+    // The demand step forces each argument to WHNF so the op bodies below read
+    // heads. It does NOT copy: the env already OWNS one claim per field, and
+    // `force` memoizes in place, so the forced head is reachable through the
+    // same claim. An earlier version copied each head "to normalise it" and
+    // then never released the copies — measured: 9 arena slots leaked from one
+    // `listArray` call (`only_the_returned_result_crosses_the_region_boundary`).
+    let mut forced_args: Vec<ArenaRef> = Vec::with_capacity(args.len());
     for &a in args {
-        let Some(r) = world.value_regs.get_mut(base + a).and_then(|r| r.take()) else {
-            continue;
-        };
-        let head = force(ir, world, r, drops);
+        let head = force(ir, world, a, drops);
         if matches!(world.arena.get(head), Some(Value::Bottom)) {
-            world.arena.drop_ref(r);
             write_bottom(ir, world, dst, drops);
             return;
         }
-        world.value_regs[base + a] = match world.arena.copy(head) {
-            Ok(c) => Some(c),
-            Err(_) => {
-                world.arena.drop_ref(r);
-                world.value_regs[dst] = None;
-                return;
-            }
-        };
-        world.arena.drop_ref(r);
+        forced_args.push(head);
     }
+    let args: &[ArenaRef] = &forced_args;
     match op {
         Cons => {
             // cons x xs: build a new List whose head is x followed by the
@@ -4164,12 +4240,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // elems and the new element so both the source container and the
             // result own them (the source register is dropped at tick end).
             // Payloads are pooled — no per-tick heap allocation.
-            let Some(mut src) = pooled_elems_of(ir, world, base + args[1], "cons") else {
+            let Some(mut src) = pooled_elems_of(ir, world, args[1], "cons") else {
                 world.value_regs[dst] = None;
                 return;
             };
-            let Some(xr) = world.value_regs[base + args[0]].and_then(|r| world.arena.copy(r).ok())
-            else {
+            let Some(xr) = Some(args[0]).and_then(|r| world.arena.copy(r).ok()) else {
                 world.value_regs[dst] = None;
                 return;
             };
@@ -4213,13 +4288,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // is a silent wrong answer; inference now rejects those, and this
             // arm faults loudly as a belt-and-suspenders so a path that ever
             // slipped through could not answer 0 either.
-            let n: i64 = match world.value_regs[base + args[0]].and_then(|r| world.arena.get(r)) {
+            let n: i64 = match Some(args[0]).and_then(|r| world.arena.get(r)) {
                 Some(Value::Map { pairs, .. }) => pairs.len() as i64,
                 Some(Value::Set { elems }) => elems.len() as i64,
                 Some(Value::Array { elems, .. }) => elems.len() as i64,
                 Some(Value::Nil) => 0,
                 Some(Value::Cons(..)) => {
-                    let Some(head) = world.value_regs[base + args[0]] else {
+                    let Some(head) = Some(args[0]) else {
                         latch_fault(ir, world, "length: absent list operand");
                         world.value_regs[dst] = None;
                         return;
@@ -4256,7 +4331,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         }
         Head => {
             let first = {
-                let Some(r) = world.value_regs[base + args[0]] else {
+                let Some(r) = Some(args[0]) else {
                     world.value_regs[dst] = None;
                     return;
                 };
@@ -4287,7 +4362,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         }
         Map => {
             // map f xs: dispatch f per element via a one-arg closure call.
-            let Some(src) = pooled_elems_of(ir, world, base + args[1], "map") else {
+            let Some(src) = pooled_elems_of(ir, world, args[1], "map") else {
                 world.value_regs[dst] = None;
                 return;
             };
@@ -4300,7 +4375,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             };
             for e in &src {
-                if let Some(o) = call_closure_single(ir, world, base + args[0], *e, dst, drops) {
+                if let Some(o) = call_closure_single(ir, world, args[0], *e, drops) {
                     out.push(o);
                 }
             }
@@ -4310,11 +4385,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         Fold => {
             // fold f z xs: seed the accumulator with a copy of z, then for each
             // element call f with (acc, elem); the result becomes the new acc.
-            let Some(src) = pooled_elems_of(ir, world, base + args[2], "fold") else {
+            let Some(src) = pooled_elems_of(ir, world, args[2], "fold") else {
                 world.value_regs[dst] = None;
                 return;
             };
-            let Some(accr) = world.value_regs[base + args[1]] else {
+            let Some(accr) = Some(args[1]) else {
                 world.value_regs[dst] = None;
                 return;
             };
@@ -4328,7 +4403,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut failed = false;
             for e in &src {
                 let pair = [cur, *e];
-                let next = call_closure_args(ir, world, base + args[0], &pair, dst, drops);
+                let next = call_closure_args(ir, world, args[0], &pair, drops);
                 match next {
                     Some(n) => {
                         // Replace the previous accumulator copy with the
@@ -4364,7 +4439,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // kept slice, then release the extra count on the removed head —
             // the source keeps its single claim, and the head is never freed
             // mid-tick. An empty array list is its own tail; Nil's tail is Nil.
-            match world.value_regs[base + args[0]].and_then(|r| world.arena.get(r)) {
+            match Some(args[0]).and_then(|r| world.arena.get(r)) {
                 Some(Value::Cons(_, t)) => {
                     world.value_regs[dst] = copy_owned(ir, world, *t);
                 }
@@ -4372,7 +4447,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     world.value_regs[dst] = alloc_owned(ir, world, Value::Nil);
                 }
                 _ => {
-                    let Some(mut kept) = pooled_elems_of(ir, world, base + args[0], "tail") else {
+                    let Some(mut kept) = pooled_elems_of(ir, world, args[0], "tail") else {
                         world.value_regs[dst] = None;
                         return;
                     };
@@ -4395,7 +4470,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // returns Bool(true). A kept element is recounted (RC++) into the
             // result list so both the source and the result own it; the
             // predicate's Bool result is released after each call.
-            let Some(src) = pooled_elems_of(ir, world, base + args[1], "filter") else {
+            let Some(src) = pooled_elems_of(ir, world, args[1], "filter") else {
                 world.value_regs[dst] = None;
                 return;
             };
@@ -4408,7 +4483,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             };
             for e in &src {
-                let pred = call_closure_single(ir, world, base + args[0], *e, dst, drops);
+                let pred = call_closure_single(ir, world, args[0], *e, drops);
                 let is_keep = match pred {
                     Some(pr) => world
                         .arena
@@ -4433,7 +4508,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // bind xs f: for each element, call f -> a List, splicing all the
             // resulting lists into one (`concat_map`). Element and result
             // payloads are pooled.
-            let Some(src) = pooled_elems_of(ir, world, base + args[1], "concat_map") else {
+            let Some(src) = pooled_elems_of(ir, world, args[1], "concat_map") else {
                 world.value_regs[dst] = None;
                 return;
             };
@@ -4446,7 +4521,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             };
             for e in &src {
-                if let Some(lr) = call_closure_single(ir, world, base + args[0], *e, dst, drops) {
+                if let Some(lr) = call_closure_single(ir, world, args[0], *e, drops) {
                     if let Some(sub) = pooled_elems_of_ref(ir, world, lr) {
                         for s in &sub {
                             if let Ok(c) = world.arena.copy(*s) {
@@ -4464,11 +4539,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         AppendList => {
             // append_list xs ys: the concatenation of two lists (Monoid
             // mappend). Every element is recounted for the result.
-            let Some(mut left) = pooled_elems_of(ir, world, base + args[0], "append_list") else {
+            let Some(mut left) = pooled_elems_of(ir, world, args[0], "append_list") else {
                 world.value_regs[dst] = None;
                 return;
             };
-            let Some(mut right) = pooled_elems_of(ir, world, base + args[1], "append_list") else {
+            let Some(mut right) = pooled_elems_of(ir, world, args[1], "append_list") else {
                 world.value_regs[dst] = None;
                 return;
             };
@@ -4498,29 +4573,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // chain. Producing `Value::String` here was a second representation
             // of the same type, and the operations that read one form faulted on
             // the other.
-            let text = world
-                .value_regs
-                .get(base + args[0])
-                .copied()
-                .flatten()
-                .and_then(|r| chain_to_text(world, r))
-                .zip(
-                    world
-                        .value_regs
-                        .get(base + args[1])
-                        .copied()
-                        .flatten()
-                        .and_then(|r| chain_to_text(world, r)),
-                )
+            let text = chain_to_text(world, args[0])
+                .zip(chain_to_text(world, args[1]))
                 .map(|(a, b)| format!("{a}{b}"));
             world.value_regs[dst] = text.and_then(|t| chars_to_chain(ir, world, &t));
         }
         ShowDouble => {
-            let v = world
-                .value_regs
-                .get(base + args[0])
-                .copied()
-                .flatten()
+            let v = Some(args[0])
                 .and_then(|r| world.arena.get(r))
                 .and_then(value_to_f64);
             world.value_regs[dst] = v.and_then(|x| chars_to_chain(ir, world, &format!("{x:?}")));
@@ -4528,11 +4587,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         ShowInt => {
             // `show_int 3` renders `3` (decimal, no fractional part). A Double
             // operand is truncated defensively; typing makes it unreachable.
-            let v = world
-                .value_regs
-                .get(base + args[0])
-                .copied()
-                .flatten()
+            let v = Some(args[0])
                 .and_then(|r| world.arena.get(r))
                 .and_then(|v| match v {
                     Value::Int(i) => Some(*i),
@@ -4546,7 +4601,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `show_integer` is typed `Integer -> String` — a non-`Integer`
             // operand is a lowering bug and yields "no value", never a rounded
             // rendering of a bignum.
-            let v = match world.value_regs.get(base + args[0]).copied().flatten() {
+            let v = match Some(args[0]) {
                 Some(r) => {
                     let head = force(ir, world, r, drops);
                     integer_of(&world.arena, head).map(|i| i.to_string())
@@ -4559,11 +4614,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // Booleans are the `true`/`false` keywords in source, but they
             // render with the Haskell constructor spelling (per the spec's
             // `show`), matching `show_double`'s `{:?}` conventions.
-            let v = world
-                .value_regs
-                .get(base + args[0])
-                .copied()
-                .flatten()
+            let v = Some(args[0])
                 .and_then(|r| world.arena.get(r))
                 .and_then(|v| v.as_bool());
             world.value_regs[dst] =
@@ -4577,12 +4628,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // Reading `Value::String` here was the reader half of the same
             // defect the producers had: `show ("a", 2)` faulted because this
             // kernel looked for a representation the language no longer built.
-            let text = world
-                .value_regs
-                .get(base + args[0])
-                .copied()
-                .flatten()
-                .and_then(|r| chain_to_text(world, r));
+            let text = Some(args[0]).and_then(|r| chain_to_text(world, r));
             world.value_regs[dst] =
                 text.and_then(|t| chars_to_chain(ir, world, &format!("{:?}", t.as_str())));
         }
@@ -4591,11 +4637,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // literal (§6.1.2) — `show 'a'` is `"'a'"`, and the escapes are the
             // lexical ones. The operand is the `Char#` code point, which the
             // representation stores as an `Int` (the payload IS the char).
-            let cp = world
-                .value_regs
-                .get(base + args[0])
-                .copied()
-                .flatten()
+            let cp = Some(args[0])
                 .and_then(|r| world.arena.get(r))
                 .and_then(|v| match v {
                     // `Char` is `C# Char#` — tag 0 over the unlifted code
@@ -4636,7 +4678,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `show ["ab"]` is `["ab"]`, and `show "ab"` is `"ab"` — the last
             // one because `Show Char`'s own `showList` renders a Char list as a
             // quoted string, which is why that instance forwards here too.
-            let elems = pooled_elems_of(ir, world, base + args[0], "show_list");
+            let elems = pooled_elems_of(ir, world, args[0], "show_list");
             let mut rendered: Vec<String> = Vec::new();
             if let Some(refs) = elems {
                 for r in refs.iter() {
@@ -4665,14 +4707,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // chain) has no flat element Vec, so it is a clean fault — leaving
             // the destination silently unbound would be a wrong result on the
             // canonical Haskell list syntax.
-            let Some(elems) = pooled_elems_of(ir, world, base + args[1], "arrayFromList") else {
+            let Some(elems) = pooled_elems_of(ir, world, args[1], "arrayFromList") else {
                 // (Pool exhaustion, if that was the cause, already latched;
                 // first latch wins.)
                 latch_fault(ir, world, "arrayFromList: expected a list of elements");
                 world.value_regs[dst] = None;
                 return;
             };
-            let Some(bounds) = world.value_regs[base + args[0]] else {
+            let Some(bounds) = Some(args[0]) else {
                 world.arena.put_buf(elems);
                 latch_fault(ir, world, "arrayFromList: bounds operand is unbound");
                 world.value_regs[dst] = None;
@@ -4694,7 +4736,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // (no per-position arena allocation; the array owns one ref per
             // slot, released on drop). Inverted bounds give a VALID EMPTY
             // array (Q3): `size <= 0` stores zero elements.
-            let Some(bounds) = world.value_regs[base + args[0]] else {
+            let Some(bounds) = Some(args[0]) else {
                 latch_fault(ir, world, "arraySeed: bounds operand is unbound");
                 world.value_regs[dst] = None;
                 return;
@@ -4708,7 +4750,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             };
             let size = shape.size();
-            let Some(init) = world.value_regs[base + args[1]] else {
+            let Some(init) = Some(args[1]) else {
                 latch_fault(ir, world, "arraySeed: seed operand is unbound");
                 world.value_regs[dst] = None;
                 return;
@@ -4764,7 +4806,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // fault (GHC's `undefined` for absent array positions). Large holes
             // are cheap: one callable claimed by every slot, no per-slot arena
             // allocation beyond the ref claims.
-            let Some(bounds) = world.value_regs[base + args[0]] else {
+            let Some(bounds) = Some(args[0]) else {
                 latch_fault(ir, world, "arrayFromAssocs: bounds operand is unbound");
                 world.value_regs[dst] = None;
                 return;
@@ -4858,7 +4900,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // shape, replace the hole claim at that position. In-order
             // application gives last-wins (mirrors `arrayUpdate`'s duplicate-
             // offset rule, but index-typed).
-            let Some(assocs) = pooled_elems_of(ir, world, base + args[1], "array") else {
+            let Some(assocs) = pooled_elems_of(ir, world, args[1], "array") else {
                 for r in &elems {
                     world.arena.drop_ref(*r);
                 }
@@ -4920,7 +4962,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         ArrayBounds => {
             // arrayBounds arr: a direct primitive read of the stored bounds
             // value. The result claims its own ref.
-            let bounds = match world.value_regs[base + args[0]].and_then(|r| world.arena.get(r)) {
+            let bounds = match Some(args[0]).and_then(|r| world.arena.get(r)) {
                 Some(Value::Array { bounds, .. }) => Some(*bounds),
                 _ => None,
             };
@@ -4937,7 +4979,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         ArrayElems => {
             // arrayElems arr: a direct primitive read of the flat elements as
             // a List. Every element is recounted for the new list.
-            let Some(elems) = copy_array_elems(ir, world, base + args[0]) else {
+            let Some(elems) = copy_array_elems(ir, world, args[0]) else {
                 latch_fault(ir, world, "arrayElems: operand is not an array");
                 world.value_regs[dst] = None;
                 return;
@@ -4955,12 +4997,12 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // hole ref and the builder's own claim (`rc 1` from `alloc_owned`)
             // is released only AFTER that loop — never before, when a freed
             // hole slot would make the loop's `copy` a dangling ref.
-            let Some(mut elems) = pooled_elems_of(ir, world, base + args[2], "listArray") else {
+            let Some(mut elems) = pooled_elems_of(ir, world, args[2], "listArray") else {
                 latch_fault(ir, world, "listArray: expected a list of elements");
                 world.value_regs[dst] = None;
                 return;
             };
-            let size_reg = match world.value_regs[base + args[1]] {
+            let size_reg = match Some(args[1]) {
                 Some(r) => r,
                 None => {
                     world.arena.put_buf(elems);
@@ -5053,7 +5095,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
                 pad_hole = Some(hole);
             }
-            let Some(bounds) = world.value_regs[base + args[0]] else {
+            let Some(bounds) = Some(args[0]) else {
                 world.arena.put_buf(elems);
                 if let Some(hole) = pad_hole {
                     world.arena.drop_ref(hole);
@@ -5088,7 +5130,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `(0, -1)`, which therefore yields no elements). The size is
             // bounded by the arena's free slots up front, so an absurd computed
             // range is a clean fault rather than a long futile allocation.
-            let bounds_fields: Option<Vec<ArenaRef>> = world.value_regs[base + args[0]]
+            let bounds_fields: Option<Vec<ArenaRef>> = Some(args[0])
                 .and_then(|r| world.arena.get(r))
                 .map(|v| match v {
                     // A `Pair` is a product — constructor 0 of its type — so it
@@ -5242,7 +5284,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // the last is a clean runtime fault through the latched channel,
             // never a panic and never an index into the element Vec (design
             // §Fault policy).
-            let len = match world.value_regs[base + args[0]].and_then(|r| world.arena.get(r)) {
+            let len = match Some(args[0]).and_then(|r| world.arena.get(r)) {
                 Some(Value::Array { elems, .. }) => elems.len(),
                 _ => {
                     latch_fault(ir, world, "arrayIndexFlat: operand is not an array");
@@ -5250,7 +5292,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            let offset = match world.value_regs[base + args[1]].and_then(|r| world.arena.get(r)) {
+            let offset = match Some(args[1]).and_then(|r| world.arena.get(r)) {
                 Some(Value::Int(i)) => *i,
                 _ => {
                     latch_fault(ir, world, "arrayIndexFlat: index is not an Int");
@@ -5263,7 +5305,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 world.value_regs[dst] = None;
                 return;
             };
-            let elem = match world.value_regs[base + args[0]].and_then(|r| world.arena.get(r)) {
+            let elem = match Some(args[0]).and_then(|r| world.arena.get(r)) {
                 Some(Value::Array { elems, .. }) => Some(elems[pos]),
                 _ => None,
             };
@@ -5292,9 +5334,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 "arrayAccum"
             };
             let assoc_reg = if matches!(op, ArrayUpdate) {
-                base + args[1]
+                args[1]
             } else {
-                base + args[2]
+                args[2]
             };
             let Some(assocs) = pooled_elems_of(ir, world, assoc_reg, "array associations") else {
                 latch_fault(
@@ -5305,7 +5347,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 world.value_regs[dst] = None;
                 return;
             };
-            let Some(mut out) = copy_array_elems(ir, world, base + args[0]) else {
+            let Some(mut out) = copy_array_elems(ir, world, args[0]) else {
                 world.arena.put_buf(assocs);
                 latch_fault(ir, world, &format!("{op_name}: operand is not an array"));
                 world.value_regs[dst] = None;
@@ -5313,9 +5355,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             };
             // The associations are INDEX-typed: resolve them against the
             // STORED bounds of the source array (not against a flat offset).
-            let Some(stored_bounds) =
-                world.value_regs[base + args[0]].and_then(|r| world.arena.get(r))
-            else {
+            let Some(stored_bounds) = Some(args[0]).and_then(|r| world.arena.get(r)) else {
                 world.arena.put_buf(assocs);
                 for r in &out {
                     world.arena.drop_ref(*r);
@@ -5387,8 +5427,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 } else {
                     // Accum: `f old new`, applied through the closure register
                     // (a curried nest handles the two-argument application).
-                    let closure = args[1];
-                    call_closure_args(ir, world, base + closure, &[out[pos], val], dst, drops)
+                    call_closure_args(ir, world, args[1], &[out[pos], val], drops)
                 };
                 match fresh {
                     Some(f) => {
@@ -5424,8 +5463,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 world.value_regs[dst] = None;
                 return;
             }
-            let Some(Value::Array { bounds, .. }) =
-                world.value_regs[base + args[0]].and_then(|r| world.arena.get(r))
+            let Some(Value::Array { bounds, .. }) = Some(args[0]).and_then(|r| world.arena.get(r))
             else {
                 unreachable!("the source was read as an array above");
             };
@@ -5444,7 +5482,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // into an immutable `Int`-indexed `Double` array with bounds
             // `(0, len - 1)`. The samples are read out first (a short buffer
             // borrow) so the per-element arena allocations happen afterwards.
-            let si = buffer_page(ir, world, args[0], base);
+            let si = buffer_page(ir, world, Some(args[0]));
             // The copy length is bounded by the SOURCE handle as well as the
             // block: a handle shorter than `block_len` would make the slice
             // ranges disagree and panic inside the slab. `block_len` alone was
@@ -5501,7 +5539,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // ABSOLUTE (the caller already added `base`), so the destination
             // buffer index is `dst` itself. `buffer_page` must not be used
             // here: it would add `base` a second time.
-            let elems = match world.value_regs[base + args[0]].and_then(|r| world.arena.get(r)) {
+            let elems = match Some(args[0]).and_then(|r| world.arena.get(r)) {
                 Some(Value::Array { elems, .. }) => Some(elems),
                 _ => None,
             };
@@ -5551,7 +5589,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // was a NAME and a TYPE for it (OD-69). Like `BufferFromArray`, the
             // destination buffer index is `dst` itself: buffers are 1:1 with
             // value registers and `dst` arrives already offset by `base`.
-            let v = match arithmetic_operand(ir, world, base + args[0], drops) {
+            let v = match arithmetic_operand(ir, world, Some(args[0]), drops) {
                 ArithmeticOperand::Double(f) => Some(T::from_f64(f)),
                 ArithmeticOperand::Int(i) => Some(T::from_f64(i as f64)),
                 ArithmeticOperand::Integer(ref i) => {
@@ -5585,14 +5623,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let a = integral_operand(
                 ir,
                 world,
-                base + args[0],
+                Some(args[0]),
                 "gcd: operand is not an Integral",
                 drops,
             );
             let b = integral_operand(
                 ir,
                 world,
-                base + args[1],
+                Some(args[1]),
                 "gcd: operand is not an Integral",
                 drops,
             );
@@ -5620,14 +5658,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let n = integral_operand(
                 ir,
                 world,
-                base + args[0],
+                Some(args[0]),
                 "Ratio: operand is not an Integral",
                 drops,
             );
             let d = integral_operand(
                 ir,
                 world,
-                base + args[1],
+                Some(args[1]),
                 "Ratio: operand is not an Integral",
                 drops,
             );
@@ -5691,28 +5729,6 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// Bind `elem` as the fragment's single argument register, run the callable, and
-/// return the copied result ref (or `None` when the slot holds no callable).
-///
-/// Thin wrapper over [`call_closure_args`].
-fn call_closure_single<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    closure_reg: usize,
-    elem: ArenaRef,
-    result_reg: usize,
-    drops: &mut Vec<ArenaRef>,
-) -> Option<ArenaRef> {
-    call_closure_args(
-        ir,
-        world,
-        closure_reg,
-        std::slice::from_ref(&elem),
-        result_reg,
-        drops,
-    )
-}
-
 /// Bind `args` as a callable call's argument registers and run the fragment,
 /// returning the copied result ref (or `None` on any unbound/errored step).
 ///
@@ -5726,61 +5742,50 @@ fn call_closure_single<T: Transcendental, const BUF: usize>(
 fn call_closure_args<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    closure_reg: usize,
+    closure: ArenaRef,
     args: &[ArenaRef],
-    result_reg: usize,
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
-    // A curried closure is a NEST of single-argument fragments (`\a -> \b -> …`
-    // lowers to a one-parameter fragment whose body returns the inner closure),
-    // so more arguments than the fragment declares are applied one batch at a
-    // time: the intermediate result becomes the next callee.
-    let mut callee_reg = closure_reg;
+    // NO REGISTER participates in this walk. A callee is an `ArenaRef` and the
+    // result of one application is another `ArenaRef`, so a curried chain is
+    // carried entirely in arena values. The previous signature took a
+    // `closure_reg` and a `result_reg` and parked each intermediate result in a
+    // register only to read it back on the next iteration — a register whose
+    // value the caller already held.
+    let mut callee = closure;
     let mut start = 0usize;
     loop {
-        let (env_ref, fragment_id) = match world.value_regs.get(callee_reg).copied().flatten() {
-            Some(r) => match world.arena.get(r) {
-                Some(Value::Callable {
-                    fragment,
-                    env,
-                    cell: None,
-                    ..
-                }) => (*env, *fragment),
-                _ => return None,
-            },
-            None => return None,
+        let (env_ref, fragment_id) = match world.arena.get(callee) {
+            Some(Value::Callable {
+                fragment,
+                env,
+                cell: None,
+                ..
+            }) => (*env, *fragment),
+            _ => return None,
         };
         let frag = ir.fragments.get(fragment_id as usize).cloned()?;
-        // ONE argument per dispatch: the argument travels as an `ArenaRef` into
-        // `run_call`, which copies it into the fragment's leading register. It
-        // is NOT staged through a scratch slot first — that staging was the
-        // `ArgsSource::Registers` accessor, and it wrote the same slot `run_call`
-        // writes from the ref, so it had no reader left.
         let Some(&arg) = args.get(start) else {
             return None;
         };
-        if let Some(old) = world.value_regs.get_mut(result_reg).and_then(|r| r.take()) {
-            drops.push(old);
-        }
-        run_call(
-            ir,
-            world,
-            &frag,
-            env_ref,
-            Some(arg),
-            Some(result_reg),
-            drops,
-        );
-        let out = world.value_regs.get_mut(result_reg).and_then(|r| r.take());
+        let out = run_call(ir, world, &frag, env_ref, Some(arg), None, drops);
         start += 1;
         if start >= args.len() {
             return out;
         }
-        // More arguments remain: the result must itself be a closure. Park it in
-        // the (now free) result register and use it as the next callee.
-        world.value_regs[result_reg] = Some(out?);
-        callee_reg = result_reg;
+        callee = out?;
     }
+}
+
+/// Thin wrapper over [`call_closure_args`] for a one-argument closure.
+fn call_closure_single<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    closure: ArenaRef,
+    elem: ArenaRef,
+    drops: &mut Vec<ArenaRef>,
+) -> Option<ArenaRef> {
+    call_closure_args(ir, world, closure, std::slice::from_ref(&elem), drops)
 }
 
 /// A fragment call's ONE value argument, or `None` for a niladic call.

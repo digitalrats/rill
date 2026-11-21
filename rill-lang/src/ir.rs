@@ -1388,6 +1388,26 @@ pub enum ValueInstr {
         /// Value register holding the `Value::Builtin` handle to run.
         callee: usize,
     },
+    /// Create a CURRIED built-in VALUE and store it in `dst`.
+    ///
+    /// This is the instruction that makes a built-in an ordinary function:
+    /// `fold` in value position is not a call, it is a `BuiltinCallable` with an
+    /// EMPTY argument record, and each `ValueApply` on it appends one argument
+    /// to that record. The last one runs the operation.
+    ///
+    /// MEASURED why this shape is the right one: `ValueCallBuiltin` took up to
+    /// THREE argument registers in one instruction (784 sites, 1560 argument
+    /// slots), which made an n-ary application expressible and put every
+    /// operation's argument reading inside a single 1593-line `match` with 33
+    /// arms and 88 repeated "missing argument" latches. A curried value has no
+    /// arity to declare: `fold f z xs` is three one-argument applications, the
+    /// same shape as a user function.
+    ValueCreateBuiltinCallable {
+        /// Destination value register (holds `Value::BuiltinCallable`).
+        dst: usize,
+        /// The primitive this callable will run once it has its arguments.
+        op: ValueBuiltinOp,
+    },
     /// Create a built-in instance and store a handle in `dst`.
     ///
     /// This is where an algorithm comes into existence: the program executes
@@ -1451,6 +1471,7 @@ impl ValueInstr {
             | ValueReadParam { .. }
             | ValueReadCell { .. }
             | ValueCreateBuiltin { .. }
+            | ValueCreateBuiltinCallable { .. }
             | ValuePushScope
             | ValuePopScope
             | ValueSetError
@@ -1625,6 +1646,7 @@ impl ValueInstr {
                 }
             }
             ValueBindCell { dst }
+            | ValueCreateBuiltinCallable { dst, .. }
             | ValueReadCell { dst, .. }
             | ValueConstInt { dst, .. }
             | ValueConstInteger { dst, .. }
