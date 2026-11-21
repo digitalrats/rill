@@ -10820,6 +10820,12 @@ impl<'a> Lowerer<'a> {
     /// times. Both are needed — ten libraries that each call a shared helper
     /// exercise them separately.
     fn intern_fragment(&mut self, frag: FragmentIr) -> u32 {
+        // Every body states its STACK DEPTHS before it is stored, so the model
+        // is a property of the IR itself and not of one consumer. Depths are a
+        // function of the instructions, so interning a body twice still yields
+        // one identical fragment.
+        let mut frag = frag;
+        frag.compute_stack_depths();
         let key = fragment_fingerprint(&frag);
         if let Some(candidates) = self.fragment_intern.get(&key) {
             for &id in candidates {
@@ -13932,13 +13938,23 @@ fn lower_module(
                     // back on a block that survives into the restored list. It
                     // travels beside the fragment, in `finished_in_by_name`.
                     finished_in_by_name.insert(name.clone(), lw.cur_value_block);
-                    Some(crate::ir::FragmentIr {
+                    let mut fragment = crate::ir::FragmentIr {
                         value_blocks: lw.value_blocks.clone(),
                         entry: lw.value_entry,
                         num_value_regs: lw.next_value_reg,
                         result_reg: lw.value_regs_out.first().copied(),
                         num_capture_cells: 0,
-                    })
+                    };
+                    // A declaration's body is a fragment like any other, so it
+                    // states its stack depths too. A track that could not reach
+                    // a block safely reports the violation rather than storing
+                    // a wrong depth: see `compute_stack_depths`.
+                    let depth_problems = fragment.compute_stack_depths();
+                    debug_assert!(
+                        depth_problems.is_empty(),
+                        "stack-depth violation in `{name}`: {depth_problems:?}"
+                    );
+                    Some(fragment)
                 }
                 // The requested entry is not speculative: whatever fails in
                 // ITS body is the reason the caller asked for it and cannot be
@@ -14190,6 +14206,8 @@ fn lower_module(
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueArrayHoleFault],
                 term: ValueTerm::Halt,
+                depth_in: 0,
+                depth_out: 0,
             }],
             entry: 0,
             num_value_regs: 1,

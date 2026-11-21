@@ -8491,6 +8491,7 @@ mod closure_dispatch_tests {
                     },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             3,
             2,
@@ -8518,6 +8519,7 @@ mod closure_dispatch_tests {
                 value_blocks: vec![ValueBlock {
                     instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
                     term: ValueTerm::Halt,
+                    ..Default::default()
                 }],
                 entry: 0,
                 num_value_regs: 1,
@@ -8568,6 +8570,7 @@ mod closure_dispatch_tests {
                         },
                     ],
                     term: ValueTerm::Halt,
+                    ..Default::default()
                 }],
                 4,
                 2,
@@ -8598,6 +8601,7 @@ mod closure_dispatch_tests {
                             },
                         ],
                         term: ValueTerm::Halt,
+                        ..Default::default()
                     }],
                     entry: 0,
                     num_value_regs: 2,
@@ -8609,6 +8613,7 @@ mod closure_dispatch_tests {
                     value_blocks: vec![ValueBlock {
                         instrs: vec![],
                         term: ValueTerm::Halt,
+                        ..Default::default()
                     }],
                     entry: 0,
                     num_value_regs: 1,
@@ -8683,6 +8688,7 @@ mod value_track_tests {
                     ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             2,
@@ -8711,6 +8717,7 @@ mod value_track_tests {
                     ValueInstr::ValuePopScope,
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             3,
@@ -8738,6 +8745,7 @@ mod value_track_tests {
                     args: vec![0, 0],
                 }],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             2,
@@ -8765,6 +8773,7 @@ mod value_track_tests {
                     ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             2,
@@ -8809,6 +8818,7 @@ mod value_track_tests {
                     },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             5,
@@ -9053,6 +9063,7 @@ mod value_track_tests {
                     },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             2,
@@ -9085,6 +9096,7 @@ mod value_track_tests {
                     },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             3,
@@ -9124,6 +9136,7 @@ mod value_track_tests {
                     },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             0,
             3,
@@ -9161,10 +9174,12 @@ mod value_track_tests {
                         then: 1,
                         els: 2,
                     },
+                    ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![ValueInstr::ValueMove { dst: 4, src: 2 }],
                     term: ValueTerm::Fallthrough(3),
+                    ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![ValueInstr::ValueConstDouble {
@@ -9172,10 +9187,12 @@ mod value_track_tests {
                         value: 999.0,
                     }],
                     term: ValueTerm::Fallthrough(3),
+                    ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![],
                     term: ValueTerm::Halt,
+                    ..Default::default()
                 },
                 // Sentinel: must never run.
                 ValueBlock {
@@ -9184,6 +9201,7 @@ mod value_track_tests {
                         value: 777.0,
                     }],
                     term: ValueTerm::Halt,
+                    ..Default::default()
                 },
             ],
             0,
@@ -9238,6 +9256,7 @@ mod value_track_tests {
                         then: 1,
                         els: 2,
                     },
+                    ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![ValueInstr::ValueConstDouble {
@@ -9245,14 +9264,17 @@ mod value_track_tests {
                         value: 999.0,
                     }],
                     term: ValueTerm::Fallthrough(3),
+                    ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![ValueInstr::ValueConstDouble { dst: 3, value: 0.0 }],
                     term: ValueTerm::Fallthrough(3),
+                    ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![],
                     term: ValueTerm::Halt,
+                    ..Default::default()
                 },
                 // Sentinel: must never run.
                 ValueBlock {
@@ -9261,6 +9283,7 @@ mod value_track_tests {
                         value: 777.0,
                     }],
                     term: ValueTerm::Halt,
+                    ..Default::default()
                 },
             ],
             0,
@@ -9430,6 +9453,7 @@ mod lazy_track_tests {
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             entry: 0,
             num_value_regs: 1,
@@ -9572,6 +9596,7 @@ mod lazy_track_tests {
                     },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             3,
             0,
@@ -9610,6 +9635,7 @@ mod lazy_track_tests {
                     },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             4,
             0,
@@ -9638,6 +9664,7 @@ mod lazy_track_tests {
                     ctor: 0,
                 }],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             3,
             0,
@@ -9674,6 +9701,7 @@ mod lazy_track_tests {
                     ValueInstr::ValueForce { dst: 2, src: 1 },
                 ],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             entry: 0,
             num_value_regs: 3,
@@ -9708,6 +9736,7 @@ mod lazy_track_tests {
                     lazy: true,
                 }],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             2,
             1,
@@ -9734,6 +9763,7 @@ mod lazy_track_tests {
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueReadCell { dst: 0, cell: 0 }],
                 term: ValueTerm::Halt,
+                ..Default::default()
             }],
             entry: 0,
             num_value_regs: 1,
