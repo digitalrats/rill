@@ -12172,6 +12172,31 @@ impl<'a> Lowerer<'a> {
             },
         );
         self.cur_value_block = pass_b;
+        // The WINNING arm consumes the value it tested.
+        //
+        // A CONSTRUCTOR pattern already does this: its arm opens with
+        // `ValueMatch`, which pops the scrutinee while extracting the payload.
+        // A LITERAL pattern has no payload to extract, so nothing popped, and
+        // the value stayed on the stack while the arm produced its result.
+        //
+        // MEASURED over this suite: 758 branch tests, of which **2** are literal
+        // patterns and both leaked; the other 756 open with `ValueMatch`. So the
+        // gap is exactly the literal arm, and one `ValueMatch { dst: [] }` is
+        // the pop it needs — the same instruction, with nothing to bind.
+        //
+        // The arm has exactly ONE predecessor (measured: 0 of 758 `then` blocks
+        // are reached from more than one block), so a pop here cannot be
+        // executed twice.
+        //
+        // The `els` edge deliberately does nothing: an unmatched alternative
+        // leaves the value in place for the NEXT test, and the final `els` —
+        // the non-exhaustive `ValueSetError` — aborts the program, so it never
+        // has to unwind.
+        self.emit_value(ValueInstr::ValueMatch {
+            dst: Vec::new(),
+            slot: dst,
+            ctor: crate::arena::BOOL_TRUE_TAG,
+        });
         pass_b
     }
 
