@@ -205,20 +205,22 @@ fn list_empty_has_zero_length() {
 }
 
 #[test]
-fn map_result_element_type_comes_from_closure_return() {
-    // A map over an INT list whose closure RETURNS a Double must be typed
-    // `List Double` (the closure's return type), not `List Int` (the source
-    // element type), so a later `cons 4.0` typechecks.
+fn map_result_element_type_comes_from_the_whole_expression() {
+    // A map whose closure RETURNS a Double is typed `List Double`, so a later
+    // `cons 4.0` typechecks.
     //
-    // The closure must be `Int -> Double` in its own right: rill's integer
-    // literals are monomorphic `Int` (no `fromInteger` elaboration yet —
-    // design §3.6, stage 7), so `\x -> x + 0.5` over an `Int` list is the
-    // `Fractional Int` error GHC reports for the same program with the list
-    // pinned: `map (\x -> x + 0.5) ([1,2,3] :: [Int])` →
-    // "No instance for 'Fractional Int' arising from the literal '0.5'". The
-    // `if` closure below has type `Int -> Double`, which GHC accepts
-    // (`4.0 : map (\x -> if x > 0 then 1.0 else 0.0) ([1,2,3] :: [Int])`
-    // evaluates to `[4.0,1.0,1.0,1.0]`).
+    // The element type is decided by the WHOLE expression, not by the source
+    // literal alone: `[1, 2, 3]` is a literal with no annotation, so its
+    // element type is free and the closure's `Fractional` demand fixes it to
+    // `Double`. MEASURED on GHC 9.10.3 with -XHaskell2010 as the ONLY flag
+    // (`-ddump-types`): `r = cons' 4.0 (map (\x -> x + 0.5) [1, 2, 3])` infers
+    // `r :: [Double]` and COMPILES. rill agrees: the same expression infers
+    // `List Double` and compiles.
+    //
+    // `Fractional Int` appears only when `Int` is imposed from OUTSIDE, by a
+    // signature or an annotation — which the second half pins:
+    // `map (\x -> x + 0.5) ([1,2,3] :: [Int])` → "No instance for 'Fractional
+    // Int' arising from the literal '0.5'" (GHC, same flag).
     assert!(
         compile_eval::<f32, 256>(
             r"main = cons 4.0 (map (\x -> if x > 0 then 1.0 else 0.0) [1, 2, 3]);",
@@ -228,17 +230,29 @@ fn map_result_element_type_comes_from_closure_return() {
         .is_ok(),
         "a type-changing map followed by a Double cons must compile"
     );
-    // And the `Fractional Int` program really is rejected, not silently
-    // retyped: the same expression with a fractional literal beside an `Int`
-    // list element.
+    // An UNANNOTATED literal takes the type its context demands, so this
+    // program is `List Double` in both implementations and compiles.
     assert!(
         compile_eval::<f32, 256>(
             r"main = cons 4.0 (map (\x -> x + 0.5) [1, 2, 3]);",
             "main",
             Mode::Strict,
         )
+        .is_ok(),
+        "an unannotated list literal is fixed by the closure's Fractional \
+         demand: GHC infers `[Double]` and compiles"
+    );
+    // The ANNOTATED form is the one that must be rejected: `Int` is imposed,
+    // and `0.5` has no `Fractional Int` instance.
+    assert!(
+        compile_eval::<f32, 256>(
+            r"main = cons 4.0 (map (\x -> x + 0.5) ([1, 2, 3] :: [Int]));",
+            "main",
+            Mode::Strict,
+        )
         .is_err(),
-        "`x + 0.5` over an `Int` element is `Fractional Int` (GHC: type error)"
+        "`x + 0.5` over an ANNOTATED `[Int]` element is `Fractional Int` \
+         (GHC: No instance for 'Fractional Int')"
     );
     // End-to-end length 4: the source needs spare capacity for the cons (map
     // preserves the source cap).
