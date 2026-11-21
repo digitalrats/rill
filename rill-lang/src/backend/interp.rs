@@ -1061,7 +1061,12 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
                 world.arena.drop_ref(*c);
             }
         }
-        Value::BuiltinCallable { env, .. } => world.arena.drop_ref(*env),
+        Value::BuiltinCallable { env, cell, .. } => {
+            world.arena.drop_ref(*env);
+            if let Some(c) = cell {
+                world.arena.drop_ref(*c);
+            }
+        }
         Value::Map { pairs, .. } => {
             for (k, v) in pairs {
                 world.arena.drop_ref(*k);
@@ -2742,7 +2747,9 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         // lets `run_call`/`exec_effect` handle a thunk callee
                         // through their own path.
                         let kind = match world.arena.get(cr) {
-                            Some(Value::BuiltinCallable { op, env }) => NilKind::Effect(*op, *env),
+                            Some(Value::BuiltinCallable { op, env, .. }) => {
+                                NilKind::Effect(*op, *env)
+                            }
                             Some(Value::Callable { fragment, env, .. }) => {
                                 NilKind::Func(*fragment, *env)
                             }
@@ -3189,8 +3196,9 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 ir,
                 world,
                 Value::BuiltinCallable {
-                    op: crate::arena::PrimOp::Value(*op),
+                    op: *op,
                     env: empty,
+                    cell: None,
                 },
             );
         }
@@ -3306,6 +3314,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         Value::BuiltinCallable {
                             op: crate::arena::PrimOp::Effect(*op),
                             env,
+                            cell: None,
                         },
                     ),
                     None => None,
@@ -5787,7 +5796,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
     // first (a no-op for an eager closure/effect).
     let head = force(ir, world, callee, drops);
     let kind = match world.arena.get(head) {
-        Some(Value::BuiltinCallable { op, env }) => CallableKind::Effect(*op, *env),
+        Some(Value::BuiltinCallable { op, env, .. }) => CallableKind::Effect(*op, *env),
         Some(Value::Callable {
             fragment,
             env,
@@ -5834,6 +5843,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
                     Value::BuiltinCallable {
                         op: crate::arena::PrimOp::Value(op),
                         env: grown,
+                        cell: None,
                     },
                 );
             }

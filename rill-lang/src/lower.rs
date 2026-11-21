@@ -1339,6 +1339,75 @@ impl<'a> Lowerer<'a> {
     /// would ask the runtime for an n-ary call it cannot make — and, with the
     /// fragments now curried, it would also bind fewer arguments than registers
     /// were reserved for.
+    /// Build the fragment for a PARTIALLY APPLIED primitive.
+    ///
+    /// The same shape `apply_partial` gives a partially applied function, and
+    /// for the same reason: GHC represents `part = add2 1` as
+    /// `part = \r [b] + a b` — ONE parameter on the entry, the applied argument
+    /// in the closure context. Measured with `-ddump-stg-final`.
+    ///
+    /// `map f` therefore becomes `\r [xs] apply(map, f, xs)`, NOT a callable
+    /// carrying a growing argument record. That distinction is what removes the
+    /// need for a partial `BuiltinCallable`: a fragment suspends, forces and
+    /// executes through paths that already exist.
+    ///
+    /// `applied` counts the arguments that went into the closure context;
+    /// `remaining_arity` is how many the entry still takes (always >= 1: an
+    /// application that leaves nothing to apply is a full call, not a partial
+    /// one).
+    fn apply_partial_builtin(
+        &mut self,
+        op: crate::arena::PrimOp,
+        applied: usize,
+        remaining_arity: usize,
+        span: Span,
+    ) -> Result<usize, CompileError> {
+        let saved_blocks = std::mem::take(&mut self.value_blocks);
+        let saved_cur = self.cur_value_block;
+        self.cur_value_block = self.new_value_block();
+        let saved_next = self.next_value_reg;
+        let saved_locals = std::mem::take(&mut self.value_locals);
+        let saved_captures = std::mem::take(&mut self.fragment_captures);
+
+        // Entry registers `0..remaining_arity` are the parameters the caller
+        // will still supply; the temporaries follow.
+        let callee = remaining_arity;
+        let arg0 = remaining_arity + 1;
+        let call_dst = remaining_arity + 1 + applied;
+        self.next_value_reg = call_dst + 1;
+
+        self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
+        // The already-applied arguments come from the closure context. Capture 0
+        // is the MESSAGE slot the env record starts with, so the applied
+        // arguments are at 1..
+        for i in 0..applied {
+            self.emit_value(ValueInstr::ValueReadCell {
+                dst: arg0 + i,
+                cell: 1 + i,
+            });
+        }
+        let mut call_args: Vec<usize> = (arg0..arg0 + applied).collect();
+        call_args.extend(0..remaining_arity);
+        self.emit_call(call_dst, callee, call_args);
+
+        let frag = FragmentIr {
+            value_blocks: std::mem::take(&mut self.value_blocks),
+            entry: 0,
+            num_value_regs: call_dst + 1,
+            result_reg: Some(call_dst),
+            num_capture_cells: 1 + applied,
+        };
+        let id = self.intern_fragment(frag) as usize;
+
+        self.value_blocks = saved_blocks;
+        self.cur_value_block = saved_cur;
+        self.next_value_reg = saved_next;
+        self.value_locals = saved_locals;
+        self.fragment_captures = saved_captures;
+        let _ = span;
+        Ok(id)
+    }
+
     fn emit_call(&mut self, dst: usize, callee_reg: usize, args: Vec<usize>) {
         let mut arg_iter = args.into_iter();
         let Some(first) = arg_iter.next() else {
@@ -1887,7 +1956,10 @@ impl<'a> Lowerer<'a> {
         };
         // Two arguments applied ONE AT A TIME: a primitive is a curried value.
         let callee = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
+        self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
+            dst: callee,
+            op: crate::arena::PrimOp::Value(op),
+        });
         let part = self.fresh_value_reg();
         self.emit_call_one(part, callee, Some(a));
         let dst = self.fresh_value_reg();
@@ -1990,7 +2062,10 @@ impl<'a> Lowerer<'a> {
         let (src, _) = self.lower_value_expected(&call_args[0], Some(&operand_ty))?;
         // One argument, one application.
         let callee = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
+        self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
+            dst: callee,
+            op: crate::arena::PrimOp::Value(op),
+        });
         let dst = self.fresh_value_reg();
         self.emit_call_one(dst, callee, Some(src));
         Ok((dst, ValueTy::string_ty(&self.env)))
@@ -3917,7 +3992,10 @@ impl<'a> Lowerer<'a> {
                     // intermediate a register before an operand is lowered let
                     // the two collide.
                     let callee = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
+                    self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
+                        dst: callee,
+                        op: crate::arena::PrimOp::Value(op),
+                    });
                     if arg_regs.is_empty() {
                         // A niladic operation: one application with no
                         // argument, which is what completes it.

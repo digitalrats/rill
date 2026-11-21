@@ -401,6 +401,13 @@ pub enum Value<T: rill_core::math::Transcendental> {
         /// A curried primitive gains one field per application, so this list is
         /// exactly `arity()`-long when the call finally runs.
         env: ArenaRef,
+        /// The memo cell of an application SUSPENDED in `Mode::Complete`.
+        ///
+        /// `Some(cell)` is GHC's `\u []` (an updatable thunk); `None` is the
+        /// evaluated value. OWNED by this callable exactly as
+        /// `Value::Callable` owns its cell, so `visit_refs` and
+        /// `drop_value_children` must both visit it.
+        cell: Option<ArenaRef>,
     },
     /// The `retry` signal inside an STM transaction.
     ///
@@ -587,7 +594,12 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
                     f(*c);
                 }
             }
-            Value::BuiltinCallable { env, .. } => f(*env),
+            Value::BuiltinCallable { env, cell, .. } => {
+                f(*env);
+                if let Some(c) = cell {
+                    f(*c);
+                }
+            }
             Value::Map { pairs } => {
                 for &(k, v) in pairs {
                     f(k);

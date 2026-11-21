@@ -1407,7 +1407,13 @@ pub enum ValueInstr {
         /// Destination value register (holds `Value::BuiltinCallable`).
         dst: usize,
         /// The primitive this callable will run once it has its arguments.
-        op: ValueBuiltinOp,
+        ///
+        /// ONE instruction covers BOTH families, because `PrimOp` already does:
+        /// a value operation and an effect are both curried primitives applied
+        /// one argument at a time. A separate instruction per family is what let
+        /// `ValueEffectOp` keep an `args: Vec<usize>` — an n-ary application the
+        /// language does not have.
+        op: crate::arena::PrimOp,
     },
     /// Create a built-in instance and store a handle in `dst`.
     ///
