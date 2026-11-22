@@ -206,7 +206,7 @@ fn render_accessor_def_is_idempotent() {
     // `sig` — the per-call-site specialization must not fall back to writing
     // an annotation into the AST.
     let at_def = typed
-        .program
+        .ast
         .decls
         .iter()
         .find(|d| d.name() == "at")
@@ -228,7 +228,7 @@ fn render_accessor_def_is_idempotent() {
         mode: program.mode,
         mode_explicit: program.mode_explicit,
         decls: typed
-            .program
+            .ast
             .decls
             .iter()
             .filter(|d| matches!(d.name(), "at" | "main"))
@@ -247,7 +247,7 @@ fn render_accessor_def_is_idempotent() {
     // The accessor def alone is a fixed point: render → parse → render is
     // byte-identical.
     let at_prog = rill_lang::ast::Module {
-        module: typed.program.module.clone(),
+        module: typed.ast.module.clone(),
         exports: None,
         mode: typed.mode,
         mode_explicit: false,

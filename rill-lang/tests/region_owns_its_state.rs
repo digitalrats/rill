@@ -132,9 +132,9 @@ fn ids_advance_monotonically() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
-    let reduced = rill_lang::reduce::reduce(&typed.program);
+    let reduced = rill_lang::reduce::reduce(&typed.ast);
     let mut t2 = typed;
-    t2.program = reduced;
+    t2.ast = reduced;
     let ir = rill_lang::lower::lower_with_cafs(&t2, &t2.cafs).unwrap();
 
     let mut w = WorldState::<f32, 256>::new(WorldConfig {

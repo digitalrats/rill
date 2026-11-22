@@ -32,9 +32,11 @@ pub struct TypedModule {
     /// then the user's. Use [`main_decls`](Self::main_decls) for the source
     /// module's own top-level declarations.
     ///
-    /// The field keeps the name `program` for now: `Module` is the AST node and
-    /// renaming the field would touch every reader for no gain in meaning.
-    pub program: Module,
+    /// Named `ast`, not `program`: the value IS the AST node (`Module`), at
+    /// whatever stage the pipeline has brought it to — desugared by inference,
+    /// then REPLACED by the reducer's output (`crate::compile` reassigns this
+    /// field). "Program" names a module plus a runner, which this is not.
+    pub ast: Module,
     /// The module these declarations belong to — the START of every name chain
     /// lowering resolves.
     pub module: ModuleId,
@@ -4284,12 +4286,12 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
 /// split that the discriminator actually decides). The bodies are now one
 /// function plus the mode resolution, and the internal one is private: the
 /// "module" name is what the result IS.
-pub fn infer_module(program: &Module, mode: Mode) -> Result<TypedModule, CompileError> {
-    let mut program = program.clone();
-    if !program.mode_explicit {
-        program.mode = mode;
+pub fn infer_module(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> {
+    let mut m = m.clone();
+    if !m.mode_explicit {
+        m.mode = mode;
     }
-    infer_module_in(&program, program.mode)
+    infer_module_in(&m, m.mode)
 }
 
 /// Names of definitions that take part in a static call cycle, direct or
@@ -4377,7 +4379,7 @@ fn cyclic_in_call_graph(nodes: &HashSet<String>, edges: &[(String, String)]) -> 
 ///
 /// Only `do` today: it is a first-class AST node that the desugaring pass
 /// eliminates before any core pass runs.
-fn program_has_surface_sugar(program: &Module) -> bool {
+fn program_has_surface_sugar(m: &Module) -> bool {
     fn expr_has_do(e: &Expr) -> bool {
         match e {
             Expr::Do { .. } => true,
@@ -4426,8 +4428,7 @@ fn program_has_surface_sugar(program: &Module) -> bool {
     //
     // The `do` question below is the same rule ("is there anything the core AST
     // cannot express"), so it belongs in the same predicate.
-    program
-        .decls
+    m.decls
         .iter()
         .any(|d| decl_has_do(d) || matches!(d, Decl::Signature { .. }))
 }
@@ -4450,8 +4451,8 @@ fn program_has_surface_sugar(program: &Module) -> bool {
 /// It is a free function because two independent questions read it — the
 /// `main :: IO t` contract (§5.1) and the surface's §5.2 default — and they must
 /// agree on which module they are talking about.
-fn module_name_of(program: &Module) -> String {
-    program.module.clone().unwrap_or_else(|| "Main".to_string())
+fn module_name_of(m: &Module) -> String {
+    m.module.clone().unwrap_or_else(|| "Main".to_string())
 }
 
 /// Whether a module NAME is `Main`, which is where §5.1's entry contract lives.
@@ -4470,13 +4471,13 @@ fn is_main_module_name(name: &str) -> bool {
 /// sees agree. The parameter exists because five decisions below (the prelude
 /// `Ctx`, the two recursion gates, the main `Ctx`, and the field written onto
 /// the result) read a `Mode` and not the AST field; it is the resolved one.
-fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileError> {
+fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> {
     // Inference requires the CORE AST: `do` is a surface form the desugaring
     // pass eliminates. A caller that hands over a raw parse would otherwise have
     // to know that ordering rule, so the invariant is enforced HERE instead:
     // if the program still carries surface sugar, desugar a copy first.
-    if program_has_surface_sugar(program) {
-        let mut lowered = program.clone();
+    if program_has_surface_sugar(m) {
+        let mut lowered = m.clone();
         crate::desugar::desugar_program(&mut lowered)?;
         return infer_module_in(&lowered, mode);
     }
@@ -4488,8 +4489,8 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
     // `data P = P { x: Angles }; type Angles = Double; ...`.
     // The program is cloned so the prelude-combinator typing (below) can rewrite
     // it in place; inference, reduce and lower all consume the desugared form.
-    let mut program = program.clone();
-    let mut env = TypeEnv::with_builtins_mode(program.mode);
+    let mut m = m.clone();
+    let mut env = TypeEnv::with_builtins_mode(m.mode);
     // Typeclass/instance declarations are registered by `register_decls` (the
     // same path the category prelude uses).
     // The USER's declarations are registered AFTER the Prelude is typed: a user
@@ -4502,7 +4503,7 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
     // is the list Strict mode's recursion check inspects: the Prelude is
     // trusted library code, so a recursive prelude decl such as `from` must not
     // make every Strict-mode program fail.
-    let mut user_decls: Vec<crate::ast::Decl> = program.decls.clone();
+    let mut user_decls: Vec<crate::ast::Decl> = m.decls.clone();
     // The Prelude's VALUE definitions (`&&`, `||`, `gcd`, `++`, the array
     // accessors, … — 36 in Strict mode, 37 in Complete) are typed HERE, in their
     // own module context. The Prelude is a DECLARED DEPENDENCY of `Main` (see
@@ -4523,7 +4524,7 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
     //    picks a body to run and two bodies for one name is a contradiction it
     //    asserts against. Which body survives is unobservable: no use of an
     //    ambiguous name can reach either.
-    let user_value_names: HashSet<&str> = program
+    let user_value_names: HashSet<&str> = m
         .decls
         .iter()
         .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
@@ -4606,7 +4607,7 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
     // every program as `Main` made `module Test where …` indistinguishable from
     // the real `Main`, so two such modules could not be told apart — and a
     // qualified name is the entity identity.
-    let module_name = module_name_of(&program);
+    let module_name = module_name_of(&m);
     // THE PROGRAM MODULE IMPORTS THE PRELUDE, implicitly — exactly as GHC gives
     // every module `import Prelude` without writing it (Haskell 2010 §5.6.1).
     // `lazy-prelude` under Complete, `prelude` under Strict; either one imports
@@ -4625,7 +4626,7 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
     //
     // They are imported rather than looked up in a shared table: a program that
     // names `EqConfig` must SEE it, and visibility is what ownership means.
-    let implicit_prelude = match program.mode {
+    let implicit_prelude = match m.mode {
         Mode::Complete => "lazy-prelude",
         Mode::Strict => "prelude",
     };
@@ -4674,7 +4675,7 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
     // point that knows the real one, which makes this the right place to record
     // it: `<module>.<name>` is the entity identity (Haskell 2010 §5.5.2), and an
     // identity that is a constant for every declaration is not an identity.
-    for d in program.decls.iter_mut() {
+    for d in m.decls.iter_mut() {
         d.set_module(main_module);
     }
     for d in user_decls.iter_mut() {
@@ -4805,8 +4806,8 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
     // — `main` — because §5.1 makes that the program's runnable action. Writing
     // it here (rather than leaving it for lowering to guess) is what keeps
     // "which names may a runner select?" a property of the module.
-    let program = {
-        let mut p = program.clone();
+    let m = {
+        let mut p = m.clone();
         if p.exports.is_none() {
             // Haskell 2010 §5.1 spells the ABBREVIATED form — no header at all
             // — as `module Main(main) where`, so it exports `main` alone.
@@ -4815,7 +4816,7 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
             // being the entry does not narrow its surface. Measured: both
             // spellings came out as `["main"]`, so `module Main where helper =
             // …` made `helper` unreachable.
-            let headerless = program.module.is_none();
+            let headerless = m.module.is_none();
             let _ = is_main_module;
             p.exports = Some(if headerless {
                 Some("main".to_string())
@@ -4870,7 +4871,7 @@ fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileE
         .map(|(k, t)| (k.clone(), ctx.subst.resolve_value(t)))
         .collect();
     Ok(TypedModule {
-        program: program.clone(),
+        ast: m.clone(),
         module: ctx.module,
         main_decls: user_decls,
         decl_schemes: all_schemes,

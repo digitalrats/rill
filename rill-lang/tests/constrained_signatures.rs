@@ -95,7 +95,7 @@ fn constrained_signature_survives_typing() {
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode)
         .expect("a constrained signature must typecheck");
     let def = typed
-        .program
+        .ast
         .decls
         .iter()
         .find(|d| d.name() == "f")

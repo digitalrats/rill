@@ -13542,12 +13542,7 @@ pub fn lower_with_cafs_mode(
     // (`module M (x, y) where …`) or, when absent, every declaration the module
     // holds (§5.2). `Main`'s list is `["main"]`, which is where the `IO t`
     // contract lives; a library module has no `main` and needs none.
-    lower_with_cafs_mode_exports(
-        tp,
-        cafs,
-        mode,
-        &tp.program.exports.clone().unwrap_or_default(),
-    )
+    lower_with_cafs_mode_exports(tp, cafs, mode, &tp.ast.exports.clone().unwrap_or_default())
 }
 
 /// Like [`lower_with_cafs_mode`], naming the module's EXPORTS.
@@ -13649,7 +13644,7 @@ fn lower_module(
     mode: Mode,
     exports: &[String],
 ) -> Result<Ir, CompileError> {
-    let program: &Module = &tp.program;
+    let program: &Module = &tp.ast;
     // The two policy decisions this whole lowering is parameterised by. Read
     // once, here, so no later site has to compare against `Mode`.
     let policy = mode.policy();
@@ -14279,7 +14274,7 @@ mod tests {
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.program, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &cafs);
         let tp = crate::types::infer::TypedModule {
             // The REAL program module: every name query lowering makes starts at
             // the module the declarations came from, and module `0` does not
@@ -14287,7 +14282,7 @@ mod tests {
             // without progress.
             module: typed.module,
             literal_instances: HashMap::new(),
-            program: reduced,
+            ast: reduced,
             main_decls: typed.main_decls.clone(),
             decl_schemes: typed.decl_schemes.clone(),
             cafs,
@@ -14642,12 +14637,12 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.program, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &cafs);
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
-            program: reduced,
+            ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
@@ -14670,12 +14665,12 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.program, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &cafs);
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
-            program: reduced,
+            ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
@@ -14703,12 +14698,12 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.program, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &cafs);
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
-            program: reduced,
+            ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
@@ -14743,12 +14738,12 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.program, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &cafs);
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
-            program: reduced,
+            ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
@@ -15205,7 +15200,7 @@ mod gap_od64_double_is_a_constructor {
         let tokens = crate::lexer::tokenize(src).unwrap();
         let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
         let mut typed = crate::types::infer::infer_module(&program, Mode::Complete).unwrap();
-        typed.program = crate::reduce::reduce(&typed.program);
+        typed.ast = crate::reduce::reduce(&typed.ast);
         lower_with_cafs(&typed, &typed.cafs).unwrap()
     }
 

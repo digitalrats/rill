@@ -336,7 +336,7 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
     // checker needs no knowledge of them.
     desugar::desugar_program(&mut program)?;
     let mut typed = types::infer::infer_module(&program, program.mode)?;
-    typed.program = reduce::reduce_with_cafs_mode(&typed.program, &typed.cafs, typed.mode);
+    typed.ast = reduce::reduce_with_cafs_mode(&typed.ast, &typed.cafs, typed.mode);
     // The reducer rewrites the MERGED list, so the module's own declarations
     // must be taken from the reduced program or lowering would see the
     // pre-reduction bodies (a different, partially-applied shape). Measured:
@@ -347,7 +347,7 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
         .iter()
         .filter_map(|d| {
             typed
-                .program
+                .ast
                 .decls
                 .iter()
                 .find(|p| {
@@ -419,7 +419,7 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         let tokens = lexer::tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let mut typed = types::infer::infer_module(&program, program.mode).unwrap();
-        typed.program = reduce::reduce(&typed.program);
+        typed.ast = reduce::reduce(&typed.ast);
         let ir = lower::lower_with(&typed).unwrap();
         // The entry lowers to the `IO t` ACTION it denotes; `result_reg` names
         // that action's register, and the runner DISCARDS the action's payload

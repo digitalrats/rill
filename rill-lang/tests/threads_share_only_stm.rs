@@ -45,7 +45,7 @@ fn compile(src: &str) -> Ir {
     let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
     prog.mode = rill_lang::mode::Mode::Strict;
     let mut typed = rill_lang::types::infer::infer_module(&prog, prog.mode).expect("infer");
-    typed.program = rill_lang::reduce::reduce(&typed.program);
+    typed.ast = rill_lang::reduce::reduce(&typed.ast);
     rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).expect("lower")
 }
 
