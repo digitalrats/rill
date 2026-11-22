@@ -55,26 +55,6 @@ pub struct TypedProgram {
     /// The compile-time type environment (aliases, newtypes, data types),
     /// built once here and shared with lowering.
     pub type_env: TypeEnv,
-    /// Resolved λ-parameter value types of every decl whose parameters live in
-    /// its scheme, keyed by definition name: named lambda-literal definitions
-    /// (`take = \n -> \xs -> …`, a curried λ-nest) and signature-less
-    /// single-parameter decls (`first p = p.x`, a flat `Thunk([Point],[Double])`).
-    /// Lowering types fragment-local parameter registers with these so a
-    /// higher-order parameter is a `Func`, a record parameter its `Data` type,
-    /// and field projection / function dispatch resolve at compile time.
-    pub fn_param_tys: HashMap<String, Vec<ValueTy>>,
-    /// Static RESULT value type of every shared-cell decl (a named λ-parameter
-    /// function or a self-recursive local), from the final substitution.
-    /// Lowering types the decl's shared cell with this so a recursive reference
-    /// inside the body (`tail fibs`) resolves its static type (List) instead of
-    /// the Double fallback.
-    pub shared_cell_result_tys: HashMap<String, ValueTy>,
-    /// Span (`start`, `end`) of every `runST` / `runSTArray` application whose
-    /// body is a real `ST s a` computation → the region's result type (`a` for
-    /// `runST`, the frozen `Array i e` for `runSTArray`). Lowering emits the
-    /// `RunST`/`RunSTArray` effect and returns this type; the lowered `ST`
-    /// record type alone does not carry the payload (it appears only in the
-    /// `unST` field's type).
     /// The evaluation mode this program was compiled under (the file pragma,
     /// or the API-supplied mode when the file carries none).
     pub mode: Mode,
@@ -4802,65 +4782,6 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
         .map(|(n, _)| n.clone())
         .collect();
 
-    // Resolve each named lambda-literal definition's λ-parameter value types
-    // through the final substitution. Lowering types fragment-local parameter
-    // registers with these: a higher-order parameter must be a `Func` (so the
-    // callee dispatches), a record parameter its `Data` type (so field
-    // projection resolves indices), and a scalar parameter whatever the body
-    // constrained it to (an unconstrained parameter stays a structural `Var`,
-    // which lowering treats as an untyped scalar).
-    let mut fn_param_tys: HashMap<String, Vec<ValueTy>> = HashMap::new();
-    // A definition with parameters (`f x = …`, which IS `f = \x -> …` —
-    // Haskell 2010 §4.4.3.1) carries them in its SCHEME. It is a NEST of unary
-    // thunks (`take = \n -> \xs -> …`); flatten to the flat λ-parameter list so
-    // the nested lambdas in lowering consume their own leading slice, then
-    // truncate to the definition's own arity — a body that returns a function
-    // (`f x = \y -> …`) flattens PAST the parameters into the inner λ's.
-    //
-    // Read off `ctx.decls` (already seeded with every earlier module's schemes)
-    // rather than off copied `Decl`s: `lam_count` IS the arity and `body` IS the
-    // body, so the copies added nothing but a scan.
-    for (name, scheme) in ctx.decls.clone() {
-        let arity = scheme.lam_count;
-        if arity == 0 {
-            continue;
-        }
-        if let ValueTy::Thunk(..) = &scheme.ty.vty {
-            let (arg_tys, _) = crate::types::ty::flatten_thunk(&scheme.ty.vty);
-            let mut resolved: Vec<ValueTy> =
-                arg_tys.iter().map(|t| ctx.subst.resolve_value(t)).collect();
-            resolved.truncate(arity);
-            fn_param_tys.insert(name, resolved);
-        }
-    }
-    // Resolve the static RESULT value type of every shared-cell decl (a named
-    // λ-parameter function or a self-recursive local). Lowering types the decl's
-    // shared cell with this, so a recursive reference inside the body (`tail
-    // fibs` — `fibs` still being compiled) resolves its static type (List)
-    // instead of the Double fallback.
-    let mut shared_cell_result_tys: HashMap<String, ValueTy> = HashMap::new();
-    // Every VALUE definition is a shared-cell decl: one with parameters is a
-    // name bound to a function value (`f x = e` IS `f = \x -> e`), and one
-    // without is a CAF whose body is evaluated through its cell. `ctx.decls`
-    // holds exactly the value schemes, so it is the same set the former scan of
-    // copied `Decl`s produced.
-    for (decl_name, s) in ctx.decls.clone() {
-        {
-            {
-                let out = &s.ty.vty;
-                let resolved = ctx.subst.resolve_value(out);
-                // The decl's scheme already carries its FULL function type
-                // (`countup : Func([Double],[Double])`, `nth : <curried nest>`),
-                // so the shared-cell capture type IS that signature. Wrapping it
-                // in another λ layer would double the parameter list, and an
-                // application through the captured value would then return the
-                // leftover function type instead of the result.
-                let capture_ty = resolved;
-                shared_cell_result_tys.insert(decl_name.clone(), capture_ty);
-            }
-        }
-    }
-
     // `literal_types` reads only `subst`/`literal_vars`, so compute it BEFORE
     // `ctx.env` is moved out: the env is the largest field `Ctx` holds, and
     // cloning it here would copy the whole type environment once per compile.
@@ -4941,8 +4862,6 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
         decl_schemes: all_schemes,
         cafs,
         type_env: env,
-        fn_param_tys,
-        shared_cell_result_tys,
         mode,
         dict_selections,
         literal_tys,

@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedProgram;
-use crate::types::ty::{concrete_or_double, DataInfo, Subst, TypeEnv, ValueTy};
+use crate::types::ty::{concrete_or_double, DataInfo, Scheme, Subst, TypeEnv, ValueTy};
 use crate::types::unify::unify_value;
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -818,26 +818,18 @@ struct Lowerer<'a> {
     /// the fragment emits a `ValueReadCell { cell: capture_index }` reading the
     /// call's env frame.
     fragment_captures: Vec<(String, ValueTy)>,
-    /// Resolved λ-parameter value types of every named lambda-literal
-    /// definition (from inference). Lowering types fragment-local parameter
-    /// registers with these: a higher-order parameter is a `Func` (so the
-    /// callee dispatches), a record parameter its `Data` type (so field
-    /// projection resolves indices).
-    fn_param_tys: HashMap<String, Vec<ValueTy>>,
-    /// Flat RESULT value types of every decl's inferred scheme (from inference),
-    /// parallel in spirit to [`Self::fn_param_tys`]. The signature-less
-    /// call-site specialization needs them to mirror the ordinary application
-    /// path's `pin_ret_head_types`: a polymorphic result (`apply k x =
-    /// k.unKleisli x` → `m b`) carries a type-constructor variable that the
-    /// caller's expected type pins so a result-directed/constructor-class
-    /// method inside an argument (`arr f`) threads the concrete monad into its
-    /// instance body.
-    decl_result_tys: HashMap<String, Vec<ValueTy>>,
-    /// Static RESULT value type of every shared-cell decl (named λ-parameter
-    /// function or self-recursive local), from inference. Types the decl's
-    /// shared cell so a recursive reference inside the body (`tail fibs`)
-    /// resolves its static type (List) instead of the Double fallback.
-    shared_cell_result_tys: HashMap<String, ValueTy>,
+    /// Every top-level definition's inferred SCHEME — the one place a
+    /// definition-level type is stored.
+    ///
+    /// Two maps used to sit here beside it: `fn_param_tys` was this map's
+    /// parameter list pre-flattened, and `shared_cell_result_tys` was its type
+    /// verbatim. Both were pure copies of a value this map already holds
+    /// (measured: identical on every definition in five of six programs, the
+    /// sixth differing only in a `TyConVar`/`Var` spelling of one phantom, which
+    /// is an inference artefact of the copy, not a different answer). They are
+    /// now computed where they are asked for — see [`Self::fn_param_tys`] and
+    /// [`Self::shared_cell_ty`].
+    decl_schemes: &'a HashMap<String, Scheme>,
     /// Parameter types for the lambda literal currently being lowered, when it
     /// is a NAMED lambda-literal definition. Consumed by the `Expr::Lambda`
     /// arm; anonymous lambdas leave it unset and default to `Double`.
@@ -1459,6 +1451,51 @@ impl<'a> Lowerer<'a> {
     /// One lookup, so lowering cannot disagree with inference about which body a
     /// name means. The flat map this replaces answered from a list ordered by
     /// module ID.
+    /// The λ-parameter types inference resolved for the definition `name`.
+    ///
+    /// A definition's parameters ARE the leading types of its scheme
+    /// (Haskell 2010 §4.4.3.1: `f x = …` is `f = \x -> …`), so this is a
+    /// DERIVATION, not a record: flatten the scheme's thunk nest and keep the
+    /// first `lam_count`, which is exactly the arity. Inference used to keep the
+    /// same answer in a second map beside the scheme; measured identical on
+    /// every definition in five of six programs, so the copy is gone and the
+    /// answer is computed here.
+    fn fn_param_tys(&self, name: &str) -> Option<Vec<ValueTy>> {
+        let scheme = self.decl_schemes.get(name)?;
+        let ValueTy::Thunk(..) = &scheme.ty.vty else {
+            return None;
+        };
+        let (arg_tys, _) = crate::types::ty::flatten_thunk(&scheme.ty.vty);
+        let mut tys: Vec<ValueTy> = arg_tys.iter().map(|t| (*t).clone()).collect();
+        tys.truncate(scheme.lam_count);
+        Some(tys)
+    }
+
+    /// The RESULT type of the definition `name` — the scheme's return, in the
+    /// shape the signature-less call-site specialization consumes as a
+    /// one-element list.
+    ///
+    /// Same reason as [`Self::fn_param_tys`]: this is a projection of the
+    /// scheme, not a fact of its own. A polymorphic result (`apply k x =
+    /// k.unKleisli x` → `m b`) carries a type-constructor variable that the
+    /// caller's expected type pins, and pinning reads the scheme's return —
+    /// there is nothing here the scheme does not already say.
+    fn decl_result_tys(&self, name: &str) -> Option<Vec<ValueTy>> {
+        let scheme = self.decl_schemes.get(name)?;
+        let (_, ret) = crate::types::ty::flatten_thunk(&scheme.ty.vty);
+        Some(vec![ret.clone()])
+    }
+
+    /// The static type of the value a shared cell for `name` holds — the
+    /// definition's own scheme type.
+    ///
+    /// A name bound to a function value IS that function; a CAF's cell holds
+    /// its result. Either way the answer is the scheme, which is why a second
+    /// map beside it carried the same value verbatim.
+    fn shared_cell_ty(&self, name: &str) -> Option<ValueTy> {
+        self.decl_schemes.get(name).map(|s| s.ty.vty.clone())
+    }
+
     /// The type inference resolved for the expression at `span` — the ONE
     /// question lowering asks about a place.
     fn value_ty_at(&self, span: (usize, usize)) -> Option<ValueTy> {
@@ -6760,7 +6797,7 @@ impl<'a> Lowerer<'a> {
                 "cannot inline `{name}` (bang parameter); it needs the closure form"
             )));
         }
-        let recorded = self.fn_param_tys.get(name).cloned().unwrap_or_default();
+        let recorded = self.fn_param_tys(name).unwrap_or_default();
         // ONE instantiation map for the WHOLE scheme: parameters AND result.
         //
         // Instantiating the parameters alone leaves the result naming an
@@ -6807,11 +6844,7 @@ impl<'a> Lowerer<'a> {
         if let Some(pt) = param_tys.first() {
             let _ = crate::types::unify::unify_value(self.env, pt, &arg_ty, &mut subst, span);
         }
-        let ret_recorded = self
-            .decl_result_tys
-            .get(name)
-            .and_then(|v| v.first())
-            .cloned();
+        let ret_recorded = self.decl_result_tys(name).and_then(|v| v.first().cloned());
         let ret = ret_recorded.map(|t| self.instantiate_one(&t, &mut inst));
         if let (Some(r), Some(exp)) = (ret.as_ref(), expected) {
             let _ = crate::types::unify::unify_value(self.env, r, exp, &mut subst, span);
@@ -7486,7 +7519,7 @@ impl<'a> Lowerer<'a> {
         // INSTANTIATE at this call: the recorded types carry the DECLARATION's
         // variables, and using them directly would import another position's
         // variables into this one (see `instantiate_param_tys`).
-        let recorded_param_tys = self.fn_param_tys.get(name)?.clone();
+        let recorded_param_tys = self.fn_param_tys(name)?;
         // INSTANTIATE at this call: the recorded types carry the DECLARATION's
         // variables, and using them directly would import another position's
         // variables into this one (see `instantiate_param_tys`).
@@ -7589,7 +7622,7 @@ impl<'a> Lowerer<'a> {
         // callee's SCHEME (`a -> a` pins both sides of one bind), which is the
         // same rule the ordinary application path applies. The structural
         // fallback runs only when no scheme of this arity exists.
-        let result_tys = self.decl_result_tys.get(name).cloned().unwrap_or_default();
+        let result_tys = self.decl_result_tys(name).unwrap_or_default();
         let (arg_tys, _) = match self.scheme_pinned_params(name, param_tys.len(), expected, span) {
             Some(params) => (params, result_tys),
             None => pin_ret_head_types(param_tys, &result_tys, expected),
@@ -7746,7 +7779,7 @@ impl<'a> Lowerer<'a> {
         if self.decl_of(name).is_none_or(|d| d.arity() < 2) {
             return false;
         }
-        let Some(param_tys) = self.fn_param_tys.get(name) else {
+        let Some(param_tys) = self.fn_param_tys(name) else {
             return false;
         };
         if param_tys.is_empty() || param_tys.iter().all(|t| self.env.is_double_ty(t)) {
@@ -10245,7 +10278,7 @@ impl<'a> Lowerer<'a> {
                 // A named lambda-literal definition lowers with its resolved
                 // parameter types (threaded through `pending_param_tys`).
                 let saved_pending = self.pending_param_tys.take();
-                self.pending_param_tys = self.fn_param_tys.get(name).cloned();
+                self.pending_param_tys = self.fn_param_tys(name);
                 // A binding's OWN declared type is the expected type of its
                 // body: `x :: Double; x = 9223372036854775808` must lower the
                 // literal as the `Double` its signature declares, not on the
@@ -10320,10 +10353,8 @@ impl<'a> Lowerer<'a> {
                 // Pair { first: p.second, … }`) had no record to project from
                 // when the closure form was compiled instead of inlined.
                 let param_tys: Vec<ValueTy> = self
-                    .fn_param_tys
-                    .get(name)
+                    .fn_param_tys(name)
                     .filter(|tys| tys.len() == decl_params.len())
-                    .cloned()
                     .unwrap_or_else(|| vec![ValueTy::double_ty(&self.env); decl_params.len()]);
                 let declared_result = self.declared_result_leaf(name);
                 // A FRAGMENT binds ONE parameter, and the declaration's own
@@ -10421,8 +10452,9 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Option<Vec<ValueTy>> {
         let exp = expected.filter(|e| is_concrete_ty(e))?;
-        let param_tys = self.fn_param_tys.get(name).filter(|t| t.len() == arity)?;
-        let ret = self.decl_result_tys.get(name)?.first()?;
+        let param_tys = self.fn_param_tys(name).filter(|t| t.len() == arity)?;
+        let ret = self.decl_result_tys(name)?.first()?.clone();
+        let ret = &ret;
         let mut subst = Subst::default();
         unify_value(self.env, ret, exp, &mut subst, span).ok()?;
         Some(param_tys.iter().map(|t| subst.resolve_value(t)).collect())
@@ -10444,7 +10476,7 @@ impl<'a> Lowerer<'a> {
     /// → `Point`, `x + 1.0` → `Double`) is used as written, which is what makes
     /// `f 2` at `Integer -> Integer` an `Integer` constant.
     fn closure_param_tys(&self, name: &str, arity: usize) -> Vec<ValueTy> {
-        match self.fn_param_tys.get(name).filter(|tys| tys.len() == arity) {
+        match self.fn_param_tys(name).filter(|tys| tys.len() == arity) {
             Some(tys) => tys.clone(),
             None => (0..arity)
                 .map(|k| ValueTy::Var(u32::MAX - 1 - k as u32))
@@ -10521,7 +10553,7 @@ impl<'a> Lowerer<'a> {
                 // A shared-cell decl (named function or self-recursive local)
                 // captured by value: its static RESULT type from inference
                 // (`fibs` : List, so `tail fibs` inside fibs' own body resolves).
-                if let Some(ty) = self.shared_cell_result_tys.get(n) {
+                if let Some(ty) = self.shared_cell_ty(n) {
                     return ty.clone();
                 }
                 ValueTy::double_ty(&self.env)
@@ -11236,7 +11268,7 @@ impl<'a> Lowerer<'a> {
         // type (List) instead of the Double fallback. Computed later from the
         // lowered body if inference did not pin it (the seeded value is the
         // forward-declared type; the fragment ret type refines it).
-        let seeded_ty = self.shared_cell_result_tys.get(name).cloned();
+        let seeded_ty = self.shared_cell_ty(name);
         // The head λ-nest of the body is the definition's parameter list
         // (Haskell 2010 §4.4.3.1: `f x y = e` IS `f = \x -> \y -> e`), so one
         // split yields both the parameters to bind and the body to lower. A
@@ -11280,9 +11312,7 @@ impl<'a> Lowerer<'a> {
         // `:: Pair … -> …` types `p` as the record). Falling back to Double
         // keeps unconstrained scalar params working.
         let param_tys: Vec<ValueTy> = if is_anchor {
-            self.fn_param_tys
-                .get(name)
-                .cloned()
+            self.fn_param_tys(name)
                 .unwrap_or_else(|| vec![ValueTy::double_ty(&self.env); decl_params.len()])
         } else {
             Vec::new()
@@ -11298,7 +11328,7 @@ impl<'a> Lowerer<'a> {
         // flattened λ-parameter list (`take` → `[Double, List]`).
         let saved_pending = self.pending_param_tys.take();
         if !is_anchor {
-            self.pending_param_tys = self.fn_param_tys.get(name).cloned();
+            self.pending_param_tys = self.fn_param_tys(name);
         }
         // The fragment's body expected type is the decl's DECLARED result leaf:
         // a closure body is its own fragment, so no call-site expected type can
@@ -13697,16 +13727,7 @@ fn lower_module(
         head_arg_bindings: vec![HashMap::new()],
         fragments: Vec::new(),
         fragment_captures: Vec::new(),
-        fn_param_tys: tp.fn_param_tys.clone(),
-        decl_result_tys: tp
-            .decl_schemes
-            .iter()
-            .map(|(n, s)| {
-                let (_, ret) = crate::types::ty::flatten_thunk(&s.ty.vty);
-                (n.clone(), vec![ret.clone()])
-            })
-            .collect(),
-        shared_cell_result_tys: tp.shared_cell_result_tys.clone(),
+        decl_schemes: &tp.decl_schemes,
         pending_param_tys: None,
         anchor_cells: HashMap::new(),
         anchor_closures: HashMap::new(),
@@ -14271,8 +14292,6 @@ mod tests {
             decl_schemes: typed.decl_schemes.clone(),
             cafs,
             type_env: typed.type_env.clone(),
-            fn_param_tys: typed.fn_param_tys.clone(),
-            shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14312,10 +14331,13 @@ mod tests {
     /// a parsed AST, bypassing inference (which rejects higher-order programs
     /// that `free_vars` must still handle correctly).
     fn lw<'a>(env: &'a TypeEnv, cafs: &'a HashSet<String>) -> Lowerer<'a> {
+        let no_schemes: HashMap<String, Scheme> = HashMap::new();
+        let no_schemes: &'a HashMap<String, Scheme> = Box::leak(Box::new(no_schemes));
         Lowerer {
             module: 0,
             literal_instances: HashMap::new(),
             decls: HashMap::new(),
+            decl_schemes: &no_schemes,
             cafs,
             fragment_intern: HashMap::new(),
             builtins: Vec::new(),
@@ -14347,9 +14369,6 @@ mod tests {
             head_arg_bindings: vec![HashMap::new()],
             fragments: Vec::new(),
             fragment_captures: Vec::new(),
-            fn_param_tys: HashMap::new(),
-            decl_result_tys: HashMap::new(),
-            shared_cell_result_tys: HashMap::new(),
             pending_param_tys: None,
             anchor_cells: HashMap::new(),
             anchor_closures: HashMap::new(),
@@ -14632,8 +14651,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
-            fn_param_tys: typed.fn_param_tys.clone(),
-            shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14662,8 +14679,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
-            fn_param_tys: typed.fn_param_tys.clone(),
-            shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14697,8 +14712,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
-            fn_param_tys: typed.fn_param_tys.clone(),
-            shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14739,8 +14752,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             decl_schemes: typed.decl_schemes.clone(),
             cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
-            fn_param_tys: typed.fn_param_tys.clone(),
-            shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
