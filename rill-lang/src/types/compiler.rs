@@ -1,6 +1,6 @@
 //! The `Compiler` module: the language's own vocabulary, as DATA.
 //!
-//! `Pair`, `Maybe`, `List`, `Either`, the arity-only containers (`Set`, `Map`,
+//! `Tuple2`, `Maybe`, `List`, `Either`, the arity-only containers (`Set`, `Map`,
 //! `Array`, `FixedBuffer`) and the 46 builtin signatures (`runST`, `newSTRef`,
 //! …) are not declared by any source file — they ARE the compiler. This is where
 //! they are stated, and [`Compiler::new`] returns them already assembled, so
@@ -153,7 +153,7 @@ fn integer_bytes_wrapper(
 impl Compiler {
     /// The `data` SHAPES the compiler supplies, by name.
     ///
-    /// `Pair a b` has fields, `Set a` does not; the environment keeps a copy for
+    /// `Tuple2 a b` has fields, `Set a` does not; the environment keeps a copy for
     /// the field walk and the FFI classifier, while resolution reads the KINDS
     /// below. Both come from this one source.
     pub fn shapes(names: &Interner) -> HashMap<String, DataInfo> {
@@ -595,11 +595,11 @@ impl Compiler {
         // operation to the enclosing `runST` region's phantom — that is what
         // makes an escaping `STArray s i e` a compile-time error.
         //
-        //   newArrayFlat    :: Pair i i -> Int -> e -> ST s (STArray s i e)
+        //   newArrayFlat    :: Tuple2 i i -> Int -> e -> ST s (STArray s i e)
         //   readArrayFlat   :: STArray s i e -> Int -> ST s e
         //   writeArrayFlat  :: STArray s i e -> Int -> e -> ST s ()
         //   modifyArrayFlat :: STArray s i e -> Int -> (e -> e) -> ST s ()
-        //   getBounds       :: STArray s i e -> ST s (Pair i i)
+        //   getBounds       :: STArray s i e -> ST s (Tuple2 i i)
         //   getElems        :: STArray s i e -> ST s (List e)
         let starray = |args: Vec<crate::ast::TypeExpr>| {
             crate::ast::TypeExpr::TApp("STArray".to_string(), args)
@@ -678,7 +678,7 @@ impl Compiler {
         ));
         // `newArrayFromListFlat` — the strict `newListArray` allocation:
         //
-        //   newArrayFromListFlat :: Pair i i -> Int -> List e -> ST s (STArray s i e)
+        //   newArrayFromListFlat :: Tuple2 i i -> Int -> List e -> ST s (STArray s i e)
         //
         // The `Int` is the language-computed `rangeSize`; the interpreter
         // compares it with the list length and faults on a mismatch.
@@ -715,7 +715,7 @@ impl Compiler {
             ),
         ));
         // IO / io-streams primitives. `IO` is the state-threading monad
-        // declared in `PRELUDE` (`IO a = { unIO: World -> Pair World a }`);
+        // declared in `PRELUDE` (`IO a = { unIO: World -> Tuple2 World a }`);
         // `()` is `Con("()", [])` (`TName "()"` resolves to it in
         // `type_expr_to_vty`). The element type of a memory stream is generic,
         // so each polymorphic signature is a `TForall`: the ordinary
@@ -866,7 +866,7 @@ impl Compiler {
         // Immutable array storage primitives: the flat, type-agnostic surface
         // (design §Storage primitives, immutable list). Every INDEX computation
         // lives in the interpreter for the two prelude shapes (`Int`,
-        // `Pair Int Int`), resolved against the STORED bounds of the array; the
+        // `Tuple2 Int Int`), resolved against the STORED bounds of the array; the
         // language's `Ix` instances stay for READS (`checkedOffset`, `index`)
         // and for user-defined index types over the read surface. These
         // signatures are deliberately UNCONSTRAINED — no `Ix i =>` context and
@@ -875,17 +875,25 @@ impl Compiler {
         // the ordinary builtin-sig path instantiates one fresh variable per
         // call site (keeping the argument and result types linked).
         //
-        //   arrayFromList  :: Pair i i -> List e -> Array i e
-        //   arrayBounds    :: Array i e -> Pair i i
+        //   arrayFromList  :: Tuple2 i i -> List e -> Array i e
+        //   arrayBounds    :: Array i e -> Tuple2 i i
         //   arrayElems     :: Array i e -> List e
         //   arrayIndexFlat :: Array i e -> Int -> e
-        //   arrayUpdate    :: Array i e -> List (Pair i e) -> Array i e
-        //   arrayAccum     :: Array i e -> (e -> e -> e) -> List (Pair i e)
+        //   arrayUpdate    :: Array i e -> List (Tuple2 i e) -> Array i e
+        //   arrayAccum     :: Array i e -> (e -> e -> e) -> List (Tuple2 i e)
         //                     -> Array i e
         //
-        //   arrayFromAssocs :: Pair i i -> List (Pair i e) -> Array i e
-        //   arraySeed       :: Pair i i -> e -> Array i e
+        //   arrayFromAssocs :: Tuple2 i i -> List (Tuple2 i e) -> Array i e
+        //   arraySeed       :: Tuple2 i i -> e -> Array i e
         //
+        // The tuple is spelled `Tuple2`, the name the registry knows: `Pair` is
+        // not a type in this language (Haskell 2010 §6.3 declares no `Tuple2`),
+        // and `pair` below builds `Tuple2`. These lines used the old spelling
+        // and disagreed with the code they document.
+        //
+        // `arrayBounds` deliberately does NOT mention the element type in its
+        // result: bounds carry no element, so `Array i e -> Tuple2 i i` is the
+        // whole truth.
         // Construction and update associations (`arrayFromAssocs`,
         // `arrayUpdate`, `arrayAccum`) are INDEX-TYPED — the interpreter
         // resolves each one against the bounds shape shared by every arm
@@ -908,7 +916,7 @@ impl Compiler {
             crate::ast::TypeExpr::TApp(crate::types::ty::LIST_TY.to_string(), vec![arg])
         };
         let arr_ie = || array(vec![tv("i"), tv("e")]);
-        // `List (Pair i e)`: the index-typed (cell, value) association list.
+        // `List (Tuple2 i e)`: the index-typed (cell, value) association list.
         let assocs_ie = || list(pair(vec![tv("i"), tv("e")]));
         out.push((
             "arrayFromList".to_string(),
@@ -963,7 +971,7 @@ impl Compiler {
             )),
         ));
         // Index-typed construction ops (the M8 shape): `arrayFromAssocs` takes
-        // an index-typed `List (Pair i e)` association list whose offsets are
+        // an index-typed `List (Tuple2 i e)` association list whose offsets are
         // resolved against the construction bounds by the interpreter;
         // `arraySeed` fills every position with one value. Both are
         // UNCONSTRAINED like their siblings — the language decls carry the
@@ -1026,8 +1034,8 @@ impl Compiler {
         // The two primitives the language-level array surface needs but the
         // flat storage layer cannot express:
         //
-        //   listRange           :: Pair Int Int -> List Int
-        //   arrayFromListChecked :: Pair i i -> Int -> List e -> Array i e
+        //   listRange           :: Tuple2 Int Int -> List Int
+        //   arrayFromListChecked :: Tuple2 i i -> Int -> List e -> Array i e
         //
         // `listRange` is the only list-GENERATING primitive (strict mode bans
         // recursion and there is no `enumFromTo`), so `Ix.range` builds on it.

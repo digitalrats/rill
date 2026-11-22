@@ -160,10 +160,6 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                 .collect(),
             *span,
         ),
-        Expr::ListLit(elems, span) => Expr::ListLit(
-            elems.iter().map(|el| substitute(el, subst)).collect(),
-            *span,
-        ),
         // A kernel node has NO NAME, so no substitution entry can reach it —
         // that is the whole point of binding the operation to a node instead of
         // a spelling. Only its arguments are walked (a `kernel` call can appear
@@ -394,11 +390,6 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
                 }
             }
         }
-        Expr::ListLit(elems, _) => {
-            for e in elems {
-                f(e);
-            }
-        }
         Expr::Do { stmts, result, .. } => {
             for st in stmts {
                 match st {
@@ -440,7 +431,6 @@ pub(crate) fn expr_nodes(e: &Expr) -> usize {
                     .map(|(_, b)| expr_nodes(b))
                     .sum::<usize>()
         }
-        Expr::ListLit(elems, _) => 1 + elems.iter().map(expr_nodes).sum::<usize>(),
         Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => 1 + expr_nodes(inner),
         Expr::FieldProject { record, .. } => 1 + expr_nodes(record),
         Expr::FieldUpdate { record, value, .. } => 1 + expr_nodes(record) + expr_nodes(value),
@@ -589,7 +579,6 @@ fn is_free_in(e: &Expr, name: &str) -> bool {
                 })
         }
         Expr::Record(fields, _) => fields.iter().any(|(_, v)| is_free_in(v, name)),
-        Expr::ListLit(elems, _) => elems.iter().any(|el| is_free_in(el, name)),
         Expr::FieldUpdate { record, value, .. } => {
             is_free_in(record, name) || is_free_in(value, name)
         }
@@ -1261,13 +1250,6 @@ fn reduce_expr(
             }
             reduced
         }
-        Expr::ListLit(elems, span) => Expr::ListLit(
-            elems
-                .iter()
-                .map(|el| reduce_expr(el, ctx, cafs, reducing, mode))
-                .collect(),
-            *span,
-        ),
         Expr::Match {
             scrutinee,
             arms,

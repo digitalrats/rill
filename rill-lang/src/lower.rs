@@ -306,7 +306,6 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueConstOpaque { .. }
             | ValueInstr::ValueReadParam { .. }
             | ValueInstr::ValueConstString { .. }
-            | ValueInstr::ValueListLit { .. }
             | ValueInstr::ValueCompare { .. }
             | ValueInstr::ValueCompare3 { .. }
             | ValueInstr::ValueNegate { .. }
@@ -5831,42 +5830,6 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok((dst, ValueTy::Con(self.env.intern("Char"), Vec::new())))
             }
-            Expr::ListLit(elems, _) => {
-                // `[]` is `Nil` — the only empty-list representation.
-                if elems.is_empty() {
-                    // `[]` is the `Nil` constructor of `data [a] = [] | a : [a]`
-                    // (Haskell 2010 §4.1.3) and it is POLYMORPHIC in `a`. Its
-                    // element type is whatever the position expects; a hard-coded
-                    // `Double` made `q :: [Int]; q = []` untypeable.
-                    let elem = match expected {
-                        Some(ValueTy::Con(n, args))
-                            if n.is(self.env, crate::types::ty::LIST_TY) && args.len() == 1 =>
-                        {
-                            args[0].clone()
-                        }
-                        _ => ValueTy::double_ty(&self.env),
-                    };
-                    let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueConstructNil { dst });
-                    return Ok((
-                        dst,
-                        ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem]),
-                    ));
-                }
-                let mut regs = Vec::with_capacity(elems.len());
-                let mut elem_ty = ValueTy::double_ty(&self.env);
-                for e in elems {
-                    let (r, t) = self.lower_value(e)?;
-                    regs.push(r);
-                    elem_ty = t;
-                }
-                let _ = regs.len();
-                let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueListLit { dst, elems: regs });
-                let ret = ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem_ty]);
-                self.note_container(&ret);
-                Ok((dst, ret))
-            }
             Expr::Let { decls, body, span } => {
                 // A bang binding forces its right-hand side AT the binding
                 // point, so the RHS must be a value distinct from the binding
@@ -6162,7 +6125,45 @@ impl<'a> Lowerer<'a> {
             // Complete-only arm bypassed the shape check because a lazy tail
             // could be any value; with a single representation the ordinary
             // rule covers both.
-            "cons" | "filter" => match args.get(1).and_then(|t| self.env.list_type_args(t)) {
+            // `cons :: a -> [a] -> [a]` — ONE element type for head and tail.
+            //
+            // The tail cannot be the only source. After desugaring `[e1, e2]` is
+            // `cons e1 (cons e2 [])`, and `[]`'s element is a variable that
+            // LOWERING cannot solve: it has no substitution. Reading only the
+            // tail therefore produced a list whose element was still a variable,
+            // and every consumer of it (head, map, the array constructors) fell
+            // through to the `Double` scalar fallback. Measured on
+            // `[(8 :: Integer)]`: `listArray (0,2) [(8 :: Integer), …] ! 1`
+            // reported "body of `!` has type `Double`, but its signature declares
+            // `Integer`".
+            //
+            // So: a DECIDED tail element wins (it is the list's own type
+            // parameter at this position), otherwise the HEAD decides — which is
+            // exactly what the `ListLit` node this replaced did when it read the
+            // element type off the elements themselves.
+            "cons" => {
+                let from_tail = args
+                    .get(1)
+                    .and_then(|t| self.env.list_type_args(t))
+                    .and_then(|inner| inner.first().cloned());
+                let elem = match from_tail {
+                    Some(t) if !matches!(t, ValueTy::Var(_) | ValueTy::TyConVar(_)) => t,
+                    _ => match args.first() {
+                        Some(t) if !matches!(t, ValueTy::Var(_) | ValueTy::TyConVar(_)) => {
+                            t.clone()
+                        }
+                        _ => match from_tail {
+                            Some(t) => t,
+                            None => ValueTy::double_ty(&self.env),
+                        },
+                    },
+                };
+                Ok(ValueTy::Con(
+                    self.env.intern(crate::types::ty::LIST_TY),
+                    vec![elem],
+                ))
+            }
+            "filter" => match args.get(1).and_then(|t| self.env.list_type_args(t)) {
                 Some(inner) => Ok(ValueTy::Con(
                     self.env.intern(crate::types::ty::LIST_TY),
                     inner.clone(),
@@ -10090,13 +10091,37 @@ impl<'a> Lowerer<'a> {
                 let dst = self.fresh_value_reg();
                 if sum_name == crate::types::ty::LIST_TY {
                     self.emit_value(ValueInstr::ValueConstructNil { dst });
-                } else {
-                    self.emit_value(ValueInstr::ValueConstructSum {
+                    // `[] :: [a]` (Haskell 2010 §4.1.3: `data [] a = [] | a :
+                    // [a]`). The VALUE is Nil and carries no element — but the
+                    // TYPE has one slot, and it must be there even while
+                    // unsolved.
+                    //
+                    // Answering `Con("[]", vec![])` — a list with NO type
+                    // argument — broke that: `list_type_args` returned an empty
+                    // `Vec`, so `cons x []` produced a list with no element
+                    // type, and every consumer of it fell through to the `Double`
+                    // fallback. Measured on `[(8 :: Integer)]`: the desugared
+                    // `cons (8 :: Integer) []` typed its element as `Double`,
+                    // and `listArray (0,2) [(8 :: Integer), …] ! 1` reported
+                    // "body of `!` has type `Double`, but its signature declares
+                    // `Integer`".
+                    return Ok((
                         dst,
-                        ctor: ctor_idx as u32,
-                        payload: vec![],
-                    });
+                        ValueTy::Con(
+                            self.env.intern(&sum_name),
+                            vec![{
+                                let v = self.next_tyvar;
+                                self.next_tyvar += 1;
+                                ValueTy::Var(v)
+                            }],
+                        ),
+                    ));
                 }
+                self.emit_value(ValueInstr::ValueConstructSum {
+                    dst,
+                    ctor: ctor_idx as u32,
+                    payload: vec![],
+                });
                 return Ok((dst, ValueTy::Con(self.env.intern(&sum_name), vec![])));
             }
             // A non-nullary constructor in value position is an ordinary CURRIED
@@ -10777,11 +10802,6 @@ impl<'a> Lowerer<'a> {
             Expr::ActorParam { default, .. } => {
                 if let Some(d) = default {
                     self.free_vars_impl(d, bound, out, seen);
-                }
-            }
-            Expr::ListLit(elems, _) => {
-                for el in elems {
-                    self.free_vars_impl(el, bound, out, seen);
                 }
             }
         }
@@ -11685,7 +11705,8 @@ impl<'a> Lowerer<'a> {
     /// inlined value definitions (the visit guard breaks cycles).
     fn static_list_nonempty(&self, e: &Expr, visited: &mut HashSet<String>) -> Option<bool> {
         match e {
-            Expr::ListLit(elems, _) => Some(!elems.is_empty()),
+            // A list is `cons`/`[]` now, so the literal case is gone; the
+            // `cons`/`list` arms below answer the same question structurally.
             Expr::Apply { callee, .. } => {
                 // `map`/`tail`'s operand is picked BY POSITION (`args.get(1)`),
                 // so the whole spine is meant here.
@@ -12737,23 +12758,50 @@ impl<'a> Lowerer<'a> {
         }
         // `List R` where `R` is a declared record: each element contributes
         // that record's fields, in declaration order.
+        //
+        // A list value is `cons`/`[]` — there is no literal node — so the
+        // elements are the left spine of `cons` applications: `cons r1 (cons r2
+        // [])`, exactly what the parser emits for `[r1, r2]`. The spine must
+        // bottom out at `[]`: a COMPUTED list (a variable, a call) has no
+        // build-time elements, and this path exists only to flatten STATIC
+        // records into host arguments.
         if let ValueTy::Con(head, args) = ty {
             if head.is(&self.env, crate::types::ty::LIST_TY) && args.len() == 1 {
                 if let ValueTy::Con(elem_ty, _) = &args[0] {
                     let elem_name = elem_ty.as_str(&self.env);
-                    let Expr::ListLit(elems, _) = expr else {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "field of `{name}` must be a list literal: `{elem_name}` records \
-                                 are flattened at build time"
-                            ),
-                            span: expr.span(),
-                        });
-                    };
-                    for elem in elems {
-                        self.flatten_record_params(&elem_name, elem, name, param_values)?;
+                    let mut cur = expr;
+                    loop {
+                        match cur {
+                            // `cons el tail`
+                            Expr::Apply {
+                                callee, arg: tail, ..
+                            } => match callee.as_ref() {
+                                Expr::Apply {
+                                    callee: head,
+                                    arg: el,
+                                    ..
+                                } if matches!(head.as_ref(),
+                                        Expr::Ref(n, _) if n.as_str() == "cons") =>
+                                {
+                                    self.flatten_record_params(&elem_name, el, name, param_values)?;
+                                    cur = tail;
+                                }
+                                _ => break,
+                            },
+                            // `[]` — the end of the spine.
+                            Expr::Ref(n, _) if n.as_str() == crate::types::ty::LIST_TY => {
+                                return Ok(())
+                            }
+                            _ => break,
+                        }
                     }
-                    return Ok(());
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "field of `{name}` must be a list of literal `{elem_name}` records: \
+                             they are flattened at build time"
+                        ),
+                        span: expr.span(),
+                    });
                 }
             }
         }
@@ -13035,10 +13083,6 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
-        Expr::ListLit(elems, span) => Expr::ListLit(
-            elems.iter().map(|el| rename_bound(el, renames)).collect(),
-            *span,
-        ),
         Expr::IntegerLit(_, _)
         | Expr::FractionalLit(_, _, _)
         | Expr::Void(_)
@@ -13148,11 +13192,6 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
                 collect_decl_ref_names(f, out);
             }
         }
-        Expr::ListLit(elems, _) => {
-            for e in elems {
-                collect_decl_ref_names(e, out);
-            }
-        }
         Expr::ActorParam {
             default: Some(d), ..
         } => collect_decl_ref_names(d, out),
@@ -13222,7 +13261,6 @@ fn body_carries_class_demand(
         Expr::Annot { expr, .. } => kids.push(expr),
         Expr::Lambda { body, .. } => kids.push(body),
         Expr::Record(fields, _) => kids.extend(fields.iter().map(|(_, f)| f)),
-        Expr::ListLit(elems, _) => kids.extend(elems.iter()),
         Expr::FieldProject { record, .. } => kids.push(record),
         Expr::FieldUpdate { record, value, .. } => {
             kids.push(record);

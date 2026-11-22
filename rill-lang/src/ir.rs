@@ -1263,13 +1263,6 @@ pub enum ValueInstr {
         /// The value.
         value: String,
     },
-    /// List literal: alloc the container + element refs.
-    ValueListLit {
-        /// Destination value register.
-        dst: usize,
-        /// Element value registers (refs).
-        elems: Vec<usize>,
-    },
     /// Value-track comparison.
     ValueCompare {
         /// Destination value register.
@@ -1595,11 +1588,6 @@ impl ValueInstr {
                     f(*r);
                 }
             }
-            ValueListLit { elems, .. } => {
-                for r in elems.iter().rev() {
-                    f(*r);
-                }
-            }
             ValueConstructSum { payload, .. } => {
                 for r in payload.iter().rev() {
                     f(*r);
@@ -1767,7 +1755,6 @@ impl ValueInstr {
             | ValueReload { dst, .. }
             | ValueApply { dst, .. }
             | ValueMakeClosure { dst, .. }
-            | ValueListLit { dst, .. }
             | ValueCompare { dst, .. }
             | ValueCompare3 { dst, .. }
             | ValueNot { dst, .. }

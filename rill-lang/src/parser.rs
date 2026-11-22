@@ -3390,10 +3390,21 @@ impl<'a> Parser<'a> {
                 self.parse_record_or_map()
             }
             Tok::LBracket => {
+                // `[...]` is not a language form of its own — it is the list
+                // CONSTRUCTORS applied. Haskell 2010 §4.1.3:
+                //
+                //     data [] a = [] | a : [a]
+                //
+                // so `[e1, e2]` is `e1 : e2 : []`, which this parser already
+                // spells `cons e1 (cons e2 [])` for the infix operator. The
+                // literal is DESUGARED here into exactly that shape, so the
+                // language has one representation of a list value: the
+                // constructors. Nothing downstream needs a list-literal node.
                 let start = t.span.start;
+                let span = self.span_from(start);
                 if self.peek().tok == Tok::RBracket {
                     self.bump();
-                    return Ok(Expr::ListLit(Vec::new(), self.span_from(start)));
+                    return Ok(Expr::Ref(crate::types::ty::LIST_TY.to_string(), span));
                 }
                 let mut elems = Vec::new();
                 loop {
@@ -3417,7 +3428,15 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.eat(&Tok::RBracket)?;
-                Ok(Expr::ListLit(elems, self.span_from(start)))
+                // Build right to left: the tail is `Ref("[]")`, and each element
+                // wraps it in `cons`. The span of a link is its own ARGUMENT's
+                // (`apply_chain` documents why), so each element keeps the
+                // position inference recorded it at.
+                let mut acc = Expr::Ref(crate::types::ty::LIST_TY.to_string(), span);
+                for elem in elems.into_iter().rev() {
+                    acc = Expr::apply_chain("cons", vec![elem, acc], span);
+                }
+                Ok(acc)
             }
             other => Err(CompileError::Parse {
                 msg: format!("unexpected token {other:?}"),
@@ -3600,11 +3619,6 @@ fn curry_expr(e: &mut Expr) {
             }
         }
         Expr::Lambda { body, .. } => curry_expr(body),
-        Expr::ListLit(xs, _) => {
-            for x in xs.iter_mut() {
-                curry_expr(x);
-            }
-        }
         _ => {}
     }
 }
@@ -5049,10 +5063,32 @@ mod tests {
 
     #[test]
     fn parses_list_bool_cmp_logic() {
-        match body("main = [1.0, 2.0]") {
-            Expr::ListLit(elems, _) => assert_eq!(elems.len(), 2),
-            other => panic!("expected ListLit, got {other:?}"),
+        // A list literal is DESUGARED: `[1.0, 2.0]` is `cons 1.0 (cons 2.0 [])`
+        // — the list constructors applied (Haskell 2010 §4.1.3), not a node.
+        let mut chain = body("main = [1.0, 2.0]");
+        for expected_elem in ["1.0", "2.0"] {
+            let Expr::Apply { callee, arg, .. } = chain else {
+                panic!("expected a cons application, got {chain:?}")
+            };
+            let Expr::Apply {
+                callee: head,
+                arg: elem,
+                ..
+            } = callee.as_ref()
+            else {
+                panic!("`cons` is applied to two arguments")
+            };
+            assert!(
+                matches!(head.as_ref(), Expr::Ref(n, _) if n.as_str() == "cons"),
+                "every link of a list literal is `cons`"
+            );
+            let _ = (expected_elem, elem);
+            chain = *arg;
         }
+        assert!(
+            matches!(&chain, Expr::Ref(n, _) if n.as_str() == "[]"),
+            "the chain ends at the empty-list constructor, got {chain:?}"
+        );
         // A string-keyed `{ "a": 1.0 }` is a PARSE ERROR: there is no map
         // literal (Haskell 2010 §6.3 declares no `Map`).
         assert!(

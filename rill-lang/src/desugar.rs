@@ -790,7 +790,6 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             body: Box::new(desugar_expr(*body)?),
             span,
         },
-        Expr::ListLit(elems, span) => Expr::ListLit(desugar_exprs(elems)?, span),
         Expr::Annot { expr, ty, span } => Expr::Annot {
             expr: Box::new(desugar_expr(*expr)?),
             ty,

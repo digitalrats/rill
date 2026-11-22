@@ -347,8 +347,11 @@ pub enum Expr {
         /// Full span, from the expression through the type.
         span: Span,
     },
-    /// List literal `[e1, e2]`.
-    ListLit(Vec<Expr>, Span),
+    /// There is no list-literal node. `[e1, e2]` is the list CONSTRUCTORS
+    /// applied — `e1 : e2 : []` (Haskell 2010 §4.1.3:
+    /// `data [] a = [] | a : [a]`) — so the parser desugars it to
+    /// `cons e1 (cons e2 [])` and `[]` to `Ref("[]")`. One representation of a
+    /// list value, and no node whose typing had to be invented separately.
     /// Map literal is NOT a language form: Haskell 2010 §6.3 declares no `Map`
     /// and no `Set`, so a `{ "k": v }` literal had no type to denote. It used to
     /// exist as `MapLit`, typed `Con("Map", …)` — a name the registry answers
@@ -705,8 +708,7 @@ impl Expr {
             | Expr::FieldUpdate { span, .. }
             | Expr::Match { span, .. }
             | Expr::Lambda { span, .. }
-            | Expr::Annot { span, .. }
-            | Expr::ListLit(_, span) => *span,
+            | Expr::Annot { span, .. } => *span,
         }
     }
 }

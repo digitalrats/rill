@@ -542,6 +542,27 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
                     return render_bin(lhs, rhs, buf, outer_bp, info);
                 }
             }
+            // A `cons` spine renders back as a LIST LITERAL. The parser turns
+            // `[a, b]` into `cons a (cons b [])` (Haskell 2010 §4.1.3: `data []
+            // a = [] | a : [a]`), so this is how that desugaring stays
+            // round-trippable: without it every list in the source would come
+            // back as `cons 1.0 (cons 2.0 ([]))`, which re-parses to the same
+            // AST but is not what anyone wrote.
+            if let (Expr::Ref(name, _), [elem, tail]) = (head, spine.as_slice()) {
+                if name.as_str() == "cons" {
+                    if let Some(elems) = cons_chain_elements(elem, tail) {
+                        write!(buf, "[").ok();
+                        for (i, e) in elems.iter().enumerate() {
+                            if i > 0 {
+                                write!(buf, ", ").ok();
+                            }
+                            render_expr(e, buf, 0)?;
+                        }
+                        write!(buf, "]").ok();
+                        return Ok(());
+                    }
+                }
+            }
             // A NAMED callee renders bare; any other expression is
             // parenthesized so the round-trip re-parses to the same node.
             match head {
@@ -696,17 +717,6 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             render_expr(body, buf, 0)?;
             Ok(())
         }
-        Expr::ListLit(elems, _) => {
-            write!(buf, "[").ok();
-            for (i, e) in elems.iter().enumerate() {
-                if i > 0 {
-                    write!(buf, ", ").ok();
-                }
-                render_expr(e, buf, 0)?;
-            }
-            write!(buf, "]").ok();
-            Ok(())
-        }
     }
 }
 
@@ -728,6 +738,35 @@ fn render_bin(
         write!(buf, ")").ok();
     }
     Ok(())
+}
+
+/// The elements of a `cons` spine, or `None` when it is not one.
+///
+/// The parser desugars `[a, b]` to `cons a (cons b [])`, so a list value has no
+/// literal node to render. This walks that shape back so the source form
+/// survives a round trip. A spine that does not END at `[]` is not a list
+/// literal — `cons x xs` over a computed tail — and answers `None`, which lets
+/// the caller print the ordinary application instead.
+fn cons_chain_elements<'a>(first: &'a Expr, tail: &'a Expr) -> Option<Vec<&'a Expr>> {
+    let mut out = vec![first];
+    let mut cur = tail;
+    loop {
+        match cur {
+            Expr::Ref(n, _) if n.as_str() == crate::types::ty::LIST_TY => return Some(out),
+            Expr::Apply { callee, arg, .. } => match callee.as_ref() {
+                Expr::Apply {
+                    callee: head,
+                    arg: elem,
+                    ..
+                } if matches!(head.as_ref(), Expr::Ref(n, _) if n.as_str() == "cons") => {
+                    out.push(elem);
+                    cur = arg;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
 }
 
 /// The infix spelling and binding powers `(prec, l_bp, r_bp, symbol)` of an

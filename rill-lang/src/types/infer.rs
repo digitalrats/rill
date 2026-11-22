@@ -1865,11 +1865,6 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
                 collect_let_decls(f, out);
             }
         }
-        Expr::ListLit(elems, _) => {
-            for el in elems {
-                collect_let_decls(el, out);
-            }
-        }
         _ => {}
     }
 }
@@ -1979,11 +1974,6 @@ fn collect_static_calls(
         Expr::Record(fields, _) => {
             for (_, fe) in fields {
                 collect_static_calls(fe, src, bound, nodes, out);
-            }
-        }
-        Expr::ListLit(elems, _) => {
-            for el in elems {
-                collect_static_calls(el, src, bound, nodes, out);
             }
         }
         Expr::Void(_) => {}
@@ -4393,7 +4383,6 @@ fn program_has_surface_sugar(m: &Module) -> bool {
                         .any(|a| a.guards.iter().any(|(_, body)| expr_has_do(body)))
             }
             Expr::Lambda { body, .. } => expr_has_do(body),
-            Expr::ListLit(elems, _) => elems.iter().any(expr_has_do),
             Expr::ActorParam { default, .. } => default.as_ref().is_some_and(|d| expr_has_do(d)),
             _ => false,
         }
@@ -8451,53 +8440,6 @@ fn infer_expr_expected(
             let ret_ty = bt.vty.clone();
             Ok(ArrowTy::value_channel(nest_thunk(&arg_tys, ret_ty)))
         }
-        Expr::ListLit(elems, _) => {
-            // Homogeneous list literal: every element is a value constant of the
-            // same type; the literal's capacity is its length (a strict
-            // type-carried bound — consing past it is a runtime overflow error).
-            // A `List t` position fixes the ELEMENT type, and its elements must
-            // be checked against it — the same rule the record arm above
-            // applies to fields. Without it a record element inferred on its
-            // own (`Double`) and the list failed to unify: `{ bands: [ { … } ] }`
-            // reported "cannot unify Double with Con(\"EqBand\")".
-            let want_elem: Option<ValueTy> = match &expected {
-                Some(e) => match ctx.subst.resolve_value(e) {
-                    ValueTy::Con(n, args)
-                        if n.is(&ctx.env, crate::types::ty::LIST_TY) && args.len() == 1 =>
-                    {
-                        Some(args[0].clone())
-                    }
-                    _ => None,
-                },
-                None => None,
-            };
-            let mut elem_ty: Option<ValueTy> = None;
-            for e in elems {
-                let et = match &want_elem {
-                    Some(t) => infer_expr_expected(ctx, e, Some(t.clone()))?.vty,
-                    None => infer_const_value(ctx, e)?,
-                };
-                if let Some(prev) = &elem_ty {
-                    unify_value(&ctx.env, prev, &et, &mut ctx.subst, e.span())?;
-                } else {
-                    elem_ty = Some(et);
-                }
-            }
-            // An EMPTY list has no element to read a type off, so its element is
-            // the expectation's (a `List t` position), or a FRESH variable — a
-            // list literal is the `[]`/`:` constructors applied, and `[]` is
-            // `[a]` for every `a` (Haskell 2010 §4.1.3: `data [a] = [] | a : [a]`).
-            // Hard-coding `Double` here made `q :: [Int]; q = []` a type error
-            // and `[]` in any non-Double position unusable.
-            let elem_ty = match elem_ty {
-                Some(t) => ctx.subst.resolve_value(&t),
-                None => want_elem.unwrap_or_else(|| ctx.fresh_vty()),
-            };
-            Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern(crate::types::ty::LIST_TY),
-                vec![elem_ty],
-            )))
-        }
     }?;
     // The RESOLVED type: a variable the substitution has solved reports its
     // solution, which is what a consumer needs. A genuinely polymorphic position
@@ -10707,7 +10649,7 @@ fn infer_apply_impl_inner(
                 }
                 return Ok(ArrowTy::value_channel(ty));
             }
-            let ret = infer_collection_call(ctx, name, args, span)?;
+            let ret = infer_collection_call(ctx, name, args, span, expected.as_ref())?;
             return Ok(ArrowTy::value_channel(ret));
         }
         _ => {}
@@ -13022,6 +12964,7 @@ fn infer_collection_call(
     name: &str,
     args: &[Expr],
     span: Span,
+    expected: Option<&ValueTy>,
 ) -> Result<ValueTy, CompileError> {
     let arity_err = |expected: &str, got: usize| CompileError::Type {
         msg: format!("`{name}` expects {expected} argument(s), got {got}"),
@@ -13174,13 +13117,62 @@ fn infer_collection_call(
             if args.len() != 2 {
                 return Err(arity_err("2", args.len()));
             }
-            let xt = arg_vty(ctx, 0)?;
-            let lt = arg_vty(ctx, 1)?;
-            let elem = list_elem(&lt);
+            // `cons :: a -> [a] -> [a]`: ONE element type for the head and the
+            // tail's elements. The order matters — the HEAD is inferred FIRST
+            // and its type unifies with the tail's element, so a tail that is
+            // not yet solved (`[]` after desugaring: `[e1, e2]` is
+            // `cons e1 (cons e2 [])`) adopts the head's type. Reading the tail
+            // first inherited `list_elem`'s `Double` fallback for an unsolved
+            // tail, which pinned an annotated head:
+            // `listArray (0,2) [(8 :: Integer), …]` reported
+            // "`__gcd` is an `Integral` method: … argument 1 is Double".
+            //
+            // A `List t` position is the exception: it fixes the element type
+            // for BOTH, which is what `{ bands: [ { … } ] }` needs — the record
+            // literal would otherwise infer as `Double` on its own (measured:
+            // "cannot unify Double with EqBand").
+            let want_elem: Option<ValueTy> = match expected {
+                Some(e) => match ctx.subst.resolve_value(e) {
+                    ValueTy::Con(n, args)
+                        if n.is(&ctx.env, crate::types::ty::LIST_TY) && args.len() == 1 =>
+                    {
+                        Some(args[0].clone())
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            let xt = match &want_elem {
+                Some(t) => infer_const_value_expected(ctx, &args[0], Some(t))?,
+                None => arg_vty(ctx, 0)?,
+            };
+            let lt = match expected {
+                Some(e) => {
+                    let resolved = ctx.subst.resolve_value(e);
+                    if matches!(&resolved, ValueTy::Con(n, args)
+                        if n.is(&ctx.env, crate::types::ty::LIST_TY) && args.len() == 1)
+                    {
+                        infer_const_value_expected(ctx, &args[1], Some(&resolved))?
+                    } else {
+                        arg_vty(ctx, 1)?
+                    }
+                }
+                None => arg_vty(ctx, 1)?,
+            };
+            // The list's element type comes from the TAIL when the tail is a
+            // decided `List t`, and from the HEAD otherwise. `list_elem`
+            // answers `Double` for a tail that is not yet a `List`, which is the
+            // fallback `cons` has always had for a bare variable.
+            let elem = match ctx.subst.resolve_value(&lt) {
+                ValueTy::Con(n, inner) if n.is(&ctx.env, crate::types::ty::LIST_TY) => {
+                    inner.first().cloned().unwrap_or_else(|| xt.clone())
+                }
+                _ => xt.clone(),
+            };
             unify_value(&ctx.env, &xt, &elem, &mut ctx.subst, args[0].span())?;
             Ok(ValueTy::Con(
                 ctx.env.intern(crate::types::ty::LIST_TY),
-                vec![elem],
+                vec![ctx.subst.resolve_value(&elem)],
             ))
         }
         "head" => {

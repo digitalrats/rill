@@ -8408,12 +8408,6 @@ impl TypeEnv {
                 }
                 Ok(())
             }
-            Expr::ListLit(elems, _) => {
-                for el in elems {
-                    self.validate_body_type_names(el, tyvars, from)?;
-                }
-                Ok(())
-            }
             Expr::FieldProject { record, .. } => {
                 self.validate_body_type_names(record, tyvars, from)
             }

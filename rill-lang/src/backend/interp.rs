@@ -3114,14 +3114,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueConstString { dst, value } => {
             world.value_regs[*dst + base] = chars_to_chain(ir, world, value);
         }
-        ValueInstr::ValueListLit { dst, elems } => {
-            world.value_regs[*dst + base] =
-                if let Some(refs) = read_field_refs(ir, world, elems, base) {
-                    alloc_cons_chain(ir, world, refs)
-                } else {
-                    None
-                };
-        }
         ValueInstr::ValueCompareBigInt { dst, op, a, b } => {
             // Numeric order over the decoded values. A non-`Integer` operand is a
             // lowering bug and faults by name, never a silent ordering.
