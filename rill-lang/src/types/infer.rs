@@ -870,8 +870,42 @@ fn given_for_method_call(
     let Some(idx) = selector_idx.filter(|i| *i < args.len()) else {
         return Ok(None);
     };
-    let at = infer_method_value_vty(ctx, &args[idx], "argument")?;
-    let at = ctx.subst.resolve_value(&at);
+    // The operand is typed as a PROBE, exactly as `try_dispatch` does: the only
+    // question asked here is "is this operand witnessed by one of the body's
+    // givens?", and the OPERATIVE typing happens in the ordinary dispatch this
+    // function either short-circuits or falls through to.
+    //
+    // Two things follow, and both were wrong before.
+    //
+    // 1. A probe failure is NOT a verdict. An operand that cannot be typed with
+    //    no expected type can be perfectly typeable once the method's parameter
+    //    supplies the expectation: `second`'s container argument is
+    //    `arr (\x -> x + 1.0)`, a result-directed method call that needs the
+    //    container's `Kleisli m …` (`arr` alone reports "the expected type is not
+    //    concrete"). Letting that error escape through `?` ABORTED the ordinary
+    //    dispatch that would have supplied the expectation — measured on
+    //    `apply (second (arr (\x -> x + 1.0))) ((3.0, 4.0))`, which GHC 9.10.3
+    //    accepts and rill refused with "cannot resolve method `compose` of
+    //    `Arrow`".
+    // 2. The probe's effects must be rolled back. Left behind, the operand is
+    //    typed twice, each typing instantiating its scheme at a FRESH variable,
+    //    and only one of the two is the one under the method's class variable.
+    let subst_mark = ctx.subst.clone();
+    let next_mark = ctx.next.get();
+    let residual_mark = ctx.residual.len();
+    let probe = infer_method_value_vty(ctx, &args[idx], "argument");
+    let at = match probe {
+        Ok(t) => Some(ctx.subst.resolve_value(&t)),
+        Err(_) => None,
+    };
+    ctx.subst = subst_mark;
+    ctx.next.set(next_mark);
+    ctx.residual.truncate(residual_mark);
+    let Some(at) = at else {
+        // No verdict from the probe: the ordinary dispatch decides, and it is
+        // the one that can report a real failure.
+        return Ok(None);
+    };
     let witness = given_witness(&ctx.given, &ctx.env, ctx.module, class_name, &at).cloned();
     if witness.is_none() {
         // No witness for this class. If the operand is ABSTRACT the body is
@@ -11307,11 +11341,25 @@ fn infer_apply_impl_inner(
                         // typing the operand again must not leave a second
                         // residual behind (that is what reported `Ambiguous type
                         // variable: a is constrained by Arrow`).
+                        //
+                        // A probe that FAILS is not a verdict either. The
+                        // operand is re-typed later with the method's parameter
+                        // as its expectation, which is enough for a
+                        // result-directed call (`arr (\x -> …)` in `compose (arr
+                        // f) (first k)`), so an error here only means "this probe
+                        // learned nothing" — it must not abort the dispatch that
+                        // supplies the expectation. Measured: `apply (second (arr
+                        // (\x -> x + 1.0))) ((3.0, 4.0))`, accepted by GHC
+                        // 9.10.3, was refused when this probe's error escaped
+                        // through `?`.
                         let subst_mark = ctx.subst.clone();
                         let next_mark = ctx.next.get();
                         let residual_mark = ctx.residual.len();
-                        let at = infer_method_value_vty(ctx, &args[i], "argument")?;
-                        let at = ctx.subst.resolve_value(&at);
+                        let probe = infer_method_value_vty(ctx, &args[i], "argument");
+                        let at = match probe {
+                            Ok(t) => Some(ctx.subst.resolve_value(&t)),
+                            Err(_) => None,
+                        };
                         ctx.subst = subst_mark;
                         ctx.next.set(next_mark);
                         ctx.residual.truncate(residual_mark);
@@ -11335,37 +11383,48 @@ fn infer_apply_impl_inner(
                         // ((0, 2))` before defaulting), the argument's own type
                         // is the fallback — that is the open case the two checks
                         // below already judge.
-                        let cv_var = ctx.fresh_id();
-                        let mut next = ctx.next.get();
-                        let solved =
-                            ctx.env
-                                .class_var_solved_ty(sig, &class_var, &at, cv_var, || {
+                        // NO VERDICT -> no check. The §4.1.3 restriction is a
+                        // claim about a call the body really makes; a probe that
+                        // cannot type the operand has learned nothing about it,
+                        // and the operative typing below (against the method's
+                        // parameter) is where a genuine failure is reported.
+                        if let Some(at_ty) = at {
+                            let cv_var = ctx.fresh_id();
+                            let mut next = ctx.next.get();
+                            let solved = ctx.env.class_var_solved_ty(
+                                sig,
+                                &class_var,
+                                &at_ty,
+                                cv_var,
+                                || {
                                     next += 1;
                                     ValueTy::Var(next)
-                                });
-                        let evidence = solved.unwrap_or_else(|| at.clone());
-                        // A STRUCTURALLY OPEN probe is not evidence: `rangeSize
-                        // ((0, 2))` has a bounds pair whose COMPONENT type only
-                        // the shared class variable names, so the pair's key is
-                        // `Tuple2` with no arguments and no instance can match it
-                        // yet. That is the ordinary mid-inference state (Haskell
-                        // 2010 §4.3.4) and the residual below is what settles it
-                        // (stages 2-3 default `i` to `Integer`, exactly as GHC
-                        // does). Rejecting here reported "no instance of `Ix` for
-                        // type `Tuple2`" for a pair of Ints.
-                        //
-                        // A BARE variable is different evidence and is still
-                        // checked: `f :: a -> a -> Bool; f x y = x < y` has the
-                        // signature's abstract `a` in the selector slot, and the
-                        // witness check is exactly what reports the missing
-                        // `Ord a` there.
-                        let open_structure = matches!(
-                            &evidence,
-                            ValueTy::Con(_, args)
-                                if args.iter().any(|a| contains_unresolved(a, &ctx.subst))
-                        );
-                        if !open_structure {
-                            require_context_witness(ctx, &class_name, &evidence, span)?;
+                                },
+                            );
+                            let evidence = solved.unwrap_or_else(|| at_ty.clone());
+                            // A STRUCTURALLY OPEN probe is not evidence: `rangeSize
+                            // ((0, 2))` has a bounds pair whose COMPONENT type only
+                            // the shared class variable names, so the pair's key is
+                            // `Tuple2` with no arguments and no instance can match it
+                            // yet. That is the ordinary mid-inference state (Haskell
+                            // 2010 §4.3.4) and the residual below is what settles it
+                            // (stages 2-3 default `i` to `Integer`, exactly as GHC
+                            // does). Rejecting here reported "no instance of `Ix` for
+                            // type `Tuple2`" for a pair of Ints.
+                            //
+                            // A BARE variable is different evidence and is still
+                            // checked: `f :: a -> a -> Bool; f x y = x < y` has the
+                            // signature's abstract `a` in the selector slot, and the
+                            // witness check is exactly what reports the missing
+                            // `Ord a` there.
+                            let open_structure = matches!(
+                                &evidence,
+                                ValueTy::Con(_, args)
+                                    if args.iter().any(|a| contains_unresolved(a, &ctx.subst))
+                            );
+                            if !open_structure {
+                                require_context_witness(ctx, &class_name, &evidence, span)?;
+                            }
                         }
                     }
                 } else if args.is_empty() && expected.is_none() {
