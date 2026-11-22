@@ -791,13 +791,6 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             span,
         },
         Expr::ListLit(elems, span) => Expr::ListLit(desugar_exprs(elems)?, span),
-        Expr::MapLit(entries, span) => Expr::MapLit(
-            entries
-                .into_iter()
-                .map(|(k, v)| Ok((k, desugar_expr(v)?)))
-                .collect::<Result<Vec<_>, CompileError>>()?,
-            span,
-        ),
         Expr::Annot { expr, ty, span } => Expr::Annot {
             expr: Box::new(desugar_expr(*expr)?),
             ty,

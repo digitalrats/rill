@@ -1870,11 +1870,6 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
                 collect_let_decls(el, out);
             }
         }
-        Expr::MapLit(entries, _) => {
-            for (_, v) in entries {
-                collect_let_decls(v, out);
-            }
-        }
         _ => {}
     }
 }
@@ -1989,11 +1984,6 @@ fn collect_static_calls(
         Expr::ListLit(elems, _) => {
             for el in elems {
                 collect_static_calls(el, src, bound, nodes, out);
-            }
-        }
-        Expr::MapLit(entries, _) => {
-            for (_, ve) in entries {
-                collect_static_calls(ve, src, bound, nodes, out);
             }
         }
         Expr::Void(_) => {}
@@ -4387,9 +4377,7 @@ fn program_has_surface_sugar(m: &Module) -> bool {
             Expr::Neg(inner, _) => expr_has_do(inner),
             Expr::Annot { expr, .. } => expr_has_do(expr),
             Expr::Let { decls, body, .. } => decls.iter().any(decl_has_do) || expr_has_do(body),
-            Expr::Record(fields, _) | Expr::MapLit(fields, _) => {
-                fields.iter().any(|(_, v)| expr_has_do(v))
-            }
+            Expr::Record(fields, _) => fields.iter().any(|(_, v)| expr_has_do(v)),
             // A TUPLE's components are ordinary expressions, so a `do` inside
             // one is surface sugar exactly like a `do` inside a record field.
             // Missing this arm made `(do { … }, do { … })` reach inference
@@ -8508,28 +8496,6 @@ fn infer_expr_expected(
             Ok(ArrowTy::value_channel(ValueTy::Con(
                 ctx.env.intern(crate::types::ty::LIST_TY),
                 vec![elem_ty],
-            )))
-        }
-        Expr::MapLit(entries, _) => {
-            // Map literal with string keys: every entry's value must share ONE
-            // type (mirroring the homogeneous List literal); that type is the
-            // map's value type. A mixed-type literal is a compile error, and a
-            // non-Double value type (a List, a record) is carried accurately.
-            let mut val_ty: Option<ValueTy> = None;
-            for (_, ve) in entries {
-                let vt = infer_const_value(ctx, ve)?;
-                if let Some(prev) = &val_ty {
-                    unify_value(&ctx.env, prev, &vt, &mut ctx.subst, ve.span())?;
-                } else {
-                    val_ty = Some(vt);
-                }
-            }
-            let val_ty = val_ty
-                .map(|t| ctx.subst.resolve_value(&t))
-                .unwrap_or(ValueTy::double_ty(&ctx.env));
-            Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern("Map"),
-                vec![ValueTy::string_ty(&ctx.env), val_ty],
             )))
         }
     }?;

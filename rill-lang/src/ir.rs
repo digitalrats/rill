@@ -1270,15 +1270,6 @@ pub enum ValueInstr {
         /// Element value registers (refs).
         elems: Vec<usize>,
     },
-    /// Map literal with string keys.
-    ValueMapLit {
-        /// Destination value register.
-        dst: usize,
-        /// Key value registers (refs).
-        keys: Vec<usize>,
-        /// Value value registers (refs).
-        vals: Vec<usize>,
-    },
     /// Value-track comparison.
     ValueCompare {
         /// Destination value register.
@@ -1609,11 +1600,6 @@ impl ValueInstr {
                     f(*r);
                 }
             }
-            ValueMapLit { keys, vals, .. } => {
-                for r in vals.iter().rev().chain(keys.iter().rev()) {
-                    f(*r);
-                }
-            }
             ValueConstructSum { payload, .. } => {
                 for r in payload.iter().rev() {
                     f(*r);
@@ -1782,7 +1768,6 @@ impl ValueInstr {
             | ValueApply { dst, .. }
             | ValueMakeClosure { dst, .. }
             | ValueListLit { dst, .. }
-            | ValueMapLit { dst, .. }
             | ValueCompare { dst, .. }
             | ValueCompare3 { dst, .. }
             | ValueNot { dst, .. }

@@ -307,7 +307,6 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
             | ValueInstr::ValueReadParam { .. }
             | ValueInstr::ValueConstString { .. }
             | ValueInstr::ValueListLit { .. }
-            | ValueInstr::ValueMapLit { .. }
             | ValueInstr::ValueCompare { .. }
             | ValueInstr::ValueCompare3 { .. }
             | ValueInstr::ValueNegate { .. }
@@ -5868,30 +5867,6 @@ impl<'a> Lowerer<'a> {
                 self.note_container(&ret);
                 Ok((dst, ret))
             }
-            Expr::MapLit(entries, _) => {
-                let mut keys = Vec::with_capacity(entries.len());
-                let mut vals = Vec::with_capacity(entries.len());
-                // Inference already unified every entry's value type, so the
-                // entries share one static value type; it is carried on the
-                // result Map (a List/record value is NOT pinned to Double).
-                let mut val_ty = ValueTy::double_ty(&self.env);
-                for (k, v) in entries {
-                    let (kr, _) = self.lower_value(&Expr::Str(k.clone(), Span::new(0, 0)))?;
-                    let (vr, vt) = self.lower_value(v)?;
-                    keys.push(kr);
-                    vals.push(vr);
-                    val_ty = vt;
-                }
-                let _ = keys.len();
-                let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueMapLit { dst, keys, vals });
-                let ret = ValueTy::Con(
-                    self.env.intern("Map"),
-                    vec![ValueTy::string_ty(&self.env), val_ty],
-                );
-                self.note_container(&ret);
-                Ok((dst, ret))
-            }
             Expr::Let { decls, body, span } => {
                 // A bang binding forces its right-hand side AT the binding
                 // point, so the RHS must be a value distinct from the binding
@@ -10809,11 +10784,6 @@ impl<'a> Lowerer<'a> {
                     self.free_vars_impl(el, bound, out, seen);
                 }
             }
-            Expr::MapLit(entries, _) => {
-                for (_, ve) in entries {
-                    self.free_vars_impl(ve, bound, out, seen);
-                }
-            }
         }
     }
 
@@ -13069,13 +13039,6 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             elems.iter().map(|el| rename_bound(el, renames)).collect(),
             *span,
         ),
-        Expr::MapLit(entries, span) => Expr::MapLit(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), rename_bound(v, renames)))
-                .collect(),
-            *span,
-        ),
         Expr::IntegerLit(_, _)
         | Expr::FractionalLit(_, _, _)
         | Expr::Void(_)
@@ -13190,11 +13153,6 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
                 collect_decl_ref_names(e, out);
             }
         }
-        Expr::MapLit(entries, _) => {
-            for (_, v) in entries {
-                collect_decl_ref_names(v, out);
-            }
-        }
         Expr::ActorParam {
             default: Some(d), ..
         } => collect_decl_ref_names(d, out),
@@ -13264,7 +13222,6 @@ fn body_carries_class_demand(
         Expr::Annot { expr, .. } => kids.push(expr),
         Expr::Lambda { body, .. } => kids.push(body),
         Expr::Record(fields, _) => kids.extend(fields.iter().map(|(_, f)| f)),
-        Expr::MapLit(entries, _) => kids.extend(entries.iter().map(|(_, v)| v)),
         Expr::ListLit(elems, _) => kids.extend(elems.iter()),
         Expr::FieldProject { record, .. } => kids.push(record),
         Expr::FieldUpdate { record, value, .. } => {

@@ -3066,32 +3066,20 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Expr::Record(Vec::new(), self.span_from(start)));
         }
-        // A string literal key makes this a Map literal.
-        let is_map = matches!(self.peek().tok, Tok::Str(_));
+        // A FIELD LITERAL: `{ name: value, … }`. There is no map literal —
+        // Haskell 2010 §6.3 declares no `Map`, so a string-keyed `{ "k": v }`
+        // had no type to denote (see `Expr::Record`'s note).
         let mut fields = Vec::new();
-        let mut entries = Vec::new();
         loop {
-            if is_map {
-                let k = match self.bump().tok {
-                    Tok::Str(s) => s,
-                    other => {
-                        return Err(self.error(&format!("expected string map key, found {other:?}")))
-                    }
-                };
-                self.eat(&Tok::Colon)?;
-                let v = self.parse_expr(0, true)?;
-                entries.push((k, v));
-            } else {
-                let (key, _) = self.expect_ident()?;
-                self.eat(&Tok::Colon)?;
-                // A field's value carries the field's type, so a nested record
-                // literal needs no constructor of its own (`ch: { vol: 0.8 }`).
-                let was = self.brace_value_ok;
-                self.brace_value_ok = true;
-                let val = self.parse_expr(0, true);
-                self.brace_value_ok = was;
-                fields.push((key, val?));
-            }
+            let (key, _) = self.expect_ident()?;
+            self.eat(&Tok::Colon)?;
+            // A field's value carries the field's type, so a nested record
+            // literal needs no constructor of its own (`ch: { vol: 0.8 }`).
+            let was = self.brace_value_ok;
+            self.brace_value_ok = true;
+            let val = self.parse_expr(0, true);
+            self.brace_value_ok = was;
+            fields.push((key, val?));
             if self.peek().tok == Tok::Comma {
                 self.bump();
                 if self.peek().tok == Tok::RBrace {
@@ -3104,11 +3092,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.eat(&Tok::RBrace)?;
-        if is_map {
-            Ok(Expr::MapLit(entries, self.span_from(start)))
-        } else {
-            Ok(Expr::Record(fields, self.span_from(start)))
-        }
+        Ok(Expr::Record(fields, self.span_from(start)))
     }
 
     /// Parse a single atom. `arg_list` is true when the atom is a juxtaposed
@@ -3619,11 +3603,6 @@ fn curry_expr(e: &mut Expr) {
         Expr::ListLit(xs, _) => {
             for x in xs.iter_mut() {
                 curry_expr(x);
-            }
-        }
-        Expr::MapLit(fields, _) => {
-            for (_, v) in fields.iter_mut() {
-                curry_expr(v);
             }
         }
         _ => {}
@@ -5069,15 +5048,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_list_map_bool_cmp_logic() {
+    fn parses_list_bool_cmp_logic() {
         match body("main = [1.0, 2.0]") {
             Expr::ListLit(elems, _) => assert_eq!(elems.len(), 2),
             other => panic!("expected ListLit, got {other:?}"),
         }
-        match body("main = { \"a\": 1.0 }") {
-            Expr::MapLit(entries, _) => assert_eq!(entries.len(), 1),
-            other => panic!("expected MapLit, got {other:?}"),
-        }
+        // A string-keyed `{ "a": 1.0 }` is a PARSE ERROR: there is no map
+        // literal (Haskell 2010 §6.3 declares no `Map`).
+        assert!(
+            crate::lexer::tokenize("main = { \"a\": 1.0 }")
+                .and_then(|t| parse(&t, b"main = { \"a\": 1.0 }"))
+                .is_err(),
+            "a string key is not a record field"
+        );
         // `true` / `false` are aliases of the Prelude constructors, so they
         // parse as ordinary references to `True` / `False`.
         match body("main = true") {

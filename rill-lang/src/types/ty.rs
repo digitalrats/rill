@@ -8296,12 +8296,6 @@ impl TypeEnv {
                 }
                 Ok(())
             }
-            Expr::MapLit(entries, _) => {
-                for (_, ve) in entries {
-                    self.validate_body_type_names(ve, tyvars, from)?;
-                }
-                Ok(())
-            }
             Expr::FieldProject { record, .. } => {
                 self.validate_body_type_names(record, tyvars, from)
             }

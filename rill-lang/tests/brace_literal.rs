@@ -38,10 +38,15 @@ fn a_constructed_brace_literal_still_works() {
 }
 
 #[test]
-fn a_map_literal_still_works() {
-    // rill's own `{ "k": v }` spelling — the control that says the map arm is
-    // not the record arm.
-    assert!(err("m = { \"a\": 1.0 };\nmain = 1.0;").is_empty());
+fn a_string_key_is_not_a_record_field() {
+    // There is no map literal. Haskell 2010 §6.3 declares no `Map`, so a
+    // `{ "k": v }` literal had no type to denote — it used to be typed
+    // `Con("Map", …)`, a name the registry answers `None` for, which made it
+    // the one place a type came from a string literal instead of a declaration.
+    //
+    // GHC 9.10.3 answers the same way at the parser: a record field is a NAME
+    // (`field :: label`), never a string.
+    assert!(!err("m = { \"a\": 1.0 };\nmain = 1.0;").is_empty());
 }
 
 #[test]

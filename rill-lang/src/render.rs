@@ -707,18 +707,6 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             write!(buf, "]").ok();
             Ok(())
         }
-        Expr::MapLit(entries, _) => {
-            write!(buf, "{{ ").ok();
-            for (i, (k, v)) in entries.iter().enumerate() {
-                if i > 0 {
-                    write!(buf, ", ").ok();
-                }
-                write!(buf, "\"{k}\": ").ok();
-                render_expr(v, buf, 0)?;
-            }
-            write!(buf, " }}").ok();
-            Ok(())
-        }
     }
 }
 

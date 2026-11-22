@@ -349,8 +349,12 @@ pub enum Expr {
     },
     /// List literal `[e1, e2]`.
     ListLit(Vec<Expr>, Span),
-    /// Map literal `{ "k": v, ... }` (string keys).
-    MapLit(Vec<(String, Expr)>, Span),
+    /// Map literal is NOT a language form: Haskell 2010 §6.3 declares no `Map`
+    /// and no `Set`, so a `{ "k": v }` literal had no type to denote. It used to
+    /// exist as `MapLit`, typed `Con("Map", …)` — a name the registry answers
+    /// `None` for — which made it the one place a type came from a string
+    /// literal instead of a declaration. A module-level `{ k: v }` is a record
+    /// literal whose constructor comes from the expected type.
     /// An application of one of the PRELUDE's internal kernels, bound at
     /// PARSE time rather than resolved by name in a later pass.
     ///
@@ -702,8 +706,7 @@ impl Expr {
             | Expr::Match { span, .. }
             | Expr::Lambda { span, .. }
             | Expr::Annot { span, .. }
-            | Expr::ListLit(_, span)
-            | Expr::MapLit(_, span) => *span,
+            | Expr::ListLit(_, span) => *span,
         }
     }
 }

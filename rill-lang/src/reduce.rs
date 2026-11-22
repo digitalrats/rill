@@ -164,13 +164,6 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             elems.iter().map(|el| substitute(el, subst)).collect(),
             *span,
         ),
-        Expr::MapLit(entries, span) => Expr::MapLit(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), substitute(v, subst)))
-                .collect(),
-            *span,
-        ),
         // A kernel node has NO NAME, so no substitution entry can reach it —
         // that is the whole point of binding the operation to a node instead of
         // a spelling. Only its arguments are walked (a `kernel` call can appear
@@ -373,7 +366,7 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
             }
             f(body);
         }
-        Expr::Record(fields, _) | Expr::MapLit(fields, _) => {
+        Expr::Record(fields, _) => {
             for (_, v) in fields {
                 f(v);
             }
@@ -437,7 +430,6 @@ pub(crate) fn expr_nodes(e: &Expr) -> usize {
                     .sum::<usize>()
         }
         Expr::Record(fields, _) => 1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>(),
-        Expr::MapLit(fields, _) => 1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>(),
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -1273,13 +1265,6 @@ fn reduce_expr(
             elems
                 .iter()
                 .map(|el| reduce_expr(el, ctx, cafs, reducing, mode))
-                .collect(),
-            *span,
-        ),
-        Expr::MapLit(entries, span) => Expr::MapLit(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), reduce_expr(v, ctx, cafs, reducing, mode)))
                 .collect(),
             *span,
         ),

@@ -42,11 +42,6 @@ fn walk(e: &Expr, bad: &mut Vec<String>) {
                 walk(x, bad);
             }
         }
-        Expr::MapLit(es, _) => {
-            for (_, x) in es {
-                walk(x, bad);
-            }
-        }
         Expr::Record(fs, _) => {
             for (_, x) in fs {
                 walk(x, bad);

@@ -3122,21 +3122,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     None
                 };
         }
-        ValueInstr::ValueMapLit { dst, keys, vals } => {
-            world.value_regs[*dst + base] = if let (Some(ks), Some(vs)) = (
-                read_field_refs(ir, world, keys, base),
-                read_field_refs(ir, world, vals, base),
-            ) {
-                // Map entries are kept SORTED by the derived key order (the
-                // insert/lookup/member binary search relies on it), so a map
-                // literal written out of order is normalised here.
-                let mut pairs: Vec<(ArenaRef, ArenaRef)> = ks.into_iter().zip(vs).collect();
-                pairs.sort_by(|a, b| value_cmp(&world.arena, a.0, b.0).cmp(&0));
-                alloc_owned(ir, world, Value::Map { pairs })
-            } else {
-                None
-            };
-        }
         ValueInstr::ValueCompareBigInt { dst, op, a, b } => {
             // Numeric order over the decoded values. A non-`Integer` operand is a
             // lowering bug and faults by name, never a silent ordering.
