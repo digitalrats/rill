@@ -66,11 +66,15 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, bool, bool)> {
             true,
         ),
         (
+            // ACCEPTED: `%` pins the whole operand pair to `Ratio Integer`
+            // through its `Integral a` context, so `fromInteger 2` has its
+            // answer without an annotation. GHC 9.10.3 compiles it (measured);
+            // the row used to record an abort.
             "operand of %",
             "",
             "show (numerator ((1::Integer) % fromInteger 2))",
-            false,
-            false,
+            true,
+            true,
         ),
         (
             // `show` is polymorphic, so the mixed `fromIntegral 3 + 2.0` program

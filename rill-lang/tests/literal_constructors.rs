@@ -230,16 +230,15 @@ fn the_transformer_works_by_hand_except_at_an_unknown_expectation() {
         "11",
         "the transformer defers at an unknown expectation (OD-61 closed)"
     );
-    // ... and it ABORTS at an unknown expectation, where GHC answers 1. Step 2
-    // replaces the method-site abort with a residual (spec §1.6); this assertion
-    // then flips to a successful run.
-    let err = check(
-        "main = do { write (Just (show (numerator ((1 :: Integer) % fromInteger (2 :: Integer))))) stdout; return () };",
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("expected type is not concrete"),
-        "the pinned defect must be the method-site abort, got: {err}"
+    // ... and at an unknown expectation it now RUNS, answering 1 as GHC does.
+    // The assertion that stood here expected the method-site abort ("expected
+    // type is not concrete") and said in its own comment that it would flip
+    // once the abort was replaced by a residual — which is what the
+    // `resolved_exp` dispatch below did.
+    assert_eq!(
+        run("main = do { write (Just (show (numerator ((1 :: Integer) % fromInteger (2 :: Integer))))) stdout; return () };"),
+        "1",
+        "an unknown expectation defers through the residual, as GHC does"
     );
 }
 

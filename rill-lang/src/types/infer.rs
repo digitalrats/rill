@@ -11160,6 +11160,18 @@ fn infer_apply_impl_inner(
                 // variable live as the sibling's variable and let the residual
                 // carry the demand to stages 2–3.
                 let resolved_exp2 = ctx.subst.resolve_value(&exp);
+                // OPEN means "still has an unsolved type variable ANYWHERE",
+                // not "is a bare variable". `Ratio Var(1)` is a `Con` and must
+                // not be treated as decided: no instance `Num (Ratio Var(1))`
+                // can be selected, and choosing one here is what froze a guess
+                // into the call site.
+                //
+                // The Report's rule for the unresolved case is the one already
+                // implemented below: keep the class variable live, record the
+                // residual, and let stage 3 DEFAULT it (§4.3.4) — the same
+                // answer GHC measures for `fromInteger 2 + 0.5`, whose instance
+                // is picked at the group's close rather than by a concrete type
+                // coming down.
                 let exp_is_open = matches!(
                     resolved_exp2,
                     ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
@@ -11223,7 +11235,14 @@ fn infer_apply_impl_inner(
                     &class_name,
                     &class_var,
                     sig,
-                    &exp,
+                    // The DISPATCH type must be the RESOLVED one. `exp` is the
+                    // expectation as it arrived, which is often a variable the
+                    // substitution has since solved: passed raw, a
+                    // `fromInteger` whose expectation is `Var(7) := Integer`
+                    // reaches the selector as a bare variable, matches no
+                    // instance, and reports "the expected type is not
+                    // concrete" for a program GHC accepts.
+                    &resolved_exp2,
                     cv_var,
                     || ValueTy::Var(ctx.bump()),
                 ) else {
