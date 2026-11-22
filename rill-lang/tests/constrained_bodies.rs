@@ -273,7 +273,7 @@ fn dict_has_no_data_interpretation() {
 use common::*;
 
 /// Infer `src`, expecting success.
-fn typed(src: &str) -> rill_lang::types::infer::TypedProgram {
+fn typed(src: &str) -> rill_lang::types::infer::TypedModule {
     // A LIBRARY module: `main = <scalar>` below is a probe binding, not the
     // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
     let src = if src.starts_with("module ") {
@@ -301,7 +301,7 @@ fn type_err(src: &str) -> String {
 /// Selections are keyed by `(span, class)`, because one operator span can carry
 /// more than one selection (`0 == (x + 0)`); the class is what this helper picks
 /// by.
-fn selection_for(t: &rill_lang::types::infer::TypedProgram, class: &str) -> Option<ValueTy> {
+fn selection_for(t: &rill_lang::types::infer::TypedModule, class: &str) -> Option<ValueTy> {
     t.dict_selections
         .iter()
         .find(|((_, c), _)| c == class)

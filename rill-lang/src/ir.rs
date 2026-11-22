@@ -2064,7 +2064,7 @@ pub struct Ir {
     /// The name table behind every [`Symbol`](crate::types::symbol::Symbol) the
     /// declarations below carry.
     ///
-    /// A compiled artefact OUTLIVES the [`TypedProgram`](crate::types::infer::TypedProgram)
+    /// A compiled artefact OUTLIVES the [`TypedModule`](crate::types::infer::TypedModule)
     /// that produced it, and a `DeclIr`'s type (`main :: IO t`) is read after
     /// compilation — inside [`ProgramRunner`](crate::program_runner::ProgramRunner),
     /// which has no type environment. Carrying the table means a `Symbol` in the
@@ -2152,7 +2152,7 @@ pub struct Ir {
     /// chosen it.
     ///
     /// Populated by lowering from
-    /// [`TypedProgram::dict_selections`](crate::types::infer::TypedProgram::dict_selections)
+    /// [`TypedModule::dict_selections`](crate::types::infer::TypedModule::dict_selections)
     /// plus the superclass closure each mentioned class declares. Empty for a
     /// program that mentions no class.
     pub dicts: Vec<DictDesc>,

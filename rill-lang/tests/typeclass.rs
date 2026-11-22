@@ -346,7 +346,7 @@ fn infer_x(src: &str) -> ValueTy {
 }
 
 /// Infer `src` at `Mode::Complete`, panicking with the diagnostic if rejected.
-fn infer_typed(src: &str) -> rill_lang::types::infer::TypedProgram {
+fn infer_typed(src: &str) -> rill_lang::types::infer::TypedModule {
     let toks = rill_lang::lexer::tokenize(src).expect("lex");
     let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
     rill_lang::desugar::desugar_program(&mut prog).expect("desugar");

@@ -2,7 +2,7 @@
 //! which order, and how each method slot is provided.
 //!
 //! Lowering collects the pairs the program mentions
-//! ([`TypedProgram::dict_selections`](crate::types::infer::TypedProgram::dict_selections)),
+//! ([`TypedModule::dict_selections`](crate::types::infer::TypedModule::dict_selections)),
 //! and this module turns them into an ordered plan. Lowering then compiles the
 //! one code fragment each [`SlotKind::Body`] slot needs and emits the IR's
 //! descriptor list ([`DictDesc`](crate::ir::DictDesc)), which
@@ -154,7 +154,7 @@ pub(crate) fn type_id(env: &TypeEnv, ty: &ValueTy) -> String {
 /// Plan every dictionary the program needs from the pairs it mentions.
 ///
 /// `mentioned` is the evidence
-/// [`dict_selections`](crate::types::infer::TypedProgram::dict_selections)
+/// [`dict_selections`](crate::types::infer::TypedModule::dict_selections)
 /// recorded: `(class, concrete type)` for a call site, or `(class,
 /// ValueTy::Dict(g))` under a given constraint. Many call sites, one dictionary
 /// — duplicate pairs collapse to a single descriptor.

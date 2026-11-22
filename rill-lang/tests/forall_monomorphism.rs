@@ -96,7 +96,7 @@ fn a_monomorphic_signature_stays_monomorphic() {
 // ---------------------------------------------------------------------------
 
 /// Infer `src` and return the typed program, for scheme-level assertions.
-fn scheme_of(src: &str) -> rill_lang::types::infer::TypedProgram {
+fn scheme_of(src: &str) -> rill_lang::types::infer::TypedModule {
     let toks = rill_lang::lexer::tokenize(src).expect("the source must lex");
     let mut prog = rill_lang::parser::parse(&toks, src.as_bytes()).expect("the source must parse");
     rill_lang::desugar::desugar_program(&mut prog).expect("the source must desugar");

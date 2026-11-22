@@ -10,7 +10,7 @@ use crate::ir::{
     ValueBuiltinOp, ValueEffectOp, ValueInstr, ValueLayout, ValueTerm,
 };
 use crate::mode::Mode;
-use crate::types::infer::TypedProgram;
+use crate::types::infer::TypedModule;
 use crate::types::ty::{concrete_or_double, DataInfo, Scheme, Subst, TypeEnv, ValueTy};
 use crate::types::unify::unify_value;
 use num_bigint::BigInt;
@@ -716,7 +716,7 @@ struct Lowerer<'a> {
     next_tyvar: u32,
     /// The dictionary the type checker SELECTED at each method call, keyed by
     /// the call's span AND the class whose method is called (from
-    /// `TypedProgram::dict_selections`). Lowering has no
+    /// `TypedModule::dict_selections`). Lowering has no
     /// unification substitution, so its own static types are often coarser than
     /// inference's (`x` bound by `Just x` from a `Maybe a` scrutinee is a `Var`
     /// here, `Double` there). The recorded selection is the AUTHORITATIVE
@@ -13512,18 +13512,18 @@ fn const_f64(e: &Expr) -> Option<f64> {
 /// program. These entry points export EVERY value declaration, which is what
 /// "lower this module" means; a caller that wants one specific surface calls
 /// [`lower_with_cafs_mode_exports`].
-pub fn lower(tp: &TypedProgram) -> Result<Ir, CompileError> {
+pub fn lower(tp: &TypedModule) -> Result<Ir, CompileError> {
     lower_with(tp)
 }
 
 /// Like [`lower`] (retained as the named entry point).
-pub fn lower_with(tp: &TypedProgram) -> Result<Ir, CompileError> {
+pub fn lower_with(tp: &TypedModule) -> Result<Ir, CompileError> {
     lower_with_cafs(tp, &HashSet::new())
 }
 
 /// Like [`lower_with`], but treats the given names as closed CAFs that are
 /// lifted once and shared across reference sites.
-pub fn lower_with_cafs(tp: &TypedProgram, cafs: &HashSet<String>) -> Result<Ir, CompileError> {
+pub fn lower_with_cafs(tp: &TypedModule, cafs: &HashSet<String>) -> Result<Ir, CompileError> {
     lower_with_cafs_mode(tp, cafs, tp.mode)
 }
 
@@ -13533,12 +13533,12 @@ pub fn lower_with_cafs(tp: &TypedProgram, cafs: &HashSet<String>) -> Result<Ir, 
 /// for now a recursive reference breaks the cycle with a fresh placeholder
 /// register).
 pub fn lower_with_cafs_mode(
-    tp: &TypedProgram,
+    tp: &TypedModule,
     cafs: &HashSet<String>,
     mode: Mode,
 ) -> Result<Ir, CompileError> {
     // The surface is the MODULE's, so it comes from the module — not from this
-    // layer guessing `main`. `TypedProgram::exports` is the header's list
+    // layer guessing `main`. `TypedModule::exports` is the header's list
     // (`module M (x, y) where …`) or, when absent, every declaration the module
     // holds (§5.2). `Main`'s list is `["main"]`, which is where the `IO t`
     // contract lives; a library module has no `main` and needs none.
@@ -13559,7 +13559,7 @@ pub fn lower_with_cafs_mode(
 /// every exported name has a standalone track (reporting its REAL error when it
 /// does not, rather than a generic "no track").
 pub(crate) fn lower_with_cafs_mode_exports(
-    tp: &TypedProgram,
+    tp: &TypedModule,
     cafs: &HashSet<String>,
     mode: Mode,
     exports: &[String],
@@ -13644,7 +13644,7 @@ fn free_value_vars(t: &ValueTy) -> Vec<crate::types::TypeVarId> {
 /// program's input arrives through the IO monad (`read stdin`,
 /// `makeInputStream`), not as pre-materialized buffers.
 fn lower_module(
-    tp: &TypedProgram,
+    tp: &TypedModule,
     cafs: &HashSet<String>,
     mode: Mode,
     exports: &[String],
@@ -14221,7 +14221,7 @@ fn lower_module(
         .unwrap_or(0);
     Ok(Ir {
         // The table the decls' `Symbol`s were made in, carried out of the
-        // compilation so a reader after `TypedProgram` dies can still spell
+        // compilation so a reader after `TypedModule` dies can still spell
         // them. A clone of the SAME table (same ids), never a fresh one.
         names: tp.type_env.names.clone(),
         decls: decl_irs,
@@ -14252,7 +14252,7 @@ mod tests {
     use crate::lexer::tokenize;
     use crate::parser::parse;
     use crate::reduce::reduce_with_cafs;
-    use crate::types::infer::{infer_module, infer_program_with};
+    use crate::types::infer::infer_module;
 
     fn ir_of(src: &str) -> Ir {
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
@@ -14277,10 +14277,10 @@ mod tests {
 
     fn ir_with_cafs(src: &str) -> Ir {
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        let typed = infer_program_with(&p, p.mode).unwrap();
+        let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
-        let tp = crate::types::infer::TypedProgram {
+        let tp = crate::types::infer::TypedModule {
             // The REAL program module: every name query lowering makes starts at
             // the module the declarations came from, and module `0` does not
             // exist — resolution walked an empty chain and the lookups recursed
@@ -14640,10 +14640,10 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         // this test exists for.
         let src = r"x = param 1.0; osc = x; entry = lowpass osc 0.7 (sine 440.0 1.0 0.0);";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        let typed = infer_program_with(&p, p.mode).unwrap();
+        let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
-        let tp = crate::types::infer::TypedProgram {
+        let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
@@ -14671,7 +14671,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
-        let tp = crate::types::infer::TypedProgram {
+        let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
@@ -14701,10 +14701,10 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
                 .as_bytes(),
         )
         .unwrap();
-        let typed = infer_program_with(&p, p.mode).unwrap();
+        let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
-        let tp = crate::types::infer::TypedProgram {
+        let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
@@ -14744,7 +14744,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let typed = infer_module(&p, p.mode).unwrap();
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
-        let tp = crate::types::infer::TypedProgram {
+        let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
@@ -15204,7 +15204,7 @@ mod gap_od64_double_is_a_constructor {
     fn ir_of(src: &str) -> crate::ir::Ir {
         let tokens = crate::lexer::tokenize(src).unwrap();
         let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
-        let mut typed = crate::types::infer::infer_program_with(&program, Mode::Complete).unwrap();
+        let mut typed = crate::types::infer::infer_module(&program, Mode::Complete).unwrap();
         typed.program = crate::reduce::reduce(&typed.program);
         lower_with_cafs(&typed, &typed.cafs).unwrap()
     }

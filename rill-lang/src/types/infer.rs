@@ -15,19 +15,28 @@ use crate::error::{CompileError, Span};
 use crate::mode::Mode;
 use crate::reduce::pattern_vars;
 
-/// The typed result of inference: the program's definitions plus the resolved
-/// type of the output and the final substitution.
+/// The typed result of inferring ONE module: its declarations, the schemes
+/// they resolved to, and the environment they were resolved in.
+///
+/// A `Module` is the unit of declaration and of shadowing (Haskell 2010 §5.5.2),
+/// and inference types exactly one of them — `infer_module` takes a `Module` and
+/// answers with this. A PROGRAM is a module plus a runner; the entry contract
+/// (`main : IO t`) belongs to [`crate::ProgramRunner`], not here.
 #[derive(Debug, Clone)]
-pub struct TypedProgram {
-    /// The program, desugared (foreign-fn combinator operands bound to signal
-    /// wires) but otherwise unchanged; the caller's source is untouched.
+pub struct TypedModule {
+    /// The AST this was inferred from, desugared (foreign-fn combinator operands
+    /// bound to signal wires) but otherwise unchanged; the caller's source is
+    /// untouched.
     ///
     /// This is the MERGED list — the Prelude's surviving declarations first,
     /// then the user's. Use [`main_decls`](Self::main_decls) for the source
     /// module's own top-level declarations.
+    ///
+    /// The field keeps the name `program` for now: `Module` is the AST node and
+    /// renaming the field would touch every reader for no gain in meaning.
     pub program: Module,
-    /// The module whose declarations this program carries — the START of every
-    /// name chain lowering resolves.
+    /// The module these declarations belong to — the START of every name chain
+    /// lowering resolves.
     pub module: ModuleId,
     /// `module Main`'s own top-level declarations, before the Prelude is merged
     /// in.
@@ -243,7 +252,7 @@ pub(crate) struct Ctx {
     in_signed_body: bool,
     /// The dictionary the type checker selected at each method call position,
     /// keyed by the call's span and the class whose method is called (see
-    /// [`TypedProgram::dict_selections`]).
+    /// [`TypedModule::dict_selections`]).
     dict_selections: HashMap<(Span, String), ValueTy>,
     /// The class constraints inference has not discharged yet — **stage 2's
     /// backlog**, spent when the enclosing binding group closes.
@@ -353,7 +362,7 @@ struct Residual {
     /// denominator are `Integer` by `Ratio`'s own declaration. The class
     /// variable of such a constraint therefore decides only WHICH instance the
     /// CONVERSION targets, and lowering reads that from
-    /// `TypedProgram::literal_tys` (the kernel payload) — never from the
+    /// `TypedModule::literal_tys` (the kernel payload) — never from the
     /// dictionary table. So the constraint must still be CHECKED (a literal
     /// unified with `List b` is `Fractional (List Integer)`: no instance, an
     /// error), but it must not create a table entry, or `main = 1.0` would
@@ -4209,7 +4218,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // The body's DICTIONARY SELECTIONS are NOT the module's. This walk
             // types the Prelude's instance bodies too (every instance body is
             // checked, as GHC checks it), and without this save/restore their
-            // selections leaked into `TypedProgram::dict_selections` — measured:
+            // selections leaked into `TypedModule::dict_selections` — measured:
             // `main = 1.0` ended with 39 selections, every span inside the
             // PRELUDE, and lowering built 7 dictionaries (`Num`/`Eq`/`Ord` over
             // `Integer`/`Double`/`Int`) for a program GHC compiles to nothing but
@@ -4259,31 +4268,28 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
 ///
 /// This function types DECLARATIONS — the `module Foo` case — so a `main`
 /// binding of a bare value is legal through it. The entry contract belongs to
-/// whoever RUNS a program, and lives in [`crate::compile`].
-pub fn infer_module(program: &Module, mode: Mode) -> Result<TypedProgram, CompileError> {
-    infer_program_with(program, mode)
-}
-
-/// Infer a program. Built-in signatures come from the FFI catalog in the type
-/// environment (`foreign` declarations); no external signature source is
-/// needed.
+/// whoever RUNS a program, and lives in [`crate::ProgramRunner`].
 ///
-/// Top-level definitions are mutually recursive: all names are visible
-/// to all bodies. `mode` is carried onto the returned [`TypedProgram`]; the
-/// strict/complete distinction gates later pipeline stages (reduce, lower).
-pub fn infer_program_with(program: &Module, mode: Mode) -> Result<TypedProgram, CompileError> {
-    // The EFFECTIVE mode is the one the program carries: a `{-# MODE … #-}`
-    // pragma wins over the API's choice, and the API's choice fills the gap
-    // (the same rule `apply_api_mode` states for the source pipeline). Without
-    // this, calling this function directly left `program.mode` at its default
-    // while `mode` said otherwise — measured: a Complete program built a
-    // Strict environment, so `lazy-prelude` was never compiled and every name
-    // behind it was unreachable.
+/// `mode` is the mode to type in, and the FILE decides which one actually
+/// applies: a `{-# MODE … #-}` pragma wins over the argument, and the argument
+/// fills the gap. Without the fill-in, a caller passing `Complete` got a Strict
+/// environment (the AST's default), so `lazy-prelude` was never compiled and
+/// every name behind it was unreachable — measured before this was handled
+/// here, at the one public entry.
+///
+/// One name, not three. This used to be a chain — `infer_module` delegating to
+/// `infer_program_with` delegating to `infer_program` — where the two outer
+/// entries did nothing but clone the AST and default the mode, and all three
+/// answered identically on every input (measured, including the `Main`/non-`Main`
+/// split that the discriminator actually decides). The bodies are now one
+/// function plus the mode resolution, and the internal one is private: the
+/// "module" name is what the result IS.
+pub fn infer_module(program: &Module, mode: Mode) -> Result<TypedModule, CompileError> {
     let mut program = program.clone();
     if !program.mode_explicit {
         program.mode = mode;
     }
-    infer_program(&program, program.mode)
+    infer_module_in(&program, program.mode)
 }
 
 /// Names of definitions that take part in a static call cycle, direct or
@@ -4431,7 +4437,7 @@ fn program_has_surface_sugar(program: &Module) -> bool {
 /// signature source is needed.
 ///
 /// Top-level declarations are mutually recursive: all names are visible to all
-/// bodies. `mode` is carried onto the returned [`TypedProgram`]; the
+/// bodies. `mode` is carried onto the returned [`TypedModule`]; the
 /// strict/complete distinction gates later pipeline stages (reduce, lower).
 ///
 /// The Prelude is ordinary code and is TYPED FIRST, then merged into one
@@ -4456,7 +4462,15 @@ fn is_main_module_name(name: &str) -> bool {
     name == "Main"
 }
 
-pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, CompileError> {
+/// Infer one module: the work [`infer_module`] delegates to once the pragma has
+/// been weighed against the caller's argument.
+///
+/// `mode` is the EFFECTIVE mode — the caller has already resolved the pragma
+/// against its own argument, so this function and the `program.mode` it also
+/// sees agree. The parameter exists because five decisions below (the prelude
+/// `Ctx`, the two recursion gates, the main `Ctx`, and the field written onto
+/// the result) read a `Mode` and not the AST field; it is the resolved one.
+fn infer_module_in(program: &Module, mode: Mode) -> Result<TypedModule, CompileError> {
     // Inference requires the CORE AST: `do` is a surface form the desugaring
     // pass eliminates. A caller that hands over a raw parse would otherwise have
     // to know that ordering rule, so the invariant is enforced HERE instead:
@@ -4464,7 +4478,7 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     if program_has_surface_sugar(program) {
         let mut lowered = program.clone();
         crate::desugar::desugar_program(&mut lowered)?;
-        return infer_program(&lowered, mode);
+        return infer_module_in(&lowered, mode);
     }
     // Build the type environment in two phases so declaration ORDER does not
     // matter. Phase 1 registers the pure name-mapping declarations (synonyms,
@@ -4652,7 +4666,7 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     // The Prelude's span→type record is NOT collected here: it went onto the
     // Prelude's own module when that module was typed, which is where
     // `TypeEnv::value_ty_at`'s import walk reads it. A second flat copy existed
-    // only to fill `TypedProgram::value_tys`, which no consumer ever read.
+    // only to fill the (now deleted) `TypedModule::value_tys`.
     let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> =
         prelude_out.map(|out| out.schemes).unwrap_or_default();
     // STAMP THE OWNING MODULE. The parser ran before this environment existed,
@@ -4855,7 +4869,7 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
         .iter()
         .map(|(k, t)| (k.clone(), ctx.subst.resolve_value(t)))
         .collect();
-    Ok(TypedProgram {
+    Ok(TypedModule {
         program: program.clone(),
         module: ctx.module,
         main_decls: user_decls,
@@ -5376,8 +5390,8 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
             // List, `k - 1.0` → k : Double) resolve the fresh param vars here,
             // and the final scheme would otherwise discard them (λ-params are
             // stored as signal scalars). `decl_scheme` lifts them into the
-            // scheme, and lowering's `fn_param_tys` rebuild reads them from
-            // there — no separate side-channel is needed.
+            // scheme, and lowering derives `fn_param_tys` from there — no
+            // separate side-channel is needed.
             let lambda_param_tys = if retry.is_ok() {
                 let mut param_tys = Vec::with_capacity(params.len());
                 for p in &params {
@@ -6537,7 +6551,7 @@ fn default_residuals(
         // `f :: Int; f = let a = 1 in a + 1` must NOT default `a` inside the
         // group: the position fixes it. Deferring is safe because the enclosing
         // group runs its own `default_residuals`, and the program's final pass
-        // (`infer_program`) spends whatever is left.
+        // (`infer_module`) spends whatever is left.
         //
         // `deferred_position` is the expectation the ENCLOSING expression is
         // being typed against; it is empty at the top level, where nothing can
@@ -6791,9 +6805,9 @@ fn group_type_vars(ctx: &Ctx, group: &HashSet<String>) -> HashSet<TypeVarId> {
 /// (`x + 1.0` → `Double`, `length x` → `List a`) resolves to its concrete type,
 /// while a parameter the body never constrains (`f x = x`) stays a structural
 /// type variable. Keeping it a variable is what makes the definition's scheme
-/// genuinely polymorphic (Haskell 2010 §4.1.2), so `fn_param_tys` and the
-/// call-site argument check can tell "accepts anything" apart from "accepts
-/// `Double`".
+/// genuinely polymorphic (Haskell 2010 §4.1.2), so lowering's derived
+/// `fn_param_tys` and the call-site argument check can tell "accepts
+/// anything" apart from "accepts `Double`".
 fn resolved_param_tys(ctx: &Ctx, params: &[&Param]) -> Vec<ValueTy> {
     params
         .iter()
@@ -7702,16 +7716,18 @@ fn infer_literal(
 ///
 /// This is Task 10's one channel: lowering has no unification substitution, so
 /// it asks inference for an answer through the maps that remain
-/// (`literal_tys`, `literal_instances`, `fn_param_tys`, `dict_selections`,
-/// `shared_cell_result_tys`, `decl_schemes`). Recording the type of EVERY
-/// expression, keyed by its span, gives lowering the same answer everywhere.
+/// (`literal_tys`, `literal_instances`, `dict_selections`, `decl_schemes`).
+/// Recording the type of EVERY expression, keyed by its span, gives lowering
+/// the same answer everywhere.
 ///
-/// The consolidation is in progress: `TypedProgram::value_tys`,
-/// `decl_param_tys` and `runst_payload_tys` have been deleted here, each after
-/// proving it either had no reader or answered the same thing `value_tys` does
-/// at the same span. What remains is listed above, and each entry survives
-/// because its question is NOT "what is the type of this expression" — it is
-/// "which declaration", "which class instance", or "what is this literal".
+/// The consolidation is DONE. Five maps have been deleted, each after proving
+/// it either had no reader (`TypedModule::value_tys`) or answered the same
+/// thing `value_tys` does at the same span (`decl_param_tys`,
+/// `runst_payload_tys`) or was a projection of `decl_schemes` (`fn_param_tys`,
+/// `shared_cell_result_tys`). What remains is listed above, and each entry
+/// survives because its question is NOT "what is the type of this expression"
+/// — it is "which declaration", "which class instance", or "what is this
+/// literal".
 fn infer_expr_expected(
     ctx: &mut Ctx,
     e: &Expr,
@@ -12775,8 +12791,8 @@ fn infer_apply_impl_inner(
         // Check every actual argument against the definition's formal parameter
         // type (Haskell 2010 §4.1.3: application requires the argument type to
         // match the parameter type). The formal types are the scheme's leading
-        // `Thunk` captures — exactly the source `TypedProgram::fn_param_tys` is
-        // rebuilt from after inference, so the two cannot disagree.
+        // `Thunk` captures — the same derivation
+        // `Lowerer::fn_param_tys` reads, so the two cannot disagree.
         check_def_call_args(ctx, name, args, &ty.vty)?;
         return Ok(ArrowTy::value(
             applied_result(ctx, &ty.vty, scheme_arity).unwrap_or_else(|| ty.vty.clone()),
@@ -12816,7 +12832,7 @@ fn infer_apply_impl_inner(
 /// hole. `fn_ty` is the call-site INSTANTIATION of the definition's scheme (fresh
 /// variables per call, so polymorphic definitions stay polymorphic), and its
 /// leading `Thunk` captures are exactly the formal parameters that
-/// [`TypedProgram::fn_param_tys`] records.
+/// `Lowerer::fn_param_tys` derives from the definition's scheme.
 ///
 /// A formal that resolves to a type VARIABLE is a generalized parameter
 /// (`id x = x`): it accepts any argument, and unifying it here would pin the
@@ -13477,7 +13493,7 @@ mod tests {
     /// `main = 1.0` would stop at the ENTRY contract instead of the behaviour it
     /// measures. The entry contract has its own tests, which go through
     /// `infer_module` with no header on purpose.
-    fn ty_of(src: &str) -> Result<TypedProgram, CompileError> {
+    fn ty_of(src: &str) -> Result<TypedModule, CompileError> {
         let src = format!("module Test where\n{src}");
         infer_module(
             &parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap(),
@@ -13733,9 +13749,9 @@ mod tests {
     }
 
     /// [`ty_of`] through the program path (mode-carrying).
-    fn ty_with(src: &str) -> Result<TypedProgram, CompileError> {
+    fn ty_with(src: &str) -> Result<TypedModule, CompileError> {
         let src = format!("module Test where\n{src}");
-        infer_program_with(
+        infer_module(
             &parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap(),
             Mode::default(),
         )

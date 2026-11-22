@@ -9,7 +9,7 @@
 //! run then faulted with "arithmetic operand is absent" because a `Ratio` is not
 //! a `Double`.
 //!
-//! `TypedProgram::dict_selections` is now SUBSTITUTED at the inference boundary,
+//! `TypedModule::dict_selections` is now SUBSTITUTED at the inference boundary,
 //! so every record names the type the variable was solved to. These pins were
 //! measured on GHC 9.10.3 with `-XHaskell2010` as the only flag:
 //!

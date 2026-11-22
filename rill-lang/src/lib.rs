@@ -288,14 +288,14 @@ fn apply_api_mode(program: &mut crate::ast::Module, api_mode: Mode) {
 /// The shared source-compile pipeline: tokenize → parse → resource extraction
 /// → mode resolution → desugar → infer → reduce → lower. The effective mode
 /// (pragma or API key) is threaded onto the
-/// [`TypedProgram`](types::infer::TypedProgram).
+/// [`TypedModule`](types::infer::TypedModule).
 ///
 /// The compiler takes NO entry name.
 ///
 /// There are two different questions and the pipeline answers them in different
 /// places: WHICH NAMES a module hands out is the module's own surface
-/// (Haskell 2010 §5.1/§5.2, computed by inference and carried on
-/// [`TypedProgram::exports`](types::infer::TypedProgram)), and WHICH OF THEM to
+/// (Haskell 2010 §5.1/§5.2, computed by inference and written onto the
+/// module's `exports` field), and WHICH OF THEM to
 /// run is the caller's choice (`ProgramRunner` selects `main`; [`test_eval`]
 /// selects `entry`). Threading a name through compilation conflated the two: it
 /// made "the program's entry" a compiler parameter, so an internal marker
@@ -335,7 +335,7 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
     // forms — System FC makes `case` the only branching form, so the type
     // checker needs no knowledge of them.
     desugar::desugar_program(&mut program)?;
-    let mut typed = types::infer::infer_program(&program, program.mode)?;
+    let mut typed = types::infer::infer_module(&program, program.mode)?;
     typed.program = reduce::reduce_with_cafs_mode(&typed.program, &typed.cafs, typed.mode);
     // The reducer rewrites the MERGED list, so the module's own declarations
     // must be taken from the reduced program or lowering would see the
@@ -418,7 +418,7 @@ mod ir_tests {
 entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         let tokens = lexer::tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
-        let mut typed = types::infer::infer_program_with(&program, program.mode).unwrap();
+        let mut typed = types::infer::infer_module(&program, program.mode).unwrap();
         typed.program = reduce::reduce(&typed.program);
         let ir = lower::lower_with(&typed).unwrap();
         // The entry lowers to the `IO t` ACTION it denotes; `result_reg` names

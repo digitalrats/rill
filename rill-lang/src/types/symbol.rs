@@ -71,7 +71,7 @@ pub struct Interner {
     ///
     /// 1. **Sharing.** A clone of the table must be the SAME table, not an
     ///    equal one. `TypeEnv` is cloned to type the Prelude in its own
-    ///    context (`infer_program_with`), and that context INTERNS names the
+    ///    context (`infer_module`), and that context INTERNS names the
     ///    prelude declares. With a deep-copied table the two tables assign
     ///    different ids to the same name, so a `Symbol` minted in one context
     ///    spells nothing in the other — measured as

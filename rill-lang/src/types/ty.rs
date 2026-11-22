@@ -1143,9 +1143,9 @@ impl InstanceInfo {
 /// a call site fixes the class variable. Its body IS type-checked once, at load,
 /// under the abstract dictionary (design §3.0) — an ill-typed constrained body is
 /// rejected immediately, and every method call inside it records the given
-/// witness in [`TypedProgram::dict_selections`].
+/// witness in [`TypedModule::dict_selections`].
 ///
-/// [`TypedProgram::dict_selections`]: crate::types::infer::TypedProgram::dict_selections
+/// [`TypedModule::dict_selections`]: crate::types::infer::TypedModule::dict_selections
 ///
 /// What remains per call site is DISPATCH: each call specializes the body with
 /// the concrete class-variable type and the bound instance (compile-time
@@ -1875,12 +1875,12 @@ pub struct TypeEnv {
     /// Their bodies ARE type-checked once, at load, under the GIVEN constraints
     /// (design §3.0): the class variable is assumed, so a method call inside the
     /// body resolves against the abstract dictionary and its witness is recorded
-    /// in [`TypedProgram::dict_selections`]. The registry itself is lowering's
+    /// in [`TypedModule::dict_selections`]. The registry itself is lowering's
     /// transitional dispatch table: each call site still specializes the body
     /// with the concrete class-variable type (see [`ConstrainedDef`]).
     ///
-    /// [`TypedProgram::dict_selections`]:
-    ///     crate::types::infer::TypedProgram::dict_selections
+    /// [`TypedModule::dict_selections`]:
+    ///     crate::types::infer::TypedModule::dict_selections
     /// The NAME TABLE every [`Symbol`] in this environment indexes into.
     ///
     /// The table is per-compilation, not global (see
@@ -3858,7 +3858,7 @@ impl TypeEnv {
     /// classes + instances) registered.
     ///
     /// The scalars are seeded ONCE here; a program's own declarations extend
-    /// this same environment ([`crate::types::infer::infer_program_with`]), so
+    /// this same environment ([`crate::types::infer::infer_module`]), so
     /// there is no second name table anywhere.
     pub fn with_builtins() -> Self {
         Self::with_builtins_mode(Mode::Strict)
@@ -10574,7 +10574,7 @@ mod recursive_compile_tests {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         // A module's imports come from the CALLER, never from a self-scan: this
         // user module imports the compiler's prelude the way
-        // `infer_program_with_entry` does for a real program.
+        // `infer_module` does for a real program.
         let prelude = env
             .modules
             .iter()
