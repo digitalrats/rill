@@ -6,7 +6,7 @@
 //! 'Maybe'`; rill spells the same two facts in its own backticks, which is a
 //! diagnostic style difference, not a behavioural one.
 
-use rill_lang::types::ty::TypeEnv;
+use rill_lang::types::ty::{NameSpace, TypeEnv};
 
 /// The rejection message, or an empty string when the program compiled.
 fn err(src: &str) -> String {
@@ -46,12 +46,24 @@ fn every_declaration_kind_reaches_the_one_table() {
         "data R = R { x: Double };\ndata S = A | B;\ndata O;\nnewtype N = N Double;\n\
          type Al = Double;\nclass C a where { m: a; };",
     );
-    for name in ["R", "S", "O", "N", "Al", "C", "A", "B"] {
+    // Each declaration kind has exactly one binding IN ITS OWN SPACE. `A`/`B`
+    // are constructors, so they are VALUE-space names (Haskell 2010 §1.4) —
+    // asking about them in the type space would answer 0 for a correct program.
+    for (name, space) in [
+        ("R", NameSpace::Type),
+        ("S", NameSpace::Type),
+        ("O", NameSpace::Type),
+        ("N", NameSpace::Type),
+        ("Al", NameSpace::Type),
+        ("C", NameSpace::Type),
+        ("A", NameSpace::Value),
+        ("B", NameSpace::Value),
+    ] {
         assert_eq!(
-            env.binding_count(name),
+            env.binding_count(name, space),
             1,
-            "`{name}` must have exactly one binding, got {}",
-            env.binding_count(name)
+            "`{name}` must have exactly one binding in {space:?}, got {}",
+            env.binding_count(name, space)
         );
     }
 }
@@ -149,7 +161,7 @@ fn a_prelude_name_surviving_a_user_declaration_is_still_visible() {
     // declaration at all.
     let env = env_of("data Ratio a = R a;");
     assert_eq!(
-        env.binding_count("Ratio"),
+        env.binding_count("Ratio", NameSpace::Type),
         2,
         "the Prelude's `Ratio` and the user's must BOTH be registered"
     );

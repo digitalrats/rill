@@ -224,7 +224,7 @@ fn kind_and_arity_never_disagree() {
     // are one.
     let mut declared: Vec<(String, usize)> = Vec::new();
     for (_, syms) in env.symbols.iter() {
-        for (n, b) in &syms.declared {
+        for ((n, _space), b) in &syms.declared {
             if let Some(a) = b.kind.arity() {
                 declared.push((n.clone(), a));
             }

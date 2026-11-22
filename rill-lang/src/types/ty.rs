@@ -533,13 +533,43 @@ impl TypeEntry {
 /// (measured: `Ambiguous occurrence 'Maybe'`). A binding therefore records its
 /// module, and the module id is what tells "declared twice here" (an error,
 /// `Multiple declarations`) from "declared once here, once there" (ambiguity).
+///
+/// # Numbering
+///
+/// **Ids start at 1. `0` is not a module.** It is the `Default` of the field
+/// that allocates them ([`TypeEnv`]'s `next_module`), so nothing is ever
+/// registered there and no name query answered from `0` can see anything: the
+/// import chain it would walk is empty. A test that writes `resolve(name, space,
+/// 0)` is asking from nowhere, not from the root — measured:
+/// `resolve("[]", _, 0)` answered `Unknown` while the same query from the
+/// `Compiler` module answered `Declared`.
+///
+/// The fixed order is the [`implicit_imports`] list, so every program gets the
+/// same four ids before its own module is created:
+///
+/// | id | module |
+/// |----|--------|
+/// | 1 | `Compiler` — seeded names (`Maybe`, `Pair`, `Array`, the tuple shapes) |
+/// | 2 | `prelude` |
+/// | 3 | `lazy-prelude` — `Complete` mode only |
+/// | 4 | `foreign-catalog` |
+/// | 5+ | the program's own modules, in the order they are compiled |
+///
+/// A single-module program is therefore module **5**, and for a headerless file
+/// that module is named `Main` (Haskell 2010 §5.1). A module that imports
+/// another compiles the import first, so the importer gets the higher id — the
+/// last id belongs to the module the caller asked about.
+///
+/// Ids are an INTERNAL identity, assigned by [`TypeEnv::begin_named_module`];
+/// no resolver branches on a particular value. The table is documented because
+/// diagnostics and tests print ids, and "module 0" is a question that comes up.
 pub type ModuleId = u32;
 
 /// The two name spaces Haskell keeps apart (Haskell 2010 §1.4).
 ///
 /// A type and a constructor share one space (`data P = P` declares both `P`s as
 /// types); values are the other, so `data P = P` plus a binding `P` is legal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NameSpace {
     /// A type, synonym, class, or data constructor.
     Type,
@@ -687,6 +717,15 @@ impl NameKind {
             // one space and types in the other, and a `Decl::Eval` is a value
             // declaration whatever its body looks like.
             NameKind::Value { .. } => NameSpace::Value,
+            // A DATA CONSTRUCTOR is a VALUE (Haskell 2010 §1.4): it is a
+            // function from its fields to its type, and a nullary one is a
+            // constant. `Just` has type `a -> Maybe a`; `[]` and `(,)` are
+            // values like any other.
+            //
+            // The space is what makes `data [] a = [] | a : [a]` expressible:
+            // the TYPE `[]` and the CONSTRUCTOR `[]` are one spelling in two
+            // spaces, and the registry keys declarations by both.
+            NameKind::Constructor { .. } => NameSpace::Value,
             _ => NameSpace::Type,
         }
     }
@@ -725,8 +764,19 @@ pub struct NameBinding {
 /// about (Haskell 2010 §5.5.2), never one global map with an owner annotation.
 #[derive(Debug, Clone, Default)]
 pub struct ModuleSymbols {
-    /// This module's OWN declarations, by name.
-    pub declared: HashMap<String, NameBinding>,
+    /// This module's OWN declarations, keyed by `(name, space)`.
+    ///
+    /// The space is part of the KEY, not a field to filter by afterwards. A
+    /// TYPE and a CONSTRUCTOR are different entities even when they spell the
+    /// same thing, and the Report keeps them apart by what they can be applied
+    /// to: `data [] a = [] | a : [a]` declares the type `[]` (arity 1, usable
+    /// in a signature) and the constructor `[]` (nullary, usable in a term);
+    /// GHC spells the tuple pair `Tuple2`/`(,)` the same way.
+    ///
+    /// One record per name could not hold both — measured: registering the
+    /// list's constructor over its type made `type_entry_in("[]")` answer
+    /// `None`, so the Prelude failed to load with `unknown type name '[]'`.
+    pub declared: HashMap<(String, NameSpace), NameBinding>,
     /// Instance entries this module declares: class → type → info.
     ///
     /// Kept per module for PROVENANCE — so a user instance does not destroy a
@@ -1344,20 +1394,26 @@ impl TypeEnv {
     /// Returns `None` when no declared constructor has that name, and also when
     /// the name is AMBIGUOUS (declared by two modules).
     pub fn type_of_ctor(&self, ctor: &str, from: ModuleId) -> Option<String> {
-        match self.resolve(ctor, NameSpace::Type, from) {
+        // A constructor is a VALUE-space name (Haskell 2010 §1.4), so this is
+        // where it is resolved. The `Sum` arm stays because a type whose single
+        // constructor shares its spelling (`data R = R { … }`) is ALSO reached
+        // through the type name, and that name is its own type.
+        match self.resolve(ctor, NameSpace::Value, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Constructor { of, .. } => Some(of.clone()),
-                // `data R = R { … }` declares ONE name twice: the TYPE owns the
-                // spelling and the constructor that shares it is spelled the
-                // same. That name is its own type.
-                NameKind::Sum { data, .. }
-                    if data.constructors().iter().any(|c| c.name == ctor) =>
-                {
-                    Some(ctor.to_string())
-                }
                 _ => None,
             },
-            _ => None,
+            _ => match self.resolve(ctor, NameSpace::Type, from) {
+                Resolution::Declared(b) => match &b.kind {
+                    NameKind::Sum { data, .. }
+                        if data.constructors().iter().any(|c| c.name == ctor) =>
+                    {
+                        Some(ctor.to_string())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
         }
     }
 
@@ -1461,7 +1517,7 @@ impl TypeEnv {
             // The answer is the WRAPPER's name (`N` in `newtype N a = MkN a`),
             // not the constructor's: every caller wants the type the constructor
             // builds. That is the declared NAME, which is the map's key.
-            for (declared, b) in &syms.declared {
+            for ((declared, _space), b) in &syms.declared {
                 if let NameKind::Newtype(n) = &b.kind {
                     if n.ctor == name {
                         return Some(declared.as_str());
@@ -1625,8 +1681,8 @@ impl<'a> Module<'a> {
     }
 
     /// How many visible modules declare `name`.
-    pub fn binding_count(&self, name: &str) -> usize {
-        self.env.binding_count_in(name, self.id)
+    pub fn binding_count(&self, name: &str, space: NameSpace) -> usize {
+        self.env.binding_count_in(name, space, self.id)
     }
 
     /// Whether more than one visible module declares the TYPE `name`.
@@ -1753,8 +1809,13 @@ pub struct TypeEnv {
     /// The module currently being registered. Advanced by
     /// [`TypeEnv::begin_module`], which the registration paths call once per
     /// module so a binding records where it came from.
-    /// The id the NEXT `begin_named_module` hands out. An allocator, never a
+    /// The id the LAST `begin_named_module` handed out. An allocator, never a
     /// statement about which module is being compiled: a module is a parameter.
+    ///
+    /// Starts at `0` (`TypeEnv` derives `Default`), which is why the first real
+    /// module is **1** and no module ever has id 0 — see [`ModuleId`]'s
+    /// numbering note. `0` therefore means "no module", and a query made from
+    /// it walks an empty import chain.
     next_module: ModuleId,
     /// Every module this environment knows, by id: `id → name`.
     ///
@@ -4628,11 +4689,11 @@ impl TypeEnv {
     /// declaration never reaches here (the `bind` in
     /// `register_data_type_names` already reported it).
     fn replace_placeholder(&mut self, name: &str, module: ModuleId, kind: NameKind) {
-        if let Some(binding) = self
-            .symbols
-            .get_mut(&module)
-            .and_then(|syms| syms.declared.get_mut(name))
-        {
+        if let Some(binding) = self.symbols.get_mut(&module).and_then(|syms| {
+            // A placeholder is always a TYPE-space entry (it stands for a
+            // definition's declared type), so that is the space to replace.
+            syms.declared.get_mut(&(name.to_string(), NameSpace::Type))
+        }) {
             binding.kind = kind;
         }
     }
@@ -5212,10 +5273,11 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            let mut names: Vec<&String> = syms.declared.keys().collect();
+            let mut names: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
             names.sort();
-            for n in names {
-                let comparable = match &syms.declared[n].kind {
+            for key in names {
+                let n = &key.0;
+                let comparable = match &syms.declared[key].kind {
                     NameKind::Sum { data, .. } => self.is_comparable_declaration(data),
                     NameKind::Abstract { handle, .. } => !*handle,
                     _ => false,
@@ -5833,8 +5895,8 @@ impl TypeEnv {
         if !seen.insert(m) {
             return;
         }
-        if let Some(one) = self.declared_in(m, name) {
-            if one.space == space && !routes.iter().any(|r| r.module == m) {
+        if let Some(one) = self.declared_in(m, name, space) {
+            if !routes.iter().any(|r| r.module == m) {
                 routes.push(one);
                 // SHADOWING, not ambiguity: a module's OWN declaration takes
                 // precedence over everything it imports, so the search stops
@@ -5893,7 +5955,7 @@ impl TypeEnv {
         if self
             .symbols
             .get(&module)
-            .is_some_and(|syms| syms.declared.get(name).is_some_and(|b| b.space == space))
+            .is_some_and(|syms| syms.declared.contains_key(&(name.to_string(), space)))
         {
             return Err(CompileError::Type {
                 msg: format!("Multiple declarations of `{name}`"),
@@ -5912,7 +5974,7 @@ impl TypeEnv {
             .entry(module)
             .or_default()
             .declared
-            .insert(name.to_string(), binding);
+            .insert((name.to_string(), space), binding);
         Ok(())
     }
 
@@ -5920,8 +5982,22 @@ impl TypeEnv {
     ///
     /// This is a single-module lookup: it never follows imports. Resolution
     /// (`resolve`) is what walks the routes.
-    pub fn declared_in(&self, module: ModuleId, name: &str) -> Option<&NameBinding> {
-        self.symbols.get(&module)?.declared.get(name)
+    /// The declaration of `name` in `space` that `module` ITSELF declares.
+    ///
+    /// The space is a parameter, not a filter applied afterwards: a TYPE and a
+    /// VALUE of one spelling are different entities (`[]` is both), so a caller
+    /// that knows which it wants says so, and a caller that does not must ask
+    /// twice.
+    pub fn declared_in(
+        &self,
+        module: ModuleId,
+        name: &str,
+        space: NameSpace,
+    ) -> Option<&NameBinding> {
+        self.symbols
+            .get(&module)?
+            .declared
+            .get(&(name.to_string(), space))
     }
 
     /// The declared DATA shape `name` denotes when read from `from`.
@@ -5942,7 +6018,7 @@ impl TypeEnv {
             NameKind::Constructor { of, .. } => self
                 .symbols
                 .get(&binding.module)
-                .and_then(|syms| syms.declared.get(of))
+                .and_then(|syms| syms.declared.get(&(of.clone(), NameSpace::Type)))
                 .and_then(|b| match &b.kind {
                     NameKind::Sum { data: d, .. } | NameKind::Abstract { data: d, .. } => Some(d),
                     _ => None,
@@ -5957,7 +6033,13 @@ impl TypeEnv {
     /// already knows the owner and must read the owner's own declaration, which
     /// is how a constructor's shape and an acyclicity walk are resolved.
     pub fn data_of_owned(&self, name: &str, module: ModuleId) -> Option<&DataInfo> {
-        match &self.symbols.get(&module)?.declared.get(name)?.kind {
+        match &self
+            .symbols
+            .get(&module)?
+            .declared
+            .get(&(name.to_string(), NameSpace::Type))?
+            .kind
+        {
             NameKind::Sum { data: d, .. } | NameKind::Abstract { data: d, .. } => Some(d),
             _ => None,
         }
@@ -5974,7 +6056,10 @@ impl TypeEnv {
         let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            if let Some(b) = self.symbols[&id].declared.get(name) {
+            if let Some(b) = self.symbols[&id]
+                .declared
+                .get(&(name.to_string(), NameSpace::Type))
+            {
                 if found.is_some() {
                     return None;
                 }
@@ -6002,10 +6087,11 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            let mut names: Vec<&String> = syms.declared.keys().collect();
+            let mut names: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
             names.sort();
-            for n in names {
-                if let NameKind::Class(c) = &syms.declared[n].kind {
+            for key in names {
+                let n = &key.0;
+                if let NameKind::Class(c) = &syms.declared[key].kind {
                     out.push((n.clone(), c.clone()));
                 }
             }
@@ -6024,8 +6110,10 @@ impl TypeEnv {
         let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            if let Some(NameKind::Class(info)) =
-                self.symbols[&id].declared.get(name).map(|b| &b.kind)
+            if let Some(NameKind::Class(info)) = self.symbols[&id]
+                .declared
+                .get(&(name.to_string(), NameSpace::Type))
+                .map(|b| &b.kind)
             {
                 return Some((info, id));
             }
@@ -6080,8 +6168,15 @@ impl TypeEnv {
     ///
     /// 0 is unknown, 1 is an ordinary name, 2 or more is a collision (see
     /// [`Self::type_is_ambiguous`]).
-    pub fn binding_count(&self, name: &str) -> usize {
-        self.declarations_of(name).count()
+    /// How many modules declare `name` in `space`.
+    ///
+    /// Two spaces are two questions: `[]` is declared once as a TYPE and once
+    /// as a CONSTRUCTOR (the same module), and neither count is "2".
+    pub fn binding_count(&self, name: &str, space: NameSpace) -> usize {
+        self.symbols
+            .values()
+            .filter(|syms| syms.declared.contains_key(&(name.to_string(), space)))
+            .count()
     }
 
     /// Every binding of `name`, from EVERY module's OWN table.
@@ -6097,12 +6192,19 @@ impl TypeEnv {
         let mut ids: Vec<ModuleId> = self
             .symbols
             .iter()
-            .filter(|(_, syms)| syms.declared.contains_key(name))
+            .filter(|(_, syms)| {
+                syms.declared
+                    .contains_key(&(name.to_string(), NameSpace::Type))
+            })
             .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
-        ids.into_iter()
-            .filter_map(move |id| self.symbols.get(&id)?.declared.get(name))
+        ids.into_iter().filter_map(move |id| {
+            self.symbols
+                .get(&id)?
+                .declared
+                .get(&(name.to_string(), NameSpace::Type))
+        })
     }
 
     /// Every binding of `name` that `from` can SEE, in IMPORT-GRAPH order.
@@ -6134,7 +6236,7 @@ impl TypeEnv {
         if !seen.insert(m) {
             return;
         }
-        if let Some(b) = self.declared_in(m, name) {
+        if let Some(b) = self.declared_in(m, name, NameSpace::Type) {
             out.push(b);
             return;
         }
@@ -6201,8 +6303,22 @@ impl TypeEnv {
     }
 
     /// How many VISIBLE modules declare `name`.
-    pub fn binding_count_in(&self, name: &str, from: ModuleId) -> usize {
-        self.declarations_of_graph(name, from).len()
+    pub fn binding_count_in(&self, name: &str, space: NameSpace, from: ModuleId) -> usize {
+        self.symbols
+            .values()
+            .filter(|syms| syms.declared.contains_key(&(name.to_string(), space)))
+            .count()
+            .max(
+                if self
+                    .declarations_of_graph(name, from)
+                    .iter()
+                    .any(|b| b.space == space)
+                {
+                    1
+                } else {
+                    0
+                },
+            )
     }
 
     /// Whether more than one visible module declares the TYPE `name`.
@@ -6302,7 +6418,7 @@ impl TypeEnv {
         let mut out = Vec::new();
         for id in ids {
             if let Some(syms) = self.symbols.get(&id) {
-                for (n, b) in &syms.declared {
+                for ((n, _space), b) in &syms.declared {
                     if matches!(b.kind, NameKind::Scalar { .. }) {
                         out.push(n.clone());
                     }
@@ -6578,7 +6694,7 @@ impl TypeEnv {
 
     /// The TYPE a constructor builds, and the module that declares it.
     pub fn constructor_owner_of(&self, name: &str, from: ModuleId) -> Option<(String, ModuleId)> {
-        match self.resolve(name, NameSpace::Type, from) {
+        match self.resolve(name, NameSpace::Value, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Constructor { of, .. } => Some((of.clone(), b.module)),
                 _ => None,
@@ -6589,7 +6705,7 @@ impl TypeEnv {
 
     /// The TYPE a constructor builds, as visible from `from`.
     pub fn constructor_owner(&self, name: &str, from: ModuleId) -> Option<String> {
-        match self.resolve(name, NameSpace::Type, from) {
+        match self.resolve(name, NameSpace::Value, from) {
             Resolution::Declared(b) => match &b.kind {
                 // ONLY `Constructor` marks a constructor. A `data Pair = Pair`
                 // is the TYPE, and its single constructor shares the spelling —
@@ -6605,7 +6721,7 @@ impl TypeEnv {
     /// Whether `name` is a declared CONSTRUCTOR, as visible from `from`.
     pub fn is_constructor(&self, name: &str, from: ModuleId) -> bool {
         matches!(
-            self.resolve(name, NameSpace::Type, from),
+            self.resolve(name, NameSpace::Value, from),
             Resolution::Declared(b) if matches!(b.kind, NameKind::Constructor { .. })
         )
     }
@@ -6648,7 +6764,7 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            for (n, b) in &syms.declared {
+            for ((n, _space), b) in &syms.declared {
                 let data = match &b.kind {
                     NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
                     _ => continue,
@@ -6726,10 +6842,11 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            let mut names: Vec<&String> = syms.declared.keys().collect();
+            let mut names: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
             names.sort();
-            for n in names {
-                let data = match &syms.declared[n].kind {
+            for key in names {
+                let n = &key.0;
+                let data = match &syms.declared[key].kind {
                     NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
                     _ => continue,
                 };
@@ -6745,10 +6862,11 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            let mut names: Vec<&String> = syms.declared.keys().collect();
+            let mut names: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
             names.sort();
-            for n in names {
-                let data = match &syms.declared[n].kind {
+            for key in names {
+                let n = &key.0;
+                let data = match &syms.declared[key].kind {
                     NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
                     _ => continue,
                 };
@@ -6768,7 +6886,7 @@ impl TypeEnv {
                 .get(&id)
                 .into_iter()
                 .flat_map(|syms| syms.declared.iter())
-                .filter_map(|(n, b)| match &b.kind {
+                .filter_map(|((n, _space), b)| match &b.kind {
                     NameKind::Newtype(info) => Some((n.clone(), info)),
                     _ => None,
                 })
@@ -6784,7 +6902,7 @@ impl TypeEnv {
                 .get(&id)
                 .into_iter()
                 .flat_map(|syms| syms.declared.iter())
-                .filter_map(|(n, b)| match &b.kind {
+                .filter_map(|((n, _space), b)| match &b.kind {
                     NameKind::Newtype(info) => Some((n.clone(), info)),
                     _ => None,
                 })
@@ -7634,7 +7752,7 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            for (n, b) in &syms.declared {
+            for ((n, _space), b) in &syms.declared {
                 if let NameKind::Scalar { vty, .. } = &b.kind {
                     if vty == v {
                         return Some(n.clone());
@@ -8505,11 +8623,15 @@ impl TypeEnv {
                 .declared
                 .iter()
                 .filter(|(_, b)| matches!(b.kind, NameKind::Alias(_)))
-                .map(|(n, _)| n)
+                .map(|(k, _)| &k.0)
                 .collect();
             spelled.sort();
             for name in spelled {
-                if let Some(NameKind::Alias(target)) = syms.declared.get(name).map(|b| &b.kind) {
+                if let Some(NameKind::Alias(target)) = syms
+                    .declared
+                    .get(&(name.to_string(), NameSpace::Type))
+                    .map(|b| &b.kind)
+                {
                     // The TARGET is a `TypeExpr`, and `vty_of_expr_at` is the one
                     // reader that turns one into a value type (a parameterized
                     // target resolves as an application), so the comparison is
@@ -8646,10 +8768,11 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            let mut names: Vec<&String> = syms.declared.keys().collect();
+            let mut names: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
             names.sort();
-            for n in names {
-                if let NameKind::Class(c) = &syms.declared[n].kind {
+            for key in names {
+                let n = &key.0;
+                if let NameKind::Class(c) = &syms.declared[key].kind {
                     out.push((n.clone(), c.clone()));
                 }
             }
@@ -8803,10 +8926,11 @@ impl TypeEnv {
             let Some(syms) = self.symbols.get(&id) else {
                 continue;
             };
-            let mut names: Vec<&String> = syms.declared.keys().collect();
+            let mut names: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
             names.sort();
-            for name in names {
-                if matches!(syms.declared[name].kind, NameKind::Sum { .. }) {
+            for key in names {
+                let name = &key.0;
+                if matches!(syms.declared[key].kind, NameKind::Sum { .. }) {
                     self.check_acyclic_name(id, name, &mut visiting)?;
                 }
             }
@@ -9993,7 +10117,7 @@ mod seeded_tier_tests {
         // compared across a compilation-unit boundary, and `<module>.<name>` is
         // the entity identity (Haskell 2010 §5.5.2).
         assert!(
-            env.declared_in(c, "Tuple2").is_some(),
+            env.declared_in(c, "Tuple2", NameSpace::Type).is_some(),
             "`Pair` belongs to Compiler, got modules {:?}",
             env.modules.values().map(|m| &m.name).collect::<Vec<_>>()
         );
@@ -10043,11 +10167,11 @@ mod seeded_tier_tests {
             "STRef is an opaque handle of arity 2, declared by the prelude"
         );
         assert!(
-            env.declared_in(c, "STRef").is_none(),
+            env.declared_in(c, "STRef", NameSpace::Type).is_none(),
             "STRef belongs to the prelude, not to the seeded tier — the seeded              tier holds only what NO module declares"
         );
         assert!(
-            env.declared_in(prelude, "STRef").is_some(),
+            env.declared_in(prelude, "STRef", NameSpace::Type).is_some(),
             "the prelude owns STRef"
         );
     }
@@ -10071,7 +10195,7 @@ mod seeded_tier_tests {
         // `ctor_kinds` AND declared by the prelude's text — one name, two
         // owners, which §5.5.2 reports as `Ambiguous occurrence` at the use.
         // With both removed from `ctor_kinds` the two tiers are disjoint.
-        let seeded: Vec<String> = env.symbols[&c].declared.keys().cloned().collect();
+        let seeded: Vec<(String, NameSpace)> = env.symbols[&c].declared.keys().cloned().collect();
         let mut collisions: Vec<String> = Vec::new();
         for (id, syms) in &env.symbols {
             if *id == c {
@@ -10079,7 +10203,7 @@ mod seeded_tier_tests {
             }
             for name in &seeded {
                 if syms.declared.contains_key(name) {
-                    collisions.push(format!("{name} also in m{id}"));
+                    collisions.push(format!("{} also in m{id}", name.0));
                 }
             }
         }
@@ -10335,7 +10459,12 @@ mod seeding_shape_tests {
     #[test]
     fn a_constructor_binding_carries_only_itself() {
         let env = TypeEnv::with_builtins();
-        let binding = env.declarations_of("False").next().expect("False is bound");
+        // A constructor is a VALUE-space name, so it is asked for there.
+        let binding = env
+            .symbols
+            .values()
+            .find_map(|syms| syms.declared.get(&("False".to_string(), NameSpace::Value)))
+            .expect("False is bound in the value space");
         // A constructor NAMES ITS OWNER since the shape moved to the type: it is
         // a value-space name with no shape of its own, so "carries only itself"
         // is now stated by the binding kind.
@@ -10378,12 +10507,12 @@ mod module_symbols_tests {
         )
         .expect("B.X");
         assert!(
-            env.declared_in(a, "X").is_some(),
+            env.declared_in(a, "X", NameSpace::Type).is_some(),
             "module A declares X and must keep its own entry"
         );
-        assert!(env.declared_in(b, "X").is_some());
+        assert!(env.declared_in(b, "X", NameSpace::Type).is_some());
         assert_eq!(
-            env.declared_in(a, "X").map(|x| x.module),
+            env.declared_in(a, "X", NameSpace::Type).map(|x| x.module),
             Some(a),
             "A's entry must belong to A, not to the last module that bound X"
         );
@@ -10534,7 +10663,7 @@ mod recursive_compile_tests {
             .map(|(id, _)| *id)
             .expect("the prelude compiled");
         let ratio = env
-            .declared_in(prelude_id, "Ratio")
+            .declared_in(prelude_id, "Ratio", NameSpace::Type)
             .expect("Ratio is the prelude's own declaration");
         assert_eq!(
             ratio.module, prelude_id,
@@ -10558,7 +10687,8 @@ mod recursive_compile_tests {
             "the prelude reaches the compiler's vocabulary through an import route"
         );
         assert!(
-            env.declared_in(compiler, "Integer").is_some(),
+            env.declared_in(compiler, "Integer", NameSpace::Type)
+                .is_some(),
             "`Integer` is the compiler's own declaration"
         );
     }

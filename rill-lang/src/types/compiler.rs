@@ -1111,9 +1111,14 @@ impl Compiler {
             // function".
             if let NameKind::Sum { data, .. } = &kind {
                 for (index, c) in data.constructors().iter().enumerate() {
-                    if c.name == *name {
-                        continue;
-                    }
+                    // No skip for a constructor spelled like its type. They are
+                    // different spaces (Haskell 2010 §1.4) and the registry keys
+                    // by both, so `data [] a = [] | a : [a]` declares the type
+                    // `[]` and the constructor `[]` without collision. The skip
+                    // existed only because one table held a single record per
+                    // name, and it left the list's nullary constructor
+                    // unregistered — which is why a bare `[]` in term position
+                    // needed a dedicated AST node (`ListLit`) to stand in for it.
                     kinds.push((
                         c.name.clone(),
                         NameKind::Constructor {
