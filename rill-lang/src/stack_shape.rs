@@ -26,7 +26,9 @@
 //! argument: the register count is a function of how many INSTRUCTIONS a body
 //! has, while the depth is a function of how deeply they NEST.
 
-use crate::ir::{FragmentIr, ValueInstr, ValueTerm};
+#[cfg(test)]
+use crate::ir::ValueInstr;
+use crate::ir::{FragmentIr, ValueTerm};
 
 /// One place where the register model and the stack model disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]

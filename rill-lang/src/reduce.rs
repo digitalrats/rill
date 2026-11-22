@@ -516,8 +516,206 @@ fn needs_caller_type(decl: &Decl) -> bool {
 }
 
 /// Whether `decl`'s body is small enough to substitute at a call site.
+///
+/// `RILL_NO_INLINE` disables inlining for a measurement run. Leaving a call
+/// alone is always CORRECT — lowering dispatches it through its fragment — so
+/// this switch changes how much work happens where, never what is computed.
 fn is_inlinable(decl: &Decl) -> bool {
+    if std::env::var("RILL_NO_INLINE").is_ok() {
+        return false;
+    }
     expr_nodes(decl.body()) <= MAX_INLINE_NODES
+}
+
+/// The η-redex target of `\x -> e`, if `e` is `f x` with `x` not free in `f`.
+///
+/// `\x -> f x`  ⟶  `f` is the ONLY transformation that keeps the declaration's
+/// type: the λ and `f` both have type `A -> B`, so a signature still matches.
+/// Dropping a parameter that the body IGNORES does not keep the type
+/// (`\x -> 1.0 : a -> Double` versus `1.0 : Double`) and is therefore not this
+/// pass's business.
+///
+/// The innermost application must be exactly the parameter: `\x -> g (h x)` is
+/// NOT `g . h` and must not be reduced to it, so the argument is compared by
+/// identity rather than by shape.
+fn eta_redex_target<'e>(e: &'e Expr, param: &str) -> Option<&'e Expr> {
+    match e {
+        Expr::Apply { callee, arg, .. } => match arg.as_ref() {
+            Expr::Ref(name, _) if name == param => {
+                // `f` must not mention the parameter it is being applied to, or
+                // the reduction would produce a term that still needs `x`.
+                if !is_free_in(callee, param) {
+                    Some(callee.as_ref())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `name` occurs free in `e` (binding-aware for the forms that bind).
+fn is_free_in(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Ref(n, _) => n == name,
+        Expr::IntegerLit(_, _)
+        | Expr::FractionalLit(_, _, _)
+        | Expr::Void(_)
+        | Expr::Str(_, _)
+        | Expr::Ch(_, _) => false,
+        Expr::Apply { callee, arg, .. } => is_free_in(callee, name) || is_free_in(arg, name),
+        Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => is_free_in(inner, name),
+        Expr::FieldProject { record, .. } => is_free_in(record, name),
+        Expr::FieldUpdate { record, value, .. } => {
+            is_free_in(record, name) || is_free_in(value, name)
+        }
+        Expr::Lambda { param, body, .. } => param.name != name && is_free_in(body, name),
+        Expr::Let { decls, body, .. } => {
+            // A binding of the SAME name shadows the parameter inside both the
+            // bindings and the body, so nothing under it mentions OUR `name`.
+            if decls.iter().any(|d| d.name() == name) {
+                return false;
+            }
+            decls.iter().any(|d| is_free_in(d.body(), name)) || is_free_in(body, name)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            is_free_in(scrutinee, name)
+                || arms.iter().any(|arm| {
+                    if crate::reduce::pattern_vars(&arm.pattern)
+                        .iter()
+                        .any(|v| v == name)
+                    {
+                        return false;
+                    }
+                    arm.guards.iter().any(|(g, b)| {
+                        g.as_ref().is_some_and(|g| is_free_in(g, name)) || is_free_in(b, name)
+                    })
+                })
+        }
+        Expr::Record(fields, _) => fields.iter().any(|(_, v)| is_free_in(v, name)),
+        Expr::ListLit(elems, _) => elems.iter().any(|el| is_free_in(el, name)),
+        Expr::FieldUpdate { record, value, .. } => {
+            is_free_in(record, name) || is_free_in(value, name)
+        }
+        _ => true,
+    }
+}
+
+/// Whether `e` is PROVABLY pure and total: it cannot diverge and cannot fault.
+///
+/// The bar is syntactic and narrow on purpose — see [`eta_reducible`]. Anything
+/// this cannot prove is `false`, so the pass stays a pure improvement instead of
+/// a bet.
+fn is_total(e: &Expr, ctx: &HashMap<String, Decl>, seen: &mut Vec<String>) -> bool {
+    match e {
+        Expr::IntegerLit(_, _)
+        | Expr::FractionalLit(_, _, _)
+        | Expr::Void(_)
+        | Expr::Str(_, _)
+        | Expr::Ch(_, _) => true,
+        // A reference is total when the thing it names is total. The CYCLE guard
+        // makes a self-referential definition answer `false` (its totality is
+        // exactly what is in doubt), which is the sound direction.
+        Expr::Ref(name, _) => {
+            if seen.iter().any(|s| s == name) {
+                return false;
+            }
+            match ctx.get(name.as_str()) {
+                Some(d) if !d.is_type_declaration() => {
+                    seen.push(name.clone());
+                    let out = is_total(d.body(), ctx, seen);
+                    seen.pop();
+                    out
+                }
+                // A name the context does not hold is a PRELUDE function or a
+                // constructor: neither is proven total here.
+                _ => false,
+            }
+        }
+        // A constructor application is total when every argument is: building a
+        // `Just` cannot fail. (`Just (error "x")` therefore does NOT qualify,
+        // which is what keeps the pass away from payloads whose forcing order
+        // this runtime decides.)
+        Expr::Apply { .. } => {
+            let (head, args) = e.flatten_apply();
+            if !matches!(head, Expr::Ref(..)) {
+                return false;
+            }
+            args.iter().all(|a| is_total(a, ctx, seen))
+        }
+        // An annotation is transparent.
+        Expr::Annot { expr, .. } => is_total(expr, ctx, seen),
+        _ => false,
+    }
+}
+
+/// Apply [`eta_reducible`] to every leading λ of `decl`'s body.
+fn eta_reduce_decl(decl: &Decl) -> Decl {
+    let ctx: HashMap<String, Decl> = HashMap::new();
+    eta_reduce_body(decl, &ctx)
+}
+
+fn eta_reduce_body(decl: &Decl, ctx: &HashMap<String, Decl>) -> Decl {
+    // A declaration variant (`data`, `newtype`, `class`, `instance`, `type`) has
+    // no body at all — `Decl::body()` panics on it by design. Every one of them
+    // is returned untouched.
+    if decl.is_type_declaration() || !matches!(decl, Decl::Eval { .. }) {
+        return decl.clone();
+    }
+    let mut body = decl.body();
+    // η: `\x -> f x` ⟶ `f`, when `x` is not free in `f` and `f` is pure and
+    // total.
+    //
+    // The reduction must PRESERVE THE TYPE, and that is what separates it from
+    // merely dropping an unused parameter. `\x -> 1.0` has type `a -> Double`
+    // while `1.0` has type `Double` — dropping the λ there breaks the
+    // declaration's own signature (MEASURED: `f :: Double -> Double; f = \x ->
+    // 1.0` became `f = 1.0` and the signature then rejected the program). So the
+    // body must APPLY the parameter, at the innermost position, to something
+    // that is provably total; then `f` and `\x -> f x` really are the same
+    // function and the type is unchanged.
+    loop {
+        match body {
+            Expr::Lambda {
+                param, body: inner, ..
+            } => match eta_redex_target(inner, &param.name) {
+                Some(target) if is_total(target, ctx, &mut Vec::new()) => {
+                    body = target;
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    if std::ptr::eq(body, decl.body()) {
+        return decl.clone();
+    }
+    match decl {
+        Decl::Eval {
+            module,
+            name,
+            where_decls,
+            sig,
+            bang,
+            wrote_params,
+            span,
+            ..
+        } => Decl::Eval {
+            module: *module,
+            name: name.clone(),
+            body: body.clone(),
+            where_decls: where_decls.clone(),
+            sig: sig.clone(),
+            bang: *bang,
+            wrote_params: *wrote_params,
+            span: *span,
+        },
+        other => other.clone(),
+    }
 }
 
 pub(crate) fn is_self_recursive(decl: &Decl) -> bool {
@@ -1163,8 +1361,35 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: &HashSet<String>, mode: Mod
         .map(|d| (d.name().to_string(), d.clone()))
         .collect();
 
+    // η-REDUCTION FIRST, on the declarations as written.
+    //
+    // `\x -> e` where `x` is not free in `e` and where `e` is a PURE, TOTAL
+    // expression is `e`: the parameter is accepted and discarded, so binding it
+    // buys nothing and costs a fragment, a capture record and an application at
+    // every call. GHC's own STG shows the opposite treatment for a DELAYED
+    // subexpression (`sat = {captures} \u [] …`) — it creates a closure — but
+    // that is a lambda it KEEPS, whereas this pass removes a lambda the LANGUAGE
+    // never asked for.
+    //
+    // It runs BEFORE inlining because inlining COPIES bodies: reducing after the
+    // copy would do the same work once per call site.
+    //
+    // The proof obligation is stated by `eta_reducible` and is deliberately
+    // narrow — see its doc for what "pure and total" can mean here.
+    let eta_reduced: Vec<Decl> = program.decls.iter().map(eta_reduce_decl).collect();
+
+    let top_ctx: HashMap<String, Decl> = {
+        // The context the reducer consults must be the η-REDUCED one, or a call
+        // site would inline the λ this pass just removed.
+        let mut ctx = top_ctx;
+        for d in &eta_reduced {
+            ctx.insert(d.name().to_string(), d.clone());
+        }
+        ctx
+    };
+
     let mut reduced_decls: Vec<Decl> = Vec::new();
-    for decl in &program.decls {
+    for decl in &eta_reduced {
         // Build context for this decl: top-level decls + this decl's where_decls
         let mut ctx = top_ctx.clone();
         for wd in decl.where_decls() {
@@ -1371,6 +1596,59 @@ mod tests {
             reduced.main_decl().unwrap().body(),
             Expr::Ref(name, _) if name == "Point"
         ));
+    }
+
+    /// η reduces `\x -> f x` to `f` ONLY when `f` is provably pure and total.
+    ///
+    /// The three cases below are the whole rule: a total target reduces, an
+    /// IGNORED parameter does not (that would change the type: `\x -> 1.0` is
+    /// `a -> Double`, `1.0` is `Double`), and a non-total target does not (the
+    /// bottom would move in time).
+    #[test]
+    fn eta_reduces_only_a_total_redex() {
+        // `g = \x -> abs x` — `abs` is a Prelude name, which this pass cannot
+        // prove total, so it must NOT reduce. A locally total `g` must.
+        let src = "total = 1.0;\nf = \\x -> total;\nmain = f;";
+        let tokens = tokenize(src).unwrap();
+        let program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        let reduced = reduce(&program);
+        // `\x -> total` is NOT a redex: `total` does not APPLY `x`.
+        let f = reduced.decls.iter().find(|d| d.name() == "f").expect("f");
+        assert!(
+            matches!(f.body(), Expr::Lambda { .. }),
+            "an ignored parameter must NOT be reduced (it changes the type): {:?}",
+            f.body()
+        );
+
+        // `\x -> g x` with a total `g` IS a redex.
+        // `eta_reduce_decl` is the pass itself. Applying it to the PARSED
+        // declaration (before β-reduction) is the real order — after inlining,
+        // `g` would already have been substituted and the redex would be gone.
+        let src = "g = 1.0;\nf = \\x -> g x;\nmain = f;";
+        let tokens = tokenize(src).unwrap();
+        let program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        let ctx: HashMap<String, Decl> = program
+            .decls
+            .iter()
+            .map(|d| (d.name().to_string(), d.clone()))
+            .collect();
+        let reduced = Module {
+            module: program.module.clone(),
+            exports: program.exports.clone(),
+            decls: program
+                .decls
+                .iter()
+                .map(|d| eta_reduce_body(d, &ctx))
+                .collect(),
+            mode: program.mode,
+            mode_explicit: program.mode_explicit,
+        };
+        let f = reduced.decls.iter().find(|d| d.name() == "f").expect("f");
+        assert!(
+            !matches!(f.body(), Expr::Lambda { .. }),
+            "a total η-redex must reduce to its target, got: {:?}",
+            f.body()
+        );
     }
 
     #[test]

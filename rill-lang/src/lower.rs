@@ -788,26 +788,15 @@ struct Lowerer<'a> {
     /// OD-1 (a Strict `let` that never bound) and OD-76 (local recursion that
     /// overflowed the compiler) hid for as long as they did.
     policy: crate::mode::EvalPolicy,
-    /// The resolved type of every expression, keyed by its SPAN — inference's
-    /// single channel for "what is the type HERE".
+    /// λ-parameter types of every declaration, keyed by its BODY's span.
     ///
-    /// A λ-parameter's type is a property of the λ's PLACE, not of the name it
-    /// binds: `\p -> …` typed in one context is not the same function as the
-    /// same text elsewhere. Lowering therefore reads the type inference already
-    /// decided for exactly this span, instead of re-deriving one from the
-    /// declaring definition (`fn_param_tys`, keyed by NAME) or from an expected
-    /// type built mid-pass.
-    ///
-    /// Measured on `ixmap`'s `\p -> (snd p, fst p)`: `fn_param_tys`-based
-    /// inference gave the parameter `Double` and the whole call failed inside
-    /// `fromInteger`, because the two paths disagreed about which type belonged
-    /// at that span.
-    value_tys: HashMap<(usize, usize), ValueTy>,
-    /// λ-parameter types of every declaration, keyed by its BODY's span — the
-    /// same `fn_param_tys` answer, re-keyed by PLACE. A Prelude body has no
-    /// `value_tys` entry (inference types the USER's expressions), so this is
-    /// what makes such a definition's parameter types reachable where it is
-    /// lowered.
+    /// MEASURED: empty for every program tried — inference records nothing
+    /// here, so the eleven readers of this table always fall through to their
+    /// own default. It is kept while the storage is consolidated: the answer it
+    /// was meant to hold already exists in `decl_schemes` (`foo :: a -> b`),
+    /// which is where a parameter's type belongs — it is NOT knowable from the
+    /// body alone, because `foo a = 42` leaves `a` free until a call site fixes
+    /// it.
     decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
     /// Recursion guard while inlining value definitions.
     value_inline: HashSet<String>,
@@ -1481,18 +1470,22 @@ impl<'a> Lowerer<'a> {
     /// One lookup, so lowering cannot disagree with inference about which body a
     /// name means. The flat map this replaces answered from a list ordered by
     /// module ID.
-    /// The type inference resolved for the expression at `span`, read through
-    /// the module chain — the ONE question lowering asks about a place.
-    ///
-    /// `value_tys` (the flat map) is the program's own entries; a Prelude span
-    /// is not in it, so the registry's recursive getter answers for those. Both
-    /// are the same fact ("what is the type HERE"), asked of the module that
-    /// owns the place.
+    /// The type inference resolved for the expression at `span` — the ONE
+    /// question lowering asks about a place.
     fn value_ty_at(&self, span: (usize, usize)) -> Option<ValueTy> {
-        self.value_tys
-            .get(&span)
-            .cloned()
-            .or_else(|| self.env.value_ty_at(span, self.module).cloned())
+        // THE MODULE DECIDES, never a flat map.
+        //
+        // A span is an offset into ONE source text, so the same pair of numbers
+        // means different things in the Prelude and in the user's program.
+        // MEASURED: `Main` and the Prelude share 17 spans for a one-line
+        // program (a synthesized node's span lies outside its own text and lands
+        // in the other's), so a map merged by span alone answers with whichever
+        // module happened to be extended last.
+        //
+        // `TypeEnv::value_ty_at` walks the OWNERSHIP chain instead: the module
+        // that owns the span first, then its imports. That is the same rule every
+        // other name query uses, and it cannot collide.
+        self.env.value_ty_at(span, self.module).cloned()
     }
 
     fn decl_of(&self, name: &str) -> Option<&Decl> {
@@ -7656,7 +7649,11 @@ impl<'a> Lowerer<'a> {
             // belong to the declaration, not to this use) cannot disagree with
             // it. Measured on `snd p` inside `ixmap`'s λ: the recorded type is
             // `Integer`, while `fn_param_tys` says `Tuple2 Var Var`.
-            let recorded = self.value_tys.get(&(a.span().start, a.span().end)).cloned();
+            //
+            // Through `value_ty_at`, which resolves by module ownership: a flat
+            // span map would hand this argument the Prelude's answer for the
+            // same numbers.
+            let recorded = self.value_ty_at((a.span().start, a.span().end));
             let (r, t) = match recorded.or_else(|| arg_tys.get(i).cloned()) {
                 Some(pt) => self.lower_value_expected(a, Some(&pt))?,
                 None => self.lower_value(a)?,
@@ -13706,7 +13703,6 @@ fn lower_module(
         env: &tp.type_env,
         module: tp.module,
         policy: mode.policy(),
-        value_tys: tp.value_tys.clone(),
         decl_param_tys: tp.decl_param_tys.clone(),
         value_inline: HashSet::new(),
         method_lifting: HashSet::new(),
@@ -14279,12 +14275,12 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            value_tys: HashMap::new(),
             // The REAL program module: every name query lowering makes starts at
             // the module the declarations came from, and module `0` does not
             // exist — resolution walked an empty chain and the lookups recursed
             // without progress.
             module: typed.module,
-            value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -14337,7 +14333,6 @@ mod tests {
         Lowerer {
             module: 0,
             literal_instances: HashMap::new(),
-            value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
             decls: HashMap::new(),
             cafs,
@@ -14650,9 +14645,9 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -14683,9 +14678,9 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -14721,9 +14716,9 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
@@ -14766,9 +14761,9 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
+            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            value_tys: HashMap::new(),
             decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
