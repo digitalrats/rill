@@ -2226,12 +2226,32 @@ class Arrow a where {
     arr: (b -> c) -> a b c;
     first: a b c -> a (Tuple2 b d) (Tuple2 c d);
     compose: a b c -> a c d -> a b d;
+    --  A DEFAULT body is a lambda-nest over the method's parameters (Haskell
+    --  2010 §4.3.1: `cdecl -> (funlhs | var) rhs`, the same shape as any
+    --  definition). Every other class in this Prelude writes it that way —
+    --  `(/=) = \ x -> \ y -> if x == y …`, `min = \ x -> \ y -> …`,
+    --  `succ = \ x -> toEnum …`, `showList = \ xs -> …`.
+    --
+    --  These three did NOT: they were written as an application of the FIRST
+    --  parameter (`k (compose …)`, `f g (compose …)`), which α-converts to
+    --  `\ order0 -> compose (…) (…) (…)` — the body then applied its own first
+    --  parameter as a FUNCTION of the composition's arguments. The signature
+    --  says `second`'s parameter is an ARROW (`a b c`), and `k …` is not how a
+    --  value of arrow type is applied, so the instantiation produced
+    --  `k : a b c` applied to an `a (Tuple2 d b) (Tuple2 d c)`, and dispatch
+    --  failed at the class variable:
+    --
+    --    second (arr (\x -> x + 1.0))  →  cannot resolve method `compose` of
+    --    `Arrow`: the argument type does not apply `a`          (measured)
+    --
+    --  GHC 9.10.3 parses an equivalent body and accepts it, because the ORDER
+    --  there is the lambda's, not the parameter's.
     second: a b c -> a (Tuple2 d b) (Tuple2 d c) =
-        k (compose (compose (arr (\ p -> case p of { (a, b) -> (b, a) })) (first k)) (arr (\ p -> case p of { (a, b) -> (b, a) })));
+        \ k -> compose (compose (arr (\ p -> case p of { (a, b) -> (b, a) })) (first k)) (arr (\ p -> case p of { (a, b) -> (b, a) }));
     both: a b c -> a d e -> a (Tuple2 b d) (Tuple2 c e) =
-        f g (compose (first f) (second g));
+        \ f -> \ g -> compose (first f) (second g);
     fan: a b c -> a b d -> a b (Tuple2 c d) =
-        f g (compose (arr (\ x -> (x, x))) (both f g));
+        \ f -> \ g -> compose (arr (\ x -> (x, x))) (both f g);
 }
 
 instance (Monad m) => Arrow (Kleisli m) where {

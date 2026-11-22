@@ -9818,7 +9818,19 @@ fn infer_apply_expr(
                 if arity > 0 && owned.len() > arity {
                     let head_args: Vec<Expr> = owned[..arity].to_vec();
                     let surplus: Vec<Expr> = owned[arity..].to_vec();
-                    let head_ty = infer_apply_impl(ctx, &name, &head_args, span, None)?;
+                    // A method whose DECLARED arguments are exactly the first
+                    // `arity` of this spine: the call's own expected type is the
+                    // expected type of ITS result, which is exactly what the
+                    // declared application produces. Passing `None` here was
+                    // measured to drop the expectation one level down a nested
+                    // default body: `second`'s `compose (compose (arr …) …) (arr
+                    // …)` reached the INNER `compose` with no expected type
+                    // (measured: the inner `compose` arrived with `expected =
+                    // None` while the outer had
+                    // `Kleisli a (b, c) (b, d)`), so its container stayed an
+                    // unsolved `a` and dispatch reported "the argument type does
+                    // not apply `a`".
+                    let head_ty = infer_apply_impl(ctx, &name, &head_args, span, expected.clone())?;
                     // The surplus applies to the method's RESULT — but only when
                     // that result IS a function. When it is not, this is genuine
                     // over-application and the shared arity rule must report it
