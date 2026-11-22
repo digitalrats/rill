@@ -6714,31 +6714,54 @@ fn default_residuals(
                 "Num" | "Fractional" | "Eq" | "Ord" | "Show" | "Enum" | "Real" | "Integral" | "Ix"
             )
         });
-        // Condition 2 — "at least one of those classes is numeric" — is NOT
-        // enforced here, and that is MEASURED rather than overlooked.
-        //
-        // Every shape tried reaches the same verdict with and without the
-        // check, because a non-numeric variable is never defaulted in the first
-        // place: it is either GENERALISED (Rule 1 — the group's own type
-        // mentions it, `k i = (i == i, i)`), left to a call site, or rejected by
-        // stage 2. A check added here fired on `classes = ["Eq"]` for an
-        // intermediate variable and changed no test — 1682 passed / 8 failed
-        // both ways — so it was removed rather than kept as dead code.
-        //
-        // The guess it was written to fix is real but lives elsewhere: GHC
-        // refuses a non-numeric AMBIGUOUS variable at its INSTANTIATION, and
-        // rill accepts it there and faults at run time instead:
+        // Condition 2 — "at least one of those classes is numeric" — is the one
+        // that decides a NON-numeric set, and it has to be enforced, because
+        // condition 3 alone accepts `{Eq}`, `{Show}`, `{Ix}`. Measured against
+        // GHC 9.10.3:
         //
         //   k i = (i == i, i)
-        //   main = fst (k (error "x"))
-        //     → GHC 9.10.3: Ambiguous type variable 'b0' ... prevents the
-        //       constraint '(Eq b0)' from being solved
-        //     → rill: compiles; the fault surfaces at run time
+        //   main = print (fst (k (error "x")))        → REFUSED: Ambiguous type
+        //                                               variable 'b0' ...
+        //                                               (Eq b0) from being solved
+        //   main = print (fst (k 1))                  → ACCEPTED (Num present)
+        //   main = print (fst (k (1 :: Int)))         → ACCEPTED (type pinned)
+        //   k i = (show i, i); fst (k (error "x"))    → REFUSED (Show only)
         //
-        // That is recorded as an OPEN defect (see
-        // `tests/defaulting_requires_numeric.rs`) — the refusal must happen when
-        // the variable is instantiated, which is later than this function runs.
+        // `error "x"` is what makes the first row ambiguous: it supplies no
+        // `Num`, so `{Eq}` is the whole set. The asymmetry is the rule — a
+        // numeric class licenses the default, a non-numeric one does not.
         //
+        let any_numeric = classes.iter().any(|(c, _, _)| {
+            matches!(
+                c.as_str(),
+                "Num" | "Fractional" | "Real" | "Integral" | "RealFrac" | "Floating" | "RealFloat"
+            )
+        });
+        // A variable that this group is ABOUT TO GENERALISE keeps its
+        // constraint in the scheme: nothing is ambiguous yet, and the call site
+        // is where it must be discharged (or refused). `g = at` is the measured
+        // case — its constraint lives on to a use, and lowering gives the
+        // precise "cannot use ... without applying it" diagnostic.
+        let generalised_here = ctx
+            .decls
+            .iter()
+            .filter(|(n, _)| group.contains(n.as_str()))
+            .any(|(_, sc)| sc.vars.contains(&id));
+        if all_standard && !any_numeric && !fixed.contains(&id) && !generalised_here {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "Ambiguous type variable: `{}` is constrained by `{}` but none of those \
+                     classes is numeric, so no default applies",
+                    ctx.env.type_spelling(&ValueTy::Var(id)),
+                    classes
+                        .iter()
+                        .map(|(c, _, _)| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join("`, `")
+                ),
+                span: first_span,
+            });
+        }
         // Rule 2' applies WITHIN rule 2: the standard-class check above gates
         // it, so a candidate satisfying a user class is still not a default.
         // This gate must come first — running the candidate search before the

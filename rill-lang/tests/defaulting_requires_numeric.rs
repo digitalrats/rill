@@ -58,23 +58,26 @@ fn ix_with_a_numeric_class_defaults() {
 }
 
 #[test]
-#[ignore = "OPEN: the variable is generalised at the definition (Rule 1: `k`'s own type \
-            mentions it), so the ambiguity surfaces only at the USE SITE, which rill \
-            currently accepts. GHC 9.10.3 refuses: Ambiguous type variable 'a0' \
-            preventing (Eq a0) from being solved. The refusal has to happen when the \
-            variable is INSTANTIATED, not when the group closes."]
 fn a_non_numeric_variable_is_never_defaulted() {
-    // (Eq i) with `i` occurring only in the constraint: GHC reports
-    //   Ambiguous type variable 'a0' ... prevents (Eq a0) from being solved.
+    // A REAL program (`main :: IO ()`, a `do` block) where nothing supplies a
+    // type for `i`: `error "x"` gives no `Num`, so `{Eq}` is all `i` has.
     //
-    // `k i = i == i` generalises `a`, so this is not a group-close question:
-    // the constraint set `{Eq}` is non-numeric, and no default may be chosen at
-    // any use site either.
-    let msg = failure("k i = i == i;", "k (error \"x\")");
+    //   GHC 9.10.3: Ambiguous type variable 'b0' ... prevents the constraint
+    //               '(Eq b0)' from being solved            → REFUSED
+    //   with `k 1` or `k (1 :: Int)` instead: ACCEPTED (the numeric class is
+    //   present, or the type is pinned), so the refusal is not "never default".
+    let msg = failure("k i = (i == i, i);", "fst (k (error \"x\"))");
     assert!(
         msg.contains("mbiguous") || msg.contains("Eq"),
         "the diagnostic must name the problem: {msg}"
     );
+    // The other side of the same rule: a numeric class DOES license it.
+    let ffi = ForeignRegistry::<f32>::new();
+    eval_with("k i = (i == i, i);", "fst (k 1)", ffi).expect("Num must license the default");
+    let ffi = ForeignRegistry::<f32>::new();
+    eval_with("k i = (show i, i);", "fst (k (error \"x\"))", ffi)
+        .err()
+        .expect("`Show` alone is not numeric, so it must be refused");
 }
 
 #[test]
