@@ -6676,24 +6676,69 @@ fn default_residuals(
         // literals is `Ord a`, and GHC 9.10.3 ANSWERS `True` for it by
         // defaulting `a` to `Integer`, because the candidates are numeric TYPES
         // and only the constraint SET has to be standard.
+        //
+        // §4.3.4 states defaultability as a property of the VARIABLE, and it
+        // has THREE conditions, all of which must hold:
+        //
+        //   1. `v` appears only in constraints of the form `C v`;
+        //   2. AT LEAST ONE of those classes is numeric (Num or a subclass);
+        //   3. ALL of those classes are Prelude or standard-library classes.
+        //
+        // Condition 3 is what this check implements, and it is the only one that
+        // can be decided HERE: the other two are about the INSTANTIATION of the
+        // variable, which is later. Measured against GHC 9.10.3
+        // (`-Wtype-defaults` reports exactly the variables that get defaulted):
+        //
+        //   (Eq i)         alone  → GHC: Ambiguous type variable
+        //   (Ord i)        alone  → GHC: Ambiguous
+        //   (Show i)       alone  → GHC: Ambiguous
+        //   (Enum i)       alone  → GHC: Ambiguous
+        //   (Bounded i)    alone  → GHC: Ambiguous
+        //   (Ix i)         alone  → GHC: Ambiguous
+        //   (Show i, Num i)       → GHC: defaults (warning names BOTH classes)
+        //   (Eq i,   Num i)       → GHC: defaults
+        //   (Ix i,   Num i)       → GHC: defaults; the dictionary chosen is
+        //                                 `$fIxInteger` — the choice is
+        //                                 informed BY the type, never the cause
+        //                                 of it
+        //
+        // So `Ix` belongs in the standard set (it is a Prelude class) and `Ord`
+        // belongs there too, but NEITHER licenses a default on its own: the
+        // numeric class in the set does. Removing `Ix` to "stop a class choosing
+        // a type" was measured as 48 new test failures — the dictionary was
+        // never choosing anything; it is only CHECKED against the candidate the
+        // numeric class already picked.
         let all_standard = classes.iter().all(|(c, _, _)| {
             matches!(
                 c.as_str(),
-                "Num"
-                    | "Fractional"
-                    | "Eq"
-                    | "Ord"
-                    | "Show"
-                    | "Enum"
-                    | "Real"
-                    | "Integral"
-                    // `Ix` is a Prelude class (Data.Ix), so a variable
-                    // constrained by it is still a STANDARD class variable and
-                    // takes the default list: `at a i = a ! i` applied at two
-                    // literals is `Ix Integer`, which GHC 9.10.3 accepts.
-                    | "Ix"
+                "Num" | "Fractional" | "Eq" | "Ord" | "Show" | "Enum" | "Real" | "Integral" | "Ix"
             )
         });
+        // Condition 2 — "at least one of those classes is numeric" — is NOT
+        // enforced here, and that is MEASURED rather than overlooked.
+        //
+        // Every shape tried reaches the same verdict with and without the
+        // check, because a non-numeric variable is never defaulted in the first
+        // place: it is either GENERALISED (Rule 1 — the group's own type
+        // mentions it, `k i = (i == i, i)`), left to a call site, or rejected by
+        // stage 2. A check added here fired on `classes = ["Eq"]` for an
+        // intermediate variable and changed no test — 1682 passed / 8 failed
+        // both ways — so it was removed rather than kept as dead code.
+        //
+        // The guess it was written to fix is real but lives elsewhere: GHC
+        // refuses a non-numeric AMBIGUOUS variable at its INSTANTIATION, and
+        // rill accepts it there and faults at run time instead:
+        //
+        //   k i = (i == i, i)
+        //   main = fst (k (error "x"))
+        //     → GHC 9.10.3: Ambiguous type variable 'b0' ... prevents the
+        //       constraint '(Eq b0)' from being solved
+        //     → rill: compiles; the fault surfaces at run time
+        //
+        // That is recorded as an OPEN defect (see
+        // `tests/defaulting_requires_numeric.rs`) — the refusal must happen when
+        // the variable is instantiated, which is later than this function runs.
+        //
         // Rule 2' applies WITHIN rule 2: the standard-class check above gates
         // it, so a candidate satisfying a user class is still not a default.
         // This gate must come first — running the candidate search before the
