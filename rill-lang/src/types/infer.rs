@@ -127,23 +127,6 @@ pub struct TypedProgram {
     /// unification settled its class variable (see `record_literal_instance`).
     /// Lowering reads it to convert the exact payload to the right type.
     pub literal_instances: HashMap<(usize, usize), ValueTy>,
-    /// The RESOLVED value type of every expression, keyed by its span. Task 10's
-    /// single channel from inference to lowering; see `Ctx::value_tys`.
-    pub value_tys: HashMap<(usize, usize), ValueTy>,
-    /// The λ-parameter types of every declaration, keyed by the SPAN of its
-    /// BODY.
-    ///
-    /// This is `fn_param_tys` re-keyed by PLACE. `fn_param_tys` answers "what
-    /// are `snd`'s parameters", which is a fact about the DECLARATION and is
-    /// therefore shared by every use — so one call site's types leak into
-    /// another's. The place is what a consumer actually has in hand: lowering
-    /// lowers a lambda AT A SPAN, and a module-level definition's body is such a
-    /// lambda. Keying by the body's own span makes a Prelude definition's
-    /// parameters reachable exactly like a user definition's, which
-    /// `value_tys` alone cannot do — inference types the USER's expressions, so
-    /// a Prelude body has no `value_tys` entry (measured: `snd`'s body span
-    /// 52227..52241 is absent).
-    pub decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
 }
 
 /// Inference context: fresh var supply, definition schemes, local bindings,
@@ -322,9 +305,6 @@ pub(crate) struct Ctx {
     /// 10's single channel from inference to lowering. Written by
     /// `infer_expr_expected`; read by nothing yet (adoptive phase).
     value_tys: HashMap<(usize, usize), ValueTy>,
-    /// λ-parameter types of every declaration, keyed by its BODY's span. See
-    /// [`TypedProgram::decl_param_tys`] for why the key is a place.
-    decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
     /// Whether inference is in a definition group's FINAL pass.
     ///
     /// [`infer_decl_group_inner`] types every body twice — first with placeholder
@@ -525,7 +505,6 @@ impl Ctx {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
-            decl_param_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
             scopes: Vec::new(),
@@ -4693,14 +4672,10 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
     // EVERY Prelude scheme is exposed. A user declaration of the same name does
     // not displace it: both bindings exist, and the resolver reports the
     // ambiguity when the name is used (rule 2).
-    // The Prelude's span→type record, KEPT. A module is a module: what it
-    // resolved is what the next one reads, and dropping it is why a Prelude
-    // body's λ had no entry (measured: 440 entries resolved, none returned).
-    // The keys are source spans, so they cannot collide with the program's.
-    let prelude_value_tys: HashMap<(usize, usize), ValueTy> = prelude_out
-        .as_ref()
-        .map(|out| out.value_tys.clone())
-        .unwrap_or_default();
+    // The Prelude's span→type record is NOT collected here: it went onto the
+    // Prelude's own module when that module was typed, which is where
+    // `TypeEnv::value_ty_at`'s import walk reads it. A second flat copy existed
+    // only to fill `TypedProgram::value_tys`, which no consumer ever read.
     let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> =
         prelude_out.map(|out| out.schemes).unwrap_or_default();
     // STAMP THE OWNING MODULE. The parser ran before this environment existed,
@@ -4858,15 +4833,6 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
             let mut resolved: Vec<ValueTy> =
                 arg_tys.iter().map(|t| ctx.subst.resolve_value(t)).collect();
             resolved.truncate(arity);
-            // The SAME answer, keyed by the BODY's span as well. A consumer
-            // lowers a lambda at a place; for a module-level definition that
-            // place is its body's span, and this is what makes a Prelude
-            // definition reachable by place (its body is absent from
-            // `value_tys`).
-            if let Some(body) = scheme.body.as_ref() {
-                ctx.decl_param_tys
-                    .insert((body.span().start, body.span().end), resolved.clone());
-            }
             fn_param_tys.insert(name, resolved);
         }
     }
@@ -4985,18 +4951,6 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
         dict_selections,
         literal_tys,
         literal_instances: ctx.literal_instances.clone(),
-        // The PROGRAM's own entries are stored on ITS module (below), so every
-        // reader reaches them the way it reaches the Prelude's; this map is the
-        // flat projection lowering keeps for convenience.
-        // The PROGRAM's entries first, then the Prelude's: a span belongs to
-        // one source, so the two sets are disjoint and the order only decides
-        // which wins if that ever changes.
-        value_tys: {
-            let mut all = prelude_value_tys;
-            all.extend(ctx.value_tys.clone());
-            all
-        },
-        decl_param_tys: ctx.decl_param_tys.clone(),
     })
 }
 
@@ -13679,7 +13633,6 @@ mod tests {
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
             value_tys: HashMap::new(),
-            decl_param_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
             scopes: Vec::new(),

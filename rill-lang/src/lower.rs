@@ -788,16 +788,6 @@ struct Lowerer<'a> {
     /// OD-1 (a Strict `let` that never bound) and OD-76 (local recursion that
     /// overflowed the compiler) hid for as long as they did.
     policy: crate::mode::EvalPolicy,
-    /// λ-parameter types of every declaration, keyed by its BODY's span.
-    ///
-    /// MEASURED: empty for every program tried — inference records nothing
-    /// here, so the eleven readers of this table always fall through to their
-    /// own default. It is kept while the storage is consolidated: the answer it
-    /// was meant to hold already exists in `decl_schemes` (`foo :: a -> b`),
-    /// which is where a parameter's type belongs — it is NOT knowable from the
-    /// body alone, because `foo a = 42` leaves `a` free until a call site fixes
-    /// it.
-    decl_param_tys: HashMap<(usize, usize), Vec<ValueTy>>,
     /// Recursion guard while inlining value definitions.
     value_inline: HashSet<String>,
     /// Recursion guard for typeclass method inlining: resolved (class, type,
@@ -5667,15 +5657,12 @@ impl<'a> Lowerer<'a> {
                 // as fallbacks for a λ that has no recorded type (a synthesized
                 // node, or a position inference never visited).
                 let recorded_params: Option<Vec<ValueTy>> =
-                    match self.decl_param_tys.get(&(span.start, span.end)) {
-                        Some(tys) => Some(tys.clone()),
-                        None => match self.value_ty_at((span.start, span.end)) {
-                            Some(ty @ ValueTy::Thunk(..)) => {
-                                let (flat, _) = crate::types::ty::flatten_thunk(&ty);
-                                Some(flat.iter().map(|a| (*a).clone()).collect())
-                            }
-                            _ => None,
-                        },
+                    match self.value_ty_at((span.start, span.end)) {
+                        Some(ty @ ValueTy::Thunk(..)) => {
+                            let (flat, _) = crate::types::ty::flatten_thunk(&ty);
+                            Some(flat.iter().map(|a| (*a).clone()).collect())
+                        }
+                        _ => None,
                     };
                 if let Some(tys) = &recorded_params {
                     // Each Lambda level has its OWN span (`\a -> \b -> e` gives
@@ -6768,12 +6755,7 @@ impl<'a> Lowerer<'a> {
                 "cannot inline `{name}` (bang parameter); it needs the closure form"
             )));
         }
-        let recorded = self
-            .decl_param_tys
-            .get(&(decl.body().span().start, decl.body().span().end))
-            .or_else(|| self.fn_param_tys.get(name))
-            .cloned()
-            .unwrap_or_default();
+        let recorded = self.fn_param_tys.get(name).cloned().unwrap_or_default();
         // ONE instantiation map for the WHOLE scheme: parameters AND result.
         //
         // Instantiating the parameters alone leaves the result naming an
@@ -13703,7 +13685,6 @@ fn lower_module(
         env: &tp.type_env,
         module: tp.module,
         policy: mode.policy(),
-        decl_param_tys: tp.decl_param_tys.clone(),
         value_inline: HashSet::new(),
         method_lifting: HashSet::new(),
         constrained_lifting: HashSet::new(),
@@ -14275,13 +14256,11 @@ mod tests {
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
-            value_tys: HashMap::new(),
             // The REAL program module: every name query lowering makes starts at
             // the module the declarations came from, and module `0` does not
             // exist — resolution walked an empty chain and the lookups recursed
             // without progress.
             module: typed.module,
-            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             main_decls: typed.main_decls.clone(),
@@ -14333,7 +14312,6 @@ mod tests {
         Lowerer {
             module: 0,
             literal_instances: HashMap::new(),
-            decl_param_tys: HashMap::new(),
             decls: HashMap::new(),
             cafs,
             fragment_intern: HashMap::new(),
@@ -14645,10 +14623,8 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
-            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),
@@ -14678,10 +14654,8 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
-            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),
@@ -14716,10 +14690,8 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
-            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),
@@ -14761,10 +14733,8 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let cafs = typed.cafs.clone();
         let reduced = reduce_with_cafs(&typed.program, &cafs);
         let tp = crate::types::infer::TypedProgram {
-            value_tys: HashMap::new(),
             module: 0,
             main_decls: Vec::new(),
-            decl_param_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             program: reduced,
             decl_schemes: typed.decl_schemes.clone(),
