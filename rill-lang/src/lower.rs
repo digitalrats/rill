@@ -871,7 +871,6 @@ struct Lowerer<'a> {
     /// region's payload type `a`, from inference. Lowering has no substitution,
     /// so this is the only source of the payload type (the lowered `ST` record
     /// type carries no argument).
-    runst_payload_tys: HashMap<(usize, usize), ValueTy>,
     /// Whether lowering lowered an `arrayFromAssocs` call (the M8 polymorphic
     /// array construction). Set during `value_builtin` name resolution; the
     /// assembly step appends one synthetic hole fragment when set and points
@@ -1646,8 +1645,9 @@ impl<'a> Lowerer<'a> {
     /// Like `runST`, the phantom-`s` lambda is dropped at lowering: the body is
     /// the region computation and the emitted `RunSTArray` effect freezes its
     /// `STArray` result into an immutable `Array i e`. Inference already
-    /// rejected a body that is not an `ST s (STArray s i e)` computation and
-    /// recorded the frozen result type in `runst_payload_tys`.
+    /// rejected a body that is not an `ST s (STArray s i e)` computation, and
+    /// the frozen `Array i e` is the type it recorded for this application, so
+    /// it is read from `value_ty_at` like any other expression's type.
     fn lower_runst_array(
         &mut self,
         call_args: &[Expr],
@@ -1662,7 +1662,7 @@ impl<'a> Lowerer<'a> {
         // The action is passed directly: `runSTArray :: (forall s. ST s
         // (STArray s i e)) -> Array i e`, and the phantom has no runtime form.
         let lam = &call_args[0];
-        let Some(payload) = self.runst_payload_tys.get(&(span.start, span.end)).cloned() else {
+        let Some(payload) = self.value_ty_at((span.start, span.end)) else {
             return Err(CompileError::Type {
                 msg: "runSTArray body must be an `ST s (STArray s i e)` computation".into(),
                 span,
@@ -3242,12 +3242,17 @@ impl<'a> Lowerer<'a> {
                     // The action is passed DIRECTLY (`(forall s. ST s a) -> a`);
                     // the phantom has no runtime representation, so the region
                     // result is that value.
+                    //
+                    // There is no "body that is not `ST`-headed" case: GHC
+                    // 9.10.3 rejects `runST (1.0 :: Double)` ("Couldn't match
+                    // expected type: ST s a0 with actual type: Double", measured
+                    // and pinned by `runst_region_compiles_ok`), and rill's
+                    // inference refuses it at the same place, so a body reaching
+                    // lowering IS an `ST s a` computation. The record below is
+                    // therefore always present — the erasure it used to fall
+                    // back to is unreachable.
                     let lam = &call_args[0];
-                    let payload = self.runst_payload_tys.get(&(span.start, span.end)).cloned();
-                    // Legacy shape (`runST (fn s -> 1.0)`): no ST computation
-                    // was inferred, so the lambda body IS the region result —
-                    // the phantom has no runtime representation. Downstream
-                    // inference already rejected an escaping phantom.
+                    let payload = self.value_ty_at((span.start, span.end));
                     let (body_reg, body_ty) = self.lower_value_expected(lam, expected)?;
                     let Some(payload) = payload else {
                         return Ok((body_reg, body_ty));
@@ -13708,7 +13713,6 @@ fn lower_module(
         anchor_types: HashMap::new(),
         anchor_compiling: HashSet::new(),
         recursive_locals,
-        runst_payload_tys: tp.runst_payload_tys.clone(),
         uses_array_hole: false,
         array_hole_frag: None,
     };
@@ -14269,7 +14273,6 @@ mod tests {
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14353,7 +14356,6 @@ mod tests {
             anchor_types: HashMap::new(),
             anchor_compiling: HashSet::new(),
             recursive_locals: HashSet::new(),
-            runst_payload_tys: HashMap::new(),
             uses_array_hole: false,
             array_hole_frag: None,
         }
@@ -14632,7 +14634,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14663,7 +14664,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14699,7 +14699,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
@@ -14742,7 +14741,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             fn_param_tys: typed.fn_param_tys.clone(),
             shared_cell_result_tys: typed.shared_cell_result_tys.clone(),
-            runst_payload_tys: typed.runst_payload_tys.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),

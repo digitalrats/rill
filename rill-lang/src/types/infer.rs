@@ -75,7 +75,6 @@ pub struct TypedProgram {
     /// `RunST`/`RunSTArray` effect and returns this type; the lowered `ST`
     /// record type alone does not carry the payload (it appears only in the
     /// `unST` field's type).
-    pub runst_payload_tys: HashMap<(usize, usize), ValueTy>,
     /// The evaluation mode this program was compiled under (the file pragma,
     /// or the API-supplied mode when the file carries none).
     pub mode: Mode,
@@ -216,7 +215,6 @@ pub(crate) struct Ctx {
     /// unification substitution, so this is the only record of the result
     /// type: the `ST` record's own lowered type carries no argument (its `a`
     /// lives only inside the `unST` field type).
-    runst_payload_tys: HashMap<(usize, usize), ValueTy>,
     /// The SCOPE STACK: one entry per enclosing `let`/`where` group.
     ///
     /// A nested group's bindings SHADOW the enclosing scope instead of colliding
@@ -495,7 +493,6 @@ impl Ctx {
             type_var_bindings: vec![HashMap::new()],
             retry_inferred_decls: HashSet::new(),
             mode,
-            runst_payload_tys: HashMap::new(),
             nested_group_depth: 0,
             given: Vec::new(),
             in_instance_body: false,
@@ -4946,7 +4943,6 @@ pub fn infer_program(program: &Module, mode: Mode) -> Result<TypedProgram, Compi
         type_env: env,
         fn_param_tys,
         shared_cell_result_tys,
-        runst_payload_tys: ctx.runst_payload_tys.clone(),
         mode,
         dict_selections,
         literal_tys,
@@ -5853,25 +5849,11 @@ fn refresh_value_tys(ctx: &mut Ctx) {
             ctx.value_tys.insert(k, resolved);
         }
     }
-    // The SAME re-resolution for the `runSTArray` payload record. It is written
-    // while the body is being inferred, so an index the body never pinned
-    // (`newListArray (Pair 0 2) xs` leaves `i` free until the `Ix i` constraint
-    // is defaulted) is stored as a VARIABLE. Lowering reads this record to build
-    // the frozen `Array i e`, and a variable there meant the frozen array's
-    // index never matched the `Ix` instance the defaulting pass had just chosen.
-    //
-    // Measured: `runSTArray (newListArray ((0, 2)) [1.0, 2.0, 3.0]) ! 1` reported
-    // `no instance of Ix for type Tuple2` — the head of a still-variable
-    // `Tuple2 i i` — while the same expression through `listArray` compiled,
-    // because there the instance is chosen at the call site rather than
-    // defaulted later. GHC 9.10.3 answers 2.0 for both.
-    let keys: Vec<(usize, usize)> = ctx.runst_payload_tys.keys().copied().collect();
-    for k in keys {
-        if let Some(v) = ctx.runst_payload_tys.get(&k).cloned() {
-            let resolved = subst.resolve_value(&v);
-            ctx.runst_payload_tys.insert(k, resolved);
-        }
-    }
+    // The `runSTArray` payload needs no separate record: it IS the type of the
+    // `runSTArray` application, which `value_tys` already holds at that span and
+    // which the loop above has just re-resolved. A second map carried the same
+    // answer and had to be re-resolved in step — measured identical at every
+    // `runST`/`runSTArray` span in three programs.
 }
 
 fn infer_decl_group(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), CompileError> {
@@ -7800,16 +7782,17 @@ fn infer_literal(
 /// [`Ctx::value_tys`].
 ///
 /// This is Task 10's one channel: lowering has no unification substitution, so
-/// today it asks inference for an answer through seven parallel maps
-/// (`literal_tys`, `literal_instances`, `runst_payload_tys`, `fn_param_tys`,
-/// `dict_selections`, `shared_cell_result_tys`, `decl_schemes`). Every defect the
-/// Task 7 work hit — `h + 2.5`, `Ix` across a `runSTArray` lambda, `!` inside a
-/// fragment — is one of those maps missing. Recording the type of EVERY
+/// it asks inference for an answer through the maps that remain
+/// (`literal_tys`, `literal_instances`, `fn_param_tys`, `dict_selections`,
+/// `shared_cell_result_tys`, `decl_schemes`). Recording the type of EVERY
 /// expression, keyed by its span, gives lowering the same answer everywhere.
 ///
-/// The recording is ADOPTIVE while the maps still exist: it writes only, and
-/// nothing reads it yet. Each later step points one consumer at it and deletes
-/// the map it replaces.
+/// The consolidation is in progress: `TypedProgram::value_tys`,
+/// `decl_param_tys` and `runst_payload_tys` have been deleted here, each after
+/// proving it either had no reader or answered the same thing `value_tys` does
+/// at the same span. What remains is listed above, and each entry survives
+/// because its question is NOT "what is the type of this expression" — it is
+/// "which declaration", "which class instance", or "what is this literal".
 fn infer_expr_expected(
     ctx: &mut Ctx,
     e: &Expr,
@@ -10607,8 +10590,6 @@ fn infer_apply_impl_inner(
                     span,
                 });
             }
-            ctx.runst_payload_tys
-                .insert((span.start, span.end), frozen.clone());
             return Ok(ArrowTy::value_channel(frozen));
         }
         // Check-escaping. See `escapes_the_region`: what escapes a region is a
@@ -10626,11 +10607,9 @@ fn infer_apply_impl_inner(
         }
         if is_st {
             // The region computes an `a`: the phantom and the state token are
-            // erased from the static type, leaving a plain value channel.
-            // Record the payload type for lowering, which has no substitution
-            // of its own (`body_ty` alone is a bare `ST` head).
-            ctx.runst_payload_tys
-                .insert((span.start, span.end), resolved.clone());
+            // erased from the static type, leaving a plain value channel. This
+            // result IS the payload lowering reads — `value_tys` records it at
+            // this span by the ordinary path, so no separate record is kept.
             return Ok(ArrowTy::value_channel(resolved));
         }
         // Legacy erasure (a body that is not an `ST` computation, e.g. the
@@ -13623,7 +13602,6 @@ mod tests {
             type_var_bindings: vec![HashMap::new()],
             retry_inferred_decls: HashSet::new(),
             mode: Mode::Strict,
-            runst_payload_tys: HashMap::new(),
             nested_group_depth: 0,
             given: Vec::new(),
             in_instance_body: false,
