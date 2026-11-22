@@ -1326,6 +1326,47 @@ pub enum ValueInstr {
         /// Source value register (cleared by the move).
         src: usize,
     },
+    /// Park the top of the operand stack in an addressable spill slot.
+    ///
+    /// The stack model is "consume operands from the top, leave the result
+    /// there", and one shape does not fit it: a value computed EARLY and
+    /// consumed LATE, with other values pushed in between. `concat "[" x "]"`
+    /// is the measured case — `x` and the `fold` that concatenates it are not
+    /// adjacent, so two `pop`s cannot reach both.
+    ///
+    /// `ValueSpill` is the escape hatch, and it is DELIBERATE rather than a
+    /// fallback to registers: a spill names one frame-local slot
+    /// ([`FragmentIr::spill_slots`]) that is only reachable while the frame it
+    /// belongs to is live, so it cannot outlive its frame the way a register
+    /// could.
+    ///
+    /// Stack effect: pops 1, pushes 0 — the value now lives in the slot.
+    ///
+    /// [`FragmentIr::spill_slots`]: FragmentIr::spill_slots
+    ValueSpill {
+        /// The spill slot to park the value in.
+        slot: usize,
+        /// The value register the stack's top came from — kept so the existing
+        /// register-addressed executor can carry this instruction until the
+        /// stack switch. Always equal to the top of the stack in the stack
+        /// model.
+        src: usize,
+    },
+    /// Bring a spilled value back to the top of the operand stack.
+    ///
+    /// The counterpart of [`ValueSpill`](Self::ValueSpill): pushes a COPY, so
+    /// the slot keeps its own reference and can be reloaded again (a value used
+    /// twice). Dropping the last reference is the slot's business, not this
+    /// instruction's.
+    ///
+    /// Stack effect: pops 0, pushes 1.
+    ValueReload {
+        /// The spill slot to read.
+        slot: usize,
+        /// The value register the reloaded value is written to — same purpose
+        /// as [`ValueSpill::src`](Self::ValueSpill).
+        dst: usize,
+    },
     /// Dispatch a collection operation.
     ValueCallBuiltin {
         /// Destination value register.
@@ -1522,6 +1563,7 @@ impl ValueInstr {
             | ValueReadCell { .. }
             | ValueCreateBuiltin { .. }
             | ValueCreateBuiltinCallable { .. }
+            | ValueReload { .. }
             | ValuePushScope
             | ValuePopScope
             | ValueSetError
@@ -1601,6 +1643,7 @@ impl ValueInstr {
             | ValueFault { src, .. }
             | ValueMove { src, .. }
             | ValueForce { src, .. }
+            | ValueSpill { src, .. }
             | ValueBufferUn { src, .. }
             | ValueBufferFill { src, .. } => f(*src),
 
@@ -1669,6 +1712,7 @@ impl ValueInstr {
             ValueWriteCell { .. }
             | ValueUpdateField { .. }
             | ValueDrop { .. }
+            | ValueSpill { .. }
             | ValuePushScope
             | ValuePopScope
             | ValueSetError
@@ -1686,6 +1730,7 @@ impl ValueInstr {
             ValueWriteCell { .. }
             | ValueUpdateField { .. }
             | ValueDrop { .. }
+            | ValueSpill { .. }
             | ValuePushScope
             | ValuePopScope
             | ValueSetError
@@ -1733,6 +1778,7 @@ impl ValueInstr {
             | ValueConstructData { dst, .. }
             | ValueProject { dst, .. }
             | ValueUnwrap { dst, .. }
+            | ValueReload { dst, .. }
             | ValueApply { dst, .. }
             | ValueMakeClosure { dst, .. }
             | ValueListLit { dst, .. }
@@ -1815,6 +1861,17 @@ pub struct FragmentIr {
     /// (the lambda's free variables, one per env Record field). Drives the
     /// build-time arena capacity bound.
     pub num_capture_cells: usize,
+    /// Addressable spill slots, one per [`ValueSpill`](ValueInstr::ValueSpill)
+    /// site this body needs.
+    ///
+    /// A spill slot is FRAME-LOCAL: it belongs to the invocation, is reachable
+    /// only while that frame is live, and dies with it. That is what keeps it
+    /// distinct from the register model — a register could outlive the frame
+    /// that wrote it, which is how a stale slot came to be read.
+    ///
+    /// Zero for every body the stack model already covers (all but the measured
+    /// seams), so a body that re-associates nothing pays nothing.
+    pub spill_slots: usize,
 }
 
 /// A named function value: reference to a lowering-time definition.

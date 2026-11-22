@@ -246,6 +246,7 @@ mod tests {
             num_value_regs: 3,
             result_reg: Some(2),
             num_capture_cells: 0,
+            spill_slots: 0,
         };
         let (v, cost) = check_fragment(&frag);
         assert!(v.is_empty(), "unexpected violations: {v:?}");
@@ -274,6 +275,7 @@ mod tests {
             num_value_regs: 11,
             result_reg: Some(0),
             num_capture_cells: 0,
+            spill_slots: 0,
         };
         let (v, _) = check_fragment(&frag);
         assert!(
@@ -296,6 +298,7 @@ mod tests {
             num_value_regs: 2,
             result_reg: Some(1),
             num_capture_cells: 0,
+            spill_slots: 0,
         };
         let (v, cost) = check_fragment(&frag);
         assert!(v.is_empty(), "unexpected violations: {v:?}");
@@ -315,6 +318,7 @@ mod tests {
             num_value_regs: 1,
             result_reg: Some(0),
             num_capture_cells: 0,
+            spill_slots: 0,
         };
         let a = std::sync::Arc::new(a);
         let (v, t) = measure(std::slice::from_ref(&a), 4);

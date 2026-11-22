@@ -131,6 +131,7 @@ fn entry_decl(
                 num_value_regs,
                 result_reg: Some(result_reg),
                 num_capture_cells: 0,
+                spill_slots: 0,
             }),
         }],
         vec![name.to_string()],
@@ -3000,6 +3001,41 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             if let Some(r) = world.value_regs[*src + base].take() {
                 drops.push(r);
             }
+        }
+        ValueInstr::ValueSpill { slot, src } => {
+            // Park the value in a FRAME-LOCAL slot. The slot is addressed by
+            // index within the current frame's spill area (`spill_base`), so
+            // two nested frames cannot see each other's spills — which is the
+            // property that makes this a spill and not a register.
+            //
+            // Ownership MOVES into the slot: the register is cleared, exactly
+            // as `ValueMove` clears its source, so a spill cannot be read twice
+            // through the register path by accident.
+            let Some(r) = world.value_regs[*src + base].take() else {
+                // Nothing to spill. A reload would read `None`, which is the
+                // same detectable no-op an unbound operand produces.
+                return;
+            };
+            let at = world.spill_base + slot;
+            if let Some(old) = world.spill_slots.get_mut(at).and_then(|s| s.replace(r)) {
+                drops.push(old);
+            }
+        }
+        ValueInstr::ValueReload { slot, dst } => {
+            // Push a COPY back to the register: the slot keeps its own
+            // reference, so one spill can feed several reloads (a value used
+            // twice). The last reference is released when the frame ends.
+            let at = world.spill_base + slot;
+            let restored = world
+                .spill_slots
+                .get(at)
+                .copied()
+                .flatten()
+                .and_then(|r| world.arena.copy(r).ok());
+            if let Some(old) = world.value_regs[*dst + base].take() {
+                drops.push(old);
+            }
+            world.value_regs[*dst + base] = restored;
         }
         ValueInstr::ValueMatch { dst, slot, ctor } => {
             // v1 static dispatch: the scrutinee's constructor is statically
@@ -7991,6 +8027,14 @@ fn run_call<T: Transcendental, const BUF: usize>(
     }
     let saved_cells_base = world.frag_cells_base;
     world.frag_cells_base = cell_base;
+    // 1b. Open this frame's spill area. Every slot is cleared on entry, so a
+    // recycled arena slot cannot be read as a stale spill.
+    let saved_spill_base = world.spill_base;
+    let spill_from = world.spill_slots.len();
+    world.spill_base = spill_from;
+    world
+        .spill_slots
+        .resize(spill_from + frag.spill_slots, None);
     // 2. The pre-sized store guarantees the reserved slice is available here.
     world.value_regs_top = top;
     // 3. Value args: bind the fragment's leading registers. Each copy is a
@@ -8043,6 +8087,14 @@ fn run_call<T: Transcendental, const BUF: usize>(
     world.frag_cells_base = saved_cells_base;
     for c in world.frag_cells.drain(cell_base..) {
         world.arena.drop_ref(c);
+    }
+    // Release this frame's spills. A spill belongs to the invocation that made
+    // it, so returning is exactly when its slot stops existing.
+    world.spill_base = saved_spill_base;
+    for s in world.spill_slots.drain(spill_from..) {
+        if let Some(r) = s {
+            world.arena.drop_ref(r);
+        }
     }
     result
 }
@@ -8428,6 +8480,7 @@ mod closure_dispatch_tests {
                 num_value_regs: 1,
                 result_reg: Some(0),
                 num_capture_cells: 0,
+                spill_slots: 0,
             })],
             array_hole_frag: None,
         };
@@ -8510,6 +8563,7 @@ mod closure_dispatch_tests {
                     num_value_regs: 2,
                     result_reg: Some(1),
                     num_capture_cells: 0,
+                    spill_slots: 0,
                 }),
                 // Applied body: echo the single argument.
                 std::sync::Arc::new(FragmentIr {
@@ -8522,6 +8576,7 @@ mod closure_dispatch_tests {
                     num_value_regs: 1,
                     result_reg: Some(0),
                     num_capture_cells: 0,
+                    spill_slots: 0,
                 }),
             ],
             array_hole_frag: None,
@@ -8540,6 +8595,145 @@ mod value_track_tests {
     use crate::ir::{Ir, StateLayout, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
     use crate::program::WorldConfig;
 
+    /// [`prog_with`] with spill slots, for the instructions that park a value.
+    fn prog_with_spills(
+        value_blocks: Vec<ValueBlock>,
+        entry: usize,
+        num_value_regs: usize,
+        spill_slots: usize,
+    ) -> (Ir, WorldState<f32, 256>) {
+        let (mut decls, exports) = entry_decl("main", value_blocks, num_value_regs, 0);
+        if let Some(frag) = decls[0].fragment.as_mut() {
+            frag.spill_slots = spill_slots;
+        }
+        let ir = Ir {
+            names: Default::default(),
+            decls,
+            exports,
+            state: StateLayout::default(),
+            builtins: Vec::new(),
+            params: Vec::new(),
+            num_value_regs,
+            value_funcs: Vec::new(),
+            fragments: Vec::new(),
+            array_hole_frag: None,
+            max_call_regs: 8,
+            value_state: ValueLayout {
+                capacity: 64,
+                buffer_budget: 256,
+            },
+            num_buffers: 0,
+            dicts: Vec::new(),
+            dict_gaps: Vec::new(),
+        };
+        let mut world = WorldState::<f32, 256>::new(crate::program::WorldConfig::default());
+        world.seat(&ir).expect("seat");
+        (ir, world)
+    }
+
+    #[test]
+    fn a_spilled_value_survives_until_it_is_reloaded() {
+        // The shape the stack model cannot express on its own: a value computed
+        // FIRST and consumed LATER, with other values produced in between.
+        // `concat "[" x "]"` is the measured case. Spill parks it; Reload brings
+        // it back, and it is still the same value.
+        let (ir, mut world) = prog_with_spills(
+            vec![ValueBlock {
+                instrs: vec![
+                    // The value to reuse, produced early.
+                    ValueInstr::ValueConstInt { dst: 0, value: 7 },
+                    ValueInstr::ValueSpill { slot: 0, src: 0 },
+                    // Unrelated work in between: the register is reused, so a
+                    // reload that read the register instead of the slot would
+                    // see 9.
+                    ValueInstr::ValueConstInt { dst: 0, value: 9 },
+                    ValueInstr::ValueReload { slot: 0, dst: 1 },
+                ],
+                term: ValueTerm::Halt,
+                depth_in: 0,
+                depth_out: 1,
+            }],
+            0,
+            2,
+            1,
+        );
+        // `run_call` opens a frame's spill area; driving `run_blocks` directly
+        // (this test's point is the two instructions, not the call) must do the
+        // same one line.
+        world.spill_base = 0;
+        world.spill_slots.resize(1, None);
+        let mut drops = Vec::new();
+        run_blocks(
+            &ir,
+            &mut world,
+            &ir.decl("main")
+                .unwrap()
+                .fragment
+                .clone()
+                .unwrap()
+                .value_blocks,
+            0,
+            0,
+            &mut drops,
+        );
+        let expected = crate::arena::Value::Int(7);
+        assert_eq!(
+            world.value_regs[1].and_then(|r| world.arena.get(r)),
+            Some(&expected),
+            "the reload must return the SPILLED value, not whatever took its register"
+        );
+        assert_eq!(
+            world.value_regs[0].and_then(|r| world.arena.get(r)),
+            Some(&crate::arena::Value::Int(9)),
+            "the spill must not disturb the register it was taken from's new value"
+        );
+    }
+
+    #[test]
+    fn one_spill_can_feed_two_reloads() {
+        // A value used twice: the slot keeps its own reference, so every reload
+        // pushes a COPY and the slot stays valid.
+        let (ir, mut world) = prog_with_spills(
+            vec![ValueBlock {
+                instrs: vec![
+                    ValueInstr::ValueConstInt { dst: 0, value: 5 },
+                    ValueInstr::ValueSpill { slot: 0, src: 0 },
+                    ValueInstr::ValueReload { slot: 0, dst: 1 },
+                    ValueInstr::ValueReload { slot: 0, dst: 2 },
+                ],
+                term: ValueTerm::Halt,
+                depth_in: 0,
+                depth_out: 0,
+            }],
+            0,
+            3,
+            1,
+        );
+        world.spill_base = 0;
+        world.spill_slots.resize(1, None);
+        let mut drops = Vec::new();
+        run_blocks(
+            &ir,
+            &mut world,
+            &ir.decl("main")
+                .unwrap()
+                .fragment
+                .clone()
+                .unwrap()
+                .value_blocks,
+            0,
+            0,
+            &mut drops,
+        );
+        for reg in [1, 2] {
+            assert_eq!(
+                world.value_regs[reg].and_then(|r| world.arena.get(r)),
+                Some(&crate::arena::Value::Int(5)),
+                "reload {reg} must see the spilled value"
+            );
+        }
+    }
+
     fn prog_with(
         value_blocks: Vec<ValueBlock>,
         entry: usize,
@@ -8554,6 +8748,7 @@ mod value_track_tests {
                 num_value_regs,
                 result_reg: Some(0),
                 num_capture_cells: 0,
+                spill_slots: 0,
             }),
         }];
         let ir = Ir {
@@ -9362,6 +9557,7 @@ mod lazy_track_tests {
             num_value_regs: 1,
             result_reg: Some(0),
             num_capture_cells: 0,
+            spill_slots: 0,
         })
     }
 
@@ -9610,6 +9806,7 @@ mod lazy_track_tests {
             num_value_regs: 3,
             result_reg: Some(2),
             num_capture_cells: 0,
+            spill_slots: 0,
         });
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![frag0, const7_fragment()]);
         let (t, cell) = alloc_thunk(&ir, &mut world, ThunkState::Unforced);
@@ -9672,6 +9869,7 @@ mod lazy_track_tests {
             num_value_regs: 1,
             result_reg: Some(0),
             num_capture_cells: 1,
+            spill_slots: 0,
         })
     }
 
