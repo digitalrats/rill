@@ -740,7 +740,7 @@ fn the_accessor_feeds_a_condition() {
 // shapes — so a custom index type faults cleanly ("unsupported index type")
 // instead of being flattened.
 #[test]
-fn q1_user_ix_instances_keep_reads_working_but_array_construction_faults() {
+fn q1_user_ix_instances_drive_both_reads_and_construction() {
     // A user `Ix Idx` over a NULLARY type with deliberately trivial bodies.
     //
     // Haskell 2010 §4.3.2 requires every instance head to have the form
@@ -777,13 +777,22 @@ fn q1_user_ix_instances_keep_reads_working_but_array_construction_faults() {
         "the user Ix instance must drive the language-side read"
     );
 
-    // Construction: the very same index type is out of the interpreter's shape
-    // table, so `array` faults cleanly instead of flattening the custom index.
-    let msg = fault(&format!(
-        "{ix}\nbounds_ref = {bounds};\nmain = array bounds_ref [({index}, 9.0)];"
+    // Construction: GHC 9.10.3 ACCEPTS this too, and reads the value back
+    // through the user's `index` (measured: `array bnds [(Idx 0 0, 9.0)]` then
+    // `! (Idx 0 0)` prints 9.0). The interpreter used to fault here with
+    // "unsupported index type" because construction offsets were resolved
+    // against a shape table instead of the language-side `Ix` instance; that
+    // fault left, and the test's expectation went with it.
+    //
+    // Kept as an assertion rather than deleted because it is the guarantee GHC
+    // gives: what `array` stores, `!` reads back — through the SAME instance,
+    // so a reader and a writer cannot disagree about the offset.
+    let (_prog, v) = run(&format!(
+        "{ix}\nbounds_ref = {bounds};\nix_ref = {index};\nmain = (array bounds_ref [((Idx 0.0 0.0), 9.0)]) ! (Idx 0.0 0.0);"
     ));
-    assert!(
-        msg.contains("arrayFromAssocs") && msg.contains("unsupported index type"),
-        "expected the unsupported index type fault for a custom-index array, got: {msg}"
+    assert_eq!(
+        v,
+        Value::Double(9.0),
+        "a custom-index array must be built and read through the same user Ix instance"
     );
 }

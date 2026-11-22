@@ -1037,15 +1037,29 @@ fn a_where_bound_helper_used_only_inside_a_kernel_argument_survives() {
 }
 
 #[test]
-fn a_class_method_demand_inside_a_kernel_argument_is_seen() {
+fn a_class_method_demand_inside_a_kernel_argument_is_seen_and_discharged() {
     // `body_carries_class_demand` decides whether a signature-less curried def
     // needs per-call-site specialization. The `Ix` demand below (`a ! i`)
-    // lives ONLY in `gcd`'s argument. When the walker sees it, a bare
-    // reference is rejected as a class-constrained definition that must be
-    // applied; when it does not, the body is lowered as an ordinary value and
-    // dies in the `Ix` dispatch with an opaque missing-default message.
-    rejects_with(
-        "at a i = gcd (a ! i) (16 :: Integer);\ng = at;\nmain = do { write (Just (show (g (listArray ((0, 2)) [(8 :: Integer), (8 :: Integer), (3 :: Integer)]) 1))) stdout; return () };",
-        "cannot use class-constrained definition `at` without applying it",
+    // lives ONLY in `gcd`'s argument, so the walker MUST see it: a walk that
+    // stops at the kernel argument would lower the body as an ordinary value
+    // and die in the `Ix` dispatch with an opaque missing-default message.
+    //
+    // The verdict is NOT a rejection, and the earlier expectation of one was
+    // wrong: `gcd` contributes `Integral`, a NUMERIC class, so this call has a
+    // default and GHC 9.10.3 accepts it —
+    //
+    //   at :: forall {i}. Ix i => Array i Integer -> i -> Integer
+    //   g  :: Array Integer Integer -> Integer -> Integer
+    //   main = print (g (listArray (0,2) [8,8,3 :: Integer]) 1)   →  8
+    //
+    // (measured: accepted, and prints 8). The demand on `i` is discharged by
+    // defaulting it to `Integer`, then `Ix Integer` holds.
+    assert_eq!(
+        run(
+            "at a i = gcd (a ! i) (16 :: Integer);\ng = at;\n\
+             main = do { write (Just (show (g (listArray ((0, 2)) [(8 :: Integer), (8 :: Integer), (3 :: Integer)]) 1))) stdout; return () };"
+        ),
+        "8",
+        "the Ix demand inside `gcd`'s argument must be seen and discharged at the call site"
     );
 }
