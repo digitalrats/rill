@@ -712,13 +712,14 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             span,
         },
         Expr::Neg(inner, span) => Expr::Neg(Box::new(desugar_expr(*inner)?), span),
-        Expr::Record(fields, span) => Expr::Record(
-            fields
+        Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
+            ctor,
+            fields: fields
                 .into_iter()
                 .map(|(n, v)| Ok((n, desugar_expr(v)?)))
                 .collect::<Result<Vec<_>, CompileError>>()?,
             span,
-        ),
+        },
         Expr::ActorParam {
             name,
             default,

@@ -756,7 +756,7 @@ fn record_default_ffi_applies() {
     // the legacy `EqBand` defaults (`freq: 1000.0`) — not silently 0.0.
     let src = r#"
         module Test where
-        main = eq_parametric { bands: [ { q: 2.0 } ] } (square 0.0 1.0 0.0);
+        main = eq_parametric (EqConfig { bands: [ EqBand { q: 2.0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -772,12 +772,12 @@ fn record_default_ffi_applies() {
 
 #[test]
 fn band_list_flattens_band_fields() {
-    // Follow-up B end-to-end: `eq_parametric { bands: [ { freq: 1000.0, q: 1.0,
+    // Follow-up B end-to-end: `eq_parametric (EqConfig { bands: [ { freq: 1000.0, q: 1.0,
     // gain_db: 0.0, band_type: 0 } ] }` flattens each band's fields in schema
     // order into the folded param list.
     let src = r#"
         module Test where
-        main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] } (square 0.0 1.0 0.0);
+        main = eq_parametric (EqConfig { bands: [ EqBand { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -839,7 +839,7 @@ fn eq_parametric_ffi_end_to_end() {
 
     let src = r#"
         module Test where
-        main = eq_parametric { bands: [ { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] } (square 0.0 1.0 0.0);
+        main = eq_parametric (EqConfig { bands: [ EqBand { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
         .rsplit_once("main = ")
@@ -1293,10 +1293,10 @@ fn eq_parametric_ffi_two_bands() {
 
     let src = r#"
         module Test where
-        main = eq_parametric { bands: [
-            { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 },
-            { freq: 3000.0, q: 1.0, gain_db: -3.0, band_type: 4 }
-        ] } (square 0.0 1.0 0.0);
+        main = eq_parametric (EqConfig { bands: [
+            EqBand { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 },
+            EqBand { freq: 3000.0, q: 1.0, gain_db: -3.0, band_type: 4 }
+        ] }) (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
         .rsplit_once("main = ")

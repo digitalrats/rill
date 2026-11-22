@@ -8402,7 +8402,7 @@ impl TypeEnv {
                 Ok(())
             }
             Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars, from),
-            Expr::Record(fields, _) => {
+            Expr::RecordCtor { fields, .. } => {
                 for (_, fe) in fields {
                     self.validate_body_type_names(fe, tyvars, from)?;
                 }

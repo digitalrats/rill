@@ -153,13 +153,14 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                 span: *span,
             }
         }
-        Expr::Record(fields, span) => Expr::Record(
-            fields
+        Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
+            ctor: ctor.clone(),
+            fields: fields
                 .iter()
                 .map(|(n, e)| (n.clone(), substitute(e, subst)))
                 .collect(),
-            *span,
-        ),
+            span: *span,
+        },
         // A kernel node has NO NAME, so no substitution entry can reach it —
         // that is the whole point of binding the operation to a node instead of
         // a spelling. Only its arguments are walked (a `kernel` call can appear
@@ -362,7 +363,7 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
             }
             f(body);
         }
-        Expr::Record(fields, _) => {
+        Expr::RecordCtor { fields, .. } => {
             for (_, v) in fields {
                 f(v);
             }
@@ -420,7 +421,9 @@ pub(crate) fn expr_nodes(e: &Expr) -> usize {
                     .map(|d| expr_nodes(d.body()))
                     .sum::<usize>()
         }
-        Expr::Record(fields, _) => 1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>(),
+        Expr::RecordCtor { fields, .. } => {
+            1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>()
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -578,7 +581,7 @@ fn is_free_in(e: &Expr, name: &str) -> bool {
                     })
                 })
         }
-        Expr::Record(fields, _) => fields.iter().any(|(_, v)| is_free_in(v, name)),
+        Expr::RecordCtor { fields, .. } => fields.iter().any(|(_, v)| is_free_in(v, name)),
         Expr::FieldUpdate { record, value, .. } => {
             is_free_in(record, name) || is_free_in(value, name)
         }

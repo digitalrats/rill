@@ -259,8 +259,31 @@ pub enum Expr {
         /// Full span.
         span: Span,
     },
-    /// Record literal, e.g. `{ channels: 3, gain: 0.8 }`.
-    Record(Vec<(String, Expr)>, Span),
+    /// A record CONSTRUCTION: `P { x = 1.0, y = 2.0 }`.
+    ///
+    /// One node, like GHC's `RecordCon` (`-ddump-parsed-ast` measures `P { y =
+    /// 2.0, x = 1.0 }` as a single `RecordCon`, not as an application of `P` to
+    /// a field bundle). Two reasons it cannot be `Apply`:
+    ///
+    /// 1. **Arity.** A constructor is the only n-ary form in this language, so
+    ///    `P { x, y }` gives `P` TWO arguments. Packing them into one
+    ///    `Expr::Record` argument would restate the arity as one.
+    /// 2. **The head is not a value.** `P` here is a constructor NAME, not a
+    ///    reference: GHC resolves `{ … }` after a name differently by what the
+    ///    name is — construction for a constructor, an UPDATE for a variable.
+    ///    `Ref("P")` said "the value named P", which this is not.
+    ///
+    /// The fields keep their SOURCE order: §3.15 lets a construction name them
+    /// in any order, and the declaration's order is what decides the argument
+    /// order — a fact only the type environment has.
+    RecordCtor {
+        /// The constructor's name (`P`, `NT`, `ST`).
+        ctor: String,
+        /// The fields as written: name → value, in source order.
+        fields: Vec<(String, Expr)>,
+        /// Full span.
+        span: Span,
+    },
     /// Late-binding actor parameter: `?name` or `?name=default`.
     ActorParam {
         /// Parameter name (without `?` prefix).
@@ -702,7 +725,7 @@ impl Expr {
             Expr::Apply { span, .. }
             | Expr::Kernel { span, .. }
             | Expr::Let { span, .. }
-            | Expr::Record(_, span)
+            | Expr::RecordCtor { span, .. }
             | Expr::ActorParam { span, .. }
             | Expr::FieldProject { span, .. }
             | Expr::FieldUpdate { span, .. }

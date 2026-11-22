@@ -2871,6 +2871,34 @@ impl<'a> Parser<'a> {
                 // `False` they name (the Report's spelling is canonical).
                 let name = ctor_alias(&name).to_string();
                 self.bump();
+                // `P { x = 1.0, y = 2.0 }` — a record CONSTRUCTION, which is
+                // ONE node naming its constructor (`Expr::RecordCtor`), not an
+                // application of `P` to a field bundle.
+                //
+                // This is the only place a brace may follow a name, and the name
+                // here is a CONSTRUCTOR: GHC reads `{ … }` after a name by what
+                // the name IS — a construction for a constructor, an UPDATE for a
+                // variable (`p { x = 9.0 }` desugars to a `case` + constructor) —
+                // so no reference to a value is involved at this point.
+                if self.peek().tok == Tok::LBrace {
+                    let ctor = self.parse_ctor_fields(name, start)?;
+                    // A construction is an ordinary VALUE, so it may be the
+                    // CALLEE of further arguments — `eq_parametric { … }
+                    // (square 0.0 1.0 0.0)` passes the config and then the
+                    // input buffer. Returning here made the following `(…)`
+                    // re-parse as a parenthesized OPERATOR, which is the error
+                    // that surfaced.
+                    if is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
+                        let mut args = Vec::new();
+                        while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0)
+                        {
+                            args.push(self.parse_atom(true)?);
+                        }
+                        let span = self.span_from(start);
+                        return Ok(Expr::apply_to(ctor, args, span));
+                    }
+                    return Ok(ctor);
+                }
                 if self.peek().tok == Tok::Dot {
                     let proj = self.parse_field(Expr::Ref(name, t.span), start)?;
                     if is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
@@ -3060,16 +3088,23 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_record_or_map(&mut self) -> Result<Expr, CompileError> {
-        let start = self.eat(&Tok::LBrace)?.span.start;
+    /// Parse the `{ name: value, … }` part of a record CONSTRUCTION.
+    ///
+    /// The caller supplies the constructor's name and its span: a brace literal
+    /// is never an expression on its own (Haskell 2010 §3.15 — GHC answers
+    /// `parse error on input '{'` for `z = { x = 1.0 }`), so there is no
+    /// detached form to return.
+    fn parse_ctor_fields(&mut self, ctor: String, start: usize) -> Result<Expr, CompileError> {
+        self.eat(&Tok::LBrace)?;
+        let mut fields: Vec<(String, Expr)> = Vec::new();
         if self.peek().tok == Tok::RBrace {
             self.bump();
-            return Ok(Expr::Record(Vec::new(), self.span_from(start)));
+            return Ok(Expr::RecordCtor {
+                ctor,
+                fields,
+                span: self.span_from(start),
+            });
         }
-        // A FIELD LITERAL: `{ name: value, … }`. There is no map literal —
-        // Haskell 2010 §6.3 declares no `Map`, so a string-keyed `{ "k": v }`
-        // had no type to denote (see `Expr::Record`'s note).
-        let mut fields = Vec::new();
         loop {
             let (key, _) = self.expect_ident()?;
             self.eat(&Tok::Colon)?;
@@ -3092,7 +3127,11 @@ impl<'a> Parser<'a> {
             }
         }
         self.eat(&Tok::RBrace)?;
-        Ok(Expr::Record(fields, self.span_from(start)))
+        Ok(Expr::RecordCtor {
+            ctor,
+            fields,
+            span: self.span_from(start),
+        })
     }
 
     /// Parse a single atom. `arg_list` is true when the atom is a juxtaposed
@@ -3366,28 +3405,15 @@ impl<'a> Parser<'a> {
                 }
             }
             Tok::LBrace => {
-                // `{ … }` is a SUFFIX, never an expression (Haskell 2010 §3.15:
-                // a brace literal is part of a `constr { … }` construction).
+                // A detached `{ … }` is NEVER an expression (Haskell 2010 §3.15).
                 // GHC 9.10.3 answers `parse error on input '{'` for `z = { x =
-                // 1.0 }`, with or without a signature; the same holds for
-                // `z = { }`. A record literal is admitted only where the type
-                // is already supplied — as a record FIELD's value or a LIST
-                // literal's element (`mixer { ch: { vol: 0.8 } }`,
-                // `{ bands: [ { q: 1.0 } ] }`) — and as the argument that
-                // follows its constructor (`mixer { … }`, the APPLY loop).
+                // 1.0 }`, with or without a signature, and for `z = { }`.
                 //
-                // The map spelling stays an expression everywhere: its first
-                // key is a STRING, which a record field name never is.
-                let is_map = matches!(self.peek().tok, Tok::Str(_));
-                let atom_licensed = std::mem::take(&mut self.brace_atom_licensed);
-                if !is_map && !arg_list && !atom_licensed {
-                    return Err(self.error(
-                        "a brace literal needs a constructor on its left, e.g. `R { x: 1.0 }`",
-                    ));
-                }
-                // rewind — parse_record_or_map handles the opening brace
-                self.pos -= 1;
-                self.parse_record_or_map()
+                // A record construction is parsed where the CONSTRUCTOR is (see
+                // the `Tok::Ident` arm): `P { x = 1.0 }` is one node naming `P`,
+                // so no path needs a brace literal standing alone.
+                Err(self
+                    .error("a brace literal needs a constructor on its left, e.g. `R { x: 1.0 }`"))
             }
             Tok::LBracket => {
                 // `[...]` is not a language form of its own — it is the list
@@ -3592,7 +3618,7 @@ fn curry_expr(e: &mut Expr) {
             curry_decls_in(decls);
             curry_expr(body);
         }
-        Expr::Record(fields, _) => {
+        Expr::RecordCtor { fields, .. } => {
             for (_, f) in fields.iter_mut() {
                 curry_expr(f);
             }
@@ -4386,98 +4412,79 @@ mod tests {
 
     #[test]
     fn parse_simple_record() {
+        // A record construction is ONE node naming its constructor — not an
+        // application of the name to a field bundle (see `Expr::RecordCtor`).
         match body("main = mixer { channels: 3 }") {
-            Expr::Apply { callee, arg, .. } => {
-                let name = callee_name_or_panic(callee.as_ref());
-                assert_eq!(name, "mixer");
-                match arg.as_ref() {
-                    Expr::Record(fields, _) => {
-                        assert_eq!(fields.len(), 1);
-                        assert_eq!(fields[0].0, "channels");
-                        assert!(matches!(&fields[0].1, Expr::IntegerLit(v, _) if *v == 3.into()));
-                    }
-                    other => panic!("expected Record, got {other:?}"),
-                }
+            Expr::RecordCtor { ctor, fields, .. } => {
+                assert_eq!(ctor, "mixer");
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields[0].0, "channels");
+                assert!(matches!(&fields[0].1, Expr::IntegerLit(v, _) if *v == 3.into()));
             }
-            other => panic!("expected Apply, got {other:?}"),
+            other => panic!("expected RecordCtor, got {other:?}"),
         }
     }
 
     #[test]
-    fn parse_nested_record() {
-        match body("main = mixer { ch: { vol: 0.8 } }") {
-            Expr::Apply { callee, arg, .. } => {
-                let name = callee_name_or_panic(callee.as_ref());
-                assert_eq!(name, "mixer");
-                match arg.as_ref() {
-                    Expr::Record(fields, _) => {
+    fn a_nested_brace_literal_needs_its_constructor() {
+        // GHC 9.10.3: `Outer { ch = { vol = 0.8 } }` is `parse error on input
+        // '{'` — a brace literal is part of a `constr { … }` construction, so a
+        // nested one names its constructor (`Outer { ch = Inner { vol = 0.8 } }`).
+        assert!(
+            crate::lexer::tokenize("main = mixer { ch: { vol: 0.8 } }")
+                .and_then(|t| parse(&t, b"main = mixer { ch: { vol: 0.8 } }"))
+                .is_err(),
+            "a nested brace literal without a constructor must not parse"
+        );
+        // The named form parses, and the nested node is a `RecordCtor` of its own.
+        match body("main = mixer { ch: Inner { vol: 0.8 } }") {
+            Expr::RecordCtor { ctor, fields, .. } => {
+                assert_eq!(ctor, "mixer");
+                assert_eq!(fields[0].0, "ch");
+                match &fields[0].1 {
+                    Expr::RecordCtor { ctor, fields, .. } => {
+                        assert_eq!(ctor, "Inner");
                         assert_eq!(fields.len(), 1);
-                        assert_eq!(fields[0].0, "ch");
-                        match &fields[0].1 {
-                            Expr::Record(inner, _) => {
-                                assert_eq!(inner.len(), 1);
-                                assert_eq!(inner[0].0, "vol");
-                            }
-                            other => panic!("expected nested Record, got {other:?}"),
-                        }
+                        assert_eq!(fields[0].0, "vol");
                     }
-                    other => panic!("expected Record, got {other:?}"),
+                    other => panic!("expected nested RecordCtor, got {other:?}"),
                 }
             }
-            other => panic!("expected Apply, got {other:?}"),
+            other => panic!("expected RecordCtor, got {other:?}"),
         }
     }
 
     #[test]
     fn parse_empty_record() {
         match body("main = mixer { }") {
-            Expr::Apply { callee, arg, .. } => {
-                let name = callee_name_or_panic(callee.as_ref());
-                assert_eq!(name, "mixer");
-                match arg.as_ref() {
-                    Expr::Record(fields, _) => {
-                        assert_eq!(fields.len(), 0);
-                    }
-                    other => panic!("expected Record, got {other:?}"),
-                }
+            Expr::RecordCtor { ctor, fields, .. } => {
+                assert_eq!(ctor, "mixer");
+                assert_eq!(fields.len(), 0);
             }
-            other => panic!("expected Apply, got {other:?}"),
+            other => panic!("expected RecordCtor, got {other:?}"),
         }
     }
 
     #[test]
     fn parse_multi_field_record() {
         match body("main = mixer { channels: 3, gain: 0.8 }") {
-            Expr::Apply { callee, arg, .. } => {
-                let name = callee_name_or_panic(callee.as_ref());
-                assert_eq!(name, "mixer");
-                match arg.as_ref() {
-                    Expr::Record(fields, _) => {
-                        assert_eq!(fields.len(), 2);
-                        assert_eq!(fields[0].0, "channels");
-                        assert_eq!(fields[1].0, "gain");
-                    }
-                    other => panic!("expected Record, got {other:?}"),
-                }
+            Expr::RecordCtor { ctor, fields, .. } => {
+                assert_eq!(ctor, "mixer");
+                assert_eq!(fields.len(), 2);
+                assert_eq!(fields[0].0, "channels");
+                assert_eq!(fields[1].0, "gain");
             }
-            other => panic!("expected Apply, got {other:?}"),
+            other => panic!("expected RecordCtor, got {other:?}"),
         }
     }
 
     #[test]
     fn parse_record_with_trailing_comma() {
         match body("main = mixer { channels: 3, }") {
-            Expr::Apply { callee, arg, .. } => {
-                let name = callee_name_or_panic(callee.as_ref());
-                assert_eq!(name, "mixer");
-                match arg.as_ref() {
-                    Expr::Record(fields, _) => {
-                        assert_eq!(fields.len(), 1);
-                    }
-                    other => panic!("expected Record, got {other:?}"),
-                }
+            Expr::RecordCtor { fields, .. } => {
+                assert_eq!(fields.len(), 1);
             }
-            other => panic!("expected Apply, got {other:?}"),
+            other => panic!("expected RecordCtor, got {other:?}"),
         }
     }
 

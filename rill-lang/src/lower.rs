@@ -4054,164 +4054,122 @@ impl<'a> Lowerer<'a> {
                         .type_of_ctor(name, self.module)
                         .filter(|t| self.env.ctor_is_record(t, name, self.module))
                 };
-                if let Some(info) = record_ty.as_deref().and_then(|t| self.data_of(t)).cloned() {
-                    match info {
-                        DataInfo::Data(ctors) => {
-                            // The constructor's DECLARED position is its tag.
-                            let ctor_index =
-                                ctors.iter().position(|c| c.name == *name).unwrap_or(0) as u32;
-                            let fields: Vec<(String, ValueTy, bool)> = ctors
-                                .iter()
-                                .find(|c| c.name == *name)
-                                .or_else(|| ctors.first())
-                                .map(|c| {
-                                    c.fields
-                                        .iter()
-                                        .map(|f| {
-                                            (
-                                                f.name.clone().unwrap_or_default(),
-                                                f.ty.clone(),
-                                                f.strict,
-                                            )
-                                        })
-                                        .collect()
+                // A record CONSTRUCTOR applied POSITIONALLY: `P 1.0 2.0`.
+                //
+                // GHC accepts this for a record type — measured, `data P = P {
+                // x, y }` with `p = P 1.0 2.0` compiles and produces the same
+                // Core as `P { x = 1.0, y = 2.0 }` — because the fields' NAMES
+                // are not part of the value: they order the arguments, nothing
+                // more. So this is ordinary application of the constructor, and
+                // the field kinds (strictness, declared type) come from the
+                // declaration exactly as for a positional `data` constructor.
+                //
+                // A record CONSTRUCTION (`P { … }`) never reaches here: it is
+                // `Expr::RecordCtor`, desugared into this same application by
+                // `record_fields_in_decl_order`.
+                if self
+                    .env
+                    .type_of_ctor(name, self.module)
+                    .is_some_and(|t| self.env.ctor_is_record(&t, name, self.module))
+                {
+                    let ty_name = self
+                        .env
+                        .type_of_ctor(name, self.module)
+                        .unwrap_or_else(|| name.to_string());
+                    let info = self.env.data_of(&ty_name, self.module).cloned();
+                    let (ctor_index, fields): (u32, Vec<(String, ValueTy, bool)>) = info
+                        .as_ref()
+                        .and_then(|i| match i {
+                            DataInfo::Data(ctors) => {
+                                let idx = ctors.iter().position(|c| c.name == *name).unwrap_or(0);
+                                ctors.get(idx).map(|c| {
+                                    (
+                                        idx as u32,
+                                        c.fields
+                                            .iter()
+                                            .map(|f| {
+                                                (
+                                                    f.name.clone().unwrap_or_default(),
+                                                    f.ty.clone(),
+                                                    f.strict,
+                                                )
+                                            })
+                                            .collect(),
+                                    )
                                 })
-                                .unwrap_or_default();
-                            if call_args.len() != 1 {
-                                return Err(CompileError::Type {
-                                    msg: format!(
-                                        "record constructor `{name}` expects one record literal, got {} arguments",
-                                        call_args.len()
-                                    ),
-                                    span: *span,
-                                });
                             }
-                            // The single argument may be a record literal matched by field
-                            // name or — for a single-field record — the field
-                            // VALUE directly, newtype-style: `Box (fn x -> x *
-                            // 2.0)` ≡ `Box { f: fn x -> x * 2.0 }`.
-                            let fields_expr: Vec<(String, Expr)> = match &call_args[0] {
-                                Expr::Record(f, _) => {
-                                    f.iter().map(|(n, e)| (n.clone(), e.clone())).collect()
-                                }
-                                _ if fields.len() == 1 => {
-                                    vec![(fields[0].0.clone(), call_args[0].clone())]
-                                }
-                                _ => {
-                                    return Err(CompileError::Type {
-                                        msg: format!(
-                                            "record constructor `{name}` expects a record literal"
-                                        ),
-                                        span: *span,
-                                    });
-                                }
-                            };
-                            // Lower each field value in declared-field order so the
-                            // runtime record matches the type's field layout. The
-                            // record's concrete type args (threaded from the outer
-                            // expected type) substitute each field type's
-                            // placeholder positions; the substituted field type is
-                            // then threaded as the field value's EXPECTED type so a
-                            // result-directed method call inside the value
-                            // (`Kleisli (fn x -> return (f x))` → `return`) resolves
-                            // by the concrete monad.
-                            let rec_args: Option<Vec<ValueTy>> = match expected {
-                                Some(ValueTy::Con(n, a)) if n.is(self.env, name) => Some(a.clone()),
-                                _ => None,
-                            };
-                            let mut field_regs = Vec::with_capacity(fields.len());
-                            let mut field_tys: Vec<ValueTy> = Vec::with_capacity(fields.len());
-                            for (fname, _, strict) in &fields {
-                                let fexpr = fields_expr
-                                    .iter()
-                                    .find(|(n, _)| n == fname)
-                                    .map(|(_, e)| e)
-                                    .ok_or_else(|| CompileError::Type {
-                                        msg: format!(
-                                            "missing field `{fname}` in `{name}` constructor"
-                                        ),
-                                        span: *span,
-                                    })?;
-                                let fty = fields
-                                    .iter()
-                                    .find(|(f, _, _)| f == fname)
-                                    .map(|(_, t, _)| t.clone());
-                                let field_expected = match (&rec_args, fty) {
-                                    (Some(a), Some(ft)) if !a.is_empty() => {
-                                        Some(crate::types::infer::substitute_field_params(&ft, a))
-                                    }
-                                    (Some(_), Some(ft)) => Some(ft),
-                                    _ => None,
-                                };
-                                let (fr, ft) = match field_expected {
-                                    Some(fe) => self.lower_value_expected(fexpr, Some(&fe))?,
-                                    None => self.lower_value(fexpr)?,
-                                };
-                                // A strict field (`{ x: !Double }`, Haskell 2010)
-                                // forces its argument to WHNF at construction.
-                                let fr = if *strict {
-                                    let forced = self.fresh_value_reg();
-                                    self.emit_value(ValueInstr::ValueForce {
-                                        dst: forced,
-                                        src: fr,
-                                    });
-                                    forced
-                                } else {
-                                    fr
-                                };
-                                field_regs.push(fr);
-                                field_tys.push(ft);
-                            }
-                            let dst = self.fresh_value_reg();
-                            // A record is constructor N of its type, exactly as
-                            // GHC represents it — the same `Sum(tag, payload)`
-                            // shape a positional constructor uses. `ValueMatch`
-                            // and `BranchCtor` read a constructor TAG, so the
-                            // tag must be this constructor's DECLARED position
-                            // (a record may be any sibling: `data R = A Int | B
-                            // { y }` makes `B` tag 1, and a hard-coded 0 built a
-                            // value no arm could match).
-                            self.emit_value(ValueInstr::ValueConstructSum {
-                                dst,
-                                ctor: ctor_index,
-                                payload: field_regs,
-                            });
-                            // Propagate the record's concrete type args when the
-                            // outer expected carries them, so a projection /
-                            // subsequent method call sees the parameterized type
-                            // (`k1.unKleisli` of a `Kleisli Maybe Double Double`
-                            // parameter is `Double -> Maybe Double`). Without an
-                            // expected type, derive them from the fields so a
-                            // head-arg-aware dispatch sees `Pair Int Int` rather
-                            // than a bare `Pair`.
-                            // The result type is the TYPE the constructor
-                            // belongs to, not the constructor's own name:
-                            // `data R = Mk { x }` makes `Mk { x: 1 }` an `R`.
-                            let type_name = self
-                                .env
-                                .type_of_ctor(&name, self.module)
-                                .unwrap_or_else(|| name.to_string());
-                            let ret = match rec_args {
-                                Some(a) if !a.is_empty() => {
-                                    ValueTy::Con(self.env.intern(&type_name), a)
-                                }
-                                _ => ValueTy::Con(
-                                    self.env.intern(&type_name),
-                                    record_args_from_fields(&fields, &field_tys),
-                                ),
-                            };
-                            return Ok((dst, ret));
-                        }
-                        // Applying an OPAQUE type's name is not a constructor
-                        // call: it has none. A product's or sum's name reaching
-                        // here means no constructor matched above.
-                        DataInfo::Opaque => {
-                            return Err(CompileError::Type {
-                                msg: format!("opaque type `{name}` has no constructors"),
-                                span: *span,
-                            });
-                        }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    if call_args.len() > fields.len() {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "constructor `{name}` takes {} field(s), got {} arguments",
+                                fields.len(),
+                                call_args.len()
+                            ),
+                            span: *span,
+                        });
                     }
+                    // Type arguments from the outer expectation, when it names
+                    // this type — the same rule the positional path uses.
+                    let rec_args: Option<Vec<ValueTy>> = match expected {
+                        Some(ValueTy::Con(n, a)) if n.is(self.env, &ty_name) => Some(a.clone()),
+                        _ => None,
+                    };
+                    let mut field_regs = Vec::with_capacity(call_args.len());
+                    let mut field_tys: Vec<ValueTy> = Vec::with_capacity(call_args.len());
+                    for (arg, (_, fty, strict)) in call_args.iter().zip(fields.iter()) {
+                        let want = match &rec_args {
+                            Some(a) if !a.is_empty() => {
+                                crate::types::infer::substitute_field_params(fty, a)
+                            }
+                            _ => fty.clone(),
+                        };
+                        let (fr, ft) = self.lower_value_expected(arg, Some(&want))?;
+                        let fr = if *strict {
+                            let forced = self.fresh_value_reg();
+                            self.emit_value(ValueInstr::ValueForce {
+                                dst: forced,
+                                src: fr,
+                            });
+                            forced
+                        } else {
+                            fr
+                        };
+                        field_regs.push(fr);
+                        field_tys.push(ft);
+                    }
+                    // A PARTIAL application keeps the curried remainder: the
+                    // omitted fields stay to be supplied (GHC measures `P 1.0`
+                    // as `\ds -> P 1.0 ds`).
+                    if call_args.len() < fields.len() {
+                        let rest: Vec<Expr> = call_args.to_vec();
+                        let _ = rest;
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "partial record-constructor application is not lowered yet: \
+                                 `{name}` needs {} field(s), got {}",
+                                fields.len(),
+                                call_args.len()
+                            ),
+                            span: *span,
+                        });
+                    }
+                    let dst = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueConstructSum {
+                        dst,
+                        ctor: ctor_index,
+                        payload: field_regs,
+                    });
+                    let ret = match rec_args {
+                        Some(a) if !a.is_empty() => ValueTy::Con(self.env.intern(&ty_name), a),
+                        _ => ValueTy::Con(
+                            self.env.intern(&ty_name),
+                            record_args_from_fields(&fields, &field_tys),
+                        ),
+                    };
+                    return Ok((dst, ret));
                 }
                 // Sum constructor: `Circle 1.5`.
                 //
@@ -5949,6 +5907,33 @@ impl<'a> Lowerer<'a> {
                 self.emit_value(ValueInstr::ValueReadParam { dst, idx });
                 Ok((dst, ValueTy::double_ty(&self.env)))
             }
+            // A record CONSTRUCTION, desugared into an APPLY CHAIN over the
+            // constructor in DECLARATION order.
+            //
+            // Both spellings are one thing: GHC measures `P 1.0 2.0` and
+            // `P { x = 1.0, y = 2.0 }` as the SAME Core — `P (D# 1.0##) (D#
+            // 2.0##)` — and `P 1.0` as a PARTIAL application, so a record
+            // construction is ordinary application with the fields put in the
+            // order the declaration gives. `RecordCtor` exists only because
+            // `{ x = … }` names its fields; the names carry no runtime meaning,
+            // so the node becomes the application and the ordinary constructor
+            // path lowers it — one implementation, not a record-specific one.
+            Expr::RecordCtor {
+                ctor,
+                fields: written,
+                span,
+            } => {
+                let ordered = self.record_fields_in_decl_order(ctor, written, *span)?;
+                let mut cur = Expr::Ref(ctor.clone(), *span);
+                for field in ordered {
+                    cur = Expr::Apply {
+                        callee: Box::new(cur),
+                        arg: Box::new(field),
+                        span: *span,
+                    };
+                }
+                self.lower_value_expected(&cur, expected)
+            }
             _ => Err(CompileError::Type {
                 msg: "unsupported expression in value position".into(),
                 span: e.span(),
@@ -6087,6 +6072,63 @@ impl<'a> Lowerer<'a> {
     /// Result static type of a collection op applied to the given argument
     /// types. Element/value types are read from the container argument. Open
     /// collections carry no capacity.
+    /// The field VALUES of a record construction, in DECLARATION order.
+    ///
+    /// A construction may name its fields in any order (Haskell 2010 §3.15), and
+    /// the declaration's order is what decides the argument order — a fact only
+    /// the type environment has, which is why it cannot happen in the parser.
+    fn record_fields_in_decl_order(
+        &self,
+        ctor: &str,
+        written: &[(String, Expr)],
+        span: Span,
+    ) -> Result<Vec<Expr>, CompileError> {
+        let ty_name = self
+            .env
+            .type_of_ctor(ctor, self.module)
+            .unwrap_or_else(|| ctor.to_string());
+        let mut declared: Vec<String> = self
+            .env
+            .data_of(&ty_name, self.module)
+            .and_then(|info| {
+                info.constructors()
+                    .iter()
+                    .find(|c| c.name == ctor)
+                    .or_else(|| info.constructors().first())
+            })
+            .map(|c| c.fields.iter().filter_map(|f| f.name.clone()).collect())
+            .unwrap_or_default();
+        // A newtype's one field is its declared name.
+        if declared.is_empty() {
+            if let Some(info) = self.env.newtype_of(ctor, self.module) {
+                if let Some(n) = &info.field {
+                    declared.push(n.clone());
+                }
+            }
+        }
+        for (name, e) in written {
+            if !declared.contains(name) {
+                return Err(CompileError::Type {
+                    msg: format!("no field `{name}` in `{ctor}`"),
+                    span: e.span(),
+                });
+            }
+        }
+        // A field the construction omits has no value to pass. GHC accepts that
+        // (`-Wmissing-fields` warns, and the field is bottom); an FFI record
+        // takes the DECLARED DEFAULT for it, which is what the flattening path
+        // already implements for an omitted field.
+        Ok(declared
+            .iter()
+            .filter_map(|fname| {
+                written
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .map(|(_, e)| e.clone())
+            })
+            .collect())
+    }
+
     fn value_builtin_ty(
         &self,
         name: &str,
@@ -10767,7 +10809,7 @@ impl<'a> Lowerer<'a> {
                 }
                 self.free_vars_impl(body, &inner, out, seen);
             }
-            Expr::Record(fields, _) => {
+            Expr::RecordCtor { fields, .. } => {
                 for (_, fe) in fields {
                     self.free_vars_impl(fe, bound, out, seen);
                 }
@@ -12649,18 +12691,11 @@ impl<'a> Lowerer<'a> {
         visited: &mut HashSet<String>,
     ) -> Option<Expr> {
         match arg {
-            Expr::Record(..) => Some(arg.clone()),
-            // `Ctor { … }` — the constructor application whose single argument
-            // is the record literal. Only the NAMED constructor of this record
-            // type counts; a different constructor is not this record.
-            Expr::Apply {
-                callee, arg: inner, ..
-            } => match (callee.as_ref(), inner.as_ref()) {
-                (Expr::Ref(ctor, _), rec @ Expr::Record(..)) if ctor.as_str() == rec_ty => {
-                    Some(rec.clone())
-                }
-                _ => None,
-            },
+            // `P { … }` — a record construction naming the constructor. Only the
+            // NAMED constructor of this record type counts; a different one is a
+            // different record.
+            rec @ Expr::RecordCtor { ctor, .. } if ctor.as_str() == rec_ty => Some(rec.clone()),
+            // A DEFINITION standing for the record (`m = P { … }`).
             Expr::Ref(ref_name, _) => {
                 if !visited.insert(ref_name.clone()) {
                     return None;
@@ -12703,8 +12738,8 @@ impl<'a> Lowerer<'a> {
                 ),
                 span: arg.span(),
             })?;
-        let Expr::Record(fields, _) = &resolved else {
-            unreachable!("resolve_record_arg returns only a Record")
+        let Expr::RecordCtor { fields, .. } = &resolved else {
+            unreachable!("resolve_record_arg returns only a RecordCtor")
         };
         let schema = crate::types::ffi::ffi_record_schema(self.env, rec_ty, self.module)
             .ok_or_else(|| CompileError::Type {
@@ -13002,13 +13037,14 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
-        Expr::Record(fields, span) => Expr::Record(
-            fields
+        Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
+            ctor: ctor.clone(),
+            fields: fields
                 .iter()
                 .map(|(n, fe)| (n.clone(), rename_bound(fe, renames)))
                 .collect(),
-            *span,
-        ),
+            span: *span,
+        },
         Expr::ActorParam {
             name,
             default,
@@ -13187,7 +13223,7 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
                 }
             }
         }
-        Expr::Record(fields, _) => {
+        Expr::RecordCtor { fields, .. } => {
             for (_, f) in fields {
                 collect_decl_ref_names(f, out);
             }
@@ -13260,7 +13296,7 @@ fn body_carries_class_demand(
         Expr::Neg(inner, _) => kids.push(inner),
         Expr::Annot { expr, .. } => kids.push(expr),
         Expr::Lambda { body, .. } => kids.push(body),
-        Expr::Record(fields, _) => kids.extend(fields.iter().map(|(_, f)| f)),
+        Expr::RecordCtor { fields, .. } => kids.extend(fields.iter().map(|(_, f)| f)),
         Expr::FieldProject { record, .. } => kids.push(record),
         Expr::FieldUpdate { record, value, .. } => {
             kids.push(record);

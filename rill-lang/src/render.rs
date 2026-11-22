@@ -645,8 +645,10 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             render_expr(body, buf, 0)?;
             Ok(())
         }
-        Expr::Record(fields, _) => {
-            write!(buf, "{{ ").ok();
+        Expr::RecordCtor { ctor, fields, .. } => {
+            // The constructor is part of the node, so it must be printed: a
+            // bare `{ … }` does not re-parse (Haskell 2010 §3.15).
+            write!(buf, "{ctor} {{ ").ok();
             for (i, (name, val)) in fields.iter().enumerate() {
                 if i > 0 {
                     write!(buf, ", ").ok();
