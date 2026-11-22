@@ -35,6 +35,10 @@ path = "benches/alignment_bench.rs"
 default = []
 serde = ["dep:serde"]
 simd = ["wide"]
+# Per-category allocation accounting and slot origins, for memory
+# investigations. OFF by default: a release build keeps the `live` total it
+# always kept and pays nothing for the partition. See `memory::audit`.
+debug = []
 
 [package.metadata.docs.rs]
 all-features = true

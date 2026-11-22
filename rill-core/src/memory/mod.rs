@@ -5,6 +5,8 @@
 //! - [`ChunkedVec`] — grow-safe chunked storage (the shared primitive).
 //! - [`Arena`] / [`ArenaValue`] — the genericized value arena (fixed-capacity,
 //!   reference-counted, copy-on-write, embedded free list).
+//! - [`Stack`] / [`VecStack`] / [`FixedStack`] / [`BoundedStack`] — the operand
+//!   stack a call passes its argument through.
 //! - [`BufferPool`] — size-classed payload buffer pool.
 //! - [`PageSource`] — the byte allocator every paged consumer carves from.
 //! - [`PagePool`] — buffers as pages of that source, with a reference count.
@@ -21,15 +23,19 @@
 #![allow(unsafe_code)]
 
 pub mod arena;
+pub mod audit;
 pub mod chunked;
 pub mod pages;
 pub mod pool;
 pub mod region;
 pub mod source;
+pub mod stack;
 
 pub use arena::{Arena, ArenaError, ArenaRef, ArenaValue};
+pub use audit::{ArenaStats, Category, Origin};
 pub use chunked::ChunkedVec;
 pub use pages::PagePool;
 pub use pool::BufferPool;
 pub use region::{BufferAllocator, MemoryRegion, RegionHandle};
 pub use source::{PageId, PageSource};
+pub use stack::{BoundedStack, FixedStack, Stack, VecStack};

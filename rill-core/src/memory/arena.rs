@@ -72,6 +72,11 @@ enum Slot<V> {
         rc: u32,
         region: u32,
         val: Option<V>,
+        /// What the slot was, kept after death so a dangling copy can name its
+        /// victim. `debug` only: a release build's `Slot` keeps the layout it
+        /// had.
+        #[cfg(feature = "debug")]
+        origin: crate::memory::audit::Origin,
     },
     /// A freed slot holding the index of the next free slot.
     Free { next: Option<ArenaRef> },
@@ -103,6 +108,18 @@ pub struct Arena<V: ArenaValue> {
     /// `ST`/`IO` boundary and at seat time. A region closes with
     /// [`Self::release_region`], which frees every slot carrying its id.
     current_region: u32,
+    /// The KIND of owner every `alloc` is currently charged to.
+    ///
+    /// Declared by the caller exactly like [`Self::current_region`], so a unit of
+    /// work wraps itself once and every allocation inside it is attributed
+    /// without a per-allocation argument. See [`Self::set_category`].
+    current_category: crate::memory::audit::Category,
+    /// Creations and releases per category. Kept only under `debug`; a release
+    /// build leaves this at its default and pays nothing.
+    stats: crate::memory::audit::ArenaStats,
+    /// Allocation sequence, for a dead slot's post-mortem. `debug` only.
+    #[cfg(feature = "debug")]
+    alloc_seq: u64,
     /// Payload buffer pool for container payloads.
     pub pool: BufferPool,
 }
@@ -156,6 +173,10 @@ impl<V: ArenaValue> Arena<V> {
             capacity,
             next_gen: 0,
             current_region: NO_REGION,
+            current_category: crate::memory::audit::Category::Lowering,
+            stats: crate::memory::audit::ArenaStats::default(),
+            #[cfg(feature = "debug")]
+            alloc_seq: 0,
             pool: BufferPool::new(0, false),
         }
     }
@@ -281,6 +302,20 @@ impl<V: ArenaValue> Arena<V> {
             if let Some(buf) = val.detach_payload() {
                 self.put_buf(buf);
             }
+            #[cfg(feature = "debug")]
+            {
+                // Charge the release to the category the slot was CREATED
+                // under, not the one that happens to be current: a region
+                // closing releases slots a nested unit allocated, and the report
+                // must attribute them where they came from.
+                let cat = match Self::slot_ref_in(&self.slots, idx as ArenaRef) {
+                    Some(Slot::Occupied { origin, .. }) => origin.category,
+                    _ => self.current_category,
+                };
+                let i = cat.index();
+                self.stats.released[i] += 1;
+                self.stats.live[i] = self.stats.live[i].saturating_sub(1);
+            }
             *Self::slot_mut_in(&mut self.slots, idx as ArenaRef).expect("slot must exist") =
                 Slot::Free { next: self.free };
             self.free = Some(idx as ArenaRef);
@@ -337,13 +372,67 @@ impl<V: ArenaValue> Arena<V> {
             _ => unreachable!("arena free list corrupt"),
         };
         *Self::slot_mut_in(&mut self.slots, idx).expect("slot must exist") = Slot::Occupied {
+            #[cfg(feature = "debug")]
+            origin: {
+                self.alloc_seq = self.alloc_seq.wrapping_add(1);
+                crate::memory::audit::Origin {
+                    category: self.current_category,
+                    seq: self.alloc_seq,
+                }
+            },
             rc: 1,
             region: self.current_region,
             val: Some(val),
         };
+        #[cfg(feature = "debug")]
+        {
+            let i = self.current_category.index();
+            self.stats.created[i] += 1;
+            self.stats.live[i] += 1;
+        }
         self.next_gen = self.next_gen.wrapping_add(1);
         self.live += 1;
         Ok(idx)
+    }
+
+    /// The category subsequent `alloc`s are charged to.
+    pub fn current_category(&self) -> crate::memory::audit::Category {
+        self.current_category
+    }
+
+    /// Charge subsequent `alloc`s to `category`.
+    ///
+    /// The caller wraps a unit of work — the program's entry, a region's body, a
+    /// thunk's forcing — and every allocation inside is attributed without a
+    /// per-allocation argument. A region does NOT overwrite this: an allocation
+    /// can be both "inside a region" (which `set_region` already records) and
+    /// "a thunk cell", and the two questions are answered separately.
+    pub fn set_category(&mut self, category: crate::memory::audit::Category) {
+        self.current_category = category;
+    }
+
+    /// The per-category partition, as a plain snapshot.
+    ///
+    /// All zeros in a build without the `debug` feature — check
+    /// [`crate::memory::audit::enabled`] before reading a zero as evidence.
+    pub fn stats(&self) -> crate::memory::audit::ArenaStats {
+        self.stats
+    }
+
+    /// The origin recorded for `r`, including for a slot that has since been
+    /// freed.
+    ///
+    /// This is what names the victim of a dangling reference. `None` only when
+    /// the slot index never existed. Available in every build: the answer to
+    /// "what did this ref point at" is an invariant report, not a statistic.
+    pub fn origin(&self, r: ArenaRef) -> Option<crate::memory::audit::Origin> {
+        match Self::slot_ref_in(&self.slots, r) {
+            #[cfg(feature = "debug")]
+            Some(Slot::Occupied { origin, .. }) => Some(*origin),
+            #[cfg(not(feature = "debug"))]
+            Some(Slot::Occupied { .. }) => None,
+            _ => None,
+        }
     }
 
     /// Reference count of a slot (0 if freed).
@@ -427,6 +516,18 @@ impl<V: ArenaValue> Arena<V> {
         val.visit_refs(|child| self.drop_ref(child));
         if let Some(buf) = val.detach_payload() {
             self.put_buf(buf);
+        }
+        #[cfg(feature = "debug")]
+        {
+            // The category the slot was CREATED under, not the current one: a
+            // drop triggered from elsewhere still belongs to its own origin.
+            let cat = match Self::slot_ref_in(&self.slots, r) {
+                Some(Slot::Occupied { origin, .. }) => origin.category,
+                _ => self.current_category,
+            };
+            let i = cat.index();
+            self.stats.released[i] += 1;
+            self.stats.live[i] = self.stats.live[i].saturating_sub(1);
         }
         *Self::slot_mut_in(&mut self.slots, r).expect("slot must exist") =
             Slot::Free { next: self.free };
@@ -609,6 +710,79 @@ mod tests {
         assert_eq!(a.rc(f), 2);
         a.drop_ref(r);
         assert_eq!(a.rc(f), 1);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn the_partition_agrees_with_the_live_total() {
+        // The whole point of the audit is that it cannot drift from `live()`.
+        // Every released count must match every created count, and the total
+        // must equal the number the arena already keeps.
+        let mut a = arena(8);
+        let f = a.alloc(leaf()).unwrap();
+        let r = a.alloc(Node { kids: vec![f] }).unwrap();
+        let s = a.stats();
+        assert_eq!(s.total_created(), 2);
+        assert_eq!(s.total_live() as usize, a.live());
+        a.drop_ref(r);
+        let s = a.stats();
+        assert_eq!(s.total_released(), 2, "the child went with its parent");
+        assert_eq!(s.total_live(), 0);
+        assert_eq!(s.total_created(), s.total_released());
+        assert_eq!(s.total_live() as usize, a.live());
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn an_allocation_is_charged_to_the_category_that_was_current() {
+        use crate::memory::audit::Category;
+        let mut a = arena(8);
+        let plain = a.alloc(leaf()).unwrap();
+        a.set_category(Category::Thunk);
+        let thunk = a.alloc(leaf()).unwrap();
+        a.set_category(Category::Lowering);
+
+        let s = a.stats();
+        assert_eq!(s.live[Category::Lowering.index()], 1);
+        assert_eq!(s.live[Category::Thunk.index()], 1);
+        assert_eq!(
+            s.summary(),
+            "arena 2 live: lowering 1, thunk 1",
+            "the report must name WHERE the slots went"
+        );
+
+        // Releasing is charged to the creation category, not the current one:
+        // the report attributes a thunk cell to `thunk` even when something
+        // else does the dropping.
+        a.drop_ref(thunk);
+        let s = a.stats();
+        assert_eq!(s.live[Category::Thunk.index()], 0);
+        assert_eq!(s.live[Category::Lowering.index()], 1);
+        assert_eq!(s.total_live() as usize, a.live());
+        let _ = plain;
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn a_released_slot_remembers_what_it_was() {
+        // The post-mortem a dangling-copy fault needs: the ref names nothing,
+        // but the arena can still say what it USED to be.
+        use crate::memory::audit::Category;
+        let mut a = arena(8);
+        a.set_category(Category::Thunk);
+        let r = a.alloc(leaf()).unwrap();
+        let origin = a.origin(r).expect("a live slot has an origin");
+        assert_eq!(origin.category, Category::Thunk);
+        assert!(origin.seq > 0, "sequence numbers start at one");
+
+        a.drop_ref(r);
+        assert_eq!(a.get(r), None, "the slot is gone");
+    }
+
+    #[test]
+    fn a_slot_that_never_existed_has_no_origin() {
+        let a = arena(4);
+        assert_eq!(a.origin(9999), None);
     }
 
     #[test]
