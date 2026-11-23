@@ -1401,6 +1401,13 @@ impl<'a> Lowerer<'a> {
         let mut call_args: Vec<usize> = (arg0..arg0 + applied).collect();
         call_args.extend(0..remaining_arity);
         self.emit_call(call_dst, callee, call_args);
+        // The body's result terminates it (see `build_ffi_arrow`).
+        self.set_value_term(
+            self.cur_value_block,
+            ValueTerm::Halt {
+                result: Some(call_dst),
+            },
+        );
 
         // The body is an ARROW NEST: `remaining_arity` arguments, then the
         // primitive's own result. This function is unreachable today (its only
@@ -1417,7 +1424,6 @@ impl<'a> Lowerer<'a> {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: call_dst + 1,
-            result_reg: Some(call_dst),
             num_capture_cells: 1 + applied,
         };
         let id = self.intern_fragment(frag) as usize;
@@ -3029,7 +3035,7 @@ impl<'a> Lowerer<'a> {
                 // fail block: latch the error, then halt the value track.
                 self.cur_value_block = fail;
                 self.emit_value(ValueInstr::ValueSetError);
-                self.set_value_term(fail, ValueTerm::Halt);
+                self.set_value_term(fail, ValueTerm::Halt { result: None });
                 let n = arms.len();
                 // All arm-entry blocks are created up front so the `else`
                 // target of every arm is known before any body is lowered.
@@ -11197,6 +11203,16 @@ impl<'a> Lowerer<'a> {
             }
         };
         let (result_reg, result_ty) = body_result;
+        // The body's RESULT terminates it. A fragment's blocks used to end by
+        // `Default` — i.e. `Halt` with no value — and the caller read the value
+        // from a `result_reg` field instead. Both are gone: the terminator
+        // carries the result, and the walk returns it.
+        self.set_value_term(
+            self.cur_value_block,
+            ValueTerm::Halt {
+                result: Some(result_reg),
+            },
+        );
         // The body's TYPE: one arrow over its result when this frame binds a
         // parameter, and the result alone for a CAF. `lower_fragment` binds at
         // most one parameter (application is unary), so the shape is exact
@@ -11217,7 +11233,6 @@ impl<'a> Lowerer<'a> {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: self.next_value_reg,
-            result_reg: Some(result_reg),
             num_capture_cells: free.len(),
         };
         let id = self.intern_fragment(frag) as usize;
@@ -11627,6 +11642,11 @@ impl<'a> Lowerer<'a> {
             arg: (operands == 1).then_some(0),
             callee,
         });
+        // The body's result terminates it. Without this the block kept the
+        // `Default` (`Halt { result: None }`), which now means "yields no value"
+        // — so every FFI arrow returned nothing and its callers faulted with
+        // "unary numeric operand is absent".
+        self.set_value_term(self.cur_value_block, ValueTerm::Halt { result: Some(fst) });
         let frag = FragmentIr {
             // An FFI ARROW: `operands` leading arrows over its result. The
             // result is a Buffer value, which the boundary spells as the
@@ -11641,7 +11661,6 @@ impl<'a> Lowerer<'a> {
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: fst + 1,
-            result_reg: Some(fst),
             num_capture_cells: 1,
         };
         let fid = self.intern_fragment(frag) as usize;
@@ -11708,13 +11727,19 @@ impl<'a> Lowerer<'a> {
         let mut call_args: Vec<usize> = (arg0_reg..arg0_reg + applied).collect();
         call_args.extend(0..remaining_arity);
         self.emit_call(call_dst, func_reg, call_args);
+        // The body's result terminates it (see `build_ffi_arrow`).
+        self.set_value_term(
+            self.cur_value_block,
+            ValueTerm::Halt {
+                result: Some(call_dst),
+            },
+        );
 
         let frag = FragmentIr {
             ty,
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs,
-            result_reg: Some(call_dst),
             num_capture_cells: 1 + applied,
         };
         let id = self.intern_fragment(frag) as usize;
@@ -14137,7 +14162,7 @@ fn lower_module(
             match lw.lower_value_expected(body, decl_expectation.as_ref()) {
                 Ok((vr, _vty)) => {
                     lw.value_regs_out.push(vr);
-                    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
+                    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt { result: Some(vr) });
                     // `clone`, not `take`: `take` leaves the Lowerer with an
                     // EMPTY block list while `cur_value_block` still indexes the
                     // block it just used, so the NEXT declaration's
@@ -14163,7 +14188,6 @@ fn lower_module(
                         value_blocks: lw.value_blocks.clone(),
                         entry: lw.value_entry,
                         num_value_regs: lw.next_value_reg,
-                        result_reg: lw.value_regs_out.first().copied(),
                         num_capture_cells: 0,
                     };
                     Some(fragment)
@@ -14249,7 +14273,18 @@ fn lower_module(
         // panicked with «len is 1 but the index is 3» on the next
         // `set_value_term`.
         lw.next_value_reg = entry_body.num_value_regs;
-        lw.value_regs_out = entry_body.result_reg.into_iter().collect();
+        // The entry's result lives on its `Halt` terminator, which is what the
+        // walk returns. Read it back from there — the field that used to hold it
+        // is gone, and re-deriving it here keeps the one source.
+        lw.value_regs_out = entry_body
+            .value_blocks
+            .get(entry_body.entry)
+            .and_then(|b| match b.term {
+                ValueTerm::Halt { result } => result,
+                _ => None,
+            })
+            .into_iter()
+            .collect();
     }
     // The program's result is exactly this one value register. There is no
     // output-channel count to check: a program produces a VALUE, and the entry's
@@ -14291,7 +14326,6 @@ fn lower_module(
                 // the run faulted).
                 + lazy_call_arg_slots(f)
                 + f.num_capture_cells
-                + usize::from(f.result_reg.is_some())
         })
         .sum::<usize>();
     // Container-typed subexpressions pin their element slots while live. Open
@@ -14422,11 +14456,10 @@ fn lower_module(
             ty: crate::types::ty::ValueTy::Bottom,
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueArrayHoleFault],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
             }],
             entry: 0,
             num_value_regs: 1,
-            result_reg: None,
             num_capture_cells: 0,
         }));
         lw.array_hole_frag = Some(hole_id);
@@ -14449,7 +14482,12 @@ fn lower_module(
     let max_call_regs = call_depth_allowance * max_fragment_regs;
     // Terminate the program's value track: the entry block's fallthrough chain
     // ends here. Every existing program is a single block ending in `Halt`.
-    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
+    lw.set_value_term(
+        lw.cur_value_block,
+        ValueTerm::Halt {
+            result: lw.value_regs_out.first().copied(),
+        },
+    );
     // The program's single result register: where the entry body's value
     // landed. `lw.value_regs_out[0]` — architecturally there are no signal
     // programs (no output channels), so the result is exactly one register
@@ -15135,9 +15173,15 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
                 _ => None,
             })
             .expect("the selected arm's field must be projected");
-        assert_eq!(
-            track_of(&ir, "entry").result_reg,
-            Some(projected),
+        // The output must be the register the PROJECTION wrote, and the body
+        // must name it as its result on the `Halt` terminator — the field that
+        // used to hold it is gone.
+        let names_it = track_of(&ir, "entry")
+            .value_blocks
+            .iter()
+            .any(|b| matches!(b.term, ValueTerm::Halt { result } if result == Some(projected)));
+        assert!(
+            names_it,
             "the output must be the selected (Circle) arm's field projection"
         );
     }

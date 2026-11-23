@@ -119,7 +119,6 @@ fn entry_decl(
     name: &str,
     value_blocks: Vec<ValueBlock>,
     num_value_regs: usize,
-    result_reg: usize,
 ) -> (Vec<crate::ir::DeclIr>, Vec<String>) {
     (
         vec![crate::ir::DeclIr {
@@ -130,7 +129,6 @@ fn entry_decl(
                 value_blocks,
                 entry: 0,
                 num_value_regs,
-                result_reg: Some(result_reg),
                 num_capture_cells: 0,
             }),
         }],
@@ -212,26 +210,26 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // fits.
     world.value_regs_top = track.num_value_regs;
     let entry_block = track.entry;
-    run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
+    // The walk RETURNS the body's result register; there is no `result_reg`
+    // field to consult afterwards. A body with no value (the array-hole
+    // fragment) returns None.
+    let result_reg = run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
     let value_res = match world.value_error.take() {
         Some(err) => Err(err),
         None => Ok(()),
     };
 
-    // Capture the run's terminal into `world.main`: `value_regs[result_reg]`
-    // holds the entry body's value (owned by the register slot). Copy it out
-    // (a fresh owner via `copy`), force it to WHNF (a lazy terminal register
-    // holding a thunk materializes its head here) and copy the head (rc++) so
-    // it survives the register clear below. The previous terminal was already
-    // released at the start of this run (see above), so nothing leaks across
-    // runs.
-    let result: Option<ArenaRef> = match track
-        .result_reg
-        .and_then(|r| world.value_regs.get(r).copied().flatten())
-    {
-        Some(sr) => copy_owned(ir, world, sr),
-        None => None,
-    };
+    // Capture the run's terminal into `world.main`: the returned register holds
+    // the entry body's value (owned by the register slot). Copy it out (a fresh
+    // owner via `copy`), force it to WHNF (a lazy terminal register holding a
+    // thunk materializes its head here) and copy the head (rc++) so it survives
+    // the register clear below. The previous terminal was already released at
+    // the start of this run (see above), so nothing leaks across runs.
+    let result: Option<ArenaRef> =
+        match result_reg.and_then(|r| world.value_regs.get(r).copied().flatten()) {
+            Some(sr) => copy_owned(ir, world, sr),
+            None => None,
+        };
     if let Some(r) = result {
         let head = force(ir, world, r, &mut drops);
         if let Ok(c) = world.arena.copy(head) {
@@ -283,7 +281,9 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
     let mut drops = std::mem::take(&mut world.drops_scratch);
     let mark = drops.len();
     let t = ir.runnable("main").map(|(_, t)| t);
-    run_blocks(
+    // The result is unused here: `run_main_io` drives the IO action, whose
+    // value the caller takes from `io_result`.
+    let _ = run_blocks(
         ir,
         world,
         t.map(|t| t.value_blocks.as_slice()).unwrap_or(&[]),
@@ -323,7 +323,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
     entry: usize,
     base: usize,
     drops: &mut Vec<ArenaRef>,
-) {
+) -> Option<usize> {
     let mut cur = entry;
     loop {
         debug_assert!(
@@ -338,7 +338,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
             // rest of the block. This is ONE of the two places an instruction
             // can be reached; the other is the fragment walk in `run_call`.
             if world.retry_pending {
-                return;
+                return None;
             }
         }
         cur = match b.term {
@@ -355,9 +355,10 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
                     els
                 }
             }
-            ValueTerm::Halt => break,
+            ValueTerm::Halt { result } => return result,
         };
     }
+    None
 }
 
 /// Run a program's `main : IO ()` to completion against the realized
@@ -7923,23 +7924,22 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    on the threaded scratch above this call's mark and are drained below,
     //    so a nested dispatch's drops never collide.
     let drops_mark = drops.len();
-    run_blocks(ir, world, &frag.value_blocks, frag.entry, base, drops);
+    // The walk returns the body's result register; the fragment no longer names
+    // one. `None` means the body yields no value (the array-hole fragment).
+    let result_reg = run_blocks(ir, world, &frag.value_blocks, frag.entry, base, drops);
     for r in drops.drain(drops_mark..) {
         world.arena.drop_ref(r);
     }
     // 5. Copy the fragment's result out (a fresh owner via `copy`) and write it
-    //    into `dst` when one is given and the fragment declares an output.
-    let result: Option<ArenaRef> = match frag.result_reg {
+    //    into `dst` when one is given and the body produced a value.
+    let result: Option<ArenaRef> = match result_reg {
         Some(or) => match world.value_regs.get(base + or).copied().flatten() {
-            Some(sr) => {
-                let c = copy_owned(ir, world, sr);
-                c
-            }
+            Some(sr) => copy_owned(ir, world, sr),
             None => None,
         },
         None => None,
     };
-    if let (Some(d), Some(_)) = (dst, frag.result_reg) {
+    if let (Some(d), Some(_)) = (dst, result_reg) {
         world.value_regs[d] = result;
     }
     // 6. Drain the scratch slice (dropping every fragment-local register's
@@ -8308,11 +8308,10 @@ mod closure_dispatch_tests {
                         lazy: false,
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: Some(2) },
                 ..Default::default()
             }],
             3,
-            2,
         )
         .0;
         let ir = Ir {
@@ -8337,12 +8336,11 @@ mod closure_dispatch_tests {
                 ty: FragmentIr::test_ty(),
                 value_blocks: vec![ValueBlock {
                     instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
-                    term: ValueTerm::Halt,
+                    term: ValueTerm::Halt { result: Some(0) },
                     ..Default::default()
                 }],
                 entry: 0,
                 num_value_regs: 1,
-                result_reg: Some(0),
                 num_capture_cells: 0,
             })],
             array_hole_frag: None,
@@ -8388,11 +8386,10 @@ mod closure_dispatch_tests {
                             lazy: true,
                         },
                     ],
-                    term: ValueTerm::Halt,
+                    term: ValueTerm::Halt { result: Some(2) },
                     ..Default::default()
                 }],
                 4,
-                2,
             )
             .0,
             exports: vec!["main".to_string()],
@@ -8420,25 +8417,23 @@ mod closure_dispatch_tests {
                                 lazy: false,
                             },
                         ],
-                        term: ValueTerm::Halt,
+                        term: ValueTerm::Halt { result: Some(1) },
                         ..Default::default()
                     }],
                     entry: 0,
                     num_value_regs: 2,
-                    result_reg: Some(1),
                     num_capture_cells: 0,
                 }),
-                // Applied body: echo the single argument.
+                // Applied body: echo the single argument (register 0).
                 std::sync::Arc::new(FragmentIr {
                     ty: FragmentIr::test_ty(),
                     value_blocks: vec![ValueBlock {
                         instrs: vec![],
-                        term: ValueTerm::Halt,
+                        term: ValueTerm::Halt { result: Some(0) },
                         ..Default::default()
                     }],
                     entry: 0,
                     num_value_regs: 1,
-                    result_reg: Some(0),
                     num_capture_cells: 0,
                 }),
             ],
@@ -8471,7 +8466,6 @@ mod value_track_tests {
                 value_blocks,
                 entry,
                 num_value_regs,
-                result_reg: Some(0),
                 num_capture_cells: 0,
             }),
         }];
@@ -8509,7 +8503,7 @@ mod value_track_tests {
                     ValueInstr::ValueConstInt { dst: 0, value: 42 },
                     ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             0,
@@ -8536,7 +8530,7 @@ mod value_track_tests {
                     ValueInstr::ValueWriteCell { cell: 1, src: 0 },
                     ValueInstr::ValueReadCell { dst: 2, cell: 1 },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             0,
@@ -8564,7 +8558,7 @@ mod value_track_tests {
                     op: crate::ir::ValueEffectOp::WriteStRef,
                     args: vec![0, 0],
                 }],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             0,
@@ -8592,7 +8586,7 @@ mod value_track_tests {
                     ValueInstr::ValueConstInt { dst: 0, value: 42 },
                     ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: Some(0) },
                 ..Default::default()
             }],
             0,
@@ -8637,7 +8631,7 @@ mod value_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             0,
@@ -8882,7 +8876,7 @@ mod value_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             0,
@@ -8917,7 +8911,7 @@ mod value_track_tests {
                         field: 0,
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             0,
@@ -8984,7 +8978,7 @@ mod value_track_tests {
                 },
                 ValueBlock {
                     instrs: vec![],
-                    term: ValueTerm::Halt,
+                    term: ValueTerm::Halt { result: None },
                     ..Default::default()
                 },
                 // Sentinel: must never run.
@@ -8993,7 +8987,7 @@ mod value_track_tests {
                         dst: 5,
                         value: 777.0,
                     }],
-                    term: ValueTerm::Halt,
+                    term: ValueTerm::Halt { result: None },
                     ..Default::default()
                 },
             ],
@@ -9066,7 +9060,7 @@ mod value_track_tests {
                 },
                 ValueBlock {
                     instrs: vec![],
-                    term: ValueTerm::Halt,
+                    term: ValueTerm::Halt { result: None },
                     ..Default::default()
                 },
                 // Sentinel: must never run.
@@ -9075,7 +9069,7 @@ mod value_track_tests {
                         dst: 4,
                         value: 777.0,
                     }],
-                    term: ValueTerm::Halt,
+                    term: ValueTerm::Halt { result: None },
                     ..Default::default()
                 },
             ],
@@ -9246,12 +9240,13 @@ mod lazy_track_tests {
             ty: FragmentIr::test_ty(),
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
-                term: ValueTerm::Halt,
+                // The body's result is named on its terminator; a fragment that
+                // leaves `None` here yields no value, and its callers fault.
+                term: ValueTerm::Halt { result: Some(0) },
                 ..Default::default()
             }],
             entry: 0,
             num_value_regs: 1,
-            result_reg: Some(0),
             num_capture_cells: 0,
         })
     }
@@ -9259,11 +9254,15 @@ mod lazy_track_tests {
     fn prog_with(
         value_blocks: Vec<ValueBlock>,
         num_value_regs: usize,
-        result_reg: usize,
+        // Historical `result_reg` argument. A body's result now travels on its
+        // `Halt` terminator, so the value is unused; the parameter stays so the
+        // tests that passed a register keep reading as "this body yields this
+        // register" while the walk gets it from the terminator itself.
+        _legacy_result_reg: usize,
         fragments: Vec<Arc<FragmentIr>>,
     ) -> (Ir, WorldState<f32, 256>) {
         let (decls, exports) =
-            crate::backend::interp::entry_decl("main", value_blocks, num_value_regs, result_reg);
+            crate::backend::interp::entry_decl("main", value_blocks, num_value_regs);
         let ir = Ir {
             names: Default::default(),
             decls,
@@ -9389,7 +9388,7 @@ mod lazy_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             3,
@@ -9428,7 +9427,7 @@ mod lazy_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             4,
@@ -9459,7 +9458,7 @@ mod lazy_track_tests {
                     slot: 0,
                     field: 0,
                 }],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: None },
                 ..Default::default()
             }],
             2,
@@ -9493,12 +9492,11 @@ mod lazy_track_tests {
                     },
                     ValueInstr::ValueForce { dst: 2, src: 1 },
                 ],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: Some(2) },
                 ..Default::default()
             }],
             entry: 0,
             num_value_regs: 3,
-            result_reg: Some(2),
             num_capture_cells: 0,
         });
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![frag0, const7_fragment()]);
@@ -9528,7 +9526,7 @@ mod lazy_track_tests {
                     fragment: 0,
                     lazy: true,
                 }],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: Some(1) },
                 ..Default::default()
             }],
             2,
@@ -9556,12 +9554,11 @@ mod lazy_track_tests {
             ty: FragmentIr::test_ty(),
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueReadCell { dst: 0, cell: 0 }],
-                term: ValueTerm::Halt,
+                term: ValueTerm::Halt { result: Some(0) },
                 ..Default::default()
             }],
             entry: 0,
             num_value_regs: 1,
-            result_reg: Some(0),
             num_capture_cells: 1,
         })
     }

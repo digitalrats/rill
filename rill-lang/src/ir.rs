@@ -529,7 +529,7 @@ impl Default for ValueBlock {
     fn default() -> Self {
         ValueBlock {
             instrs: Vec::new(),
-            term: ValueTerm::Halt,
+            term: ValueTerm::Halt { result: None },
         }
     }
 }
@@ -555,8 +555,17 @@ pub enum ValueTerm {
         /// Block to run otherwise.
         els: usize,
     },
-    /// End of the value track (or fragment).
-    Halt,
+    /// End of the value track (or fragment): the body's RESULT, or `None` for a
+    /// body that yields no value (the synthetic array-hole fragment).
+    ///
+    /// The value travels HERE rather than through a `result_reg` field because a
+    /// body's answer is what its walk produces, not a register number the caller
+    /// reads afterwards. `result_reg` existed only because the walker returned
+    /// `()`; carrying the value on the terminator is what lets it go.
+    Halt {
+        /// The register holding this body's result.
+        result: Option<usize>,
+    },
 }
 
 /// The Prelude-internal spelling of the value-track fault instruction
@@ -1504,23 +1513,14 @@ pub struct FragmentIr {
     /// type.
     ///
     /// A body that never returns has [`ValueTy::Bottom`]: the synthetic
-    /// array-hole fragment is the one such body today. Encoding it as
-    /// `result_reg: None` made "no value" and "not computed" the same absent
-    /// field; the type says which is meant.
+    /// array-hole fragment is the one such body today.
     pub ty: crate::types::ty::ValueTy,
     /// Number of value registers (args + temps).
     pub num_value_regs: usize,
-    /// The register holding the result, or `None` for a body that yields no
-    /// value (the synthetic array-hole fragment, which always faults).
-    ///
-    /// ONE register, not a list: every call in this language applies exactly
-    /// one argument and produces exactly one value, so a body with several
-    /// outputs is unrepresentable — the same reason [`ValueInstr::ValueApply`]
-    /// carries one `arg` rather than a vector. MEASURED before the change:
-    /// every construction site wrote `vec![x]` (ten of them) or `vec![]` (the
-    /// hole fragment), never more than one, and both readers took
-    /// `.first()`/`.is_empty()`.
-    pub result_reg: Option<usize>,
+    // NO `result_reg`. A body's result is carried by its `ValueTerm::Halt`,
+    // because the walk that produces it RETURNS it. The field existed only
+    // because the walker returned `()`, and every caller then read a register
+    // number it had never been given.
     /// Number of env capture cells the call's temporary frame must hold
     /// (the lambda's free variables, one per env Record field). Drives the
     /// build-time arena capacity bound.

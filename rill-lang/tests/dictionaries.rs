@@ -872,11 +872,14 @@ fn every_fragment_slot_takes_its_methods_arguments() {
                 continue;
             };
             let frag = &ir.fragments[*fragment as usize];
-            // A slot fragment produces exactly one value — a property of the
-            // TYPE now (`result_reg: Option<usize>`), so what remains worth
-            // asserting is that this slot names one at all.
+            // A slot fragment produces exactly one value, and it says so on its
+            // `Halt` terminator — that is where the walk gets the result from.
+            let yields_value = frag
+                .value_blocks
+                .iter()
+                .any(|b| matches!(b.term, rill_lang::ir::ValueTerm::Halt { result: Some(_) }));
             assert!(
-                frag.result_reg.is_some(),
+                yields_value,
                 "`{}.{method}`'s slot fragment must yield a value; desc = {desc:?}",
                 desc.class
             );
