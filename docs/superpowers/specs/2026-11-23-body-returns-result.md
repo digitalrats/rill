@@ -13,42 +13,50 @@ channel (`world.value_error`). That split is the defect:
 | `world.retry_pending` | `retry` |
 
 A body's answer is one thing, and it is being reported on three channels. The
-measurable consequence is a hang: a divergent binding (`spin x = spin x`) recurses
-until the call scratch is exhausted, `run_call` latches that and returns `None` —
-**and the caller keeps going**, because nothing in its control flow says the body
-failed. The native stack then overflows.
+consequence is a hang: a divergent binding (`spin x = spin x`) recurses until the
+call scratch is exhausted, `run_call` latches that and returns `None` — **and the
+caller keeps going**, because nothing in its control flow says the body failed.
 
-| tree | `Halt` | result | `divergence_is_latched_error_not_panic` |
-|---|---|---|---|
-| `e113b0e` | unit | `FragmentIr::result_reg` field | **passes in 1.00 s** |
-| `7befe5e` | `Halt { result }` | — | **hangs, then stack overflow** |
+**A correction to an earlier claim in this document.** It said `7befe5e` was a
+regression and that `e113b0e` passed the divergence test honestly. Measured
+afterwards, that is wrong: on `5615f41` — BEFORE `7befe5e` — the same test already
+overflows the native stack under `RUST_MIN_STACK=4MB` and only "passes" at 32MB
+because the register bound happens to be reached first. So the test never had the
+guarantee it claimed; it was a race between two limits, and the pass/fail count
+hid it because a crashed binary prints no `FAILED` line.
 
-So `7befe5e` is a regression, not progress. It must be reworked, not repaired:
-adding `value_error` checks at each step (attempted, stashed, discarded) treats
-the symptom and leaves three channels in place.
+What is actually wrong is therefore not "a regression in `7befe5e`" but the
+three-channel design itself, which predates it.
 
-## What `Halt` actually is
+## What `Halt` was used for, and why it goes
 
-Nine emission sites build `Halt` today:
+`Halt` acquired two unrelated jobs, and that is why it is being deleted rather
+than reshaped.
 
-| site | `result` | meaning |
+**Job 1 — "no successor".** It is the only terminator that does not name another
+block, so every body ends at one. That job is real and the walk still needs it
+answered; the answer becomes "this block has no outgoing edge" once the
+terminator is gone.
+
+**Job 2 — "the body's result".** Nine emission sites build `Halt`, and the
+`result` it carried split along exactly the lines of the three different things
+that get confused:
+
+| sites | `result` | what it meant |
 |---|---|---|
 | `lower_fragment`, `build_ffi_arrow`, `apply_partial`, the main body, the program end | `Some(n)` | success |
 | the `case` fail block (`ValueSetError`) | `None` | non-exhaustive match |
 | the array-hole fragment (`ValueArrayHoleFault`) | `None` | undefined array element |
 
-`Halt { result: None }` therefore means **two different errors and nothing else**,
-while `Some(n)` means success. It is an `Option` standing in for a `Result`, with
-the error collapsed to one indistinguishable case.
+So one `Option` stood in for a `Result`, and its `None` conflated three unrelated
+facts: the TYPE saying there is no value (`ValueTy::Bottom`), a PROGRAM failing
+(non-exhaustive, array hole, `error msg`), and the ENVIRONMENT giving up
+(exhaustion, `retry`).
 
-Worse, `None` currently conflates three unrelated facts:
-
-1. **the type says there is no value** — `ValueTy::Bottom`, the array-hole body;
-2. **the program failed** — `ValueSetError`, `ValueArrayHoleFault`, `error msg`;
-3. **the environment gave up** — exhaustion, `retry`.
-
-The first is static, the second is a program error, the third is a runtime
-resource failure. One spelling for all three.
+Job 2 has no counterpart in the model of computation — a body's value is what
+evaluating its expression yields, not a field — and the measurements below show
+no field and no heuristic can name it. Job 1 is served by the absence of a
+successor once `ValueTerm` narrows to `Fallthrough | BranchCtor`.
 
 ## Measurements: the graph really is a tree
 
@@ -99,39 +107,76 @@ pub enum Fault {
     /// `retry`: abandon the transaction attempt.
     Retry,
 }
-
-fn run_body(block: BlockId, scope: &Scope) -> Result<ArenaRef, Fault>
 ```
 
-The walk, in full:
+### `Halt` is DELETED
+
+`Halt` is not part of the model of computation; it is a byproduct of flattening
+an expression into a block list. In Haskell a body IS its expression, so
+evaluating it yields a value — there is no terminator and no "result register",
+and `case x of A -> e1; B -> e2` leaves its value in ONE place regardless of the
+alternative taken.
+
+Measured on `ev n = case n of { 0 -> True; _ -> od (n-1) }`: a body's value cannot
+be recovered from the block list at all. Two heuristics were tried and both
+disagree with the truth —
+
+| fragment | "written but never read" | "last producing instruction" |
+|---|---|---|
+| frag0 | 3 | 3 |
+| **frag1** | **4** | **2** |
+| **frag2** | **4** | **2** |
+| entry | 15 | 13 |
+
+— because `BindCell`/`MakeClosure` also write and are never read, and because the
+last instruction of the last BLOCK is not the last instruction of the executed
+PATH. So neither a field nor a heuristic can name a body's result. The concept
+does not exist in the model, and the IR stops pretending it does.
+
+### The walk is a loop over the graph, with the value in a local
+
+Since every application is unary, the value of one instruction IS the argument of
+the next. The interpreter therefore needs no register file for it: one local
+`current: ArenaRef` carries the value between applications.
 
 ```text
-run_body(b):
-    for instr in block(b).instrs:
-        let v = exec(instr, scope)?      // `?` — a fault ends the walk NOW
-        scope.bind(instr.dst, v)
-    match block(b).term:
-        Fallthrough(n)   => run_body(n)
-        BranchCtor { .. }=> run_body(if tag == ctor { then } else { els })
-        Halt             => Ok(scope[result_of_this_body])
+run_body(entry) -> Result<ArenaRef, Fault>:
+    let mut cur = entry;
+    let mut current: Option<ArenaRef> = None;   // the LAST instruction's value
+    loop:
+        if let Some(err) = latched { return Err(...) }
+        for instr in blocks[cur].instrs:
+            current = Some(exec(instr, current)?)   // unary: last value in, value out
+        match blocks[cur].term:
+            Fallthrough(n)    => cur = n,
+            BranchCtor{..}    => cur = if tag == ctor { then } else { els },
+            // NO `Halt`: a body ends when there is no successor.
 ```
+
+`out`, `result_reg` and `Halt` all disappear:
+
+- **`out` was the continuation slot** — the place two alternatives of one `case`
+  leave their value. With the value in a LOCAL that is threaded forward, the
+  alternatives converge on the local, not on a numbered register. It is not
+  "returned in the old shape": there is no slot to return.
+- **`result_reg` never existed in the model** and is not coming back.
+- **`Halt`** has no successor to name, so the walk needs no terminator to stop:
+  a block with no outgoing edge ends the body. **The terminator is DELETED**, and
+  `ValueTerm` becomes `Fallthrough | BranchCtor`.
 
 Consequences:
 
-1. **`Halt` becomes unit.** It says "this body finished", nothing else. It does
-   not name a register: a body's value is what the walk RETURNS.
-2. **`FragmentIr::result_reg` does not come back.** It existed because the walker
-   returned `()`.
-3. **`world.value_error` and `world.retry_pending` stop being a body's answer.**
-   They become what they are: the RUN's outcome (`exec_entry` turns a `Fault`
-   into a `ProcessError` at the tick boundary). In particular `Retry` is a `Fault`
-   here and the STM driver matches on it, instead of reading a flag.
-4. **A divergent body ends at the first `?`.** `spin` exhausts the scratch on its
-   third frame, `run_call` returns `Err(Exhausted)`, `?` unwinds the recursion
-   natively — no flags to poll, no stack overflow.
-5. **Nothing polls between instructions.** The `value_error.is_some()` checks
-   added during the failed attempt are unnecessary in this design: a fault IS the
-   return value.
+1. **`FragmentIr::result_of_entry` is deleted** (it is the heuristic measured
+   wrong above), and with it any field that claims to name a body's result.
+2. **`world.value_error` and `world.retry_pending` stop being a body's answer.**
+   They become the RUN's outcome: `exec_entry` turns a `Fault` into a
+   `ProcessError` at the tick boundary, and `Retry` is matched by the STM driver.
+3. **A fault ends the walk at the `?`**, which is the instruction where it
+   happened — not a flag polled later and not a bottom substituted for a value.
+4. **`Halt` deletion is the last step, not the first.** The terminator is how a
+   block currently says "no successor", so removing it requires the walk to read
+   absence-of-edge instead. Until that lands, `Halt` stays unit and carries
+   nothing — which is what it does today and what this spec keeps.
 
 ## Why the tree walk is safe here
 
@@ -178,7 +223,71 @@ instead of a flag polled after each instruction.
 - **`value_regs` becoming computation order.** Ordering: this spec keeps the
   register file and only changes what a body RETURNS. The register file goes
   afterwards, when the operand model changes.
+- **Emitting machine code.** Measured in "Code generation" above: the one gap is
+  a `ty` on each instruction's `dst`, and the type is already computed at every
+  emission point. That is a separate, later step — an IR with `Halt`, `out` and
+  `result_reg` still in it is not one to write a backend against.
 - **Touching `ValueProject`'s semantics.**
+
+## Code generation: what actually stands in the way
+
+An earlier draft called the value representation "dynamic" and the lifted `Int`
+a barrier to codegen. Both were wrong, and GHC's own Core shows why.
+
+**Not dynamic.** `Value<T>` is a Rust `enum` — a tagged union with a fixed layout,
+the same kind of structure as a C++ variant or an Alexandrescu-style allocator's
+node. Nothing is resolved at run time that is not already known statically.
+
+**Lifted `Int` is not a barrier.** GHC keeps `Int` as `I# Int#` in the heap and
+lives with it by inserting ONE `case` where the value meets arithmetic:
+
+```text
+f = \m -> case m of {
+      Nothing -> 0#;
+      Just n  -> case n of { I# x -> I# (+# x 1#) }
+    }
+```
+
+The unpack (`case n of I# x`), the machine add (`+#`), and the repack (`I#`) are
+all in the Core the compiler emits. GHC does not unbox the heap; it unpacks at
+KNOWN points, because it knows the types there.
+
+**So the one real gap is: `ValueInstr` does not record the type of its `dst`.**
+Measured: 11 instructions carry a `ValueTyTag`, and the rest — `ValueProject`,
+`ValueConstructSum`, `ValueApply`, `ValueUnwrap` — carry none, so a consumer must
+re-derive the type from the arena or from `TypeEnv`.
+
+**And rill is closer to closing that than GHC's pipeline suggests**, because the
+type is already computed at every emission point and then discarded:
+
+```rust
+fn lower_value(&mut self, e: &Expr) -> Result<(usize, ValueTy), CompileError>
+```
+
+That second element is the type of the value the instruction just produced. It
+exists at the moment the instruction is emitted, in 59 `lower_value_expected`
+call sites. Nothing needs to be inferred later — it only needs to be STORED.
+
+So the codegen prerequisite is one field, not a redesign:
+
+```text
+ValueInstr { dst, .. }  ->  ValueInstr { dst, ty: ValueTyTag, .. }
+```
+
+with `ValueTyTag` (already present: `Int | Integer | Double | Buffer`) widened
+only where a variant needs it. With that, the tag stops being runtime data
+consulted by `exec_value_arith` and becomes a directive: a code generator emits
+the unpack, the machine operation, and the repack — exactly the three lines GHC's
+Core shows.
+
+**Ordering consequence.** This is why the register work comes first and codegen
+later, not the other way round: `Halt`, `out` and `result_reg` are noise in an IR
+that a code generator would have to special-case, while `ty` on `dst` is signal.
+Clean the first, then add the second.
+
+**Cranelift before LLVM, if either.** `drift` recompiles a program while it runs;
+Cranelift's compile time is milliseconds against LLVM's hundreds. The optimisation
+LLVM buys is for heavy numeric kernels, and the profile shows none yet.
 
 ## Constraints
 
@@ -242,30 +351,42 @@ out as part of this work: an operand that could not be computed must yield
 
 ## Migration
 
-1. **Add `Fault` and make the walk return `Result`.** `run_blocks ->
-   Result<ArenaRef, Fault>`; `Halt` loses `result`; `FragmentIr::result_reg` stays
-   deleted. Each of the nine `Halt` sites states its own outcome instead of a
-   register.
-2. **Make the walk-controlled failures `Fault`s.** `run_call`'s scratch check,
+Each step leaves the suite green under the strengthened gate. The order is chosen
+so nothing is removed before the thing that replaces it exists.
+
+1. **`Fault`, and the walk returns `Result`.** `run_blocks -> Result<ArenaRef,
+   Fault>`; `Halt` loses `result` (it is unit from here on);
+   `FragmentIr::result_of_entry` and every field that claims to name a body's
+   result are deleted — the measurements above show none of them can be right.
+   The value travels in the walk's local, so `run_call` returns the ref instead of
+   copying it out of a register.
+
+2. **Make every failure with a channel a `Fault`.** `run_call`'s scratch check,
    `ValueSetError`, `ValueArrayHoleFault`, `ValueFault`, and the `retry` flag
-   (7 sites, 3 of them writes) become `Fault` variants. In the SAME pass,
-   every `latch_fault` whose function has a return value switches with it: about
-   82 of the 124 sites (see Non-goals). The rest keep latching and `run_body`
-   converts them at its next boundary, so the divergence fix holds either way.
-3. **`exec_entry` maps a `Fault` to `ProcessError`** at the tick boundary —
-   the one place the run-level shape is produced.
-4. **`atomically` matches `Err(Retry)`** instead of reading `retry_pending`.
-5. **Restore the regression test** in the gate: `divergence_is_latched_error_not_panic`
-   must pass in about a second, not hang.
+   (7 sites, 3 writes) become `Fault` variants. In the same pass, every
+   `latch_fault` whose function has a return value switches with it: about 82 of
+   124 sites. `force` returns `Result<ArenaRef, Fault>` and the 29 functions in
+   the measured chain follow.
 
-Steps 1-2 are the change; 3-4 are adaptations; 5 is the proof. Each leaves the
-suite green under the strengthened gate.
+3. **`exec_entry` maps a `Fault` to `ProcessError`** at the tick boundary — the
+   one place the run-level shape is produced. `atomically` matches
+   `Err(Fault::Retry)` instead of reading `retry_pending`.
 
-## Open question
+4. **Delete `Halt`.** `ValueTerm` becomes `Fallthrough | BranchCtor`; a block with
+   no outgoing edge ends the body. This is last because the terminator is how a
+   block currently says "no successor", so the walk must read the absence of an
+   edge first. `out` goes with it: the alternatives converge on the walk's local,
+   not on a numbered slot.
 
-- **Where does the value register live once `Halt` is unit?** The walk returns
-  `ArenaRef`, so it does not need a register — but the register file still exists
-  for operands. A body's RESULT is the returned ref, so the last instruction's
-  `dst` is read once, here, and the register can then be reused. This must be
-  checked against `run_call`'s scratch drain, which currently relies on the result
-  register surviving until the copy.
+5. **The gate must notice crashes, permanently.** One `test result` line per
+   `Running` line, and no `signal: 6` / `overflow` anywhere in the output. This
+   step is not optional: it is the reason the whole three-channel defect survived
+   as long as it did, and the reason a "1673/3 clean" gate was reporting on a
+   binary that had died.
+
+**The divergence test is not part of the proof.** `spin x = spin x` is a legal
+unbounded loop — GHC runs it forever and answers nothing, and rill does the same
+at constant memory (measured: VmRSS flat at 49448 kB across six seconds). The old
+test demanded a latched error and has been retired with that reason recorded; it
+was checking the register file's bound, not divergence semantics.
+
