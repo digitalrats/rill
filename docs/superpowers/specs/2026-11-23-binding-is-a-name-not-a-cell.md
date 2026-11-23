@@ -382,24 +382,32 @@ Still open, and not solved by currying:
 
 ### Consequence for `for_each_operand`
 
-This is why those two methods exist at all. Once effects are curried, the only
-remaining variable-width instruction argument is a constructor's `payload`, which
-is a `Vec` the compiler already walks directly. At that point
-`for_each_operand`/`for_each_result` have no caller and no reason to exist — but
-NOT before, which is why open question 1 must be answered first.
+**They exist to serve the n-ary forms, and step 1 already orphaned them.**
+Measured after the island was deleted: `for_each_operand` and `for_each_result`
+have exactly 0 callers inside `rill-lang`. Their purpose was to let a consumer
+walk a variable-width operand list without writing a `match` per instruction —
+the stack model was that consumer, and it is gone.
+
+They cannot be deleted yet, but not because something calls them: because step 5
+has to DELETE the n-ary `args: Vec` fields first, so the reason they existed is
+gone with them rather than orphaned in place. A method with no caller and a live
+justification is one refactor away from coming back; the justification has to go
+first. Open question 1 covers the other half — whether anything outside the crate
+uses them.
 
 ## Open questions
 
 These must be answered before the migration starts, and each one is a real
 unknown rather than a detail:
 
-1. **`for_each_result` has no caller in this crate.** Before deleting it (or
-   keeping it), check whether anything outside `rill-lang` uses it. A `grep` over
-   this crate is not evidence about the public API.
-2. **`ValueMatch`'s payload extraction on the static path.** Removing `out`
-   first requires deciding where a static path's forced field is read; the
-   current answer is `ValueProject`, which is already what the dynamic path does.
-   Confirm no remaining case needs a payload REGISTER.
+1. **The register enumerators have no caller in this crate.** Measured after step
+   1: `for_each_operand` and `for_each_result` have exactly 0 callers inside
+   `rill-lang`. Before deleting them, check whether anything OUTSIDE the crate
+   uses them — a `grep` over this crate is not evidence about the public API.
+2. **`ValueMatch`'s payload extraction on the static path.** With a body
+   returning its value, a static path's forced field must still be read somewhere;
+   the current answer is `ValueProject`, which is already what the dynamic path
+   does. Confirm no remaining case needs a payload REGISTER.
 3. **RT-path allocation.** Measured (Measurement 6): execution holds at most SIX
    values per body and 66% of bodies hold none. So the RT-path question is much
    smaller than it looked: a fixed `[Option<ArenaRef>; 8]` on the native stack
@@ -411,35 +419,64 @@ unknown rather than a detail:
 
 ## Migration order
 
-Each step leaves the suite green; the gate runs between steps. The order is
-chosen so the dead island goes FIRST — it is what gates the rest.
+Each step leaves the suite green; the gate runs between steps.
 
-1. **Delete the operand-stack island.** `stack_effect`, `result_count`,
-   `compute_stack_depths`, `verify_stack_depths`, `depth_in`/`depth_out`, the
-   `debug_assert!`s in `lower.rs:11019` and `:14199`, `stack_shape.rs`, and the
-   two test files that exercise only it. Keep `for_each_operand`/
-   `for_each_result` until open question 1 is answered.
+**Step 1 is done** (commit `56c1447`): the operand-stack island is deleted and
+the gate is 1673/3 with `comm -13` empty (12 fewer tests because the two deleted
+files held 12 tests, verified by diffing the SET of passing names).
+
+The order below changed after an attempt. `out` was going to be step 3 —
+"each arm writes the result directly" — and that was WRONG, because `out` IS
+`result_reg` (Measurement 6) and `result_reg` is itself to be deleted. Driving
+enumerated copies into a doomed register targets the wrong thing: the 33 copies
+became 20 and could not go lower without telling every body which register to
+write into, which is a `lower_value_into` parameter through hundreds of call
+sites. **A body should RETURN its value, not name a register.**
+
+1. *(done)* **Delete the operand-stack island.**
+
 2. **`ValueMatch` out.** Static-path bang extraction becomes `ValueProject`; the
    instruction, its interpreter arm, and the three tests that pinned it go.
    *Verified already on an earlier attempt: samples and list suites pass.*
-3. **`out` and the join out.** Each arm's last value IS the result, so the arm
-   writes the result name directly; `ValueMove { dst: out }` and the join block
-   go. Addresses open question 2.
-4. **Curry the effects.** Replace `ValueEffectOp { args: Vec }` with the
-   curried shape builtins already use, applying one argument at a time until
+
+3. **A body walk RETURNS its value.** `run_blocks` is `-> ()` today, which is the
+   single reason `result_reg` exists: all three callers work around it.
+
+   | caller | what it does after the walk | after this step |
+   |---|---|---|
+   | `exec_entry` | reads `value_regs[result_reg]` into `world.main` | takes the returned ref |
+   | `run_call` | reads `value_regs[base + result_reg]`, copies into `dst` | returns the ref; `dst` parameter goes |
+   | `run_main_io` | nothing (result unused) | ignores the return |
+
+   After this, `FragmentIr::result_reg` has no reader and is deleted — not
+   replaced. `None` already had a distinct meaning (a body that yields no value)
+   and that meaning moves to `ValueTy::Bottom`, which is where it belongs.
+
+4. **`out` and the join block go, for free.** With a body returning its value, an
+   arm's last value IS the return: `ValueMove { dst: out }` has nothing to write
+   to, and the join block has nothing to join. This is why step 3 precedes it —
+   doing it the other way round is what failed.
+
+5. **Curry the effects.** Replace `ValueEffectOp { args: Vec }` with the curried
+   shape builtins already use, applying one argument at a time until
    `operand_arity` is reached and the region token last. Delete
-   `ValueCallBuiltin` (0 emission sites) when the same shape reaches it. This is
-   what lets `for_each_operand`/`for_each_result` go, since a constructor's
-   `payload` is walked as a `Vec` directly. `OrElse` is included: it curries at
-   zero cost (see "Found on the way"), staying a primitive only for the
-   transactional rollback that is not expressible in the language.
-5. **`value_regs` becomes computation order.** Operands stop being register
-   numbers and become positions in the body's computation order, recomputed from
-   the IR's definition/use links (NOT from `for_each_operand`, which enumerates
-   registers in pop order and skips frame references). `num_value_regs`, `base`,
-   `value_regs_top` and `max_call_regs` go; a call frame is the few values still
-   live, not a slice of a shared array. Addresses open question 3. Largest step;
-   its own branch if it cannot stay green in one commit.
+   `ValueCallBuiltin` (0 emission sites). This is what lets
+   `for_each_operand`/`for_each_result` go, since a constructor's `payload` is
+   walked as a `Vec` directly. `OrElse` is included: it curries at zero cost
+   (see "Found on the way"), staying a primitive only for the transactional
+   rollback that is not expressible in the language. Independent of steps 3-4.
+
+6. **`value_regs` becomes computation order.** Operands stop being register
+   numbers and become positions in the body's computation order. `num_value_regs`,
+   `base`, `value_regs_top` and `max_call_regs` go; a call frame is the few values
+   still live (measured: at most 6), not a slice of a shared array. Addresses open
+   question 3. Largest step; its own branch if it cannot stay green in one commit.
+
+**Why step 3 is not merged into step 6.** Step 3 is small and provable — three
+callers, one return value — and it removes `result_reg`, `out`, the join block
+and a `ValueMove` per arm on its own. Step 6 changes what an OPERAND is, which
+touches every instruction. Doing 3 first means 6 starts from an IR with no
+register-shaped result at all.
 
 ## What this removes, and what stays
 
@@ -449,9 +486,10 @@ chosen so the dead island goes FIRST — it is what gates the rest.
 | `value_regs` as a store | **delete** | 66% of bodies hold nothing; the maximum is 6 (Measurement 6) |
 | registers as cells | **delete** | 1167 of 1178 written once; reassignment is a join artifact (Measurement 1) |
 | `ValueMove` | **delete** | exists only to overwrite a cell (Measurements 1-2) |
-| `out` / join block | **delete** | same |
+| `out` / join block | **delete** | same as `ValueMove`; `out` IS `result_reg` (Measurement 6), so it goes with that |
+| `result_reg` | **delete** | exists only because `run_blocks` returns `()`; a body that returns its value needs no register to name it (step 3) |
 | `base` / `value_regs_top` / `max_call_regs` | **delete** | offsets into an array that will not exist (Measurement 4) |
-| `for_each_operand` / `for_each_result` | **keep for now** | the only two callers of the n-ary `ValueEffectOp`/`ValueCallBuiltin`; they go once effects are curried (open question 1) |
+| `for_each_operand` / `for_each_result` | **delete in step 5** | already have 0 callers (step 1 orphaned them); they exist only to serve the n-ary `args: Vec`, which step 5 removes. Check outside `rill-lang` first (open question 1) |
 | **arena** | **stays** | holds the values; they are immutable |
 | **compiler scope** (`Local`) | **stays** | Tasks 1-4; resolves `Ref`, gone from the IR |
 | **call frame** | **stays** | recursion requires nesting; now six values, not 32 slots |
