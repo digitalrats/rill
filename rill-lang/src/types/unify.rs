@@ -136,6 +136,18 @@ pub fn unify_value(
 ) -> Result<(), CompileError> {
     let a = subst.resolve_value(a);
     let b = subst.resolve_value(b);
+    // BOTTOM UNIFIES WITH EVERYTHING, AND BINDS NOTHING.
+    //
+    // An expression that never returns (`error`, a divergence, an unlisted
+    // array hole) has type `forall a. a`: it may stand where ANY type is
+    // wanted. So `Bottom ~ t` is always satisfiable. It deliberately does NOT
+    // write `t` into the substitution — Bottom carries no structure to give,
+    // and demanding it would be inventing an answer. This is why Bottom is a
+    // variant rather than `Var`: a Var here would bind, and the binding would
+    // be a claim the program never made.
+    if matches!(a, ValueTy::Bottom) || matches!(b, ValueTy::Bottom) {
+        return Ok(());
+    }
     match (&a, &b) {
         (ValueTy::TyConVar(v), ValueTy::TyConVar(w)) => {
             if v == w {

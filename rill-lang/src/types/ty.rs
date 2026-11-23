@@ -125,6 +125,18 @@ pub enum ValueTy {
     /// every consumer that only compares heads, which is exactly the defect this
     /// variant removes.
     Prim(Symbol),
+    /// The BOTTOM type: an expression that has NO value — it latches a fault
+    /// or diverges, and never returns. GHC's `forall a. a` (Core's
+    /// `TyConApp Any`).
+    ///
+    /// This is a VARIANT, not `Var`: `Var` is "not resolved yet", which is a
+    /// position in a unification still to be settled, while `Bottom` is a
+    /// settled answer with no type variable at all. Encoding one as the other
+    /// is the conflation this crate's `ValueTy` comments refuse everywhere else.
+    ///
+    /// It unifies with EVERYTHING (a bottoming expression may be used at any
+    /// type) but binding it never propagates the other side's structure in.
+    Bottom,
     /// The type of a DICTIONARY parameter: the runtime witness a constrained
     /// function takes for one of its class constraints (`f :: Num a => a -> a`
     /// carries one `Dict` for `Num a`).
@@ -8703,6 +8715,9 @@ impl TypeEnv {
             // An unboxed primitive is spelled by the name it is registered
             // under (`Int#`), never `Prim("Int#")`.
             ValueTy::Prim(n) => self.name_of(*n),
+            // A never-returning expression may stand at ANY type, so the only
+            // honest spelling is the polymorphic one GHC prints.
+            ValueTy::Bottom => "forall a. a".to_string(),
             // A dictionary is not a data type, so it has no nominal name — spell
             // it as the class witness it is.
             ValueTy::Dict(class) => format!("Dict {}", self.name_of(*class)),
@@ -9449,6 +9464,12 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // (an unlifted payload is not a data form and never interleaves with
         // one).
         ValueTy::Prim(_) => 2,
+        // BOTTOM is no data form at all: it never carries a constructor, so it
+        // ranks with the leaves and never interleaves with the data kinds. It
+        // takes a slot of its own rather than sharing `Prim`'s, because an
+        // unboxed value and a never-returning expression are different answers
+        // and a diagnostic must be able to tell them apart.
+        ValueTy::Bottom => 3,
         // One constructor application, one rank. Rank 8 belonged to the retired
         // second application shape (`App`); the slot stays vacant rather than
         // renumbering every later form, exactly as rank 2 did for the retired

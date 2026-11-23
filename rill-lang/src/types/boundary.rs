@@ -68,6 +68,14 @@ pub enum BoundTy {
     TyConVar(TypeVarId),
     /// A type-constructor variable applied to arguments.
     TyConApp(TypeVarId, Vec<BoundTy>),
+    /// The BOTTOM type: an expression with no value (GHC's `forall a. a`).
+    ///
+    /// It crosses the boundary as itself, not as a variable: `Var` means "not
+    /// resolved yet", which a receiver must keep unifying, while `Bottom` is a
+    /// settled answer that unifies with anything and never binds. Sending one
+    /// as the other would make a receiver treat a never-returns expression as
+    /// an unknown type.
+    Bottom,
 }
 
 impl BoundTy {
@@ -89,6 +97,8 @@ impl BoundTy {
             BoundTy::Dict { name } => format!("dict {name}"),
             BoundTy::Arrow(a, r) => format!("({} -> {})", a.render(), r.render()),
             BoundTy::Var(v) | BoundTy::TyConVar(v) => format!("v{v}"),
+            // GHC spells it `forall a. a`; the short form names the same fact.
+            BoundTy::Bottom => "forall a. a".to_string(),
             BoundTy::TyConApp(v, args) => {
                 let inner: Vec<String> = args.iter().map(|a| a.render()).collect();
                 format!("k{v} {}", inner.join(" "))
@@ -120,6 +130,7 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
             BoundTy::Arrow(Box::new(export_ty(a, names)), Box::new(export_ty(r, names)))
         }
         ValueTy::Var(v) => BoundTy::Var(*v),
+        ValueTy::Bottom => BoundTy::Bottom,
         ValueTy::TyConVar(v) => BoundTy::TyConVar(*v),
         ValueTy::TyConApp(v, args) => {
             BoundTy::TyConApp(*v, args.iter().map(|a| export_ty(a, names)).collect())
@@ -146,6 +157,7 @@ pub fn import_ty(ty: &BoundTy, names: &Interner) -> ValueTy {
             ValueTy::Thunk(Box::new(import_ty(a, names)), Box::new(import_ty(r, names)))
         }
         BoundTy::Var(v) => ValueTy::Var(*v),
+        BoundTy::Bottom => ValueTy::Bottom,
         BoundTy::TyConVar(v) => ValueTy::TyConVar(*v),
         BoundTy::TyConApp(v, args) => {
             ValueTy::TyConApp(*v, args.iter().map(|a| import_ty(a, names)).collect())

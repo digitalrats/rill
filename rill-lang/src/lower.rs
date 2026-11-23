@@ -12496,6 +12496,10 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Thunk(_, _)
             | ValueTy::Var(_)
             | ValueTy::TyConVar(_)
+            // A BOTTOM value is never built: the expression latches a fault and
+            // the run ends. It contributes its own slot and nothing else, which
+            // is what the `1` below already gives the leaf forms.
+            | ValueTy::Bottom
             // A dictionary is one arena slot: it is not a type whose shape
             // implies a nested value subtree.
             | ValueTy::Dict(_) => 1,

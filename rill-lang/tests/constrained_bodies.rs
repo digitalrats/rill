@@ -35,8 +35,10 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::TyConApp(f, args) => *f == id || args.iter().any(|a| mentions_var(a, id)),
         ValueTy::Thunk(a, r) => mentions_var(a, id) || mentions_var(r, id),
         ValueTy::Con(_, args) => args.iter().any(|a| mentions_var(a, id)),
-        // An unboxed primitive is a leaf and mentions no type variable.
-        ValueTy::Prim(_) | ValueTy::Dict(_) => false,
+        // An unboxed primitive is a leaf and mentions no type variable, and
+        // neither does BOTTOM: a never-returning expression may stand at any
+        // type, which is exactly why it mentions none.
+        ValueTy::Prim(_) | ValueTy::Dict(_) | ValueTy::Bottom => false,
         // `String` is `[Char]`, an ordinary `Con` application: the `Con` arm above
         // already folds its argument.
         // The element is part of the buffer type, so a variable inside it is
