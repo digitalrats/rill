@@ -2389,6 +2389,26 @@ instance Show a => Show [a] where {
     show xs = showList xs;
 };
 
+--  `show` for a RATIO is written IN THE LANGUAGE, like the list renderer and
+--  for the same reason (see `show_list_render`): the format is a folding of
+--  already-rendered text, so no kernel is needed. `concat_string` joins, the
+--  field projections are `numerator`/`denominator` (they ARE the fields), and
+--  the element's own `show` renders each half.
+--
+--  MEASURED on GHC 9.10.3 under -XHaskell2010: `show (1 % 2)` is `1 % 2` and
+--  `show (1 % 2 + 1 % 3)` is `5 % 6` — spaces around `%`, and `%` itself is
+--  what puts the quotient in lowest terms, so the renderer inherits H2010's
+--  invariant without restating it.
+--
+--  NOT YET MATCHED: GHC brackets a NEGATIVE numerator (`show ((-1) % 4)` is
+--  `(-1) % 4`, while this answers `-1 % 4`). Bracketing needs the sign, which
+--  would put `Ord a`/`Num a` into the instance context; that is a deliberate
+--  deferral, recorded here so the divergence is not mistaken for an oversight.
+instance Show a => Show (Ratio a) where {
+    show r = concat_string (show r.__ratioNum)
+                          (concat_string " % " (show r.__ratioDen));
+};
+
 --  `Enum` instances (Report §9 lists them for `Int`, `Integer`, `Float`,
 --  `Double`). Only the two numeric INTEGER types here: `Float`/`Double` need
 --  the Report's separate `numericEnumFrom*` definitions, which are a different
