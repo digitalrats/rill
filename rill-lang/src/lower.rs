@@ -12156,19 +12156,26 @@ impl<'a> Lowerer<'a> {
                 // register is needed per field: MEASURED on GHC 9.10.3,
                 // `P x y -> x` marks `y` dead and never loads it. A register is
                 // allocated ONLY for a field a BANG sub-pattern must force at
-                // the binding point, and `ValueMatch` names exactly those.
+                // the binding point.
+                //
+                // That field is read with ONE `ValueProject`, not with a
+                // payload-extracting match: the constructor is statically known
+                // on this path, so there is no tag to test.
                 let forced_regs: Vec<Option<usize>> = args
                     .iter()
                     .map(|a| {
                         matches!(a, crate::ast::Pattern::Bang(_)).then(|| self.fresh_value_reg())
                     })
                     .collect();
-                let dst: Vec<usize> = forced_regs.iter().flatten().copied().collect();
-                self.emit_value(ValueInstr::ValueMatch {
-                    dst,
-                    slot: scrutinee_reg,
-                    ctor: ctor_idx as u32,
-                });
+                for (idx, reg) in forced_regs.iter().enumerate() {
+                    if let Some(reg) = reg {
+                        self.emit_value(ValueInstr::ValueProject {
+                            dst: *reg,
+                            slot: scrutinee_reg,
+                            field: idx,
+                        });
+                    }
+                }
                 // Bind the arm's payload vars to the match's payload regs.
                 // Builtin-sum payload shapes carry placeholder type params;
                 // resolve them against the scrutinee's concrete type args
@@ -12226,7 +12233,7 @@ impl<'a> Lowerer<'a> {
     /// at `self.cur_value_block`. On a match, control flow reaches the returned
     /// block (where the arm's guards and body continue); on a mismatch it jumps
     /// to `else_t`. A `Ctor` pattern resolves its sum/ctor index by constructor
-    /// name (`sum_ctor`) and extracts the payload via `ValueMatch`, then
+    /// name (`sum_ctor`) and reads the payload fields by `ValueProject`, then
     /// recurses over its argument patterns; `Lit` patterns emit a constant +
     /// `ValueCompare`/`Branch`. Variable leaves bind into the scope on top of
     /// `self.value_locals` (pushed by the caller around each arm). Builtin-sum
@@ -12395,7 +12402,7 @@ impl<'a> Lowerer<'a> {
                 // register is needed per field: MEASURED on GHC 9.10.3,
                 // `P x y -> x` marks `y` dead and never loads it. A register is
                 // allocated ONLY for a field a BANG sub-pattern forces at the
-                // binding point, and `ValueMatch` names exactly those.
+                // binding point, and one `ValueProject` reads each of those.
                 let forced_regs: Vec<Option<usize>> = args
                     .iter()
                     .map(|a| {
@@ -12415,11 +12422,6 @@ impl<'a> Lowerer<'a> {
                     },
                 );
                 self.cur_value_block = bind_b;
-                self.emit_value(ValueInstr::ValueMatch {
-                    dst: forced_dst,
-                    slot: scrutinee_reg,
-                    ctor: ctor_idx as u32,
-                });
                 // Recurse per argument against its payload reg; the last
                 // sub-test's matched block is where the arm continues.
                 let mut pass = self.cur_value_block;
@@ -12586,31 +12588,9 @@ impl<'a> Lowerer<'a> {
             },
         );
         self.cur_value_block = pass_b;
-        // The WINNING arm consumes the value it tested.
-        //
-        // A CONSTRUCTOR pattern already does this: its arm opens with
-        // `ValueMatch`, which pops the scrutinee while extracting the payload.
-        // A LITERAL pattern has no payload to extract, so nothing popped, and
-        // the value stayed on the stack while the arm produced its result.
-        //
-        // MEASURED over this suite: 758 branch tests, of which **2** are literal
-        // patterns and both leaked; the other 756 open with `ValueMatch`. So the
-        // gap is exactly the literal arm, and one `ValueMatch { dst: [] }` is
-        // the pop it needs — the same instruction, with nothing to bind.
-        //
-        // The arm has exactly ONE predecessor (measured: 0 of 758 `then` blocks
-        // are reached from more than one block), so a pop here cannot be
-        // executed twice.
-        //
-        // The `els` edge deliberately does nothing: an unmatched alternative
-        // leaves the value in place for the NEXT test, and the final `els` —
-        // the non-exhaustive `ValueSetError` — aborts the program, so it never
-        // has to unwind.
-        self.emit_value(ValueInstr::ValueMatch {
-            dst: Vec::new(),
-            slot: dst,
-            ctor: crate::arena::BOOL_TRUE_TAG,
-        });
+        // A LITERAL pattern has no payload, so the arm opens directly: the
+        // `BranchCtor` above has already compared the value it tests, and there
+        // is nothing to extract.
         pass_b
     }
 
@@ -15051,7 +15031,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
     #[test]
     fn record_construct_lowers_to_value_track() {
         // A product is constructor 0 of its type — the SAME instruction a sum
-        // uses, so `ValueMatch`/`BranchCtor` can read its tag. Building it as a
+        // uses, so the `BranchCtor` terminator can read its tag. Building it as a
         // tagless `Record` made a product constructible but unmatchable.
         let ir = ir_of(
             "module Test where\n\
@@ -15112,60 +15092,31 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
     }
 
     #[test]
-    fn match_lowers_to_value_match() {
+    fn match_lowers_to_field_projection() {
+        // A `case` over a statically-known constructor compares NO tag (the
+        // constructor is already known) and extracts nothing: the arm's field is
+        // read by `ValueProject` where it is used.
         let ir = ir_of(
             r"module Test where
 data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s of { Circle r -> r; Rect w h -> w; }",
         );
-        assert!(track_of(&ir, "entry").value_blocks[0]
-            .instrs
-            .iter()
-            .any(|i| matches!(i, ValueInstr::ValueMatch { .. })));
+        assert!(
+            track_of(&ir, "entry").value_blocks[0]
+                .instrs
+                .iter()
+                .any(|i| matches!(i, ValueInstr::ValueProject { field: 0, .. })),
+            "the selected arm's field must be read by a projection"
+        );
     }
 
     #[test]
     fn match_selects_matching_arm_not_first() {
         // The matching arm is NOT first: static dispatch must select Circle's
-        // arm, emitting a single ValueMatch for Circle's ctor index and routing
-        // the output to the Circle arm's body register (not Rect's `w`, which
-        // would be None at runtime).
+        // arm and route the output to the register Circle's field projection
+        // wrote — not Rect's `w`, which would be None at runtime.
         let ir = ir_of(
             r"module Test where
 data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s of { Rect w h -> w; Circle r -> r; }",
-        );
-        let matches = track_of(&ir, "entry").value_blocks[0]
-            .instrs
-            .iter()
-            .filter(|i| matches!(i, ValueInstr::ValueMatch { .. }))
-            .count();
-        assert_eq!(
-            matches, 1,
-            "static dispatch must emit exactly one ValueMatch"
-        );
-        let vm = track_of(&ir, "entry").value_blocks[0]
-            .instrs
-            .iter()
-            .find(|i| matches!(i, ValueInstr::ValueMatch { .. }))
-            .unwrap();
-        let ctor = match vm {
-            ValueInstr::ValueMatch { ctor, .. } => *ctor,
-            _ => u32::MAX,
-        };
-        assert_eq!(
-            ctor, 0,
-            "Circle is the first declared ctor of Shape (index 0)"
-        );
-        // The match must extract NOTHING: a pattern variable is an alias to
-        // its field, so `Circle r -> r` projects field 0 where `r` is used
-        // rather than asking the match to copy it out. MEASURED on GHC 9.10.3,
-        // `Circle r -> r` loads only the field it returns.
-        let extracted = match vm {
-            ValueInstr::ValueMatch { dst, .. } => dst.clone(),
-            _ => Vec::new(),
-        };
-        assert!(
-            extracted.is_empty(),
-            "a plain pattern variable must not be extracted by the match, got {extracted:?}"
         );
         // The output must be the register the PROJECTION of that field wrote —
         // not a register another arm's binding owns, and not the scrutinee.

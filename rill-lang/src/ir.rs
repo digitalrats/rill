@@ -1201,15 +1201,6 @@ pub enum ValueInstr {
         /// Value register to drop.
         src: usize,
     },
-    /// Dispatch on a sum constructor: yields the payload refs for the matched arm.
-    ValueMatch {
-        /// Destination value registers for the selected arm's payload.
-        dst: Vec<usize>,
-        /// Scrutinee sum value register.
-        slot: usize,
-        /// Constructor index to match.
-        ctor: u32,
-    },
     /// Read a named parameter slot as a Double value.
     ///
     /// The IR index selects a NAME in [`Ir::params`]; the run-time store is the

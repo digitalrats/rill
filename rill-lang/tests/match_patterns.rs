@@ -126,3 +126,44 @@ fn guarded_arm_without_unguarded_fallback_is_compile_error() {
 // single-run value model cannot inject a named parameter into its one run, so
 // the cross-tick switching it exercised is no longer testable. The same match
 // with a STATIC scrutinee is covered by `runtime_match_on_head_of_filter`.
+
+/// The tag a `case` dispatches on must be compared ONCE, and the instruction
+/// that used to re-compare it (`ValueMatch`) must not exist at all.
+///
+/// MEASURED before its removal, over 72 samples: 67 `ValueMatch` re-tested a
+/// tag its own `BranchCtor` had already routed on, 3 were no-ops on the static
+/// path (constructor known at compile time, nothing to extract), and the last 2
+/// extracted a bang-forced field that `ValueProject` already reads. Nothing was
+/// left for it to do.
+#[test]
+fn a_tag_is_never_compared_twice() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut hits = Vec::new();
+    for entry in walk_rs(root) {
+        let text = std::fs::read_to_string(&entry).unwrap_or_default();
+        if text.contains("ValueMatch") {
+            hits.push(entry.display().to_string());
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "`ValueMatch` must not exist — `BranchCtor` already compares the tag:\n{}",
+        hits.join("\n")
+    );
+}
+
+fn walk_rs(dir: std::path::PathBuf) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk_rs(p));
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+    out
+}

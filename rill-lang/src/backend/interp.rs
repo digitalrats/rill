@@ -2635,8 +2635,8 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                         // what makes infinite lists representable), so a field
                         // of `(:)` is its head or its tail — the same two a
                         // `Sum` would hold, read from the dedicated variants.
-                        // Projecting a list field the way `ValueMatch` reads one
-                        // keeps the two instructions in agreement.
+                        // Projecting a list field the same way the `BranchCtor`
+                        // terminator routes on one keeps the shape honest.
                         Some(Value::Cons(h, t)) => match *field {
                             0 => Some(*h),
                             1 => Some(*t),
@@ -3001,70 +3001,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueDrop { src } => {
             if let Some(r) = world.value_regs[*src + base].take() {
                 drops.push(r);
-            }
-        }
-        ValueInstr::ValueMatch { dst, slot, ctor } => {
-            // v1 static dispatch: the scrutinee's constructor is statically
-            // known (a literal sum), so exactly one arm matches. The scrutinee
-            // is forced to WHNF first — a bottom scrutinee writes bottom into
-            // every dst reg (no arm is selected, control does not advance on
-            // its payload); a non-matching arm (or an unbound scrutinee)
-            // writes None into every dst reg — a detectable no-op. Each dst
-            // reg owns its payload ref via a copy (rc++); the scrutinee keeps
-            // its own ownership of the sum.
-            let scrutinee = forced_operand(ir, world, *slot + base, drops);
-            if let Some(sr) = scrutinee {
-                if matches!(world.arena.get(sr), Some(Value::Bottom)) {
-                    for d in dst {
-                        write_bottom(ir, world, *d + base, drops);
-                    }
-                    return;
-                }
-            }
-            let payload: Option<Vec<ArenaRef>> = match scrutinee {
-                Some(sr) => match world.arena.get(sr) {
-                    Some(Value::Sum(c, fields)) if *c == *ctor => Some(fields.clone()),
-                    // A PRODUCT is constructor 0 with no tag of its own: the
-                    // `Record` shape it may still carry IS payload of tag 0.
-                    Some(Value::Sum(0, fields)) if *ctor == 0 => Some(fields.clone()),
-                    // `List`'s lazy spine: `:` carries head and tail as its two
-                    // fields, and `[]` has none — the same tuple a `Sum` would
-                    // hold, read from the dedicated variants.
-                    Some(Value::Cons(h, t)) if *ctor == crate::arena::LIST_CONS_TAG => {
-                        Some(vec![*h, *t])
-                    }
-                    Some(Value::Nil) if *ctor == crate::arena::LIST_NIL_TAG => Some(Vec::new()),
-                    _ => None,
-                },
-                None => None,
-            };
-            match payload {
-                Some(fields) => {
-                    for (i, d) in dst.iter().enumerate() {
-                        let r = fields
-                            .get(i)
-                            .copied()
-                            .and_then(|fr| world.arena.copy(fr).ok());
-                        if let Some(reg) = world.value_regs.get_mut(*d + base) {
-                            // Release any previous occupant (dst regs are SSA in
-                            // lowering, but re-assignment must not leak).
-                            if let Some(old) = reg.take() {
-                                drops.push(old);
-                            }
-                            *reg = r;
-                        }
-                    }
-                }
-                None => {
-                    for d in dst {
-                        if let Some(reg) = world.value_regs.get_mut(*d + base) {
-                            if let Some(old) = reg.take() {
-                                drops.push(old);
-                            }
-                            *reg = None;
-                        }
-                    }
-                }
             }
         }
         ValueInstr::ValueConstVoid { dst } => {
@@ -8961,9 +8897,11 @@ mod value_track_tests {
     }
 
     #[test]
-    fn value_match_selects_payload_of_matching_ctor() {
-        // Sum(0, [7]) matched against ctor 0: dst reg 2 receives a shared ref to
-        // the payload (rc++), so both the sum and the dst reg own it.
+    fn value_project_reads_a_payload_and_shares_it() {
+        // Sum(0, [7]) projected at field 0: the dst reg receives a shared ref to
+        // the payload (rc++), so both the sum and the dst reg own it. This is the
+        // instruction that replaced the removed payload-extracting match: the
+        // construct's tag is not re-tested, only the field is read.
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
@@ -8973,10 +8911,10 @@ mod value_track_tests {
                         ctor: 0,
                         payload: vec![0],
                     },
-                    ValueInstr::ValueMatch {
-                        dst: vec![2],
+                    ValueInstr::ValueProject {
+                        dst: 2,
                         slot: 1,
-                        ctor: 0,
+                        field: 0,
                     },
                 ],
                 term: ValueTerm::Halt,
@@ -8996,37 +8934,8 @@ mod value_track_tests {
         assert_eq!(
             world.arena.rc(payload),
             3,
-            "const reg + sum payload + match dst each own it"
+            "const reg + sum payload + projection dst each own it"
         );
-    }
-
-    #[test]
-    fn value_match_non_matching_ctor_writes_none() {
-        // Sum(1, [7]) matched against ctor 0: no arm matches, so the dst reg is
-        // written None (a detectable no-op under v1 static dispatch).
-        let (ir, mut world) = prog_with(
-            vec![ValueBlock {
-                instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 7 },
-                    ValueInstr::ValueConstructSum {
-                        dst: 1,
-                        ctor: 1,
-                        payload: vec![0],
-                    },
-                    ValueInstr::ValueMatch {
-                        dst: vec![2],
-                        slot: 1,
-                        ctor: 0,
-                    },
-                ],
-                term: ValueTerm::Halt,
-                ..Default::default()
-            }],
-            0,
-            3,
-        );
-        run_entry_blocks_for_tests(&ir, &mut world).unwrap();
-        assert_eq!(world.value_regs[2], None);
     }
 
     #[test]
@@ -9538,20 +9447,22 @@ mod lazy_track_tests {
     }
 
     #[test]
-    fn match_on_bottom_writes_bottom_to_all_arms() {
-        // A Bottom scrutinee of ValueMatch writes bottom to every arm dst and
-        // never selects a payload.
+    fn projecting_bottom_is_bottom() {
+        // The removed payload-extracting match wrote Bottom into every arm dst.
+        // The instruction is gone, but the property it protected is not: a
+        // projection of Bottom must still be Bottom rather than an absent value,
+        // or a `case` over a divergent scrutinee would silently produce nothing.
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueMatch {
-                    dst: vec![1, 2],
+                instrs: vec![ValueInstr::ValueProject {
+                    dst: 1,
                     slot: 0,
-                    ctor: 0,
+                    field: 0,
                 }],
                 term: ValueTerm::Halt,
                 ..Default::default()
             }],
-            3,
+            2,
             0,
             Vec::new(),
         );
@@ -9560,10 +9471,6 @@ mod lazy_track_tests {
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
             world.arena.get(world.value_regs[1].unwrap()).unwrap(),
-            &Value::Bottom
-        );
-        assert_eq!(
-            world.arena.get(world.value_regs[2].unwrap()).unwrap(),
             &Value::Bottom
         );
     }
