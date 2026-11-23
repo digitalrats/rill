@@ -22,7 +22,9 @@ disagreement, not to any one instruction:
 - `compute_stack_depths` asserts an operand stack that the interpreter does not
   have.
 
-This spec proposes ONE model and measures that the other three are removable.
+This spec proposes ONE description per STAGE — a name at compile time, a position
+in computation order at run time — and measures that the three above are pointless
+in both. Six measurements, and each one is what made the previous draft wrong.
 
 ## Measurements
 
@@ -129,65 +131,103 @@ refactor became a contract on the present IR. Four attempts to remove `out`
 failed for this reason and no other: each removed the `ValueMove` that the depth
 model's "one depth per edge" invariant depends on.
 
-## The model
+## Two stages, two needs
 
-**A value is an arena reference. A binding is a NAME for one. There is no slot.**
+An earlier version of this document proposed one structure — `name -> ArenaRef`
+per call — for both compiling and running. A liveness measurement says that is
+more than execution needs, and that the two stages want different things:
+
+| stage | what it needs | why |
+|---|---|---|
+| **compiling** | `name -> Local` (`Reg` / `Proj` / `Thunk`) | to bind a `Ref` to its definition. **Already built in Tasks 1-4.** |
+| **running** | values in the order they are computed, depth <= 6 | measured below |
+| **calling** | a frame only when depth > 0 | recursion must not overlap |
+
+### Measurement 6: execution has almost nothing to keep
+
+**Sample: 9 programs.** 285 fragments, 1486 values.
+
+| quantity | value |
+|---|---|
+| **fragments that need NO storage at all** | **188 of 285 (66%)** |
+| values with exactly ONE consumer | 1165 of 1486 |
+| values with two consumers | 25 |
+| values with three | 1 |
+| values with NO operand consumer (read through the scope) | 295 |
+| peak simultaneously live | 0 in 111 fragments, 1 in 78, 2 in 31, 3 in 43, 4 in 11, 5 in 10, **6 in 1** |
+| worst fragment | **6** live values in a frame sized for 32 registers |
+
+Two thirds of fragments keep NOTHING: every value is consumed by the instruction
+right after it. The median fragment holds ONE value. Across 285 fragments the
+maximum is SIX.
+
+So execution does not need a store, nor a scope, nor a register file. It needs
+the result of the previous instruction — and, in a third of fragments, a handful
+of earlier ones. The SCOPE is a compiler structure: names exist to resolve `Ref`,
+and they are gone once the IR names a definition instead.
+
+This is why Tasks 1-4 were the right foundation and are still the right shape:
+they built the COMPILER's scope. What was missing is that the EXECUTOR never
+needed a second one.
+
+### The model
+
+**Compilation** binds names to descriptions (Tasks 1-4, unchanged):
 
 ```text
-Frame  = { name -> ArenaRef }        created per CALL, never mutated
-Scope  = Frame, extended by each binding the body creates
-eval(instr):
-    let a  = scope[instr.a]          // by NAME
-    let b  = scope[instr.b]
-    let v  = kernel(a, b)            // one result
-    scope[instr.dst] = v             // a binding, created once
-call(f, arg):
-    let frame = { f.param -> arg } ∪ captures(f)
-    return eval(f.body, frame)[f.result]
+Local = Reg(fragment-local slot) | Proj { base, field } | Thunk { fragment, captures }
 ```
 
-No register number appears anywhere. `dst` is a NAME, not an index; `a`/`b` are
-names. `num_value_regs` does not exist because there is no array to size.
+**Execution** evaluates a body as a sequence, keeping the values that are still
+needed:
+
+```text
+eval(body, arg):
+    hold = [arg]                     // values still needed, in computation order
+    for instr in body:
+        let operands = take(hold, instr.operands)   // by ORDER, not by number
+        let v = kernel(operands)
+        hold.push(v)                 // kept only while later instructions read it
+    return hold[body.result]
+```
+
+No name is resolved at run time and no slot is numbered. `instr.operands` is a
+position in the computation order, which the compiler already knows — the IR says
+which instruction produced each operand (`for_each_operand` / `for_each_result`
+already enumerate these; they are the two methods this document KEEPS).
+
+A call creates a frame only because recursion must not overlap: with a depth of
+at most 6, that frame is six values, not a 32-slot slice of a shared array.
 
 ### Why this is not a new idea in this crate
 
-It is already implemented, for captures. `fragment_captures` in lowering,
-`FragmentIr::num_capture_cells` in the IR and `ValueReadCell { cell }` in the
-interpreter are `name -> ArenaRef` — a per-fragment scope, read by index.
+The SCOPE is already in production, for captures. `fragment_captures` in
+lowering, `FragmentIr::num_capture_cells` in the IR and `ValueReadCell { cell }`
+in the interpreter are `name -> ArenaRef` — a per-fragment scope, read by index.
 
 **Sample: 3 closure/`let` programs.** Of 49 fragments with captures, **48** hold
-`num_capture_cells` 1-2 and EXACTLY that many `ValueReadCell`s (1-1, 2-2, 1-1,
-2-2, …). One fragment has a capture it never reads, which is the ordinary "the
-closure captured a variable its body does not use" case, not a second mechanism.
-So:
+`num_capture_cells` 1-2 and exactly that many `ValueReadCell`s (1-1, 2-2, 1-1,
+2-2, …). One fragment captures a variable its body never reads — the ordinary
+"unused capture" case, not a second mechanism.
 
-- the SCOPE part is proven to work, in production, today;
-- the REGISTER part is the historical leftover;
-- the two disagree, which is what produced the list/`Cons` projection defect and
-  the `ValueMatch` double-test.
-
-The change is not "invent a scope". It is "stop having a second mechanism for the
-same thing".
+The change is not "invent a scope". It is: keep the compiler's scope, delete the
+register file, and let execution carry values in order.
 
 ### Immutability is what makes it cheap
 
 Because nothing is ever reassigned (Measurement 1) and nothing outside `ST` is
-mutated (Measurement 2), a scope is not a mutable map that gets updated. It is an
-IMMUTABLE EXTENSION:
+mutated (Measurement 2), holding a value is not "filling a cell" — it is keeping
+a reference that will not change:
 
-- a nested scope extends its parent, exactly as `value_locals` in lowering
-  already pushes/pops a `HashMap` per arm;
-- shadowing is a new entry, not an overwrite;
-- no `ValueMove` is needed to "put a value in place" — the value is already where
-  it lives, and the binding names it.
-
-This is also why the analysis story gets simpler: every register has one writer
-in 1167 of 1178 cases today, and the remaining 11 are the join copy this spec
-deletes — so after it, every binding has exactly one definition, statically.
+- shadowing is a NEW entry, never an overwrite;
+- no `ValueMove` is needed to put a value in place, because a value is never
+  moved: `dst` names one that already exists in the arena;
+- the only mutable thing is `STRef` (`ValueWriteCell`), which is orthogonal.
 
 ## Goals
 
-- One model of "where a value lives": `name -> ArenaRef`.
+- ONE description of "where a value lives" per stage: a name at compile time
+  (Tasks 1-4), a position in computation order at run time.
 - Delete the operand-stack model (it describes a machine that does not exist).
 - Delete `value_regs`, `num_value_regs`, `base`, `value_regs_top`,
   `max_call_regs`, `out`, the join block, and `ValueMove`.
@@ -200,8 +240,11 @@ deletes — so after it, every binding has exactly one definition, statically.
 - Changing the region model. `STRef` cells stay as they are: a cell is not a
   binding.
 - Changing `ValueProject`'s semantics: an applied selector IS a projection.
-- Performance work. The scope is not proposed as an optimisation (Measurement 3
-  says it is not one); it is proposed as the removal of two redundant models.
+- Performance work. This is not an optimisation: Measurement 3 says a scope is
+  not cheaper in entries, and Measurement 6 says execution keeps at most six
+  values anyway. The proposal is the removal of two redundant models, not speed.
+- Keeping a name/scope structure at RUN time. Names are the compiler's, and
+  Measurement 6 shows the executor has almost nothing to bind.
 - Haskell 2010 conformance fixes unrelated to this model.
 
 ## Constraints
@@ -233,12 +276,14 @@ unknown rather than a detail:
    first requires deciding where a static path's forced field is read; the
    current answer is `ValueProject`, which is already what the dynamic path does.
    Confirm no remaining case needs a payload REGISTER.
-3. **RT-path allocation.** A scope created per call allocates. The current model
-   pre-sizes a flat array to avoid allocation on the RT path (`program.rs`
-   says so explicitly). Either the frame is arena/stack allocated from a
-   pre-sized pool, or this change is not RT-safe. This is the one constraint that
-   could make the cheapest form of the model unacceptable, and it must be settled
-   before any code moves.
+3. **RT-path allocation.** Measured (Measurement 6): execution holds at most SIX
+   values per body and 66% of bodies hold none. So the RT-path question is much
+   smaller than it looked: a fixed `[Option<ArenaRef>; 8]` on the native stack
+   covers every fragment in the sample, and no allocation happens at all. What
+   remains open is whether the observed maximum of 6 is a bound or just this
+   sample's maximum — it must be measured on the full suite before a fixed size
+   is chosen, and a fallback (grow from a pre-sized pool) must exist for the
+   fragment that exceeds it.
 
 ## Migration order
 
@@ -256,23 +301,27 @@ chosen so the dead island goes FIRST — it is what gates the rest.
 3. **`out` and the join out.** Each arm's last value IS the result, so the arm
    writes the result name directly; `ValueMove { dst: out }` and the join block
    go. Addresses open question 2.
-4. **`value_regs` becomes a scope.** `name -> ArenaRef` replaces the array;
-   `num_value_regs`, `base`, `value_regs_top` and `max_call_regs` go. Addresses
-   open question 3. This is the largest step; it should be its own branch if it
-   cannot stay green in one commit.
+4. **`value_regs` becomes computation order.** Operands stop being register
+   numbers and become positions in the body's computation order, which the IR
+   already knows (`for_each_operand`/`for_each_result` enumerate both sides).
+   `num_value_regs`, `base`, `value_regs_top` and `max_call_regs` go; a call
+   frame is the few values still live, not a slice of a shared array. Addresses
+   open question 3. Largest step; its own branch if it cannot stay green in one
+   commit.
 
 ## What this removes, and what stays
 
 | element | verdict | why |
 |---|---|---|
 | operand stack (`stack_effect`, depths) | **delete** | describes a machine that does not exist (Measurement 5) |
-| `value_regs` as a store | **delete** | 330 live values against 1571 slots; nothing to store (Measurement 3) |
+| `value_regs` as a store | **delete** | 66% of bodies hold nothing; the maximum is 6 (Measurement 6) |
 | registers as cells | **delete** | 1167 of 1178 written once; reassignment is a join artifact (Measurement 1) |
 | `ValueMove` | **delete** | exists only to overwrite a cell (Measurements 1-2) |
 | `out` / join block | **delete** | same |
 | `base` / `value_regs_top` / `max_call_regs` | **delete** | offsets into an array that will not exist (Measurement 4) |
+| `for_each_operand` / `for_each_result` | **keep** | they name what the executor needs: operand ORDER (pending open question 1) |
 | **arena** | **stays** | holds the values; they are immutable |
-| **scope (`name -> ref`)** | **stays** | extended, never mutated |
-| **call frame** | **stays** | recursion requires nesting, not a shared array |
+| **compiler scope** (`Local`) | **stays** | Tasks 1-4; resolves `Ref`, gone from the IR |
+| **call frame** | **stays** | recursion requires nesting; now six values, not 32 slots |
 | `captures` / `ValueReadCell` | **stays** | already the scope model, in production |
 | `ValueWriteCell` (`STRef`) | **stays** | genuine mutation, orthogonal to bindings |
