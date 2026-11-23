@@ -14,8 +14,17 @@ Thumbs.db
 *.swo
 
 # Obsidian (локальное состояние)
+#
+# What is SHARED (app.json, core-plugins.json, graph.json) stays tracked: it is
+# the project's editor configuration. What is a MACHINE's own stays ignored.
+#
+# `appearance.json` is the second kind: it records the theme and which interface
+# parts this user shows (`"showRibbon": true` is a click in the settings pane).
+# Tracking it meant every such click left the working tree dirty with a change
+# nobody meant to commit.
 .obsidian/workspace.json
 .obsidian/workspace-mobile.json
+.obsidian/appearance.json
 .obsidian/plugins/
 .obsidian/themes/
 
