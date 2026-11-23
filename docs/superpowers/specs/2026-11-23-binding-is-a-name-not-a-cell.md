@@ -270,7 +270,7 @@ a reference that will not change:
 - `ValueSpill`, `ValueReload`, `ValuePushScope`, `ValuePopScope` are gone
   (`abbbe2e`); do not reintroduce them.
 
-## Found on the way: n-ary calls, and `OrElse`
+## Found on the way: n-ary calls, and the cost of `OrElse`
 
 A call is unary by rule (Constraints). Two instructions still express an n-ary
 application, and one of them cannot simply be curried.
@@ -314,7 +314,7 @@ token). Currying effects means applying them one at a time until
 `operand_arity` is reached, then applying the token, exactly as
 `ValueCreateBuiltinCallable` does for builtins.
 
-### `OrElse` is not curryable: it is a control construct, and it is NOT a constructor
+### `OrElse`: not a constructor, but curryable at ZERO cost
 
 `orElse :: STM a -> STM a -> STM a`, and `STM` is a NEWTYPE over a function:
 
@@ -323,27 +323,62 @@ token). Currying effects means applying them one at a time until
 - its field is `STState -> Tuple2 STState a`, so two `STM` values cannot be
   compared and there is no tag to match on;
 - therefore `OrElse` cannot be a `case` over its ARGUMENTS the way a data
-  constructor can.
+  constructor can, and it is NOT a constructor.
 
-It CAN be expressed by matching on the OUTCOME of running one:
+It could be a `case` over the OUTCOME of running one —
 
 ```text
 orElse a b = STM (\s -> case runSTM a s of { Retried -> runSTM b s; Done p -> p })
 ```
 
-but only if `retry` is a VALUE the `case` can see. Today it is not:
-`retry` sets `world.retry_pending`, which `run_blocks` checks after every
-instruction and abandons the walk on — a non-local exit with no value. So:
+— but only if `retry` were a VALUE. Today it is not: `retry` sets
+`world.retry_pending`, which `run_blocks` checks after every instruction and
+abandons the walk on. That is a non-local exit with no value, so no `case` can
+see it.
 
-| | today | to become a `case` |
-|---|---|---|
-| `orElse` | `ValueEffectOp { op: OrElse, args: [a, b] }` | one Prelude function |
-| `retry` | `world.retry_pending`, non-local exit | a distinguishable outcome VALUE |
+**That does not block currying, because a captured `BuiltinCallable` is not a
+`Value::Callable` closure.** The mechanism needed already exists and is already
+used by `fold`/`map`: `BuiltinCallable { op, env }` holds the arguments received
+so far, each `ValueApply` appends one, and the operation runs when
+`env.len() == op.arity()`. Nothing runs before that. Measured:
 
-**Decision: leave `OrElse` alone for now.** Changing `retry` from a non-local
-flag to a value changes how a transaction is abandoned, which is a model change
-with its own risks (nested `orElse`, what happens to writes already logged).
-It is recorded here as a finding, not as work this spec does.
+| program | compiles |
+|---|---|
+| `let f = fold g 0.0` and never use `f` | **yes** — nothing runs |
+| `let g = map dbl` (partial, never saturated) | **yes** |
+| `let f = orElse (return 1.0)` then `f (return 2.0)` | **yes** — already today, through `lower_under_applied` |
+
+So `OrElse` becomes an ordinary curried effect with `arity() == 2`:
+
+```text
+let f = orElse a     ->  BuiltinCallable { op: Effect(OrElse), env: [a] }   (nothing runs)
+f b                  ->  env.len() == 2  ->  exec_effect(OrElse, [a, b])
+```
+
+and the LAST application performs the choice. The `retry` flag is checked inside
+`exec_effect`, where `OrElse` already resets it and truncates the write log to
+its mark — that code does not change.
+
+**Cost: one branch in `apply_callable`.** Today it splits on the primitive
+family and curries only `PrimOp::Value`, immediately running `PrimOp::Effect`.
+Both families already share the record-appending and `arity()` comparison; only
+the final call differs (`exec_value_call_builtin` vs `exec_effect`). The region
+token needs no argument slot: `exec_effect` takes `state: Option<ArenaRef>` and
+falls back to the current region when it is `None`, and `arity()` deliberately
+excludes the token.
+
+### What stays a primitive, and what stays open
+
+`OrElse` remains a PRIMITIVE: transactional rollback (`tx.truncate_writes(mark)`)
+is not expressible in the language, so it stays an instruction. What goes is its
+n-arity — and with it `args: Vec`.
+
+Still open, and not solved by currying:
+
+- **`retry` is still not a value.** A `case` over an outcome remains impossible;
+  currying works around it rather than fixing it.
+- **Nested `orElse`.** `orElse (orElse a b) c` nests write marks; whether
+  `truncate_writes` unwinds exactly its own mark is not measured.
 
 ### Consequence for `for_each_operand`
 
@@ -395,8 +430,9 @@ chosen so the dead island goes FIRST — it is what gates the rest.
    `operand_arity` is reached and the region token last. Delete
    `ValueCallBuiltin` (0 emission sites) when the same shape reaches it. This is
    what lets `for_each_operand`/`for_each_result` go, since a constructor's
-   `payload` is walked as a `Vec` directly. `OrElse` stays as it is (see "Found
-   on the way").
+   `payload` is walked as a `Vec` directly. `OrElse` is included: it curries at
+   zero cost (see "Found on the way"), staying a primitive only for the
+   transactional rollback that is not expressible in the language.
 5. **`value_regs` becomes computation order.** Operands stop being register
    numbers and become positions in the body's computation order, recomputed from
    the IR's definition/use links (NOT from `for_each_operand`, which enumerates
