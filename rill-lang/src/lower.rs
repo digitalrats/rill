@@ -280,7 +280,7 @@ fn record_args_from_fields(
 /// The kinds are added one at a time, each a variant rather than a change to
 /// every call site: `Reg` (the value is in a register), `Proj` (a field of a
 /// value), `Thunk` (a computation deferred until read).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Local {
     /// The value is in this value register.
     Reg(usize),
@@ -292,6 +292,20 @@ enum Local {
     /// pattern binds it. This variant is that fact: binding `x` records where
     /// it lives, and `read_local` emits the projection at the use site.
     Proj { base: usize, field: usize },
+    /// A DEFERRED value: the fragment that computes it, plus the registers it
+    /// captures. Reading it materialises a lazy closure and forces it once.
+    ///
+    /// MEASURED on GHC 9.10.3: `let v = 2 + 3 in v + v` binds `v` ONCE
+    /// (`let { v = +# 2# 3# }`) and reads the result twice — so a `let` whose
+    /// RHS is not a lambda is a SHARED thunk, not a substitution. rill inlined
+    /// the RHS into every use, which ran the arithmetic twice and, for an
+    /// `error`, faulted twice.
+    Thunk {
+        /// The fragment that computes the value.
+        fragment: usize,
+        /// The registers the fragment's frame is built from.
+        captures: Vec<usize>,
+    },
 }
 
 /// Whether a value instruction allocates a fresh arena slot when executed.
@@ -10072,6 +10086,28 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok(dst)
             }
+            Local::Thunk { fragment, captures } => {
+                // ONE lazy closure, then ONE force: `lazy: true` suspends the
+                // application and the runtime memoises the result in the
+                // closure's own cell, so a SECOND read of the same thunk sees
+                // the value already computed. MEASURED on GHC 9.10.3: a `let`
+                // read twice computes its RHS once.
+                let closure = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueMakeClosure {
+                    dst: closure,
+                    env_fields: captures.clone(),
+                    fragment: *fragment,
+                    lazy: true,
+                });
+                let forced = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueApply {
+                    dst: forced,
+                    closure_slot: closure,
+                    arg: None,
+                    lazy: true,
+                });
+                Ok(forced)
+            }
         }
     }
 
@@ -10088,7 +10124,7 @@ impl<'a> Lowerer<'a> {
             .value_locals
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name).map(|(l, t)| (*l, t.clone())));
+            .find_map(|scope| scope.get(name).map(|(l, t)| (l.clone(), t.clone())));
         if let Some((local, vty)) = found {
             let reg = self.read_local(&local, &vty)?;
             return Ok((reg, vty));

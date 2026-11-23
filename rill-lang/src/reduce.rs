@@ -220,6 +220,80 @@ fn substitute_decl(decl: &Decl, subst: &HashMap<String, Expr>) -> Decl {
     }
 }
 
+/// Whether `pattern` binds `name` (a variable leaf, through any bang/nesting).
+fn pattern_binds(pattern: &crate::ast::Pattern, name: &str) -> bool {
+    match pattern {
+        crate::ast::Pattern::Var(n) => n == name,
+        crate::ast::Pattern::Bang(inner) => pattern_binds(inner, name),
+        crate::ast::Pattern::Ctor(_, args) => args.iter().any(|a| pattern_binds(a, name)),
+        _ => false,
+    }
+}
+
+/// How many times `name` occurs free in `e`.
+///
+/// A `let` binding read MORE THAN ONCE must stay a binding: MEASURED on GHC
+/// 9.10.3, `let v = 2 + 3 in v + v` computes the sum once and reads the result
+/// twice, while inlining it into both uses runs the arithmetic twice (and, for
+/// an `error`, faults twice). One read is safe to inline — that is a mere
+/// substitution and computes exactly what the binding would.
+///
+/// The walk is binding-aware: a nested binder of the same spelling shadows the
+/// name, and counting its uses would overstate the outer binding's.
+fn occurrences(e: &Expr, name: &str) -> usize {
+    fn walk(e: &Expr, name: &str, count: &mut usize) {
+        match e {
+            Expr::Ref(n, _) => {
+                if n == name {
+                    *count += 1;
+                }
+            }
+            // A nested binder of the same spelling hides the outer one.
+            Expr::Lambda { param, body, .. } => {
+                if param.name != name {
+                    walk(body, name, count);
+                }
+            }
+            Expr::Let { decls, body, .. } => {
+                for d in decls {
+                    // A binding's OWN body is still the outer scope's body: this
+                    // group is recursive (Haskell 2010 §4.4.2), so the spelling
+                    // is the SAME binding throughout the group, not an inner one.
+                    walk(d.body(), name, count);
+                }
+                if !decls.iter().any(|d| d.name() == name) {
+                    walk(body, name, count);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                walk(scrutinee, name, count);
+                for arm in arms {
+                    // A pattern binding the name shadows it in that arm only.
+                    if !pattern_binds(&arm.pattern, name) {
+                        for (guard, body) in &arm.guards {
+                            if let Some(g) = guard {
+                                walk(g, name, count);
+                            }
+                            walk(body, name, count);
+                        }
+                    }
+                }
+            }
+            // EVERY sub-expression is visited: this is a COUNT, not a
+            // search, and an early exit after the first hit reports a
+            // read-twice binding as read-once.
+            other => {
+                walk_subexprs(other, &mut |sub| walk(sub, name, count));
+            }
+        }
+    }
+    let mut count = 0;
+    walk(e, name, &mut count);
+    count
+}
+
 fn defs_map(decls: &[Decl]) -> HashMap<String, Decl> {
     decls
         .iter()
@@ -1149,8 +1223,48 @@ fn reduce_expr(
                 .iter()
                 .map(|d| reduce_decl(d, ctx, cafs, reducing, mode))
                 .collect();
+            // A binding read MORE THAN ONCE is a shared COMPUTATION, not a
+            // substitution. MEASURED on GHC 9.10.3, `let v = 2 + 3 in v + v`
+            // computes the sum ONCE and reads the result twice; inlining it into
+            // both uses runs the arithmetic twice and, for an `error`, faults
+            // twice.
+            //
+            // Only a NON-LAMBDA RHS needs this: `let f = \x -> …` inlines to the
+            // lambda itself, and a use cannot duplicate a lambda into WORK.
+            //
+            // The decision is made ONCE per group, over the group's other bodies
+            // as well as the body, because a sibling may be the second reader.
+            // It is then enforced by putting the names on `reducing`: the `Ref`
+            // arm treats "already on the path" as "do not inline", so every use
+            // keeps naming the binding and the `let` node survives with them.
+            let group: HashSet<&str> = decls.iter().map(|d| d.name()).collect();
+            let shared: Vec<String> = decls
+                .iter()
+                .filter(|d| crate::types::infer::leading_lambda_count(d.body()) == 0)
+                .filter(|d| {
+                    let name = d.name();
+                    let readers = occurrences(body, name)
+                        + decls
+                            .iter()
+                            .filter(|other| other.name() != name)
+                            .map(|other| occurrences(other.body(), name))
+                            .sum::<usize>();
+                    // A cyclic group is already kept; a self-reference is
+                    // recursion, not a shared read.
+                    readers > 1 && !group_mentions(d, &group)
+                })
+                .map(|d| d.name().to_string())
+                .collect();
+            let held: Vec<String> = shared
+                .iter()
+                .filter(|n| reducing.insert((*n).clone()))
+                .cloned()
+                .collect();
             let let_ctx = merge_contexts(ctx, &defs_map(&reduced_decls));
             let reduced_body = reduce_expr(body, &let_ctx, cafs, reducing, mode);
+            for n in &held {
+                reducing.remove(n);
+            }
             // β-reduction inlines a parameterless binding at each use site, but it
             // deliberately leaves a FUNCTION call alone in one case: a local
             // function has no top-level scheme, so lowering can only install it
@@ -1176,9 +1290,9 @@ fn reduce_expr(
             // stack. This is the same rule `is_self_recursive` applies to a
             // top-level definition (OD-72), applied to the GROUP so mutual
             // recursion (`let a = b; b = a`) is covered too.
-            let group: HashSet<&str> = decls.iter().map(|d| d.name()).collect();
             let cyclic = decls.iter().any(|d| group_mentions(d, &group));
             let keep = cyclic
+                || !shared.is_empty()
                 || decls
                     .iter()
                     .any(|d| d.is_bang() || applied.contains(d.name()));

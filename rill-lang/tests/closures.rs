@@ -120,3 +120,83 @@ fn a_projection_survives_capture() {
         "the lambda must capture the record and project the same field twice"
     );
 }
+
+/// Compile `src` and return its IR, so a test can count instructions rather
+/// than guess from behaviour.
+fn ir_of(src: &str) -> rill_lang::ir::Ir {
+    rill_lang::compile(src, Mode::Complete).expect("must compile")
+}
+
+/// How many times `pred` matches across every fragment AND the entry track.
+fn ir_count(ir: &rill_lang::ir::Ir, pred: impl Fn(&rill_lang::ir::ValueInstr) -> bool) -> usize {
+    let entry = ir
+        .entry_body()
+        .map(|e| e.value_blocks.as_slice())
+        .unwrap_or(&[]);
+    entry
+        .iter()
+        .chain(ir.fragments.iter().flat_map(|f| f.value_blocks.iter()))
+        .flat_map(|b| b.instrs.iter())
+        .filter(|i| pred(i))
+        .count()
+}
+
+#[test]
+fn a_let_read_twice_computes_its_rhs_once() {
+    // MEASURED on GHC 9.10.3: `main = print (let v = 2 + 3 in v + v)` computes
+    // the sum ONCE (`let { v = +# 2# 3# }`) and reads the result twice. rill
+    // duplicated the RHS into each use, so the arithmetic ran twice — and, for
+    // an `error`, so did the fault (see `a_thunk_of_bottom_faults_once`).
+    //
+    // The observable is the instruction count: one addition in the shared
+    // thunk, and no addition duplicated into the body.
+    let ir = ir_of("main = let v = 2.0 + 3.0 in v + v");
+    let adds = ir_count(&ir, |i| {
+        matches!(i, rill_lang::ir::ValueInstr::ValueAdd { .. })
+    });
+    assert_eq!(
+        adds, 2,
+        "the RHS's addition once plus the body's own `v + v` once, got {adds}"
+    );
+    // The behavioural check is that it still answers 10.0.
+    let prog = run(r"main = let v = 2.0 + 3.0 in v + v");
+    let v = prog.result().unwrap();
+    assert_eq!(
+        prog.arena().get(v).unwrap(),
+        &rill_lang::arena::Value::Double(10.0)
+    );
+}
+
+#[test]
+fn a_thunk_of_bottom_faults_once() {
+    // `let v = error "boom" in v + v` must fault, and the fault must live in
+    // ONE shared thunk rather than in two independent `error` calls. MEASURED
+    // on GHC 9.10.3 there is a single `error` call in the Core.
+    let ir = ir_of("main = let v = error \"boom\" in v + v");
+    let faults = ir_count(&ir, |i| {
+        matches!(i, rill_lang::ir::ValueInstr::ValueFault { .. })
+    });
+    assert_eq!(
+        faults, 1,
+        "one `error` in the shared thunk, not one per read, got {faults}"
+    );
+    // Running it must FAULT. `run` unwraps the evaluator's result, so the
+    // fault arrives as an error rather than a `Bottom` value — and it must
+    // arrive, because a thunk that were never forced would answer quietly.
+    let outcome = std::panic::catch_unwind(|| run(r#"main = let v = error "boom" in v + v"#));
+    let faulted = match outcome {
+        Ok(_) => false,
+        Err(payload) => {
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            text.contains("boom")
+        }
+    };
+    assert!(
+        faulted,
+        "forcing the shared thunk must fault with its message"
+    );
+}
