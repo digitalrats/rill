@@ -293,3 +293,33 @@ fn the_bang_marker_and_the_infix_index_operator_stay_distinct() {
         5.0
     );
 }
+
+#[test]
+fn a_forced_pattern_variable_still_forces() {
+    // A pattern variable is an ALIAS to its field (`Local::Proj`), so the
+    // projection happens where the name is used. A BANG variable (`!x`) must
+    // not inherit that laziness: the force happens at the BINDING POINT, so an
+    // arm that binds `!x` and never uses it must STILL fault.
+    //
+    // The observable is the same genuinely divergent thunk the rest of this
+    // file uses. MEASURED on GHC 9.10.3: `case Just (spin 1.0) of { Just !x ->
+    // 7.0 }` is `*** Exception: stack overflow` — the force fires and `x` is
+    // never read.
+    //
+    // The second assertion is the control that keeps this test honest: WITHOUT
+    // the bang, the same arm answers `7.0`, because nothing reads the field.
+    let forced = run("spin x = spin x;\n\
+                      main = case Just (spin 1.0) of { Just !x -> 7.0; Nothing -> 0.0 }");
+    assert!(
+        forced.is_err(),
+        "`Just !x -> 7.0` must force `x` even though the arm never reads it, \
+         but it answered {forced:?}"
+    );
+    let lazy = run("spin x = spin x;\n\
+                    main = case Just (spin 1.0) of { Just x -> 7.0; Nothing -> 0.0 }");
+    assert_eq!(
+        lazy.unwrap(),
+        7.0,
+        "WITHOUT the bang the divergent field must stay unevaluated"
+    );
+}

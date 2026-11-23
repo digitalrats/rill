@@ -284,6 +284,14 @@ fn record_args_from_fields(
 enum Local {
     /// The value is in this value register.
     Reg(usize),
+    /// A FIELD of a value: `base.field`, read by `ValueProject` when the name
+    /// is used.
+    ///
+    /// MEASURED on GHC 9.10.3: `f p = case p of P x y -> x` marks `y` DEAD and
+    /// never loads it, so a field is read where it is used and not when the
+    /// pattern binds it. This variant is that fact: binding `x` records where
+    /// it lives, and `read_local` emits the projection at the use site.
+    Proj { base: usize, field: usize },
 }
 
 /// Whether a value instruction allocates a fresh arena slot when executed.
@@ -3033,6 +3041,7 @@ impl<'a> Lowerer<'a> {
                         &scrutinee_args,
                         else_t,
                         arm.span,
+                        usize::MAX,
                     )?;
                     self.cur_value_block = pass;
                     let arm_ty =
@@ -10054,6 +10063,15 @@ impl<'a> Lowerer<'a> {
     fn read_local(&mut self, local: &Local, _ty: &ValueTy) -> Result<usize, CompileError> {
         match local {
             Local::Reg(reg) => Ok(*reg),
+            Local::Proj { base, field } => {
+                let dst = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueProject {
+                    dst,
+                    slot: *base,
+                    field: *field,
+                });
+                Ok(dst)
+            }
         }
     }
 
@@ -12104,12 +12122,20 @@ impl<'a> Lowerer<'a> {
                     }
                 })?;
                 let payload_tys = &ctors[ctor_idx].1;
-                let mut payload_regs = Vec::with_capacity(payload_tys.len());
-                for _ in 0..payload_tys.len() {
-                    payload_regs.push(self.fresh_value_reg());
-                }
+                // A pattern variable is an ALIAS (`scrutinee.field`), so no
+                // register is needed per field: MEASURED on GHC 9.10.3,
+                // `P x y -> x` marks `y` dead and never loads it. A register is
+                // allocated ONLY for a field a BANG sub-pattern must force at
+                // the binding point, and `ValueMatch` names exactly those.
+                let forced_regs: Vec<Option<usize>> = args
+                    .iter()
+                    .map(|a| {
+                        matches!(a, crate::ast::Pattern::Bang(_)).then(|| self.fresh_value_reg())
+                    })
+                    .collect();
+                let dst: Vec<usize> = forced_regs.iter().flatten().copied().collect();
                 self.emit_value(ValueInstr::ValueMatch {
-                    dst: payload_regs.clone(),
+                    dst,
                     slot: scrutinee_reg,
                     ctor: ctor_idx as u32,
                 });
@@ -12121,8 +12147,6 @@ impl<'a> Lowerer<'a> {
                     let Pattern::Var(name) = p.strip_bang() else {
                         continue;
                     };
-                    // A bang sub-pattern (`Just !x`) forces its payload.
-                    let payload_reg = self.force_bang_markers(p, payload_regs[idx]);
                     let raw = payload_tys
                         .get(idx)
                         .cloned()
@@ -12138,10 +12162,26 @@ impl<'a> Lowerer<'a> {
                     } else {
                         raw
                     };
+                    // A BANG sub-pattern (`Just !x`) forces its payload AT THE
+                    // BINDING POINT, so the forced value must be a register
+                    // there — a projection would be forced lazily, at a use
+                    // that may never happen.
+                    let local = if let Some(forced) = forced_regs.get(idx).copied().flatten() {
+                        Local::Reg(self.force_bang_markers(p, forced))
+                    } else {
+                        // MEASURED on GHC 9.10.3: `P x y -> x` marks `y` dead
+                        // and never loads it. A field is therefore an ALIAS —
+                        // `base.field` — and `read_local` emits the projection
+                        // only where the name is used.
+                        Local::Proj {
+                            base: scrutinee_reg,
+                            field: idx,
+                        }
+                    };
                     self.value_locals
                         .last_mut()
                         .unwrap()
-                        .insert(name.clone(), (Local::Reg(payload_reg), pty));
+                        .insert(name.clone(), (local, pty));
                 }
                 self.lower_value(body)
             }
@@ -12171,6 +12211,11 @@ impl<'a> Lowerer<'a> {
         top_args: &[ValueTy],
         else_t: usize,
         span: Span,
+        // The FIELD this sub-pattern lives in, when it is a field of the parent
+        // constructor. A variable sub-pattern binds the ALIAS `base.field`
+        // instead of a register, so the projection happens at the use site.
+        // `None` at the top level of a match (there is no parent field).
+        field: usize,
     ) -> Result<usize, CompileError> {
         // `!pat` forces the matched value to WHNF before the inner pattern is
         // tested; the stripped pattern then binds against the forced register.
@@ -12178,11 +12223,23 @@ impl<'a> Lowerer<'a> {
         let pattern = pattern.strip_bang();
         match pattern {
             Pattern::Var(name) => {
-                // Binds the whole matched value; no test is emitted.
+                // Binds the whole matched value; no test is emitted. When the
+                // value is a FIELD of a parent constructor, the name is an
+                // ALIAS to that field and the projection happens where the name
+                // is USED — MEASURED on GHC 9.10.3, `P x y -> x` never loads
+                // `y`.
+                let local = if field == usize::MAX {
+                    Local::Reg(scrutinee_reg)
+                } else {
+                    Local::Proj {
+                        base: scrutinee_reg,
+                        field,
+                    }
+                };
                 self.value_locals
                     .last_mut()
                     .unwrap()
-                    .insert(name.clone(), (Local::Reg(scrutinee_reg), vty.clone()));
+                    .insert(name.clone(), (local, vty.clone()));
                 Ok(self.cur_value_block)
             }
             Pattern::Wild => Ok(self.cur_value_block),
@@ -12281,7 +12338,13 @@ impl<'a> Lowerer<'a> {
                         _ => Vec::new(),
                     };
                     return self.lower_pattern_test(
-                        &args[0], inner_reg, &inner_ty, &sub_args, else_t, span,
+                        &args[0],
+                        inner_reg,
+                        &inner_ty,
+                        &sub_args,
+                        else_t,
+                        span,
+                        usize::MAX,
                     );
                 }
                 let (ctor_sum, ctor_idx, payload) =
@@ -12298,8 +12361,18 @@ impl<'a> Lowerer<'a> {
                     ValueTy::Con(_, args) if !args.is_empty() => args.clone(),
                     _ => top_args.to_vec(),
                 };
-                let payload_regs: Vec<usize> =
-                    (0..payload.len()).map(|_| self.fresh_value_reg()).collect();
+                // A pattern variable is an ALIAS (`scrutinee.field`), so no
+                // register is needed per field: MEASURED on GHC 9.10.3,
+                // `P x y -> x` marks `y` dead and never loads it. A register is
+                // allocated ONLY for a field a BANG sub-pattern forces at the
+                // binding point, and `ValueMatch` names exactly those.
+                let forced_regs: Vec<Option<usize>> = args
+                    .iter()
+                    .map(|a| {
+                        matches!(a, crate::ast::Pattern::Bang(_)).then(|| self.fresh_value_reg())
+                    })
+                    .collect();
+                let forced_dst: Vec<usize> = forced_regs.iter().flatten().copied().collect();
                 let bind_b = self.new_value_block();
                 let cur = self.cur_value_block;
                 self.set_value_term(
@@ -12313,7 +12386,7 @@ impl<'a> Lowerer<'a> {
                 );
                 self.cur_value_block = bind_b;
                 self.emit_value(ValueInstr::ValueMatch {
-                    dst: payload_regs.clone(),
+                    dst: forced_dst,
                     slot: scrutinee_reg,
                     ctor: ctor_idx as u32,
                 });
@@ -12321,6 +12394,10 @@ impl<'a> Lowerer<'a> {
                 // sub-test's matched block is where the arm continues.
                 let mut pass = self.cur_value_block;
                 for (i, arg) in args.iter().enumerate() {
+                    // The field's type. A BUILTIN sum's payload shape carries
+                    // placeholder parameters, so they are resolved against the
+                    // scrutinee's concrete arguments (`Var(k)` →
+                    // `scrutinee_args[k-1]`, mirroring inference).
                     let raw = payload
                         .get(i)
                         .cloned()
@@ -12346,14 +12423,60 @@ impl<'a> Lowerer<'a> {
                         ValueTy::Con(_, a) => a.clone(),
                         _ => Vec::new(),
                     };
-                    pass = self.lower_pattern_test(
-                        arg,
-                        payload_regs[i],
-                        &pty,
-                        &sub_args,
-                        else_t,
-                        span,
-                    )?;
+                    // A VARIABLE sub-pattern BINDS, it does not test: it is an
+                    // alias to this field, and `read_local` projects it only
+                    // where the name is used. MEASURED on GHC 9.10.3:
+                    // `P x y -> x` marks `y` dead and never loads it, so no
+                    // projection is emitted here.
+                    //
+                    // A `!x` must still FORCE at the binding point, and forcing
+                    // needs the value, so that one case projects eagerly.
+                    //
+                    // Everything else (a nested constructor, a literal) has to
+                    // TEST the field, so it projects once and the recursion
+                    // works on a register.
+                    match arg.strip_bang() {
+                        Pattern::Wild => {}
+                        Pattern::Var(name) => {
+                            let local = if matches!(arg, Pattern::Bang(_)) {
+                                let r = self.fresh_value_reg();
+                                self.emit_value(ValueInstr::ValueProject {
+                                    dst: r,
+                                    slot: scrutinee_reg,
+                                    field: i,
+                                });
+                                Local::Reg(self.force_bang_markers(arg, r))
+                            } else {
+                                Local::Proj {
+                                    base: scrutinee_reg,
+                                    field: i,
+                                }
+                            };
+                            self.value_locals
+                                .last_mut()
+                                .unwrap()
+                                .insert(name.clone(), (local, pty));
+                            continue;
+                        }
+                        _ => {
+                            let field_reg = self.fresh_value_reg();
+                            self.emit_value(ValueInstr::ValueProject {
+                                dst: field_reg,
+                                slot: scrutinee_reg,
+                                field: i,
+                            });
+                            pass = self.lower_pattern_test(
+                                arg,
+                                field_reg,
+                                &pty,
+                                &sub_args,
+                                else_t,
+                                span,
+                                usize::MAX,
+                            )?;
+                            continue;
+                        }
+                    }
                 }
                 Ok(pass)
             }
@@ -15013,20 +15136,39 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             ctor, 0,
             "Circle is the first declared ctor of Shape (index 0)"
         );
-        // The output must be the register the MATCH writes the selected arm's
-        // payload into, not a register some other arm's binding owns. Expressed
-        // against the instruction rather than a literal index: a numeric literal
-        // now occupies two registers (its exact payload and its `fromInteger`
-        // result), so absolute numbering is not the invariant — the routing is.
-        let arms = match vm {
+        // The match must extract NOTHING: a pattern variable is an alias to
+        // its field, so `Circle r -> r` projects field 0 where `r` is used
+        // rather than asking the match to copy it out. MEASURED on GHC 9.10.3,
+        // `Circle r -> r` loads only the field it returns.
+        let extracted = match vm {
             ValueInstr::ValueMatch { dst, .. } => dst.clone(),
             _ => Vec::new(),
         };
-        assert_eq!(arms.len(), 1, "one arm is statically selected");
+        assert!(
+            extracted.is_empty(),
+            "a plain pattern variable must not be extracted by the match, got {extracted:?}"
+        );
+        // The output must be the register the PROJECTION of that field wrote —
+        // not a register another arm's binding owns, and not the scrutinee.
+        // Expressed against the instruction rather than a literal index: a
+        // numeric literal occupies two registers (its exact payload and its
+        // `fromInteger` result), so absolute numbering is not the invariant —
+        // the routing is.
+        let projected = track_of(&ir, "entry")
+            .value_blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .find_map(|i| match i {
+                ValueInstr::ValueProject { dst, slot, field } if *slot == 2 && *field == 0 => {
+                    Some(*dst)
+                }
+                _ => None,
+            })
+            .expect("the selected arm's field must be projected");
         assert_eq!(
             track_of(&ir, "entry").result_reg,
-            Some(arms[0]),
-            "the output must be the selected (Circle) arm's payload register"
+            Some(projected),
+            "the output must be the selected (Circle) arm's field projection"
         );
     }
 

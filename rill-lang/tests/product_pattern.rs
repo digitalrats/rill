@@ -96,3 +96,118 @@ fn a_record_projection_still_reads_each_field() {
         "Some(Double(2.0))"
     );
 }
+
+/// Compile `decls` plus a `main` that uses `body`, and return the IR so the
+/// test can count what the arm actually emitted.
+fn ir_of(decls: &str) -> rill_lang::ir::Ir {
+    let src = format!("{decls}\nmain = do {{ write (Just (show f)) stdout; return () }};");
+    rill_lang::compile(&src, Mode::Complete).unwrap_or_else(|e| panic!("must compile: {e}"))
+}
+
+/// How many `ValueProject` instructions a fragment holds.
+fn projections(f: &rill_lang::ir::FragmentIr) -> usize {
+    f.value_blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .filter(|i| matches!(i, rill_lang::ir::ValueInstr::ValueProject { .. }))
+        .count()
+}
+
+/// Compile a program with an explicit `Double` result, so the polymorphic
+/// `show` never appears (it is a separate, known defect).
+fn ir_of_double(decls: &str, expr: &str) -> rill_lang::ir::Ir {
+    let src = format!(
+        "{decls}\nmain = do {{ write (Just (show (({expr}) :: Double))) stdout; return () }};"
+    );
+    rill_lang::compile(&src, Mode::Complete).unwrap_or_else(|e| panic!("must compile: {e}"))
+}
+
+/// The `ValueProject` count in `main`'s own track.
+///
+/// MEASURED: `f` is INLINED into `main`, so the declaration that carries the
+/// pattern is `main` — the helper's own declaration has no track. Reading
+/// `fragments[0]` would read a PRELUDE body instead, which is why this goes
+/// through `decls` by name.
+fn main_projections(ir: &rill_lang::ir::Ir) -> usize {
+    let main = ir
+        .decls
+        .iter()
+        .find(|d| d.name == "main")
+        .and_then(|d| d.fragment.as_ref())
+        .expect("`main` must have a track");
+    projections(main)
+}
+
+#[test]
+fn binding_a_pattern_variable_does_not_extract_every_field() {
+    // MEASURED on GHC 9.10.3: `f p = case p of P x y -> x` compiles to
+    // `case p of { P x [Occ=Once1] _ [Occ=Dead] -> x }` — the UNUSED field is
+    // marked dead and never loaded. rill used to extract BOTH fields into
+    // registers (`ValueMatch` allocated one per constructor arity), so the
+    // wildcard bought nothing.
+    //
+    // The assertion is on the IR, not on timing: the arm's body reads ONE
+    // field, so exactly one `ValueProject` reaches the fragment.
+    // The control: both fields read.
+    let ir = ir_of_double(
+        "data P = P { a: Double, b: Double };\n\
+         f p = case p of { P x y -> x + y };",
+        "f (P 1.0 2.0)",
+    );
+    let both = main_projections(&ir);
+    assert_eq!(
+        both, 2,
+        "the arm reads BOTH fields, so exactly two projections (got {both})"
+    );
+
+    // Now the measured case: only ONE field is read.
+    let ir = ir_of_double(
+        "data P = P { a: Double, b: Double };\n\
+         f p = case p of { P x y -> x };",
+        "f (P 1.0 2.0)",
+    );
+    let one = main_projections(&ir);
+    assert_eq!(
+        one, 1,
+        "only x is read, so exactly ONE projection — the unused field must not \
+         be extracted (got {one})"
+    );
+}
+
+#[test]
+fn a_discarded_projection_is_still_written() {
+    // An arm may bind a variable it never uses (`P _ y -> 9.0`). Because a
+    // pattern variable is an alias, NO projection is emitted for it — but the
+    // program must still RUN, with the arm's own result. A projection emitted
+    // for a name nobody reads would either write a register nothing consumes
+    // or, worse, project a field of a value the arm never had.
+    //
+    // MEASURED on GHC 9.10.3: `case P 1 2 of { P x y -> 9.0 }` answers `9.0`
+    // with both binders `[Occ=Dead]`.
+    assert_eq!(
+        value_of(
+            "data P = P { a: Double, b: Double };",
+            "case (P { a: 1.0, b: 2.0 }) of { P x y -> 9.0 }"
+        ),
+        "Some(Double(9.0))"
+    );
+    // Both names used: the discard must not have broken the live case either.
+    assert_eq!(
+        value_of(
+            "data P = P { a: Double, b: Double };",
+            "case (P { a: 1.0, b: 2.0 }) of { P x y -> x + y }"
+        ),
+        "Some(Double(3.0))"
+    );
+    // The IR: nothing reads field 0 or 1, so no projection is emitted at all.
+    let ir = ir_of_double(
+        "data P = P { a: Double, b: Double };\n\
+         f p = case p of { P x y -> 9.0 };",
+        "f (P 1.0 2.0)",
+    );
+    assert_eq!(
+        main_projections(&ir),
+        0,
+        "an arm that reads neither field must emit no projection"
+    );
+}

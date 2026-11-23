@@ -1502,10 +1502,18 @@ impl ValueInstr {
             | ValueReadCell { .. }
             | ValueCreateBuiltin { .. }
             | ValueCreateBuiltinCallable { .. }
+            | ValueProject { .. }
             | ValueSetError
             | ValueArrayHoleFault => {}
 
-            ValueProject { slot, .. } => f(*slot),
+            // A projection base is FRAME storage, not a stack operand — the
+            // same `slot` the comment above names. It has to be: `ValueMatch`
+            // consumes the scrutinee and the arm then projects that SAME value
+            // (`case p of P x y -> x` reads `p` again after the match), so a
+            // base that had to be popped could not be read at all. MEASURED:
+            // counting it as an operand put every `case` over a two-field
+            // record 1 too deep, which the stack-shape gate reports as a
+            // projection popping an empty stack.
             ValueUpdateField { slot, src, .. } => {
                 f(*src);
                 f(*slot);

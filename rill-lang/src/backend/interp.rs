@@ -2630,6 +2630,19 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                             return;
                         }
                         Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
+                        // `List` keeps its spine in its own arena variants
+                        // rather than a `Sum` (the tail is a thunk, which is
+                        // what makes infinite lists representable), so a field
+                        // of `(:)` is its head or its tail — the same two a
+                        // `Sum` would hold, read from the dedicated variants.
+                        // Projecting a list field the way `ValueMatch` reads one
+                        // keeps the two instructions in agreement.
+                        Some(Value::Cons(h, t)) => match *field {
+                            0 => Some(*h),
+                            1 => Some(*t),
+                            _ => None,
+                        },
+                        Some(Value::Nil) => None,
                         _ => None,
                     };
                     // A project result is a new owner: share the field ref.
