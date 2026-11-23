@@ -192,9 +192,15 @@ eval(body, arg):
 ```
 
 No name is resolved at run time and no slot is numbered. `instr.operands` is a
-position in the computation order, which the compiler already knows — the IR says
-which instruction produced each operand (`for_each_operand` / `for_each_result`
-already enumerate these; they are the two methods this document KEEPS).
+position in the computation order, which the compiler already knows: the IR says
+which instruction produced each operand.
+
+`for_each_operand`/`for_each_result` are the closest thing to that already, but
+they are NOT it — they enumerate REGISTER NUMBERS, and they enumerate them in
+pop order (`f(*b); f(*a)`), not computation order. They are also skipped for the
+frame references a projection or a capture read (`ValueProject { slot }`,
+`ValueReadCell { cell }`). So they cannot be reused as-is; see "Found on the way"
+for what they are actually needed for, and why they cannot go yet.
 
 A call creates a frame only because recursion must not overlap: with a depth of
 at most 6, that frame is six values, not a 32-slot slice of a shared array.
@@ -264,6 +270,89 @@ a reference that will not change:
 - `ValueSpill`, `ValueReload`, `ValuePushScope`, `ValuePopScope` are gone
   (`abbbe2e`); do not reintroduce them.
 
+## Found on the way: n-ary calls, and `OrElse`
+
+A call is unary by rule (Constraints). Two instructions still express an n-ary
+application, and one of them cannot simply be curried.
+
+**Measurements** (6 programs: ST refs, ST arrays, STM, streams, `write`,
+`orElse`). 12 distinct `ValueEffectOp`s are emitted; **6 of them carry
+`args.len() > 1`**:
+
+| op | args | `operand_arity` |
+|---|---|---|
+| `NewArrayFlat` | 3 | 3 |
+| `WriteArrayFlat` | 3 | 3 |
+| `ReadArrayFlat` | 2 | 2 |
+| `WriteStRef` | 2 | 2 |
+| `StreamWrite` | 2 | 2 |
+| `OrElse` | 2 | 2 |
+
+`ValueCallBuiltin { args: Vec }` is the same shape but is NOT emitted anywhere
+(0 sites in `lower.rs`); its curried replacement `ValueCreateBuiltinCallable`
+already exists and its own doc says why — the n-ary version "made an n-ary
+application expressible". So the pattern is established; effects have not
+followed it.
+
+### Five of the six are curryable, and the model already says so
+
+`IO` and `ST`/`STM` are ALREADY Kleisli arrows in the Prelude:
+
+```text
+newtype IO    a = IO    (World    -> Tuple2 World    a);
+newtype ST  s a = ST    (STState  -> Tuple2 STState  a);
+newtype STM   a = STM   (STState  -> Tuple2 STState  a);
+data    Kleisli m a b = Kleisli { unKleisli: a -> m b };
+```
+
+In that model every one of them is a chain of unary applications:
+`writeSTRef :: STRef s a -> a -> ST s ()` is `STRef s a -> (a -> ST s ())`.
+So `args: [r, v]` is two applications packed into one instruction, and the
+region token — which `operand_arity`'s doc calls "supplied by the call site, not
+by a source argument" — is just the LAST application (`ST s ()` applied to the
+token). Currying effects means applying them one at a time until
+`operand_arity` is reached, then applying the token, exactly as
+`ValueCreateBuiltinCallable` does for builtins.
+
+### `OrElse` is not curryable: it is a control construct, and it is NOT a constructor
+
+`orElse :: STM a -> STM a -> STM a`, and `STM` is a NEWTYPE over a function:
+
+- it has exactly one constructor, and that constructor has no runtime
+  representation (GHC: a cast, a `jmp`);
+- its field is `STState -> Tuple2 STState a`, so two `STM` values cannot be
+  compared and there is no tag to match on;
+- therefore `OrElse` cannot be a `case` over its ARGUMENTS the way a data
+  constructor can.
+
+It CAN be expressed by matching on the OUTCOME of running one:
+
+```text
+orElse a b = STM (\s -> case runSTM a s of { Retried -> runSTM b s; Done p -> p })
+```
+
+but only if `retry` is a VALUE the `case` can see. Today it is not:
+`retry` sets `world.retry_pending`, which `run_blocks` checks after every
+instruction and abandons the walk on — a non-local exit with no value. So:
+
+| | today | to become a `case` |
+|---|---|---|
+| `orElse` | `ValueEffectOp { op: OrElse, args: [a, b] }` | one Prelude function |
+| `retry` | `world.retry_pending`, non-local exit | a distinguishable outcome VALUE |
+
+**Decision: leave `OrElse` alone for now.** Changing `retry` from a non-local
+flag to a value changes how a transaction is abandoned, which is a model change
+with its own risks (nested `orElse`, what happens to writes already logged).
+It is recorded here as a finding, not as work this spec does.
+
+### Consequence for `for_each_operand`
+
+This is why those two methods exist at all. Once effects are curried, the only
+remaining variable-width instruction argument is a constructor's `payload`, which
+is a `Vec` the compiler already walks directly. At that point
+`for_each_operand`/`for_each_result` have no caller and no reason to exist — but
+NOT before, which is why open question 1 must be answered first.
+
 ## Open questions
 
 These must be answered before the migration starts, and each one is a real
@@ -301,13 +390,20 @@ chosen so the dead island goes FIRST — it is what gates the rest.
 3. **`out` and the join out.** Each arm's last value IS the result, so the arm
    writes the result name directly; `ValueMove { dst: out }` and the join block
    go. Addresses open question 2.
-4. **`value_regs` becomes computation order.** Operands stop being register
-   numbers and become positions in the body's computation order, which the IR
-   already knows (`for_each_operand`/`for_each_result` enumerate both sides).
-   `num_value_regs`, `base`, `value_regs_top` and `max_call_regs` go; a call
-   frame is the few values still live, not a slice of a shared array. Addresses
-   open question 3. Largest step; its own branch if it cannot stay green in one
-   commit.
+4. **Curry the effects.** Replace `ValueEffectOp { args: Vec }` with the
+   curried shape builtins already use, applying one argument at a time until
+   `operand_arity` is reached and the region token last. Delete
+   `ValueCallBuiltin` (0 emission sites) when the same shape reaches it. This is
+   what lets `for_each_operand`/`for_each_result` go, since a constructor's
+   `payload` is walked as a `Vec` directly. `OrElse` stays as it is (see "Found
+   on the way").
+5. **`value_regs` becomes computation order.** Operands stop being register
+   numbers and become positions in the body's computation order, recomputed from
+   the IR's definition/use links (NOT from `for_each_operand`, which enumerates
+   registers in pop order and skips frame references). `num_value_regs`, `base`,
+   `value_regs_top` and `max_call_regs` go; a call frame is the few values still
+   live, not a slice of a shared array. Addresses open question 3. Largest step;
+   its own branch if it cannot stay green in one commit.
 
 ## What this removes, and what stays
 
@@ -319,7 +415,7 @@ chosen so the dead island goes FIRST — it is what gates the rest.
 | `ValueMove` | **delete** | exists only to overwrite a cell (Measurements 1-2) |
 | `out` / join block | **delete** | same |
 | `base` / `value_regs_top` / `max_call_regs` | **delete** | offsets into an array that will not exist (Measurement 4) |
-| `for_each_operand` / `for_each_result` | **keep** | they name what the executor needs: operand ORDER (pending open question 1) |
+| `for_each_operand` / `for_each_result` | **keep for now** | the only two callers of the n-ary `ValueEffectOp`/`ValueCallBuiltin`; they go once effects are curried (open question 1) |
 | **arena** | **stays** | holds the values; they are immutable |
 | **compiler scope** (`Local`) | **stays** | Tasks 1-4; resolves `Ref`, gone from the IR |
 | **call frame** | **stays** | recursion requires nesting; now six values, not 32 slots |
