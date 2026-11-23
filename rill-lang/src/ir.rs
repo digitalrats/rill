@@ -529,7 +529,7 @@ impl Default for ValueBlock {
     fn default() -> Self {
         ValueBlock {
             instrs: Vec::new(),
-            term: ValueTerm::Halt { result: None },
+            term: ValueTerm::Halt,
         }
     }
 }
@@ -555,17 +555,52 @@ pub enum ValueTerm {
         /// Block to run otherwise.
         els: usize,
     },
-    /// End of the value track (or fragment): the body's RESULT, or `None` for a
-    /// body that yields no value (the synthetic array-hole fragment).
+    /// End of the value track (or fragment). The body FINISHED — nothing more.
     ///
-    /// The value travels HERE rather than through a `result_reg` field because a
-    /// body's answer is what its walk produces, not a register number the caller
-    /// reads afterwards. `result_reg` existed only because the walker returned
-    /// `()`; carrying the value on the terminator is what lets it go.
-    Halt {
-        /// The register holding this body's result.
-        result: Option<usize>,
+    /// It carries no result and no error: a body's answer is what its walk
+    /// RETURNS. When a result rode on this terminator while an error rode on a
+    /// side latch, a divergent body kept recomputing itself because the latch
+    /// was invisible to control flow. MEASURED: that overflowed the native stack
+    /// instead of reporting exhaustion.
+    Halt,
+}
+
+/// Why a body produced no value.
+///
+/// ONE type for every way a computation can fail, so a caller cannot continue
+/// past a failure by accident: the fault IS the return value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// `error msg` — the value track's only source-level bottom.
+    User {
+        /// The `String` the program passed to `error`.
+        message: String,
     },
+    /// A `case` reached no alternative (Haskell 2010 §3.17.3: it is an error).
+    NonExhaustive,
+    /// An M8 array position that was never written.
+    ArrayHole,
+    /// The pre-sized store ran out (call scratch, arena capacity).
+    Exhausted {
+        /// What ran out, for the diagnostic.
+        what: &'static str,
+    },
+    /// `retry`: abandon the current transaction attempt.
+    Retry,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::User { message } => write!(f, "{message}"),
+            Fault::NonExhaustive => {
+                write!(f, "match is non-exhaustive at runtime (no arm matched)")
+            }
+            Fault::ArrayHole => write!(f, "array: undefined array element"),
+            Fault::Exhausted { what } => write!(f, "value-track resource exhausted: {what}"),
+            Fault::Retry => write!(f, "retry"),
+        }
+    }
 }
 
 /// The Prelude-internal spelling of the value-track fault instruction
@@ -1470,6 +1505,176 @@ impl ValueInstr {
             _ => false,
         }
     }
+
+    /// Visit the registers this instruction READS, in consumption order.
+    ///
+    /// Used by the IR's own analyses (a body's incoming argument, its live-out
+    /// result) — not by execution, which reads its operands directly.
+    pub fn for_each_operand(&self, mut f: impl FnMut(usize)) {
+        use ValueInstr::*;
+        match self {
+            // No register operand. `cell`/`slot`-as-frame references live in the
+            // frame, not in a numbered register.
+            ValueBindCell { .. }
+            | ValueConstInt { .. }
+            | ValueConstInteger { .. }
+            | ValueConstDouble { .. }
+            | ValueConstBytes { .. }
+            | ValueConstVoid { .. }
+            | ValueConstOpaque { .. }
+            | ValueConstString { .. }
+            | ValueConstructNil { .. }
+            | ValueBufferConst { .. }
+            | ValueReadParam { .. }
+            | ValueReadCell { .. }
+            | ValueCreateBuiltin { .. }
+            | ValueCreateBuiltinCallable { .. }
+            | ValueProject { .. }
+            | ValueUpdateField { .. }
+            | ValueSetError
+            | ValueArrayHoleFault => {}
+
+            ValueWriteCell { src, .. } | ValueDrop { src } => f(*src),
+
+            ValueIntegerTag { src, .. }
+            | ValueIntegerMagnitudeBytes { src, .. }
+            | ValuePrimitiveConvert { src, .. }
+            | ValueIntegerToBytes { src, .. }
+            | ValueIntegerFromBytes { src, .. }
+            | ValueNegate { src, .. }
+            | ValueAbs { src, .. }
+            | ValueSignum { src, .. }
+            | ValueRecip { src, .. }
+            | ValueFromInteger { src, .. }
+            | ValueFromRational { src, .. }
+            | ValueConstructData { src, .. }
+            | ValueUnwrap { src, .. }
+            | ValueNot { src, .. }
+            | ValueFault { src, .. }
+            | ValueMove { src, .. }
+            | ValueForce { src, .. }
+            | ValueBufferUn { src, .. }
+            | ValueBufferFill { src, .. } => f(*src),
+
+            ValueApply {
+                closure_slot, arg, ..
+            } => {
+                f(*closure_slot);
+                if let Some(a) = arg {
+                    f(*a);
+                }
+            }
+            ValueCallForeign { arg, callee, .. } => {
+                f(*callee);
+                if let Some(a) = arg {
+                    f(*a);
+                }
+            }
+            ValueEffectOp { args, .. } | ValueCallBuiltin { args, .. } => {
+                for r in args.iter() {
+                    f(*r);
+                }
+            }
+            ValueConstructSum { payload, .. } => {
+                for r in payload.iter() {
+                    f(*r);
+                }
+            }
+            ValueMakeClosure { env_fields, .. } => {
+                for r in env_fields.iter() {
+                    f(*r);
+                }
+            }
+            ValueCompareBigInt { a, b, .. }
+            | ValueAdd { a, b, .. }
+            | ValueSub { a, b, .. }
+            | ValueMul { a, b, .. }
+            | ValueQuot { a, b, .. }
+            | ValueRem { a, b, .. }
+            | ValueIntDiv { a, b, .. }
+            | ValueMod { a, b, .. }
+            | ValueDiv { a, b, .. }
+            | ValueCompare { a, b, .. }
+            | ValueCompare3 { a, b, .. }
+            | ValueConstructCons {
+                head: a, tail: b, ..
+            }
+            | ValueBufferBin { a, b, .. } => {
+                f(*a);
+                f(*b);
+            }
+            ValueBufferScan { src, coef, .. } => {
+                f(*src);
+                f(*coef);
+            }
+        }
+    }
+
+    /// Visit the registers this instruction WRITES.
+    pub fn for_each_result(&self, mut f: impl FnMut(usize)) {
+        use ValueInstr::*;
+        match self {
+            ValueWriteCell { .. }
+            | ValueUpdateField { .. }
+            | ValueDrop { .. }
+            | ValueSetError
+            | ValueArrayHoleFault => {}
+            ValueBindCell { dst }
+            | ValueCreateBuiltinCallable { dst, .. }
+            | ValueReadCell { dst, .. }
+            | ValueConstInt { dst, .. }
+            | ValueConstInteger { dst, .. }
+            | ValueConstDouble { dst, .. }
+            | ValueConstBytes { dst, .. }
+            | ValueConstVoid { dst }
+            | ValueConstOpaque { dst, .. }
+            | ValueConstString { dst, .. }
+            | ValueConstructNil { dst }
+            | ValueReadParam { dst, .. }
+            | ValueCreateBuiltin { dst, .. }
+            | ValueIntegerTag { dst, .. }
+            | ValueIntegerMagnitudeBytes { dst, .. }
+            | ValuePrimitiveConvert { dst, .. }
+            | ValueIntegerToBytes { dst, .. }
+            | ValueIntegerFromBytes { dst, .. }
+            | ValueCompareBigInt { dst, .. }
+            | ValueAdd { dst, .. }
+            | ValueSub { dst, .. }
+            | ValueMul { dst, .. }
+            | ValueQuot { dst, .. }
+            | ValueRem { dst, .. }
+            | ValueIntDiv { dst, .. }
+            | ValueMod { dst, .. }
+            | ValueDiv { dst, .. }
+            | ValueNegate { dst, .. }
+            | ValueAbs { dst, .. }
+            | ValueSignum { dst, .. }
+            | ValueRecip { dst, .. }
+            | ValueFromInteger { dst, .. }
+            | ValueFromRational { dst, .. }
+            | ValueConstructSum { dst, .. }
+            | ValueConstructCons { dst, .. }
+            | ValueConstructData { dst, .. }
+            | ValueProject { dst, .. }
+            | ValueUnwrap { dst, .. }
+            | ValueApply { dst, .. }
+            | ValueMakeClosure { dst, .. }
+            | ValueCompare { dst, .. }
+            | ValueCompare3 { dst, .. }
+            | ValueNot { dst, .. }
+            | ValueFault { dst, .. }
+            | ValueMove { dst, .. }
+            | ValueCallBuiltin { dst, .. }
+            | ValueEffectOp { dst, .. }
+            | ValueForce { dst, .. }
+            | ValueBufferConst { dst, .. }
+            | ValueBufferUn { dst, .. }
+            | ValueBufferBin { dst, .. }
+            | ValueBufferFill { dst, .. }
+            | ValueCallForeign { dst, .. }
+            | ValueBufferScan { dst, .. } => f(*dst),
+        }
+    }
 }
 
 /// Layout for value-track persistent storage.
@@ -1856,6 +2061,40 @@ impl FragmentIr {
     /// never written" over the whole body, which answered the same number by
     /// accident and would have disagreed the moment a parameter was consumed
     /// before a later read.
+    /// The register a body's value lands in when it finishes, if it has one.
+    ///
+    /// A body FINISHES at `Halt`, and `Halt` carries no result, so the register
+    /// comes from the body's SHAPE: the one register written and never read by
+    /// an instruction — the value the walk hands back instead of consuming.
+    /// `None` for a body that yields nothing (type [`ValueTy::Bottom`]).
+    ///
+    /// This is stated once, on the IR, instead of a field every construction site
+    /// must remember: the old `result_reg` field was forgotten by four of the
+    /// five places that build a fragment, and each silently produced no result.
+    pub fn result_of_entry(&self) -> Option<usize> {
+        if matches!(self.ty, crate::types::ty::ValueTy::Bottom) {
+            return None;
+        }
+        let mut written = std::collections::BTreeSet::new();
+        let mut read = std::collections::BTreeSet::new();
+        for b in &self.value_blocks {
+            for i in &b.instrs {
+                i.for_each_result(|r| {
+                    written.insert(r);
+                });
+                i.for_each_operand(|r| {
+                    read.insert(r);
+                });
+            }
+        }
+        let incoming = self.incoming_operand_count();
+        written
+            .difference(&read)
+            .copied()
+            .filter(|r| *r >= incoming)
+            .max()
+    }
+
     pub fn incoming_operand_count(&self) -> usize {
         match &self.ty {
             // Each leading arrow is one argument; the nest is unary per level,

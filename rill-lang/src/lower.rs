@@ -1402,12 +1402,7 @@ impl<'a> Lowerer<'a> {
         call_args.extend(0..remaining_arity);
         self.emit_call(call_dst, callee, call_args);
         // The body's result terminates it (see `build_ffi_arrow`).
-        self.set_value_term(
-            self.cur_value_block,
-            ValueTerm::Halt {
-                result: Some(call_dst),
-            },
-        );
+        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
 
         // The body is an ARROW NEST: `remaining_arity` arguments, then the
         // primitive's own result. This function is unreachable today (its only
@@ -3035,7 +3030,7 @@ impl<'a> Lowerer<'a> {
                 // fail block: latch the error, then halt the value track.
                 self.cur_value_block = fail;
                 self.emit_value(ValueInstr::ValueSetError);
-                self.set_value_term(fail, ValueTerm::Halt { result: None });
+                self.set_value_term(fail, ValueTerm::Halt);
                 let n = arms.len();
                 // All arm-entry blocks are created up front so the `else`
                 // target of every arm is known before any body is lowered.
@@ -11207,12 +11202,7 @@ impl<'a> Lowerer<'a> {
         // `Default` — i.e. `Halt` with no value — and the caller read the value
         // from a `result_reg` field instead. Both are gone: the terminator
         // carries the result, and the walk returns it.
-        self.set_value_term(
-            self.cur_value_block,
-            ValueTerm::Halt {
-                result: Some(result_reg),
-            },
-        );
+        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
         // The body's TYPE: one arrow over its result when this frame binds a
         // parameter, and the result alone for a CAF. `lower_fragment` binds at
         // most one parameter (application is unary), so the shape is exact
@@ -11646,7 +11636,7 @@ impl<'a> Lowerer<'a> {
         // `Default` (`Halt { result: None }`), which now means "yields no value"
         // — so every FFI arrow returned nothing and its callers faulted with
         // "unary numeric operand is absent".
-        self.set_value_term(self.cur_value_block, ValueTerm::Halt { result: Some(fst) });
+        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
         let frag = FragmentIr {
             // An FFI ARROW: `operands` leading arrows over its result. The
             // result is a Buffer value, which the boundary spells as the
@@ -11728,12 +11718,7 @@ impl<'a> Lowerer<'a> {
         call_args.extend(0..remaining_arity);
         self.emit_call(call_dst, func_reg, call_args);
         // The body's result terminates it (see `build_ffi_arrow`).
-        self.set_value_term(
-            self.cur_value_block,
-            ValueTerm::Halt {
-                result: Some(call_dst),
-            },
-        );
+        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
 
         let frag = FragmentIr {
             ty,
@@ -14162,7 +14147,7 @@ fn lower_module(
             match lw.lower_value_expected(body, decl_expectation.as_ref()) {
                 Ok((vr, _vty)) => {
                     lw.value_regs_out.push(vr);
-                    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt { result: Some(vr) });
+                    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
                     // `clone`, not `take`: `take` leaves the Lowerer with an
                     // EMPTY block list while `cur_value_block` still indexes the
                     // block it just used, so the NEXT declaration's
@@ -14273,18 +14258,6 @@ fn lower_module(
         // panicked with «len is 1 but the index is 3» on the next
         // `set_value_term`.
         lw.next_value_reg = entry_body.num_value_regs;
-        // The entry's result lives on its `Halt` terminator, which is what the
-        // walk returns. Read it back from there — the field that used to hold it
-        // is gone, and re-deriving it here keeps the one source.
-        lw.value_regs_out = entry_body
-            .value_blocks
-            .get(entry_body.entry)
-            .and_then(|b| match b.term {
-                ValueTerm::Halt { result } => result,
-                _ => None,
-            })
-            .into_iter()
-            .collect();
     }
     // The program's result is exactly this one value register. There is no
     // output-channel count to check: a program produces a VALUE, and the entry's
@@ -14456,7 +14429,7 @@ fn lower_module(
             ty: crate::types::ty::ValueTy::Bottom,
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueArrayHoleFault],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
             }],
             entry: 0,
             num_value_regs: 1,
@@ -14482,12 +14455,7 @@ fn lower_module(
     let max_call_regs = call_depth_allowance * max_fragment_regs;
     // Terminate the program's value track: the entry block's fallthrough chain
     // ends here. Every existing program is a single block ending in `Halt`.
-    lw.set_value_term(
-        lw.cur_value_block,
-        ValueTerm::Halt {
-            result: lw.value_regs_out.first().copied(),
-        },
-    );
+    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
     // The program's single result register: where the entry body's value
     // landed. `lw.value_regs_out[0]` — architecturally there are no signal
     // programs (no output channels), so the result is exactly one register

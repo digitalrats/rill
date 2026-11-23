@@ -9,7 +9,7 @@ use rill_core::traits::ProcessError;
 
 use crate::arena::{Arena, ArenaRef, ThunkState, Value};
 use crate::ir::{
-    BinArith, CmpOp, FragmentIr, Ir, UnOp, ValueBlock, ValueBuiltinOp, ValueInstr, ValueTerm,
+    BinArith, CmpOp, Fault, FragmentIr, Ir, UnOp, ValueBlock, ValueBuiltinOp, ValueInstr, ValueTerm,
 };
 use crate::program::{
     StCell, StreamHandle, WorldState, MAX_BUILTIN_CHANNELS, STREAM_HANDLE_TAG, WORLD_TOKEN,
@@ -210,26 +210,35 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // fits.
     world.value_regs_top = track.num_value_regs;
     let entry_block = track.entry;
-    // The walk RETURNS the body's result register; there is no `result_reg`
-    // field to consult afterwards. A body with no value (the array-hole
-    // fragment) returns None.
-    let result_reg = run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
-    let value_res = match world.value_error.take() {
-        Some(err) => Err(err),
-        None => Ok(()),
+    // The walk RETURNS the body's value, or the fault that stopped it. This is
+    // the tick boundary: a `Fault` becomes the run's `ProcessError` here and
+    // nowhere else.
+    let walk = run_blocks(
+        ir,
+        world,
+        &track.value_blocks,
+        entry_block,
+        0,
+        &mut drops,
+        track.result_of_entry(),
+    );
+    let value_res = match &walk {
+        Ok(_) => match world.value_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        },
+        Err(f) => Err(ProcessError::processing(format!("value-track fault: {f}"))),
     };
 
-    // Capture the run's terminal into `world.main`: the returned register holds
-    // the entry body's value (owned by the register slot). Copy it out (a fresh
-    // owner via `copy`), force it to WHNF (a lazy terminal register holding a
-    // thunk materializes its head here) and copy the head (rc++) so it survives
-    // the register clear below. The previous terminal was already released at
-    // the start of this run (see above), so nothing leaks across runs.
-    let result: Option<ArenaRef> =
-        match result_reg.and_then(|r| world.value_regs.get(r).copied().flatten()) {
-            Some(sr) => copy_owned(ir, world, sr),
-            None => None,
-        };
+    // Capture the run's terminal into `world.main`. Copy the returned value out
+    // (a fresh owner via `copy`), force it to WHNF (a lazy result materializes
+    // its head here) and copy the head (rc++) so it survives the register clear
+    // below. The previous terminal was already released at the start of this
+    // run (see above), so nothing leaks across runs.
+    let result: Option<ArenaRef> = match walk.as_ref().ok().copied() {
+        Some(sr) => copy_owned(ir, world, sr),
+        None => None,
+    };
     if let Some(r) = result {
         let head = force(ir, world, r, &mut drops);
         if let Ok(c) = world.arena.copy(head) {
@@ -323,22 +332,39 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
     entry: usize,
     base: usize,
     drops: &mut Vec<ArenaRef>,
-) -> Option<usize> {
+    // The register the body's value is expected in when it finishes. A body's
+    // answer is one of: the value it produced, or a fault. Both travel on this
+    // RETURN — never on a side latch — so a caller cannot continue past a
+    // failure by accident.
+    result_reg: Option<usize>,
+) -> Result<ArenaRef, Fault> {
     let mut cur = entry;
     loop {
         debug_assert!(
             cur < blocks.len(),
             "run_blocks fall-off-the-end: block {cur} does not exist"
         );
-        let Some(b) = blocks.get(cur) else { break };
+        let Some(b) = blocks.get(cur) else {
+            return Err(Fault::Exhausted {
+                what: "block index out of range",
+            });
+        };
         for i in &b.instrs {
             exec_value_instr(ir, world, i, base, drops);
-            // `retry` never returns to its continuation (GHC's `retry#` never
-            // returns at all), so the walk stops here rather than running the
-            // rest of the block. This is ONE of the two places an instruction
-            // can be reached; the other is the fragment walk in `run_call`.
+            // A latched fault stops the walk at the next instruction boundary.
+            // Instructions whose signature carries a `Fault` return it directly;
+            // the ones that cannot (a `bool` already meaning "wrote?", a slot
+            // behind `&mut RegionState`) latch, and this is where that becomes a
+            // value.
+            if let Some(err) = world.value_error.take() {
+                return Err(fault_from_process_error(err));
+            }
+            // `retry` abandons the attempt (GHC's `retry#` never returns to its
+            // continuation). It is a FAULT, not a flag: the STM driver matches
+            // on it.
             if world.retry_pending {
-                return None;
+                world.retry_pending = false;
+                return Err(Fault::Retry);
             }
         }
         cur = match b.term {
@@ -355,10 +381,19 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
                     els
                 }
             }
-            ValueTerm::Halt { result } => return result,
+            // The body FINISHED. Its value is the register the caller named.
+            ValueTerm::Halt => {
+                return match result_reg
+                    .and_then(|r| world.value_regs.get(r + base).copied().flatten())
+                {
+                    Some(v) => Ok(v),
+                    None => Err(Fault::User {
+                        message: "body produced no value".into(),
+                    }),
+                }
+            }
         };
     }
-    None
 }
 
 /// Run a program's `main : IO ()` to completion against the realized
@@ -578,6 +613,29 @@ fn latch_fault<T: Transcendental, const BUF: usize>(
         world.value_error = Some(ProcessError::processing(format!(
             "value-track fault: {what}"
         )));
+    }
+}
+
+/// Turn a latched run-level error back into the `Fault` a body returns.
+///
+/// The latch is kept for the sites whose SIGNATURE cannot carry a fault (a
+/// `bool` that already means "did the write succeed", a slot behind
+/// `&mut RegionState`, arena infrastructure whose caller's return is spent).
+/// At the next instruction boundary the walk converts them, so the divergence
+/// guard holds for every instruction, not only the ones that return directly.
+fn fault_from_process_error(err: ProcessError) -> Fault {
+    let text = format!("{err}");
+    let text = text.strip_prefix("value-track fault: ").unwrap_or(&text);
+    if text.contains("exhausted") {
+        Fault::Exhausted { what: "latched" }
+    } else if text.contains("non-exhaustive") {
+        Fault::NonExhaustive
+    } else if text.contains("undefined array element") {
+        Fault::ArrayHole
+    } else {
+        Fault::User {
+            message: text.to_string(),
+        }
     }
 }
 
@@ -7924,22 +7982,27 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    on the threaded scratch above this call's mark and are drained below,
     //    so a nested dispatch's drops never collide.
     let drops_mark = drops.len();
-    // The walk returns the body's result register; the fragment no longer names
-    // one. `None` means the body yields no value (the array-hole fragment).
-    let result_reg = run_blocks(ir, world, &frag.value_blocks, frag.entry, base, drops);
+    // The walk returns the body's VALUE or the fault that stopped it. Both
+    // travel on this return, so a caller cannot continue past a failure.
+    let walk = run_blocks(
+        ir,
+        world,
+        &frag.value_blocks,
+        frag.entry,
+        base,
+        drops,
+        frag.result_of_entry(),
+    );
     for r in drops.drain(drops_mark..) {
         world.arena.drop_ref(r);
     }
-    // 5. Copy the fragment's result out (a fresh owner via `copy`) and write it
-    //    into `dst` when one is given and the body produced a value.
-    let result: Option<ArenaRef> = match result_reg {
-        Some(or) => match world.value_regs.get(base + or).copied().flatten() {
-            Some(sr) => copy_owned(ir, world, sr),
-            None => None,
-        },
+    // 5. Copy the value out (a fresh owner via `copy`) and, when a destination
+    //    is given, write it there. A `Fault` is passed through unchanged.
+    let result: Option<ArenaRef> = match walk.as_ref().ok().copied() {
+        Some(sr) => copy_owned(ir, world, sr),
         None => None,
     };
-    if let (Some(d), Some(_)) = (dst, result_reg) {
+    if let Some(d) = dst {
         world.value_regs[d] = result;
     }
     // 6. Drain the scratch slice (dropping every fragment-local register's
@@ -7958,6 +8021,16 @@ fn run_call<T: Transcendental, const BUF: usize>(
     world.frag_cells_base = saved_cells_base;
     for c in world.frag_cells.drain(cell_base..) {
         world.arena.drop_ref(c);
+    }
+    // A fault is returned as absence PLUS the latch: `run_call`'s signature is
+    // `Option<ArenaRef>` because callers treat "no value" uniformly, and the
+    // latch is turned back into a `Fault` at the walk's next instruction
+    // boundary (`run_blocks`). That keeps the divergence guard for the sites
+    // whose signature cannot carry a `Fault` directly.
+    if let Err(f) = &walk {
+        if world.value_error.is_none() {
+            world.value_error = Some(ProcessError::processing(format!("value-track fault: {f}")));
+        }
     }
     result
 }
@@ -8057,7 +8130,20 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
                         // thunk cannot compute, so it is bottom (a latched
                         // ProcessError surfaces at tick end).
                         latch_exhaustion(ir, world, "thunk body produced no result");
-                        try_alloc_bottom(ir, world).unwrap_or(env)
+                        // MEMOIZE THE BOTTOM AND STOP. `r = result; continue`
+                        // would chase the same divergent computation again: the
+                        // latch is set, the body still yields nothing, and the
+                        // loop never ends. MEASURED: that shape overflowed the
+                        // native stack instead of reporting exhaustion.
+                        let bottom = try_alloc_bottom(ir, world).unwrap_or(env);
+                        if world.arena.get(cell).is_some() {
+                            let _ = world.arena.mutate_slot(cell, |v| {
+                                if let Value::ThunkCell(st) = v {
+                                    *st = ThunkState::Forced(bottom);
+                                }
+                            });
+                        }
+                        return bottom;
                     }
                 };
                 // Re-entrancy guard: a body that forced ITSELF left a black-
@@ -8308,7 +8394,7 @@ mod closure_dispatch_tests {
                         lazy: false,
                     },
                 ],
-                term: ValueTerm::Halt { result: Some(2) },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             3,
@@ -8336,7 +8422,7 @@ mod closure_dispatch_tests {
                 ty: FragmentIr::test_ty(),
                 value_blocks: vec![ValueBlock {
                     instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
-                    term: ValueTerm::Halt { result: Some(0) },
+                    term: ValueTerm::Halt,
                     ..Default::default()
                 }],
                 entry: 0,
@@ -8386,7 +8472,7 @@ mod closure_dispatch_tests {
                             lazy: true,
                         },
                     ],
-                    term: ValueTerm::Halt { result: Some(2) },
+                    term: ValueTerm::Halt,
                     ..Default::default()
                 }],
                 4,
@@ -8417,7 +8503,7 @@ mod closure_dispatch_tests {
                                 lazy: false,
                             },
                         ],
-                        term: ValueTerm::Halt { result: Some(1) },
+                        term: ValueTerm::Halt,
                         ..Default::default()
                     }],
                     entry: 0,
@@ -8429,7 +8515,7 @@ mod closure_dispatch_tests {
                     ty: FragmentIr::test_ty(),
                     value_blocks: vec![ValueBlock {
                         instrs: vec![],
-                        term: ValueTerm::Halt { result: Some(0) },
+                        term: ValueTerm::Halt,
                         ..Default::default()
                     }],
                     entry: 0,
@@ -8503,7 +8589,7 @@ mod value_track_tests {
                     ValueInstr::ValueConstInt { dst: 0, value: 42 },
                     ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
                 ],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             0,
@@ -8530,7 +8616,7 @@ mod value_track_tests {
                     ValueInstr::ValueWriteCell { cell: 1, src: 0 },
                     ValueInstr::ValueReadCell { dst: 2, cell: 1 },
                 ],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             0,
@@ -8558,7 +8644,7 @@ mod value_track_tests {
                     op: crate::ir::ValueEffectOp::WriteStRef,
                     args: vec![0, 0],
                 }],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             0,
@@ -8586,7 +8672,7 @@ mod value_track_tests {
                     ValueInstr::ValueConstInt { dst: 0, value: 42 },
                     ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
                 ],
-                term: ValueTerm::Halt { result: Some(0) },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             0,
@@ -8631,7 +8717,7 @@ mod value_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             0,
@@ -8876,7 +8962,7 @@ mod value_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             0,
@@ -8911,7 +8997,7 @@ mod value_track_tests {
                         field: 0,
                     },
                 ],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             0,
@@ -8978,7 +9064,7 @@ mod value_track_tests {
                 },
                 ValueBlock {
                     instrs: vec![],
-                    term: ValueTerm::Halt { result: None },
+                    term: ValueTerm::Halt,
                     ..Default::default()
                 },
                 // Sentinel: must never run.
@@ -8987,7 +9073,7 @@ mod value_track_tests {
                         dst: 5,
                         value: 777.0,
                     }],
-                    term: ValueTerm::Halt { result: None },
+                    term: ValueTerm::Halt,
                     ..Default::default()
                 },
             ],
@@ -9060,7 +9146,7 @@ mod value_track_tests {
                 },
                 ValueBlock {
                     instrs: vec![],
-                    term: ValueTerm::Halt { result: None },
+                    term: ValueTerm::Halt,
                     ..Default::default()
                 },
                 // Sentinel: must never run.
@@ -9069,7 +9155,7 @@ mod value_track_tests {
                         dst: 4,
                         value: 777.0,
                     }],
-                    term: ValueTerm::Halt { result: None },
+                    term: ValueTerm::Halt,
                     ..Default::default()
                 },
             ],
@@ -9242,7 +9328,7 @@ mod lazy_track_tests {
                 instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
                 // The body's result is named on its terminator; a fragment that
                 // leaves `None` here yields no value, and its callers fault.
-                term: ValueTerm::Halt { result: Some(0) },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             entry: 0,
@@ -9388,7 +9474,7 @@ mod lazy_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             3,
@@ -9427,7 +9513,7 @@ mod lazy_track_tests {
                         target: crate::ir::ValueTyTag::Double,
                     },
                 ],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             4,
@@ -9458,7 +9544,7 @@ mod lazy_track_tests {
                     slot: 0,
                     field: 0,
                 }],
-                term: ValueTerm::Halt { result: None },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             2,
@@ -9492,7 +9578,7 @@ mod lazy_track_tests {
                     },
                     ValueInstr::ValueForce { dst: 2, src: 1 },
                 ],
-                term: ValueTerm::Halt { result: Some(2) },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             entry: 0,
@@ -9526,7 +9612,7 @@ mod lazy_track_tests {
                     fragment: 0,
                     lazy: true,
                 }],
-                term: ValueTerm::Halt { result: Some(1) },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             2,
@@ -9554,7 +9640,7 @@ mod lazy_track_tests {
             ty: FragmentIr::test_ty(),
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueReadCell { dst: 0, cell: 0 }],
-                term: ValueTerm::Halt { result: Some(0) },
+                term: ValueTerm::Halt,
                 ..Default::default()
             }],
             entry: 0,

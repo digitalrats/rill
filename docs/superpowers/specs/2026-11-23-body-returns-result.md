@@ -196,6 +196,50 @@ instead of a flag polled after each instruction.
   `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --no-fail-fast`.
 - Probe files are `zz_*.rs` and MUST be deleted before a commit.
 
+## The chain `force` starts, measured
+
+`force` is the reason a fault cannot stay a `Result` at the body boundary alone:
+it returns `ArenaRef` — a VALUE — so an error has nowhere to go, and the only
+thing it can produce is a bottom. That is exactly what a divergent thunk became:
+silence, not a report.
+
+**46 calls to `force`, in 29 functions.** Their signatures today, measured:
+
+| return type | functions | becomes |
+|---|---|---|
+| `ArenaRef` | `force` | `Result<ArenaRef, Fault>` |
+| `Option<ArenaRef>` | `exec_effect`, `exec_value_call_builtin`, `exec_stream_write`, `run_io_action`, `exec_stream_unread`, `exec_stream_from_list`, `exec_stream_connect`, `exec_runst`, `run_stm_value`, `force_owned`, `forced_operand`, `exec_stream_to_list`, `exec_stream_read`, `exec_stream_at_end`, `exec_atomically`, `apply_callable` | `Result<ArenaRef, Fault>` |
+| `Option<Vec<ArenaRef>>` | `collect_cons_chain` | `Result<Vec<ArenaRef>, Fault>` |
+| `Option<i64>` / `Option<BigInt>` | `forced_i64`, `forced_bigint` | `Result<_, Fault>` |
+| `Option<SharedValue>` | `shared_of` | `Result<_, Fault>` |
+| `()` | `exec_value_instr`, `exec_value_foreign`, `run_forked` | `Result<(), Fault>` |
+| `ReadOutcome` | `stream_read` | keep the enum; its `Fault` variant gains a `Fault` payload |
+| `ArithmeticOperand` | `arithmetic_operand`, `arithmetic_operand_as` | `Result<ArithmeticOperand, Fault>` |
+| `Result<ArrayShape, &'static str>` | `array_shape` | `Result<ArrayShape, Fault>` |
+| `Result<(), ProcessError>` | `run_main_io`, `exec_entry` | keep — the tick boundary is where `Fault` becomes `ProcessError` |
+
+So the change is: **`Option<T>` -> `Result<T, Fault>` along the whole chain**, not
+in one place. That is 29 signatures and 46 call sites, and it is mechanical —
+which is the point of writing it down as a table instead of describing it as
+"redesign the interpreter".
+
+Three are already shaped for this, measured:
+
+- `ReadOutcome` is `Elem(ArenaRef) | Eof | Fault` — it ALREADY has the third
+  case, so `stream_read` keeps its type and only the `Fault` variant changes from
+  a unit to a `Fault` payload.
+- `ArithmeticOperand` is `Int | Integer | Rational | Double | Bottom | Absent`, and
+  its own doc says `Absent` means "the caller latches a value-track fault; it must
+  NOT substitute a number". So the caller has the fault path already; `Bottom`
+  is the one to justify, because a divergent operand needs an error, not a
+  value.
+- `array_shape` returns `Result<ArrayShape, &'static str>`; widen the error to
+  `Fault` rather than nesting two error types.
+
+`ArithmeticOperand::Bottom` is the same mistake as the thunk bottom and is called
+out as part of this work: an operand that could not be computed must yield
+`Err(Fault)`, not a `Bottom` value the arithmetic then propagates.
+
 ## Migration
 
 1. **Add `Fault` and make the walk return `Result`.** `run_blocks ->
