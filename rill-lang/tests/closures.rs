@@ -200,3 +200,77 @@ fn a_thunk_of_bottom_faults_once() {
         "forcing the shared thunk must fault with its message"
     );
 }
+
+#[test]
+fn a_parameter_binds_as_a_plain_local() {
+    // A parameter is a local of the SAME kind everything else uses, and the
+    // simplest one: the caller already wrote its register, so the body reads it
+    // directly. `reg` here is the incoming operand — not a project, not a thunk.
+    //
+    // MEASURED on GHC 9.10.3: `f x = x + x` is `f = \x -> +# x x`, one binder
+    // used twice with no selector and no allocation in between.
+    //
+    // The lambda must be one the reducer does NOT inline, or there is no
+    // fragment to inspect: `(\x -> x + x) 2.0` β-reduces to `2.0 + 2.0`, which
+    // is what GHC does too. A function that outlives its argument is the shape
+    // that keeps a fragment.
+    let ir = rill_lang::compile(
+        "twice x = x + x;\n\
+         main = do { write (Just (show (map twice [1.0, 2.0]))) stdout; return () };",
+        Mode::Complete,
+    )
+    .expect("must compile");
+    // The fragment carrying `twice`: handed ONE operand.
+    let lambda = ir
+        .fragments
+        .iter()
+        .find(|f| {
+            f.incoming_operand_count() == 1
+                && f.value_blocks.iter().any(|b| {
+                    b.instrs
+                        .iter()
+                        .any(|i| matches!(i, rill_lang::ir::ValueInstr::ValueAdd { .. }))
+                })
+        })
+        .expect("`twice` must compile to a one-argument fragment");
+    assert_eq!(
+        lambda.incoming_operand_count(),
+        1,
+        "a one-argument function is handed exactly one operand"
+    );
+    // Both reads are the SAME register: no copy, no projection.
+    let adds: Vec<(usize, usize)> = lambda
+        .value_blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .filter_map(|i| match i {
+            rill_lang::ir::ValueInstr::ValueAdd { a, b, .. } => Some((*a, *b)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        adds.iter().all(|(a, b)| a == b),
+        "`x + x` must read the parameter register twice, got {adds:?}"
+    );
+    assert_eq!(
+        lambda
+            .value_blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .filter(|i| matches!(i, rill_lang::ir::ValueInstr::ValueProject { .. }))
+            .count(),
+        0,
+        "a parameter is not a field: nothing may be projected out of it"
+    );
+    // And it still behaves: `map twice [1,2]` is `[2,4]`.
+    let prog = run(r"twice x = x + x; main = map twice [1.0, 2.0]");
+    let start = prog.result().expect("a result");
+    let elems: Vec<f64> = list_elems(&prog, start)
+        .iter()
+        .map(|r| match prog.arena().get(*r) {
+            Some(rill_lang::arena::Value::Double(f)) => *f,
+            other => panic!("expected a Double element, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(elems, vec![2.0, 4.0]);
+}
