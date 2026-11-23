@@ -25,6 +25,10 @@ patterns, lists, `fold`/`map`, records, recursive `len`).
 | maximum in-degree of any block | 2 |
 | blocks with in-degree > 1 | 15 |
 
+(On this sample the widest block has two predecessors. Measurement 2's larger
+sample contains one block with three — both are convergence points, not
+simultaneous execution, which is what Measurement 2 checks.)
+
 `run_blocks` is a `loop { for instr in block; match block.term }` walker. With
 no cycles, that loop is a TREE WALK with a mutable cursor — `cur = ...` is the
 recursion it is not spelling.
@@ -32,26 +36,74 @@ recursion it is not spelling.
 This matters because a tree needs no return edges, so it needs no stack to
 remember where to return TO, and no registers to carry values ACROSS a return.
 
-### Measurement 2: no block is fed by two `BranchCtor` arms
+### Measurement 2: exactly one alternative ever produces the result
 
-**Sample: 6 programs** (a subset of Measurement 1's). Every in-degree-2 block was
-classified by what feeds it:
+**Sample: 12 programs, all with DYNAMIC scrutinees** (a parameter, or a `Bool`
+from a comparison), so every arm exists in the IR. This matters: an earlier
+version of this document measured static `case`s (`case (A 1.0) of …`), where
+lowering folds to a single arm and the question cannot be asked at all. That
+measurement was wrong and its conclusion is withdrawn.
 
+The defect this rules out is the one Haskell 2010 §3.13 forbids: two
+alternatives of one `case` both executing, so the second silently overwrites
+the first. The observable is the block that PRODUCES the value — a writer of
+`result_reg`.
+
+| quantity | value |
+|---|---|
+| programs compiled | 12 |
+| fragments containing a branch | 80 |
+| `result_reg` writers examined | **101** |
+| **defects: two alternatives could both run** | **0** |
+| **defects: a path reaches `Halt` without writing `result_reg`** | **0** |
+
+Two checks were run, and both are needed:
+
+- **Writers never reach each other.** If writer A could reach writer B, then
+  executing A's alternative would go on to execute B's, and B would overwrite
+  the result. Measured over all 101 writers, pairwise: **never**.
+- **Every entry→`Halt` path writes the result.** Enumerated exhaustively (the
+  CFGs are acyclic, Measurement 1), excluding paths that end in `ValueSetError`
+  (a non-exhaustive match aborts and has no result). Measured: **never missing**.
+
+So `result_reg` is written EXACTLY ONCE per run, and it is ordinary SSA. A
+branch's register is not a meeting point — the arms are mutually exclusive, so
+one path is taken and one assignment happens.
+
+**What this correction costs the earlier argument.** An earlier measurement here
+claimed "0 blocks are fed by two `BranchCtor` arms". That was an artifact of
+static scrutinees. Re-measured on dynamic ones: 13 blocks have in-degree > 1
+(12 fed by two `Fallthrough`, 1 by three). Those are real convergence points —
+but they are JOIN blocks, and a join is where arms converge AFTER each has
+produced its own value; it is not where two arms run. Note also that no block in
+either sample is fed by two `BranchCtor` edges directly: the arms reach their
+join through `Fallthrough`, which is why a reachability test alone cannot decide
+this question — the writer test above can.
+
+#### The guard case, which looks like an overlap and is not
+
+A guarded arm lowers to a nested test whose `els` is the next alternative of the
+SAME `case`:
+
+```text
+block3: BranchCtor { ctor: 0, then: 6, els: 4 }     <- try alternative A
+block6: BranchCtor { ctor: 1, then: 7, els: 4 }     <- A's guard failed: fall to 4
 ```
-12x  in-degree 2, all_branch=false, distinct sources 2: Fallthrough<-b5 + Fallthrough<-b6
-```
 
-Both predecessors are `Fallthrough`. **No `BranchCtor` contributes two edges to
-one block**, so there is not a single genuine merge in the value track. What the
-lowering calls a "join" is two `Halt`-ended arms that walk into one empty block
-which does nothing but copy a value into a shared register.
+`block3`'s `els` and `block6`'s `els` are the same block (4), and `block6` sits
+inside `block3`'s `then`. A reachability test reads this as "the arms overlap"
+and reports a false defect — measured, once, before the criterion was corrected.
+It is a GUARD FAILURE path, not a second alternative executing: exactly one
+alternative still produces the result, which is what the 101-writer check above
+verifies directly.
 
-The 12 here and the 15 above count different samples; neither is an error. All
-15 were checked one by one, and every one had two `Fallthrough` predecessors.
-
-### Measurement 3: the register file is SSA once the joins go
+### Measurement 3: 99% of the register file is single-writer
 
 **Sample: 9 programs** (Measurement 1's set plus a record-pattern program).
+Note what this does NOT say: an earlier version of this heading read "the
+register file is SSA once the joins go", which assumed the joins were removable
+in isolation. They are not (Measurement 6, and "Why `out` looks hard to remove").
+The measurement itself stands: the only multi-writer is `ValueMove`.
 
 | quantity | value |
 |---|---|
@@ -62,10 +114,11 @@ The 12 here and the 15 above count different samples; neither is an error. All
 | multi-writers that are not `ValueMove` | **0** |
 | multi-writers that ARE `ValueMove` | 11 |
 
-The only thing that ever writes a register twice is `ValueMove` — the join's own
-copy. Remove the join and every value in the program is defined exactly once, in
-one instruction. In SSA a register is not storage; it is the NAME OF A RESULT.
-Nothing has to be stored.
+The only thing that ever writes a register twice is `ValueMove`, and the only
+`ValueMove`s that do so are the arms' copies into `result_reg` (Measurement 6).
+Every other value is defined exactly once, in one instruction: a register is not
+storage, it is the NAME OF A RESULT. `ValueWriteCell` writes a `cell`, not a
+register, so it is not a counter-example.
 
 ### Measurement 4: the register file is 4.76x larger than what is live
 
@@ -107,19 +160,45 @@ Of the 14 undominated ones, **8 are `ValueMove`** (the join copy this spec
 deletes) and **6 are `ValueApply`**. Those 6 are not explained by this spec; see
 "The 6 remaining `ValueApply` reads" below.
 
-### Measurement 6: the fictions, counted
+### Measurement 6: `out` is `result_reg`, and `ValueMove` is redundant
 
-**Sample: 10 programs.** Independent count of the artefacts, from the IR:
+**Sample: 12 dynamic-scrutinee programs.** The last instruction of each arm is
+`ValueMove { dst: out, src: body_reg }`, and `out` is allocated once, before the
+branches. Measured on a three-arm `case`:
 
-| artefact | count | what it is |
-|---|---|---|
-| empty join blocks | 12 | a block whose only content is `ValueMove { dst: out }` |
-| `ValueMove` into `out` at a join | 12 of 66 | copies a branch's result where nothing reads it (`Halt` follows) |
-| `ValueMatch` that re-tests a tested tag | 67 of 72 | `BranchCtor` already routed on the same `(slot, ctor)` |
-| `ValueMatch` that is a bare no-op | 3 | static path, ctor known at compile time, `dst: []` |
+```text
+block6 -> ValueMove { dst: 2, src: 3 }     (alternative A)
+block7 -> ValueMove { dst: 2, src: 7 }     (alternative B)
+block8 -> ValueMove { dst: 2, src: 11 }    (alternative C)
+result_reg = Some(2)
+```
 
-`out` is written by every arm and read by nobody: the block after a join is
-`Halt`, and the program's result is `result_reg`, a different register.
+| question | measured answer |
+|---|---|
+| is `out` the same register as `result_reg`? | **yes**, in every case checked |
+| do any INSTRUCTIONS read `result_reg`? | **no** |
+| does anything else read it? | **yes** — `exec_entry` and `run_call` take it as the function's result |
+| how many blocks write `result_reg`? | 1 in 191 fragments, 2 in 7, 3 in 1 |
+| are those writers mutually exclusive? | **yes** (Measurement 2: 0 of 101 overlap) |
+
+So an earlier statement in this document — "`out` is written by every arm and
+read by nobody" — was **wrong about the second half**: nothing in the value
+track reads it, but the RETURN of the function is exactly that read. It was also
+misleading about the first half: `out` is not a separate meeting register, it IS
+`result_reg`.
+
+The redundancy is therefore precise: `body_reg` and `out` are two registers
+carrying one value along ONE path, and since exactly one alternative runs
+(Measurement 2), the arm could write `result_reg` directly. `ValueMove { dst:
+out, src: body_reg }` copies a value into the register it should have been
+written to.
+
+| artefact | sample | count | what it is |
+|---|---|---|---|
+| `ValueMove` into `result_reg` | 12 dynamic programs | 46 of 95 `ValueMove` | the arm's last instruction |
+| `out`/`result_reg` written by >1 block | 198 fragments | 8 | alternatives, mutually exclusive |
+| `ValueMatch` re-testing a tested tag | same | 67 of 72 | `BranchCtor` already routed on that `(slot, ctor)` |
+| `ValueMatch` that is a bare no-op | same | 3 | static path, ctor known, `dst: []` |
 
 ## Why the fictions exist
 
@@ -129,8 +208,8 @@ false:
 
 | assumption | who relied on it | measured reality |
 |---|---|---|
-| a value lives in a register that can be written by several paths | `out`, `ValueMove`, join blocks | 1173/1184 registers have one writer |
-| control flow can merge | join blocks, the depth model | 0 merges from two arms |
+| a value lives in a register that can be written by several paths, live | `out`, `ValueMove`, join blocks | 1173/1184 registers have one writer |
+| control flow merges at a RUNTIME join | join blocks, the depth model | arms are mutually exclusive (0 of 101 writers overlap); blocks converge only AFTER an arm produced its value |
 | a constructor's tag must be compared where the payload is extracted | `ValueMatch` | the terminator already compared it |
 
 `compute_stack_depths` and `stack_shape` were built on the SECOND assumption.
@@ -141,9 +220,9 @@ IR does not have.
 
 ## Scope of this spec
 
-**In scope:** the IR and its lowering — steps 1, 2, 3 and 5 of the migration
-order. After this spec, a `case` is a node whose arms each carry their own
-result, and the three fictions are gone.
+**In scope:** the IR and its lowering — `ValueMatch` removed, the depth model
+retired, its debt recorded. After this spec the tag is compared once per `case`
+and no gate asserts a stack the IR does not have.
 
 **Out of scope, with its own spec:** replacing the register file with a scope of
 `name -> ArenaRef`. The measurements say that is the right destination (at most 6
@@ -152,9 +231,10 @@ of the interpreter's REPRESENTATION — 9753 lines, 294 references to `value_reg
 and it must not be folded into an IR change. **`value_regs` and `num_value_regs`
 are untouched by this spec.**
 
-**Also out of scope:** the mechanism by which a branch hands its result to the
-enclosing expression. It is required by step 2 and is NOT yet designed; see "The
-missing mechanism" below.
+**Also out of scope:** removing `out` and the join block. They need no new
+mechanism (an arm can write `result_reg` directly — Measurement 6), but they
+cannot come out while the depth model still gates, so they follow it. See "Why
+`out` looks hard to remove, and is not".
 
 ## Decision
 
@@ -176,69 +256,80 @@ ValueTerm::BranchCtor {
 }
 ```
 
-The shape of the term does not change in this spec: it is the nested `els` chain
-it already is today (measured: `block3: BranchCtor(True) → then 5, els 4`,
-`block4: BranchCtor(False) → then 6, els 2`). What changes is that an arm ends
-with its own value instead of a jump to a shared register.
+The shape of the term does not change at all in this spec: it is the nested `els`
+chain it already is today (measured: `block3: BranchCtor(True) → then 5, els 4`,
+`block4: BranchCtor(False) → then 6, els 2`). This spec records what the tree is
+and removes the instruction that re-tested a tag on the way into it. Making an arm
+end with its own value — instead of a jump to a shared register — is the deferred
+step, for the reason in "Why `out` looks hard to remove".
 
 Consequences, each forced by a measurement above:
 
-1. **No `out` register.** A branch's last value is its result. Removes
-   `ValueMove { dst: out }` (12 measured) and the `out` allocation.
-2. **No join block.** Nothing merges (Measurement 2), so nothing needs a meeting
-   point. Removes 12 blocks and 12 `Fallthrough(join)` edges.
+1. **No `out` register.** `out` is `result_reg` (Measurement 6) and exactly one
+   alternative runs (Measurement 2), so an arm can write the result directly.
+   Removes 46 `ValueMove` (of 95) in the 12-program sample and the `out`
+   allocation. **Deferred:** see the migration order — it follows the depth
+   model's retirement.
+2. **No join block.** A join is where arms CONVERGE after each produced its own
+   value; with the copy gone there is nothing to converge on. **Deferred** with
+   1.
 3. **`ValueMatch` is deleted.** It re-tested 67/72 times, was a no-op 3/72, and
    the remaining 2 were the static path, where the ctor is known at compile time
    and a field is read by `ValueProject`. Nothing is left for it to do.
 4. **`Local::Proj` becomes the only field reader.** Already true since Task 2:
    a pattern variable is an alias `(base, field)`, materialised at the use site.
-5. **The depth model is retired, not repaired.** With no merges there is no
-   "one depth per block" invariant to state. `stack_shape`/`stack_depths` become
-   a recorded debt (see below), not a gate.
+5. **The depth model is retired, not repaired.** It states an invariant about a
+   stack machine this IR is not: it requires every edge into a block to arrive at
+   one depth, which is a property of a stack and not of registers. `stack_shape`/
+   `stack_depths` become a recorded debt (see below), not a gate.
 
-### What a `case` looks like after this
+### What a `case` looks like
 
 ```text
 BranchCtor { slot: 3, ctor: 1, then: <arm True>,  els: <BranchCtor { ctor: 0, ... }> }
                                       |                        |
-                                      |                        +-- arm False
-                                      +-- (result is the case's result)
+                                      |                        +-- next test
+                                      +-- this arm's blocks
 ```
 
-## The missing mechanism
+Both arms converge on ONE block that copies whichever arm ran into
+`result_reg`; that is the state this spec leaves, and the deferred step replaces
+the copy with an arm that writes the result itself.
 
-Step 2 says "a branch's last value is its result". That requires the arm to put
-its result where the ENCLOSING expression will look, and today it does that with
-`ValueMove { dst: out }` into a register allocated before the branch. Deleting
-`out` therefore needs a replacement, and **this spec does not have one yet.**
+## Why `out` looks hard to remove, and is not
 
-Four attempts were made on the current register IR, and all four failed for a
-measured reason:
+`ValueMove { dst: out, src: body_reg }` is redundant: `out` IS `result_reg`
+(Measurement 6) and exactly one alternative runs (Measurement 2), so the arm
+could write `result_reg` directly instead of copying into it. There is **no
+missing mechanism** — an earlier version of this document claimed there was, and
+that claim is withdrawn.
 
-| attempt | what broke |
-|---|---|
-| the branch consumes the value it tests | a 3-alternative `case` spends one value once per test; depth goes negative |
-| the branch only reads it | `if`→`case` leaves the arms at depths 2 and 1 |
-| eliminate the redundant second test, and consume | the join receives arms of different depths |
-| as above, with `Fallthrough` for the known tag | prelude fragment 25: `block 4: entered at depth 1 but block 8 ends at 2` |
+What made four attempts fail is the **order**, not the difficulty. Each attempt
+removed `out` while leaving `compute_stack_depths` in place, and the depth model
+is what the `ValueMove` actually sustains:
 
-The common cause: `ValueProject` must NOT consume its base (a field is read at
-every use site, possibly twice), while a chain of tests must eventually stop
-consuming one value. On a register IR with the depth model attached, those two
-requirements cannot both hold.
+| attempt | what broke | why |
+|---|---|---|
+| the branch consumes the value it tests | a 3-arm `case` goes negative | one value spent once per test |
+| the branch only reads it | `if`→`case` arms sit at depths 2 and 1 | the arms' `ValueMove` was the only thing levelling them |
+| eliminate the redundant second test and consume | join receives arms of unequal depth | same |
+| as above with `Fallthrough` for a known tag | prelude fragment 25: `block 4: entered at depth 1 but block 8 ends at 2` | same |
 
-**So step 2 is blocked on a design decision, not on effort.** The two honest
-routes:
+The model requires every edge into a block to arrive at ONE depth. Arms that
+write a shared register and then converge satisfy that by construction; arms that
+each write the fragment's result do not, because the model has no notion of "the
+result" — only of a stack depth.
 
-- **Design the result path** together with the scope change (step 4), where a
-  branch returning a value is natural and needs no register. This merges steps 2
-  and 4 into one spec.
-- **Or** keep `out` for now, land steps 1 and 3, and let the scope spec remove
-  `out` as part of replacing the register file.
+So the correct order is the reverse of what was attempted:
 
-This spec recommends the SECOND: it keeps this document's scope honest (IR
-shape, `ValueMatch`, the depth model) and leaves `out` to the change that makes
-its removal natural.
+1. **Retire the depth model first** (it measures a stack machine this IR is not).
+2. **Then** have each arm write `result_reg` directly, deleting `out`, the
+   `ValueMove`, and the join block.
+
+Removing `out` while the model still gates would require inventing a depth rule
+that survives both a chain of tests over one value and a field read that never
+consumes its base. Those two requirements were measured to be incompatible on
+this IR; there is no third rule to find.
 
 ## Goals
 
@@ -248,8 +339,8 @@ its removal natural.
 
 ## Non-goals
 
-- **Removing `out` or the join block.** Blocked on "The missing mechanism"; goes
-  with the scope spec.
+- **Removing `out` or the join block.** Needs no new mechanism (Measurement 6),
+  but must follow the depth model's retirement: see the migration order.
 - **Replacing `value_regs` with a scope.** Its own spec. `num_value_regs` keeps
   sizing the world after this spec.
 - **Rewriting the interpreter.** `interp.rs` stays; only the `ValueMatch` arm
@@ -282,8 +373,8 @@ operand stack this IR does not have and will not have after this spec
 Two honest options, and this spec takes the second:
 
 - **Repair it** — invent a consumption rule that survives a chain of tests over
-  one value. Attempted and abandoned; see "The missing mechanism" for the four
-  measured failures.
+  one value. Attempted and abandoned; see "Why `out` looks hard to remove" for
+  the four measured failures and what they actually tell us.
 - **Retire it** — record that the model describes a rewrite that is not
   happening. Until then, `stack_shape`/`stack_depths` are measured facts about a
   hypothetical machine, not gates on this one.
@@ -306,8 +397,9 @@ Each step leaves the suite green; the gate is run between steps.
 2. **Restate the stack suites.** `stack_depths` asserts a branch's result is its
    arm's result; `stack_shape` keeps its MEASUREMENT but stops being a gate.
 3. **Commit the debt**, linking the depth-model note from the plan.
-4. **`out` and join out — BLOCKED.** Requires "The missing mechanism". Do not
-   start it in this spec.
+4. **`out` and join out.** Only AFTER step 2, because the depth model is what
+   the arm's `ValueMove` sustains. Each arm writes `result_reg` directly; delete
+   `out`, its `ValueMove`, and the join block. Not started in this spec.
 
 ## Recursion and cells: measured, not assumed
 
