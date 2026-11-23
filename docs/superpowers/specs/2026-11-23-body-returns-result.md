@@ -285,6 +285,56 @@ later, not the other way round: `Halt`, `out` and `result_reg` are noise in an I
 that a code generator would have to special-case, while `ty` on `dst` is signal.
 Clean the first, then add the second.
 
+### `State#` is a monad shape, not a zero-size nothing
+
+`State# RealWorld` measures as `ZeroBitType` — GHC reports
+`data State# a` with role `nominal`, kinded `* -> ZeroBitType`, and
+`RealWorld :: *`. That fact means **no observable size from the language**, NOT
+that the token does not exist: a state monad with zero state is meaningless, so
+for the runtime it is not zero. An earlier draft of this section said "the token
+is erased"; that was wrong.
+
+The token's job is exactly two things: **it starts the computation**, and it
+carries the hidden context I/O works in.
+
+### Order comes from `>>=` binding, so no linearisation mechanism is needed
+
+The Prelude's own instance settles this:
+
+```haskell
+(>>=) act k = IO (\w -> case act of { IO run ->
+                        case run w of { (st, a) ->
+                        case k a of   { IO run2 -> run2 st } } })
+```
+
+`run w` yields `st`, and **`st` is passed to `run2`**. The order is a DATA
+DEPENDENCY: the second effect cannot run before the first because it needs the
+token the first produced. The same line appears in `Monad STM`.
+
+So reordering is not merely undesirable, it is **structurally hard**: it would
+require taking the whole `>>=` chain apart, collecting each step's value
+somewhere, and reassembling in another order — and having walked the chain in
+order to do that, reordering buys nothing.
+
+**Consequence for the IR, and a correction to the inventory above.**
+`world.region_ids` (7 references) and `world.next_region` (8) were listed as
+"state to move into the IR". They are not needed in the IR **or in the machine**:
+a region is opened by entering the `runST` lambda and closed by leaving it — a
+LEXICAL scope, not a stack in the world. They exist only as a runtime substitute
+for what the binding structure already guarantees, which is why the two
+`region_ids.last()` fallbacks in `exec_effect` are a symptom: the token was not
+passed where it should have been.
+
+What a compiled IR needs from an effect node is therefore exactly:
+
+```text
+Effect { token_in, op, args } -> { token_out, value }
+```
+
+Nothing else — no region stack, no reordering discipline, no separate effect
+list. `ValueEffectOp { args: Vec }` fails this twice over: it is n-ary (against
+unary application) AND its relation to the token is not a data edge.
+
 **Cranelift before LLVM, if either.** `drift` recompiles a program while it runs;
 Cranelift's compile time is milliseconds against LLVM's hundreds. The optimisation
 LLVM buys is for heavy numeric kernels, and the profile shows none yet.
