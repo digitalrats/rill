@@ -45,7 +45,6 @@ pub mod serde_def;
 pub mod shared_value;
 /// Operand-stack feasibility: how deep a body nests, versus how many registers
 /// it was allotted. Measurement only — it changes no execution.
-pub mod stack_shape;
 /// Software transactional memory: `TVar`, the transaction log, and the store.
 pub mod stm;
 pub mod types;
