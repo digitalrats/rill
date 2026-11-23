@@ -352,8 +352,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// fragment dispatch and grows into the pre-allocated tail for the
     /// duration of each (possibly nested) call.
     pub(crate) value_regs_top: usize,
-    /// Current runtime cell-stack frames (bindings).
-    pub(crate) cell_stack: Vec<Vec<(u32, crate::arena::ArenaRef)>>,
     /// Shared capture-cell store for function fragments (see
     /// [`run_call`](crate::backend::interp::run_call)). Each dispatch
     /// appends its env-field capture cells at the current top; the fragment's
@@ -365,18 +363,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// Base index of the currently-executing fragment's capture cells in
     /// [`Self::frag_cells`]; equals `frag_cells.len()` outside a dispatch.
     pub(crate) frag_cells_base: usize,
-    /// Addressable spill slots for the CURRENT frame — the escape hatch for a
-    /// value computed early and consumed late (see
-    /// [`ValueInstr::ValueSpill`](crate::ir::ValueInstr::ValueSpill)).
-    ///
-    /// Grown to hold [`FragmentIr::spill_slots`](crate::ir::FragmentIr::spill_slots)
-    /// entries per frame. Like `frag_cells`, a slot belongs to the invocation:
-    /// [`Self::spill_base`] names where the current frame's slots start, so two
-    /// nested frames cannot see each other's spills, and returning from a call
-    /// releases them.
-    pub(crate) spill_slots: Vec<Option<crate::arena::ArenaRef>>,
-    /// Base index of the current frame's spill slots in [`Self::spill_slots`].
-    pub(crate) spill_base: usize,
     /// Shared deferred-drop scratch: arena refs queued by value instructions
     /// and released at a well-defined point (end of the value track, end of a
     /// fragment dispatch). Pre-sized at construction; used as a stack (nested
@@ -494,11 +480,8 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             arena: Arena::with_capacity(0),
             value_regs: Vec::new(),
             value_regs_top: 0,
-            cell_stack: Vec::new(),
             frag_cells: Vec::new(),
             frag_cells_base: 0,
-            spill_slots: Vec::new(),
-            spill_base: 0,
             drops_scratch: Vec::new(),
             main: None,
             io_result: None,
@@ -590,15 +573,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // slots. Parking it at `ir.num_value_regs` described a frame nobody was
         // executing.
         self.value_regs_top = 0;
-        self.cell_stack.clear();
         self.frag_cells = Vec::with_capacity(max_frag_cells(ir));
         self.frag_cells_base = 0;
         // Spill slots are frame-local, so a re-seat starts with none. Sized
         // like `frag_cells`: the sum over fragments is a strict bound on how
         // many can be live at once (one frame per fragment, recursion is
         // rejected), so the RT path never reallocates here either.
-        self.spill_slots = Vec::with_capacity(max_spill_slots(ir));
-        self.spill_base = 0;
         self.drops_scratch = Vec::with_capacity(max_drops(ir));
         self.regions.clear();
         self.region_ids.clear();
@@ -692,12 +672,6 @@ fn max_frag_cells(ir: &Ir) -> usize {
         .iter()
         .map(|f| f.num_capture_cells)
         .sum::<usize>()
-}
-
-/// A strict bound on live spill slots: one frame per fragment (recursion is
-/// rejected at inference), so the sum over fragments covers the deepest nest.
-fn max_spill_slots(ir: &Ir) -> usize {
-    ir.fragments.iter().map(|f| f.spill_slots).sum::<usize>()
 }
 
 /// Clamp a parameter value against its declared range.
@@ -1283,12 +1257,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         if let Some(r) = self.io_result.take() {
             self.arena.drop_ref(r);
         }
-        for frame in &mut self.cell_stack {
-            for (_, r) in frame {
-                self.arena.drop_ref(*r);
-            }
-        }
-        self.cell_stack.clear();
         self.value_regs_top = num_value_regs;
         // The shared fragment-capture cells and deferred-drop scratch are
         // drained by every dispatch, but reset must still empty them (a reset
@@ -1299,14 +1267,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             self.arena.drop_ref(c);
         }
         self.frag_cells_base = 0;
-        // Same reasoning for spills: a dispatch releases its own frame, so this
-        // is a defensive clear that keeps RC accounting sound.
-        for s in self.spill_slots.drain(..) {
-            if let Some(r) = s {
-                self.arena.drop_ref(r);
-            }
-        }
-        self.spill_base = 0;
         for r in self.drops_scratch.drain(..) {
             self.arena.drop_ref(r);
         }
@@ -1531,16 +1491,13 @@ mod program_value_tests {
         };
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).expect("seat");
-        // Two counted refs to the same value: one per value register and
-        // cell-stack frame. (There is no third store: per-tick value-state
-        // slots are gone with the legacy tick model.)
+        // ONE counted ref, held by a value register. (There is no second
+        // store: per-tick value-state slots are gone with the legacy tick
+        // model, and the cell-stack frames went with `ValuePushScope`.)
         let r = world.arena.alloc(crate::arena::Value::Int(1)).unwrap();
         world.value_regs.push(Some(r));
-        let r2 = world.arena.copy(r).unwrap();
-        world.cell_stack.push(vec![(0, r2)]);
         world.reset(ir.num_value_regs);
         assert_eq!(world.value_regs[0], None);
-        assert_eq!(world.cell_stack.len(), 0);
         assert_eq!(world.arena.rc(r), 0, "all refs dropped, slot freed");
     }
 }

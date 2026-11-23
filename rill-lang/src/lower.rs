@@ -1375,7 +1375,6 @@ impl<'a> Lowerer<'a> {
             num_value_regs: call_dst + 1,
             result_reg: Some(call_dst),
             num_capture_cells: 1 + applied,
-            spill_slots: 0,
         };
         let id = self.intern_fragment(frag) as usize;
 
@@ -11130,7 +11129,6 @@ impl<'a> Lowerer<'a> {
             num_value_regs: self.next_value_reg,
             result_reg: Some(result_reg),
             num_capture_cells: free.len(),
-            spill_slots: 0,
         };
         let id = self.intern_fragment(frag) as usize;
 
@@ -11555,7 +11553,6 @@ impl<'a> Lowerer<'a> {
             num_value_regs: fst + 1,
             result_reg: Some(fst),
             num_capture_cells: 1,
-            spill_slots: 0,
         };
         let fid = self.intern_fragment(frag) as usize;
 
@@ -11629,7 +11626,6 @@ impl<'a> Lowerer<'a> {
             num_value_regs,
             result_reg: Some(call_dst),
             num_capture_cells: 1 + applied,
-            spill_slots: 0,
         };
         let id = self.intern_fragment(frag) as usize;
 
@@ -13994,7 +13990,6 @@ fn lower_module(
                         num_value_regs: lw.next_value_reg,
                         result_reg: lw.value_regs_out.first().copied(),
                         num_capture_cells: 0,
-                        spill_slots: 0,
                     };
                     // A declaration's body is a fragment like any other, so it
                     // states its stack depths too. A track that could not reach
@@ -14269,7 +14264,6 @@ fn lower_module(
             num_value_regs: 1,
             result_reg: None,
             num_capture_cells: 0,
-            spill_slots: 0,
         }));
         lw.array_hole_frag = Some(hole_id);
     }
