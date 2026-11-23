@@ -440,3 +440,135 @@ at constant memory (measured: VmRSS flat at 49448 kB across six seconds). The ol
 test demanded a latched error and has been retired with that reason recorded; it
 was checking the register file's bound, not divergence semantics.
 
+
+## The execution loop, designed
+
+### What the measurements say the loop must handle
+
+**Sample: 8 programs** (scalar, 3-arm `case`, guarded arm, `fold`/`map`, `len`,
+closure, record pattern, ST). 253 fragments.
+
+| quantity | value | what it constrains |
+|---|---|---|
+| max blocks per body | **15** | block count is tiny; a `Vec` index is fine |
+| operands per instruction | **max 4**, and only `ValueConstructSum` exceeds 2 | a 4-wide operand array covers every case |
+| max `ConstructSum` payload | 4 | (the n-ary form that is allowed) |
+| peak simultaneously live | **6** | a 6-slot frame covers every body in the sample |
+| operands total | 1111 | — |
+| — pop the carry (previous instruction's result) | **560 (50.4%)** | half need no storage at all |
+| — need a frame slot: same block | 242 | |
+| — need a frame slot: cross block | 97 | |
+| — need a frame slot: the incoming argument | 212 | |
+| operand defined in a LATER block | **56**, all in `ValueMove` | these are the join copies, deleted with `out` |
+
+So: half the operands are the carry, and of the other half, the ones that cross a
+block are almost entirely the join copy that is going away. What remains is small
+and bounded.
+
+### The loop
+
+```rust
+/// The value between instructions. `None` only before the first instruction of a
+/// body; after that every instruction produces one (unary application).
+struct Frame<const N: usize> {
+    /// The carry: the result of the instruction just executed.
+    carry: Option<ArenaRef>,
+    /// Slots for values an instruction does not consume immediately.
+    slots: [Option<ArenaRef>; N],
+}
+
+fn run_body<const N: usize>(
+    ir: &Ir,
+    world: &mut WorldState,
+    frag: &FragmentIr,
+    arg: Option<ArenaRef>,
+    drops: &mut Vec<ArenaRef>,
+) -> Result<ArenaRef, Fault> {
+    let mut frame = Frame::<N> { carry: None, slots: [None; N] };
+    // The incoming argument is slot-or-carry by the same rule as any operand.
+    if let Some(a) = arg {
+        frame.carry = Some(a);
+    }
+    let mut block = frag.entry;
+    loop {
+        for instr in &frag.value_blocks[block].instrs {
+            // A fault stops the body HERE: `?` is the whole error mechanism.
+            let value = exec(ir, world, instr, &mut frame, drops)?;
+            frame.carry = Some(value);
+        }
+        block = match frag.value_blocks[block].term {
+            Fallthrough(n)    => n,
+            BranchCtor{..}    => if tag == ctor { then } else { els },
+            // no successor: the body is done, its value is the carry
+        };
+    }
+}
+```
+
+`exec` reads each operand by the ONLY rule the measurements support:
+
+| operand kind | how it is read |
+|---|---|
+| the immediately preceding instruction's result | `frame.carry` |
+| anything else | `frame.slots[slot_of(reg)]` |
+| the incoming argument | `frame.carry` at entry, then a slot |
+
+### Why `carry` and `slots`, and not "just a stack" or "just registers"
+
+**Not a stack.** A stack is only correct if every use pops what the previous
+instruction pushed — LIFO adjacency. Measured: **50.4%** of operands are that, so a
+pure stack is wrong for the other half; it would need spills, which is exactly the
+`ValueSpill`/`ValueReload` machinery removed in `abbbe2e` and not coming back.
+
+**Not a register file.** Measured peak liveness is **6**, against 32 registers
+allotted by instruction count — the file is 4.76x oversized and exists only
+because a body names a register instead of returning a value.
+
+**`carry` + a few slots** is what both facts allow: the common case costs nothing
+(a `Option<ArenaRef>` already in hand), the uncommon case costs one bounded array.
+And it makes the unary model literal: the carry IS the argument of the next
+application.
+
+### The three channels become one
+
+```text
+exec(...) -> Result<ArenaRef, Fault>      // the ONLY way a body answers
+```
+
+`world.value_error` stops carrying a body's answer. It stays for the sites whose
+signature cannot carry a `Fault` (a `bool` already meaning "did the write
+succeed", a slot behind `&mut RegionState`), and `run_body` converts a latch at
+its next instruction boundary. `retry` becomes `Fault::Retry`, matched by the STM
+driver.
+
+The divergence consequence is free: a body that recurses forever still recurses,
+but a body that RUNS OUT returns `Err(Fault::Exhausted)` through `?` and unwinds
+natively — no flags, no bottoms substituted for values.
+
+### What this deletes, and in what order
+
+| element | why it can go |
+|---|---|
+| `ValueTerm::Halt` | a block with no successor ends the body; absence of an edge is the terminator |
+| `out` | the carry IS the continuation: alternatives converge on it because only one runs |
+| `result_reg` / `result_of_entry` | a body's value is what the walk returns |
+| `value_regs` | replaced by `Frame`; **in the interpreter first**, since it is the same array it already uses |
+| `num_value_regs` / `base` / `max_call_regs` | they size that array |
+
+Steps, each green under the strengthened gate:
+
+1. **`Frame` in the interpreter, `value_regs` reduced to it.** The interpreter
+   keeps its own array internally at first — this step only routes every operand
+   read through `carry`/`slots`, so the measured 50.4% stop touching the array.
+2. **`Fault` everywhere a return can carry it** (the 82 sites).
+3. **`Halt` out, `out` out, `result_reg` out.** The walk reads absence-of-edge.
+4. **Delete `value_regs`, `num_value_regs`, `base`, `max_call_regs`** — nothing
+   reads them.
+5. **`ty` on `dst`** — the codegen prerequisite, and the only step a backend needs.
+
+### The one thing this design does NOT solve
+
+`force` still returns `ArenaRef` and needs `Result`, or the thunk path keeps
+substituting bottoms. That is step 2's `chain` section, not this loop, and they
+must land together: a `Frame` that returns `Result` while `force` answers a bottom
+would still let a divergent thunk look like a value.
