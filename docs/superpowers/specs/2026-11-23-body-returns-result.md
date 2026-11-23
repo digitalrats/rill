@@ -145,24 +145,35 @@ instead of a flag polled after each instruction.
 
 ## Non-goals, and one number that shapes them
 
-- **Removing `world.value_error` entirely.** Measured: `latch_fault` has **124
-  call sites** and `latch_exhaustion` 40 more, and not all are inside a body —
-  `exec_effect` (streams, STM, `runSTArray`), the FFI boundary
-  (`foreign operand is not a sample value`) and the stream table all latch there.
-  Those are called from instructions that have no `Result` to return: an effect
-  op's failure surfaces inside `with_data_mut`, a callback or a page copy.
+- **Removing `world.value_error` entirely.** It stays as the RUN's record of a
+  fault; this spec only changes what a BODY returns. But the latch is not evenly
+  distributed, and the split is by SIGNATURE, not by domain.
 
-  So this spec changes what a BODY returns, not what the RUN records. The two
-  mechanisms coexist, and the boundary is explicit: an instruction that can
-  produce a `Fault` returns it; one that fails deep inside a callback still
-  latches, and `run_body` turns a latched error into `Err(Fault::Exhausted)`
-  at the next instruction boundary it controls. That keeps the divergence fix
-  (the `?` on the walk) without rewriting 164 sites.
+  `latch_fault`'s **124 sites**, measured by the function that holds them:
 
-  The honest limitation: with a latch still present, an instruction that fails
-  inside a callback does not stop the walk at the point of failure — it stops at
-  the next walk-controlled boundary. That is one instruction later, not one
-  recursion frame later, which is what the tree does not overflow.
+  | function | sites | return type today | becomes |
+  |---|---|---|---|
+  | `exec_value_call_builtin` | **42** | `Option<ArenaRef>` | **`Err(Fault)`** |
+  | `exec_effect` | 13 | `Option<ArenaRef>` | **`Err(Fault)`** |
+  | `exec_value_arith` / `_unary` / `_from_integer` | 14 | `()` | **`Result<(), Fault>`** |
+  | `exec_value_instr` | 12 | `()` | **`Result<(), Fault>`** |
+  | `exec_value_foreign` | 1 | `()` | **`Result<(), Fault>`** |
+  | `stream_write` / `stream_read` / `exec_stream_write` | 8 | `bool` / `ReadOutcome` | keep — that value IS the channel |
+  | `st_array_*` (6 functions) | 13 | `&mut RegionState` slots | keep |
+  | `copy_owned`, `take_buffer_page`, `collect_cons_chain` | 6 | `Option<…>` | keep — arena infrastructure; the caller's return is already spent |
+  | `write_console` | 1 | `()` | keep |
+
+  **About 82 of the 124 become a `Result` return** — every site whose failure is
+  a value-level fault and whose function can carry it. That includes all of
+  `map`/`fold`/`head`/`show` and all of arithmetic: wherever a computation
+  fails, the failure now travels with its result.
+
+  The remainder keep latching because their signature cannot carry a `Fault`: a
+  `bool` that already means "did the write succeed", a slot behind
+  `&mut RegionState`, or a helper whose caller's return is committed.
+  `run_body` converts such a latch into `Err(Fault::Exhausted { what: "latched" })`
+  at its next instruction boundary — one instruction later, not one recursion
+  frame later, which is what keeps a tree walk from overflowing.
 - **`ValueEffectOp` currying.** Independent step, unchanged.
 - **`value_regs` becoming computation order.** Ordering: this spec keeps the
   register file and only changes what a body RETURNS. The register file goes
@@ -193,10 +204,10 @@ instead of a flag polled after each instruction.
    register.
 2. **Make the walk-controlled failures `Fault`s.** `run_call`'s scratch check,
    `ValueSetError`, `ValueArrayHoleFault`, `ValueFault`, and the `retry` flag
-   (7 sites, 3 of them writes) become `Fault` variants. The 124 `latch_fault` sites inside `exec_effect`
-   and the FFI/stream boundaries KEEP latching (see Non-goals); `run_body`
-   converts a latched error into `Err(Exhausted { what: "latched" })` at its
-   next instruction boundary, so the divergence fix holds.
+   (7 sites, 3 of them writes) become `Fault` variants. In the SAME pass,
+   every `latch_fault` whose function has a return value switches with it: about
+   82 of the 124 sites (see Non-goals). The rest keep latching and `run_body`
+   converts them at its next boundary, so the divergence fix holds either way.
 3. **`exec_entry` maps a `Fault` to `ProcessError`** at the tick boundary —
    the one place the run-level shape is produced.
 4. **`atomically` matches `Err(Retry)`** instead of reading `retry_pending`.
