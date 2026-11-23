@@ -230,6 +230,7 @@ mod tests {
     fn a_body_of_arithmetic_is_stack_shaped() {
         // `1.0 + 2.0`: push, push, add (pops 2, pushes 1).
         let frag = FragmentIr {
+            ty: FragmentIr::test_ty(),
             value_blocks: vec![block(
                 0,
                 1,
@@ -263,6 +264,7 @@ mod tests {
         // An add with nothing pushed: the register model could express this
         // (registers simply read as unbound); a stack cannot.
         let frag = FragmentIr {
+            ty: FragmentIr::test_ty(),
             value_blocks: vec![block(
                 0,
                 0,
@@ -289,8 +291,10 @@ mod tests {
     #[test]
     fn the_entry_depth_is_the_argument() {
         // A one-argument body starts one deep: the call pushed its argument.
-        // `src: 0` is read and never written (the argument), `dst: 1` is written.
+        // The body's TYPE is the arrow — that is what makes it take one
+        // argument, and `entry_depth` is read off the type, not measured.
         let frag = FragmentIr {
+            ty: FragmentIr::test_arrow_ty(),
             value_blocks: vec![block(
                 1,
                 1,
@@ -311,6 +315,7 @@ mod tests {
     #[test]
     fn totals_multiply_the_deepest_fragment_by_the_call_depth() {
         let a = FragmentIr {
+            ty: FragmentIr::test_ty(),
             value_blocks: vec![block(
                 0,
                 1,

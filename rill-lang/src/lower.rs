@@ -1358,7 +1358,18 @@ impl<'a> Lowerer<'a> {
         call_args.extend(0..remaining_arity);
         self.emit_call(call_dst, callee, call_args);
 
+        // The body is an ARROW NEST: `remaining_arity` arguments, then the
+        // primitive's own result. This function is unreachable today (its only
+        // intended caller never landed — `apply_partial` took its place), so the
+        // result leaf is stated as the primitive's Double rather than guessed
+        // from a signature nobody passed. When a caller appears, it has the
+        // primitive's signature and must pass it here.
+        let mut body_ty = ValueTy::double_ty(&self.env);
+        for _ in 0..remaining_arity {
+            body_ty = ValueTy::thunk(ValueTy::double_ty(&self.env), body_ty);
+        }
         let frag = FragmentIr {
+            ty: body_ty,
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: call_dst + 1,
@@ -5440,8 +5451,10 @@ impl<'a> Lowerer<'a> {
                             // them out and dispatches `ValueCallFunc` with
                             // `(captured..., remaining...)`.
                             let remaining = arg_tys.len() - call_args.len();
+                            let body_ty =
+                                nest_value_thunk(&arg_tys[call_args.len()..], ret_ty.clone());
                             let fragment_id =
-                                self.apply_partial(arg_regs.len(), remaining, *span)?;
+                                self.apply_partial(arg_regs.len(), remaining, body_ty, *span)?;
                             // The env is the callable's PAYLOAD: the callee's
                             // cell first, then the already-applied argument
                             // registers, so the closure instruction allocates
@@ -11067,7 +11080,23 @@ impl<'a> Lowerer<'a> {
             }
         };
         let (result_reg, result_ty) = body_result;
+        // The body's TYPE: one arrow over its result when this frame binds a
+        // parameter, and the result alone for a CAF. `lower_fragment` binds at
+        // most one parameter (application is unary), so the shape is exact
+        // rather than an estimate.
+        let body_ty = match params.first() {
+            Some(p) => {
+                let arg_ty = param_tys
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+                let _ = p;
+                ValueTy::thunk(arg_ty, result_ty.clone())
+            }
+            None => result_ty.clone(),
+        };
         let frag = FragmentIr {
+            ty: body_ty,
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: self.next_value_reg,
@@ -11483,6 +11512,16 @@ impl<'a> Lowerer<'a> {
             callee,
         });
         let frag = FragmentIr {
+            // An FFI ARROW: `operands` leading arrows over its result. The
+            // result is a Buffer value, which the boundary spells as the
+            // `Buffer` alias the registry knows.
+            ty: {
+                let mut t = ValueTy::Con(self.env.intern("Buffer"), Vec::new());
+                for _ in 0..operands {
+                    t = ValueTy::thunk(ValueTy::Con(self.env.intern("Buffer"), Vec::new()), t);
+                }
+                t
+            },
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs: fst + 1,
@@ -11522,6 +11561,10 @@ impl<'a> Lowerer<'a> {
         &mut self,
         applied: usize,
         remaining_arity: usize,
+        // `ty` is the type the resulting body HAS: `remaining_arity` leading
+        // arrows over the call's result, which is exactly the leftover the
+        // caller computed (`nest_value_thunk`).
+        ty: ValueTy,
         _span: Span,
     ) -> Result<usize, CompileError> {
         let saved_blocks = std::mem::take(&mut self.value_blocks);
@@ -11552,6 +11595,7 @@ impl<'a> Lowerer<'a> {
         self.emit_call(call_dst, func_reg, call_args);
 
         let frag = FragmentIr {
+            ty,
             value_blocks: std::mem::take(&mut self.value_blocks),
             entry: 0,
             num_value_regs,
@@ -13914,6 +13958,9 @@ fn lower_module(
                     // travels beside the fragment, in `finished_in_by_name`.
                     finished_in_by_name.insert(name.clone(), lw.cur_value_block);
                     let mut fragment = crate::ir::FragmentIr {
+                        // The declaration's OWN type, straight from its scheme:
+                        // the body was lowered against exactly this expectation.
+                        ty: scheme.ty.vty.clone(),
                         value_blocks: lw.value_blocks.clone(),
                         entry: lw.value_entry,
                         num_value_regs: lw.next_value_reg,
@@ -14179,6 +14226,11 @@ fn lower_module(
     if lw.uses_array_hole {
         let hole_id = lw.fragments.len() as u32;
         lw.fragments.push(std::sync::Arc::new(FragmentIr {
+            // A body that NEVER RETURNS has the bottom type — this is the case
+            // `ValueTy::Bottom` exists for. It used to say the same thing by
+            // leaving `result_reg` empty, which made "no value" and "not
+            // computed yet" the same absent field.
+            ty: crate::types::ty::ValueTy::Bottom,
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueArrayHoleFault],
                 term: ValueTerm::Halt,

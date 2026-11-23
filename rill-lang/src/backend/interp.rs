@@ -126,6 +126,7 @@ fn entry_decl(
             name: name.to_string(),
             ty: unnamed_ty(),
             fragment: Some(crate::ir::FragmentIr {
+                ty: unnamed_ty(),
                 value_blocks,
                 entry: 0,
                 num_value_regs,
@@ -8448,6 +8449,7 @@ mod closure_dispatch_tests {
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
             fragments: vec![std::sync::Arc::new(FragmentIr {
+                ty: FragmentIr::test_ty(),
                 value_blocks: vec![ValueBlock {
                     instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
                     term: ValueTerm::Halt,
@@ -8523,6 +8525,7 @@ mod closure_dispatch_tests {
             fragments: vec![
                 // Thunk body: return an eager closure over fragment 1.
                 std::sync::Arc::new(FragmentIr {
+                    ty: FragmentIr::test_ty(),
                     value_blocks: vec![ValueBlock {
                         instrs: vec![
                             ValueInstr::ValueBindCell { dst: 0 },
@@ -8544,6 +8547,7 @@ mod closure_dispatch_tests {
                 }),
                 // Applied body: echo the single argument.
                 std::sync::Arc::new(FragmentIr {
+                    ty: FragmentIr::test_ty(),
                     value_blocks: vec![ValueBlock {
                         instrs: vec![],
                         term: ValueTerm::Halt,
@@ -8720,6 +8724,7 @@ mod value_track_tests {
             name: "main".to_string(),
             ty: unnamed_ty(),
             fragment: Some(crate::ir::FragmentIr {
+                ty: FragmentIr::test_ty(),
                 value_blocks,
                 entry,
                 num_value_regs,
@@ -9525,6 +9530,7 @@ mod lazy_track_tests {
     /// captured frame (no captures, one value out).
     fn const7_fragment() -> Arc<FragmentIr> {
         Arc::new(FragmentIr {
+            ty: FragmentIr::test_ty(),
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
                 term: ValueTerm::Halt,
@@ -9766,6 +9772,7 @@ mod lazy_track_tests {
         // unbound env → fresh Void fallback), which lazily builds the inner
         // thunk over fragment 1 and forces it to Int(7).
         let frag0 = Arc::new(FragmentIr {
+            ty: FragmentIr::test_ty(),
             value_blocks: vec![ValueBlock {
                 instrs: vec![
                     ValueInstr::ValueMakeClosure {
@@ -9837,6 +9844,7 @@ mod lazy_track_tests {
     /// same memo cell.
     fn self_ref_fragment() -> Arc<FragmentIr> {
         Arc::new(FragmentIr {
+            ty: FragmentIr::test_ty(),
             value_blocks: vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueReadCell { dst: 0, cell: 0 }],
                 term: ValueTerm::Halt,

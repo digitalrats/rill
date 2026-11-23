@@ -1810,12 +1810,34 @@ pub struct ValueLayout {
 /// register slice appended to the program's value register store, offsetting
 /// each register field by a per-call base (the instructions are reused across
 /// calls, so they are never rewritten).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FragmentIr {
+    /// The type this body HAS — see below; the field order is the struct's, and
+    /// it is declared with the other shape information rather than first.
+    ///
+    /// A body cannot be DEFAULTED, because its type is a fact about the body:
+    /// `impl Default` used to exist and no caller used it, so it is gone rather
+    /// than given a guessed `Double` that would make "no type stated" look
+    /// legal.
     /// Value-track blocks for the body.
     pub value_blocks: Vec<ValueBlock>,
     /// Entry block of the fragment's value track.
     pub entry: usize,
+    /// The TYPE this body has.
+    ///
+    /// It is the source of truth for the body's SHAPE, which is why there is no
+    /// `takes_arg` flag beside it: unary application (Haskell 2010 §4.3.3 makes
+    /// `f a b` mean `(f a) b`) means a body either HAS an arrow at its head —
+    /// and then exactly ONE argument — or has none. `Thunk(a, r)` is that
+    /// arrow, and there is deliberately no n-ary form, so "how many arguments"
+    /// is unrepresentable and "is there an argument" is a question about the
+    /// type.
+    ///
+    /// A body that never returns has [`ValueTy::Bottom`]: the synthetic
+    /// array-hole fragment is the one such body today. Encoding it as
+    /// `result_reg: None` made "no value" and "not computed" the same absent
+    /// field; the type says which is meant.
+    pub ty: crate::types::ty::ValueTy,
     /// Number of value registers (args + temps).
     pub num_value_regs: usize,
     /// The register holding the result, or `None` for a body that yields no
@@ -2134,6 +2156,35 @@ pub struct Ir {
 }
 
 impl FragmentIr {
+    /// The type a HAND-BUILT TEST fragment states.
+    ///
+    /// A test fragment exists to drive one instruction, so its static type is
+    /// not what the test asserts — but `FragmentIr::ty` is not defaultable (a
+    /// body's type is a fact about the body), so each site states one. `Double`
+    /// is the honest choice: "a value, no arrow", which is what these bodies
+    /// produce. Type-constructor id 5 is `Double` in the compiler's registry.
+    #[cfg(test)]
+    pub fn test_ty() -> crate::types::ty::ValueTy {
+        crate::types::ty::ValueTy::Con(crate::types::symbol::Symbol::from_id(5), Vec::new())
+    }
+
+    /// The type of a ONE-ARGUMENT test body: `Double -> Double`.
+    #[cfg(test)]
+    pub fn test_arrow_ty() -> crate::types::ty::ValueTy {
+        Self::test_ty_with_arrow(1)
+    }
+
+    /// The type of a test body taking `n` arguments: an `n`-deep arrow nest
+    /// over `Double`. Application is unary, so "n arguments" is "n arrows".
+    #[cfg(test)]
+    pub fn test_ty_with_arrow(n: usize) -> crate::types::ty::ValueTy {
+        let mut t = Self::test_ty();
+        for _ in 0..n {
+            t = crate::types::ty::ValueTy::thunk(Self::test_ty(), t);
+        }
+        t
+    }
+
     /// Compute `depth_in`/`depth_out` for every block reachable from `entry`.
     ///
     /// Depth is the STACK, read off the instruction sequences the register
@@ -2151,28 +2202,27 @@ impl FragmentIr {
     /// A block that pops more than its entry depth allows would make depth
     /// meaningless (negative), so it is recorded as a violation rather than
     /// silently clamped.
-    /// How many values this body is HANDED rather than producing: registers it
-    /// reads but never writes.
+    /// How many values this body is HANDED rather than producing.
     ///
-    /// MEASURED over the suite: never more than one, and one exactly when the
-    /// body takes an argument — the language applies exactly one argument at a
-    /// time, so this is 0 or 1 by construction. It is computed rather than
-    /// assumed so that a body with no argument and a body with one cannot be
-    /// confused.
+    /// It is read off the TYPE, not measured by walking the instructions. The
+    /// type is the source of truth for the body's shape: `Thunk(a, r)` is an
+    /// arrow, so the body takes exactly one argument, and a body takes at most
+    /// one because application is unary (Haskell 2010 §4.3.3 — there is no
+    /// n-ary `Thunk`). A body that never returns is [`ValueTy::Bottom`] and
+    /// takes none.
+    ///
+    /// It USED to compute "registers read but never written" over the whole
+    /// body. That answered the same number on every fragment the compiler
+    /// builds, but only by accident: a body whose parameter is consumed before
+    /// a later read, or one that reads an uninitialised register, would have
+    /// answered differently from what the type says — and the type is the fact.
     pub fn incoming_operand_count(&self) -> usize {
-        let mut written = std::collections::HashSet::new();
-        let mut read = std::collections::HashSet::new();
-        for block in &self.value_blocks {
-            for ins in &block.instrs {
-                ins.for_each_result(|r| {
-                    written.insert(r);
-                });
-                ins.for_each_operand(|r| {
-                    read.insert(r);
-                });
-            }
+        match &self.ty {
+            // Each leading arrow is one argument; the nest is unary per level,
+            // so counting the arrows IS counting the arguments.
+            crate::types::ty::ValueTy::Thunk(..) => 1,
+            _ => 0,
         }
-        read.difference(&written).count()
     }
 
     pub fn compute_stack_depths(&mut self) -> Vec<String> {
