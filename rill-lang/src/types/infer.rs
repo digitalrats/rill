@@ -7873,10 +7873,7 @@ fn infer_expr_expected(
                 // constructor, so nothing in source can build one. That is a
                 // different complaint from "this name has no fields", and the
                 // test pins the wording.
-                if matches!(
-                    ctx.data_of(&ty_name),
-                    Some(crate::types::ty::DataInfo::Opaque)
-                ) {
+                if ctx.env.is_handle(&ty_name, ctx.module) {
                     return Err(CompileError::Type {
                         msg: format!("opaque type `{ty_name}` has no constructors"),
                         span: *span,
@@ -8024,12 +8021,17 @@ fn infer_expr_expected(
             match &t.vty {
                 ValueTy::Con(name, args) if !ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
                     match ctx.data_of(&name.as_str(&ctx.env)) {
-                        // An OPAQUE type is a handle: it has no fields, and saying so
-                        // is a different answer from "no field `x` here".
-                        Some(DataInfo::Opaque) => Err(CompileError::Type {
-                            msg: format!("opaque type `{}` has no fields", ctx.env.name_of(*name)),
-                            span: *span,
-                        }),
+                        // A HANDLE has no fields, and saying so is a different
+                        // answer from "no field `x` here".
+                        None if ctx.env.is_handle(&name.as_str(&ctx.env), ctx.module) => {
+                            Err(CompileError::Type {
+                                msg: format!(
+                                    "opaque type `{}` has no fields",
+                                    ctx.env.name_of(*name)
+                                ),
+                                span: *span,
+                            })
+                        }
                         Some(info) => {
                             let fty = info.field_named(field).map(|(_, f)| f.ty.clone());
                             match fty {
@@ -8142,7 +8144,7 @@ fn infer_expr_expected(
             }
             match &rt.vty {
                 ValueTy::Con(name, args) => {
-                    if matches!(ctx.data_of(&name.as_str(&ctx.env)), Some(DataInfo::Opaque)) {
+                    if ctx.env.is_handle(&name.as_str(&ctx.env), ctx.module) {
                         return Err(CompileError::Type {
                             msg: format!("opaque type `{}` has no fields", ctx.env.name_of(*name)),
                             span: *span,
@@ -8301,7 +8303,10 @@ fn infer_expr_expected(
             // An opaque value has no constructors or fields to inspect: it
             // cannot be pattern-matched (`data W; f w = case w of { … }`).
             if let ValueTy::Con(name, _) = &resolved {
-                if matches!(ctx.data_of(&name.as_str(&ctx.env)), Some(DataInfo::Opaque)) {
+                // A HANDLE is the case with nothing to match against. Asked of
+                // the DECLARATION, because a CONTAINER also has no `DataInfo`
+                // and matching it is an ordinary "not a sum" error.
+                if ctx.env.is_handle(&name.as_str(&ctx.env), ctx.module) {
                     return Err(CompileError::Type {
                         msg: format!("opaque type `{}` cannot be matched", ctx.env.name_of(*name)),
                         span: *span,
@@ -8411,6 +8416,21 @@ fn infer_expr_expected(
                                     .map(|(n, _)| n)
                                     .collect();
                                 if per_ctor.is_empty() {
+                                    // A HANDLE declares no constructor at all, so
+                                    // an arm naming one is a claim about a type
+                                    // that cannot be built — measured as
+                                    // `data H; case v of { H -> … }`, which GHC
+                                    // rejects at the declaration rather than the
+                                    // pattern. Name the handle: "unknown
+                                    // constructor" would suggest a typo.
+                                    if ctx.env.is_handle(&name, ctx.module) {
+                                        return Err(CompileError::Type {
+                                            msg: format!(
+                                                "opaque type `{name}` has no constructors, so no arm can match it"
+                                            ),
+                                            span: a.span,
+                                        });
+                                    }
                                     return Err(CompileError::Type {
                                         msg: format!("unknown constructor `{name}`"),
                                         span: a.span,

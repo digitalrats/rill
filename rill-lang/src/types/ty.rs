@@ -587,30 +587,33 @@ pub enum NameKind {
         /// Type-constructor arity.
         arity: usize,
     },
-    /// `data N;` — an opaque handle, nameable but not constructible.
+    /// `data N;` — an opaque HANDLE: nameable, with no constructor, so no
+    /// source value can build one. Values exist only through compiler-supplied
+    /// primitives (`World`, `STState`, `STRef s a`, the io-stream handles).
     ///
-    /// Carries its ARITY and LEVITY, so the declaration answers the kind
-    /// question itself. `levity` used to live in three places (`Kind`,
-    /// `TypeEntry`) describing one type from two directions.
-    Abstract {
+    /// A handle derives no `Eq`/`Ord`: there is nothing to inspect, and GHC
+    /// likewise has no such instances for these types.
+    ///
+    /// This is a variant of its own, not a flag beside a shape. It used to be
+    /// `Abstract { data: DataInfo::Opaque, handle: true }` — two declarations
+    /// with opposite meaning sharing one variant, distinguishable only by a
+    /// `bool` that every consumer had to remember to read. That is the shape
+    /// that also let `data [] a = [] | a : [a]` be unexpressible: a flag can be
+    /// forgotten, a variant cannot.
+    Handle {
         /// Type-constructor arity.
         arity: usize,
-        /// The SHAPE the name carries.
-        ///
-        /// Two quite different declarations arrive here. A HANDLE
-        /// (`data World;`, `data STRef s a;`) has `DataInfo::Opaque`: values
-        /// exist only through compiler-supplied primitives, and it derives no
-        /// `Eq`/`Ord`. An arity-only CONTAINER the compiler supplies (`Set`,
-        /// `Array`, `FixedBuffer`) also has no constructors to write down, yet
-        /// its values are ordinary comparable data.
-        ///
-        /// The shape alone cannot tell them apart — both are `Opaque` — so the
-        /// difference is recorded beside it. It used to be read off "was this
-        /// name written into the flat `data_types` table", which conflated the
-        /// two and cost `Array`/`FixedBuffer` their derived instances.
-        data: DataInfo,
-        /// Whether the shape is a HANDLE (`true`) or a value CARRIER (`false`).
-        handle: bool,
+    },
+    /// A CONTAINER the compiler supplies (`Array i e`, `FixedBuffer a`, `Tape`):
+    /// arity only, no constructors to write down, but its values ARE ordinary
+    /// data and they derive `Eq`/`Ord`.
+    ///
+    /// The difference from [`Self::Handle`] is not cosmetic: `Array i e` values
+    /// compare structurally (the interpreter's `value_cmp` implements the
+    /// order), while a `World` cannot be compared at all.
+    Container {
+        /// Type-constructor arity.
+        arity: usize,
     },
     /// `newtype N = C T` — one constructor wrapping one field.
     Newtype(NewtypeInfo),
@@ -738,7 +741,9 @@ impl NameKind {
     /// their arity is not a kind.
     pub fn arity(&self) -> Option<usize> {
         match self {
-            NameKind::Sum { arity, .. } | NameKind::Abstract { arity, .. } => Some(*arity),
+            NameKind::Sum { arity, .. }
+            | NameKind::Handle { arity }
+            | NameKind::Container { arity } => Some(*arity),
             NameKind::Newtype(n) => Some(n.arity()),
             _ => None,
         }
@@ -4668,10 +4673,10 @@ impl TypeEnv {
                     self.bind(
                         name,
                         module,
-                        NameKind::Abstract {
+                        // A source `data X;` is a HANDLE: nameable, with no
+                        // constructor, so no source value can build one.
+                        NameKind::Handle {
                             arity: tyvars.len(),
-                            data: DataInfo::Opaque,
-                            handle: true,
                         },
                     )?;
                 }
@@ -5279,7 +5284,11 @@ impl TypeEnv {
                 let n = &key.0;
                 let comparable = match &syms.declared[key].kind {
                     NameKind::Sum { data, .. } => self.is_comparable_declaration(data),
-                    NameKind::Abstract { handle, .. } => !*handle,
+                    // A CONTAINER's values compare structurally; a HANDLE has
+                    // nothing to inspect, so no instance is derived (GHC has
+                    // none for `World`/`STRef` either).
+                    NameKind::Container { .. } => true,
+                    NameKind::Handle { .. } => false,
                     _ => false,
                 };
                 if comparable {
@@ -6011,7 +6020,14 @@ impl TypeEnv {
         };
         match &binding.kind {
             NameKind::Sum { data: d, .. } => Some(d),
-            NameKind::Abstract { data: d, .. } => Some(d),
+            // A HANDLE has no shape to hand out: it is nameable only.
+            NameKind::Handle { .. } => None,
+            // A CONTAINER is arity-only: no constructors, nothing for
+            // `DataInfo` to hold, but its values are ordinary data. Answering
+            // `None` is what makes `is_comparable_declaration` derive no
+            // instance — which is why the CONTAINER arm must be tried
+            // separately by the callers that ask "can this be compared".
+            NameKind::Container { .. } => None,
             // A CONSTRUCTOR answers with the shape of the type it BUILDS,
             // resolved in the module that declared it. It is a value-space name,
             // so it carries no shape of its own.
@@ -6020,7 +6036,7 @@ impl TypeEnv {
                 .get(&binding.module)
                 .and_then(|syms| syms.declared.get(&(of.clone(), NameSpace::Type)))
                 .and_then(|b| match &b.kind {
-                    NameKind::Sum { data: d, .. } | NameKind::Abstract { data: d, .. } => Some(d),
+                    NameKind::Sum { data: d, .. } => Some(d),
                     _ => None,
                 }),
             _ => None,
@@ -6040,7 +6056,7 @@ impl TypeEnv {
             .get(&(name.to_string(), NameSpace::Type))?
             .kind
         {
-            NameKind::Sum { data: d, .. } | NameKind::Abstract { data: d, .. } => Some(d),
+            NameKind::Sum { data: d, .. } => Some(d),
             _ => None,
         }
     }
@@ -6140,7 +6156,7 @@ impl TypeEnv {
     pub fn arity_of(&self, name: &str, from: ModuleId) -> Option<usize> {
         match self.resolve(name, NameSpace::Type, from) {
             Resolution::Declared(b) => match &b.kind {
-                NameKind::Abstract { arity, .. } => Some(*arity),
+                NameKind::Handle { arity } | NameKind::Container { arity } => Some(*arity),
                 NameKind::Newtype(n) => Some(n.arity()),
                 NameKind::Sum { arity, .. } => Some(*arity),
                 _ => None,
@@ -6718,6 +6734,21 @@ impl TypeEnv {
         }
     }
 
+    /// Whether `name` is a HANDLE — a declaration with no constructor, whose
+    /// values exist only through compiler-supplied primitives (`World`,
+    /// `STRef s a`, the io-stream handles).
+    ///
+    /// The question is asked directly of the declaration, not inferred from
+    /// `data_of` answering `None`: a CONTAINER also has no `DataInfo`, and
+    /// treating "no shape" as "a handle" was exactly the conflation that gave
+    /// `Array`/`FixedBuffer` no derived instances.
+    pub fn is_handle(&self, name: &str, from: ModuleId) -> bool {
+        matches!(
+            self.resolve(name, NameSpace::Type, from),
+            Resolution::Declared(b) if matches!(b.kind, NameKind::Handle { .. })
+        )
+    }
+
     /// Whether `name` is a declared CONSTRUCTOR, as visible from `from`.
     pub fn is_constructor(&self, name: &str, from: ModuleId) -> bool {
         matches!(
@@ -6736,7 +6767,8 @@ impl TypeEnv {
             Resolution::Declared(b) => matches!(
                 b.kind,
                 NameKind::Sum { .. }
-                    | NameKind::Abstract { .. }
+                    | NameKind::Handle { .. }
+                    | NameKind::Container { .. }
                     | NameKind::Newtype(_)
                     | NameKind::Alias(_)
                     | NameKind::Class(_)
@@ -6766,7 +6798,7 @@ impl TypeEnv {
             };
             for ((n, _space), b) in &syms.declared {
                 let data = match &b.kind {
-                    NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
+                    NameKind::Sum { data, .. } => data,
                     _ => continue,
                 };
                 out.push((n.clone(), data.clone()));
@@ -6847,7 +6879,7 @@ impl TypeEnv {
             for key in names {
                 let n = &key.0;
                 let data = match &syms.declared[key].kind {
-                    NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
+                    NameKind::Sum { data, .. } => data,
                     _ => continue,
                 };
                 out.push((n.clone(), data.clone(), id));
@@ -6867,7 +6899,7 @@ impl TypeEnv {
             for key in names {
                 let n = &key.0;
                 let data = match &syms.declared[key].kind {
-                    NameKind::Sum { data, .. } | NameKind::Abstract { data, .. } => data,
+                    NameKind::Sum { data, .. } => data,
                     _ => continue,
                 };
                 out.push((n.clone(), data.clone()));
@@ -7250,7 +7282,12 @@ impl TypeEnv {
         // A monomorphic declaration (`data Point`, `data World`) has arity 0.
         self.declarations_of_graph(name, from)
             .into_iter()
-            .any(|b| matches!(b.kind, NameKind::Sum { .. } | NameKind::Abstract { .. }))
+            .any(|b| {
+                matches!(
+                    b.kind,
+                    NameKind::Sum { .. } | NameKind::Handle { .. } | NameKind::Container { .. }
+                )
+            })
             .then_some(0)
     }
 
@@ -7262,7 +7299,12 @@ impl TypeEnv {
             return Some(info.arity());
         }
         self.declarations_of(name)
-            .any(|b| matches!(b.kind, NameKind::Sum { .. } | NameKind::Abstract { .. }))
+            .any(|b| {
+                matches!(
+                    b.kind,
+                    NameKind::Sum { .. } | NameKind::Handle { .. } | NameKind::Container { .. }
+                )
+            })
             .then_some(0)
     }
 
@@ -7840,8 +7882,7 @@ impl TypeEnv {
             Resolution::Declared(b)
                 if matches!(
                     b.kind,
-                    NameKind::Sum { .. }
-                        | NameKind::Abstract { .. }
+                    NameKind::Sum { .. } | NameKind::Container { .. }
                 )
         )
     }
@@ -9961,8 +10002,8 @@ mod eq_ord_tests {
             "OutputStream",
         ] {
             assert!(
-                matches!(env.data_of(handle, main), Some(DataInfo::Opaque)),
-                "`{handle}` must be an opaque declaration for this test to mean anything"
+                env.is_handle(handle, main),
+                "`{handle}` must be a HANDLE declaration for this test to mean anything"
             );
             assert!(
                 env.instance_of("Eq", handle, main).is_none(),
@@ -10217,25 +10258,9 @@ mod resolution_tests {
     fn two_declarations_of_one_name_in_one_module_is_still_an_error() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         env.begin_named_module("Test");
-        env.bind(
-            "X",
-            1,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("the first declaration is fine");
-        let err = env.bind(
-            "X",
-            1,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        );
+        env.bind("X", 1, NameKind::Handle { arity: 0 })
+            .expect("the first declaration is fine");
+        let err = env.bind("X", 1, NameKind::Handle { arity: 0 });
         assert!(
             err.is_err(),
             "Haskell 2010 §4.4.1: one declaration list declares a name once"
@@ -10288,16 +10313,8 @@ mod resolution_tests {
         // `Ratio` would be a DISTINCT second entity (the real prelude declares
         // it) and the use would legitimately be ambiguous.
         let lib = env.begin_named_module("Lib");
-        env.bind(
-            "OnlyHere",
-            lib,
-            NameKind::Abstract {
-                arity: 1,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("bind Lib's OnlyHere");
+        env.bind("OnlyHere", lib, NameKind::Handle { arity: 1 })
+            .expect("bind Lib's OnlyHere");
         let main = env.begin_named_module("Main");
         env.add_import(main, lib);
         assert!(
@@ -10313,27 +10330,11 @@ mod resolution_tests {
     fn two_distinct_declarations_are_ambiguous() {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let a = env.begin_named_module("A");
-        env.bind(
-            "X",
-            a,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("bind A.X");
+        env.bind("X", a, NameKind::Handle { arity: 0 })
+            .expect("bind A.X");
         let b = env.begin_named_module("B");
-        env.bind(
-            "X",
-            b,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("bind B.X");
+        env.bind("X", b, NameKind::Handle { arity: 0 })
+            .expect("bind B.X");
         let m = env.begin_named_module("Main");
         env.add_import(m, a);
         env.add_import(m, b);
@@ -10367,16 +10368,8 @@ mod resolution_tests {
             .map(|(id, _)| *id)
             .expect("the Compiler module exists");
         let m = env.begin_module_with_imports("Main", &[c]);
-        env.bind(
-            "Maybe",
-            m,
-            NameKind::Abstract {
-                arity: 1,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("a colliding declaration is LEGAL");
+        env.bind("Maybe", m, NameKind::Handle { arity: 1 })
+            .expect("a colliding declaration is LEGAL");
         // The OWN declaration wins outright: one route, not two. Reporting
         // `Ambiguous` here made every user type sharing a name with a
         // compiler-supplied one (`Maybe`, `List`, `Either`, `Array`, `Tuple2`)
@@ -10415,16 +10408,8 @@ mod arity_tests {
     fn an_opaque_declaration_carries_its_arity() {
         let mut env = TypeEnv::with_builtins();
         env.begin_named_module("Test");
-        env.bind(
-            "Cell",
-            1,
-            NameKind::Abstract {
-                arity: 2,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("bind");
+        env.bind("Cell", 1, NameKind::Handle { arity: 2 })
+            .expect("bind");
         assert_eq!(env.arity_of("Cell", 1), Some(2));
     }
 }
@@ -10479,27 +10464,11 @@ mod module_symbols_tests {
     fn each_module_keeps_its_own_declarations() {
         let mut env = TypeEnv::with_builtins();
         let a = env.begin_named_module("A");
-        env.bind(
-            "X",
-            a,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("A.X");
+        env.bind("X", a, NameKind::Handle { arity: 0 })
+            .expect("A.X");
         let b = env.begin_named_module("B");
-        env.bind(
-            "X",
-            b,
-            NameKind::Abstract {
-                arity: 1,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("B.X");
+        env.bind("X", b, NameKind::Handle { arity: 1 })
+            .expect("B.X");
         assert!(
             env.declared_in(a, "X", NameSpace::Type).is_some(),
             "module A declares X and must keep its own entry"
@@ -10521,16 +10490,8 @@ mod ownership_resolution_tests {
     fn one_entity_behind_two_routes_is_one_answer() {
         let mut env = TypeEnv::with_builtins();
         let d = env.begin_named_module("D");
-        env.bind(
-            "d",
-            d,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("D.d");
+        env.bind("d", d, NameKind::Handle { arity: 0 })
+            .expect("D.d");
         let m = env.begin_named_module("M");
         env.add_import(m, d);
         assert!(
@@ -10546,27 +10507,11 @@ mod ownership_resolution_tests {
     fn two_distinct_entities_are_ambiguous() {
         let mut env = TypeEnv::with_builtins();
         let b = env.begin_named_module("B");
-        env.bind(
-            "x",
-            b,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("B.x");
+        env.bind("x", b, NameKind::Handle { arity: 0 })
+            .expect("B.x");
         let c = env.begin_named_module("C");
-        env.bind(
-            "x",
-            c,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("C.x");
+        env.bind("x", c, NameKind::Handle { arity: 0 })
+            .expect("C.x");
         let a = env.begin_named_module("A");
         env.add_import(a, b);
         env.add_import(a, c);
@@ -10615,27 +10560,10 @@ mod ownership_resolution_tests {
     fn two_declarations_of_one_name_in_one_module_is_an_error() {
         let mut env = TypeEnv::with_builtins();
         env.begin_named_module("T");
-        env.bind(
-            "Y",
-            1,
-            NameKind::Abstract {
-                arity: 0,
-                data: DataInfo::Opaque,
-                handle: true,
-            },
-        )
-        .expect("the first declaration is fine");
+        env.bind("Y", 1, NameKind::Handle { arity: 0 })
+            .expect("the first declaration is fine");
         assert!(
-            env.bind(
-                "Y",
-                1,
-                NameKind::Abstract {
-                    arity: 0,
-                    data: DataInfo::Opaque,
-                    handle: true,
-                }
-            )
-            .is_err(),
+            env.bind("Y", 1, NameKind::Handle { arity: 0 }).is_err(),
             "§4.4.1: one declaration list declares a name once"
         );
     }

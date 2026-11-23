@@ -1097,20 +1097,12 @@ impl Compiler {
                     data: data.clone(),
                     arity: *arity,
                 },
-                Some(data) => NameKind::Abstract {
-                    arity: *arity,
-                    data: data.clone(),
-                    // The compiler's own vocabulary names CONTAINERS: `Set`,
-                    // `Array`, `FixedBuffer` have no constructors to write down
-                    // but their values are ordinary data, so they derive
-                    // `Eq`/`Ord`. A source `data World;` is the handle case.
-                    handle: false,
-                },
-                None => NameKind::Abstract {
-                    arity: *arity,
-                    data: DataInfo::Opaque,
-                    handle: false,
-                },
+                // The compiler's own vocabulary names CONTAINERS: `Array`,
+                // `FixedBuffer`, `Tape` have no constructors to write down but
+                // their values are ordinary comparable data, so they derive
+                // `Eq`/`Ord`. A source `data World;` is the HANDLE case, and it
+                // is a different variant because it is a different thing.
+                Some(_) | None => NameKind::Container { arity: *arity },
             };
             kinds.push(((*name).to_string(), kind.clone()));
             // Every CONSTRUCTOR is a name of its own, and it NAMES ITS OWNER.
