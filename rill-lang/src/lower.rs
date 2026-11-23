@@ -269,6 +269,23 @@ fn record_args_from_fields(
     }
 }
 
+/// WHERE a bound name lives.
+///
+/// A name is not a slot it owns: it is a description of a value that already
+/// exists somewhere. Reading the name produces a register holding it (see
+/// [`Lowerer::read_local`]), and that is the ONLY place a name becomes a
+/// register — so a name read twice reads the value twice without copying it
+/// into a slot merely because it was bound.
+///
+/// The kinds are added one at a time, each a variant rather than a change to
+/// every call site: `Reg` (the value is in a register), `Proj` (a field of a
+/// value), `Thunk` (a computation deferred until read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Local {
+    /// The value is in this value register.
+    Reg(usize),
+}
+
 /// Whether a value instruction allocates a fresh arena slot when executed.
 ///
 /// Drives the v1 `ValueLayout::capacity` heuristic: value registers are per-tick
@@ -761,10 +778,15 @@ struct Lowerer<'a> {
     /// A bare reference to a user definition in value position allocates an
     /// eager [`Value::Callable`] referencing the entry's index.
     value_funcs: Vec<crate::ir::ValueFunc>,
-    /// Scope stack of value locals: name → (value reg, value type). Match-arm
-    /// bindings (and, in a later task, `main` λ-params) are aliased by name to
-    /// per-run value registers — a `Ref` to one returns the register directly.
-    value_locals: Vec<HashMap<String, (usize, ValueTy)>>,
+    /// Scope stack of value locals: name → (where it lives, value type).
+    ///
+    /// A NAME does not own its value. `Local` says where the value IS, and
+    /// reading the name MATERIALISES a register from that description when the
+    /// description is not already a register. Today the only kind is `Reg`;
+    /// `Proj` (a field of a value) and `Thunk` (a deferred computation) arrive
+    /// in later tasks, and each one is a new variant rather than a change to
+    /// every call site.
+    value_locals: Vec<HashMap<String, (Local, ValueTy)>>,
     /// Statically-known constructor of each value local, parallel to the scope
     /// stack [`Self::value_locals`]: a method param bound to `Just 1.0` records
     /// `Some("Just")`, so a `match` over the param's `Ref` selects its arm at
@@ -2837,7 +2859,7 @@ impl<'a> Lowerer<'a> {
                         self.value_locals
                             .last_mut()
                             .unwrap()
-                            .insert(name.clone(), (inner_reg, inner_ty));
+                            .insert(name.clone(), (Local::Reg(inner_reg), inner_ty));
                     }
                     let body = &arms[0].guards[0].1;
                     let lowered = match expected {
@@ -4474,7 +4496,7 @@ impl<'a> Lowerer<'a> {
                                 });
                             }
                             self.method_lifting.insert(key.clone());
-                            let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+                            let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
                             let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
                             // Bind every param to its lowered argument register
                             // (`pure x`/`return x` have one element arg). Lower
@@ -4514,7 +4536,7 @@ impl<'a> Lowerer<'a> {
                                 if let Some(pat) = arg_param_tys.get(i) {
                                     bind_pattern_vars(pat, &t, &mut arg_var_bindings);
                                 }
-                                scope.insert(p.clone(), (r, t));
+                                scope.insert(p.clone(), (Local::Reg(r), t));
                                 ctor_scope.insert(p.clone(), self.static_scrutinee_ctor(a));
                             }
                             self.value_locals.push(scope);
@@ -4829,7 +4851,7 @@ impl<'a> Lowerer<'a> {
                                         ValueTy::Var(v)
                                     },
                                 );
-                            let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+                            let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
                             let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
                             for (i, p) in params.iter().enumerate() {
                                 let (r, t) = if i == selector_idx {
@@ -4859,7 +4881,7 @@ impl<'a> Lowerer<'a> {
                                         .unwrap_or(ValueTy::double_ty(&self.env));
                                     self.lower_value_expected(&nbody, Some(&exp))?
                                 };
-                                scope.insert(p.clone(), (r, t));
+                                scope.insert(p.clone(), (Local::Reg(r), t));
                                 ctor_scope
                                     .insert(p.clone(), self.static_scrutinee_ctor(&call_args[i]));
                             }
@@ -5103,10 +5125,10 @@ impl<'a> Lowerer<'a> {
                                 return Ok(hit);
                             }
                         }
-                        let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+                        let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
                         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
                         for (p, (r, t)) in params.iter().zip(arg_regs.into_iter().zip(arg_vtys)) {
-                            scope.insert(p.clone(), (r, t));
+                            scope.insert(p.clone(), (Local::Reg(r), t));
                         }
                         for (p, a) in params.iter().zip(call_args) {
                             ctor_scope.insert(p.clone(), self.static_scrutinee_ctor(a));
@@ -5869,7 +5891,7 @@ impl<'a> Lowerer<'a> {
                     bound.insert(d.name().to_string());
                     self.decls.insert(d.name().to_string(), d.clone());
                 }
-                let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+                let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
                 for d in decls.iter().filter(|d| !is_local_function(d)) {
                     // A thunk's fragment starts with an EMPTY frame, so every
                     // enclosing binding its body mentions must be CAPTURED —
@@ -5916,7 +5938,7 @@ impl<'a> Lowerer<'a> {
                     } else {
                         reg
                     };
-                    scope.insert(d.name().to_string(), (reg, ty));
+                    scope.insert(d.name().to_string(), (Local::Reg(reg), ty));
                 }
                 self.value_locals.push(scope);
                 let res = self.lower_value_expected(body, expected);
@@ -7013,9 +7035,9 @@ impl<'a> Lowerer<'a> {
             Expr::Lambda { body, .. } => body,
             other => other,
         };
-        let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+        let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
-        scope.insert(params[0].name.clone(), (arg_reg, arg_ty));
+        scope.insert(params[0].name.clone(), (Local::Reg(arg_reg), arg_ty));
         ctor_scope.insert(params[0].name.clone(), self.static_scrutinee_ctor(arg));
         self.value_locals.push(scope);
         self.value_local_ctors.push(ctor_scope);
@@ -7429,10 +7451,10 @@ impl<'a> Lowerer<'a> {
                 .collect()
         };
         let saved_inlining = self.inlining_def.replace(inlined_constraints);
-        let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+        let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         for (i, (r, t)) in lowered.iter().enumerate() {
-            scope.insert(decl_params[i].name.clone(), (*r, t.clone()));
+            scope.insert(decl_params[i].name.clone(), (Local::Reg(*r), t.clone()));
             ctor_scope.insert(
                 decl_params[i].name.clone(),
                 self.static_scrutinee_ctor(&call_args[i]),
@@ -7717,7 +7739,7 @@ impl<'a> Lowerer<'a> {
         // as the expectation) and bind each λ-parameter to its argument register
         // and CONCRETE static type, so the body's own method calls dispatch by
         // those types.
-        let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+        let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         let mut lowered: Vec<(usize, ValueTy)> = Vec::with_capacity(call_args.len());
         for (i, a) in call_args.iter().enumerate() {
@@ -7739,7 +7761,7 @@ impl<'a> Lowerer<'a> {
             lowered.push((r, t));
         }
         for (i, (p, (r, t))) in params.iter().zip(&lowered).enumerate() {
-            scope.insert(p.name.clone(), (*r, t.clone()));
+            scope.insert(p.name.clone(), (Local::Reg(*r), t.clone()));
             ctor_scope.insert(p.name.clone(), self.static_scrutinee_ctor(&call_args[i]));
         }
         self.value_locals.push(scope);
@@ -8181,7 +8203,7 @@ impl<'a> Lowerer<'a> {
                         });
                     }
                     self.method_lifting.insert(key.clone());
-                    let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+                    let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
                     let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
                     // Result-directed methods take no arguments (`mempty`) or a
                     // single element argument (`pure x`/`return x`) — bind any
@@ -8206,7 +8228,7 @@ impl<'a> Lowerer<'a> {
                             .get(i)
                             .cloned()
                             .unwrap_or(ValueTy::double_ty(&self.env));
-                        scope.insert(p.clone(), (arg_reg, ty));
+                        scope.insert(p.clone(), (Local::Reg(arg_reg), ty));
                         ctor_scope.insert(p.clone(), None);
                     }
                     self.value_locals.push(scope);
@@ -10022,16 +10044,36 @@ impl<'a> Lowerer<'a> {
         self.lower_value(&outer)
     }
 
+    /// The register holding `name`'s value, MATERIALISING it if the description
+    /// is not already a register.
+    ///
+    /// This is the one place a bound name becomes a register. Today only
+    /// [`Local::Reg`] exists, so it is a pass-through; `Proj` and `Thunk` will
+    /// emit here rather than at every read site, so a name read twice stays a
+    /// description until it is actually used.
+    fn read_local(&mut self, local: &Local, _ty: &ValueTy) -> Result<usize, CompileError> {
+        match local {
+            Local::Reg(reg) => Ok(*reg),
+        }
+    }
+
     /// The original [`Self::lower_value_ref`] body.
     fn lower_value_ref_inner(
         &mut self,
         name: &str,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
-        for scope in self.value_locals.iter().rev() {
-            if let Some(&(reg, ref vty)) = scope.get(name) {
-                return Ok((reg, vty.clone()));
-            }
+        // The lookup is COPIED out before materialising: `read_local` emits
+        // instructions, which needs `&mut self`, and the scope borrow would
+        // otherwise still be live.
+        let found: Option<(Local, ValueTy)> = self
+            .value_locals
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).map(|(l, t)| (*l, t.clone())));
+        if let Some((local, vty)) = found {
+            let reg = self.read_local(&local, &vty)?;
+            return Ok((reg, vty));
         }
         // An arithmetic operator used as a VALUE (`(+)`, `fold (+) 0 xs`,
         // `inc = (+) 1.0`): Haskell 2010 Prelude — `(+) :: a -> a -> a` is an
@@ -11041,13 +11083,13 @@ impl<'a> Lowerer<'a> {
         let saved_lifting = self.method_lifting.clone();
         self.method_lifting.clear();
 
-        let mut scope: HashMap<String, (usize, ValueTy)> = HashMap::new();
+        let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
         for (i, p) in params.iter().enumerate() {
             let ty = param_tys
                 .get(i)
                 .cloned()
                 .unwrap_or(ValueTy::double_ty(&self.env));
-            scope.insert(p.name.clone(), (i, ty));
+            scope.insert(p.name.clone(), (Local::Reg(i), ty));
         }
         // CASE 2 above: this frame binds `params.len()` registers, but the
         // caller may still hold the REST of a curried definition's parameter
@@ -11087,7 +11129,7 @@ impl<'a> Lowerer<'a> {
             self.value_locals
                 .last_mut()
                 .unwrap()
-                .insert(p.name.clone(), (forced, ty));
+                .insert(p.name.clone(), (Local::Reg(forced), ty));
         }
 
         let res = self.lower_value_expected(body, expected_body);
@@ -12043,10 +12085,10 @@ impl<'a> Lowerer<'a> {
             Pattern::Var(name) => {
                 // A variable arm binds the whole scrutinee (its ctor is
                 // statically known, so a nested match over it resolves too).
-                self.value_locals
-                    .last_mut()
-                    .unwrap()
-                    .insert(name.clone(), (scrutinee_reg, scrutinee_vty.clone()));
+                self.value_locals.last_mut().unwrap().insert(
+                    name.clone(),
+                    (Local::Reg(scrutinee_reg), scrutinee_vty.clone()),
+                );
                 self.value_local_ctors
                     .last_mut()
                     .unwrap()
@@ -12099,7 +12141,7 @@ impl<'a> Lowerer<'a> {
                     self.value_locals
                         .last_mut()
                         .unwrap()
-                        .insert(name.clone(), (payload_reg, pty));
+                        .insert(name.clone(), (Local::Reg(payload_reg), pty));
                 }
                 self.lower_value(body)
             }
@@ -12140,7 +12182,7 @@ impl<'a> Lowerer<'a> {
                 self.value_locals
                     .last_mut()
                     .unwrap()
-                    .insert(name.clone(), (scrutinee_reg, vty.clone()));
+                    .insert(name.clone(), (Local::Reg(scrutinee_reg), vty.clone()));
                 Ok(self.cur_value_block)
             }
             Pattern::Wild => Ok(self.cur_value_block),
