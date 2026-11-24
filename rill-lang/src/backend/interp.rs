@@ -414,10 +414,11 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
                 return Err(fault_from_process_error(err));
             }
             // `retry` abandons the attempt (GHC's `retry#` never returns to its
-            // continuation). It is a FAULT, not a flag: the STM driver matches
-            // on it.
+            // continuation). It stops the walk HERE, and the flag stays SET: the
+            // transaction driver (`exec_atomically`) is the ONE addressee, and it
+            // reads the flag rather than the return — clearing it here made the
+            // driver see `false` and swallow the signal.
             if world.retry_pending {
-                world.retry_pending = false;
                 return Err(Fault::Retry);
             }
         }
@@ -8085,8 +8086,21 @@ fn run_call<T: Transcendental, const BUF: usize>(
     // latch is turned back into a `Fault` at the walk's next instruction
     // boundary (`run_blocks`). That keeps the divergence guard for the sites
     // whose signature cannot carry a `Fault` directly.
+    // A fault is returned as absence PLUS the latch for the sites whose
+    // signature cannot carry a `Fault` — but `Retry` is NOT a fault. It is a
+    // CONTROL SIGNAL that exactly one addressee consumes (`exec_atomically`,
+    // which reruns the attempt). Latching it turns the signal into a string and
+    // strands the transaction: measured as
+    // "value-track fault: value-track fault: value-track fault: retry", where
+    // each level re-wrapped the previous one's text.
+    //
+    // So `Retry` travels WITHOUT being latched, and `exec_atomically` reads it
+    // from `world.retry_pending` — the flag the `retry` op raises. Keeping the
+    // flag AND the `Err` is deliberate: the flag is what the transaction driver
+    // checks (its return type cannot carry a `Fault` yet), and the `Err` is
+    // what stops the rest of the block from running.
     if let Err(f) = &walk {
-        if world.value_error.is_none() {
+        if !matches!(f, Fault::Retry) && world.value_error.is_none() {
             world.value_error = Some(ProcessError::processing(format!("value-track fault: {f}")));
         }
     }
