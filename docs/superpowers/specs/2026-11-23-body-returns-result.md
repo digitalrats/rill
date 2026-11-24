@@ -453,67 +453,51 @@ closure, record pattern, ST). 253 fragments.
 | max blocks per body | **15** | block count is tiny; a `Vec` index is fine |
 | operands per instruction | **max 4**, and only `ValueConstructSum` exceeds 2 | a 4-wide operand array covers every case |
 | max `ConstructSum` payload | 4 | (the n-ary form that is allowed) |
-| peak simultaneously live | **6** | a 6-slot frame covers every body in the sample |
+| peak simultaneously live | **6** | the sample's maximum, NOT a bound: a `Vec` frame grows for a body that needs more |
 | operands total | 1111 | — |
-| — pop the carry (previous instruction's result) | **560 (50.4%)** | half need no storage at all |
+| — read the previous instruction's result | **560 (50.4%)** | the frame answers it by index; no special case |
 | — need a frame slot: same block | 242 | |
 | — need a frame slot: cross block | 97 | |
 | — need a frame slot: the incoming argument | 212 | |
 | operand defined in a LATER block | **56**, all in `ValueMove` | these are the join copies, deleted with `out` |
 
-So: half the operands are the carry, and of the other half, the ones that cross a
-block are almost entirely the join copy that is going away. What remains is small
-and bounded.
+Half the operands read the previous instruction's result, which a `Vec` frame
+serves with the same `frame[base + reg]` arithmetic as everything else. Of the
+rest, the ones that cross a block are almost entirely the join copy that goes away
+with `out`. What remains is small and bounded.
 
 ### The loop
 
-```rust
-/// The value between instructions. `None` only before the first instruction of a
-/// body; after that every instruction produces one (unary application).
-struct Frame<const N: usize> {
-    /// The carry: the result of the instruction just executed.
-    carry: Option<ArenaRef>,
-    /// Slots for values an instruction does not consume immediately.
-    slots: [Option<ArenaRef>; N],
-}
+One frame, one index space, one boundary. A slot is ALWAYS occupied: a failure
+returns a `Fault` through `?` instead of leaving a hole.
 
-fn run_body<const N: usize>(
-    ir: &Ir,
-    world: &mut WorldState,
-    frag: &FragmentIr,
-    arg: Option<ArenaRef>,
-    drops: &mut Vec<ArenaRef>,
-) -> Result<ArenaRef, Fault> {
-    let mut frame = Frame::<N> { carry: None, slots: [None; N] };
-    // The incoming argument is slot-or-carry by the same rule as any operand.
-    if let Some(a) = arg {
-        frame.carry = Some(a);
-    }
+```text
+frame[0 .. n_caps)      the captures the body reads by index (ValueReadCell)
+frame[n_caps .. len)    the body's values (dst, and every operand)
+
+run_body(frag, arg) -> Result<ArenaRef, Fault>:
+    let base = frame.len();                 // the boundary
+    frame.extend(captures);                 // n_caps slots, always occupied
+    frame.push(arg);                        // the incoming value, if any
     let mut block = frag.entry;
-    loop {
-        for instr in &frag.value_blocks[block].instrs {
-            // A fault stops the body HERE: `?` is the whole error mechanism.
-            let value = exec(ir, world, instr, &mut frame, drops)?;
-            frame.carry = Some(value);
-        }
-        block = match frag.value_blocks[block].term {
-            Fallthrough(n)    => n,
-            BranchCtor{..}    => if tag == ctor { then } else { els },
-            // no successor: the body is done, its value is the carry
-        };
-    }
-}
+    loop:
+        for instr in blocks[block].instrs:
+            let v = exec(instr, frame, base)?;   // `?` — a fault ends the body HERE
+            frame[base + dst_of(instr)] = v;     // always a value, never Option
+        match blocks[block].term:
+            Fallthrough(n)    => block = n,
+            BranchCtor{..}    => block = if tag == ctor { then } else { els },
+            // no successor: the body is done; its value is the last result
+    frame.truncate(base);                   // RC-- everything the body owned
+    Ok(result)
 ```
 
-`exec` reads each operand by the ONLY rule the measurements support:
+An operand is read as `frame[base + reg]` — one rule, no carry, no special case.
+The measurements that originally suggested a `carry` (50.4% of operands read the
+previous instruction's result) are answered by the same arithmetic: the previous
+result simply sits at a known index.
 
-| operand kind | how it is read |
-|---|---|
-| the immediately preceding instruction's result | `frame.carry` |
-| anything else | `frame.slots[slot_of(reg)]` |
-| the incoming argument | `frame.carry` at entry, then a slot |
-
-### Why `carry` and `slots`, and not "just a stack" or "just registers"
+### Why not "just a stack" and not "just registers"
 
 **Not a stack.** A stack is only correct if every use pops what the previous
 instruction pushed — LIFO adjacency. Measured: **50.4%** of operands are that, so a
@@ -524,10 +508,11 @@ pure stack is wrong for the other half; it would need spills, which is exactly t
 allotted by instruction count — the file is 4.76x oversized and exists only
 because a body names a register instead of returning a value.
 
-**`carry` + a few slots** is what both facts allow: the common case costs nothing
-(a `Option<ArenaRef>` already in hand), the uncommon case costs one bounded array.
-And it makes the unary model literal: the carry IS the argument of the next
-application.
+**A `Vec` frame with one index space** is what both facts allow: the common case
+reads an index that is already computed, the uncommon case reads a different index
+of the same array. No carry, no spill, no per-kind rule. And it keeps the unary
+model literal: the previous instruction's value is simply the next application's
+argument, at a known slot.
 
 ### The three channels become one
 
@@ -550,7 +535,7 @@ natively — no flags, no bottoms substituted for values.
 | element | why it can go |
 |---|---|
 | `ValueTerm::Halt` | a block with no successor ends the body; absence of an edge is the terminator |
-| `out` | the carry IS the continuation: alternatives converge on it because only one runs |
+| `out` | the body's own frame IS the continuation: the alternative that runs leaves its value there, and only one runs |
 | `result_reg` / `result_of_entry` | a body's value is what the walk returns |
 | `value_regs` | replaced by `Frame`; **in the interpreter first**, since it is the same array it already uses |
 | `num_value_regs` / `base` / `max_call_regs` | they size that array |
@@ -559,7 +544,8 @@ Steps, each green under the strengthened gate:
 
 1. **`Frame` in the interpreter, `value_regs` reduced to it.** The interpreter
    keeps its own array internally at first — this step only routes every operand
-   read through `carry`/`slots`, so the measured 50.4% stop touching the array.
+   read through the frame's one index space, so the measured 50.4% need no
+   special case.
 2. **`Fault` everywhere a return can carry it** (the 82 sites).
 3. **`Halt` out, `out` out, `result_reg` out.** The walk reads absence-of-edge.
 4. **Delete `value_regs`, `num_value_regs`, `base`, `max_call_regs`** — nothing
@@ -572,3 +558,60 @@ Steps, each green under the strengthened gate:
 substituting bottoms. That is step 2's `chain` section, not this loop, and they
 must land together: a `Frame` that returns `Result` while `force` answers a bottom
 would still let a divergent thunk look like a value.
+
+### `Option<ArenaRef>` was a substitute for the missing error channel
+
+`value_regs` is `Vec<Option<ArenaRef>>` while `frag_cells` is `Vec<ArenaRef>`.
+Measured, that difference is not a modelling decision — it is the error channel
+the IR does not have:
+
+| | `frag_cells` | `value_regs` |
+|---|---|---|
+| element type | `ArenaRef` | `Option<ArenaRef>` |
+| slots ever written `None` | **0** | **45** (`exec_value_instr` 28, `exec_value_arith` 6, `exec_value_unary` 4, `exec_value_from_integer` 4, `exec_value_foreign` 2, `exec_value_from_rational` 1) |
+| reads | 2 | 147 |
+
+Every one of the 45 writes `None` because an operation FAILED. A slot is never
+legitimately empty: measured, the things that look like "no value" are ordinary
+values — `1.0 / 0.0` is `inf`, `head []` is `Nothing`, and NaN is a `Double`. Only
+a real fault leaves a register unset, and `error "boom" + 1.0` reports it as an
+`Err` rather than answering a number.
+
+So `Option` exists to carry a fault sideways, and a `Fault` returned through `?`
+does not need to be stored at all: the walk STOPS at the instruction that failed,
+so the slot it would have written is never read.
+
+**Consequences, in order:**
+
+1. `Fault` first. It removes the reason for `Option`.
+2. The slot type becomes `ArenaRef` — a slot is always occupied (measured: 0
+   `frag_cells` slots are ever unset, and after step 1 the same is true of value
+   slots).
+3. `value_regs` and `frag_cells` then have the SAME type and the same
+   boundary discipline (`Vec` + a base index + `drain` on exit), so they MERGE
+   into one frame:
+
+   ```text
+   frame[0..n_caps]        the captures a fragment reads by index (`ValueReadCell`)
+   frame[n_caps..n_live]   the body's values (`dst`, and each operand)
+   ```
+
+   One boundary (`frame_base`), one `drain` on exit, one entry operation.
+
+4. `num_value_regs`, `base`, `value_regs_top`, `max_call_regs`, `result_reg`,
+   `out` and `Halt` follow — none of them has a reader once the frame is a `Vec`
+   whose length is its size.
+
+**And no `carry`.** An earlier sketch kept one beside the slots; with a real
+frame (peak 5-6 in the sample, and whatever a body actually needs — a `Vec` grows)
+it saves one slot and costs a rule about where each operand is read from. Dropped:
+one index space, no per-kind case.
+
+**40 slots in one frame is not a problem, and the reason is worth recording.**
+`frag_cells` grows by `push` from a frame base, so a body that needs 40 captures
+works today without anyone sizing it. The same shape for values means a body that
+needs 40 values also works. What must NOT be done is fix the size at a measured
+peak — that would compile the sample and reject the program that needs more. The
+frame's size is the body's own requirement, and the RT budget question is only
+whether the pre-sized capacity covers the whole PROGRAM (which is what
+`max_call_regs` and `slot_capacity` already bound today).
