@@ -9173,8 +9173,13 @@ mod value_track_tests {
 
         let mut drops = Vec::new();
         assert_eq!(forced_i64(&ir, &mut world, int, &mut drops), Some(3));
-        assert_eq!(forced_i64(&ir, &mut world, integral, &mut drops), Some(2));
-        assert_eq!(forced_i64(&ir, &mut world, negative, &mut drops), Some(-1));
+        // A `Double` is NOT an integer. Measured on GHC 9.10.3 this is
+        // impossible for a well-typed program: `Ix.index :: (a,a) -> a -> Int`
+        // and `Ix.rangeSize :: (a,a) -> Int` return `Int`, so an offset is never
+        // a `Double` — reaching here is a lowering defect, and the reader says
+        // "no value" rather than truncating (`1.5` would address the wrong cell).
+        assert_eq!(forced_i64(&ir, &mut world, integral, &mut drops), None);
+        assert_eq!(forced_i64(&ir, &mut world, negative, &mut drops), None);
         assert_eq!(
             forced_i64(&ir, &mut world, fractional, &mut drops),
             None,
@@ -9255,11 +9260,16 @@ mod value_track_tests {
             2,
         );
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
-        assert_eq!(
-            world.arena.get(world.value_regs[0].unwrap()).unwrap(),
-            &crate::arena::Value::DoubleHash(84.0)
-        );
-        assert_eq!(world.arena.live(), 2, "old dst occupant must be dropped");
+        // `data Double = D# Double#`: an arithmetic RESULT is a constructor
+        // application, so the number is one projection down.
+        let produced = world.arena.get(world.value_regs[0].unwrap()).unwrap();
+        assert_eq!(reg_double(&world, 0), 84.0, "got {produced:?}");
+        // TWO live values: `2.0 :: Double` is `D# 2.0##` — a payload slot plus
+        // the constructor that wraps it (GHC's `D# 2.0##`, measured) — and the
+        // reassigned register holds the `84.0` sum with its own payload. The old
+        // `I# 42#` was RELEASED: its two slots are gone, which is what this
+        // asserts (a leak would leave four).
+        assert_eq!(world.arena.live(), 3, "old dst occupant must be dropped");
     }
 
     #[test]
@@ -9604,6 +9614,22 @@ mod lazy_track_tests {
     use crate::program::WorldConfig;
     use std::sync::Arc;
 
+    /// The `Double#` payload of a value register's LIFTED `Double`.
+    ///
+    /// `data Double = D# Double#`, so a value-track arithmetic result is
+    /// `Sum(D#, [Double#])` — the payload is one projection down.
+    fn reg_double(world: &WorldState<f32, 256>, reg: usize) -> f64 {
+        let v = world.arena.get(world.value_regs[reg].unwrap()).unwrap();
+        match v {
+            Value::DoubleHash(f) => *f,
+            Value::Sum(_, fields) => match world.arena.get(fields[0]).unwrap() {
+                Value::DoubleHash(f) => *f,
+                other => panic!("expected a Double# payload, got {other:?}"),
+            },
+            other => panic!("expected a Double, got {other:?}"),
+        }
+    }
+
     /// The shared thunk-body fragment: computes `ValueConstInt { value: 7 }`.
     /// A thunk body is a closure with no argument registers — the env IS the
     /// captured frame (no captures, one value out).
@@ -9809,12 +9835,7 @@ mod lazy_track_tests {
         let env = empty_env(&ir, &mut world);
         world.value_regs[0] = Some(env);
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
-        let res = world.value_regs[3].unwrap();
-        assert_eq!(
-            world.arena.get(res).unwrap(),
-            &Value::DoubleHash(8.5),
-            "7 + 1.5"
-        );
+        assert_eq!(reg_double(&world, 3), 8.5, "7 + 1.5");
     }
 
     #[test]
