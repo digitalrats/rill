@@ -872,12 +872,10 @@ fn every_fragment_slot_takes_its_methods_arguments() {
                 continue;
             };
             let frag = &ir.fragments[*fragment as usize];
-            // A slot fragment produces exactly one value, and it says so on its
-            // `Halt` terminator — that is where the walk gets the result from.
-            let yields_value = frag
-                .value_blocks
-                .iter()
-                .any(|b| matches!(b.term, rill_lang::ir::ValueTerm::Halt { result: Some(_) }));
+            // A slot fragment produces exactly one value. `Halt` no longer
+            // carries it — a body's answer is what its walk returns — so the
+            // question is the body's SHAPE: it must yield a register.
+            let yields_value = frag.result_of_entry().is_some();
             assert!(
                 yields_value,
                 "`{}.{method}`'s slot fragment must yield a value; desc = {desc:?}",

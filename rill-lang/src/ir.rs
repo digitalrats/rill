@@ -580,6 +580,13 @@ pub enum Fault {
     NonExhaustive,
     /// An M8 array position that was never written.
     ArrayHole,
+    /// A body finished without producing a value.
+    ///
+    /// Only the synthetic array-hole fragment has type `Bottom`, so this is
+    /// that fragment's bottom. A body that "produced no value" used to be a
+    /// `User` fault with an English message; a variant says what happened
+    /// without allocating a `String` in the RT path.
+    NoValue,
     /// The pre-sized store ran out (call scratch, arena capacity).
     Exhausted {
         /// What ran out, for the diagnostic.
@@ -597,6 +604,7 @@ impl std::fmt::Display for Fault {
                 write!(f, "match is non-exhaustive at runtime (no arm matched)")
             }
             Fault::ArrayHole => write!(f, "array: undefined array element"),
+            Fault::NoValue => write!(f, "body produced no value"),
             Fault::Exhausted { what } => write!(f, "value-track resource exhausted: {what}"),
             Fault::Retry => write!(f, "retry"),
         }

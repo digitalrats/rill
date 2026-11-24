@@ -213,15 +213,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // The walk RETURNS the body's value, or the fault that stopped it. This is
     // the tick boundary: a `Fault` becomes the run's `ProcessError` here and
     // nowhere else.
-    let walk = run_blocks(
-        ir,
-        world,
-        &track.value_blocks,
-        entry_block,
-        0,
-        &mut drops,
-        track.result_of_entry(),
-    );
+    let walk = run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
     let value_res = match &walk {
         Ok(_) => match world.value_error.take() {
             Some(err) => Err(err),
@@ -325,6 +317,20 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
 /// and no register cleanup — callers drain drops above their own mark and
 /// manage register state. This is the single block-walker shared by the
 /// top-level value track and every fragment call.
+/// The register a value instruction writes its RESULT into, if it has one.
+///
+/// Measured: `for_each_result` calls its callback exactly ONCE per instruction
+/// (grep for `f(*` in that function yields a single call), so "the result
+/// register" is well defined. Five instructions have none — the effects
+/// (`ValueWriteCell`, `ValueUpdateField`, `ValueDrop`, `ValueSetError`,
+/// `ValueArrayHoleFault`) — and a body cannot end on one, which is why a walk
+/// may keep the previous value across such an instruction.
+fn result_register(i: &ValueInstr) -> Option<usize> {
+    let mut dst = None;
+    i.for_each_result(|r| dst = Some(r));
+    dst
+}
+
 fn run_blocks<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -332,12 +338,24 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
     entry: usize,
     base: usize,
     drops: &mut Vec<ArenaRef>,
-    // The register the body's value is expected in when it finishes. A body's
-    // answer is one of: the value it produced, or a fault. Both travel on this
-    // RETURN — never on a side latch — so a caller cannot continue past a
-    // failure by accident.
-    result_reg: Option<usize>,
 ) -> Result<ArenaRef, Fault> {
+    // THE BODY'S VALUE LIVES HERE, in the walk's own state.
+    //
+    // It is deliberately NOT a register number, and NOT a field on the `Halt`
+    // terminator. Measured: a `case`/`if` body has TWO or THREE `Halt` blocks,
+    // one of them EMPTY with predecessors, so "the result is on the terminator"
+    // cannot even be stated — which `Halt` would it be, and what did the empty
+    // one compute? Naming a register instead is the same mistake renamed: the
+    // register is then a static guess (`result_of_entry`) rather than the value
+    // the walk actually holds.
+    //
+    // A call is UNARY, so every instruction that produces a value produces
+    // exactly one, and the last such instruction before control stops IS the
+    // body's answer. Measured over the 154 instruction variants, only five
+    // produce none (`ValueWriteCell`, `ValueUpdateField`, `ValueDrop`,
+    // `ValueSetError`, `ValueArrayHoleFault`) and all five are EFFECTS, which
+    // cannot end a body.
+    let mut value: Option<ArenaRef> = None;
     let mut cur = entry;
     loop {
         debug_assert!(
@@ -351,6 +369,15 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
         };
         for i in &b.instrs {
             exec_value_instr(ir, world, i, base, drops);
+            // The instruction's own result, if it produced one. An effect
+            // writes nothing, so `value` keeps the last real one — which is
+            // exactly what a unary track means: the value between instructions
+            // is the argument of the next application.
+            if let Some(r) = result_register(i)
+                .and_then(|dst| world.value_regs.get(dst + base).copied().flatten())
+            {
+                value = Some(r);
+            }
             // A latched fault stops the walk at the next instruction boundary.
             // Instructions whose signature carries a `Fault` return it directly;
             // the ones that cannot (a `bool` already meaning "wrote?", a slot
@@ -381,16 +408,16 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
                     els
                 }
             }
-            // The body FINISHED. Its value is the register the caller named.
+            // The body FINISHED. Its value is what the walk HOLDS — not a
+            // register named by the caller and not a field on this terminator.
             ValueTerm::Halt => {
-                return match result_reg
-                    .and_then(|r| world.value_regs.get(r + base).copied().flatten())
-                {
+                return match value {
                     Some(v) => Ok(v),
-                    None => Err(Fault::User {
-                        message: "body produced no value".into(),
-                    }),
-                }
+                    // A body that stops without producing a value is the
+                    // synthetic array-hole fragment (type `Bottom`). It is a
+                    // real bottom, so it faults rather than answering one.
+                    None => Err(Fault::NoValue),
+                };
             }
         };
     }
@@ -7984,15 +8011,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
     let drops_mark = drops.len();
     // The walk returns the body's VALUE or the fault that stopped it. Both
     // travel on this return, so a caller cannot continue past a failure.
-    let walk = run_blocks(
-        ir,
-        world,
-        &frag.value_blocks,
-        frag.entry,
-        base,
-        drops,
-        frag.result_of_entry(),
-    );
+    let walk = run_blocks(ir, world, &frag.value_blocks, frag.entry, base, drops);
     for r in drops.drain(drops_mark..) {
         world.arena.drop_ref(r);
     }

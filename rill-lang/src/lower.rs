@@ -15141,13 +15141,11 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
                 _ => None,
             })
             .expect("the selected arm's field must be projected");
-        // The output must be the register the PROJECTION wrote, and the body
-        // must name it as its result on the `Halt` terminator — the field that
-        // used to hold it is gone.
-        let names_it = track_of(&ir, "entry")
-            .value_blocks
-            .iter()
-            .any(|b| matches!(b.term, ValueTerm::Halt { result } if result == Some(projected)));
+        // The output must be the register the PROJECTION wrote, and the body's
+        // result must BE that register. `Halt` no longer carries a result — the
+        // body's answer is what its walk returns — so the invariant is stated
+        // against the body's shape rather than a terminator field.
+        let names_it = track_of(&ir, "entry").result_of_entry() == Some(projected);
         assert!(
             names_it,
             "the output must be the selected (Circle) arm's field projection"

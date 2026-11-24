@@ -77,14 +77,11 @@ fn partial_application_keeps_scalars_folded() {
         .find(|b| b.name == "onepole")
         .expect("onepole builtin");
     assert_eq!(bi.params, vec![200.0], "scalars fold into the builtin");
-    // The FFI arrow is a Callable fragment producing exactly ONE result, named
-    // on its `Halt` terminator. There is no arity field to read: a foreign call
-    // returns one value, and its argument count is the caller's list.
-    let yields = |f: &rill_lang::ir::FragmentIr| {
-        f.value_blocks
-            .iter()
-            .any(|b| matches!(b.term, rill_lang::ir::ValueTerm::Halt { result: Some(_) }))
-    };
+    // The FFI arrow is a Callable fragment producing exactly ONE result. There
+    // is no arity field to read: a foreign call returns one value, and its
+    // argument count is the caller's list. `Halt` carries no result any more,
+    // so "yields a value" is read off the body's shape.
+    let yields = |f: &rill_lang::ir::FragmentIr| f.result_of_entry().is_some();
     let one = ir
         .fragments
         .iter()
