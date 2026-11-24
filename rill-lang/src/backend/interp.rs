@@ -291,7 +291,11 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
     let t = ir.runnable("main").map(|(_, t)| t);
     // The result is unused here: `run_main_io` drives the IO action, whose
     // value the caller takes from `io_result`.
-    let _ = run_blocks(
+    // The walk RETURNS the body's value or the fault that stopped it. The value
+    // is unused here (`run_main_io` takes it from `io_result`), but the FAULT is
+    // not: dropping it made a latched error invisible to this test driver, which
+    // is exactly what the driver exists to surface.
+    let walk = run_blocks(
         ir,
         world,
         t.map(|t| t.blocks_ref()).unwrap_or(&[]),
@@ -300,10 +304,18 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
         &mut drops,
         None,
     );
+    let fault = walk.err();
     for r in drops.drain(mark..) {
         world.arena.drop_ref(r);
     }
     world.drops_scratch = drops;
+    // A fault reaches the driver the same way a latched one did, so the tests
+    // that pin "this body faults" do not care which channel carried it.
+    if let Some(f) = fault {
+        if world.value_error.is_none() {
+            return Err(ProcessError::processing(format!("value-track fault: {f}")));
+        }
+    }
     if let Some(err) = world.value_error.take() {
         return Err(err);
     }
