@@ -53,7 +53,7 @@ fn a_user_class_variable_behaves_the_same_way() {
     assert_eq!(
         run("class Wrap w where { wrapv :: a -> w a; }\n\
              data Boxed a = Boxed { unBoxed :: a };\n\
-             instance Wrap Boxed where { wrapv x = Boxed { unBoxed :: x }; }\n\
+             instance Wrap Boxed where { wrapv x = Boxed { unBoxed = x }; }\n\
              f :: Wrap w => Double -> w Double;\n\
              f x = wrapv x;\n\
              g :: Boxed Double = f 3.0;\n\

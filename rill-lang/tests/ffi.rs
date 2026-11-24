@@ -64,7 +64,7 @@ fn foreign_fn_in_brace_where_block_parses() {
     // fail with "expected Semi, found Ident(x)".
     let src = r"
         module Test where
-        main = x where { foreign biquad :: FixedBuffer Double -> FixedBuffer Double; x = 1.0; }
+        main = x where { foreign biquad : FixedBuffer Double -> FixedBuffer Double; x = 1.0; }
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();

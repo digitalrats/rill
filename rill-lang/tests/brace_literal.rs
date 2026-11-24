@@ -113,7 +113,7 @@ fn the_forward_use_licence_is_limited_to_field_values_and_list_elements() {
     //
     // The constructor-naming spelling is accepted EVERYWHERE.
     assert!(
-        err("data S = S { y :: Double };\ndata R = R { x = S };\nz = R { x = S { y = 1.0 } };\nmain = 1.0;")
+        err("data S = S { y :: Double };\ndata R = R { x :: S };\nz = R { x = S { y = 1.0 } };\nmain = 1.0;")
             .is_empty(),
         "the constructor-naming spelling must be accepted"
     );
@@ -124,7 +124,7 @@ fn the_forward_use_licence_is_limited_to_field_values_and_list_elements() {
     // A top-level declaration using the constructorless shorthand now HAS a
     // track of its own, and a bare `{ … }` has no constructor to lower.
     assert!(
-        !err("data S = S { y :: Double };\ndata R = R { x = S };\nz = R { x = { y = 1.0 } };\nmain = 1.0;")
+        !err("data S = S { y :: Double };\ndata R = R { x :: S };\nz = R { x = { y = 1.0 } };\nmain = 1.0;")
             .is_empty(),
         "a declaration with its own track must reject the constructorless shorthand"
     );

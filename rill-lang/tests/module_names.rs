@@ -83,7 +83,7 @@ fn assert_duplicate(src: &str, what: &str) {
 #[test]
 fn two_data_declarations_of_one_name_collide() {
     assert_duplicate(
-        "data P = P { x :: Double };\ndata P = Q { y = Double };\nmain = 1.0;",
+        "data P = P { x :: Double };\ndata P = Q { y :: Double };\nmain = 1.0;",
         "data then data",
     );
 }
@@ -134,7 +134,9 @@ fn a_type_and_a_value_may_share_a_name() {
 
 #[test]
 fn distinct_names_are_unaffected() {
-    assert!(err("data A = A { x :: Double };\ndata B = B { y = Double };\nmain = 1.0;").is_empty());
+    assert!(
+        err("data A = A { x :: Double };\ndata B = B { y :: Double };\nmain = 1.0;").is_empty()
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -125,7 +125,7 @@ fn bump_over_user_parameterized_data() {
     let src = r"
         data Box a = Box { value :: a };
         class BumpF f where { bump :: (a -> b) -> f a -> f b; }
-        instance BumpF Box where { bump g b = Box { value :: g b.value }; }
+        instance BumpF Box where { bump g b = Box { value = g b.value }; }
         main = (bump (\x -> x * 10.0) (Box { value = 3.0 })).value;
     ";
     let prog = run(src);

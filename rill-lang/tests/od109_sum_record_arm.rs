@@ -23,7 +23,7 @@ fn run(src: &str) -> String {
 #[test]
 fn a_sum_record_arm_returns_its_bound_field() {
     assert_eq!(
-        run("data R = A Int | B { y = Int };\n\
+        run("data R = A Int | B { y :: Int };\n\
              f r = case r of { A n -> 1; B b -> b };\n\
              main = do { write (Just (show (f (B { y = 2 })))) stdout; return () };"),
         "2",
@@ -34,7 +34,7 @@ fn a_sum_record_arm_returns_its_bound_field() {
 #[test]
 fn a_sum_positional_arm_returns_its_bound_field() {
     assert_eq!(
-        run("data R = A Int | B { y = Int };\n\
+        run("data R = A Int | B { y :: Int };\n\
              f r = case r of { A n -> n; B b -> 2 };\n\
              main = do { write (Just (show (f (A 3)))) stdout; return () };"),
         "3",
@@ -45,7 +45,7 @@ fn a_sum_positional_arm_returns_its_bound_field() {
 #[test]
 fn a_sum_record_arm_projects_through_its_bound_field() {
     assert_eq!(
-        run("data R = A Int | B { y = Int };\n\
+        run("data R = A Int | B { y :: Int };\n\
              f r = case r of { A n -> 0; B b -> b * 10 };\n\
              main = do { write (Just (show (f (B { y = 4 })))) stdout; return () };"),
         "40",

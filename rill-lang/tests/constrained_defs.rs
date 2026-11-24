@@ -138,7 +138,7 @@ fn call_site_specializes_the_body_to_the_index_instance() {
     );
 
     let two_d = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
     );
     assert_eq!(
         run(&two_d),
@@ -155,7 +155,7 @@ fn every_call_site_specializes_independently() {
     // annotated: the literal pair alone leaves `i` open at each site.
     let src = format!(
         "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0 \
-         + mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
+         + mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
     );
     assert_eq!(run(&src), 5.0);
 }
@@ -209,7 +209,7 @@ fn partial_application_specializes_and_applies_later() {
     assert_eq!(run(&src), 2.0);
 
     let src_2d = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\np1 = mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }});\nmain = p1 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\np1 = mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }});\nmain = p1 0.0;"
     );
     assert_eq!(run(&src_2d), 3.0);
 }
@@ -242,7 +242,7 @@ fn constrained_def_can_call_another_constrained_def() {
         "{PROBE_IX}\n\
          inner p :: ProbeIx i => i -> Double = probeSize p;\n\
          outer q :: ProbeIx i => i -> Double = inner q;\n\
-         main = outer (Ix2 {{ lo2 = 0, hi2 = 9 }}) + outer (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }});"
+         main = outer (Ix2 {{ lo2 = 0, hi2 = 9 }}) + outer (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }});"
     );
     assert_eq!(run(&src), 5.0);
 }

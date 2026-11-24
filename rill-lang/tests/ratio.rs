@@ -301,7 +301,7 @@ fn ratio_negate_and_signum_use_the_instances_own_equations() {
     for (num, want) in [(3, "1"), (-3, "-1"), (0, "0")] {
         assert_eq!(
             run(&format!(
-                "r :: Ratio Int;\nr = Ratio {{ __ratioNum = {num}, __ratioDen: 4 }};\nq = signum r;\n\
+                "r :: Ratio Int;\nr = Ratio {{ __ratioNum = {num}, __ratioDen = 4 }};\nq = signum r;\n\
                  main = do {{ write (Just (show (q.__ratioNum :: Int))) stdout; return () }};"
             )),
             want,

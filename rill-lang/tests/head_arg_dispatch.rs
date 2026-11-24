@@ -167,7 +167,7 @@ fn dispatch_nullary_method_ref_with_applied_head() {
     let src = r#"
         class C a where { empty :: a; }
         data Idx = Idx { lo :: Int, hi :: Int };
-        instance C Idx where { empty = Idx { lo :: 0, hi :: 9 }; }
+        instance C Idx where { empty = Idx { lo = 0, hi = 9 }; }
         data Holder = Holder { h :: Idx };
         inner :: Holder -> Idx;
         inner x = x.h;
