@@ -23,10 +23,7 @@ fn twice_applies_twice() {
     // twice = fn f x -> f (f x);  double = fn x -> x * 2.0;  main = twice double 3.0 -> 12.0
     let prog = run(r"twice = \f -> \x -> f (f x); double = \x -> x * 2.0; main = twice double 3.0");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(12.0)
-    );
+    assert_eq!(un_double(&prog, prog.arena().get(v).unwrap()), Some(12.0));
 }
 
 #[test]
@@ -90,8 +87,5 @@ fn compose_three_times_does_not_exhaust_arena() {
     // collapses to the single run (the value computation is unchanged).
     let prog = run(r"apply3 = \f -> \x -> f (f (f x)); inc = \x -> x + 1.0; main = apply3 inc 0.0");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(3.0)
-    );
+    assert_eq!(un_double(&prog, prog.arena().get(v).unwrap()), Some(3.0));
 }

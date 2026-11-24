@@ -49,10 +49,7 @@ fn function_reference_calls_value_definition() {
         "data Point = Point { x :: Double, y :: Double }; first p = p.x; f = first; main = f (Point { x = 5.0, y = 1.0 })",
     );
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(5.0)
-    );
+    assert_eq!(un_double(&prog, &prog.arena().get(v).unwrap()), Some(5.0));
 }
 
 #[test]
@@ -140,10 +137,7 @@ fn value_function_with_match_body_calls_correct_arm() {
         r"data Shape = Circle Double | Rect Double Double; radius s = case s of { Circle r -> r; Rect w h -> w; }; f = radius; main = f (Circle 7.0)",
     );
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(7.0)
-    );
+    assert_eq!(un_double(&prog, &prog.arena().get(v).unwrap()), Some(7.0));
 }
 
 #[test]

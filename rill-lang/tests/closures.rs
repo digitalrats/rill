@@ -93,8 +93,11 @@ fn a_projection_survives_capture() {
     let elems: Vec<f64> = list_elems(&prog, start)
         .iter()
         .map(|r| match prog.arena().get(*r) {
-            Some(rill_lang::arena::Value::DoubleHash(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
+            other => {
+                let v = other.expect("element resolves");
+                un_double(&prog, v)
+                    .unwrap_or_else(|| panic!("expected a Double element, got {v:?}"))
+            }
         })
         .collect();
     assert_eq!(
@@ -246,8 +249,11 @@ fn a_parameter_binds_as_a_plain_local() {
     let elems: Vec<f64> = list_elems(&prog, start)
         .iter()
         .map(|r| match prog.arena().get(*r) {
-            Some(rill_lang::arena::Value::DoubleHash(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
+            other => {
+                let v = other.expect("element resolves");
+                un_double(&prog, v)
+                    .unwrap_or_else(|| panic!("expected a Double element, got {v:?}"))
+            }
         })
         .collect();
     assert_eq!(elems, vec![2.0, 4.0]);

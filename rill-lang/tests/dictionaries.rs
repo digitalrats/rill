@@ -838,11 +838,7 @@ on_int x :: Int -> Int = size x;
     );
     let world = eval(decls, "on_pair (PairIdx { pLo = 1, pHi = 2 }) + on_int 5")
         .expect("the program must run");
-    assert_eq!(
-        out_value(&world),
-        Value::IntHash(3),
-        "2 + 1 — the two `Size` instances really are distinct dictionaries"
-    );
+    assert_eq!(un_int(&world, &out_value(&world)), Some(3));
 }
 
 #[test]
@@ -1483,11 +1479,7 @@ fn every_instantiation_of_a_polymorphic_instance_selects_its_own_dictionary() {
     // both, so the planner cannot be blamed for seeing only one of them.
     for (expr, want) in [("t (Box (5::Int))", 1), ("t (Box True)", 2)] {
         let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
-        assert_eq!(
-            out_value(&world),
-            Value::IntHash(want),
-            "`{expr}` must answer {want} (GHC 9.10.3)"
-        );
+        assert_eq!(un_int(&world, &out_value(&world)), Some(want));
     }
     // The same program with both, so the failure mode this pins — every
     // instantiation collapsing onto the FIRST one — is reachable in one pass.
