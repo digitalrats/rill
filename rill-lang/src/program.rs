@@ -712,12 +712,12 @@ fn max_drops(ir: &Ir) -> usize {
     ir.decls
         .iter()
         .filter_map(|d| d.fragment.as_ref())
-        .flat_map(|t| t.value_blocks.iter())
+        .flat_map(|t| t.blocks_ref().iter())
         .map(instrs)
         .sum::<usize>()
         + ir.fragments
             .iter()
-            .map(|f| f.value_blocks.iter().map(instrs).sum::<usize>())
+            .map(|f| f.blocks_ref().iter().map(instrs).sum::<usize>())
             .sum::<usize>()
 }
 

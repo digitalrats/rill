@@ -391,7 +391,7 @@ fn is_alloc_producing(i: &ValueInstr) -> bool {
 /// is no longer one of the env record's fields and `num_capture_cells` does not
 /// cover it. One slot per lazy call, summed over the fragment's blocks.
 fn lazy_call_arg_slots(f: &crate::ir::FragmentIr) -> usize {
-    f.value_blocks
+    f.blocks_ref()
         .iter()
         .flat_map(|b| &b.instrs)
         .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
@@ -1414,13 +1414,12 @@ impl<'a> Lowerer<'a> {
         for _ in 0..remaining_arity {
             body_ty = ValueTy::thunk(ValueTy::double_ty(&self.env), body_ty);
         }
-        let frag = FragmentIr {
-            ty: body_ty,
-            value_blocks: std::mem::take(&mut self.value_blocks),
-            entry: 0,
-            num_value_regs: call_dst + 1,
-            num_capture_cells: 1 + applied,
-        };
+        let frag = FragmentIr::blocks(
+            std::mem::take(&mut self.value_blocks),
+            body_ty,
+            call_dst + 1,
+            1 + applied,
+        );
         let id = self.intern_fragment(frag) as usize;
 
         self.value_blocks = saved_blocks;
@@ -11218,13 +11217,12 @@ impl<'a> Lowerer<'a> {
             }
             None => result_ty.clone(),
         };
-        let frag = FragmentIr {
-            ty: body_ty,
-            value_blocks: std::mem::take(&mut self.value_blocks),
-            entry: 0,
-            num_value_regs: self.next_value_reg,
-            num_capture_cells: free.len(),
-        };
+        let frag = FragmentIr::blocks(
+            std::mem::take(&mut self.value_blocks),
+            body_ty,
+            self.next_value_reg,
+            free.len(),
+        );
         let id = self.intern_fragment(frag) as usize;
 
         self.value_blocks = saved_blocks;
@@ -11637,22 +11635,18 @@ impl<'a> Lowerer<'a> {
         // — so every FFI arrow returned nothing and its callers faulted with
         // "unary numeric operand is absent".
         self.set_value_term(self.cur_value_block, ValueTerm::Halt);
-        let frag = FragmentIr {
-            // An FFI ARROW: `operands` leading arrows over its result. The
-            // result is a Buffer value, which the boundary spells as the
-            // `Buffer` alias the registry knows.
-            ty: {
+        let frag = FragmentIr::blocks(
+            std::mem::take(&mut self.value_blocks),
+            {
                 let mut t = ValueTy::Con(self.env.intern("Buffer"), Vec::new());
                 for _ in 0..operands {
                     t = ValueTy::thunk(ValueTy::Con(self.env.intern("Buffer"), Vec::new()), t);
                 }
                 t
             },
-            value_blocks: std::mem::take(&mut self.value_blocks),
-            entry: 0,
-            num_value_regs: fst + 1,
-            num_capture_cells: 1,
-        };
+            fst + 1,
+            1,
+        );
         let fid = self.intern_fragment(frag) as usize;
 
         self.value_blocks = saved_blocks;
@@ -11720,13 +11714,12 @@ impl<'a> Lowerer<'a> {
         // The body's result terminates it (see `build_ffi_arrow`).
         self.set_value_term(self.cur_value_block, ValueTerm::Halt);
 
-        let frag = FragmentIr {
+        let frag = FragmentIr::blocks(
+            std::mem::take(&mut self.value_blocks),
             ty,
-            value_blocks: std::mem::take(&mut self.value_blocks),
-            entry: 0,
             num_value_regs,
-            num_capture_cells: 1 + applied,
-        };
+            1 + applied,
+        );
         let id = self.intern_fragment(frag) as usize;
 
         self.value_blocks = saved_blocks;
@@ -14166,15 +14159,13 @@ fn lower_module(
                     // back on a block that survives into the restored list. It
                     // travels beside the fragment, in `finished_in_by_name`.
                     finished_in_by_name.insert(name.clone(), lw.cur_value_block);
-                    let mut fragment = crate::ir::FragmentIr {
-                        // The declaration's OWN type, straight from its scheme:
-                        // the body was lowered against exactly this expectation.
-                        ty: scheme.ty.vty.clone(),
-                        value_blocks: lw.value_blocks.clone(),
-                        entry: lw.value_entry,
-                        num_value_regs: lw.next_value_reg,
-                        num_capture_cells: 0,
-                    };
+                    let mut fragment = crate::ir::FragmentIr::blocks_from(
+                        lw.value_blocks.clone(),
+                        lw.value_entry,
+                        scheme.ty.vty.clone(),
+                        lw.next_value_reg,
+                        0,
+                    );
                     Some(fragment)
                 }
                 // The requested entry is not speculative: whatever fails in
@@ -14242,8 +14233,8 @@ fn lower_module(
     // one, and the first is the Report's order (the header's own list).
     if let Some((_, entry_body)) = selected_tracks.first() {
         let entry_body = entry_body.clone();
-        lw.value_blocks = entry_body.value_blocks.clone();
-        lw.value_entry = entry_body.entry;
+        lw.value_blocks = entry_body.blocks_ref().to_vec();
+        lw.value_entry = entry_body.entry();
         // Resume on the block the ENTRY's own lowering ended in: `value_blocks`
         // above was just replaced with THAT track's list, so any other index
         // points outside it.
@@ -14283,7 +14274,7 @@ fn lower_module(
         .fragments
         .iter()
         .map(|f| {
-            f.value_blocks
+            f.blocks_ref()
                 .iter()
                 .flat_map(|b| &b.instrs)
                 .filter(|i| is_alloc_producing(i))
@@ -14317,7 +14308,7 @@ fn lower_module(
     let decl_instr_capacity: usize = decl_irs
         .iter()
         .filter_map(|d| d.fragment.as_ref())
-        .flat_map(|t| t.value_blocks.iter())
+        .flat_map(|t| t.blocks_ref().iter())
         .flat_map(|b| &b.instrs)
         .map(|i| match i {
             // A STRING literal is charged by its LENGTH, not as one allocation.
@@ -14343,7 +14334,7 @@ fn lower_module(
         + decl_irs
             .iter()
             .filter_map(|d| d.fragment.as_ref())
-            .flat_map(|t| t.value_blocks.iter())
+            .flat_map(|t| t.blocks_ref().iter())
             .flat_map(|b| &b.instrs)
             .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
             .count();
@@ -14421,20 +14412,15 @@ fn lower_module(
     // array position runs a real fragment frame.
     if lw.uses_array_hole {
         let hole_id = lw.fragments.len() as u32;
-        lw.fragments.push(std::sync::Arc::new(FragmentIr {
-            // A body that NEVER RETURNS has the bottom type — this is the case
-            // `ValueTy::Bottom` exists for. It used to say the same thing by
-            // leaving `result_reg` empty, which made "no value" and "not
-            // computed yet" the same absent field.
-            ty: crate::types::ty::ValueTy::Bottom,
-            value_blocks: vec![ValueBlock {
+        lw.fragments.push(std::sync::Arc::new(FragmentIr::blocks(
+            vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueArrayHoleFault],
                 term: ValueTerm::Halt,
             }],
-            entry: 0,
-            num_value_regs: 1,
-            num_capture_cells: 0,
-        }));
+            crate::types::ty::ValueTy::Bottom,
+            1,
+            0,
+        )));
         lw.array_hole_frag = Some(hole_id);
     }
     let max_call_depth = lw.fragments.len();
@@ -14659,11 +14645,8 @@ mod tests {
     /// fragment, so the instruction under test may live outside `value_blocks`.
     fn has_instr(ir: &Ir, pred: impl Fn(&ValueInstr) -> bool) -> bool {
         let in_blocks = |blocks: &[ValueBlock]| blocks.iter().any(|b| b.instrs.iter().any(&pred));
-        let entry_blocks = ir
-            .entry_body()
-            .map(|t| t.value_blocks.as_slice())
-            .unwrap_or(&[]);
-        in_blocks(entry_blocks) || ir.fragments.iter().any(|f| in_blocks(&f.value_blocks))
+        let entry_blocks = ir.entry_body().map(|t| t.blocks_ref()).unwrap_or(&[]);
+        in_blocks(entry_blocks) || ir.fragments.iter().any(|f| in_blocks(&f.blocks_ref()))
     }
 
     #[test]
@@ -14867,7 +14850,7 @@ entry = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;",
         let scans = ir
             .entry_body()
             .expect("entry track")
-            .value_blocks
+            .blocks_ref()
             .iter()
             .flat_map(|b| b.instrs.iter())
             .filter(|i| matches!(i, ValueInstr::ValueBufferScan { .. }))
@@ -15046,12 +15029,12 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         );
         let track = track_of(&ir, "entry");
         assert!(
-            track.value_blocks[0]
+            track.blocks_ref()[0]
                 .instrs
                 .iter()
                 .any(|i| matches!(i, ValueInstr::ValueConstructSum { ctor: 0, .. })),
             "a product must lower to `ValueConstructSum` with constructor 0, got: {:?}",
-            track.value_blocks[0].instrs
+            track.blocks_ref()[0].instrs
         );
     }
 
@@ -15060,7 +15043,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let ir = ir_of(
             "module Test where\ndata Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; entry = p.x",
         );
-        assert!(track_of(&ir, "entry").value_blocks[0]
+        assert!(track_of(&ir, "entry").blocks_ref()[0]
             .instrs
             .iter()
             .any(|i| matches!(i, ValueInstr::ValueProject { .. })));
@@ -15073,7 +15056,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         // `seq (N undefined)` diverges on the payload, proving no node exists
         // for `seq` to see, and the Core of `mk = N` is `mk = \ds -> ds `cast``.
         let ir = ir_of("module Test where\nnewtype Hz = Hz Double; entry = Hz 440.0;");
-        let instrs = &track_of(&ir, "entry").value_blocks[0].instrs;
+        let instrs = &track_of(&ir, "entry").blocks_ref()[0].instrs;
         assert!(
             !instrs.iter().any(|i| format!("{i:?}").contains("Newtype")),
             "a newtype must leave no wrapper in the value track; got: {instrs:?}"
@@ -15107,7 +15090,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
 data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s of { Circle r -> r; Rect w h -> w; }",
         );
         assert!(
-            track_of(&ir, "entry").value_blocks[0]
+            track_of(&ir, "entry").blocks_ref()[0]
                 .instrs
                 .iter()
                 .any(|i| matches!(i, ValueInstr::ValueProject { field: 0, .. })),
@@ -15131,7 +15114,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         // `fromInteger` result), so absolute numbering is not the invariant —
         // the routing is.
         let projected = track_of(&ir, "entry")
-            .value_blocks
+            .blocks_ref()
             .iter()
             .flat_map(|b| b.instrs.iter())
             .find_map(|i| match i {
@@ -15163,7 +15146,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         let ir = lower(&tp).unwrap();
         assert!(
             track_of(&ir, "entry")
-                .value_blocks
+                .blocks_ref()
                 .iter()
                 .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
             "a guarded match must lower to BranchCtor dispatch"
@@ -15179,7 +15162,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         let ir = lower(&tp).unwrap();
         assert!(
             track_of(&ir, "entry")
-                .value_blocks
+                .blocks_ref()
                 .iter()
                 .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
             "a literal match must lower to a constructor-tag branch"
@@ -15204,7 +15187,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         let ir = lower(&tp).unwrap();
         assert!(
             track_of(&ir, "entry")
-                .value_blocks
+                .blocks_ref()
                 .iter()
                 .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
             "a guarded match must lower to BranchCtor dispatch"
@@ -15221,7 +15204,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         let ir = ir_of("module Test where\ng = 1.0; entry = if g > 0.5 then 1.0 else 2.0;");
         assert!(
             track_of(&ir, "entry")
-                .value_blocks
+                .blocks_ref()
                 .iter()
                 .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
             "a non-constant if condition must lower to a BranchCtor"
@@ -15236,7 +15219,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert!(
             !ir.entry_body()
                 .expect("entry track")
-                .value_blocks
+                .blocks_ref()
                 .iter()
                 .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
             "a literal-Bool if must not lower to a branch"
@@ -15480,7 +15463,7 @@ mod gap_od64_double_is_a_constructor {
     fn instrs(ir: &crate::ir::Ir) -> Vec<String> {
         ir.entry_body()
             .expect("entry track")
-            .value_blocks
+            .blocks_ref()
             .iter()
             .flat_map(|b| b.instrs.iter())
             .map(|i| format!("{i:?}"))

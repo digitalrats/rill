@@ -435,10 +435,10 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         // value block.
         assert!(
             ir.entry_body()
-                .map(|t| t.value_blocks.as_slice())
+                .map(|t| t.blocks_ref())
                 .unwrap_or(&[])
                 .iter()
-                .chain(ir.fragments.iter().flat_map(|f| &f.value_blocks))
+                .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
                 .flat_map(|b| &b.instrs)
                 .any(|i| matches!(i, ir::ValueInstr::ValueCallForeign { .. })),
             "the block calls must instantiate their foreign builtins"

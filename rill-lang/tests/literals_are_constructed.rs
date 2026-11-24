@@ -179,7 +179,7 @@ fn ir_instrs(src: &str) -> Vec<String> {
         .unwrap_or_else(|e| panic!("compile failed for:\n{src}\n{e}"));
     ir.entry_body()
         .expect("entry track")
-        .value_blocks
+        .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
         .map(|i| format!("{i:?}"))

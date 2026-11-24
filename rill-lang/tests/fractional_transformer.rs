@@ -114,7 +114,7 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
     let names: Vec<String> = ir
         .entry_body()
         .expect("entry track")
-        .value_blocks
+        .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
         .map(|i| {
@@ -150,7 +150,7 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
     let names: Vec<String> = ir
         .entry_body()
         .expect("entry track")
-        .value_blocks
+        .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
         .map(|i| {
@@ -183,7 +183,7 @@ fn an_integer_literal_has_the_same_two_piece_shape() {
     let names: Vec<String> = ir
         .entry_body()
         .expect("entry track")
-        .value_blocks
+        .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
         .map(|i| {

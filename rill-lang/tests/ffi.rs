@@ -323,11 +323,11 @@ fn foreign_fn_lowers_to_callblock() {
     let creates = ir
         .entry_body()
         .expect("entry track")
-        .value_blocks
+        .blocks_ref()
         .iter()
         .flat_map(|b| &b.instrs)
         .chain(ir.fragments.iter().flat_map(|f| {
-            f.value_blocks.iter().flat_map(|b| &b.instrs)
+            f.blocks_ref().iter().flat_map(|b| &b.instrs)
         }))
         .any(|i| {
             matches!(i, rill_lang::ir::ValueInstr::ValueCreateBuiltin { recipe, .. } if *recipe == gain_idx)
@@ -348,7 +348,7 @@ fn foreign_fn_lowers_to_callblock() {
     let call = ir
         .fragments
         .iter()
-        .flat_map(|f| f.value_blocks.iter().flat_map(|b| &b.instrs))
+        .flat_map(|f| f.blocks_ref().iter().flat_map(|b| &b.instrs))
         .find(|i| {
             matches!(
                 i,

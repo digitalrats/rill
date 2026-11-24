@@ -124,13 +124,12 @@ fn entry_decl(
         vec![crate::ir::DeclIr {
             name: name.to_string(),
             ty: unnamed_ty(),
-            fragment: Some(crate::ir::FragmentIr {
-                ty: unnamed_ty(),
+            fragment: Some(crate::ir::FragmentIr::blocks(
                 value_blocks,
-                entry: 0,
+                unnamed_ty(),
                 num_value_regs,
-                num_capture_cells: 0,
-            }),
+                0,
+            )),
         }],
         vec![name.to_string()],
     )
@@ -209,11 +208,19 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // to the WIDEST track plus the call scratch, so this track's frame always
     // fits.
     world.value_regs_top = track.num_value_regs;
-    let entry_block = track.entry;
+    let entry_block = track.entry();
     // The walk RETURNS the body's value, or the fault that stopped it. This is
     // the tick boundary: a `Fault` becomes the run's `ProcessError` here and
     // nowhere else.
-    let walk = run_blocks(ir, world, &track.value_blocks, entry_block, 0, &mut drops);
+    let walk = run_blocks(
+        ir,
+        world,
+        &track.blocks_ref(),
+        entry_block,
+        0,
+        &mut drops,
+        None,
+    );
     let value_res = match &walk {
         Ok(_) => match world.value_error.take() {
             Some(err) => Err(err),
@@ -287,10 +294,11 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
     let _ = run_blocks(
         ir,
         world,
-        t.map(|t| t.value_blocks.as_slice()).unwrap_or(&[]),
-        t.map(|t| t.entry).unwrap_or(0),
+        t.map(|t| t.blocks_ref()).unwrap_or(&[]),
+        t.map(|t| t.entry()).unwrap_or(0),
         0,
         &mut drops,
+        None,
     );
     for r in drops.drain(mark..) {
         world.arena.drop_ref(r);
@@ -338,6 +346,25 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
     entry: usize,
     base: usize,
     drops: &mut Vec<ArenaRef>,
+    // The body's INCOMING ARGUMENT, when its type is an arrow.
+    //
+    // A body is the EXPRESSION to the right of the arrow, and when that
+    // expression IS the parameter — `\x -> x` — the argument is the whole body.
+    // There is nothing left to compute: the argument's value IS the body's
+    // value, so the walk starts holding it instead of starting empty.
+    //
+    // This is not a "no value" fallback. The language is strict, and a body
+    // yields either a value or ⊥ — ⊥ being a value of the extended domain, not
+    // an absence. A body that can produce neither has `ValueTy::Bottom` and
+    // faults; a body with an arrow always has its argument to hand, because the
+    // caller bound it before the walk began.
+    //
+    // Measured: the fragment that exposed this is a `do`-block continuation
+    // whose body is exactly the parameter (type `Thunk(Double, Double)`, one
+    // register, no instructions). Zero instructions is the CORRECT lowering
+    // there — the expression `x` is the argument, already in the register, so
+    // there is nothing to emit.
+    seed: Option<ArenaRef>,
 ) -> Result<ArenaRef, Fault> {
     // THE BODY'S VALUE LIVES HERE, in the walk's own state.
     //
@@ -355,7 +382,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
     // produce none (`ValueWriteCell`, `ValueUpdateField`, `ValueDrop`,
     // `ValueSetError`, `ValueArrayHoleFault`) and all five are EFFECTS, which
     // cannot end a body.
-    let mut value: Option<ArenaRef> = None;
+    let mut value: Option<ArenaRef> = seed;
     let mut cur = entry;
     loop {
         debug_assert!(
@@ -413,9 +440,10 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
             ValueTerm::Halt => {
                 return match value {
                     Some(v) => Ok(v),
-                    // A body that stops without producing a value is the
-                    // synthetic array-hole fragment (type `Bottom`). It is a
-                    // real bottom, so it faults rather than answering one.
+                    // No value and no argument: the body's type is `Bottom`,
+                    // and a `Bottom` body IS ⊥ — it faults rather than
+                    // answering one. This is the only way a body can finish
+                    // empty-handed, because an arrow body starts seeded.
                     None => Err(Fault::NoValue),
                 };
             }
@@ -8011,7 +8039,18 @@ fn run_call<T: Transcendental, const BUF: usize>(
     let drops_mark = drops.len();
     // The walk returns the body's VALUE or the fault that stopped it. Both
     // travel on this return, so a caller cannot continue past a failure.
-    let walk = run_blocks(ir, world, &frag.value_blocks, frag.entry, base, drops);
+    // The bound argument IS the walk's initial value: a body can be nothing
+    // but its parameter (`\x -> x`, measured: empty body, arrow type).
+    let seed = world.value_regs.get(base).copied().flatten();
+    let walk = run_blocks(
+        ir,
+        world,
+        &frag.blocks_ref(),
+        frag.entry(),
+        base,
+        drops,
+        seed,
+    );
     for r in drops.drain(drops_mark..) {
         world.arena.drop_ref(r);
     }
@@ -8437,17 +8476,17 @@ mod closure_dispatch_tests {
 
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
-            fragments: vec![std::sync::Arc::new(FragmentIr {
-                ty: FragmentIr::test_ty(),
-                value_blocks: vec![ValueBlock {
+            fragments: vec![std::sync::Arc::new(FragmentIr::blocks_from(
+                vec![ValueBlock {
                     instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
                     term: ValueTerm::Halt,
                     ..Default::default()
                 }],
-                entry: 0,
-                num_value_regs: 1,
-                num_capture_cells: 0,
-            })],
+                0,
+                FragmentIr::test_ty(),
+                1,
+                0,
+            ))],
             array_hole_frag: None,
         };
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
@@ -8510,9 +8549,8 @@ mod closure_dispatch_tests {
             dict_gaps: Vec::new(),
             fragments: vec![
                 // Thunk body: return an eager closure over fragment 1.
-                std::sync::Arc::new(FragmentIr {
-                    ty: FragmentIr::test_ty(),
-                    value_blocks: vec![ValueBlock {
+                std::sync::Arc::new(FragmentIr::blocks_from(
+                    vec![ValueBlock {
                         instrs: vec![
                             ValueInstr::ValueBindCell { dst: 0 },
                             ValueInstr::ValueMakeClosure {
@@ -8525,22 +8563,23 @@ mod closure_dispatch_tests {
                         term: ValueTerm::Halt,
                         ..Default::default()
                     }],
-                    entry: 0,
-                    num_value_regs: 2,
-                    num_capture_cells: 0,
-                }),
+                    0,
+                    FragmentIr::test_ty(),
+                    2,
+                    0,
+                )),
                 // Applied body: echo the single argument (register 0).
-                std::sync::Arc::new(FragmentIr {
-                    ty: FragmentIr::test_ty(),
-                    value_blocks: vec![ValueBlock {
+                std::sync::Arc::new(FragmentIr::blocks_from(
+                    vec![ValueBlock {
                         instrs: vec![],
                         term: ValueTerm::Halt,
                         ..Default::default()
                     }],
-                    entry: 0,
-                    num_value_regs: 1,
-                    num_capture_cells: 0,
-                }),
+                    0,
+                    FragmentIr::test_ty(),
+                    1,
+                    0,
+                )),
             ],
             array_hole_frag: None,
         };
@@ -8566,13 +8605,13 @@ mod value_track_tests {
         let decls = vec![crate::ir::DeclIr {
             name: "main".to_string(),
             ty: unnamed_ty(),
-            fragment: Some(crate::ir::FragmentIr {
-                ty: FragmentIr::test_ty(),
+            fragment: Some(crate::ir::FragmentIr::blocks_from(
                 value_blocks,
                 entry,
+                FragmentIr::test_ty(),
                 num_value_regs,
-                num_capture_cells: 0,
-            }),
+                0,
+            )),
         }];
         let ir = Ir {
             names: Default::default(),
@@ -9341,19 +9380,19 @@ mod lazy_track_tests {
     /// A thunk body is a closure with no argument registers — the env IS the
     /// captured frame (no captures, one value out).
     fn const7_fragment() -> Arc<FragmentIr> {
-        Arc::new(FragmentIr {
-            ty: FragmentIr::test_ty(),
-            value_blocks: vec![ValueBlock {
+        Arc::new(FragmentIr::blocks_from(
+            vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
                 // The body's result is named on its terminator; a fragment that
                 // leaves `None` here yields no value, and its callers fault.
                 term: ValueTerm::Halt,
                 ..Default::default()
             }],
-            entry: 0,
-            num_value_regs: 1,
-            num_capture_cells: 0,
-        })
+            0,
+            FragmentIr::test_ty(),
+            1,
+            0,
+        ))
     }
 
     fn prog_with(
@@ -9585,9 +9624,8 @@ mod lazy_track_tests {
         // the outer runs fragment 0 (with remapped ValueMakeClosure(lazy)/ValueForce over an
         // unbound env → fresh Void fallback), which lazily builds the inner
         // thunk over fragment 1 and forces it to Int(7).
-        let frag0 = Arc::new(FragmentIr {
-            ty: FragmentIr::test_ty(),
-            value_blocks: vec![ValueBlock {
+        let frag0 = Arc::new(FragmentIr::blocks_from(
+            vec![ValueBlock {
                 instrs: vec![
                     ValueInstr::ValueMakeClosure {
                         dst: 1,
@@ -9600,10 +9638,11 @@ mod lazy_track_tests {
                 term: ValueTerm::Halt,
                 ..Default::default()
             }],
-            entry: 0,
-            num_value_regs: 3,
-            num_capture_cells: 0,
-        });
+            0,
+            FragmentIr::test_ty(),
+            3,
+            0,
+        ));
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![frag0, const7_fragment()]);
         let (t, cell) = alloc_thunk(&ir, &mut world, ThunkState::Unforced);
         let mut drops = Vec::new();
@@ -9655,17 +9694,17 @@ mod lazy_track_tests {
     /// This is the `a = a` shape — the body produces a fresh slot sharing the
     /// same memo cell.
     fn self_ref_fragment() -> Arc<FragmentIr> {
-        Arc::new(FragmentIr {
-            ty: FragmentIr::test_ty(),
-            value_blocks: vec![ValueBlock {
+        Arc::new(FragmentIr::blocks_from(
+            vec![ValueBlock {
                 instrs: vec![ValueInstr::ValueReadCell { dst: 0, cell: 0 }],
                 term: ValueTerm::Halt,
                 ..Default::default()
             }],
-            entry: 0,
-            num_value_regs: 1,
-            num_capture_cells: 1,
-        })
+            0,
+            FragmentIr::test_ty(),
+            1,
+            1,
+        ))
     }
 
     #[test]

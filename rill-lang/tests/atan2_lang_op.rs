@@ -55,9 +55,9 @@ fn atan2_in_value_position_lowers_to_buffer_bin() {
     assert!(
         ir.entry_body()
             .expect("entry track")
-            .value_blocks
+            .blocks_ref()
             .iter()
-            .chain(ir.fragments.iter().flat_map(|f| &f.value_blocks))
+            .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
             .flat_map(|b| &b.instrs)
             .any(|i| matches!(
                 i,

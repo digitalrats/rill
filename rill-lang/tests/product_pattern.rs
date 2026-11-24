@@ -106,7 +106,7 @@ fn ir_of(decls: &str) -> rill_lang::ir::Ir {
 
 /// How many `ValueProject` instructions a fragment holds.
 fn projections(f: &rill_lang::ir::FragmentIr) -> usize {
-    f.value_blocks
+    f.blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
         .filter(|i| matches!(i, rill_lang::ir::ValueInstr::ValueProject { .. }))

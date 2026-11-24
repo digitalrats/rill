@@ -84,7 +84,7 @@ fn a_projection_survives_capture() {
         .collect();
     assert!(
         capturing.iter().any(|f| f
-            .value_blocks
+            .blocks_ref()
             .iter()
             .flat_map(|b| b.instrs.iter())
             .any(|i| matches!(i, rill_lang::ir::ValueInstr::ValueProject { .. }))),
@@ -118,13 +118,10 @@ fn ir_of(src: &str) -> rill_lang::ir::Ir {
 
 /// How many times `pred` matches across every fragment AND the entry track.
 fn ir_count(ir: &rill_lang::ir::Ir, pred: impl Fn(&rill_lang::ir::ValueInstr) -> bool) -> usize {
-    let entry = ir
-        .entry_body()
-        .map(|e| e.value_blocks.as_slice())
-        .unwrap_or(&[]);
+    let entry = ir.entry_body().map(|e| e.blocks_ref()).unwrap_or(&[]);
     entry
         .iter()
-        .chain(ir.fragments.iter().flat_map(|f| f.value_blocks.iter()))
+        .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref().iter()))
         .flat_map(|b| b.instrs.iter())
         .filter(|i| pred(i))
         .count()
@@ -215,7 +212,7 @@ fn a_parameter_binds_as_a_plain_local() {
         .iter()
         .find(|f| {
             f.incoming_operand_count() == 1
-                && f.value_blocks.iter().any(|b| {
+                && f.blocks_ref().iter().any(|b| {
                     b.instrs
                         .iter()
                         .any(|i| matches!(i, rill_lang::ir::ValueInstr::ValueAdd { .. }))
@@ -229,7 +226,7 @@ fn a_parameter_binds_as_a_plain_local() {
     );
     // Both reads are the SAME register: no copy, no projection.
     let adds: Vec<(usize, usize)> = lambda
-        .value_blocks
+        .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
         .filter_map(|i| match i {
@@ -243,7 +240,7 @@ fn a_parameter_binds_as_a_plain_local() {
     );
     assert_eq!(
         lambda
-            .value_blocks
+            .blocks_ref()
             .iter()
             .flat_map(|b| b.instrs.iter())
             .filter(|i| matches!(i, rill_lang::ir::ValueInstr::ValueProject { .. }))

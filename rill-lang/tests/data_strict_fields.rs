@@ -118,9 +118,9 @@ fn compile_ir(src: &str, mode: Mode) -> rill_lang::Ir {
 fn force_count(ir: &rill_lang::Ir) -> usize {
     ir.entry_body()
         .expect("entry track")
-        .value_blocks
+        .blocks_ref()
         .iter()
-        .chain(ir.fragments.iter().flat_map(|f| &f.value_blocks))
+        .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
         .flat_map(|b| &b.instrs)
         .filter(|i| matches!(i, rill_lang::ir::ValueInstr::ValueForce { .. }))
         .count()

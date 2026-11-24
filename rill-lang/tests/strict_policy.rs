@@ -23,9 +23,9 @@ use rill_lang::mode::Mode;
 fn suspended_instrs(ir: &rill_lang::ir::Ir) -> Vec<String> {
     ir.entry_body()
         .expect("entry track")
-        .value_blocks
+        .blocks_ref()
         .iter()
-        .chain(ir.fragments.iter().flat_map(|f| f.value_blocks.iter()))
+        .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref().iter()))
         .flat_map(|b| b.instrs.iter())
         .filter(|i| i.is_suspended())
         .map(|i| format!("{i:?}"))

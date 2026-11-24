@@ -516,6 +516,37 @@ pub enum ValueTyTag {
     Buffer,
 }
 
+/// What a [`FragmentIr`]'s body IS.
+///
+/// Two shapes, one callable: a body written in the language is a block graph,
+/// and a body that implements a class method is interpreter code. The
+/// distinction exists so an OPERATOR can be a method without a second call
+/// mechanism — `(+)` is a closure over one of these, exactly like a user
+/// function, and only [`FragmentIr::run`]-time dispatch tells them apart.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FragmentBody {
+    /// A body written in the language: walk these blocks.
+    Blocks {
+        /// Value-track blocks for the body.
+        value_blocks: Vec<ValueBlock>,
+        /// Entry block of the fragment's value track.
+        entry: usize,
+    },
+    /// A body implemented by the interpreter: the primitive method of a
+    /// primitive instance.
+    ///
+    /// Measured: a kernel appears ONLY for `Int`, `Integer`, `Double` and
+    /// `Buffer` dictionaries, which is exactly what [`ValueTyTag`] names — the
+    /// `ty` a kernel cannot infer at run time, because `Int` wraps, `Integer`
+    /// is exact and `Double` is IEEE.
+    Kernel {
+        /// Which primitive method body to run.
+        kernel: crate::arena::KernelId,
+        /// The instance's own type, from the solved dictionary.
+        ty: ValueTyTag,
+    },
+}
+
 /// A straight-line run of value instructions ending in a terminator.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueBlock {
@@ -1704,17 +1735,16 @@ pub struct ValueLayout {
 /// calls, so they are never rewritten).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FragmentIr {
-    /// The type this body HAS — see below; the field order is the struct's, and
-    /// it is declared with the other shape information rather than first.
+    /// What this body IS: either a block graph to walk, or interpreter code
+    /// that implements a class method.
     ///
-    /// A body cannot be DEFAULTED, because its type is a fact about the body:
-    /// `impl Default` used to exist and no caller used it, so it is gone rather
-    /// than given a guessed `Double` that would make "no type stated" look
-    /// legal.
-    /// Value-track blocks for the body.
-    pub value_blocks: Vec<ValueBlock>,
-    /// Entry block of the fragment's value track.
-    pub entry: usize,
+    /// A body is not necessarily a language-level term. A primitive instance
+    /// (`Num Int`, `Ord Double`, `Eq (List a)`) has no source equations — its
+    /// methods are kernels — yet those methods are still CLOSURES a program can
+    /// hold, partially apply and pass around (`let f = (+) in f 1 2`). Making
+    /// the body a kind is what lets ONE callable shape serve both: the method is
+    /// a fragment either way, and only the way its body runs differs.
+    pub body: FragmentBody,
     /// The TYPE this body has.
     ///
     /// It is the source of truth for the body's SHAPE, which is why there is no
@@ -2028,6 +2058,100 @@ pub struct Ir {
 }
 
 impl FragmentIr {
+    /// A body written in the language: one block graph.
+    ///
+    /// The ONE constructor for such a body. There are nine production sites
+    /// that build one (the entry, a lambda, a partial application, two FFI
+    /// arrows, the array-hole fragment, …) and every one of them supplies the
+    /// same four facts; naming them once is what keeps `FragmentBody` from
+    /// making each site longer than the field it replaces.
+    pub fn blocks(
+        value_blocks: Vec<ValueBlock>,
+        ty: crate::types::ty::ValueTy,
+        num_value_regs: usize,
+        num_capture_cells: usize,
+    ) -> Self {
+        Self {
+            body: FragmentBody::Blocks {
+                value_blocks,
+                entry: 0,
+            },
+            ty,
+            num_value_regs,
+            num_capture_cells,
+        }
+    }
+
+    /// A method whose body is interpreter code.
+    ///
+    /// A primitive instance (`Num Int`, `Ord Double`) has no source equations,
+    /// so its methods have no blocks — but they ARE callables a program can
+    /// hold, partially apply and pass around. The `ty` is the method's own
+    /// (a `Bool` for `(==)`, a `Double` for `(+)` at `Double`), while `tag`
+    /// names the instance the kernel must compute on.
+    pub fn kernel(
+        kernel: crate::arena::KernelId,
+        tag: ValueTyTag,
+        ty: crate::types::ty::ValueTy,
+        num_value_regs: usize,
+    ) -> Self {
+        Self {
+            body: FragmentBody::Kernel { kernel, ty: tag },
+            ty,
+            num_value_regs,
+            num_capture_cells: 0,
+        }
+    }
+
+    /// A body written in the language, entering at a block other than 0.
+    pub fn blocks_from(
+        value_blocks: Vec<ValueBlock>,
+        entry: usize,
+        ty: crate::types::ty::ValueTy,
+        num_value_regs: usize,
+        num_capture_cells: usize,
+    ) -> Self {
+        Self {
+            body: FragmentBody::Blocks {
+                value_blocks,
+                entry,
+            },
+            ty,
+            num_value_regs,
+            num_capture_cells,
+        }
+    }
+
+    /// The block graph, if this body is written in the language.
+    pub fn blocks_ref(&self) -> &[ValueBlock] {
+        match &self.body {
+            FragmentBody::Blocks { value_blocks, .. } => value_blocks,
+            // A kernel body has no blocks. Every caller that walks a body is
+            // asking "how does this run", and for a kernel the answer is the
+            // interpreter — so an empty graph is the honest answer here and
+            // `run_blocks` never reaches it (`run_call` dispatches first).
+            FragmentBody::Kernel { .. } => &[],
+        }
+    }
+
+    /// The entry block index, if this body is written in the language.
+    pub fn entry(&self) -> usize {
+        match &self.body {
+            FragmentBody::Blocks { entry, .. } => *entry,
+            FragmentBody::Kernel { .. } => 0,
+        }
+    }
+
+    /// The kernel and its instance type, when this body is interpreter code.
+    pub fn kernel_ref(&self) -> Option<(crate::arena::KernelId, ValueTyTag)> {
+        match &self.body {
+            FragmentBody::Kernel { kernel, ty } => Some((*kernel, *ty)),
+            FragmentBody::Blocks { .. } => None,
+        }
+    }
+}
+
+impl FragmentIr {
     /// The type a HAND-BUILT TEST fragment states.
     ///
     /// A test fragment exists to drive one instruction, so its static type is
@@ -2085,7 +2209,7 @@ impl FragmentIr {
         }
         let mut written = std::collections::BTreeSet::new();
         let mut read = std::collections::BTreeSet::new();
-        for b in &self.value_blocks {
+        for b in self.blocks_ref() {
             for i in &b.instrs {
                 i.for_each_result(|r| {
                     written.insert(r);
@@ -2127,7 +2251,7 @@ impl Ir {
     /// the CODE: two worlds seating the same `Ir` must reach the same conclusion.
     pub fn suspends_calls(&self) -> bool {
         let in_fragment = |f: &FragmentIr| {
-            f.value_blocks
+            f.blocks_ref()
                 .iter()
                 .flat_map(|b| &b.instrs)
                 .any(ValueInstr::is_suspended)
