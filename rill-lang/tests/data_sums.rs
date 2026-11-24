@@ -21,7 +21,7 @@ fn sum_match_runs() {
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::Double(1.5));
+    assert_double(&prog, &val, 1.5);
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn sum_match_selects_second_arm() {
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::Double(2.0));
+    assert_double(&prog, &val, 2.0);
 }
 
 #[test]
@@ -56,5 +56,5 @@ fn parameterized_user_sum_still_constructs_and_matches() {
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::Double(1.5));
+    assert_double(&prog, &val, 1.5);
 }

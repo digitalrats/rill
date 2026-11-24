@@ -26,7 +26,7 @@ fn map_result_capacity_is_accounted() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(20)
+        &rill_lang::arena::Value::IntHash(20)
     );
 }
 
@@ -39,6 +39,6 @@ fn tail_and_filter_preserve_capacity() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(2)
+        &rill_lang::arena::Value::IntHash(2)
     );
 }

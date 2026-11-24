@@ -30,16 +30,14 @@ fn compile_err(src: &str) -> String {
 
 fn out_int(prog: &WorldState<f32, 256>) -> i64 {
     match prog.arena().get(prog.result().unwrap()).unwrap() {
-        rill_lang::arena::Value::Int(n) => *n,
+        rill_lang::arena::Value::IntHash(n) => *n,
         other => panic!("expected Int, got {other:?}"),
     }
 }
 
 fn out_float(prog: &WorldState<f32, 256>) -> f64 {
-    match prog.arena().get(prog.result().unwrap()).unwrap() {
-        rill_lang::arena::Value::Double(n) => *n,
-        other => panic!("expected Double, got {other:?}"),
-    }
+    let v = prog.arena().get(prog.result().unwrap()).unwrap();
+    un_double(prog, v).unwrap_or_else(|| panic!("expected Double, got {v:?}"))
 }
 
 #[test]

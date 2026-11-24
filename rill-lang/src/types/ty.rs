@@ -3082,22 +3082,38 @@ listArray b es :: Ix i => Tuple2 i i -> [e] -> Array i e = arrayFromListChecked 
 --  `array assocs`: every unlisted position is ONE SHARED lazy hole whose
 --  FORCE latches the clean fault "array: undefined array element" (GHC's
 --  `undefined` for unlisted positions — not a `0.0` fill). Associations are
---  applied in order; a repeated index leaves the last value. The interpreter
---  resolves the index-typed associations against the construction bounds for
---  the two prelude index shapes (`Int`, `Tuple2 Int Int`).
-array b xs :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayFromAssocs b xs;
+--  applied in order; a repeated index leaves the last value.
+--
+--  OFFSETS ARE COMPUTED IN THE LANGUAGE, exactly as `Data.Array.Base` does it
+--  (measured against array-0.5.8.0):
+--
+--      array (l,u) ies = let n = safeRangeSize (l,u)
+--                        in unsafeArray (l,u) [(safeIndex (l,u) n i, e) | (i,e) <- ies]
+--
+--  `safeIndex` calls the `Ix` method `index` through its DICTIONARY, so the
+--  primitive receives `[(Int, e)]` and never inspects the bounds' shape. The
+--  bounds travel only so the array can STORE them.
+--
+--  rill used to pass `[(i, e)]` and let the interpreter infer the flat offsets
+--  from the bounds shape, which worked only for `Int` and `Tuple2 Int Int`: a
+--  user `Ix` instance (or any type with two fields, such as `Idx Double
+--  Double`) faulted with "unsupported index type". The two shapes are not
+--  distinguishable by value, so no inference can be correct.
+array b xs :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayFromAssocs b (rangeSize b) (map (\ p -> (index b (fst p), snd p)) xs);
 
 --  `accumArray f init assocs`: seed every position with `init`, then fold the
 --  associations in order (`f old new`). `arraySeed` fills all positions, so
---  an `accumArray` has no holes.
-accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> [Tuple2 i e] -> Array i e
-                          = arrayAccum (arraySeed b init) f xs;
+--  an `accumArray` has no holes. The flat offset comes from `index`, as above.
+accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayAccum (arraySeed b (rangeSize b) init) f (map (\ p -> (index b (fst p), snd p)) xs);
 
 --  `(//)` — apply (index, value) associations, last wins, source untouched.
-update a xs :: Ix i => Array i e -> [Tuple2 i e] -> Array i e = arrayUpdate a xs;
+--  `Data.Array.Base` computes the offsets in the language too, by calling
+--  `safeIndex (l,u) (numElements arr) i`, so the primitive again receives
+--  `[(Int, e)]` and never inspects the stored bounds' shape.
+update a xs :: Ix i => Array i e -> [Tuple2 i e] -> Array i e = arrayUpdate a (map (\ p -> (index (arrayBounds a) (fst p), snd p)) xs);
 
 --  `accum f` — fold associations into an existing array.
-accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> [Tuple2 i e] -> Array i e = arrayAccum a f xs;
+accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> [Tuple2 i e] -> Array i e = arrayAccum a f (map (\ p -> (index (arrayBounds a) (fst p), snd p)) xs);
 
 indices a :: Ix i => Array i e -> [i] = range (arrayBounds a);
 
@@ -9626,7 +9642,10 @@ mod builtin_array_sig_tests {
                 .signature(name)
                 .unwrap_or_else(|| panic!("{name} must be declared as a signature"));
             let args = tfunc_args(sig);
-            assert_eq!(args.len(), 2, "{name} takes (bounds, init/assocs)");
+            // `(bounds, size, init/assocs)`: the SIZE is a separate `Int`, as
+            // `Data.Array.Base` hands `unsafeArray` a `[(Int, e)]` plus the
+            // extent it computed in the language.
+            assert_eq!(args.len(), 3, "{name} takes (bounds, size, init/assocs)");
             // Arg 0 is the bounds pair `Pair i i`.
             assert!(
                 matches!(&args[0], crate::ast::TypeExpr::TApp(n, inner)
@@ -9641,7 +9660,7 @@ mod builtin_array_sig_tests {
         let args = tfunc_args(sig);
         assert!(
             matches!(
-                &args[1],
+                &args[2],
                 crate::ast::TypeExpr::TApp(n, inner)
                     if n.as_str() == crate::types::ty::LIST_TY && inner.len() == 1
                         && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)

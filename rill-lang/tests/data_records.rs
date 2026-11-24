@@ -27,6 +27,6 @@ fn record_flow_through_process() {
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(2.0)
+        &rill_lang::arena::Value::DoubleHash(2.0)
     );
 }

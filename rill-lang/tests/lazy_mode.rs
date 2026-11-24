@@ -79,8 +79,8 @@ fn complete_recursive_countup_runtime() {
     // End-to-end recursion: countup 0 -> 3 (terminates, returns 3.0).
     let src = "{-# MODE complete #-}\ncountup n = if n == 3.0 then 3.0 else countup (n + 1.0)\nmain = countup 0.0";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, 3.0, "countup 0 should yield 3.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, 3.0, "countup 0 should yield 3.0"),
         other => panic!("expected Double(3.0), got {other:?}"),
     }
 }
@@ -94,9 +94,9 @@ from n = cons n (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 main = headv (tail (tail (tail (from 10.0))));";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => {
-            assert_eq!(*x, 13.0, "from 10, third tail head -> 13.0")
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => {
+            assert_eq!(x, 13.0, "from 10, third tail head -> 13.0")
         }
         other => panic!("expected Double(12.0), got {other:?}"),
     }
@@ -137,10 +137,7 @@ fn complete_from_produce_cons() {
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
-            assert_eq!(
-                prog.arena().get(*h).unwrap(),
-                &rill_lang::arena::Value::Double(10.0)
-            );
+            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(10.0));
         }
         other => panic!("expected Cons, got {other:?}"),
     }
@@ -152,10 +149,7 @@ fn complete_lazy_cons_finite() {
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
-            assert_eq!(
-                prog.arena().get(*h).unwrap(),
-                &rill_lang::arena::Value::Double(10.0)
-            );
+            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(10.0));
         }
         other => panic!("expected Cons, got {other:?}"),
     }
@@ -168,8 +162,8 @@ fn complete_from_head() {
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Sum(0, payload) => {
             assert_eq!(
-                prog.arena().get(payload[0]).unwrap(),
-                &rill_lang::arena::Value::Double(10.0)
+                un_double(&prog, prog.arena().get(payload[0]).unwrap()),
+                Some(10.0)
             );
         }
         other => panic!("expected Just(10.0), got {other:?}"),
@@ -182,10 +176,7 @@ fn complete_def_cons_no_recursion() {
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
-            assert_eq!(
-                prog.arena().get(*h).unwrap(),
-                &rill_lang::arena::Value::Double(10.0)
-            );
+            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(10.0));
         }
         other => panic!("expected Cons, got {other:?}"),
     }
@@ -200,8 +191,8 @@ fn value_track_minus_and_negative_literal() {
 sub n = cons (n - 1.0) [];
 main = case (head (sub -2.0)) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, -3.0, "-2.0 - 1.0 = -3.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, -3.0, "-2.0 - 1.0 = -3.0"),
         other => panic!("expected Double(-3.0), got {other:?}"),
     }
 }
@@ -211,8 +202,8 @@ fn complete_countdown_with_minus() {
     // Canonical recursion now that value-track `-` works: countdown 3 -> 0.
     let src = "{-# MODE complete #-}\ncountdown n = if n == 0.0 then 0.0 else countdown (n - 1.0);\nmain = countdown 3.0;";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, 0.0, "countdown 3 -> 0.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, 0.0, "countdown 3 -> 0.0"),
         other => panic!("expected Double(0.0), got {other:?}"),
     }
 }
@@ -224,8 +215,8 @@ fn complete_mutual_recursion_runtime() {
     // compiles exactly once and both closures are filled before any call.
     let src = "{-# MODE complete #-}\neven n = if n == 0.0 then 1.0 else odd (n - 1.0);\nodd n = if n == 0.0 then 0.0 else even (n - 1.0);\nmain = even 4.0;";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, 1.0, "even 4 -> 1.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, 1.0, "even 4 -> 1.0"),
         other => panic!("expected Double(1.0), got {other:?}"),
     }
 }
@@ -240,9 +231,9 @@ from n = cons n (from (n + 1.0));
 nth xs k = if k == 0.0 then case (head xs) of { Nothing -> 0.0; Just x -> x } else nth (tail xs) (k - 1.0);
 main = nth (from 10.0) 2.0;";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => {
-            assert_eq!(*x, 12.0, "nth 2 (from 10) -> 12.0")
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => {
+            assert_eq!(x, 12.0, "nth 2 (from 10) -> 12.0")
         }
         other => panic!("expected Double(12.0), got {other:?}"),
     }
@@ -259,10 +250,7 @@ main = take 2.0 (from 10.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
-            assert_eq!(
-                prog.arena().get(*h).unwrap(),
-                &rill_lang::arena::Value::Double(10.0)
-            );
+            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(10.0));
         }
         other => panic!("expected Cons head 10.0, got {other:?}"),
     }
@@ -277,9 +265,9 @@ from n = cons n (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 main = let xs = from 10.0 in headv (tail (tail xs));";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => {
-            assert_eq!(*x, 12.0, "let xs = from 10; headv (tail tail xs) -> 12.0")
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => {
+            assert_eq!(x, 12.0, "let xs = from 10; headv (tail tail xs) -> 12.0")
         }
         other => panic!("expected Double(12.0), got {other:?}"),
     }
@@ -294,10 +282,7 @@ fn complete_fibs_self_referential_local() {
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
-            assert_eq!(
-                prog.arena().get(*h).unwrap(),
-                &rill_lang::arena::Value::Double(0.0)
-            );
+            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(0.0));
         }
         other => panic!("expected Cons head 0.0, got {other:?}"),
     }
@@ -313,9 +298,9 @@ zipWith f xs ys = if case (head xs) of { Nothing -> 1.0; Just x -> x } == 999.0 
 fibs = cons 0.0 (cons 1.0 (zipWith (\a -> \b -> a + b) fibs (tail fibs)));
 main = case (head (tail (tail (tail (tail fibs))))) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => {
-            assert_eq!(*x, 3.0, "fibs[4] -> 3.0")
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => {
+            assert_eq!(x, 3.0, "fibs[4] -> 3.0")
         }
         other => panic!("expected Double(3.0), got {other:?}"),
     }
@@ -330,10 +315,7 @@ main = take 3.0 (repeat 42.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
-            assert_eq!(
-                prog.arena().get(*h).unwrap(),
-                &rill_lang::arena::Value::Double(42.0)
-            );
+            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(42.0));
         }
         other => panic!("expected Cons head 42.0, got {other:?}"),
     }
@@ -348,10 +330,7 @@ main = take 4.0 (iterate (\x -> x + 1.0) 0.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Cons(h, _) => {
-            assert_eq!(
-                prog.arena().get(*h).unwrap(),
-                &rill_lang::arena::Value::Double(0.0)
-            );
+            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(0.0));
         }
         other => panic!("expected Cons head 0.0, got {other:?}"),
     }
@@ -374,8 +353,8 @@ main = case (head (cons (1.0 + a) [])) of { Nothing -> 0.0; Just x -> x };";
 fn complete_mutual_recursion_evens_odd() {
     let src = "{-# MODE complete #-}\neven n = if n == 0.0 then 1.0 else odd (n - 1.0);\nodd n = if n == 0.0 then 0.0 else even (n - 1.0);\nmain = even 5.0;";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, 0.0, "even 5 -> 0.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, 0.0, "even 5 -> 0.0"),
         other => panic!("expected Double(0.0), got {other:?}"),
     }
 }
@@ -389,8 +368,8 @@ from n = cons n (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 main = headv (let x = from 10.0 in x);";
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, 10.0, "shared let thunk -> 10.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, 10.0, "shared let thunk -> 10.0"),
         other => panic!("expected Double(10.0), got {other:?}"),
     }
 }
@@ -405,8 +384,8 @@ even n = if n == 0.0 then 1.0 else odd (n - 1.0);
 odd  n = if n == 0.0 then 0.0 else even (n - 1.0);
 main = if 1.0 == 2.0 then even 4.0 else even 3.0;"#;
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, 0.0, "false arm: even 3 -> 0.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, 0.0, "false arm: even 3 -> 0.0"),
         other => panic!("expected Double(0.0), got {other:?}"),
     }
 }
@@ -418,8 +397,8 @@ even n = if n == 0.0 then 1.0 else odd (n - 1.0);
 odd  n = if n == 0.0 then 0.0 else even (n - 1.0);
 main = if 1.0 == 1.0 then even 4.0 else even 3.0;"#;
     let (prog, v) = eval_complete(src);
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(x) => assert_eq!(*x, 1.0, "true arm: even 4 -> 1.0"),
+    match un_double(&prog, prog.arena().get(v).unwrap()) {
+        Some(x) => assert_eq!(x, 1.0, "true arm: even 4 -> 1.0"),
         other => panic!("expected Double(1.0), got {other:?}"),
     }
 }

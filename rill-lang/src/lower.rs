@@ -1036,7 +1036,7 @@ impl<'a> Lowerer<'a> {
         //
         // The payload is `Value::Int` — the SAME word GHC stores: `I#` has no
         // runtime cost (measured: a register move, no allocation), so the
-        // constructor exists for the TYPE, and `Value::Int(7)` is at once `7#`
+        // constructor exists for the TYPE, and `Value::IntHash(7)` is at once `7#`
         // and `I# 7#`.
         if self.env.is_int_ty(&target) {
             let payload = self.fresh_value_reg();
@@ -1045,10 +1045,10 @@ impl<'a> Lowerer<'a> {
                 value: literal_to_i64(v),
             });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructData {
+            self.emit_value(ValueInstr::ValueConstructSum {
                 dst,
-                src: payload,
-                ty: crate::ir::ValueTyTag::Int,
+                ctor: 0,
+                payload: vec![payload],
             });
             return Ok((dst, target));
         }
@@ -1078,10 +1078,10 @@ impl<'a> Lowerer<'a> {
                 value: literal_to_f64(v),
             });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructData {
+            self.emit_value(ValueInstr::ValueConstructSum {
                 dst,
-                src: payload,
-                ty: crate::ir::ValueTyTag::Double,
+                ctor: 0,
+                payload: vec![payload],
             });
             return Ok((dst, target));
         }
@@ -1301,7 +1301,7 @@ impl<'a> Lowerer<'a> {
         if self.env.is_double_ty(&target) {
             // GHC 9.10.3: `a :: Double; a = 1.5` is `D# 1.5##` — the constructor
             // over the unboxed payload. `D#` carries no runtime cost either
-            // (measured: a register move, no allocation), so `Value::Double(1.5)`
+            // (measured: a register move, no allocation), so `Value::DoubleHash(1.5)`
             // is at once `1.5##` and `D# 1.5##`; the instruction exists for the
             // levity change the type system needs, not for the representation.
             let payload = self.fresh_value_reg();
@@ -1310,10 +1310,10 @@ impl<'a> Lowerer<'a> {
                 value: rational_to_f64(v),
             });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructData {
+            self.emit_value(ValueInstr::ValueConstructSum {
                 dst,
-                src: payload,
-                ty: crate::ir::ValueTyTag::Double,
+                ctor: 0,
+                payload: vec![payload],
             });
             return Ok((dst, target));
         }
@@ -5629,10 +5629,10 @@ impl<'a> Lowerer<'a> {
                             value: literal_to_i64(&-v),
                         });
                         let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueConstructData {
+                        self.emit_value(ValueInstr::ValueConstructSum {
                             dst,
-                            src: payload,
-                            ty: crate::ir::ValueTyTag::Int,
+                            ctor: 0,
+                            payload: vec![payload],
                         });
                         return Ok((dst, target));
                     }
@@ -5754,7 +5754,21 @@ impl<'a> Lowerer<'a> {
                     // type. No tail travels anywhere: the nested level finds its
                     // own entry under its own span.
                     if let Some(head_ty) = tys.first() {
-                        if tys.iter().all(|t| !matches!(t, ValueTy::Var(_))) {
+                        // CONCRETE means every component, not just the outer
+                        // constructor. MEASURED defect: a lambda over `map`
+                        // records `Con(#14, [Var(10), Var(11)])` — a `Tuple2`
+                        // whose FIELDS are still unresolved. The old test
+                        // (`!matches!(t, Var(_))`) saw the outer `Con` and let
+                        // the lambda take the recorded type, so `fst p` handed
+                        // `index` an unresolved variable, the `Ix` dispatch fell
+                        // back to `Double`, and the run died with
+                        // "`fromInteger` expects an `Integer` argument, got
+                        // Double". `is_concrete_ty` walks the components (the
+                        // same predicate the builtin-argument path uses), so a
+                        // type with a variable INSIDE is refused here and the
+                        // lambda falls through to the `pending`/`expected` arms,
+                        // which carry the context's type instead.
+                        if tys.iter().all(is_concrete_ty) {
                             let frag = self.lower_fragment(
                                 std::slice::from_ref(param),
                                 body,
@@ -6131,15 +6145,17 @@ impl<'a> Lowerer<'a> {
             ("arrayFromBuffer", 1) => ArrayFromBuffer,
             ("bufferFromArray", 1) => BufferFromArray,
             ("bufferFromDouble", 1) => BufferFromDouble,
-            ("arrayFromAssocs", 2) => {
-                // The M8 polymorphic constructor resolves against the bounds
-                // shape in the interpreter; mark lowering so the assembly step
-                // appends the synthetic hole fragment (one shared callable per
-                // array, pointing at a single faulting body).
+            ("arrayFromAssocs", 3) => {
+                // (bounds, size, flat assocs): the OFFSETS are computed in the
+                // language (`Data.Array.Base`'s `array`), so the primitive needs
+                // no shape inference — only the size for the hole fill and the
+                // bounds to store. Mark lowering so the assembly step appends
+                // the synthetic hole fragment (one shared callable per array,
+                // pointing at a single faulting body).
                 self.uses_array_hole = true;
                 ArrayFromAssocs
             }
-            ("arraySeed", 2) => ArraySeed,
+            ("arraySeed", 3) => ArraySeed,
             // `listRange (l, u)` — the inclusive Int range (the only
             // list-GENERATING primitive; `Ix.range` is built on it).
             ("listRange", 1) => ListRange,
@@ -6402,9 +6418,15 @@ impl<'a> Lowerer<'a> {
             // association-list element's `Pair` (second half), `arraySeed` off
             // its seed operand directly.
             "arrayFromAssocs" => {
+                // `(bounds, size, flat assocs)` — the ASSOCIATIONS are the third
+                // operand (the size is the second), so the element type is read
+                // from theirs. Reading `args[1]` (the `Int` size) produced
+                // `Array i Int` for a `Double` element and rejected the body
+                // with "has type `Array (Integer, Integer) Int`, but its
+                // signature declares `Array (Integer, Integer) Double`".
                 let index = self.env.pair_index_ty(args.first());
                 let elem = args
-                    .get(1)
+                    .get(2)
                     .and_then(|t| self.env.list_type_args(t))
                     .and_then(|i| i.first())
                     .map(|first| self.env.pair_second_ty(Some(first)));
@@ -6420,8 +6442,9 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             "arraySeed" => {
+                // `(bounds, size, seed)` — the SEED is the third operand.
                 let index = self.env.pair_index_ty(args.first());
-                let elem = args.get(1).cloned();
+                let elem = args.get(2).cloned();
                 Ok(ValueTy::Con(
                     self.env.intern("Array"),
                     vec![
@@ -9874,10 +9897,10 @@ impl<'a> Lowerer<'a> {
                     target: crate::ir::ValueTyTag::Int,
                 });
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstructData {
+                self.emit_value(ValueInstr::ValueConstructSum {
                     dst,
-                    src: payload,
-                    ty: crate::ir::ValueTyTag::Int,
+                    ctor: 0,
+                    payload: vec![payload],
                 });
                 Ok((dst, ValueTy::int_ty(&self.env)))
             }
@@ -9939,7 +9962,8 @@ impl<'a> Lowerer<'a> {
                     {
                         return Err(CompileError::Type {
                             msg: format!(
-                                "`fromInteger` expects an `Integer` argument, got {operand:?}"
+                                "`fromInteger` expects an `Integer` argument, got {}",
+                                self.env.type_spelling(&operand)
                             ),
                             span,
                         });
@@ -9975,10 +9999,10 @@ impl<'a> Lowerer<'a> {
                 let (dst, ret) = match target {
                     crate::ir::ValueTyTag::Int | crate::ir::ValueTyTag::Double => {
                         let lifted = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueConstructData {
+                        self.emit_value(ValueInstr::ValueConstructSum {
                             dst: lifted,
-                            src: dst,
-                            ty: target,
+                            ctor: 0,
+                            payload: vec![dst],
                         });
                         (lifted, ret)
                     }
@@ -10016,10 +10040,10 @@ impl<'a> Lowerer<'a> {
                 let (dst, ret) = match target {
                     crate::ir::ValueTyTag::Double => {
                         let lifted = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueConstructData {
+                        self.emit_value(ValueInstr::ValueConstructSum {
                             dst: lifted,
-                            src: dst,
-                            ty: target,
+                            ctor: 0,
+                            payload: vec![dst],
                         });
                         (lifted, ret)
                     }
@@ -12309,6 +12333,14 @@ impl<'a> Lowerer<'a> {
                         value: literal_to_i64(v),
                     }),
                 }
+                // `Integer`'s constant is ALREADY a lifted `Sum` (its three
+                // constructors are named); `Int`/`Double` constants are bare
+                // payloads and must be lifted to compare against the scrutinee.
+                let lit_reg = if self.env.is_integer_ty(vty) {
+                    lit_reg
+                } else {
+                    self.emit_lift_literal(lit_reg)
+                };
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
             Pattern::FractionalLit(v, _) => {
@@ -12317,6 +12349,12 @@ impl<'a> Lowerer<'a> {
                     dst: lit_reg,
                     value: rational_to_f64(v),
                 });
+                // A `Double` scrutinee is `Sum(D#, [Double#])` — a LIFTED value —
+                // so the constant must be lifted the same way. The bare
+                // `ValueConstDouble` is the UNLIFTED `Double#`, and comparing it
+                // against a constructor never matches (measured: `f 2 = 5.0`
+                // fell through to `f p = p` and answered `2.0` for `f 2`).
+                let lit_reg = self.emit_lift_literal(lit_reg);
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
             Pattern::LitStr(v) => {
@@ -12335,6 +12373,8 @@ impl<'a> Lowerer<'a> {
                     dst: lit_reg,
                     value: *c as u32 as i64,
                 });
+                // `data Char = C# Char#`: lift the code point into its constructor.
+                let lit_reg = self.emit_lift_literal(lit_reg);
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
             Pattern::Ctor(name, args) => {
@@ -12564,6 +12604,30 @@ impl<'a> Lowerer<'a> {
             p = inner;
         }
         reg
+    }
+
+    /// Lift a scalar literal payload into its declared constructor.
+    ///
+    /// `ValueConstInt`/`ValueConstDouble` build the UNLIFTED payload (`Int#`,
+    /// `Double#`), exactly as GHC's `42#`/`42.0##`; the declared type is
+    /// `data Int = I# Int#` / `data Double = D# Double#`, i.e. a `Sum` over that
+    /// payload. A comparison against a typed scrutinee must therefore see the
+    /// lifted form — a bare payload is a DIFFERENT value shape and never matches
+    /// (measured: the literal-pattern arm `f 2 = …` fell through for a
+    /// `Double` scrutinee).
+    ///
+    /// The tag is 0 because `I#` and `D#` are the FIRST (only) constructor of
+    /// their type — the same "constructor index" encoding every declared type
+    /// uses, and the reason `ValueConstructSum` can serve both builtin and user
+    /// types with ONE mechanism.
+    fn emit_lift_literal(&mut self, src: usize) -> usize {
+        let dst = self.fresh_value_reg();
+        self.emit_value(ValueInstr::ValueConstructSum {
+            dst,
+            ctor: 0,
+            payload: vec![src],
+        });
+        dst
     }
 
     /// Emit the literal-equality test for a matched scalar: `ValueCompare { Eq }`
@@ -15474,8 +15538,7 @@ mod gap_od64_double_is_a_constructor {
     fn a_double_literal_is_a_constructor_over_an_unboxed_payload() {
         let got = instrs(&ir_of("module Test where\nentry = 1.5;"));
         assert!(
-            got.iter().any(|i| i.contains("ValueConstructSum"))
-                || got.iter().any(|i| i.contains("ValueConstructData")),
+            got.iter().any(|i| i.contains("ValueConstructSum")),
             "OD-64: a `Double` literal must be WRAPPED (GHC: `D# 1.5##`), so the type's value and \
              the machine primitive are not one thing; got: {got:?}"
         );
@@ -15513,13 +15576,18 @@ mod gap_od64_double_is_a_constructor {
             2,
             "an `Integer` literal is a payload PLUS an `IS` box; got: {integer:?}"
         );
+        // OD-64 is CLOSED for `Double` too: `data Double = D# Double#` gives the
+        // type and the machine primitive separate instructions, exactly like
+        // `Integer`'s `IS` over its payload. GHC's Core is `D# 1.5##` — a
+        // constructor over an unboxed double — so two instructions is the
+        // faithful count, not a fusion that will have to be undone.
         assert_eq!(
             double
                 .iter()
                 .filter(|i| i.contains("ValueConstDouble") || i.contains("ValueConstructSum"))
                 .count(),
-            1,
-            "a `Double` literal is ONE fused constant — the box is not an instruction, so OD-64 is open; got: {double:?}"
+            2,
+            "a `Double` literal is a payload PLUS a `D#` box; got: {double:?}"
         );
     }
 }

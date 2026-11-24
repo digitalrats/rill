@@ -24,8 +24,8 @@ fn run(src: &str) -> f64 {
     let prog = eval_with(decls, expr, ffi).expect("the program must compile and run");
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v) {
-        Some(rill_lang::arena::Value::Double(x)) => *x,
-        Some(rill_lang::arena::Value::Int(i)) => *i as f64,
+        Some(rill_lang::arena::Value::DoubleHash(x)) => *x,
+        Some(rill_lang::arena::Value::IntHash(i)) => *i as f64,
         other => panic!("expected a number, got {other:?}"),
     }
 }

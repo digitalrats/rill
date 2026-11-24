@@ -18,10 +18,10 @@ fn run(src: &str) -> WorldState<f32, 256> {
 }
 
 fn out_float(prog: &WorldState<f32, 256>) -> f64 {
-    match prog.arena().get(prog.result().unwrap()).unwrap() {
-        rill_lang::arena::Value::Double(n) => *n,
-        other => panic!("expected Double, got {other:?}"),
-    }
+    // `data Double = D# Double#`, so a typed result is `Sum(D#, [Double#])`;
+    // the number is one projection down, which is what `un_double` reads.
+    let v = prog.arena().get(prog.result().unwrap()).unwrap();
+    un_double(prog, v).unwrap_or_else(|| panic!("expected Double, got {v:?}"))
 }
 
 /// Compile `src` on a thread with a generous stack and report whether it
@@ -59,12 +59,12 @@ fn value_tuple_is_pair() {
         rill_lang::arena::Value::Sum(_, fields) => {
             assert_eq!(fields.len(), 2);
             assert_eq!(
-                prog.arena().get(fields[0]).unwrap(),
-                &rill_lang::arena::Value::Double(1.0)
+                un_double(&prog, prog.arena().get(fields[0]).unwrap()),
+                Some(1.0)
             );
             assert_eq!(
                 prog.arena().get(fields[1]).unwrap(),
-                &rill_lang::arena::Value::Double(2.0)
+                &rill_lang::arena::Value::DoubleHash(2.0)
             );
         }
         other => panic!("expected Tuple2 Record, got {other:?}"),

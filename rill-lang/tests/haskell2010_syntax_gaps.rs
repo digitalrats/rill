@@ -44,18 +44,43 @@ fn list_of(decls: &str, expr: &str) -> Vec<f64> {
     let start = world.result().expect("the program produced no result");
     list_elems(&world, start)
         .iter()
-        .map(|r| match world.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
+        .map(|r| {
+            let v = world.arena().get(*r).expect("element resolves");
+            un_double(&world, v).unwrap_or_else(|| panic!("expected a Double element, got {v:?}"))
         })
         .collect()
 }
 
 /// The `Double` payload of the value expression.
 fn float_of(decls: &str, expr: &str) -> f64 {
-    match value_of(decls, expr) {
-        Value::Double(f) => f,
-        other => panic!("expected a Double result, got {other:?}"),
+    let world = eval(decls, expr).expect("the source must compile and run");
+    let v = out_value(&world);
+    un_double(&world, &v).unwrap_or_else(|| panic!("expected a Double result, got {v:?}"))
+}
+
+/// Assert `decls` + `expr` evaluates to the LIFTED `Int` `want`.
+///
+/// `data Int = I# Int#`, so a typed `Int` result is `Sum(I#, [Int#])` — GHC's
+/// `unI#` is the single projection that reads it.
+fn assert_int(decls: &str, expr: &str, want: i64) {
+    let world = eval(decls, expr).expect("the source must compile and run");
+    let v = out_value(&world);
+    match un_int(&world, &v) {
+        Some(got) => assert_eq!(got, want, "`{expr}` produced {v:?}"),
+        None => panic!("expected an Int result for `{expr}`, got {v:?}"),
+    }
+}
+
+/// Assert `decls` + `expr` evaluates to the LIFTED `Double` `want`.
+///
+/// `data Double = D# Double#`, so a typed result is `Sum(D#, [Double#])`: the
+/// number is one projection down, never a bare `DoubleHash`.
+fn assert_float(decls: &str, expr: &str, want: f64) {
+    let world = eval(decls, expr).expect("the source must compile and run");
+    let v = out_value(&world);
+    match un_double(&world, &v) {
+        Some(got) => assert_eq!(got, want, "`{expr}` produced {v:?}"),
+        None => panic!("expected a Double result for `{expr}`, got {v:?}"),
     }
 }
 
@@ -74,10 +99,7 @@ mod backticks {
     #[test]
     fn backtick_infix_application() {
         // `` 1.0 `add` 2.0 `` desugars to `add 1.0 2.0`.
-        assert_eq!(
-            value_of("add a b = a + b;", "1.0 `add` 2.0"),
-            Value::Double(3.0)
-        );
+        assert_float("add a b = a + b;", "1.0 `add` 2.0", 3.0);
     }
 
     #[test]
@@ -85,15 +107,13 @@ mod backticks {
         // A backticked function has default fixity `infixl 9`, so it binds
         // tighter than every builtin operator including `*` (`infixl 7`):
         // `2.0 * 1.0 `add` 2.0` ≡ `2.0 * (add 1.0 2.0)` = 6.0.
-        assert_eq!(
-            value_of("add a b = a + b;", "2.0 * 1.0 `add` 2.0"),
-            Value::Double(6.0)
-        );
+        assert_float("add a b = a + b;", "2.0 * 1.0 `add` 2.0", 6.0);
         // ... while juxtaposed application still binds tighter than a backtick:
         // `1.0 `add` neg 2.0` ≡ `add 1.0 (neg 2.0)` = -1.0.
-        assert_eq!(
-            value_of("add a b = a + b; neg x = 0.0 - x;", "1.0 `add` neg 2.0"),
-            Value::Double(-1.0)
+        assert_float(
+            "add a b = a + b; neg x = 0.0 - x;",
+            "1.0 `add` neg 2.0",
+            -1.0,
         );
     }
 
@@ -139,15 +159,13 @@ mod list_append {
     /// `f = (where) 1.0` → same), so there was no call form to protect.
     #[test]
     fn a_where_before_a_parenthesised_definition_is_still_a_keyword() {
-        assert_eq!(
-            value_of(
-                "module M (mk) where\n(++) a b = a * 10.0 + b;\nmk = 1.0 ++ 2.0;",
-                "mk"
-            ),
-            // `1.0 * 10.0 + 2.0`, i.e. the user `++` applied ONCE — the point is
-            // that the definition PARSED, so the value is whatever that operator
-            // computes.
-            Value::Double(12.0)
+        // `1.0 * 10.0 + 2.0`, i.e. the user `++` applied ONCE — the point is
+        // that the definition PARSED, so the value is whatever that operator
+        // computes.
+        assert_float(
+            "module M (mk) where\n(++) a b = a * 10.0 + b;\nmk = 1.0 ++ 2.0;",
+            "mk",
+            12.0,
         );
     }
 
@@ -315,13 +333,10 @@ mod block_comments {
     fn nested_block_comment_is_skipped() {
         // Three levels of nesting, straddling a definition boundary.
         let decls = "{- outer {- middle {- deepest -} -} still outer -}\nx = 1.0;";
-        assert_eq!(value_of(decls, "x + 2.0"), Value::Double(3.0));
+        assert_float(decls, "x + 2.0", 3.0);
 
         // The same inside an expression, with code on both sides.
-        assert_eq!(
-            value_of("", "1.0 {- a {- b -} c -} + 2.0"),
-            Value::Double(3.0)
-        );
+        assert_float("", "1.0 {- a {- b -} c -} + 2.0", 3.0);
     }
 
     #[test]
@@ -329,7 +344,7 @@ mod block_comments {
         // A multi-line comment is whitespace: the definitions before and after
         // it stay separate top-level definitions (layout must not fuse them).
         let decls = "x = 1.0;\n{- a comment\n   spanning {- two -}\n   lines -}\ny = 2.0;";
-        assert_eq!(value_of(decls, "x + y"), Value::Double(3.0));
+        assert_float(decls, "x + y", 3.0);
     }
 
     #[test]
@@ -363,7 +378,7 @@ mod pragmas {
         // caps deeper recursion independently of this change.)
         let decls = "{-# MODE complete #-}\n\
                     sum_to n = if n == 0.0 then 0.0 else n + sum_to (n - 1.0);";
-        assert_eq!(value_of(decls, "sum_to 2.0"), Value::Double(3.0));
+        assert_float(decls, "sum_to 2.0", 3.0);
     }
 
     #[test]
@@ -373,7 +388,7 @@ mod pragmas {
         let decls = "{- a leading comment -}\n\
                     {-# MODE complete #-}\n\
                     sum_to n = if n == 0.0 then 0.0 else n + sum_to (n - 1.0);";
-        assert_eq!(value_of(decls, "sum_to 2.0"), Value::Double(3.0));
+        assert_float(decls, "sum_to 2.0", 3.0);
     }
 
     #[test]
@@ -403,27 +418,19 @@ mod where_clause_scope {
     #[test]
     fn where_sees_the_declaration_parameters() {
         // `g` closes over `x`; `f 1.0` = 1.0 + 1.0.
-        assert_eq!(
-            value_of("f x = g where { g = x + 1.0; };", "f 1.0"),
-            Value::Double(2.0)
-        );
+        assert_float("f x = g where { g = x + 1.0; };", "f 1.0", 2.0);
         // A parameterised `where` binding closes over it too.
-        assert_eq!(
-            value_of("f x = g 1.0 where { g y = y + x; };", "f 1.0"),
-            Value::Double(2.0)
-        );
+        assert_float("f x = g 1.0 where { g y = y + x; };", "f 1.0", 2.0);
         // Two parameters, one of them used only inside the `where` clause.
-        assert_eq!(
-            value_of("f x z = g z where { g y = y + x; };", "f 1.0 2.0"),
-            Value::Double(3.0)
-        );
+        assert_float("f x z = g z where { g y = y + x; };", "f 1.0 2.0", 3.0);
     }
 
     #[test]
     fn where_bindings_are_visible_in_the_body() {
-        assert_eq!(
-            value_of("f x = g 10.0 where { g y = y * h; h = x + 1.0; };", "f 1.0"),
-            Value::Double(20.0)
+        assert_float(
+            "f x = g 10.0 where { g y = y * h; h = x + 1.0; };",
+            "f 1.0",
+            20.0,
         );
     }
 
@@ -431,20 +438,15 @@ mod where_clause_scope {
     fn where_captures_only_the_enclosing_lambda_parameters() {
         // `where` around the CURRIED nest (`f x y = … where …`) sees both
         // parameters.
-        assert_eq!(
-            value_of("f x y = g where { g = x * 10.0 + y; };", "f 2.0 3.0"),
-            Value::Double(23.0)
-        );
+        assert_float("f x y = g where { g = x * 10.0 + y; };", "f 2.0 3.0", 23.0);
         // `where` written around an EXPLICIT lambda captures nothing from it:
         // `f = \x -> e where { g = … }` leaves `x` out of the `where`'s scope,
         // so the `where` body sees only globals. The value proves the `x`
         // inside the `where` is the GLOBAL `x` (= 100.0), not the λ-parameter.
-        assert_eq!(
-            value_of(
-                "x = 100.0; f = \\y -> z + y where { z = x + 1.0; };",
-                "f 1.0"
-            ),
-            Value::Double(102.0)
+        assert_float(
+            "x = 100.0; f = \\y -> z + y where { z = x + 1.0; };",
+            "f 1.0",
+            102.0,
         );
     }
 
@@ -452,12 +454,10 @@ mod where_clause_scope {
     fn where_inside_a_let_block_sees_the_let_bound_names() {
         // A `where` binding whose own right-hand side is a `let` expression,
         // over names bound in that `let`.
-        assert_eq!(
-            value_of(
-                "f x = g where { g = let { a = x + 1.0; } in a * 2.0; };",
-                "f 1.0"
-            ),
-            Value::Double(4.0)
+        assert_float(
+            "f x = g where { g = let { a = x + 1.0; } in a * 2.0; };",
+            "f 1.0",
+            4.0,
         );
     }
 }
@@ -474,24 +474,25 @@ mod function_guards {
         let decls = "f x | x > 0.0 = 1.0 | otherwise = 2.0;";
         // Both sides of the guard, so the test distinguishes a working guard
         // from one that always takes the first alternative.
-        assert_eq!(value_of(decls, "f 1.0"), Value::Double(1.0));
-        assert_eq!(value_of(decls, "f (0.0 - 1.0)"), Value::Double(2.0));
+        assert_float(decls, "f 1.0", 1.0);
+        assert_float(decls, "f (0.0 - 1.0)", 2.0);
     }
 
     #[test]
     fn guards_are_tried_in_source_order() {
         // `x > 1.0` is checked first: 2.0 takes the first body, 0.5 the second.
         let decls = "f x | x > 2.0 = 10.0 | x > 1.0 = 20.0 | otherwise = 30.0;";
-        assert_eq!(value_of(decls, "f 3.0"), Value::Double(10.0));
-        assert_eq!(value_of(decls, "f 1.5"), Value::Double(20.0));
-        assert_eq!(value_of(decls, "f 0.0"), Value::Double(30.0));
+        assert_float(decls, "f 3.0", 10.0);
+        assert_float(decls, "f 1.5", 20.0);
+        assert_float(decls, "f 0.0", 30.0);
     }
 
     #[test]
     fn guard_bodies_may_reference_the_parameters() {
-        assert_eq!(
-            value_of("f x | x > 0.0 = x * 2.0 | otherwise = 0.0 - x;", "f 3.0"),
-            Value::Double(6.0)
+        assert_float(
+            "f x | x > 0.0 = x * 2.0 | otherwise = 0.0 - x;",
+            "f 3.0",
+            6.0,
         );
     }
 
@@ -511,10 +512,7 @@ mod function_guards {
     fn a_literal_true_guard_counts_as_the_fallback() {
         // `otherwise` has no special status in the rule: a literal `true`
         // covers the definition just as well.
-        assert_eq!(
-            value_of("f x | x > 0.0 = 1.0 | true = 2.0;", "f (0.0 - 1.0)"),
-            Value::Double(2.0)
-        );
+        assert_float("f x | x > 0.0 = 1.0 | true = 2.0;", "f (0.0 - 1.0)", 2.0);
     }
 
     #[test]
@@ -537,19 +535,17 @@ mod function_guards {
     #[test]
     fn guards_combine_with_argument_patterns() {
         let decls = "f (Just x) | x > 2.0 = 10.0 | otherwise = 0.0; f Nothing = 99.0;";
-        assert_eq!(value_of(decls, "f (Just 3.0)"), Value::Double(10.0));
-        assert_eq!(value_of(decls, "f (Just 1.0)"), Value::Double(0.0));
-        assert_eq!(value_of(decls, "f Nothing"), Value::Double(99.0));
+        assert_float(decls, "f (Just 3.0)", 10.0);
+        assert_float(decls, "f (Just 1.0)", 0.0);
+        assert_float(decls, "f Nothing", 99.0);
     }
 
     #[test]
     fn where_scopes_over_a_guarded_equation() {
-        assert_eq!(
-            value_of(
-                "f x | x > 0.0 = x + y | otherwise = 0.0 where { y = 10.0; };",
-                "f 1.0"
-            ),
-            Value::Double(11.0)
+        assert_float(
+            "f x | x > 0.0 = x + y | otherwise = 0.0 where { y = 10.0; };",
+            "f 1.0",
+            11.0,
         );
     }
 }
@@ -567,8 +563,8 @@ mod argument_patterns {
         // The first equation wins for 0.0; the variable equation covers the
         // rest. Both directions are asserted, so a group that always took the
         // first (or the last) equation fails.
-        assert_eq!(value_of(decls, "f 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(decls, "f 3.0"), Value::Double(3.0));
+        assert_float(decls, "f 0.0", 1.0);
+        assert_float(decls, "f 3.0", 3.0);
     }
 
     #[test]
@@ -576,28 +572,22 @@ mod argument_patterns {
         // `f 0.0 0.0`, then `f 0.0 y`, then the catch-all — each more general
         // than the last, so a wrong order changes every answer.
         let decls = "f 0.0 0.0 = 1.0; f 0.0 y = 2.0; f x y = x + y;";
-        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(decls, "f 0.0 5.0"), Value::Double(2.0));
-        assert_eq!(value_of(decls, "f 5.0 6.0"), Value::Double(11.0));
+        assert_float(decls, "f 0.0 0.0", 1.0);
+        assert_float(decls, "f 0.0 5.0", 2.0);
+        assert_float(decls, "f 5.0 6.0", 11.0);
     }
 
     #[test]
     fn constructor_patterns_in_arguments() {
         let decls = "f Nothing = 1.0; f (Just x) = x;";
-        assert_eq!(value_of(decls, "f Nothing"), Value::Double(1.0));
-        assert_eq!(value_of(decls, "f (Just 3.0)"), Value::Double(3.0));
+        assert_float(decls, "f Nothing", 1.0);
+        assert_float(decls, "f (Just 3.0)", 3.0);
     }
 
     #[test]
     fn wildcard_and_integer_patterns_in_arguments() {
-        assert_eq!(
-            value_of("f 0 = 1.0; f 1 = 2.0; f _ = 3.0;", "f 1"),
-            Value::Double(2.0)
-        );
-        assert_eq!(
-            value_of("f 0 = 1.0; f 1 = 2.0; f _ = 3.0;", "f 7"),
-            Value::Double(3.0)
-        );
+        assert_float("f 0 = 1.0; f 1 = 2.0; f _ = 3.0;", "f 1", 2.0);
+        assert_float("f 0 = 1.0; f 1 = 2.0; f _ = 3.0;", "f 7", 3.0);
     }
 
     #[test]
@@ -628,20 +618,14 @@ mod standalone_signatures {
 
     #[test]
     fn standalone_type_signature() {
-        assert_eq!(
-            value_of("f :: Double -> Double;\nf x = x;", "f 2.0"),
-            Value::Double(2.0)
-        );
+        assert_float("f :: Double -> Double;\nf x = x;", "f 2.0", 2.0);
     }
 
     #[test]
     fn standalone_signature_types_the_parameters() {
         // The signature is a real constraint, not decoration: `Int -> Int`
         // makes the arithmetic integer arithmetic, so the result is an `Int`.
-        assert_eq!(
-            value_of("f :: Int -> Int;\nf x = x + 1;", "f 1"),
-            Value::Int(2)
-        );
+        assert_int("f :: Int -> Int;\nf x = x + 1;", "f 1", 2);
         // WITHOUT the signature the definition generalizes to
         // `forall a. Num a => a -> a` (GHC 9.10.3 measures exactly that), and at
         // `f 1` in a printing position the ambiguous `Num a` takes
@@ -659,43 +643,38 @@ mod standalone_signatures {
     #[test]
     fn standalone_signature_attaches_to_a_later_binding() {
         // The signature precedes its binding, separated by another declaration.
-        assert_eq!(
-            value_of("f :: Double -> Double;\ng = 5.0;\nf x = x + g;", "f 1.0"),
-            Value::Double(6.0)
+        assert_float(
+            "f :: Double -> Double;\ng = 5.0;\nf x = x + g;",
+            "f 1.0",
+            6.0,
         );
     }
 
     #[test]
     fn standalone_signature_attaches_to_an_equation_group() {
         let decls = "f :: Double -> Double;\nf 0.0 = 1.0; f x = x;";
-        assert_eq!(value_of(decls, "f 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(decls, "f 3.0"), Value::Double(3.0));
+        assert_float(decls, "f 0.0", 1.0);
+        assert_float(decls, "f 3.0", 3.0);
     }
 
     #[test]
     fn standalone_signature_attaches_to_a_guarded_group() {
         let decls = "f :: Double -> Double;\nf x | x > 0.0 = 1.0 | otherwise = 2.0;";
-        assert_eq!(value_of(decls, "f 1.0"), Value::Double(1.0));
-        assert_eq!(value_of(decls, "f (0.0 - 1.0)"), Value::Double(2.0));
+        assert_float(decls, "f 1.0", 1.0);
+        assert_float(decls, "f (0.0 - 1.0)", 2.0);
     }
 
     #[test]
     fn standalone_signature_needs_no_semicolon() {
         // Haskell layout: the signature ends where the next declaration begins.
-        assert_eq!(
-            value_of("f :: Double -> Double\nf x = x + 1.0\n", "f 1.0"),
-            Value::Double(2.0)
-        );
+        assert_float("f :: Double -> Double\nf x = x + 1.0\n", "f 1.0", 2.0);
     }
 
     #[test]
     fn a_signature_without_a_binding_declares_nothing() {
         // Nothing binds `g`, so the declaration is inert; the program still
         // compiles and evaluates its own expression.
-        assert_eq!(
-            value_of("g :: Double -> Double;", "1.0"),
-            Value::Double(1.0)
-        );
+        assert_float("g :: Double -> Double;", "1.0", 1.0);
     }
 }
 
@@ -709,13 +688,13 @@ mod operator_sections {
     #[test]
     fn operator_section_right() {
         // `(+ 1.0)` ≡ `\x -> x + 1.0`.
-        assert_eq!(value_of("", "(+ 1.0) 2.0"), Value::Double(3.0));
+        assert_float("", "(+ 1.0) 2.0", 3.0);
     }
 
     #[test]
     fn operator_section_left() {
         // `(1.0 +)` ≡ `\x -> 1.0 + x`.
-        assert_eq!(value_of("", "(1.0 +) 2.0"), Value::Double(3.0));
+        assert_float("", "(1.0 +) 2.0", 3.0);
     }
 
     #[test]
@@ -724,12 +703,12 @@ mod operator_sections {
         // operand took: `(10.0 -)` is `\x -> 10.0 - x` = 7.0, `(- 3.0)` (unary
         // negation, not a section) differs. The left section is the
         // discriminating case.
-        assert_eq!(value_of("", "(10.0 -) 3.0"), Value::Double(7.0));
+        assert_float("", "(10.0 -) 3.0", 7.0);
     }
 
     #[test]
     fn sections_are_usable_as_values() {
-        assert_eq!(value_of("inc = (+ 1.0);", "inc 41.0"), Value::Double(42.0));
+        assert_float("inc = (+ 1.0);", "inc 41.0", 42.0);
     }
 }
 
@@ -750,11 +729,11 @@ mod equation_order {
         // earlier — including 0.0, which the first two equations only cover for
         // their SECOND argument.
         let decls = "f 0.0 0.0 = 1.0; f 0.0 2.0 = 3.0; f x y = x + y;";
-        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(1.0));
-        assert_eq!(value_of(decls, "f 0.0 2.0"), Value::Double(3.0));
+        assert_float(decls, "f 0.0 0.0", 1.0);
+        assert_float(decls, "f 0.0 2.0", 3.0);
         // Not covered by either literal equation, so the catch-all runs.
-        assert_eq!(value_of(decls, "f 0.0 5.0"), Value::Double(5.0));
-        assert_eq!(value_of(decls, "f 5.0 6.0"), Value::Double(11.0));
+        assert_float(decls, "f 0.0 5.0", 5.0);
+        assert_float(decls, "f 5.0 6.0", 11.0);
     }
 
     #[test]
@@ -763,7 +742,7 @@ mod equation_order {
         // one is unreachable (Haskell warns about that; it does not warn about
         // the order above). The computed value proves which equation ran.
         let decls = "f x y = x + y; f 0.0 0.0 = 1.0;";
-        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(0.0));
+        assert_float(decls, "f 0.0 0.0", 0.0);
     }
 
     #[test]
@@ -772,17 +751,17 @@ mod equation_order {
         // `f 0.0 y` first (it covers 0.0 in the first position) and only then
         // `f x 0.0`.
         let decls = "f 0.0 y = 10.0 + y; f x 0.0 = 20.0 + x; f x y = x + y;";
-        assert_eq!(value_of(decls, "f 0.0 0.0"), Value::Double(10.0));
-        assert_eq!(value_of(decls, "f 1.0 0.0"), Value::Double(21.0));
-        assert_eq!(value_of(decls, "f 1.0 2.0"), Value::Double(3.0));
+        assert_float(decls, "f 0.0 0.0", 10.0);
+        assert_float(decls, "f 1.0 0.0", 21.0);
+        assert_float(decls, "f 1.0 2.0", 3.0);
     }
 
     #[test]
     fn a_where_block_belongs_to_its_own_equation() {
         // Each equation's `where` scopes over that equation only.
         let decls = "f 0.0 = y where { y = 10.0; }; f x = x;";
-        assert_eq!(value_of(decls, "f 0.0"), Value::Double(10.0));
-        assert_eq!(value_of(decls, "f 5.0"), Value::Double(5.0));
+        assert_float(decls, "f 0.0", 10.0);
+        assert_float(decls, "f 5.0", 5.0);
     }
 }
 

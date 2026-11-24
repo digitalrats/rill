@@ -19,8 +19,8 @@ use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 
 /// Compile and evaluate the `main` expression of `src` in a single run,
-/// returning its value.
-fn run_value(src: &str) -> Value {
+/// returning the world and its result value.
+fn run_value(src: &str) -> (WorldState<f32, 256>, Value) {
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -28,15 +28,21 @@ fn run_value(src: &str) -> Value {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    prog.arena().get(v).unwrap().clone()
+    let value = prog.arena().get(v).unwrap().clone();
+    (prog, value)
 }
 
 /// Compile and run `src`, returning `main`'s value as a number.
+///
+/// A lifted `Double`/`Int` is `Sum(D#, [Double#])` / `Sum(I#, [Int#])`, so the
+/// number is read through the constructor (`un_double`/`un_int`) rather than
+/// from the bare payload variant.
 fn run_num(src: &str) -> f64 {
-    match run_value(src) {
-        Value::Double(x) => x,
-        Value::Int(i) => i as f64,
-        other => panic!("expected a number, got {other:?}"),
+    let (prog, value) = run_value(src);
+    match (un_double(&prog, &value), un_int(&prog, &value)) {
+        (Some(x), _) => x,
+        (None, Some(i)) => i as f64,
+        _ => panic!("expected a number, got {value:?}"),
     }
 }
 
@@ -74,9 +80,10 @@ fn signature_less_array_accessor_reads_a_cell_in_complete() {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_mode::<256>(decls, expr, ffi, Mode::Complete).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    match prog.arena().get(v).unwrap().clone() {
-        Value::Double(x) => assert_eq!(x, 2.0),
-        other => panic!("expected a Double, got {other:?}"),
+    let value = prog.arena().get(v).unwrap().clone();
+    match un_double(&prog, &value) {
+        Some(x) => assert_eq!(x, 2.0),
+        None => panic!("expected a Double, got {value:?}"),
     }
 }
 

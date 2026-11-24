@@ -67,10 +67,8 @@ fn run(src: &str) -> f64 {
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    match prog.arena().get(v) {
-        Some(rill_lang::arena::Value::Double(x)) => *x,
-        other => panic!("expected Double, got {other:?}"),
-    }
+    let value = prog.arena().get(v).unwrap();
+    un_double(&prog, value).unwrap_or_else(|| panic!("expected Double, got {value:?}"))
 }
 
 #[test]

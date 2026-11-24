@@ -36,10 +36,11 @@ fn run(src: &str) -> f64 {
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    match prog.arena().get(v) {
-        Some(rill_lang::arena::Value::Double(x)) => *x,
-        Some(rill_lang::arena::Value::Int(i)) => *i as f64,
-        other => panic!("expected a number, got {other:?}"),
+    let value = prog.arena().get(v).unwrap();
+    match (un_double(&prog, value), un_int(&prog, value)) {
+        (Some(x), _) => x,
+        (None, Some(i)) => i as f64,
+        _ => panic!("expected a number, got {value:?}"),
     }
 }
 

@@ -39,19 +39,20 @@ fn complete(decls: &str, expr: &str) -> Result<Value, CompileError> {
 }
 
 /// The `Double` payload of a Strict-mode result.
+///
+/// `data Double = D# Double#`, so a typed result is `Sum(D#, [Double#])`; the
+/// payload is one projection down, which is what `un_double` reads.
 fn float_of(decls: &str, expr: &str) -> f64 {
-    match strict(decls, expr).expect("the source must compile and run") {
-        Value::Double(f) => f,
-        other => panic!("expected a Double result, got {other:?}"),
-    }
+    let world = eval(decls, expr).expect("the source must compile and run");
+    let v = out_value(&world);
+    un_double(&world, &v).unwrap_or_else(|| panic!("expected a Double result, got {v:?}"))
 }
 
-/// The `Int` payload of a Strict-mode result.
+/// The `Int` payload of a Strict-mode result — `Sum(I#, [Int#])`.
 fn int_of(decls: &str, expr: &str) -> i64 {
-    match strict(decls, expr).expect("the source must compile and run") {
-        Value::Int(i) => i,
-        other => panic!("expected an Int result, got {other:?}"),
-    }
+    let world = eval(decls, expr).expect("the source must compile and run");
+    let v = out_value(&world);
+    un_int(&world, &v).unwrap_or_else(|| panic!("expected an Int result, got {v:?}"))
 }
 
 /// The `String` payload of a Strict-mode result, as HOST TEXT.
@@ -69,9 +70,9 @@ fn list_of(decls: &str, expr: &str) -> Vec<f64> {
     let start = world.result().expect("the program produced no result");
     list_elems(&world, start)
         .iter()
-        .map(|r| match world.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
+        .map(|r| {
+            let v = world.arena().get(*r).expect("element resolves");
+            un_double(&world, v).unwrap_or_else(|| panic!("expected a Double element, got {v:?}"))
         })
         .collect()
 }
@@ -332,21 +333,21 @@ mod no_silent_list_answers {
         // only meaningful in Complete — hence the explicit mode.
         assert_eq!(
             complete("", "length (cons 1.0 (cons 2.0 []))").expect("must compile and run"),
-            Value::Int(2)
+            Value::IntHash(2)
         );
         assert_eq!(
             complete("", "length (cons 1.0 [])").expect("must compile and run"),
-            Value::Int(1)
+            Value::IntHash(1)
         );
         assert_eq!(
             complete("", "length (cons 1.0 (cons 2.0 (cons 3.0 [])))")
                 .expect("must compile and run"),
-            Value::Int(3)
+            Value::IntHash(3)
         );
         // `list` (the empty lazy list) is still 0.
         assert_eq!(
             complete("", "length []").expect("must compile and run"),
-            Value::Int(0)
+            Value::IntHash(0)
         );
     }
 
@@ -356,7 +357,7 @@ mod no_silent_list_answers {
         // the fix is in `length`, not in one call site.
         assert_eq!(
             complete("n = length (cons 4.0 (cons 5.0 []));", "n").expect("must compile and run"),
-            Value::Int(2)
+            Value::IntHash(2)
         );
     }
 
@@ -543,12 +544,12 @@ mod io_executable_path {
         // it must now answer `[1.0]`, matching Strict.
         assert_eq!(
             complete("", "length ([] ++ [1.0])").expect("empty append must work in Complete"),
-            Value::Int(1),
+            Value::IntHash(1),
         );
         // Order-sensitive: the appended element is present and last.
         assert_eq!(
             complete("", "length ([1.0] ++ [])").expect("empty right operand must work"),
-            Value::Int(1),
+            Value::IntHash(1),
         );
     }
 }

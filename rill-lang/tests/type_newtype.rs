@@ -28,7 +28,7 @@ fn newtype_constructor_is_erased() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(440.0),
+        &rill_lang::arena::Value::DoubleHash(440.0),
         "a newtype leaves no wrapper: the payload IS the value"
     );
 }
@@ -42,7 +42,7 @@ fn type_synonym_substitutes() {
     );
     let v = prog.result().unwrap();
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::Double(1.0));
+    assert_eq!(val, &rill_lang::arena::Value::DoubleHash(1.0));
 }
 
 #[test]
@@ -54,5 +54,5 @@ fn type_declaration_order_does_not_matter() {
     );
     let v = prog.result().unwrap();
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::Double(12.0));
+    assert_eq!(val, &rill_lang::arena::Value::DoubleHash(12.0));
 }

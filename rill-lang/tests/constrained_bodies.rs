@@ -472,7 +472,7 @@ fn an_ix_body_still_compiles() {
         .expect("the run must produce a single result");
     assert_eq!(
         world.arena().get(v),
-        Some(&rill_lang::arena::Value::Double(2.0)),
+        Some(&rill_lang::arena::Value::DoubleHash(2.0)),
         "`arr ! 1` must read the second element through the Ix bodies"
     );
 }

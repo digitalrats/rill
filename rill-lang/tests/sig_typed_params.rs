@@ -59,8 +59,8 @@ fn run_num(src: &str) -> f64 {
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap() {
-        Value::Double(x) => *x,
-        Value::Int(i) => *i as f64,
+        Value::DoubleHash(x) => *x,
+        Value::IntHash(i) => *i as f64,
         Value::Sum(..) => common::integer_value(&prog, prog.arena().get(v).unwrap())
             .to_string()
             .parse::<f64>()
@@ -136,5 +136,5 @@ fn signature_less_accessor_call_names_the_missing_annotation() {
     // and reads the array element.
     let src = "at a i :: Array Int Double -> Int -> Double = a ! i;\n\
                main = at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;";
-    assert_eq!(run_value(src), Value::Double(2.0));
+    assert_eq!(run_value(src), Value::DoubleHash(2.0));
 }

@@ -51,7 +51,7 @@ fn function_reference_calls_value_definition() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(5.0)
+        &rill_lang::arena::Value::DoubleHash(5.0)
     );
 }
 
@@ -142,7 +142,7 @@ fn value_function_with_match_body_calls_correct_arm() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(7.0)
+        &rill_lang::arena::Value::DoubleHash(7.0)
     );
 }
 

@@ -197,7 +197,7 @@ fn a_list_signature_runs_end_to_end() {
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(3)
+        &rill_lang::arena::Value::IntHash(3)
     );
 }
 

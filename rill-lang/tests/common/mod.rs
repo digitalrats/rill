@@ -85,6 +85,61 @@ pub fn out_value(world: &WorldState<f32, 256>) -> Value32 {
         .clone()
 }
 
+/// The `Double#` payload of a LIFTED `Double`, through the constructor.
+///
+/// `data Double = D# Double#`, so a lifted result is `Sum(D#, [Double#])` and
+/// the number is behind ONE projection — GHC's `unD#`. A test that matches
+/// `Value::DoubleHash` directly asserts the payload in a lifted position, which
+/// is the representation the language does not have; measured, every numeric
+/// assertion broke when `Int`/`Double` became real constructors.
+pub fn un_double(world: &WorldState<f32, 256>, v: &Value32) -> Option<f64> {
+    match v {
+        Value::DoubleHash(f) => Some(*f),
+        Value::Sum(_, fields) => fields
+            .first()
+            .and_then(|r| world.arena().get(*r))
+            .and_then(|p| match p {
+                Value::DoubleHash(f) => Some(*f),
+                _ => None,
+            }),
+        _ => None,
+    }
+}
+
+/// Assert a value is the LIFTED `Double` `want` — `Sum(D#, [Double#])`.
+///
+/// The assertion form of `un_double`, so a test states the NUMBER rather than
+/// pinning which arena variant carries it.
+pub fn assert_double(world: &WorldState<f32, 256>, v: &Value32, want: f64) {
+    match un_double(world, v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected a Double, got {v:?}"),
+    }
+}
+
+/// Assert a value is the LIFTED `Int` `want` — `Sum(I#, [Int#])`.
+pub fn assert_int(world: &WorldState<f32, 256>, v: &Value32, want: i64) {
+    match un_int(world, v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected an Int, got {v:?}"),
+    }
+}
+
+/// The `Int#` payload of a lifted `Int` — GHC's `unI#`.
+pub fn un_int(world: &WorldState<f32, 256>, v: &Value32) -> Option<i64> {
+    match v {
+        Value::IntHash(i) => Some(*i),
+        Value::Sum(_, fields) => fields
+            .first()
+            .and_then(|r| world.arena().get(*r))
+            .and_then(|p| match p {
+                Value::IntHash(i) => Some(*i),
+                _ => None,
+            }),
+        _ => None,
+    }
+}
+
 /// The run result as HOST TEXT.
 ///
 /// `String` is `[Char]` (§6.1.2), so the value is a cons chain of `C# Char#`
@@ -120,11 +175,24 @@ pub fn buffers(world: &WorldState<f32, 256>, dst: &mut [f32]) -> bool {
 /// test that wants the NUMBER must decode the representation. This is the ONE
 /// decoder in the test suite, so a change to the constructors lands in one place.
 pub fn integer_value(prog: &WorldState<f32, 256>, v: &Value32) -> num_bigint::BigInt {
+    // An `Int` is `Sum(I#, [Int#])` — tag 0 over an `Int#`, the SAME shape `IS`
+    // has, so tag 0 covers both (measured on GHC 9.10.3: `Int` and `Integer`
+    // share the tag and the payload and differ only in the static type). A
+    // nested `Sum` here means the caller handed an already-lifted value whose
+    // element is itself a sum, so unwrap one level first.
     match v {
         Value::Sum(tag, payload) => {
             let head = payload.first().and_then(|r| prog.arena().get(*r));
             match (tag, head) {
-                (0, Some(Value::Int(i))) => num_bigint::BigInt::from(*i),
+                (0, Some(Value::IntHash(i))) => num_bigint::BigInt::from(*i),
+                (0, Some(Value::Sum(_, inner))) => inner
+                    .first()
+                    .and_then(|r| prog.arena().get(*r))
+                    .and_then(|h| match h {
+                        Value::IntHash(i) => Some(num_bigint::BigInt::from(*i)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("expected an Int payload, got {v:?}")),
                 (1 | 2, Some(Value::Bytes(b))) => {
                     let sign = if *tag == 2 {
                         num_bigint::Sign::Minus
@@ -142,7 +210,7 @@ pub fn integer_value(prog: &WorldState<f32, 256>, v: &Value32) -> num_bigint::Bi
 
 pub fn integral(prog: &WorldState<f32, 256>, v: &Value32) -> i64 {
     match v {
-        Value::Int(i) => *i,
+        Value::IntHash(i) => *i,
         // `Integer` is a SUM now (`IS Int# | IP ByteArray# | IN ByteArray#`).
         // `IS(0, [Int#])` carries the value directly; `IP`/`IN` carry a byte
         // magnitude, which a bound that fits an `i64` never needs — but the
@@ -151,7 +219,7 @@ pub fn integral(prog: &WorldState<f32, 256>, v: &Value32) -> i64 {
         Value::Sum(tag, payload) => {
             let head = payload.first().and_then(|r| prog.arena().get(*r));
             match (tag, head) {
-                (0, Some(Value::Int(i))) => *i,
+                (0, Some(Value::IntHash(i))) => *i,
                 (1 | 2, Some(Value::Bytes(b))) => {
                     let sign = if *tag == 2 {
                         num_bigint::Sign::Minus

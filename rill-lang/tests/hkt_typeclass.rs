@@ -31,10 +31,8 @@ fn bump_over_maybe_matches() {
     ";
     let prog = run(src);
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(2.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 2.0);
 }
 
 #[test]
@@ -46,10 +44,8 @@ fn bump_over_list_is_compile_time_inlined() {
     ";
     let prog = run(src);
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(4)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_int(&prog, &value, 4);
 }
 
 #[test]
@@ -99,10 +95,7 @@ fn parameterized_user_sum_instance_is_accepted() {
     });
     rill_lang::test_eval(&ir, &mut world).unwrap();
     let r = world.result().unwrap();
-    assert_eq!(
-        world.arena().get(r).unwrap(),
-        &rill_lang::arena::Value::Double(2.0)
-    );
+    assert_double(&world, &world.arena().get(r).unwrap().clone(), 2.0);
 }
 
 #[test]
@@ -114,10 +107,8 @@ fn foldable_over_list() {
     ";
     let prog = run(src);
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(6.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 6.0);
 }
 
 #[test]
@@ -130,8 +121,6 @@ fn bump_over_user_parameterized_data() {
     ";
     let prog = run(src);
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(30.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 30.0);
 }

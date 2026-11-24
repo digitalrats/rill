@@ -63,7 +63,7 @@ fn typeclass_method_resolves_at_compile_time() {
     let prog = run(src);
     let v = prog.result().unwrap();
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::Double(1.0));
+    assert_double(&prog, &val, 1.0);
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn typeclass_selects_instance_by_argument_type() {
     let prog = run(src);
     let v = prog.result().unwrap();
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::Double(2.5));
+    assert_double(&prog, &val, 2.5);
 
     // The unpinned call is genuinely ambiguous and must NOT compile — the
     // divergence OD-47 recorded was this acceptance, not a wrong value.
@@ -322,10 +322,7 @@ fn user_def_shadows_builtin_eq_ord_method_names() {
     ";
     let prog = run(src);
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(6.0)
-    );
+    assert_double(&prog, &prog.arena().get(v).unwrap(), 6.0);
 }
 
 /// Infer the program and return the value type of the binding `x`, with the
@@ -620,7 +617,7 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     // through `fromInteger`, so it needs the field's type at `Ratio Int`.
     assert_eq!(
         run("r :: Ratio Int;\nr = Ratio { __ratioNum = 3, __ratioDen = 4 };\nq = signum r;\nmain = q.__ratioNum;"),
-        rill_lang::arena::Value::Int(1)
+        rill_lang::arena::Value::IntHash(1)
     );
 }
 
@@ -644,12 +641,11 @@ fn from_integral_is_from_integer_of_to_integer() {
             ForeignRegistry::<f32>::new(),
         )
         .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
-        world.arena().get(world.result().unwrap()).unwrap().clone()
+        let value = world.arena().get(world.result().unwrap()).unwrap().clone();
+        (world, value)
     };
-    assert_eq!(
-        run("x :: Double;\nx = fromIntegral (3 :: Int);\nmain = x;"),
-        rill_lang::arena::Value::Double(3.0)
-    );
+    let (w, value) = run("x :: Double;\nx = fromIntegral (3 :: Int);\nmain = x;");
+    assert_double(&w, &value, 3.0);
     let world = eval_with(
         "x :: Integer;\nx = fromIntegral (3 :: Int);",
         "x",
@@ -691,7 +687,7 @@ fn integral_division_satisfies_the_report_sign_laws() {
         )
         .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
         match world.arena().get(world.result().unwrap()).unwrap() {
-            rill_lang::arena::Value::Int(v) => *v,
+            rill_lang::arena::Value::IntHash(v) => *v,
             other => panic!("expected an Int, got {other:?}"),
         }
     };
@@ -871,11 +867,11 @@ fn an_open_expectation_defers_instead_of_failing() {
         )
         .unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"));
         match world.arena().get(world.result().unwrap()).unwrap() {
-            rill_lang::arena::Value::Double(v) => format!("Double({v})"),
+            rill_lang::arena::Value::DoubleHash(v) => format!("Double({v})"),
             v @ rill_lang::arena::Value::Sum(..) => {
                 format!("Integer({})", common::integer_value(&world, v))
             }
-            rill_lang::arena::Value::Int(v) => format!("Int({v})"),
+            rill_lang::arena::Value::IntHash(v) => format!("Int({v})"),
             other => panic!("expected a number, got {other:?}"),
         }
     };
@@ -1000,7 +996,7 @@ fn a_literal_at_a_builtin_buffer_parameter_is_that_buffers_constant() {
     let r = world.result().expect("the program produced no result");
     assert_eq!(
         world.arena().get(r).expect("live"),
-        &rill_lang::arena::Value::Int(256),
+        &rill_lang::arena::Value::IntHash(256),
         "the buffer's constant fills the whole block"
     );
     // A NON-literal still does not widen into a `Buffer` parameter.
@@ -1022,10 +1018,7 @@ fn a_constructor_class_method_section_is_a_curried_value() {
     "#;
     let prog = run(src);
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(2.0)
-    );
+    assert_double(&prog, &prog.arena().get(v).unwrap(), 2.0);
     // The SAME binding is usable at another container: the instance is selected
     // at each use site, not at the binding.
     //
@@ -1046,10 +1039,7 @@ fn a_constructor_class_method_section_is_a_curried_value() {
     "#;
     let prog = run(src);
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(2)
-    );
+    assert_int(&prog, &prog.arena().get(v).unwrap(), 2);
 }
 
 #[test]

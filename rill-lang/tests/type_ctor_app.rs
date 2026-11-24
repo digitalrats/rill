@@ -127,11 +127,11 @@ fn list_of_int_and_list_of_bool_are_both_constructible() {
     // `Bool` does; both spell the same one `Con` application, so a list of
     // either element type type-checks. (Whether `List Int` and `List Bool` are
     // DISTINCT is OD-18, out of scope here.)
-    assert_eq!(value_of("", "length [1.0, 2.0]"), Value::Int(2));
+    assert_eq!(value_of("", "length [1.0, 2.0]"), Value::IntHash(2));
     let decls = "data Color = Red | Green;";
     assert_eq!(
         value_of(decls, "length [Red, Green, Red]"),
-        Value::Int(3),
+        Value::IntHash(3),
         "a list of a declared sum type is constructible through the same `Con`"
     );
 }

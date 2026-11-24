@@ -43,9 +43,11 @@ fn run_with(src: &str, mode: Mode) -> Result<f64, String> {
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
     let prog = eval_mode::<256>(decls, expr, ffi, mode).map_err(|e| e.to_string())?;
     let v = prog.result().ok_or("no value output")?;
-    match prog.arena().get(v) {
-        Some(rill_lang::arena::Value::Double(x)) => Ok(*x),
-        other => Err(format!("expected Double, got {other:?}")),
+    let value = prog.arena().get(v).ok_or("dangling result")?;
+    // `data Double = D# Double#`: a typed result is `Sum(D#, [Double#])`.
+    match un_double(&prog, value) {
+        Some(x) => Ok(x),
+        None => Err(format!("expected Double, got {value:?}")),
     }
 }
 

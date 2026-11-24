@@ -19,7 +19,7 @@ use rill_lang::error::CompileError;
 ///
 /// `src` must bind `main` to the expression under test; the definitions before
 /// it are handed to [`eval_with`] as the definition group.
-fn run_value(src: &str) -> Value {
+fn run_value(src: &str) -> (WorldState<f32, 256>, Value) {
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -27,7 +27,8 @@ fn run_value(src: &str) -> Value {
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).expect("the program must compile and run");
     let v = prog.result().expect("the run must produce a single result");
-    prog.arena().get(v).unwrap().clone()
+    let value = prog.arena().get(v).unwrap().clone();
+    (prog, value)
 }
 
 /// Compile `src` and return the rejection message, failing the test if the
@@ -50,10 +51,11 @@ fn rejection(src: &str) -> String {
 /// `main`'s value as a number: value arithmetic preserves the `Int` track
 /// (`1 + 2` is `Int(3)`), so the assertion compares through `f64`.
 fn run_num(src: &str) -> f64 {
-    match run_value(src) {
-        Value::Double(x) => x,
-        Value::Int(i) => i as f64,
-        other => panic!("expected a number, got {other:?}"),
+    let (world, v) = run_value(src);
+    match (un_double(&world, &v), un_int(&world, &v)) {
+        (Some(x), _) => x,
+        (None, Some(i)) => i as f64,
+        _ => panic!("expected a number, got {v:?}"),
     }
 }
 

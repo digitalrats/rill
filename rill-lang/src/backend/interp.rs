@@ -712,6 +712,71 @@ const INTEGER_IS: u32 = 0;
 const INTEGER_IP: u32 = 1;
 const INTEGER_IN: u32 = 2;
 
+/// The `Int` sum's constructor tag: `data Int = I# Int#` (one constructor, so
+/// tag 0). Derived instances use the tag like any other declared type.
+const INT_I_HASH: u32 = 0;
+
+/// The `Double` sum's constructor tag: `data Double = D# Double#`.
+const DOUBLE_D_HASH: u32 = 0;
+
+/// The `Char` sum's constructor tag: `data Char = C# Char#`.
+const CHAR_C_HASH: u32 = 0;
+
+/// Lift an `Int#` payload into the `Int` CONSTRUCTOR — `I# x`.
+///
+/// GHC's `Int` is `data Int = I# Int#`, so a lifted `Int` is a constructor
+/// application over an unlifted payload, exactly as `Integer` is
+/// `Sum(IS | IP | IN, […])`. Building the `Sum` here is what makes `(+)` a
+/// CONSTRUCTOR (`I# (+# a b)`) rather than an operation on a bare leaf, and it
+/// is why `unI#` is a projection rather than a conversion.
+fn alloc_int<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    v: i64,
+) -> Option<ArenaRef> {
+    let payload = alloc_owned(ir, world, Value::IntHash(v))?;
+    match alloc_owned(ir, world, Value::Sum(INT_I_HASH, vec![payload])) {
+        Some(s) => Some(s),
+        None => {
+            world.arena.drop_ref(payload);
+            None
+        }
+    }
+}
+
+/// Lift a `Double#` payload into the `Double` constructor — `D# x`.
+fn alloc_double<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    v: f64,
+) -> Option<ArenaRef> {
+    let payload = alloc_owned(ir, world, Value::DoubleHash(v))?;
+    match alloc_owned(ir, world, Value::Sum(DOUBLE_D_HASH, vec![payload])) {
+        Some(s) => Some(s),
+        None => {
+            world.arena.drop_ref(payload);
+            None
+        }
+    }
+}
+
+/// The `Char#` payload of a code point, WITHOUT the `C#` constructor: a `Char`
+/// cell owns one `Sum(C#, …)`, and a cons chain needs the payload it wraps.
+fn alloc_char<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    c: char,
+) -> Option<ArenaRef> {
+    let payload = alloc_owned(ir, world, Value::CharHash(c as u32))?;
+    match alloc_owned(ir, world, Value::Sum(CHAR_C_HASH, vec![payload])) {
+        Some(s) => Some(s),
+        None => {
+            world.arena.drop_ref(payload);
+            None
+        }
+    }
+}
+
 /// The `ByteArray#` magnitude bytes for a value, zero-padded to whole 8-byte
 /// words. The ONE place the padding rule lives, so `integerToBytes` and the
 /// constructor encoder cannot disagree.
@@ -734,7 +799,7 @@ fn alloc_integer<T: Transcendental, const BUF: usize>(
     v: BigInt,
 ) -> Option<ArenaRef> {
     let (tag, payload) = match v.to_i64() {
-        Some(i) => (INTEGER_IS, Value::Int(i)),
+        Some(i) => (INTEGER_IS, Value::IntHash(i)),
         None if v.sign() == num_bigint::Sign::Minus => (
             INTEGER_IN,
             Value::Bytes(Box::new(integer_magnitude_bytes(&v))),
@@ -759,9 +824,47 @@ fn integer_of<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Option
     };
     let head = arena.get(*payload.first()?)?;
     match (*tag, head) {
-        (INTEGER_IS, Value::Int(i)) => Some(BigInt::from(*i)),
+        (INTEGER_IS, Value::IntHash(i)) => Some(BigInt::from(*i)),
         (INTEGER_IP, Value::Bytes(b)) => Some(BigInt::from_bytes_be(num_bigint::Sign::Plus, b)),
         (INTEGER_IN, Value::Bytes(b)) => Some(BigInt::from_bytes_be(num_bigint::Sign::Minus, b)),
+        _ => None,
+    }
+}
+
+/// The `Int#` payload of a LIFTED `Int` — GHC's `unI#`.
+///
+/// `data Int = I# Int#`, so a lifted `Int` is `Sum(I#, [Int#])` and the word is
+/// behind ONE projection. A bare `Value::IntHash` is accepted too, because that
+/// is what `ValueConstInt` builds: H2010 has no lifted `Int#`, so a payload can
+/// only reach here from hand-written IR.
+///
+/// Measured: `IS :: Int# -> Integer` gives `Integer` the SAME tag (0) and the
+/// SAME payload (`Int#`) as `I# :: Int# -> Int` — only the static type tells
+/// them apart. An untagged reader therefore cannot claim to know which it has;
+/// it reads the payload and reports the narrowest numeric track that carries the
+/// value, which is exact for every `Int` and exact for every `Integer` that
+/// fits `i64` (the bignum constructors `IP`/`IN` keep their own arm).
+fn un_int_hash<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Option<i64> {
+    match arena.get(r)? {
+        Value::IntHash(i) => Some(*i),
+        Value::Sum(_, payload) => match arena.get(*payload.first()?)? {
+            Value::IntHash(i) => Some(*i),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `Double#` payload of a LIFTED `Double` — GHC's `unD#`.
+///
+/// `data Double = D# Double#`: one constructor, tag 0, over the unboxed double.
+fn un_double_hash<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Option<f64> {
+    match arena.get(r)? {
+        Value::DoubleHash(f) => Some(*f),
+        Value::Sum(_, payload) => match arena.get(*payload.first()?)? {
+            Value::DoubleHash(f) => Some(*f),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -900,7 +1003,7 @@ fn buffer_len<T: Transcendental, const BUF: usize>(
 ///
 /// * `Value::Buffer(page)` — the page's own samples (no copy: the page IS the
 ///   region the allocator handed out earlier);
-/// * `Value::Double(x)` / `Value::Int(i)` — a SCALAR, broadcast over `len`
+/// * `Value::DoubleHash(x)` / `Value::IntHash(i)` — a SCALAR, broadcast over `len`
 ///   samples into a caller-owned scratch array.
 ///
 /// The borrow ends immediately (the caller copies into the algorithm's input),
@@ -929,14 +1032,14 @@ fn unbox_samples<'a, T: Transcendental, const BUF: usize>(
 ) -> Option<Unboxed<'a, T>> {
     match world.arena.get(value_ref)? {
         Value::Buffer(handle) => Some(Unboxed::Page(handle.clone())),
-        Value::Double(x) => {
+        Value::DoubleHash(x) => {
             let t = T::from_f64(*x);
             for s in scratch[..len].iter_mut() {
                 *s = t;
             }
             Some(Unboxed::Scalar(&scratch[..len]))
         }
-        Value::Int(i) => {
+        Value::IntHash(i) => {
             let t = T::from_f64(*i as f64);
             for s in scratch[..len].iter_mut() {
                 *s = t;
@@ -1320,7 +1423,7 @@ fn flatten_list_ref<T: Transcendental>(
 fn value_cmp_ref<T: Transcendental>(arena: &Arena<Value<T>>, a: &Value<T>, b: &Value<T>) -> i8 {
     use Value::*;
     match (a, b) {
-        (Int(x), Int(y)) => x.cmp(y) as i8,
+        (IntHash(x), IntHash(y)) => x.cmp(y) as i8,
         // An `Integer` is a SUM now, so the numeric order it needs is the
         // `ValueCompareBigInt` instruction's job (it decodes through
         // `integer_of`). Reaching here means a structural comparison was asked
@@ -1331,7 +1434,7 @@ fn value_cmp_ref<T: Transcendental>(arena: &Arena<Value<T>>, a: &Value<T>, b: &V
         // is transitive. A `partial_cmp`-with-`Equal`-fallback would be an
         // intransitive equivalence (NaN ≈ 3.0 but 3.0 < 5.0), breaking the
         // sorted Map/Set binary search.
-        (Double(x), Double(y)) => x.total_cmp(y) as i8,
+        (DoubleHash(x), DoubleHash(y)) => x.total_cmp(y) as i8,
         (String(x), String(y)) => x.cmp(y) as i8,
         (Sum(i, px), Sum(j, py)) => {
             let c = i.cmp(j) as i8;
@@ -1405,8 +1508,9 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         // Rank 0 belonged to the retired inline boolean arm. A boolean is now a
         // `Sum` like every other constructor value and takes the `Sum` rank;
         // the slot stays vacant rather than renumbering every later kind.
-        Int(_) => 1,
-        Double(_) => 2,
+        IntHash(_) => 1,
+        DoubleHash(_) => 2,
+        CharHash(_) => 2,
         String(_) => 3,
         Bytes(_) => 3,
         Sum(..) => 5,
@@ -1560,22 +1664,44 @@ fn arithmetic_operand_as<T: Transcendental, const BUF: usize>(
     let head = force(ir, world, r, drops);
     match world.arena.get(head) {
         Some(Value::Bottom) => ArithmeticOperand::Bottom,
-        Some(Value::Int(i)) => ArithmeticOperand::Int(*i),
-        Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
-        Some(Value::Sum(..)) => match target {
-            crate::ir::ValueTyTag::Int => integer_of(&world.arena, head)
-                .and_then(|i| i64::try_from(i).ok())
-                .map(ArithmeticOperand::Int)
-                .unwrap_or(ArithmeticOperand::Absent),
-            crate::ir::ValueTyTag::Integer => integer_of(&world.arena, head)
-                .map(ArithmeticOperand::Integer)
-                .unwrap_or(ArithmeticOperand::Absent),
-            // A `Sum` on the `Double` track is not a `Double`: the type said
-            // otherwise, so this is a lowering bug, not a number.
-            crate::ir::ValueTyTag::Double | crate::ir::ValueTyTag::Buffer => {
-                ArithmeticOperand::Absent
+        // A bare payload can only come from hand-written IR (H2010 has no
+        // lifted `Int#`/`Double#`), but reading it is harmless and keeps such
+        // IR working.
+        Some(Value::IntHash(i)) => ArithmeticOperand::Int(*i),
+        Some(Value::DoubleHash(f)) => ArithmeticOperand::Double(*f),
+        // Every LIFTED type is a constructor application, so the payload is one
+        // field down. `D#` is checked FIRST because it is unambiguous: `data
+        // Double = D# Double#` is the only type with an unboxed-double payload,
+        // whereas `I#` and `IS` share BOTH tag 0 and an `Int#` payload (measured
+        // on GHC 9.10.3) and are told apart only by the static type — which is
+        // exactly what `target` carries.
+        //
+        // Measured before this ordering: the recursive `f n = if n == 0.0 then
+        // 0.0 else f (n - 1.0)` resolves its `n` to `Integer` (§4.3.4
+        // defaulting) while the literal `1.0` is a `D#`, so a `Double` sum was
+        // fed to the `Integer` arm, `integer_of` answered `None`, and the run
+        // died with "arithmetic operand is absent" — a fault HEAD never showed
+        // because a bare `Value::Double` leaf matched before the sum arm.
+        Some(Value::Sum(_, fields)) => {
+            match fields.first().and_then(|p| world.arena.get(*p)) {
+                Some(Value::DoubleHash(f)) => ArithmeticOperand::Double(*f),
+                Some(_) => match target {
+                    crate::ir::ValueTyTag::Int => integer_of(&world.arena, head)
+                        .and_then(|i| i64::try_from(i).ok())
+                        .map(ArithmeticOperand::Int)
+                        .unwrap_or(ArithmeticOperand::Absent),
+                    crate::ir::ValueTyTag::Integer => integer_of(&world.arena, head)
+                        .map(ArithmeticOperand::Integer)
+                        .unwrap_or(ArithmeticOperand::Absent),
+                    // A `Double`-tracked sum without a `D#` payload is a declared
+                    // `data` that the program typed as `Double`: a lowering bug.
+                    crate::ir::ValueTyTag::Double | crate::ir::ValueTyTag::Buffer => {
+                        ArithmeticOperand::Absent
+                    }
+                },
+                None => ArithmeticOperand::Absent,
             }
-        },
+        }
         _ => ArithmeticOperand::Absent,
     }
 }
@@ -1607,28 +1733,62 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
     let head = force(ir, world, r, drops);
     match world.arena.get(head) {
         Some(Value::Bottom) => ArithmeticOperand::Bottom,
-        Some(Value::Int(i)) => ArithmeticOperand::Int(*i),
-        // A `Sum` is either the `Integer` family (`I#`/`IP`/`IN`) or a
-        // declared `data` value — and `Ratio` is the latter (`data Ratio a =
-        // a :% a`, tag 0). The Integer test runs FIRST because it reads the
-        // tag, so a Ratio does not answer `None` and stop the dispatch: an
-        // Integer-shaped tag wins, anything else falls through to the
-        // two-field ratio arm below.
-        Some(Value::Sum(..)) => match integer_of(&world.arena, head) {
-            Some(i) => ArithmeticOperand::Integer(i),
-            None => ratio_operand(&world.arena, head).unwrap_or(ArithmeticOperand::Absent),
-        },
-        Some(Value::Double(f)) => ArithmeticOperand::Double(*f),
+        Some(Value::IntHash(i)) => ArithmeticOperand::Int(*i),
+        // A `Sum` is a LIFTED value, and which declared type it is cannot be
+        // recovered from its tag: measured on GHC 9.10.3, `data Int = I# Int#`
+        // and `data Integer = IS Int# | …` both use tag 0 over an `Int#`
+        // payload, and a user `data Ratio a = a :% a` also uses tag 0. Only the
+        // static type tells them apart, which is exactly why this UNTAGGED
+        // reader classifies by the PAYLOAD it finds and never claims a type it
+        // cannot know:
+        //
+        // - `Int#` → an integral value that fits a machine word (exact for every
+        //   `Int`, and for every `Integer` the `IS` constructor holds);
+        // - `ByteArray#` under an `Integer` tag → the exact bignum;
+        // - `Double#` → `Double` (`D#` is tag 0 over an unboxed double);
+        // - two integral fields with a non-zero denominator → `Ratio`.
+        //
+        // Measured before this: `1.0 :: Double` is `Sum(0, [Double#])`, so the
+        // old order (`integer_of`, then `ratio_operand`) answered `Absent` for
+        // every `Double` and arithmetic faulted out.
+        Some(Value::Sum(_tag, fields)) => {
+            match fields.first().and_then(|p| world.arena.get(*p)) {
+                // `D# Double#` — one constructor, tag 0, over an unboxed double.
+                Some(Value::DoubleHash(f)) => ArithmeticOperand::Double(*f),
+                // `I# Int#`, `IS Int#` and the `IP`/`IN` bignums all decode
+                // through the ONE `Integer` reader, which reads the tag. It is
+                // exact for every one of them — and the ORIGINAL order
+                // (`integer_of`, then `Ratio`), so nothing but the `Double` arm
+                // changes here.
+                //
+                // Measured why `Double` had to move FIRST: `1.0 :: Double` is
+                // `Sum(0, [D# …])`, so the old order answered `Absent` for every
+                // `Double` and arithmetic faulted out.
+                _ => match integer_of(&world.arena, head) {
+                    Some(i) => ArithmeticOperand::Integer(i),
+                    // A declared `data` whose fields are not an `Integer`
+                    // payload: the two-field `Ratio` case (`data Ratio a =
+                    // a :% a`, tag 0).
+                    None => ratio_operand(&world.arena, head).unwrap_or(ArithmeticOperand::Absent),
+                },
+            }
+        }
+        Some(Value::DoubleHash(f)) => ArithmeticOperand::Double(*f),
         _ => ArithmeticOperand::Absent,
     }
 }
 
 /// Read a scalar value as `f64`: a Double reads directly, an Int widens.
 /// Non-numeric values (records, sums, closures, `Void`) read as `None`.
+///
+/// A LIFTED number is a constructor application (`data Double = D# Double#`),
+/// so the payload sits one projection down; `un_double_hash` performs it. A bare
+/// `Value::DoubleHash` is the UNLIFTED `Double#`, which only hand-written IR can
+/// put in a value position.
 fn value_to_f64<T: Transcendental>(v: &Value<T>) -> Option<f64> {
     match v {
-        Value::Double(f) => Some(*f),
-        Value::Int(i) => Some(*i as f64),
+        Value::DoubleHash(f) => Some(*f),
+        Value::IntHash(i) => Some(*i as f64),
         _ => None,
     }
 }
@@ -1730,7 +1890,8 @@ fn exec_value_arith<T: Transcendental, const BUF: usize>(
             ValueArith::Div => None,
         };
         if let Some(v) = int_result {
-            world.value_regs[dst] = alloc_owned(ir, world, Value::Int(v));
+            // The RESULT is a constructor application: `I# (+# a b)`.
+            world.value_regs[dst] = alloc_int(ir, world, v);
             return;
         }
     }
@@ -1817,7 +1978,8 @@ fn exec_value_arith<T: Transcendental, const BUF: usize>(
             return;
         }
     };
-    world.value_regs[dst] = alloc_owned(ir, world, Value::Double(result));
+    // The RESULT is a constructor application: `D# (+## a b)`.
+    world.value_regs[dst] = alloc_double(ir, world, result);
 }
 
 /// The unary numeric operation of a [`ValueInstr::ValueNegate`]-family
@@ -1902,7 +2064,7 @@ fn exec_value_unary<T: Transcendental, const BUF: usize>(
                 ValueUnOp::Signum => i.signum(),
                 ValueUnOp::Recip => unreachable!("checked above"),
             };
-            Value::Int(out)
+            Value::IntHash(out)
         }
         ArithmeticOperand::Integer(i) => {
             if value_un_yields_double(op) {
@@ -1939,7 +2101,7 @@ fn exec_value_unary<T: Transcendental, const BUF: usize>(
             }
             return;
         }
-        ArithmeticOperand::Double(f) => Value::Double(match op {
+        ArithmeticOperand::Double(f) => Value::DoubleHash(match op {
             ValueUnOp::Negate => -f,
             ValueUnOp::Abs => f.abs(),
             ValueUnOp::Signum => signum_f64(f),
@@ -2152,7 +2314,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
         // 64-bit answer.
         // `Int` as the TARGET is reached from `fromEnum :: a -> Int` and from a
         // FIXED `Int` position: both narrow a lifted `Integer` to a machine word
-        // and then lift it with `I#` (see `ValueConstructData`).
+        // and then lift it with `I#` (see `ValueConstructSum`).
         //
         // The DOMAIN is an `Integer` only. Measured on GHC 9.10.3 in plain
         // Haskell 2010: `fromInteger :: Integer -> a` is
@@ -2176,7 +2338,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            world.value_regs[dst + base] = alloc_owned(ir, world, Value::Int(out));
+            world.value_regs[dst + base] = alloc_owned(ir, world, Value::IntHash(out));
         }
         crate::ir::ValueTyTag::Integer => {
             let out = match v {
@@ -2215,7 +2377,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            world.value_regs[dst + base] = alloc_owned(ir, world, Value::Double(out));
+            world.value_regs[dst + base] = alloc_owned(ir, world, Value::DoubleHash(out));
         }
         crate::ir::ValueTyTag::Buffer => {
             let out = match v {
@@ -2288,7 +2450,7 @@ fn exec_value_from_rational<T: Transcendental, const BUF: usize>(
                 // so a `Rational` reaching it is a typing bug: keep the only
                 // honest answer rather than silently truncating.
                 _ => {
-                    world.value_regs[dst + base] = alloc_owned(ir, world, Value::Double(exact));
+                    world.value_regs[dst + base] = alloc_owned(ir, world, Value::DoubleHash(exact));
                 }
             }
         }
@@ -2394,7 +2556,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     // Payloads are pooled (no per-tick heap allocation).
                     world.value_regs[*dst + base] =
                         if matches!(world.arena.get(cr), Some(&Value::Void)) {
-                            alloc_owned(ir, world, Value::Double(0.0))
+                            alloc_owned(ir, world, Value::DoubleHash(0.0))
                         } else {
                             alloc_copy_slot(ir, world, cr)
                         };
@@ -2436,7 +2598,12 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             }
         }
         ValueInstr::ValueConstInt { dst, value } => {
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(*value));
+            // The LITERAL is the unlifted payload `42#`. The lifted value comes
+            // from `I#` (`ValueConstructSum`), exactly as GHC's Core reads
+            // `f = I# 42#`. Measured: `f :: Int; f = 42#` alone is illegal at
+            // top level ("bindings for unlifted types aren't allowed"), so a
+            // payload is never a value in a lifted position.
+            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::IntHash(*value));
         }
         ValueInstr::ValueConstInteger { dst, value } => {
             // Release the previous occupant first: the payload is a heap
@@ -2471,7 +2638,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     } else {
                         1
                     };
-                    world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Int(tag));
+                    world.value_regs[*dst + base] = alloc_owned(ir, world, Value::IntHash(tag));
                 }
                 None => latch_fault(ir, world, "`integerTag` needs an Integer operand"),
             }
@@ -2490,7 +2657,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 Some(big) => {
                     let bytes = big.bits().div_ceil(64) * 8;
                     world.value_regs[*dst + base] =
-                        alloc_owned(ir, world, Value::Int(bytes as i64));
+                        alloc_owned(ir, world, Value::IntHash(bytes as i64));
                 }
                 None => latch_fault(
                     ir,
@@ -2572,7 +2739,9 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 alloc_owned(ir, world, Value::Bytes(Box::new(value.clone())));
         }
         ValueInstr::ValueConstDouble { dst, value } => {
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(*value));
+            // The LITERAL is the unlifted payload `42.0##`; `D#` lifts it.
+            // GHC's Core for `f :: Double; f = 42.0` is `f = D# 42.0##`.
+            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::DoubleHash(*value));
         }
         ValueInstr::ValueAdd { dst, a, b, target } => exec_value_arith(
             ir,
@@ -2686,7 +2855,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             let res = match (ar, br) {
                 (Some(x), Some(y)) => match (world.arena.get(x), world.arena.get(y)) {
                     (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => Some(Value::Bottom),
-                    _ => Some(Value::Int(i64::from(value_cmp(&world.arena, x, y)))),
+                    _ => Some(Value::IntHash(i64::from(value_cmp(&world.arena, x, y)))),
                 },
                 _ => None,
             };
@@ -2734,19 +2903,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         // `Ref`'s own register that a second use still needs.
         //
         // A `Bottom` payload stays bottom: `I# ⊥` is ⊥ in GHC too.
-        ValueInstr::ValueConstructData { dst, src, ty: _ } => {
-            if *dst != *src {
-                if let Some(old) = world.value_regs[*dst + base].take() {
-                    drops.push(old);
-                }
-                world.value_regs[*dst + base] = world
-                    .value_regs
-                    .get(*src + base)
-                    .copied()
-                    .flatten()
-                    .and_then(|r| copy_owned(ir, world, r));
-            }
-        }
         ValueInstr::ValueProject { dst, slot, field } => {
             match forced_operand(ir, world, *slot + base, drops) {
                 Some(rec) => {
@@ -3138,7 +3294,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         ValueInstr::ValueReadParam { dst, idx } => {
             let v = param_at(ir, world, *idx);
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Double(v));
+            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::DoubleHash(v));
         }
         ValueInstr::ValueConstString { dst, value } => {
             world.value_regs[*dst + base] = chars_to_chain(ir, world, value);
@@ -3499,15 +3655,16 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         ValueInstr::ValueBufferFill { dst, src } => {
             // Broadcast a scalar Double value register into a buffer constant.
             let n = world.block_len;
+            // A LIFTED `Double` is `Sum(D#, [Double#])` and a lifted `Int` is
+            // `Sum(I#, [Int#])`, so the payload sits one projection down; the
+            // bare variants are the UNLIFTED primitives a typed program never
+            // puts in a value position. Measured: reading `Value::DoubleHash`
+            // alone faulted with "buffer fill from an absent or non-numeric
+            // operand" for every `smooth`/`square` program once `D#` became a
+            // constructor.
             let v = match world.value_regs.get(*src + base).copied().flatten() {
-                Some(r) => match world.arena.get(r) {
-                    Some(Value::Double(f)) => Some(*f),
-                    Some(Value::Int(i)) => Some(*i as f64),
-                    // A non-numeric scalar is a fault, not a zero-filled buffer:
-                    // the latter is a plausible-looking signal built from
-                    // nothing.
-                    _ => None,
-                },
+                Some(r) => un_double_hash(&world.arena, r)
+                    .or_else(|| un_int_hash(&world.arena, r).map(|i| i as f64)),
                 None => None,
             };
             let Some(v) = v else {
@@ -3707,7 +3864,7 @@ fn chars_to_chain<T: Transcendental, const BUF: usize>(
         // A `Char` is `C# Char#` — a DECLARED constructor over an unlifted
         // payload — never a bare `Int`. Building the tag here is what lets
         // `Show`'s list kernel tell a character from a number.
-        let payload = alloc_owned(ir, world, Value::Int(ch as u32 as i64))?;
+        let payload = alloc_owned(ir, world, Value::IntHash(ch as u32 as i64))?;
         let cell = match alloc_owned(ir, world, Value::Sum(0, vec![payload])) {
             Some(c) => c,
             None => {
@@ -3741,7 +3898,7 @@ fn chain_to_text<T: Transcendental, const BUF: usize>(
                             // unlifted code point. Nothing else is a Char.
                             Some(Value::Sum(0, fields)) if !fields.is_empty() => {
                                 match world.arena.get(fields[0]) {
-                                    Some(Value::Int(cp)) => out.push(
+                                    Some(Value::IntHash(cp)) => out.push(
                                         char::from_u32(*cp as u32)
                                             .unwrap_or(char::REPLACEMENT_CHARACTER),
                                     ),
@@ -3969,7 +4126,7 @@ fn array_shape<T: Transcendental, const BUF: usize>(
                 "{}",
                 match v {
                     Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
-                    Value::Int(i) => format!("Int({i})"),
+                    Value::IntHash(i) => format!("Int({i})"),
                     other => format!("OTHER-{other:?}").chars().take(20).collect(),
                 }
             )
@@ -3979,7 +4136,7 @@ fn array_shape<T: Transcendental, const BUF: usize>(
                 "{}",
                 match v {
                     Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
-                    Value::Int(i) => format!("Int({i})"),
+                    Value::IntHash(i) => format!("Int({i})"),
                     other => format!("OTHER-{other:?}").chars().take(20).collect(),
                 }
             )
@@ -4130,8 +4287,12 @@ fn alloc_int_bounds<T: Transcendental, const BUF: usize>(
     lo: i64,
     hi: i64,
 ) -> Option<ArenaRef> {
-    let lo_ref = alloc_owned(ir, world, Value::Int(lo));
-    let hi_ref = alloc_owned(ir, world, Value::Int(hi));
+    // The bounds are LIFTED `Int`s — `data Int = I# Int#` — so each is a
+    // constructor application, not a bare payload. A bare payload in a value
+    // position is the UNLIFTED `Int#`, which `forced_i64` (and every other Int
+    // reader) reaches through the constructor.
+    let lo_ref = alloc_int(ir, world, lo);
+    let hi_ref = alloc_int(ir, world, hi);
     match (lo_ref, hi_ref) {
         (Some(l), Some(h)) => {
             let mut fields = match world.arena.take_buf(2) {
@@ -4173,7 +4334,7 @@ fn forced_bigint<T: Transcendental, const BUF: usize>(
 ) -> Option<BigInt> {
     let r = force(ir, world, r, drops);
     match world.arena.get(r) {
-        Some(Value::Int(i)) => Some(BigInt::from(*i)),
+        Some(Value::IntHash(i)) => Some(BigInt::from(*i)),
         Some(Value::Sum(..)) => integer_of(&world.arena, r),
         _ => None,
     }
@@ -4413,7 +4574,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     return None;
                 }
             };
-            return alloc_owned(ir, world, Value::Int(n));
+            return alloc_owned(ir, world, Value::IntHash(n));
         }
         Head => {
             let first = {
@@ -4650,21 +4811,24 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             return text.and_then(|t| chars_to_chain(ir, world, &t));
         }
         ShowDouble => {
-            let v = Some(args[0])
-                .and_then(|r| world.arena.get(r))
-                .and_then(value_to_f64);
+            // `show_double x`: one projection (`unD#`) when `x` is a LIFTED
+            // `Double` (`Sum(D#, [Double#])`), and the bare payload when IR wrote
+            // one directly.
+            let v = Some(args[0]).and_then(|r| {
+                un_double_hash(&world.arena, r)
+                    .or_else(|| world.arena.get(r).and_then(value_to_f64))
+            });
             return v.and_then(|x| chars_to_chain(ir, world, &format!("{x:?}")));
         }
         ShowInt => {
-            // `show_int 3` renders `3` (decimal, no fractional part). A Double
-            // operand is truncated defensively; typing makes it unreachable.
-            let v = Some(args[0])
-                .and_then(|r| world.arena.get(r))
-                .and_then(|v| match v {
-                    Value::Int(i) => Some(*i),
-                    Value::Double(f) => Some(*f as i64),
-                    _ => None,
-                });
+            // `show_int 3` renders `3` (decimal, no fractional part). The operand
+            // is a LIFTED `Int` — `data Int = I# Int#`, i.e. `Sum(I#, [Int#])` —
+            // so the word is one projection down (`unI#`). A `Double` operand is
+            // truncated defensively; typing makes it unreachable.
+            let v = Some(args[0]).and_then(|r| {
+                un_int_hash(&world.arena, r)
+                    .or_else(|| world.arena.get(r).and_then(value_to_f64).map(|f| f as i64))
+            });
             return v.and_then(|i| chars_to_chain(ir, world, &i.to_string()));
         }
         ShowInteger => {
@@ -4713,7 +4877,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     // point. Nothing else is a Char.
                     Value::Sum(0, fields) if !fields.is_empty() => {
                         world.arena.get(fields[0]).and_then(|p| match p {
-                            Value::Int(i) => Some(*i),
+                            Value::IntHash(i) => Some(*i),
                             _ => None,
                         })
                     }
@@ -4801,19 +4965,23 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // (no per-position arena allocation; the array owns one ref per
             // slot, released on drop). Inverted bounds give a VALID EMPTY
             // array (Q3): `size <= 0` stores zero elements.
+            // `arraySeed bounds size init` — the SIZE comes from the language
+            // (`rangeSize b`), exactly as `Data.Array.Base`'s `newArray` gets its
+            // extent from the class method. The bounds travel only to be STORED;
+            // nothing here infers a shape from their value, so a user `Ix`
+            // instance works.
             let Some(bounds) = Some(args[0]) else {
                 latch_fault(ir, world, "arraySeed: bounds operand is unbound");
                 return None;
             };
-            let shape = match array_shape(ir, world, bounds, drops) {
-                Ok(shape) => shape,
-                Err(why) => {
-                    latch_fault(ir, world, &format!("arraySeed: {why}"));
+            let size = match forced_i64(ir, world, args[1], drops) {
+                Some(n) => n,
+                None => {
+                    latch_fault(ir, world, "arraySeed: size is not an Int");
                     return None;
                 }
             };
-            let size = shape.size();
-            let Some(init) = Some(args[1]) else {
+            let Some(init) = Some(args[2]) else {
                 latch_fault(ir, world, "arraySeed: seed operand is unbound");
                 return None;
             };
@@ -4869,14 +5037,20 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 latch_fault(ir, world, "arrayFromAssocs: bounds operand is unbound");
                 return None;
             };
-            let shape = match array_shape(ir, world, bounds, drops) {
-                Ok(shape) => shape,
-                Err(why) => {
-                    latch_fault(ir, world, &format!("arrayFromAssocs: {why}"));
+            // `arrayFromAssocs bounds size assocs` — the SIZE comes from the
+            // language (`rangeSize b`) and every association already carries a
+            // FLAT offset (`index b i`), exactly as `Data.Array.Base`'s `array`
+            // hands `unsafeArray` a `[(Int, e)]`. Nothing here reads the bounds'
+            // shape, so any `Ix` instance works — including one whose index type
+            // happens to have two fields, which no shape test can tell from a
+            // 2-D index.
+            let size = match forced_i64(ir, world, args[1], drops) {
+                Some(n) => n,
+                None => {
+                    latch_fault(ir, world, "arrayFromAssocs: size is not an Int");
                     return None;
                 }
             };
-            let size = shape.size();
             let mut elems = Vec::new();
             if size > 0 {
                 let n = usize::try_from(size).unwrap_or(usize::MAX);
@@ -4947,11 +5121,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
                 world.arena.drop_ref(hole);
             }
-            // Overlay the associations: resolve each index against the bounds
-            // shape, replace the hole claim at that position. In-order
-            // application gives last-wins (mirrors `arrayUpdate`'s duplicate-
-            // offset rule, but index-typed).
-            let Some(assocs) = pooled_elems_of(ir, world, args[1], "array") else {
+            // Overlay the associations: each already carries its FLAT offset
+            // (computed by the language's `index b i`), so this reads the offset
+            // and replaces the hole claim at that position. In-order application
+            // gives last-wins, GHC's measured rule.
+            let Some(assocs) = pooled_elems_of(ir, world, args[2], "array") else {
                 for r in &elems {
                     world.arena.drop_ref(*r);
                 }
@@ -4974,11 +5148,20 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         break;
                     }
                 };
-                let Some(pos) = shape.offset(ir, world, fields[0], drops) else {
-                    fault = Some(String::from("arrayFromAssocs: index out of range"));
+                let Some(pos) = forced_i64(ir, world, fields[0], drops) else {
+                    fault = Some(String::from("arrayFromAssocs: flat offset is not an Int"));
                     aborted = true;
                     break;
                 };
+                // An offset outside `[0, size)` is out of bounds: the language's
+                // `safeIndex` checks this before the call, so reaching it here
+                // means the index list was hand-built. Checked rather than
+                // indexed, so it is a clean fault and not a panic.
+                if pos < 0 || pos >= size {
+                    fault = Some(String::from("arrayFromAssocs: index out of range"));
+                    aborted = true;
+                    break;
+                }
                 let Some(fresh) = copy_owned(ir, world, fields[1]) else {
                     aborted = true;
                     break;
@@ -5202,7 +5385,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // OPERAND's own kind keeps the two in step.
             let integral_kind = |v: &Value<T>| match v {
                 Value::Sum(..) => Some(true),
-                Value::Int(_) => Some(false),
+                Value::IntHash(_) => Some(false),
                 _ => None,
             };
             let (k0, k1) = match (
@@ -5292,7 +5475,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         }
                     }
                 } else {
-                    match alloc_owned(ir, world, Value::Int(lo + k as i64)) {
+                    match alloc_owned(ir, world, Value::IntHash(lo + k as i64)) {
                         Some(r) => r,
                         None => {
                             return None;
@@ -5319,9 +5502,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     return None;
                 }
             };
-            let offset = match Some(args[1]).and_then(|r| world.arena.get(r)) {
-                Some(Value::Int(i)) => *i,
-                _ => {
+            // The index is a LIFTED `Int` (`Sum(I#, [Int#])`), so it is read
+            // through `forced_i64` — the ONE Int reader, which also accepts an
+            // `Integer` index and a Double that is integral. Matching
+            // `Value::IntHash` directly read the UNLIFTED payload, which a
+            // typed program never puts in a value position.
+            let offset = match Some(args[1]).and_then(|r| forced_i64(ir, world, r, drops)) {
+                Some(i) => i,
+                None => {
                     latch_fault(ir, world, "arrayIndexFlat: index is not an Int");
                     return None;
                 }
@@ -5376,40 +5564,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 latch_fault(ir, world, &format!("{op_name}: operand is not an array"));
                 return None;
             };
-            // The associations are INDEX-typed: resolve them against the
-            // STORED bounds of the source array (not against a flat offset).
-            let Some(stored_bounds) = Some(args[0]).and_then(|r| world.arena.get(r)) else {
-                world.arena.put_buf(assocs);
-                for r in &out {
-                    world.arena.drop_ref(*r);
-                }
-                world.arena.put_buf(out);
-                latch_fault(ir, world, &format!("{op_name}: operand is not an array"));
-                return None;
-            };
-            let shape = match stored_bounds {
-                Value::Array { bounds, .. } => match array_shape(ir, world, *bounds, drops) {
-                    Ok(s) => s,
-                    Err(why) => {
-                        world.arena.put_buf(assocs);
-                        for r in &out {
-                            world.arena.drop_ref(*r);
-                        }
-                        world.arena.put_buf(out);
-                        latch_fault(ir, world, &format!("{op_name}: {why}"));
-                        return None;
-                    }
-                },
-                _ => {
-                    world.arena.put_buf(assocs);
-                    for r in &out {
-                        world.arena.drop_ref(*r);
-                    }
-                    world.arena.put_buf(out);
-                    latch_fault(ir, world, &format!("{op_name}: operand is not an array"));
-                    return None;
-                }
-            };
+            // The associations arrive with FLAT offsets, computed in the
+            // language by `index (arrayBounds a) i` — `Data.Array.Base`'s
+            // `(//)`/`accum` do exactly this (`safeIndex (l,u) (numElements
+            // arr) i`). Nothing here reads the stored bounds' shape, so any `Ix`
+            // instance works; the size bound for the check below is the element
+            // count the array already carries.
+            let size = out.len() as i64;
             // `Some` carries a cause; `None` while `aborted` means the failure
             // was already latched (arena exhaustion).
             let mut fault: Option<String> = None;
@@ -5425,14 +5586,16 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         break;
                     }
                 };
-                let Some(offset) = shape.offset(ir, world, index, drops) else {
-                    fault = Some(format!(
-                        "{op_name}: {}",
-                        shape.index_rejection_cause(ir, world, index, drops)
-                    ));
+                let Some(offset) = forced_i64(ir, world, index, drops) else {
+                    fault = Some(format!("{op_name}: flat offset is not an Int"));
                     aborted = true;
                     break;
                 };
+                if offset < 0 || offset >= size {
+                    fault = Some(format!("{op_name}: index out of range"));
+                    aborted = true;
+                    break;
+                }
                 // `offset` is in `[0, size)` of the STORED bounds; the recounted
                 // payload has exactly `size` claims, so it is in range.
                 let Some(pos) = flat_index_in_range(offset, out.len()) else {
@@ -5519,9 +5682,10 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             };
             for sample in &scratch[..n] {
-                match world.arena.alloc(Value::Double(sample.to_f64())) {
-                    Ok(r) => elems.push(r),
-                    Err(_) => {
+                // An array element is a LIFTED `Double` (`Sum(D#, [Double#])`).
+                match alloc_double(ir, world, sample.to_f64()) {
+                    Some(r) => elems.push(r),
+                    None => {
                         for r in &elems {
                             world.arena.drop_ref(*r);
                         }
@@ -5572,8 +5736,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             }
             let mut scratch = [T::ZERO; BUF];
             for (i, r) in elems.iter().enumerate() {
-                if let Some(Value::Double(f)) = world.arena.get(*r) {
-                    scratch[i] = T::from_f64(*f);
+                // Each element is a LIFTED `Double` (`Sum(D#, [Double#])`), so
+                // the sample is one projection down. Reading `Value::DoubleHash`
+                // directly left the whole buffer ZERO — measured as
+                // `[0.0, 0.0, 0.0]` for every `bufferFromArray` program once
+                // `D#` became a constructor.
+                if let Some(f) = un_double_hash(&world.arena, *r) {
+                    scratch[i] = T::from_f64(f);
                 }
             }
             let Some(di) = take_buffer_page(ir, world) else {
@@ -5647,7 +5816,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     let g = integer_gcd(&a, &b);
                     match track {
                         IntegralTrack::Int => {
-                            alloc_owned(ir, world, Value::Int(g.to_i64().unwrap_or(0)))
+                            alloc_owned(ir, world, Value::IntHash(g.to_i64().unwrap_or(0)))
                         }
                         IntegralTrack::Integer => alloc_integer(ir, world, g),
                     }
@@ -5702,7 +5871,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             };
             let mk = |ir: &Ir, world: &mut WorldState<T, BUF>, v: BigInt| match field_track {
-                IntegralTrack::Int => alloc_owned(ir, world, Value::Int(v.to_i64().unwrap_or(0))),
+                IntegralTrack::Int => {
+                    alloc_owned(ir, world, Value::IntHash(v.to_i64().unwrap_or(0)))
+                }
                 IntegralTrack::Integer => alloc_integer(ir, world, v),
             };
             let Some(num_ref) = mk(ir, world, n) else {
@@ -6191,12 +6362,18 @@ fn forced_i64<T: Transcendental, const BUF: usize>(
 ) -> Option<i64> {
     let r = force(ir, world, r, drops);
     match world.arena.get(r) {
-        Some(Value::Int(i)) => Some(*i),
+        Some(Value::IntHash(i)) => Some(*i),
         // An `Integer` index is what `default (Integer, Double)` produces for an
         // unconstrained bounds/index literal; an offset that fits an `i64` is the
         // same offset on either integral track.
         Some(Value::Sum(..)) => integer_of(&world.arena, r).and_then(|i| i64::try_from(i).ok()),
-        Some(Value::Double(f)) if f.is_finite() && f.fract() == 0.0 => Some(*f as i64),
+        // A `Double` is NOT an integer. Measured on GHC 9.10.3, this is
+        // impossible for a well-typed program: `Ix.index :: (a, a) -> a -> Int`
+        // and `Ix.rangeSize :: (a, a) -> Int` return `Int`, so an offset is
+        // never a `Double`. Reaching here is a LOWERING DEFECT (the `index`
+        // method's result lost its declared type), and the reader says "no
+        // value" rather than truncating: a fractional offset that silently
+        // rounds would address a neighbouring cell.
         _ => None,
     }
 }
@@ -8519,7 +8696,10 @@ mod closure_dispatch_tests {
         world.seat(&ir).unwrap();
         exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().unwrap();
-        assert_eq!(world.arena().get(v).unwrap(), &crate::arena::Value::Int(7));
+        assert_eq!(
+            world.arena().get(v).unwrap(),
+            &crate::arena::Value::IntHash(7)
+        );
     }
 
     #[test]
@@ -8613,7 +8793,10 @@ mod closure_dispatch_tests {
         world.seat(&ir).unwrap();
         exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().expect("the lazy call must produce a value");
-        assert_eq!(world.arena().get(v).unwrap(), &crate::arena::Value::Int(9));
+        assert_eq!(
+            world.arena().get(v).unwrap(),
+            &crate::arena::Value::IntHash(9)
+        );
     }
 }
 
@@ -8685,9 +8868,9 @@ mod value_track_tests {
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(world.value_regs[0], Some(0));
         let slot0 = world.arena.get(0).unwrap().clone();
-        assert_eq!(slot0, crate::arena::Value::Int(42));
+        assert_eq!(slot0, crate::arena::Value::IntHash(42));
         let slot1 = world.arena.get(1).unwrap().clone();
-        assert_eq!(slot1, crate::arena::Value::Double(1.5));
+        assert_eq!(slot1, crate::arena::Value::DoubleHash(1.5));
     }
 
     #[test]
@@ -8709,9 +8892,12 @@ mod value_track_tests {
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         let cell = world.value_regs[1].unwrap();
         let val = world.arena.get(cell).unwrap();
-        assert_eq!(val, &crate::arena::Value::Int(7));
+        assert_eq!(val, &crate::arena::Value::IntHash(7));
         let read = world.value_regs[2].unwrap();
-        assert_eq!(world.arena.get(read).unwrap(), &crate::arena::Value::Int(7));
+        assert_eq!(
+            world.arena.get(read).unwrap(),
+            &crate::arena::Value::IntHash(7)
+        );
     }
 
     #[test]
@@ -8774,6 +8960,22 @@ mod value_track_tests {
         assert_eq!(world.arena.live(), 1, "second run leaks nothing");
     }
 
+    /// The `Double#` payload of a value register's LIFTED `Double`.
+    ///
+    /// `data Double = D# Double#`, so a value-track arithmetic result is
+    /// `Sum(D#, [Double#])` — the payload is one projection down.
+    fn reg_double(world: &WorldState<f32, 256>, reg: usize) -> f64 {
+        let v = world.arena.get(world.value_regs[reg].unwrap()).unwrap();
+        match v {
+            Value::DoubleHash(f) => *f,
+            Value::Sum(_, fields) => match world.arena.get(fields[0]).unwrap() {
+                Value::DoubleHash(f) => *f,
+                other => panic!("expected a Double# payload, got {other:?}"),
+            },
+            other => panic!("expected a Double, got {other:?}"),
+        }
+    }
+
     #[test]
     fn value_arith_computes_float_result() {
         // Int and Double operands widen to f64; the result is always Double.
@@ -8815,9 +9017,9 @@ mod value_track_tests {
                 .unwrap()
                 .clone()
         };
-        assert_eq!(get(2), crate::arena::Value::Double(5.0), "3 + 2.0");
-        assert_eq!(get(3), crate::arena::Value::Double(10.0), "2.0 * 5.0");
-        assert_eq!(get(4), crate::arena::Value::Double(5.0), "10.0 / 2.0");
+        assert_eq!(reg_double(&world, 2), 5.0, "3 + 2.0");
+        assert_eq!(reg_double(&world, 3), 10.0, "2.0 * 5.0");
+        assert_eq!(reg_double(&world, 4), 5.0, "10.0 / 2.0");
     }
 
     #[test]
@@ -8827,11 +9029,11 @@ mod value_track_tests {
         // Dropping that slot must release exactly those claims — the original
         // array's own ownership is untouched.
         let (ir, mut world) = prog_with(vec![], 0, 0);
-        let lo = world.arena.alloc(Value::Int(0)).unwrap();
-        let hi = world.arena.alloc(Value::Int(2)).unwrap();
+        let lo = world.arena.alloc(Value::IntHash(0)).unwrap();
+        let hi = world.arena.alloc(Value::IntHash(2)).unwrap();
         let bounds = world.arena.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
-        let e0 = world.arena.alloc(Value::Int(10)).unwrap();
-        let e1 = world.arena.alloc(Value::Int(20)).unwrap();
+        let e0 = world.arena.alloc(Value::IntHash(10)).unwrap();
+        let e1 = world.arena.alloc(Value::IntHash(20)).unwrap();
         let arr = world
             .arena
             .alloc(Value::Array {
@@ -8866,10 +9068,10 @@ mod value_track_tests {
         // LATCH a fault and keep the refcount balanced rather than quietly drop
         // the operand.
         let (ir, mut world) = prog_with(vec![], 0, 0);
-        let bounds = world.arena.alloc(Value::Int(0)).unwrap();
-        let e0 = world.arena.alloc(Value::Int(10)).unwrap();
-        let e1 = world.arena.alloc(Value::Int(20)).unwrap();
-        let e2 = world.arena.alloc(Value::Int(30)).unwrap();
+        let bounds = world.arena.alloc(Value::IntHash(0)).unwrap();
+        let e0 = world.arena.alloc(Value::IntHash(10)).unwrap();
+        let e1 = world.arena.alloc(Value::IntHash(20)).unwrap();
+        let e2 = world.arena.alloc(Value::IntHash(30)).unwrap();
         // Each cell owns one claim per ref it holds: the STArray owns `e0`/`e1`,
         // the STRef cell owns `e2`. Every value also keeps the test's own claim,
         // so the baseline rc is 2 throughout.
@@ -8963,10 +9165,10 @@ mod value_track_tests {
         // fractional float must be REFUSED instead of truncating `1.5` to index
         // 1 — silently addressing the wrong element.
         let (ir, mut world) = prog_with(vec![], 0, 0);
-        let int = world.arena.alloc(Value::Int(3)).unwrap();
-        let integral = world.arena.alloc(Value::Double(2.0)).unwrap();
-        let negative = world.arena.alloc(Value::Double(-1.0)).unwrap();
-        let fractional = world.arena.alloc(Value::Double(1.5)).unwrap();
+        let int = world.arena.alloc(Value::IntHash(3)).unwrap();
+        let integral = world.arena.alloc(Value::DoubleHash(2.0)).unwrap();
+        let negative = world.arena.alloc(Value::DoubleHash(-1.0)).unwrap();
+        let fractional = world.arena.alloc(Value::DoubleHash(1.5)).unwrap();
         let text = world.arena.alloc(Value::String("nope".into())).unwrap();
 
         let mut drops = Vec::new();
@@ -8989,8 +9191,8 @@ mod value_track_tests {
         // Dim1 (0..=2): size 3; offset of 1 is 1; out-of-range 3 is None.
         let dim1 = ArrayShape::Dim1 { lo: 0, hi: 2 };
         assert_eq!(dim1.size(), 3);
-        let idx1 = world.arena.alloc(Value::Int(1)).unwrap();
-        let idx3 = world.arena.alloc(Value::Int(3)).unwrap();
+        let idx1 = world.arena.alloc(Value::IntHash(1)).unwrap();
+        let idx3 = world.arena.alloc(Value::IntHash(3)).unwrap();
         let mut drops = Vec::new();
         assert_eq!(dim1.offset(&ir, &mut world, idx1, &mut drops), Some(1));
         assert_eq!(dim1.offset(&ir, &mut world, idx3, &mut drops), None);
@@ -9003,8 +9205,8 @@ mod value_track_tests {
         };
         assert_eq!(dim2.size(), 6);
         let (a, b) = (
-            world.arena.alloc(Value::Int(1)).unwrap(),
-            world.arena.alloc(Value::Int(1)).unwrap(),
+            world.arena.alloc(Value::IntHash(1)).unwrap(),
+            world.arena.alloc(Value::IntHash(1)).unwrap(),
         );
         let cell = world.arena.alloc(Value::Sum(0, vec![a, b])).unwrap();
         assert_eq!(
@@ -9016,8 +9218,8 @@ mod value_track_tests {
         // `((0,0)..(2,1))` (the flat offset 2 is inside the 6-slot buffer, but
         // column 2 exceeds the bounded rectangle).
         let (c1, c2) = (
-            world.arena.alloc(Value::Int(0)).unwrap(),
-            world.arena.alloc(Value::Int(2)).unwrap(),
+            world.arena.alloc(Value::IntHash(0)).unwrap(),
+            world.arena.alloc(Value::IntHash(2)).unwrap(),
         );
         let bad = world.arena.alloc(Value::Sum(0, vec![c1, c2])).unwrap();
         assert_eq!(
@@ -9055,7 +9257,7 @@ mod value_track_tests {
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
             world.arena.get(world.value_regs[0].unwrap()).unwrap(),
-            &crate::arena::Value::Double(84.0)
+            &crate::arena::Value::DoubleHash(84.0)
         );
         assert_eq!(world.arena.live(), 2, "old dst occupant must be dropped");
     }
@@ -9091,7 +9293,7 @@ mod value_track_tests {
         let payload = world.value_regs[2].unwrap();
         assert_eq!(
             world.arena.get(payload).unwrap(),
-            &crate::arena::Value::Int(7)
+            &crate::arena::Value::IntHash(7)
         );
         let sum = world.value_regs[1].unwrap();
         assert_eq!(world.arena.rc(sum), 1);
@@ -9175,12 +9377,12 @@ mod value_track_tests {
         );
         assert_eq!(
             world.arena.get(world.value_regs[3].unwrap()).unwrap(),
-            &crate::arena::Value::Double(1.0),
+            &crate::arena::Value::DoubleHash(1.0),
             "block 0's move landed the then-path value"
         );
         assert_eq!(
             world.arena.get(world.value_regs[4].unwrap()).unwrap(),
-            &crate::arena::Value::Double(0.0),
+            &crate::arena::Value::DoubleHash(0.0),
             "the Branch selected the then block, not the else (999.0)"
         );
         assert_eq!(
@@ -9249,7 +9451,7 @@ mod value_track_tests {
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
             world.arena.get(world.value_regs[3].unwrap()).unwrap(),
-            &crate::arena::Value::Double(0.0),
+            &crate::arena::Value::DoubleHash(0.0),
             "the false Branch ran the els block, not the then (999.0)"
         );
         assert_eq!(
@@ -9267,8 +9469,8 @@ mod value_cmp_tests {
     fn value_cmp_orders_structural() {
         use crate::arena::{Arena, Value};
         let mut a: Arena<Value<f32>> = Arena::with_capacity(16);
-        let r1 = a.alloc(Value::Double(1.0)).unwrap();
-        let r2 = a.alloc(Value::Double(2.0)).unwrap();
+        let r1 = a.alloc(Value::DoubleHash(1.0)).unwrap();
+        let r2 = a.alloc(Value::DoubleHash(2.0)).unwrap();
         assert!(value_cmp(&a, r1, r2) < 0);
         assert_eq!(value_cmp(&a, r1, r1), 0);
         assert!(value_cmp(&a, r2, r1) > 0);
@@ -9294,7 +9496,7 @@ mod value_cmp_tests {
         // A list is a `Cons` chain ending in `Nil` — the only representation.
         let mut tail = a.alloc(Value::Nil).unwrap();
         for _ in 0..len {
-            let head = a.alloc(Value::Int(0)).unwrap();
+            let head = a.alloc(Value::IntHash(0)).unwrap();
             tail = a.alloc(Value::Cons(head, tail)).unwrap();
         }
         tail
@@ -9304,8 +9506,8 @@ mod value_cmp_tests {
     fn value_cmp_orders_containers() {
         use crate::arena::{Arena, Value};
         let mut a: Arena<Value<f32>> = Arena::with_capacity(32);
-        let f1 = a.alloc(Value::Double(1.0)).unwrap();
-        let f2 = a.alloc(Value::Double(2.0)).unwrap();
+        let f1 = a.alloc(Value::DoubleHash(1.0)).unwrap();
+        let f2 = a.alloc(Value::DoubleHash(2.0)).unwrap();
 
         // Sum: constructor index first, then payload.
         let s_1_1 = a.alloc(Value::Sum(0, vec![f1])).unwrap();
@@ -9493,7 +9695,7 @@ mod lazy_track_tests {
         let r1 = force(&ir, &mut world, t, &mut drops);
         let r2 = force(&ir, &mut world, t, &mut drops);
         assert_eq!(r1, r2, "memoization: both forces return the same head ref");
-        assert_eq!(world.arena.get(r1).unwrap(), &Value::Int(7));
+        assert_eq!(world.arena.get(r1).unwrap(), &Value::IntHash(7));
         assert_eq!(
             world.arena.get(cell).unwrap(),
             &Value::ThunkCell(ThunkState::Forced(r1)),
@@ -9610,7 +9812,7 @@ mod lazy_track_tests {
         let res = world.value_regs[3].unwrap();
         assert_eq!(
             world.arena.get(res).unwrap(),
-            &Value::Double(8.5),
+            &Value::DoubleHash(8.5),
             "7 + 1.5"
         );
     }
@@ -9675,7 +9877,7 @@ mod lazy_track_tests {
         let r = force(&ir, &mut world, t, &mut drops);
         assert_eq!(
             world.arena.get(r).unwrap(),
-            &Value::Int(7),
+            &Value::IntHash(7),
             "the outer thunk's body forced the nested thunk to WHNF"
         );
         assert_eq!(
@@ -9709,7 +9911,7 @@ mod lazy_track_tests {
         let v = world.result().expect("the run must capture a result");
         assert_eq!(
             world.arena().get(v).unwrap(),
-            &Value::Int(7),
+            &Value::IntHash(7),
             "the result capture forces the lazy result to WHNF"
         );
         assert_eq!(world.arena.live(), 1, "only the result survives the run");
@@ -9812,7 +10014,7 @@ mod lazy_track_tests {
         let r = force(&ir, &mut world, t2, &mut drops);
         assert_eq!(
             world.arena.get(r).unwrap(),
-            &Value::Int(7),
+            &Value::IntHash(7),
             "forcing the shared-cell thunk memoizes Int(7)"
         );
         assert_eq!(

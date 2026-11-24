@@ -976,12 +976,20 @@ impl Compiler {
         // `arraySeed` fills every position with one value. Both are
         // UNCONSTRAINED like their siblings — the language decls carry the
         // `Ix i =>` context.
+        // `arrayFromAssocs :: (i,i) -> Int -> [(Int, e)] -> Array i e` and
+        // `arraySeed :: (i,i) -> Int -> e -> Array i e`: the SIZE is a separate
+        // `Int` argument, and the associations carry FLAT `Int` offsets — both
+        // computed in the language (`rangeSize b`, `index b i`), exactly as
+        // `Data.Array.Base` hands `unsafeArray` a `[(Int, e)]`. The bounds are
+        // passed only so the array can STORE them, which is why they keep the
+        // `i` type while nothing else does.
         out.push((
             "arrayFromAssocs".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
                 vec![
                     pair(vec![tv("i"), tv("i")]),
-                    list(pair(vec![tv("i"), tv("e")])),
+                    tv("Int"),
+                    list(pair(vec![tv("Int"), tv("e")])),
                 ],
                 Box::new(arr_ie()),
             )),
@@ -989,7 +997,7 @@ impl Compiler {
         out.push((
             "arraySeed".to_string(),
             forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![pair(vec![tv("i"), tv("i")]), tv("e")],
+                vec![pair(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
                 Box::new(arr_ie()),
             )),
         ));

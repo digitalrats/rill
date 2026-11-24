@@ -53,7 +53,7 @@ fn buffer_typeclass_registers_from_signal_prelude() {
     let prog = eval_with(decls, expr, ffi).unwrap();
     assert_eq!(
         prog.arena().get(prog.result().unwrap()).unwrap(),
-        &rill_lang::arena::Value::Double(1.0)
+        &rill_lang::arena::Value::DoubleHash(1.0)
     );
 }
 

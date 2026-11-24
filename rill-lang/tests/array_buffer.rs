@@ -89,10 +89,12 @@ fn run_elems(src: &str) -> Vec<f64> {
     let start = prog.result().expect("the program produced no result");
     list_elems(&prog, start)
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(&prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!("expected a Double element, got: {:?}", prog.arena().get(*r)),
+            },
+        )
         .collect()
 }
 
@@ -108,7 +110,7 @@ fn array_from_buffer_is_zero_indexed_over_the_live_block() {
     assert_eq!(integral(&prog, &lo), 0, "the first sample is index 0");
     assert_eq!(
         hi,
-        Value::Int(BLOCK as i64 - 1),
+        Value::IntHash(BLOCK as i64 - 1),
         "the last sample is index len - 1"
     );
 }
@@ -152,8 +154,8 @@ fn array_from_buffer_indexes_both_bounds_through_the_accessor() {
     let prog = run("main = (\\ b -> ((arrayFromBuffer b) ! 0, \
           (arrayFromBuffer b) ! 255)) (sine 440.0 0.5 0.0);");
     let (first, last) = pair_values(&prog, &output(&prog));
-    assert_eq!(first, Value::Double(f64::from(direct[0])));
-    assert_eq!(last, Value::Double(f64::from(direct[BLOCK - 1])));
+    assert_eq!(first, Value::DoubleHash(f64::from(direct[0])));
+    assert_eq!(last, Value::DoubleHash(f64::from(direct[BLOCK - 1])));
 }
 
 // ---------------------------------------------------------------------------

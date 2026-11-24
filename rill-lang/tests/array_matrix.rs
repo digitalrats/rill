@@ -70,9 +70,8 @@ fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value)
 
 /// Run `src` and return its single `Double` value (the demo's scalar results).
 fn run_float(src: &str) -> f64 {
-    with_output(src, |_prog, v| match v {
-        Value::Double(f) => *f,
-        other => panic!("expected a Double, got {other:?}\nsrc:\n{src}"),
+    with_output(src, |prog, v| {
+        un_double(prog, v).unwrap_or_else(|| panic!("expected a Double, got {v:?}\nsrc:\n{src}"))
     })
 }
 
@@ -134,10 +133,15 @@ fn matrix(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i6
     };
     let values = elems
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!(
+                    "expected a Double element, got : {:?}",
+                    prog.arena().get(*r)
+                ),
+            },
+        )
         .collect();
     let bounds = prog.arena().get(bounds).expect("bounds resolve").clone();
     let (low, high) = pair_values(prog, &bounds);
@@ -155,9 +159,9 @@ fn assoc_pairs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)>
             let pair = prog.arena().get(*r).expect("assoc resolves").clone();
             let (ix, e) = pair_values(prog, &pair);
             let (i, j) = int_pair(prog, &ix);
-            match e {
-                Value::Double(f) => ((i, j), f),
-                other => panic!("expected a Double element, got {other:?}"),
+            match un_double(prog, &e) {
+                Some(f) => ((i, j), f),
+                None => panic!("expected a Double element, got {e:?}"),
             }
         })
         .collect()

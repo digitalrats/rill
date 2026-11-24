@@ -259,7 +259,7 @@ fn dedent(src: &str) -> String {
 /// let r = world.result().unwrap();
 /// assert_eq!(
 ///     world.arena().get(r).unwrap(),
-///     &rill_lang::arena::Value::Double(3.0)
+///     &rill_lang::arena::Value::DoubleHash(3.0)
 /// );
 /// ```
 pub fn test_eval<T: Transcendental, const BUF: usize>(

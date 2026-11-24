@@ -25,7 +25,7 @@ fn twice_applies_twice() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(12.0)
+        &rill_lang::arena::Value::DoubleHash(12.0)
     );
 }
 
@@ -75,8 +75,8 @@ fn map_combinator_over_fixed_shape() {
             assert_eq!(fields.len(), 2);
             let x = prog.arena().get(fields[0]).unwrap();
             let y = prog.arena().get(fields[1]).unwrap();
-            assert_eq!(x, &rill_lang::arena::Value::Double(2.0));
-            assert_eq!(y, &rill_lang::arena::Value::Double(4.0));
+            assert_eq!(x, &rill_lang::arena::Value::DoubleHash(2.0));
+            assert_eq!(y, &rill_lang::arena::Value::DoubleHash(4.0));
         }
         other => panic!("expected Record, got {other:?}"),
     }
@@ -92,6 +92,6 @@ fn compose_three_times_does_not_exhaust_arena() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(3.0)
+        &rill_lang::arena::Value::DoubleHash(3.0)
     );
 }

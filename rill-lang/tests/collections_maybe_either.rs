@@ -19,10 +19,8 @@ fn run(src: &str) -> WorldState<f32, 256> {
 fn nothing_and_just_via_match() {
     let prog = run(r"main = case (Nothing) of { Nothing -> 42.0; Just x -> x; };");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(42.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 42.0);
 }
 
 #[test]
@@ -31,20 +29,16 @@ fn user_nullary_constructors_work() {
         r"data Color = Red | Green Double; main = case (Red) of { Red -> 1.0; Green g -> g; };",
     );
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(1.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 1.0);
 }
 
 #[test]
 fn pair_projection_and_either() {
     let prog = run("p = (2.0, 3.0); main = fst p;");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(2.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 2.0);
 }
 
 #[test]
@@ -61,10 +55,8 @@ fn pair_heterogeneous_fields() {
 fn either_ctors_and_match() {
     let prog = run(r"main = case (Left 5.0) of { Left x -> x; Right y -> 0.0; };");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(5.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 5.0);
 }
 
 #[test]
@@ -72,10 +64,8 @@ fn right_ctor_places_payload_in_second_slot() {
     // `Right b` binds the payload to the second type-var slot of `Either a b`.
     let prog = run(r"main = case (Right 7.0) of { Left x -> 0.0; Right y -> y; };");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(7.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 7.0);
 }
 
 #[test]
@@ -83,18 +73,14 @@ fn nullary_match_is_arm_order_independent() {
     // Nothing matched with the Just arm FIRST must still select Nothing.
     let prog = run(r"main = case (Nothing) of { Just x -> x; Nothing -> 42.0; };");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(42.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 42.0);
 }
 
 #[test]
 fn match_builtin_sum_with_compound_payload_projects() {
     let prog = run(r"main = case (Just ((1.0, 2.0))) of { Just p -> fst p; Nothing -> 0.0; };");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(1.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 1.0);
 }

@@ -24,10 +24,8 @@ fn lambda_captures_parent_param_by_value() {
     // adder = fn n -> fn x -> x + n;  add2 = adder 2.0;  main = add2 3.0 -> 5.0
     let prog = run(r"adder = \n -> \x -> x + n; add2 = adder 2.0; main = add2 3.0");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(5.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 5.0);
 }
 
 #[test]
@@ -35,10 +33,8 @@ fn lambda_captures_top_level_def() {
     // k = 2.0;  double = fn x -> x * k;  main = double 21.0 -> 42.0
     let prog = run(r"k = 2.0; double = \x -> x * k; main = double 21.0");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(42.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 42.0);
 }
 
 #[test]
@@ -48,10 +44,8 @@ fn nested_capture_produces_constant_output() {
     // substitutes both λ-parameters and folds to the constant `4.0 + 3.0`.
     let prog = run(r"addn = \n -> \x -> x + n; main = addn 3.0 4.0");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(7.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 7.0);
 }
 
 #[test]
@@ -99,7 +93,7 @@ fn a_projection_survives_capture() {
     let elems: Vec<f64> = list_elems(&prog, start)
         .iter()
         .map(|r| match prog.arena().get(*r) {
-            Some(rill_lang::arena::Value::Double(f)) => *f,
+            Some(rill_lang::arena::Value::DoubleHash(f)) => *f,
             other => panic!("expected a Double element, got {other:?}"),
         })
         .collect();
@@ -147,10 +141,8 @@ fn a_let_read_twice_computes_its_rhs_once() {
     // The behavioural check is that it still answers 10.0.
     let prog = run(r"main = let v = 2.0 + 3.0 in v + v");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(10.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 10.0);
 }
 
 #[test]
@@ -254,7 +246,7 @@ fn a_parameter_binds_as_a_plain_local() {
     let elems: Vec<f64> = list_elems(&prog, start)
         .iter()
         .map(|r| match prog.arena().get(*r) {
-            Some(rill_lang::arena::Value::Double(f)) => *f,
+            Some(rill_lang::arena::Value::DoubleHash(f)) => *f,
             other => panic!("expected a Double element, got {other:?}"),
         })
         .collect();

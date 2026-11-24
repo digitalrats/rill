@@ -70,7 +70,7 @@ fn constrained_signature_does_not_break_typechecking() {
     let v = prog.result().expect("the run must produce a single result");
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(1.0)
+        &rill_lang::arena::Value::DoubleHash(1.0)
     );
 }
 

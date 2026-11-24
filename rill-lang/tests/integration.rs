@@ -26,7 +26,7 @@ fn run_values(src: &str) -> Vec<f64> {
         _ => list_elems(&prog, v)
             .iter()
             .map(|r| match prog.arena().get(*r).unwrap() {
-                rill_lang::arena::Value::Double(f) => *f,
+                rill_lang::arena::Value::DoubleHash(f) => *f,
                 other => panic!("expected a List of floats, got element {other:?}"),
             })
             .collect(),

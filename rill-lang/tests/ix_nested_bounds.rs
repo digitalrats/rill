@@ -35,7 +35,7 @@ fn a_nested_index_is_row_major_over_the_components() {
     let world = eval("", "index ((0, 2), (1, 3)) (1, 2)").expect("must compile and run");
     assert_eq!(
         out_value(&world),
-        Value::Int(2),
+        Value::IntHash(2),
         "GHC: index ((0, 2), (1, 3)) (1, 2) is 2 — row-major over the two \
          components. A self-selected `Ix (Tuple2 a b)` never terminates."
     );

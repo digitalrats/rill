@@ -307,10 +307,12 @@ impl ValueBuiltinOp {
             | ShowBool | ShowString | ShowChar | ShowList => 1,
             // Binary.
             Cons | LazyCons | Map | Filter | ConcatMap | AppendList | ConcatString
-            | ArrayFromList | ArraySeed | ArrayFromAssocs | ArrayIndexFlat | Gcd | RatioPercent
-            | ArrayUpdate => 2,
-            // Ternary.
-            Fold | ArrayFromListChecked | ArrayAccum => 3,
+            | ArrayFromList | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate => 2,
+            // Ternary. `arraySeed`/`arrayFromAssocs` take the bounds, the SIZE
+            // (computed in the language by `rangeSize b`) and the seed/flat
+            // assocs — the shape `Data.Array.Base` gives `unsafeArray`, which
+            // receives `[(Int, e)]` and never inspects the bounds' shape.
+            Fold | ArrayFromListChecked | ArrayAccum | ArraySeed | ArrayFromAssocs => 3,
         }
     }
 }
@@ -1173,18 +1175,10 @@ pub enum ValueInstr {
     ///   `data Pair = Pair Int Int` allocates (`addq $24` + heap check).
     ///
     /// So the payload IS the representation and this instruction COPIES it into
-    /// `dst`: `Value::Int(7)` is simultaneously `7#` and `I# 7#`, exactly as in
+    /// `dst`: `Value::IntHash(7)` is simultaneously `7#` and `I# 7#`, exactly as in
     /// GHC. The instruction exists so the IR shows the constructor that the type
     /// system requires, and so a reader cannot mistake "a machine word" for "a
     /// value of a lifted type".
-    ValueConstructData {
-        /// Destination value register.
-        dst: usize,
-        /// Source payload register (the unboxed word).
-        src: usize,
-        /// The payload's value type (`Int`, `Double`) — what was lifted.
-        ty: ValueTyTag,
-    },
     /// Project a field: read `field` of the record in `slot`.
     ValueProject {
         /// Destination value register.
@@ -1586,7 +1580,6 @@ impl ValueInstr {
             | ValueRecip { src, .. }
             | ValueFromInteger { src, .. }
             | ValueFromRational { src, .. }
-            | ValueConstructData { src, .. }
             | ValueUnwrap { src, .. }
             | ValueNot { src, .. }
             | ValueFault { src, .. }
@@ -1693,7 +1686,6 @@ impl ValueInstr {
             | ValueFromRational { dst, .. }
             | ValueConstructSum { dst, .. }
             | ValueConstructCons { dst, .. }
-            | ValueConstructData { dst, .. }
             | ValueProject { dst, .. }
             | ValueUnwrap { dst, .. }
             | ValueApply { dst, .. }

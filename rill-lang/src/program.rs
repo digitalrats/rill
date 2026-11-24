@@ -1120,7 +1120,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
                             match arena.get(*head)? {
                                 Value::Sum(0, fields) if !fields.is_empty() => {
                                     match arena.get(fields[0])? {
-                                        Value::Int(cp) => out.push(
+                                        Value::IntHash(cp) => out.push(
                                             char::from_u32(*cp as u32)
                                                 .unwrap_or(char::REPLACEMENT_CHARACTER),
                                         ),
@@ -1494,7 +1494,7 @@ mod program_value_tests {
         // ONE counted ref, held by a value register. (There is no second
         // store: per-tick value-state slots are gone with the legacy tick
         // model, and the cell-stack frames went with `ValuePushScope`.)
-        let r = world.arena.alloc(crate::arena::Value::Int(1)).unwrap();
+        let r = world.arena.alloc(crate::arena::Value::IntHash(1)).unwrap();
         world.value_regs.push(Some(r));
         world.reset(ir.num_value_regs);
         assert_eq!(world.value_regs[0], None);

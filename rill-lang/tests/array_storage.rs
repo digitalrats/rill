@@ -79,10 +79,15 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 fn list_floats_at(prog: &WorldState<f32, 256>, start: rill_lang::arena::ArenaRef) -> Vec<f64> {
     list_elems(prog, start)
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!(
+                    "expected a Double element, got : {:?}",
+                    prog.arena().get(*r)
+                ),
+            },
+        )
         .collect()
 }
 
@@ -147,13 +152,13 @@ fn array_length_is_the_flat_element_count() {
     // `length` of an immutable array is its flat element count (the same
     // "direct primitive read" the Array storage model implies).
     let src = format!("main = length {ARR_0_TO_2};");
-    assert_eq!(run_value_output(&src), Value::Int(3));
+    assert_eq!(run_value_output(&src), Value::IntHash(3));
 }
 
 #[test]
 fn array_index_flat_in_range_reads_the_element() {
     let src = format!("main = arrayIndexFlat {ARR_0_TO_2} 1;");
-    assert_eq!(run_value_output(&src), Value::Double(20.0));
+    assert_eq!(run_value_output(&src), Value::DoubleHash(20.0));
 }
 
 #[test]
@@ -173,7 +178,7 @@ fn array_seed_fills_every_position_with_the_same_value() {
     // `arraySeed bounds init` is the M8 construction helper behind
     // `accumArray`: every position receives the seed. Reading the flat elems
     // back shows N copies of the seed.
-    let src = "main = arrayElems (arraySeed ((0, 2)) 7.0);";
+    let src = "main = arrayElems (arraySeed ((0, 2)) 3 7.0);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -184,7 +189,7 @@ fn array_seed_fills_every_position_with_the_same_value() {
 #[test]
 fn array_seed_on_a_matrix_shape_seeds_every_cell() {
     // 2-D bounds `((0,0),(1,1))` — a 2x2 grid, row-major: four cells.
-    let src = "main = arrayElems (arraySeed (((0, 0), (1, 1))) 2.5);";
+    let src = "main = arrayElems (arraySeed (((0, 0), (1, 1))) 4 2.5);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -195,13 +200,13 @@ fn array_seed_on_a_matrix_shape_seeds_every_cell() {
 #[test]
 fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
     // `lo > hi` is a VALID EMPTY array (Q3): zero elements, no fault.
-    let src = "main = arrayElems (arraySeed ((0, -1)) 1.0);";
+    let src = "main = arrayElems (arraySeed ((0, -1)) 0 1.0);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
         vec![]
     );
-    let src = "main = arrayBounds (arraySeed ((0, -1)) 1.0);";
+    let src = "main = arrayBounds (arraySeed ((0, -1)) 0 1.0);";
     let prog = run(src);
     let (lo, hi) = pair_values(&prog, &output(&prog));
     assert_eq!(integral(&prog, &lo), 0);
@@ -211,7 +216,7 @@ fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
 #[test]
 fn array_seed_rejects_an_unsupported_index_type() {
     // Double bounds are not a prelude index shape: a clean fault (Q1).
-    let src = "main = arraySeed ((0.5, 2.0)) 1.0;";
+    let src = "main = arraySeed ((0.5, 2.0)) 2 1.0;";
     let msg = fault(src);
     assert!(
         msg.contains("arraySeed") && msg.contains("unsupported index type"),
@@ -224,7 +229,8 @@ fn array_from_assocs_unlisted_positions_are_faulting_holes() {
     // M8: unlisted positions of an `arrayFromAssocs` array are ONE shared lazy
     // hole. A fold forces every element, so hitting an unlisted position
     // latches the clean "undefined array element" fault (GHC's `undefined`).
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs ((0, 3)) [(0, 1.5), (2, 3.5)]));";
+    let src =
+        "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 3)) [(0, 1.5), (2, 3.5)]));";
     let msg = fault(src);
     assert!(
         msg.contains("array: undefined array element"),
@@ -237,17 +243,17 @@ fn array_from_assocs_length_does_not_force_holes() {
     // `length`/`arrayElems` read the element list WITHOUT forcing elements, so
     // an array full of holes still reports its flat size (the hole mechanism
     // only bites when a value is demanded).
-    let src = "main = length (arrayElems (arrayFromAssocs ((0, 3)) [(0, 1.5), (2, 3.5)]));";
-    assert_eq!(run_value_output(src), Value::Int(4));
+    let src = "main = length (arrayElems (array ((0, 3)) [(0, 1.5), (2, 3.5)]));";
+    assert_eq!(run_value_output(src), Value::IntHash(4));
 }
 
 #[test]
 fn array_from_assocs_last_association_for_a_cell_wins() {
     // The assocs are overlaid in order; a repeated index leaves the LAST value
     // (like `arrayUpdate`'s duplicate-offset rule, but index-typed).
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs ((0, 1)) [(0, 1.0), (0, 7.0), (1, 5.0)]));";
+    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 1)) [(0, 1.0), (0, 7.0), (1, 5.0)]));";
     let prog = run(src);
-    assert_eq!(run_value_output(src), Value::Double(12.0));
+    assert_eq!(run_value_output(src), Value::DoubleHash(12.0));
     let _ = prog;
 }
 
@@ -256,8 +262,8 @@ fn array_from_assocs_resolves_2d_cells_against_the_stored_bounds() {
     // Bounds `((1,2),(2,3))`: a 2x2 grid (rows 1-2, cols 2-3), row-major.
     // Cells resolve to offsets (1,2)->0, (1,3)->1, (2,2)->2, (2,3)->3; the
     // fold of all four listed values is 5.0+11.0+13.0+9.0 = 38.0.
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (arrayFromAssocs (((1, 2), (2, 3))) [((1, 2), 5.0), ((1, 3), 11.0), ((2, 2), 13.0), ((2, 3), 9.0)]));";
-    assert_eq!(run_value_output(src), Value::Double(38.0));
+    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array (((1, 2), (2, 3))) [((1, 2), 5.0), ((1, 3), 11.0), ((2, 2), 13.0), ((2, 3), 9.0)]));";
+    assert_eq!(run_value_output(src), Value::DoubleHash(38.0));
 }
 
 #[test]
@@ -265,7 +271,7 @@ fn array_from_assocs_rejects_an_out_of_rectangle_cell() {
     // Bounds `((0,0),(2,1))` (3x2): cell (0,2) has a FLAT offset (2) inside the
     // 6-slot buffer, but column 2 exceeds the bounded rectangle — the
     // rectangle check fires before any flat-offset arithmetic (Q3).
-    let src = "main = arrayElems (arrayFromAssocs (((0, 0), (2, 1))) [((0, 2), 1.0)]);";
+    let src = "main = arrayElems (array (((0, 0), (2, 1))) [((0, 2), 1.0)]);";
     let msg = fault(src);
     assert!(
         msg.contains("arrayFromAssocs") && msg.contains("out of range"),
@@ -278,7 +284,7 @@ fn array_from_assocs_rejects_an_unsupported_index_type() {
     // Double bounds are not a prelude index shape: a clean fault (Q1). The
     // assoc list carries the same Double index so the program type-checks and
     // the FAULT is a runtime one, not a compile-time type error.
-    let src = "main = arrayFromAssocs ((0.5, 2.0)) [(0.5, 1.0)];";
+    let src = "main = arrayFromAssocs ((0.5, 2.0)) 2 [(0, 1.0)];";
     let msg = fault(src);
     assert!(
         msg.contains("arrayFromAssocs") && msg.contains("unsupported index type"),
@@ -293,7 +299,7 @@ fn array_from_assocs_on_inverted_bounds_is_a_valid_empty_array() {
     // `List (Tuple2 Int Double)` (the bare `[]` literal defaults to `List Double`
     // and cannot unify with `List (Tuple2 Int e)`).
     let src =
-        "main = arrayElems (arrayFromAssocs ((0, -1)) (map (\\i -> (i, 0.0)) (range ((1, 0)))));";
+        "main = arrayElems (arrayFromAssocs ((0, -1)) 0 (map (\\i -> (index ((0, -1)) i, 0.0)) (range ((1, 0)))));";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),
@@ -306,8 +312,8 @@ fn array_from_assocs_wide_range_with_few_assocs_builds_cheaply() {
     // One shared hole claimed by thousands of slots: no per-slot arena
     // allocation, so a wide unlisted range builds without exhaustion and the
     // listed cells are still addressable by flat footprint.
-    let src = "main = length (arrayElems (arrayFromAssocs ((0, 999)) [(999, 3.5)]));";
-    assert_eq!(run_value_output(src), Value::Int(1000));
+    let src = "main = length (arrayElems (array ((0, 999)) [(999, 3.5)]));";
+    assert_eq!(run_value_output(src), Value::IntHash(1000));
 }
 
 #[test]
@@ -426,8 +432,12 @@ fn array_from_list_accepts_a_cons_built_list() {
                main = (length (arrayFromList ((0, 2)) (1.0 : 2.0 : [])), \
                              arrayIndexFlat (arrayFromList ((0, 1)) (1.0 : 2.0 : [])) 1);";
     let (len, second) = pair_values(&run(src), &output(&run(src)));
-    assert_eq!(len, Value::Int(2), "the cons chain contributes 2 elements");
-    assert_eq!(second, Value::Double(2.0), "element 1 is 2.0");
+    assert_eq!(
+        len,
+        Value::IntHash(2),
+        "the cons chain contributes 2 elements"
+    );
+    assert_eq!(second, Value::DoubleHash(2.0), "element 1 is 2.0");
 }
 
 #[test]
@@ -443,12 +453,12 @@ fn empty_array_has_the_empty_range_bounds_and_no_elements() {
     // `arrayFromList` stores the bounds value VERBATIM, so the empty range
     // reads back exactly as written. Both bounds stay on the `Int` track:
     // value arithmetic preserves `Int` operands (and `neg` keeps the operand's
-    // track), so `-1` reaches the array as `Value::Int(-1)`. Before the
+    // track), so `-1` reaches the array as `Value::IntHash(-1)`. Before the
     // Int-preserving arithmetic change this was a `Double`, which the
     // interpreter accepted only through its integral-float tolerance.
     assert_eq!(integral(&prog, &lo), 0, "the empty lower bound reads back");
     assert_eq!(integral(&prog, &hi), -1, "the empty upper bound reads back");
-    assert_eq!(len, Value::Int(0), "the empty array has no elements");
+    assert_eq!(len, Value::IntHash(0), "the empty array has no elements");
 
     let msg = fault(&format!("main = arrayIndexFlat {empty} 0;"));
     assert!(

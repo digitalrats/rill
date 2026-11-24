@@ -195,7 +195,7 @@ fn a_fixed_int_literal_is_built_by_i_hash_not_through_integer() {
     let got = ir_instrs("main = (7 :: Int);");
     let joined = got.join("\n");
     assert!(
-        got.iter().any(|i| i.contains("ValueConstructData")),
+        got.iter().any(|i| i.contains("ValueConstructSum")),
         "a fixed `Int` literal must be built by its constructor `I#`; got:\n{joined}"
     );
     assert!(
@@ -215,7 +215,7 @@ fn a_fixed_double_literal_is_built_by_d_hash() {
     let got = ir_instrs("main = (1.5 :: Double);");
     let joined = got.join("\n");
     assert!(
-        got.iter().any(|i| i.contains("ValueConstructData")),
+        got.iter().any(|i| i.contains("ValueConstructSum")),
         "a fixed `Double` literal must be built by `D#`; got:\n{joined}"
     );
 }
@@ -228,7 +228,7 @@ fn a_negative_fixed_int_literal_is_also_built_by_i_hash() {
     let got = ir_instrs("main = (-7 :: Int);");
     let joined = got.join("\n");
     assert!(
-        got.iter().any(|i| i.contains("ValueConstructData")),
+        got.iter().any(|i| i.contains("ValueConstructSum")),
         "a negated `Int` literal must be built by `I#`; got:\n{joined}"
     );
     assert!(
@@ -249,13 +249,13 @@ fn from_integer_builds_its_result_with_the_targets_constructor() {
     let got = ir_instrs("main = (fromInteger 1 :: Int);");
     let joined = got.join("\n");
     assert!(
-        got.iter().any(|i| i.contains("ValueConstructData")),
+        got.iter().any(|i| i.contains("ValueConstructSum")),
         "`fromInteger … :: Int` must end in `I#`, got:\n{joined}"
     );
     let gotd = ir_instrs("main = (fromInteger 1 :: Double);");
     let joinedd = gotd.join("\n");
     assert!(
-        gotd.iter().any(|i| i.contains("ValueConstructData")),
+        gotd.iter().any(|i| i.contains("ValueConstructSum")),
         "`fromInteger … :: Double` must end in `D#`, got:\n{joinedd}"
     );
 }
@@ -271,7 +271,7 @@ fn from_enum_builds_an_int_like_every_other_int() {
     let ok = ir_instrs("main = (fromEnum (1 :: Int) :: Int);");
     let joined = ok.join("\n");
     assert!(
-        ok.iter().any(|i| i.contains("ValueConstructData")),
+        ok.iter().any(|i| i.contains("ValueConstructSum")),
         "`fromEnum` returns an `Int`, so it must build it with `I#`, got:\n{joined}"
     );
     // The control: a type with no `Enum` instance is rejected, as in GHC.
@@ -300,7 +300,7 @@ fn from_integer_takes_only_an_integer_and_lifts_its_result() {
         let got = ir_instrs(&src);
         let joined = got.join("\n");
         assert!(
-            got.iter().any(|i| i.contains("ValueConstructData")),
+            got.iter().any(|i| i.contains("ValueConstructSum")),
             "`fromInteger … :: {target}` must be lifted by `{want}`, got:\n{joined}"
         );
     }

@@ -17,9 +17,32 @@ use rill_lang::lexer::tokenize;
 use rill_lang::mode::Mode;
 use rill_lang::parser::parse;
 
+/// The same, returning only the value (the common case).
+fn run_value(src: &str) -> Value {
+    run_world(src).1
+}
+
+/// Assert a bare (already-projected) value is the `Double` `want`.
+fn assert_double_bare(v: Value, want: f64) {
+    let (world, v) = (None::<()>, v);
+    let _ = world;
+    match v {
+        Value::DoubleHash(f) => assert_eq!(f, want),
+        other => panic!("expected Double, got {other:?}"),
+    }
+}
+
+/// Assert a bare (already-projected) value is the `Int` `want`.
+fn assert_int_bare(v: Value, want: i64) {
+    match v {
+        Value::IntHash(i) => assert_eq!(i, want),
+        other => panic!("expected Int, got {other:?}"),
+    }
+}
+
 /// Compile and evaluate the `main` expression of `src` in a single run,
 /// returning its value.
-fn run_value(src: &str) -> Value {
+fn run_world(src: &str) -> (WorldState<f32, 256>, Value) {
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -28,7 +51,8 @@ fn run_value(src: &str) -> Value {
     let prog =
         eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
-    prog.arena().get(v).expect("the result ref is live").clone()
+    let value = prog.arena().get(v).expect("the result ref is live").clone();
+    (prog, value)
 }
 
 /// The same run, read as TEXT.
@@ -91,12 +115,16 @@ fn render_main(src: &str) -> String {
 fn annotation_pins_a_literal() {
     // `(1 :: Int)` is an Int: `show` (Int -> String) accepts it and renders
     // "1". Also assert the Int TRACK survives the annotation — `(1 :: Int) + 2`
-    // is `Value::Int(3)`, not a Double promoted through the erased node.
+    // is `Value::IntHash(3)`, not a Double promoted through the erased node.
     let shown = run_text("main = show (1 :: Int);");
     assert_eq!(shown, "1");
 
     let summed = run_value("main = (1 :: Int) + 2;");
-    assert_eq!(summed, Value::Int(3), "the annotation keeps the Int track");
+    assert_eq!(
+        summed,
+        Value::IntHash(3),
+        "the annotation keeps the Int track"
+    );
 
     // The node also RENDERS as `e :: t` and survives render → parse → render,
     // so a serialized/re-rendered program keeps its annotations.
@@ -228,14 +256,14 @@ fn mismatched_annotation_is_a_type_error() {
     );
     // …and the same literal without the annotation compiles, so the error is
     // the annotation's doing and not the literal's.
-    assert_eq!(run_value("main = 1.5;"), Value::Double(1.5));
+    assert_double_bare(run_value("main = 1.5;"), 1.5);
 }
 
 #[test]
 fn annotation_erases_at_lowering() {
     // The annotated expression still evaluates to its value…
-    assert_eq!(run_value("main = (1.5 :: Double);"), Value::Double(1.5));
-    assert_eq!(run_value("main = 1.5;"), Value::Double(1.5));
+    assert_double_bare(run_value("main = (1.5 :: Double);"), 1.5);
+    assert_double_bare(run_value("main = 1.5;"), 1.5);
 
     // …and the IR is IDENTICAL to the un-annotated spelling: an annotation is
     // erased, not a runtime no-op instruction. Comparing the entry block's
@@ -272,7 +300,7 @@ fn int_index_position_stays_int() {
     );
     assert_eq!(
         plain,
-        Value::Double(7.0),
+        Value::DoubleHash(7.0),
         "the un-annotated index reads 7.0"
     );
 
@@ -282,7 +310,11 @@ fn int_index_position_stays_int() {
            readArrayFlat a (1 :: Int) \
          });",
     );
-    assert_eq!(annotated, Value::Double(7.0), "an `:: Int` index reads 7.0");
+    assert_eq!(
+        annotated,
+        Value::DoubleHash(7.0),
+        "an `:: Int` index reads 7.0"
+    );
 }
 
 #[test]
@@ -319,7 +351,7 @@ fn int_index_position_rejects_a_float_offset() {
     );
     assert_eq!(
         int_key,
-        Value::Double(7.0),
+        Value::DoubleHash(7.0),
         "an Int-typed offset reads element 1"
     );
 }

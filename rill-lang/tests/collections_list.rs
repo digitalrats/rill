@@ -21,30 +21,24 @@ fn run(src: &str) -> WorldState<f32, 256> {
 fn list_literal_length_and_head() {
     let prog = run("main = length [1.0, 2.0, 3.0];");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(3)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_int(&prog, &value, 3);
 }
 
 #[test]
 fn cons_builds_list_and_head_is_maybe() {
     let prog = run(r"main = case (head (cons 1.0 [])) of { Nothing -> 0.0; Just x -> x; };");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(1.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 1.0);
 }
 
 #[test]
 fn map_fold_filter_over_list() {
     let prog = run(r"main = fold (\a -> \b -> a + b) 0.0 (map (\x -> x * 2.0) [1.0, 2.0, 3.0]);");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(12.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 12.0);
 }
 
 #[test]
@@ -53,10 +47,8 @@ fn list_grows_past_literal_capacity() {
     // a runtime error — the list grows.
     let prog = run("xs = [1.0, 2.0]; main = length (cons 3.0 (cons 4.0 xs));");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(4)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_int(&prog, &value, 4);
 }
 
 #[test]
@@ -65,10 +57,8 @@ fn cons_list_fold_sum() {
     // 9 : 1 : [] and `fold (+)` reduces it to 10.0.
     let prog = run(r"main = fold (\a -> \b -> a + b) 0.0 (cons 9.0 (cons 1.0 []));");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(10.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 10.0);
 }
 
 #[test]
@@ -80,10 +70,7 @@ fn cons_prepends_new_head() {
     let v = prog.result().unwrap();
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Sum(0, payload) => {
-            assert_eq!(
-                prog.arena().get(payload[0]).unwrap(),
-                &rill_lang::arena::Value::Double(9.0)
-            );
+            assert_double(&prog, &prog.arena().get(payload[0]).unwrap(), 9.0);
         }
         other => panic!("expected Just 9.0, got {other:?}"),
     }
@@ -97,7 +84,7 @@ fn colon_is_cons_for_list_operands() {
     let v = prog.result().unwrap();
     assert_eq!(
         prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(2),
+        &rill_lang::arena::Value::IntHash(2),
         "1.0 : 2.0 : [] must build a 2-element []"
     );
 }
@@ -113,7 +100,7 @@ fn colon_cons_chains_right_associatively() {
         rill_lang::arena::Value::Sum(0, payload) => {
             assert_eq!(
                 prog.arena().get(payload[0]).unwrap(),
-                &rill_lang::arena::Value::Double(1.0),
+                &rill_lang::arena::Value::DoubleHash(1.0),
                 "head of a cons chain must be the first element"
             );
         }
@@ -198,10 +185,8 @@ fn list_empty_has_zero_length() {
     // `list` (no capacity arg) is an empty list with length 0.
     let prog = run("main = length [];");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_int(&prog, &value, 0);
 }
 
 #[test]
@@ -259,10 +244,8 @@ fn map_result_element_type_comes_from_the_whole_expression() {
     let prog =
         run(r"main = length (cons 4.0 (map (\x -> x + 0.5) (cons 3.0 (cons 2.0 (cons 1.0 [])))));");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(4)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_int(&prog, &value, 4);
 }
 
 #[test]
@@ -271,10 +254,8 @@ fn map_preserves_type_when_closure_returns_same_type() {
     // `List Double` — the common case must keep typechecking.
     let prog = run(r"main = length (map (\x -> x * 2.0) [1.0, 2.0, 3.0]);");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Int(3)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_int(&prog, &value, 3);
 }
 
 #[test]
@@ -286,8 +267,6 @@ fn match_over_non_analyzable_scrutinee_dispatches_at_runtime() {
         r"main = case (head (filter (\x -> x > 1.0) [1.0, 2.0, 3.0])) of { Nothing -> 0.0; Just x -> x; };",
     );
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(2.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 2.0);
 }

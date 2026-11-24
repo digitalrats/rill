@@ -285,10 +285,25 @@ impl Drop for BuiltinRefCount {
 /// A heap value stored in an [`Arena`] slot.
 #[derive(Debug, Clone)]
 pub enum Value<T: rill_core::math::Transcendental> {
-    /// Signed integer payload.
-    Int(i64),
-    /// Floating-point payload.
-    Double(f64),
+    /// The UNLIFTED `Int#` payload.
+    ///
+    /// This is the unboxed machine word, NOT the lifted `Int` — `data Int = I#
+    /// Int#`. A lifted `Int` is `Value::Sum(I_HASH, [IntHash])`, exactly as
+    /// `Integer` is `Sum(IS | IP | IN, […])`. GHC 9.10.3 keeps the two types
+    /// apart (`:kind Int#` is `TYPE IntRep`; `[Int#]` is "Expected a lifted
+    /// type"), and so must rill: the variant name follows the REPORT's spelling
+    /// (`Int#`), with `Hash` for the `#` Rust identifiers cannot contain.
+    IntHash(i64),
+    /// The UNLIFTED `Double#` payload — the unboxed machine double, NOT the
+    /// lifted `Double` (`data Double = D# Double#`).
+    DoubleHash(f64),
+    /// The UNLIFTED `Char#` payload — a code point.
+    ///
+    /// GHC measures `Char#` and `Int#` as DIFFERENT unlifted types
+    /// (`f :: Char# -> Int#; f c = c` is "Couldn't match expected type 'Int#'").
+    /// The variant that used to stand here shared `Int`, which made `chr`/`ord`
+    /// conversions rather than a constructor and its projection.
+    CharHash(u32),
     // `Integer` has NO leaf: it is `Value::Sum(IS | IP | IN, [payload])`
     // (GHC's `data Integer = IS Int# | IP ByteArray# | IN ByteArray#`). The
     // leaf variant that used to stand here gave one concept two runtime
@@ -479,8 +494,13 @@ impl<T: rill_core::math::Transcendental> Value<T> {
     /// The [`ValueKind`] of this value.
     pub fn kind(&self) -> ValueKind {
         match self {
-            Value::Int(_) => ValueKind::Int,
-            Value::Double(_) => ValueKind::Double,
+            Value::IntHash(_) => ValueKind::Int,
+            // A `Char#` payload is its own unlifted type in GHC, but it shares
+            // the machine-word KIND: `ValueKind` answers "how is this stored",
+            // not "which declared type is it". The declared type is the `Sum`
+            // around it (`C# Char#`), which is what distinguishes it.
+            Value::CharHash(_) => ValueKind::Int,
+            Value::DoubleHash(_) => ValueKind::Double,
             Value::Bytes(_) => ValueKind::Bytes,
             Value::String(_) => ValueKind::String,
             Value::Sum(_, _) => ValueKind::Sum,
@@ -537,7 +557,7 @@ impl<T: rill_core::math::Transcendental> Value<T> {
                             match arena.get(*head)? {
                                 Value::Sum(0, fields) if !fields.is_empty() => {
                                     match arena.get(fields[0])? {
-                                        Value::Int(cp) => out.push(
+                                        Value::IntHash(cp) => out.push(
                                             char::from_u32(*cp as u32)
                                                 .unwrap_or(char::REPLACEMENT_CHARACTER),
                                         ),
@@ -718,7 +738,7 @@ mod tests {
     #[test]
     fn thunk_cell_forced_keeps_result_alive() {
         let mut a: Arena<Value<f32>> = Arena::with_capacity(16);
-        let res = a.alloc(Value::Int(7)).unwrap();
+        let res = a.alloc(Value::IntHash(7)).unwrap();
         let cell = a.alloc(Value::ThunkCell(ThunkState::Forced(res))).unwrap();
         a.copy(res).unwrap();
         a.drop_ref(cell);
@@ -728,12 +748,12 @@ mod tests {
     #[test]
     fn array_visits_bounds_then_elems() {
         let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
-        let lo = a.alloc(Value::Int(0)).unwrap();
-        let hi = a.alloc(Value::Int(2)).unwrap();
+        let lo = a.alloc(Value::IntHash(0)).unwrap();
+        let hi = a.alloc(Value::IntHash(2)).unwrap();
         let bounds = a.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
-        let e0 = a.alloc(Value::Int(10)).unwrap();
-        let e1 = a.alloc(Value::Int(20)).unwrap();
-        let e2 = a.alloc(Value::Int(30)).unwrap();
+        let e0 = a.alloc(Value::IntHash(10)).unwrap();
+        let e1 = a.alloc(Value::IntHash(20)).unwrap();
+        let e2 = a.alloc(Value::IntHash(30)).unwrap();
         let arr = a
             .alloc(Value::Array {
                 bounds,
@@ -750,12 +770,12 @@ mod tests {
     fn array_clone_pooled_preserves_shape() {
         let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
         a.pool = BufferPool::new(8, false); // budget one class-0 buffer
-        let lo = a.alloc(Value::Int(0)).unwrap();
-        let hi = a.alloc(Value::Int(2)).unwrap();
+        let lo = a.alloc(Value::IntHash(0)).unwrap();
+        let hi = a.alloc(Value::IntHash(2)).unwrap();
         let bounds = a.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
-        let e0 = a.alloc(Value::Int(10)).unwrap();
-        let e1 = a.alloc(Value::Int(20)).unwrap();
-        let e2 = a.alloc(Value::Int(30)).unwrap();
+        let e0 = a.alloc(Value::IntHash(10)).unwrap();
+        let e1 = a.alloc(Value::IntHash(20)).unwrap();
+        let e2 = a.alloc(Value::IntHash(30)).unwrap();
         let arr = a
             .alloc(Value::Array {
                 bounds,
@@ -785,12 +805,12 @@ mod tests {
     #[test]
     fn array_detach_payload_reclaims_elems() {
         let mut a: Arena<Value<f32>> = Arena::with_capacity(24);
-        let lo = a.alloc(Value::Int(0)).unwrap();
-        let hi = a.alloc(Value::Int(2)).unwrap();
+        let lo = a.alloc(Value::IntHash(0)).unwrap();
+        let hi = a.alloc(Value::IntHash(2)).unwrap();
         let bounds = a.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
-        let e0 = a.alloc(Value::Int(10)).unwrap();
-        let e1 = a.alloc(Value::Int(20)).unwrap();
-        let e2 = a.alloc(Value::Int(30)).unwrap();
+        let e0 = a.alloc(Value::IntHash(10)).unwrap();
+        let e1 = a.alloc(Value::IntHash(20)).unwrap();
+        let e2 = a.alloc(Value::IntHash(30)).unwrap();
         let arr = a
             .alloc(Value::Array {
                 bounds,

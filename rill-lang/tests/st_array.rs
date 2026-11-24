@@ -106,10 +106,10 @@ fn starray_read_write_modify_inside_a_region() {
     );
     let (prog, v) = run(&src);
     let (written, modified) = pair_values(&prog, &v);
-    assert_eq!(written, Value::Double(42.0), "writeArrayFlat stores");
+    assert_eq!(written, Value::DoubleHash(42.0), "writeArrayFlat stores");
     assert_eq!(
         modified,
-        Value::Double(1.0),
+        Value::DoubleHash(1.0),
         "modifyArrayFlat applies the function to the stored element"
     );
 }
@@ -138,10 +138,10 @@ fn starray_bounds_and_elems_read_the_whole_cell() {
     assert_eq!(integral(&prog, &lo), 0, "the lower bound reads back");
     assert_eq!(integral(&prog, &hi), 2, "the upper bound reads back");
     let (count, overwritten) = pair_values(&prog, &elems);
-    assert_eq!(count, Value::Int(3), "getElems returns every element");
+    assert_eq!(count, Value::IntHash(3), "getElems returns every element");
     assert_eq!(
         overwritten,
-        Value::Double(9.0),
+        Value::DoubleHash(9.0),
         "the overwrite is visible in flat element order"
     );
 }
@@ -165,7 +165,7 @@ fn runst_array_freezes_to_an_immutable_array() {
     let values: Vec<f64> = elems
         .iter()
         .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
+            Some(Value::DoubleHash(f)) => *f,
             other => panic!("expected a Double element, got {other:?}"),
         })
         .collect();
@@ -196,8 +196,8 @@ fn frozen_array_is_usable_after_the_region_closes() {
     );
     let (prog, v) = run(&src);
     let (len, last) = pair_values(&prog, &v);
-    assert_eq!(len, Value::Int(3), "the frozen array's flat length");
-    assert_eq!(last, Value::Double(30.0), "the frozen last element");
+    assert_eq!(len, Value::IntHash(3), "the frozen array's flat length");
+    assert_eq!(last, Value::DoubleHash(30.0), "the frozen last element");
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn freeze_keeps_the_element_claims_balanced() {
     let values: Vec<f64> = elems
         .iter()
         .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
+            Some(Value::DoubleHash(f)) => *f,
             other => panic!("expected a Double element, got {other:?}"),
         })
         .collect();

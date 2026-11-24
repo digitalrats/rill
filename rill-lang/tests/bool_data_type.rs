@@ -77,11 +77,11 @@ fn constructors_work_in_expression_and_pattern_position() {
     // Pattern position: `case` over both constructors, no wildcard.
     assert_eq!(
         run("", "case True of { True -> 1.0; False -> 0.0; }").unwrap(),
-        Value::Double(1.0)
+        Value::DoubleHash(1.0)
     );
     assert_eq!(
         run("", "case False of { True -> 1.0; False -> 0.0; }").unwrap(),
-        Value::Double(0.0)
+        Value::DoubleHash(0.0)
     );
 
     // Function equations: this is what made `&&` expressible at all.
@@ -100,8 +100,14 @@ fn constructors_work_in_expression_and_pattern_position() {
     // so `f True False` is TWO arguments and reaches the first equation. The
     // second value distinguishes it from an `f True`-then-`False` reading.
     let two_args = "f True False = 1.0;\nf _ _ = 0.0;";
-    assert_eq!(run(two_args, "f True False").unwrap(), Value::Double(1.0));
-    assert_eq!(run(two_args, "f False True").unwrap(), Value::Double(0.0));
+    assert_eq!(
+        run(two_args, "f True False").unwrap(),
+        Value::DoubleHash(1.0)
+    );
+    assert_eq!(
+        run(two_args, "f False True").unwrap(),
+        Value::DoubleHash(0.0)
+    );
 }
 
 #[test]
@@ -127,11 +133,11 @@ fn the_lowercase_spellings_are_aliases_of_the_constructors() {
     // In pattern position too.
     assert_eq!(
         run("", "case True of { true -> 1.0; false -> 0.0; }").unwrap(),
-        Value::Double(1.0)
+        Value::DoubleHash(1.0)
     );
     assert_eq!(
         run("", "case false of { true -> 1.0; false -> 0.0; }").unwrap(),
-        Value::Double(0.0)
+        Value::DoubleHash(0.0)
     );
 
     // And in a function equation.
@@ -215,22 +221,22 @@ fn logic_operators_are_usable_as_first_class_functions() {
 fn if_branches_on_the_constructor_tag() {
     assert_eq!(
         run("", "if True then 1.0 else 2.0").unwrap(),
-        Value::Double(1.0)
+        Value::DoubleHash(1.0)
     );
     assert_eq!(
         run("", "if False then 1.0 else 2.0").unwrap(),
-        Value::Double(2.0)
+        Value::DoubleHash(2.0)
     );
     // A runtime condition reaches the same constructor-tag branch.
     assert_eq!(
         run("x = 1.0;", "if x > 0.5 then 1.0 else 2.0").unwrap(),
-        Value::Double(1.0)
+        Value::DoubleHash(1.0)
     );
     // A boolean-valued EXPRESSION as the condition (bound first: a
     // parenthesized condition followed by an atom parses as an application).
     assert_eq!(
         run("c = (True && False) || True;", "if c then 1.0 else 2.0").unwrap(),
-        Value::Double(1.0)
+        Value::DoubleHash(1.0)
     );
 }
 
@@ -263,7 +269,7 @@ fn otherwise_is_the_true_constructor() {
     // As a guard fallback it is the last alternative.
     assert_eq!(
         run("f x | x > 0.0 = 1.0 | otherwise = 2.0;", "f 0.0").unwrap(),
-        Value::Double(2.0)
+        Value::DoubleHash(2.0)
     );
 }
 

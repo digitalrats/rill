@@ -33,26 +33,35 @@ fn compile(src: &str) -> Result<String, String> {
             // An `Integer` is a SUM now, so its readable form is its VALUE —
             // which is what these assertions are about (`Integer(1)`, not
             // `Sum(0, ..)`).
-            match world.arena().get(v).unwrap() {
-                // ONLY an `Integer` sum is rendered as its value: every other
-                // sum (`Cons`/`Nil`, `Just`, a user constructor) keeps its own
-                // `Debug` form. `integer_value` panics on a non-`Integer` sum,
-                // which is why the payload shape decides and not the variant.
-                Value::Sum(tag, payload)
-                    if *tag <= 2
-                        && payload.first().is_some_and(|r| {
-                            matches!(
-                                world.arena().get(*r),
-                                Some(Value::Int(_)) | Some(Value::Bytes(_))
-                            )
+            let value = world.arena().get(v).unwrap();
+            // The LIFTED scalars are constructors now — `data Int = I# Int#`,
+            // `data Double = D# Double#` — so each is rendered from its payload
+            // through the ONE projection (`un_int` / `un_double`). Rendering the
+            // raw `Sum` would print `Sum(0, [0])` for `1 :: Int`, and the
+            // `Integer` arm below must not swallow them: `Int` and `Double` share
+            // `Sum`'s tag-0 shape with a scalar payload, so the value is
+            // classified by the DECLARED type the test asked about, not by shape
+            // alone.
+            match (
+                common::un_int(&world, value),
+                common::un_double(&world, value),
+            ) {
+                (Some(i), _) => Ok(format!("Int({i})")),
+                (None, Some(d)) => Ok(format!("Double({d})")),
+                _ => match value {
+                    // An `Integer` sum is rendered as its VALUE (`IS`/`IP`/`IN`),
+                    // which is what these assertions are about. A byte payload is
+                    // unambiguous; an `Int#` payload under a tag that is NOT a
+                    // lifted `Int` (handled above) is the `IS` constructor.
+                    Value::Sum(_, payload)
+                        if payload.first().is_some_and(|r| {
+                            matches!(world.arena().get(*r), Some(Value::Bytes(_)))
                         }) =>
-                {
-                    Ok(format!(
-                        "Integer({})",
-                        common::integer_value(&world, world.arena().get(v).unwrap())
-                    ))
-                }
-                other => Ok(format!("{other:?}")),
+                    {
+                        Ok(format!("Integer({})", common::integer_value(&world, value)))
+                    }
+                    other => Ok(format!("{other:?}")),
+                },
             }
         }
         Err(e) => Err(format!("{e}")),

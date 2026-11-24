@@ -43,7 +43,7 @@ fn strict_record_field_divergence_is_bottom() {
         }
     }
     match prog.arena().get(fields[1]).unwrap() {
-        Value::Double(y) => assert_eq!(*y, 1.0),
+        Value::DoubleHash(y) => assert_eq!(*y, 1.0),
         other => panic!("expected y = 1.0, got {other:?}"),
     }
 }
@@ -171,7 +171,7 @@ fn strict_fields_are_behavioral_noop_in_strict_mode() {
         Mode::Strict,
     );
     match prog.arena().get(v).unwrap() {
-        Value::Double(y) => assert_eq!(*y, 2.0),
+        Value::DoubleHash(y) => assert_eq!(*y, 2.0),
         other => panic!("expected Double(2.0) in strict mode, got {other:?}"),
     }
     let (prog, v) = eval_main(
@@ -179,7 +179,7 @@ fn strict_fields_are_behavioral_noop_in_strict_mode() {
         Mode::Strict,
     );
     match prog.arena().get(v).unwrap() {
-        Value::Double(x) => assert_eq!(*x, 2.0),
+        Value::DoubleHash(x) => assert_eq!(*x, 2.0),
         other => {
             panic!("expected Double(2.0) from a strict ctor case in strict mode, got {other:?}")
         }
@@ -194,7 +194,7 @@ fn strict_and_lazy_fields_agree_when_value_terminates() {
         Mode::Complete,
     );
     match prog.arena().get(v).unwrap() {
-        Value::Double(y) => assert_eq!(*y, 3.0),
+        Value::DoubleHash(y) => assert_eq!(*y, 3.0),
         other => panic!("expected Double(3.0) with lazy x, got {other:?}"),
     }
     let (prog, v) = eval_main(
@@ -202,7 +202,7 @@ fn strict_and_lazy_fields_agree_when_value_terminates() {
         Mode::Complete,
     );
     match prog.arena().get(v).unwrap() {
-        Value::Double(y) => assert_eq!(*y, 3.0),
+        Value::DoubleHash(y) => assert_eq!(*y, 3.0),
         other => panic!("expected Double(3.0) with strict x, got {other:?}"),
     }
 }

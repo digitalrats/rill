@@ -26,10 +26,8 @@ fn currying_applies_partially() {
     // add = fn a b -> a + b;  add3 = add 3.0;  main = add3 4.0 -> 7.0
     let prog = run(r"add = \a -> \b -> a + b; add3 = add 3.0; main = add3 4.0");
     let v = prog.result().expect("the single run must produce a value");
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(7.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 7.0);
 }
 
 #[test]
@@ -37,10 +35,8 @@ fn currying_named_function() {
     // A NAMED def also curries: add2 a b = a + b; add5 = add2 5.0; main = add5 2.0 -> 7.0
     let prog = run("add2 a b = a + b; add5 = add2 5.0; main = add5 2.0");
     let v = prog.result().expect("the single run must produce a value");
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(7.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 7.0);
 }
 
 // NOTE (signal-lambda macros): `signal_wire_argument_scales_block`
@@ -55,10 +51,8 @@ fn partial_application_captures_free_variable() {
     // env holds k.
     let prog = run(r"k = 10.0; add = \a -> \b -> a + b + k; addk = add 1.0; main = addk 2.0");
     let v = prog.result().expect("the single run must produce a value");
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::Double(13.0)
-    );
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 13.0);
 }
 
 // NOTE — DELETED (re-run surface removed):

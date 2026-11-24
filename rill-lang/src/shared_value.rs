@@ -108,8 +108,11 @@ pub fn to_shared<'a, T: Transcendental>(
 ) -> Result<SharedValue, NotShared> {
     use crate::arena::Value;
     Ok(match value {
-        Value::Int(i) => SharedValue::Int(*i),
-        Value::Double(d) => SharedValue::Double(*d),
+        Value::IntHash(i) => SharedValue::Int(*i),
+        // A `Char#` crosses the thread boundary as its code point; the declared
+        // `Char` around it is a `Sum` and travels as one.
+        Value::CharHash(c) => SharedValue::Int(i64::from(*c)),
+        Value::DoubleHash(d) => SharedValue::Double(*d),
         Value::String(s) => SharedValue::String(s.clone()),
         Value::Sum(tag, fields) => SharedValue::Sum(
             *tag,
@@ -176,8 +179,8 @@ pub fn from_shared<T: Transcendental>(
 ) -> Option<crate::arena::ArenaRef> {
     use crate::arena::Value;
     let v = match value {
-        SharedValue::Int(i) => Value::Int(*i),
-        SharedValue::Double(d) => Value::Double(*d),
+        SharedValue::Int(i) => Value::IntHash(*i),
+        SharedValue::Double(d) => Value::DoubleHash(*d),
         SharedValue::String(s) => Value::String(s.clone()),
         SharedValue::Sum(tag, fields) => Value::Sum(*tag, rebuild(fields, alloc)?),
         SharedValue::Cons(h, t) => Value::Cons(from_shared(h, alloc)?, from_shared(t, alloc)?),

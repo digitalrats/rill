@@ -147,7 +147,7 @@ fn infix_arithmetic_records_num_and_fractional() {
     );
     assert_eq!(
         out_value(&eval("", "1.0 + 2.0").unwrap()),
-        Value::Double(3.0)
+        Value::DoubleHash(3.0)
     );
 }
 
@@ -221,11 +221,11 @@ fn an_operator_section_selects_through_the_same_desugaring() {
     // `\x -> 1.0 - x`, and `(1.0 -) 5.0` is -4.0 (not 4.0).
     assert_eq!(
         out_value(&eval("", "(+ 1.0) 2.0").unwrap()),
-        Value::Double(3.0)
+        Value::DoubleHash(3.0)
     );
     assert_eq!(
         out_value(&eval("", "(1.0 -) 5.0").unwrap()),
-        Value::Double(-4.0)
+        Value::DoubleHash(-4.0)
     );
 }
 
@@ -288,7 +288,7 @@ fn a_mixed_int_and_double_operand_is_a_type_error_not_a_wrong_answer() {
     );
     assert_eq!(
         out_value(&eval("", "1.0 + 2.0").unwrap()),
-        Value::Double(3.0)
+        Value::DoubleHash(3.0)
     );
 }
 
@@ -329,7 +329,7 @@ fn an_integer_literal_takes_the_other_operands_numeric_type() {
     );
     assert_eq!(
         out_value(&eval("", "1.0 + 1").unwrap()),
-        Value::Double(2.0),
+        Value::DoubleHash(2.0),
         "GHC: `1.0 + 1` is 2.0"
     );
 }
@@ -525,7 +525,7 @@ fn arithmetic_operators_alone_build_the_numeric_dictionaries() {
         ir.dicts.len(),
         "the seated table matches the IR's"
     );
-    assert_eq!(out_value(&world), Value::Double(7.0));
+    assert_double(&world, &out_value(&world), 7.0);
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn a_program_mentioning_no_class_gets_an_empty_table() {
     let world = eval("", "1.0").expect("the program must run");
     assert_eq!(ir.dicts.len(), 0, "the seated table is empty too");
     assert!(missing_kernels(&ir).is_empty());
-    assert_eq!(out_value(&world), Value::Double(1.0));
+    assert_double(&world, &out_value(&world), 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -713,7 +713,7 @@ fn a_given_constraint_pair_is_reported_as_a_gap_not_a_dictionary() {
         "if f 1.0 2.0 then 1.0 else 0.0",
     )
     .expect("the program must run");
-    assert_eq!(out_value(&world), Value::Double(1.0));
+    assert_double(&world, &out_value(&world), 1.0);
     assert_eq!(
         missing_kernels(&ir),
         Vec::<MissingKernel>::new(),
@@ -791,7 +791,7 @@ fn the_table_is_topologically_ordered_and_has_no_gaps() {
         "add 1.0 2.0",
     )
     .expect("the program must run");
-    assert_eq!(out_value(&world), Value::Double(3.0));
+    assert_double(&world, &out_value(&world), 3.0);
 }
 
 #[test]
@@ -840,7 +840,7 @@ on_int x :: Int -> Int = size x;
         .expect("the program must run");
     assert_eq!(
         out_value(&world),
-        Value::Int(3),
+        Value::IntHash(3),
         "2 + 1 — the two `Size` instances really are distinct dictionaries"
     );
 }
@@ -1370,7 +1370,7 @@ fn a_constrained_instance_is_built_as_a_dictionary_function() {
         "case (ap (arr (\\x -> x * 2.0)) 3.0) of { Just v -> v; Nothing -> 0.0 }",
     )
     .expect("the program must run");
-    assert_eq!(out_value(&world), Value::Double(6.0));
+    assert_double(&world, &out_value(&world), 6.0);
     // The instance IS a dictionary now (it used to be a gap), and the BODY's
     // method calls still select their own: `\x -> x * 2.0` mentions
     // `Num Double`, whose superclass closure brings `Eq`/`Ord`.
@@ -1449,7 +1449,7 @@ fn a_method_body_that_needs_a_capture_is_reported_not_silently_dropped() {
     // The RUN is unaffected: no dispatch goes through the table yet.
     let world = eval(&format!("{{-# MODE complete #-}}\n{decls}"), "use_s 21.0")
         .expect("the program must run");
-    assert_eq!(out_value(&world), Value::Double(42.0));
+    assert_double(&world, &out_value(&world), 42.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,7 +1485,7 @@ fn every_instantiation_of_a_polymorphic_instance_selects_its_own_dictionary() {
         let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
         assert_eq!(
             out_value(&world),
-            Value::Int(want),
+            Value::IntHash(want),
             "`{expr}` must answer {want} (GHC 9.10.3)"
         );
     }
@@ -1532,15 +1532,15 @@ fn a_class_variable_inside_a_constructor_is_solved_from_the_signature() {
     for (expr, want) in [
         (
             "let f i :: Int -> Int = pair ((i, i)) in f 5",
-            Value::Int(1),
+            Value::IntHash(1),
         ),
         (
             "let f b :: Bool -> Int = pair ((b, b)) in f True",
-            Value::Int(2),
+            Value::IntHash(2),
         ),
-        ("let f i = pair ((i, i)) in f (5::Int)", Value::Int(1)),
-        ("pair ((5::Int, 7::Int))", Value::Int(1)),
-        ("pair ((True, False))", Value::Int(2)),
+        ("let f i = pair ((i, i)) in f (5::Int)", Value::IntHash(1)),
+        ("pair ((5::Int, 7::Int))", Value::IntHash(1)),
+        ("pair ((True, False))", Value::IntHash(2)),
     ] {
         let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
         assert_eq!(out_value(&world), want, "`{expr}` (GHC 9.10.3)");
@@ -1558,22 +1558,22 @@ fn the_table_does_not_change_what_a_program_computes() {
             "Double math",
             "",
             "(1.0 + 2.0) * 3.0 - 4.0 / 2.0",
-            Value::Double(7.0),
+            Value::DoubleHash(7.0),
         ),
-        ("Int math", "", "1 + 2 * 3", Value::Int(7)),
+        ("Int math", "", "1 + 2 * 3", Value::IntHash(7)),
         (
             "comparison",
             "",
             "if 1.0 < 2.0 then 1.0 else 0.0",
-            Value::Double(1.0),
+            Value::DoubleHash(1.0),
         ),
-        ("method call", "", "(+) 1.0 2.0", Value::Double(3.0)),
+        ("method call", "", "(+) 1.0 2.0", Value::DoubleHash(3.0)),
         (
             "instance body",
             "class Twice a where { twice :: a -> a; }\n\
              instance Twice Double where { twice x = x + x; }",
             "twice (21.0 :: Double)",
-            Value::Double(42.0),
+            Value::DoubleHash(42.0),
         ),
     ];
     for (what, decls, expr, expected) in cases {
@@ -1585,7 +1585,7 @@ fn the_table_does_not_change_what_a_program_computes() {
         if matches!(got, Value::Sum(..)) {
             // The expectation for an `Integer` case is written as the plain
             // number it must equal.
-            let Value::Int(want) = expected else {
+            let Value::IntHash(want) = expected else {
                 panic!("an `Integer` case must state its expectation as `Value::Int`");
             };
             assert_eq!(

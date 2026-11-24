@@ -15,19 +15,22 @@ fn run_float(src: &str) -> f64 {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::Double(f) => *f,
-        rill_lang::arena::Value::Int(i) => *i as f64,
-        // An unconstrained numeric literal defaults along
-        // `default (Integer, Double)`, so `7` is `Integer` — GHC measures the
-        // same type for it. The scalar view is the same number.
-        rill_lang::arena::Value::Sum(..) => f64::from(
-            common::integer_value(&prog, prog.arena().get(v).unwrap())
+    // `data Double = D# Double#` and `data Int = I# Int#` make a typed scalar a
+    // constructor, so the number is one projection down. An `Integer` is a sum
+    // too, which is why the payload decides: the tests here mix all three.
+    let value = prog.arena().get(v).unwrap();
+    match (
+        common::un_double(&prog, value),
+        common::un_int(&prog, value),
+    ) {
+        (Some(f), _) => f,
+        (None, Some(i)) => i as f64,
+        _ => f64::from(
+            common::integer_value(&prog, value)
                 .to_string()
                 .parse::<f64>()
                 .unwrap_or(0.0),
         ),
-        other => panic!("unexpected output {other:?}"),
     }
 }
 

@@ -142,10 +142,15 @@ fn matrix(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i6
     let elems = array_elems(v);
     let values = elems
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!(
+                    "expected a Double element, got : {:?}",
+                    prog.arena().get(*r)
+                ),
+            },
+        )
         .collect();
     let bounds = match v {
         Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
@@ -160,10 +165,15 @@ fn vector(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
     let elems = array_elems(v);
     let values = elems
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!(
+                    "expected a Double element, got : {:?}",
+                    prog.arena().get(*r)
+                ),
+            },
+        )
         .collect();
     let bounds = match v {
         Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
@@ -207,11 +217,8 @@ fn assoc(i: i64, j: i64, v: f64) -> String {
 
 /// Run `src` and return its `Double` value output.
 fn float_of(src: &str) -> f64 {
-    let (_prog, v) = run(src);
-    match v {
-        Value::Double(f) => f,
-        other => panic!("expected a Double, got {other:?}\nsrc:\n{src}"),
-    }
+    let (prog, v) = run(src);
+    un_double(&prog, &v).unwrap_or_else(|| panic!("expected a Double, got {v:?}\nsrc:\n{src}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -468,8 +475,9 @@ fn update_leaves_the_source_matrix_unchanged() {
     );
     let (prog, v) = run(&src);
     let (updated, original) = pair_values(&prog, &v);
-    assert_eq!(updated, Value::Double(99.0));
-    assert_eq!(original, Value::Double(5.0), "the source keeps its element");
+    assert_double(&prog, &updated, 99.0);
+    assert_double(&prog, &original, 5.0);
+    let _ = "the source keeps its element";
 }
 
 #[test]
@@ -534,8 +542,8 @@ fn array_builds_a_matrix_with_undefined_holes_for_unlisted_cells() {
     assert_eq!(int_pair(&prog, &low), (0, 0));
     assert_eq!(int_pair(&prog, &high), (1, 2));
     let (c1, c2) = pair_values(&prog, &cells);
-    assert_eq!(c1, Value::Double(1.5));
-    assert_eq!(c2, Value::Double(3.5));
+    assert_double(&prog, &c1, 1.5);
+    assert_double(&prog, &c2, 3.5);
 
     // Forcing an unlisted position faults cleanly (a fold over `arrayElems`
     // forces every element; the unlisted holes latch on the first push).
@@ -619,10 +627,7 @@ fn a_reindexed_matrix_is_indexable_and_remappable_without_a_binding() {
     // Transposed (1,0) is the source's (0,1) = 2.0.
     let value = with_output(
         &format!("main = {transposed} ! {};", cell(1, 0)),
-        |_prog, v| match v {
-            Value::Double(f) => *f,
-            other => panic!("expected a Double, got {other:?}"),
-        },
+        |prog, v| un_double(prog, v).unwrap_or_else(|| panic!("expected a Double, got {v:?}")),
     );
     assert_eq!(value, 2.0);
 
@@ -768,14 +773,10 @@ fn q1_user_ix_instances_drive_both_reads_and_construction() {
 
     // Read: `listArray bounds [7.5]` demands `rangeSize bounds` == 1 element,
     // then `! index` reads flat offset `index bounds index` == 0 -> 7.5.
-    let (_prog, v) = run(&format!(
+    let (prog, v) = run(&format!(
         "{ix}\nbounds_ref = {bounds};\nix_ref = {index};\nmain = (listArray bounds_ref [7.5]) ! ix_ref;"
     ));
-    assert_eq!(
-        v,
-        Value::Double(7.5),
-        "the user Ix instance must drive the language-side read"
-    );
+    assert_double(&prog, &v, 7.5);
 
     // Construction: GHC 9.10.3 ACCEPTS this too, and reads the value back
     // through the user's `index` (measured: `array bnds [(Idx 0 0, 9.0)]` then
@@ -787,12 +788,8 @@ fn q1_user_ix_instances_drive_both_reads_and_construction() {
     // Kept as an assertion rather than deleted because it is the guarantee GHC
     // gives: what `array` stores, `!` reads back — through the SAME instance,
     // so a reader and a writer cannot disagree about the offset.
-    let (_prog, v) = run(&format!(
+    let (prog, v) = run(&format!(
         "{ix}\nbounds_ref = {bounds};\nix_ref = {index};\nmain = (array bounds_ref [((Idx 0.0 0.0), 9.0)]) ! (Idx 0.0 0.0);"
     ));
-    assert_eq!(
-        v,
-        Value::Double(9.0),
-        "a custom-index array must be built and read through the same user Ix instance"
-    );
+    assert_double(&prog, &v, 9.0);
 }

@@ -128,14 +128,36 @@ fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
     }
 }
 
+/// Assert a value is the LIFTED `Int` with this number (`Sum(I#, [Int#])`).
+fn assert_int(world: &WorldState<f32, 256>, v: &Value, want: i64) {
+    match un_int(world, v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected an Int, got {v:?}"),
+    }
+}
+
+/// Assert a value is the LIFTED `Double` with this number.
+///
+/// `data Double = D# Double#` makes a typed result a constructor application
+/// (`Sum(D#, [Double#])`), so asserting the bare payload pins the UNLIFTED
+/// representation instead of the language's value.
+fn assert_double(world: &WorldState<f32, 256>, v: &Value, want: f64) {
+    match un_double(world, v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected a Double, got {v:?}"),
+    }
+}
+
 /// The `Double` payloads of a list given by its arena ref.
 fn list_floats_at(prog: &WorldState<f32, 256>, start: ArenaRef) -> Vec<f64> {
     list_elems(prog, start)
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!("expected a Double element, got {:?}", prog.arena().get(*r)),
+            },
+        )
         .collect()
 }
 
@@ -159,10 +181,12 @@ fn list_floats(prog: &WorldState<f32, 256>, v: &Value) -> Vec<f64> {
     let elems = list_elems(prog, prog.result().expect("no result"));
     elems
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!("expected a Double element, got {:?}", prog.arena().get(*r)),
+            },
+        )
         .collect()
 }
 
@@ -182,10 +206,12 @@ fn array_1d(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
     let (lo, hi) = (integral(&prog, &lo), integral(&prog, &hi));
     let values = elems
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::Double(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
-        })
+        .map(
+            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                Some(f) => f,
+                None => panic!("expected a Double element, got {:?}", prog.arena().get(*r)),
+            },
+        )
         .collect();
     (values, (lo, hi))
 }
@@ -227,10 +253,13 @@ fn ix_int_range_is_the_empty_list_for_the_canonical_empty_bounds() {
 #[test]
 fn ix_int_index_is_the_offset_from_the_lower_bound() {
     // `index (0,2) 1` is 1 by the METHOD, not the array accessor.
-    assert_eq!(run("main = index ((0, 2)) 1;").1, Value::Int(1));
-    assert_eq!(run("main = index ((3, 9)) 5;").1, Value::Int(2));
+    let (prog, v) = run("main = index ((0, 2)) 1;");
+    assert_int(&prog, &v, 1);
+    let (prog, v) = run("main = index ((3, 9)) 5;");
+    assert_int(&prog, &v, 2);
     // A negative lower bound shifts the offset by the same amount.
-    assert_eq!(run("main = index ((-2, 3)) 1;").1, Value::Int(3));
+    let (prog, v) = run("main = index ((-2, 3)) 1;");
+    assert_int(&prog, &v, 3);
 }
 
 #[test]
@@ -244,23 +273,15 @@ fn ix_int_in_range_includes_both_endpoints() {
 
 #[test]
 fn ix_int_range_size_is_the_inclusive_span() {
-    assert_eq!(
-        run(&format!("main = rangeSize {};", bounds(0, 2))).1,
-        Value::Int(3)
-    );
-    assert_eq!(
-        run(&format!("main = rangeSize {};", bounds(-1, 2))).1,
-        Value::Int(4)
-    );
+    let (prog, v) = run(&format!("main = rangeSize {};", bounds(0, 2)));
+    assert_int(&prog, &v, 3);
+    let (prog, v) = run(&format!("main = rangeSize {};", bounds(-1, 2)));
+    assert_int(&prog, &v, 4);
     // Zero-length: the upper bound one below the lower yields size 0.
-    assert_eq!(
-        run(&format!("main = rangeSize {};", bounds(2, 1))).1,
-        Value::Int(0)
-    );
-    assert_eq!(
-        run(&format!("main = rangeSize {};", bounds(0, -1))).1,
-        Value::Int(0)
-    );
+    let (prog, v) = run(&format!("main = rangeSize {};", bounds(2, 1)));
+    assert_int(&prog, &v, 0);
+    let (prog, v) = run(&format!("main = rangeSize {};", bounds(0, -1)));
+    assert_int(&prog, &v, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -273,28 +294,23 @@ fn ix_pair_index_is_row_major() {
     // A 2x3 grid: (i1,j1) -> i1 * 3 + j1.
     for (i1, i2, want) in [(0, 0, 0), (0, 2, 2), (1, 0, 3), (1, 1, 4), (1, 2, 5)] {
         let src = format!("main = index {b} ({i1}, {i2});");
-        assert_eq!(run(&src).1, Value::Int(want), "index ({i1},{i2})");
+        let (prog, v) = run(&src);
+        assert_int(&prog, &v, want);
     }
     // A non-zero origin shifts the whole grid.
     let b = "(((1, 2), (2, 4)))";
-    assert_eq!(
-        run(&format!("main = index {b} ((2, 4));")).1,
-        Value::Int(5),
-        "(2-1)*3 + (4-2) = 5"
-    );
+    // A non-zero origin: `(2-1)*3 + (4-2) = 5`.
+    let (prog, v) = run(&format!("main = index {b} ((2, 4));"));
+    assert_int(&prog, &v, 5);
 }
 
 #[test]
 fn ix_pair_range_size_is_the_product_of_the_spans() {
-    assert_eq!(
-        run("main = rangeSize ((((0, 0), (1, 2))));").1,
-        Value::Int(6)
-    );
+    let (prog, v) = run("main = rangeSize ((((0, 0), (1, 2))));");
+    assert_int(&prog, &v, 6);
     // An empty dimension makes the whole range empty.
-    assert_eq!(
-        run("main = rangeSize ((((0, 0), (1, -1))));").1,
-        Value::Int(0)
-    );
+    let (prog, v) = run("main = rangeSize ((((0, 0), (1, -1))));");
+    assert_int(&prog, &v, 0);
 }
 
 #[test]
@@ -342,7 +358,8 @@ fn ix_pair_in_range_checks_both_dimensions() {
 #[test]
 fn index_is_the_ix_offset_method_only() {
     // `index` is `Ix`'s offset method. A `Tuple2` bounds value yields an offset.
-    assert_eq!(run("main = index ((0, 2)) 1;").1, Value::Int(1));
+    let (prog, v) = run("main = index ((0, 2)) 1;");
+    assert_int(&prog, &v, 1);
     // An ARRAY is not an `Ix` index type: `index` applied to one is a type
     // error. The two roles are separate names now, so nothing guesses.
     //
@@ -367,10 +384,12 @@ fn bang_is_the_array_accessor() {
     // The accessor is `!` — an ELEMENT, whose body reaches the `Ix` METHOD
     // through `checkedOffset` for its offset.
     let src = "main = (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) ! 1;";
-    assert_eq!(run(src).1, Value::Double(20.0));
+    let (prog, v) = run(src);
+    assert_double(&prog, &v, 20.0);
     // The prefix spelling is the same function.
     let src = "main = (!) (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) 1;";
-    assert_eq!(run(src).1, Value::Double(20.0));
+    let (prog, v) = run(src);
+    assert_double(&prog, &v, 20.0);
 }
 
 #[test]
@@ -380,7 +399,8 @@ fn bang_reaches_the_array_accessor_through_an_ix_computed_offset() {
     // element is the middle one — and `arrayIndexFlat` requires a real
     // `Value::Int` offset, so a Double offset would fault instead.
     let src = "main = (arrayFromList ((-1, 1)) [10.0, 20.0, 30.0]) ! 0;";
-    assert_eq!(run(src).1, Value::Double(20.0));
+    let (prog, v) = run(src);
+    assert_double(&prog, &v, 20.0);
 }
 
 #[test]
@@ -388,7 +408,8 @@ fn two_dimensional_bang_indexes_row_major() {
     let src = "main = (listArray \
                  (((0, 0), (1, 2))) \
                  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) ! (1, 2);";
-    assert_eq!(run(src).1, Value::Double(6.0));
+    let (prog, v) = run(src);
+    assert_double(&prog, &v, 6.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -427,8 +448,8 @@ fn list_array_pads_a_short_list_with_faulting_holes() {
     let src = format!("main = (\\a -> (a ! 0, a ! 1)) ({arr});");
     let (prog, v) = run(&src);
     let (c0, c1) = pair_values(&prog, &v);
-    assert_eq!(c0, Value::Double(1.0));
-    assert_eq!(c1, Value::Double(2.0));
+    assert_double(&prog, &c0, 1.0);
+    assert_double(&prog, &c1, 2.0);
 
     // Forcing the padded tail faults cleanly (a fold over `arrayElems` forces
     // every element; position 2 is the hole).
@@ -468,8 +489,8 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
     assert_eq!(integral(&prog, &lo), 0);
     assert_eq!(integral(&prog, &hi), 3);
     let (c0, c2) = pair_values(&prog, &cells);
-    assert_eq!(c0, Value::Double(1.5));
-    assert_eq!(c2, Value::Double(3.5));
+    assert_double(&prog, &c0, 1.5);
+    assert_double(&prog, &c2, 3.5);
 
     // Forcing an unlisted position faults cleanly (a fold over `arrayElems`
     // forces every element; position 1 and 3 are holes).
@@ -536,9 +557,9 @@ fn assocs_pairs_each_index_with_its_element() {
         .map(|r| {
             let pair = prog.arena().get(*r).expect("pair resolves").clone();
             let (i, e) = pair_values(&prog, &pair);
-            match e {
-                Value::Double(f) => (integral(&prog, &i), f),
-                other => panic!("expected an (index, Double) assoc, got ({i:?}, {other:?})"),
+            match un_double(&prog, &e) {
+                Some(f) => (integral(&prog, &i), f),
+                None => panic!("expected an (index, Double) assoc, got ({i:?}, {e:?})"),
             }
         })
         .collect();
@@ -570,11 +591,11 @@ fn list_cell_assocs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), 
             let pair = prog.arena().get(*r).expect("pair resolves").clone();
             let (ix, e) = pair_values(prog, &pair);
             let (i, j) = pair_values(prog, &ix);
-            match e {
-                Value::Double(e) => ((integral(&prog, &i), integral(&prog, &j)), e),
-                other => panic!(
-                    "expected a ((index, index), Double) assoc, got ({i:?}, {j:?}, {other:?})"
-                ),
+            match un_double(prog, &e) {
+                Some(e) => ((integral(&prog, &i), integral(&prog, &j)), e),
+                None => {
+                    panic!("expected a ((index, index), Double) assoc, got ({i:?}, {j:?}, {e:?})")
+                }
             }
         })
         .collect()
@@ -706,10 +727,12 @@ fn ixmap_transposes_a_two_by_three_matrix() {
         let (u1, u2) = pair_values(prog, &u);
         let values: Vec<f64> = elems
             .iter()
-            .map(|r| match prog.arena().get(*r) {
-                Some(Value::Double(f)) => *f,
-                other => panic!("expected a Double element, got {other:?}"),
-            })
+            .map(
+                |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+                    Some(f) => f,
+                    None => panic!("expected a Double element, got {:?}", prog.arena().get(*r)),
+                },
+            )
             .collect();
         (
             integral(prog, &l1),
@@ -754,7 +777,8 @@ fn st_read_array_reaches_the_written_element() {
             a <- newArray ((-1, 1)) 0.0; \
             writeArray a 0 42.0; \
             readArray a 0 });";
-    assert_eq!(run(src).1, Value::Double(42.0));
+    let (prog, v) = run(src);
+    assert_double(&prog, &v, 42.0);
 }
 
 #[test]
@@ -778,8 +802,8 @@ fn st_new_list_array_pads_a_short_list_with_faulting_holes() {
     let src = format!("{{-# MODE complete #-}}\nmain = (\\a -> (a ! 0, a ! 1)) ({arr});");
     let (prog, v) = run(&src);
     let (c0, c1) = pair_values(&prog, &v);
-    assert_eq!(c0, Value::Double(1.0));
-    assert_eq!(c1, Value::Double(2.0));
+    assert_double(&prog, &c0, 1.0);
+    assert_double(&prog, &c1, 2.0);
 
     let msg = fault(&format!(
         "{{-# MODE complete #-}}\nmain = fold (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
@@ -830,8 +854,8 @@ fn frozen_array_is_immutable_after_the_region_closes() {
                 return a }));";
     let (prog, v) = run(src);
     let (a, b) = pair_values(&prog, &v);
-    assert_eq!(a, Value::Double(99.0));
-    assert_eq!(b, Value::Double(99.0), "repeated reads are stable");
+    assert_double(&prog, &a, 99.0);
+    assert_double(&prog, &b, 99.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -851,7 +875,7 @@ fn array_from_buffer_round_trips_through_buffer_from_array() {
     let (len, _buf) = pair_values(&prog, &v);
     assert_eq!(
         len,
-        Value::Int(256),
+        Value::IntHash(256),
         "the block length becomes the array length"
     );
 }
@@ -862,8 +886,9 @@ fn array_from_buffer_values_match_the_buffer_contents() {
     // first sample, read through the immutable accessor.
     let src = "{-# MODE complete #-}\n\
         main = (\\ buf -> (arrayFromBuffer buf) ! 0) (sine 440.0 0.5 0.0);";
-    match buffer_program(src).1 {
-        Value::Double(f) => assert!(f.is_finite(), "expected a real sample, got {f}"),
-        other => panic!("expected a Double element, got {other:?}"),
+    let (prog, v) = buffer_program(src);
+    match un_double(&prog, &v) {
+        Some(f) => assert!(f.is_finite(), "expected a real sample, got {f}"),
+        None => panic!("expected a Double element, got {v:?}"),
     }
 }

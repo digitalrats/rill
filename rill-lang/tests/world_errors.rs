@@ -126,7 +126,7 @@ fn copy_buffer_is_false_and_writes_nothing_for_a_scalar_result() {
     let r = world.result().expect("the run must produce a result");
     assert_eq!(
         world.arena().get(r),
-        Some(&Value::Double(3.0)),
+        Some(&Value::DoubleHash(3.0)),
         "the pinned result is a scalar, not a buffer"
     );
 

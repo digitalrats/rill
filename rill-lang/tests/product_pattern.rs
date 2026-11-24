@@ -26,7 +26,26 @@ fn value_of(decls: &str, expr: &str) -> String {
     });
     rill_lang::test_eval(&ir, &mut world).unwrap_or_else(|e| panic!("must run: {e}"));
     let r = world.result().expect("a result");
-    format!("{:?}", world.arena().get(r))
+    let value = world.arena().get(r).expect("live result");
+    // The LIFTED scalars are constructors (`I#`/`D#`), so a scalar result is
+    // rendered from its payload. Anything else keeps its own `Debug` form — the
+    // tests here assert on product/sum SHAPES too (`Just`, `Cons`, a user
+    // `data`), and those must not be flattened into numbers.
+    use rill_lang::arena::Value;
+    let payload_of = |want_double: bool, v: &Value<f32>| -> Option<String> {
+        if let Value::Sum(_, fields) = v {
+            match fields.first().and_then(|r| world.arena().get(*r)) {
+                Some(Value::DoubleHash(f)) if want_double => Some(format!("Double({f:?})")),
+                Some(Value::IntHash(i)) if !want_double => Some(format!("Int({i})")),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    payload_of(true, value)
+        .or_else(|| payload_of(false, value))
+        .unwrap_or_else(|| format!("{value:?}"))
 }
 
 #[test]
@@ -36,7 +55,7 @@ fn a_product_pattern_binds_its_field() {
             "data P = P { x :: Double };",
             "case (P { x = 7.0 }) of { P r -> r }"
         ),
-        "Some(Double(7.0))"
+        "Double(7.0)"
     );
 }
 
@@ -47,7 +66,7 @@ fn a_product_pattern_binds_every_field_in_order() {
             "data P = P { a :: Double, b :: Double };",
             "case (P { a = 1.0, b = 2.0 }) of { P x y -> x + y }"
         ),
-        "Some(Double(3.0))"
+        "Double(3.0)"
     );
 }
 
@@ -61,11 +80,11 @@ fn a_pair_pattern_binds_both_halves() {
     // `3.0`.
     assert_eq!(
         value_of("", "case ((1.0, 2.0)) of { (a, b) -> a + b }"),
-        "Some(Double(3.0))"
+        "Double(3.0)"
     );
     assert_eq!(
         value_of("f (a, b) = a + b;", "f ((3.0, 4.0))"),
-        "Some(Double(7.0))"
+        "Double(7.0)"
     );
 }
 
@@ -74,7 +93,7 @@ fn a_single_constructor_sum_is_unchanged() {
     // The control: a one-constructor SUM worked before and must still work.
     assert_eq!(
         value_of("data S = MkS Double;", "case (MkS 5.0) of { MkS r -> r }"),
-        "Some(Double(5.0))"
+        "Double(5.0)"
     );
 }
 
@@ -82,7 +101,7 @@ fn a_single_constructor_sum_is_unchanged() {
 fn a_multi_constructor_sum_is_unchanged() {
     assert_eq!(
         value_of("data B = Off | On; f Off = 1.0; f On = 2.0;", "f On"),
-        "Some(Double(2.0))"
+        "Double(2.0)"
     );
 }
 
@@ -93,7 +112,7 @@ fn a_record_projection_still_reads_each_field() {
             "data P = P { a :: Double, b :: Double };",
             "(P { a = 1.0, b = 2.0 }).b"
         ),
-        "Some(Double(2.0))"
+        "Double(2.0)"
     );
 }
 
@@ -189,7 +208,7 @@ fn a_discarded_projection_is_still_written() {
             "data P = P { a :: Double, b :: Double };",
             "case (P { a = 1.0, b = 2.0 }) of { P x y -> 9.0 }"
         ),
-        "Some(Double(9.0))"
+        "Double(9.0)"
     );
     // Both names used: the discard must not have broken the live case either.
     assert_eq!(
@@ -197,7 +216,7 @@ fn a_discarded_projection_is_still_written() {
             "data P = P { a :: Double, b :: Double };",
             "case (P { a = 1.0, b = 2.0 }) of { P x y -> x + y }"
         ),
-        "Some(Double(3.0))"
+        "Double(3.0)"
     );
     // The IR: nothing reads field 0 or 1, so no projection is emitted at all.
     let ir = ir_of_double(
