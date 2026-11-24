@@ -146,8 +146,11 @@ fn infix_arithmetic_records_num_and_fractional() {
         table(&ir)
     );
     assert_eq!(
-        out_value(&eval("", "1.0 + 2.0").unwrap()),
-        Value::DoubleHash(3.0)
+        un_double(
+            &eval("", "1.0 + 2.0").unwrap(),
+            &out_value(&eval("", "1.0 + 2.0").unwrap())
+        ),
+        Some(3.0)
     );
 }
 
@@ -220,12 +223,18 @@ fn an_operator_section_selects_through_the_same_desugaring() {
     // Operand order is observable, so pin the values too: `(1.0 -)` is
     // `\x -> 1.0 - x`, and `(1.0 -) 5.0` is -4.0 (not 4.0).
     assert_eq!(
-        out_value(&eval("", "(+ 1.0) 2.0").unwrap()),
-        Value::DoubleHash(3.0)
+        un_double(
+            &eval("", "(+ 1.0) 2.0").unwrap(),
+            &out_value(&eval("", "(+ 1.0) 2.0").unwrap())
+        ),
+        Some(3.0)
     );
     assert_eq!(
-        out_value(&eval("", "(1.0 -) 5.0").unwrap()),
-        Value::DoubleHash(-4.0)
+        un_double(
+            &eval("", "(1.0 -) 5.0").unwrap(),
+            &out_value(&eval("", "(1.0 -) 5.0").unwrap())
+        ),
+        Some(-4.0)
     );
 }
 
@@ -287,8 +296,11 @@ fn a_mixed_int_and_double_operand_is_a_type_error_not_a_wrong_answer() {
         table(&dbl)
     );
     assert_eq!(
-        out_value(&eval("", "1.0 + 2.0").unwrap()),
-        Value::DoubleHash(3.0)
+        un_double(
+            &eval("", "1.0 + 2.0").unwrap(),
+            &out_value(&eval("", "1.0 + 2.0").unwrap())
+        ),
+        Some(3.0)
     );
 }
 
@@ -327,9 +339,10 @@ fn an_integer_literal_takes_the_other_operands_numeric_type() {
         Value::bool(false),
         "GHC: `2 < 1.5` is False (not a type error)"
     );
+    let world = eval("", "1.0 + 1").unwrap();
     assert_eq!(
-        out_value(&eval("", "1.0 + 1").unwrap()),
-        Value::DoubleHash(2.0),
+        un_double(&world, &out_value(&world)),
+        Some(2.0),
         "GHC: `1.0 + 1` is 2.0"
     );
 }
@@ -1524,7 +1537,7 @@ fn a_class_variable_inside_a_constructor_is_solved_from_the_signature() {
     for (expr, want) in [
         (
             "let f i :: Int -> Int = pair ((i, i)) in f 5",
-            Value::IntHash(1),
+            rill_lang::arena::Value32::IntHash(1),
         ),
         (
             "let f b :: Bool -> Int = pair ((b, b)) in f True",
@@ -1535,7 +1548,14 @@ fn a_class_variable_inside_a_constructor_is_solved_from_the_signature() {
         ("pair ((True, False))", Value::IntHash(2)),
     ] {
         let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
-        assert_eq!(out_value(&world), want, "`{expr}` (GHC 9.10.3)");
+        // The expectation is the NUMBER; each case is an `Int` track value,
+        // which is `Sum(I#, [Int#])` now.
+        let got = out_value(&world);
+        let want = match want {
+            Value::IntHash(i) => i,
+            other => panic!("an Int case must state its expectation as a number, got {other:?}"),
+        };
+        assert_eq!(un_int(&world, &got), Some(want), "`{expr}` (GHC 9.10.3)");
     }
 }
 
@@ -1545,7 +1565,7 @@ fn the_table_does_not_change_what_a_program_computes() {
     // must compute exactly what it did before this stage. These values are the
     // pre-stage results, asserted here so a stage that wires dispatch through
     // dictionaries is caught if it changes them silently.
-    let cases = [
+    let cases: [(&str, &str, &str, rill_lang::arena::Value32); 5] = [
         (
             "Double math",
             "",
@@ -1571,25 +1591,32 @@ fn the_table_does_not_change_what_a_program_computes() {
     for (what, decls, expr, expected) in cases {
         let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{what}` must run: {e}"));
         let got = out_value(&world);
-        // An `Integer` result is a SUM now, so it is compared by VALUE rather
-        // than by representation — the assertion is about the number, not the
-        // constructor that carries it.
-        if matches!(got, Value::Sum(..)) {
-            // The expectation for an `Integer` case is written as the plain
-            // number it must equal.
-            let Value::IntHash(want) = expected else {
-                panic!("an `Integer` case must state its expectation as `Value::Int`");
-            };
-            assert_eq!(
-                common::integer_value(&world, &got),
-                want.into(),
-                "`{what}` must compute the pre-dictionary result"
-            );
-        } else {
-            assert_eq!(
-                got, expected,
-                "`{what}` must compute the pre-dictionary result"
-            );
-        }
+        // Every expected value is a NUMBER: the case table names it, and the
+        // projection depends on the track the program actually produced
+        // (`Double`→`D#`, `Int`→`I#`, `Integer`→`IS`/`IP`/`IN`). A structural
+        // comparison would pin which constructor carries the number, which is
+        // not what this test is about.
+        let want = match expected {
+            Value::DoubleHash(d) => {
+                assert_eq!(
+                    un_double(&world, &got),
+                    Some(d),
+                    "`{what}` must compute the pre-dictionary result"
+                );
+                continue;
+            }
+            Value::IntHash(i) => i,
+            other => panic!("an expectation must be a number, got {other:?}"),
+        };
+        let got_number = common::un_int(&world, &got).map(i128::from).or_else(|| {
+            matches!(got, Value::Sum(..))
+                .then(|| common::integer_value(&world, &got))
+                .and_then(|b| i128::try_from(b).ok())
+        });
+        assert_eq!(
+            got_number,
+            Some(i128::from(want)),
+            "`{what}` must compute the pre-dictionary result"
+        );
     }
 }
