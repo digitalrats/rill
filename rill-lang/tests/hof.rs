@@ -72,8 +72,8 @@ fn map_combinator_over_fixed_shape() {
             assert_eq!(fields.len(), 2);
             let x = prog.arena().get(fields[0]).unwrap();
             let y = prog.arena().get(fields[1]).unwrap();
-            assert_eq!(x, &rill_lang::arena::Value::DoubleHash(2.0));
-            assert_eq!(y, &rill_lang::arena::Value::DoubleHash(4.0));
+            assert_eq!(un_double(&prog, x), Some(2.0));
+            assert_eq!(un_double(&prog, y), Some(4.0));
         }
         other => panic!("expected Record, got {other:?}"),
     }

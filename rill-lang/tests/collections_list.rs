@@ -99,8 +99,8 @@ fn colon_cons_chains_right_associatively() {
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Sum(0, payload) => {
             assert_eq!(
-                prog.arena().get(payload[0]).unwrap(),
-                &rill_lang::arena::Value::DoubleHash(1.0),
+                un_double(&prog, prog.arena().get(payload[0]).unwrap()),
+                Some(1.0),
                 "head of a cons chain must be the first element"
             );
         }

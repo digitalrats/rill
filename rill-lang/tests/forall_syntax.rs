@@ -23,10 +23,18 @@ fn run(src: &str) -> f64 {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).expect("the program must compile and run");
     let v = prog.result().expect("the run must produce a single result");
-    match prog.arena().get(v) {
-        Some(rill_lang::arena::Value::DoubleHash(x)) => *x,
-        Some(rill_lang::arena::Value::IntHash(i)) => *i as f64,
-        other => panic!("expected a number, got {other:?}"),
+    // A LIFTED scalar is a constructor (`D#`/`I#`), so the number is one
+    // projection down; an `Integer` is a sum too, and decodes to a number.
+    let value = prog.arena().get(v).unwrap();
+    match (un_double(&prog, value), un_int(&prog, value)) {
+        (Some(x), _) => x,
+        (None, Some(i)) => i as f64,
+        _ => f64::from(
+            common::integer_value(&prog, value)
+                .to_string()
+                .parse::<f64>()
+                .unwrap_or_else(|_| panic!("expected a number, got {value:?}")),
+        ),
     }
 }
 

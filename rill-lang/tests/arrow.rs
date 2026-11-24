@@ -63,8 +63,8 @@ fn value_tuple_is_pair() {
                 Some(1.0)
             );
             assert_eq!(
-                prog.arena().get(fields[1]).unwrap(),
-                &rill_lang::arena::Value::DoubleHash(2.0)
+                un_double(&prog, prog.arena().get(fields[1]).unwrap()),
+                Some(2.0)
             );
         }
         other => panic!("expected Tuple2 Record, got {other:?}"),

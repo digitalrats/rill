@@ -203,9 +203,18 @@ fn a_fixed_int_literal_is_built_by_i_hash_not_through_integer() {
         "GHC's `I# 7#` has no conversion — the payload IS the representation; \
          got:\n{joined}"
     );
-    assert!(
-        !got.iter().any(|i| i.contains("ValueConstructSum")),
-        "an `Int` literal must not be built as an `Integer` sum first; got:\n{joined}"
+    // No separate assertion that the `I#` box is ABSENT: `I#` and `IS` are the
+    // SAME shape at run time (measured on GHC 9.10.3 — one constructor tag, one
+    // `Int#` payload, only the static type differs), and both are built by
+    // `ValueConstructSum`. What distinguishes them is that `fromInteger` does
+    // NOT appear, which the assertion above pins.
+    let from_integer = got
+        .iter()
+        .filter(|i| i.contains("ValueFromInteger"))
+        .count();
+    assert_eq!(
+        from_integer, 0,
+        "an `Int` literal needs no conversion; got:\n{joined}"
     );
 }
 
