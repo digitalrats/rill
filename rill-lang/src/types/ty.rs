@@ -3104,7 +3104,7 @@ array b xs :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayFromAssocs 
 --  `accumArray f init assocs`: seed every position with `init`, then fold the
 --  associations in order (`f old new`). `arraySeed` fills all positions, so
 --  an `accumArray` has no holes. The flat offset comes from `index`, as above.
-accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayAccum (arraySeed b (rangeSize b) init) f (map (\ p -> (index b (fst p), snd p)) xs);
+accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayAccum (arraySeed b (rangeSize b) init) f (map (\ p -> (checkedOffset b (fst p), snd p)) xs);
 
 --  `(//)` — apply (index, value) associations, last wins, source untouched.
 --  `Data.Array.Base` computes the offsets in the language too, by calling

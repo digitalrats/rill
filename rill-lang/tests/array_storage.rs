@@ -444,7 +444,11 @@ fn array_update_rejects_an_out_of_rectangle_cell_even_with_an_in_range_flat() {
     // Bounds ((0,0),(2,1)) — a 3x2 grid, 6 elements. The cell (0,2) has flat
     // offset 2, which is INSIDE the 6-element storage, but column 2 is outside
     // the rectangle: the bounds-shape check fires first (Q3).
-    let src = "main = arrayElems (arrayUpdate (arrayFromList (((0, 0), (2, 1))) [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) [((0, 2), 99.0)]);";
+    // The LANGUAGE-level `update` resolves the cell through `checkedOffset`
+    // (`Ix.index` plus the `inRange` test), which is where the rectangle check
+    // lives — `Data.Array.Base`'s `(//)` does the same before handing
+    // `unsafeReplace` flat offsets.
+    let src = "main = arrayElems (update (arrayFromList (((0, 0), (2, 1))) [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) [((0, 2), 99.0)]);";
     let msg = fault(src);
     assert!(
         msg.contains("arrayUpdate") && msg.contains("out of range"),
@@ -462,13 +466,14 @@ fn array_from_list_accepts_a_cons_built_list() {
     let src = "{-# MODE complete #-}\n\
                main = (length (arrayFromList ((0, 2)) (1.0 : 2.0 : [])), \
                              arrayIndexFlat (arrayFromList ((0, 1)) (1.0 : 2.0 : [])) 1);";
-    let (len, second) = pair_values(&run(src), &output(&run(src)));
+    let prog = run(src);
+    let (len, second) = pair_values(&prog, &output(&prog));
     assert_eq!(
-        len,
-        Value::IntHash(2),
+        un_int(&prog, &len),
+        Some(2),
         "the cons chain contributes 2 elements"
     );
-    assert_eq!(second, Value::DoubleHash(2.0), "element 1 is 2.0");
+    assert_eq!(un_double(&prog, &second), Some(2.0), "element 1 is 2.0");
 }
 
 #[test]

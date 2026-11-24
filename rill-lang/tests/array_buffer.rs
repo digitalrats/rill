@@ -150,8 +150,8 @@ fn array_from_buffer_indexes_both_bounds_through_the_accessor() {
     let prog = run("main = (\\ b -> ((arrayFromBuffer b) ! 0, \
           (arrayFromBuffer b) ! 255)) (sine 440.0 0.5 0.0);");
     let (first, last) = pair_values(&prog, &output(&prog));
-    assert_eq!(first, Value::DoubleHash(f64::from(direct[0])));
-    assert_eq!(last, Value::DoubleHash(f64::from(direct[BLOCK - 1])));
+    assert_eq!(un_double(&prog, &first), Some(f64::from(direct[0])));
+    assert_eq!(un_double(&prog, &last), Some(f64::from(direct[BLOCK - 1])));
 }
 
 // ---------------------------------------------------------------------------
