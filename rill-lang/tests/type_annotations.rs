@@ -119,10 +119,10 @@ fn annotation_pins_a_literal() {
     let shown = run_text("main = show (1 :: Int);");
     assert_eq!(shown, "1");
 
-    let summed = run_value("main = (1 :: Int) + 2;");
+    let (world, summed) = run_world("main = (1 :: Int) + 2;");
     assert_eq!(
-        summed,
-        Value::IntHash(3),
+        un_int(&world, &summed),
+        Some(3),
         "the annotation keeps the Int track"
     );
 
@@ -292,27 +292,27 @@ fn int_index_position_stays_int() {
     // resolving to `Int` (the array primitives' `Ix` demand), and an explicitly
     // annotated one behaves the same — the annotation adds no new resolution
     // path and removes none.
-    let plain = run_value(
+    let (world, plain) = run_world(
         "{-# MODE complete #-}\nmain = runST (do { \
            a <- newArrayFlat ((0, 2)) 3 7.0; \
            readArrayFlat a 1 \
          });",
     );
     assert_eq!(
-        plain,
-        Value::DoubleHash(7.0),
+        un_double(&world, &plain),
+        Some(7.0),
         "the un-annotated index reads 7.0"
     );
 
-    let annotated = run_value(
+    let (world, annotated) = run_world(
         "{-# MODE complete #-}\nmain = runST (do { \
            a <- newArrayFlat ((0, 2)) 3 7.0; \
            readArrayFlat a (1 :: Int) \
          });",
     );
     assert_eq!(
-        annotated,
-        Value::DoubleHash(7.0),
+        un_double(&world, &annotated),
+        Some(7.0),
         "an `:: Int` index reads 7.0"
     );
 }
@@ -343,15 +343,15 @@ fn int_index_position_rejects_a_float_offset() {
 
     // The control: the SAME binding shape at `Int` compiles and reads element
     // 1, so the rejection above is the offset's type and not the shape.
-    let int_key = run_value(
+    let (world, int_key) = run_world(
         "{-# MODE complete #-}\nk :: Int = 1;\nmain = runST (do { \
            a <- newArrayFlat ((0, 2)) 3 7.0; \
            readArrayFlat a k \
          });",
     );
     assert_eq!(
-        int_key,
-        Value::DoubleHash(7.0),
+        un_double(&world, &int_key),
+        Some(7.0),
         "an Int-typed offset reads element 1"
     );
 }

@@ -2101,12 +2101,21 @@ fn exec_value_unary<T: Transcendental, const BUF: usize>(
             }
             return;
         }
-        ArithmeticOperand::Double(f) => Value::DoubleHash(match op {
-            ValueUnOp::Negate => -f,
-            ValueUnOp::Abs => f.abs(),
-            ValueUnOp::Signum => signum_f64(f),
-            ValueUnOp::Recip => 1.0 / f,
-        }),
+        // A LIFTED `Double` result is a CONSTRUCTOR application — `D# (negate
+        // f)` — so the number does not become a bare `Double#`. Measured why
+        // this matters: `recip 0.0 == 1.0 / 0.0` answered False, because the
+        // division result was `Sum(D#, [inf])` and the negation produced a bare
+        // `DoubleHash(inf)`, which no structural comparison can match.
+        ArithmeticOperand::Double(f) => {
+            let out = match op {
+                ValueUnOp::Negate => -f,
+                ValueUnOp::Abs => f.abs(),
+                ValueUnOp::Signum => signum_f64(f),
+                ValueUnOp::Recip => 1.0 / f,
+            };
+            world.value_regs[dst] = alloc_double(ir, world, out);
+            return;
+        }
         // A `Rational` operand is decoded by `ratio_operand` from a declared
         // `Ratio` value, so the unary kernels can only be handed one that a
         // `Ratio` produced. `Ratio` has its own SOURCE equations for `negate`,
@@ -2852,14 +2861,22 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                 forced_operand(ir, world, *a + base, drops),
                 forced_operand(ir, world, *b + base, drops),
             );
+            // `compare :: a -> a -> Ordering` DECODES to an `Int` here (the
+            // kernel's contract), and a LIFTED `Int` is `Sum(I#, [Int#])` — so
+            // the result is built with the `I#` constructor. A bare `IntHash`
+            // made `compare 2.0 2.0 == 0` answer False: the comparison's left
+            // side was a bare payload and the literal `0` a `Sum`, and no
+            // structural comparison can match those two shapes.
             let res = match (ar, br) {
                 (Some(x), Some(y)) => match (world.arena.get(x), world.arena.get(y)) {
-                    (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => Some(Value::Bottom),
-                    _ => Some(Value::IntHash(i64::from(value_cmp(&world.arena, x, y)))),
+                    (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => {
+                        alloc_owned(ir, world, Value::Bottom)
+                    }
+                    _ => alloc_int(ir, world, i64::from(value_cmp(&world.arena, x, y))),
                 },
                 _ => None,
             };
-            world.value_regs[*dst + base] = res.and_then(|v| alloc_owned(ir, world, v));
+            world.value_regs[*dst + base] = res;
         }
         ValueInstr::ValueFromInteger { dst, src, target } => {
             exec_value_from_integer(ir, world, *dst, *src, *target, base, drops)
