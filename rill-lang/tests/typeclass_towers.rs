@@ -30,17 +30,17 @@ fn parse_ok(src: &str) {
 #[test]
 fn superclass_declaration_parses() {
     // Both the parenthesised multi-constraint form and the plain one.
-    parse_ok("class (Eq a) => Ord2 a where { cmp: a -> a -> Bool; };");
-    parse_ok("class (Eq a, Show a) => Both a where { m: a -> Bool; };");
-    parse_ok("class Plain a where { m: a -> Bool; };");
+    parse_ok("class (Eq a) => Ord2 a where { cmp :: a -> a -> Bool; };");
+    parse_ok("class (Eq a, Show a) => Both a where { m :: a -> Bool; };");
+    parse_ok("class Plain a where { m :: a -> Bool; };");
 }
 
 #[test]
 fn operator_method_names_parse_in_a_class_body() {
     // Haskell 2010 §4.4.1: a class method may be spelled as an operator in
     // parentheses, which is the spelling the operator migration needs.
-    parse_ok("class Semigroupish a where { (<>): a -> a -> a; };");
-    parse_ok("class Ordish a where { (<): a -> a -> Bool; (<=): a -> a -> Bool; };");
+    parse_ok("class Semigroupish a where { (<>) :: a -> a -> a; };");
+    parse_ok("class Ordish a where { (<) :: a -> a -> Bool; (<=) :: a -> a -> Bool; };");
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn a_user_tower_is_registered_and_entailed() {
     // A user-declared class with a superclass participates in the same
     // entailment without any code change in the derivation pass.
     let mut env = env();
-    let src = "class (Eq a) => MyOrd a where { mycmp: a -> a -> Bool; };";
+    let src = "class (Eq a) => MyOrd a where { mycmp :: a -> a -> Bool; };";
     let toks = lexer::tokenize(src).expect("lexes");
     let program = parser::parse(&toks, src.as_bytes()).expect("parses");
     // The user class is declared in its OWN module; a name is visible from the

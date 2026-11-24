@@ -19,12 +19,12 @@ fn err(src: &str) -> String {
 
 #[test]
 fn a_brace_literal_without_a_constructor_is_rejected() {
-    assert!(!err("data R = R { x: Double };\nz = { x: 1.0 };\nmain = 1.0;").is_empty());
+    assert!(!err("data R = R { x :: Double };\nz = { x: 1.0 };\nmain = 1.0;").is_empty());
 }
 
 #[test]
 fn a_signature_does_not_make_a_brace_literal_legal() {
-    assert!(!err("data R = R { x: Double };\nz :: R;\nz = { x: 1.0 };\nmain = 1.0;").is_empty());
+    assert!(!err("data R = R { x :: Double };\nz :: R;\nz = { x: 1.0 };\nmain = 1.0;").is_empty());
 }
 
 #[test]
@@ -34,7 +34,7 @@ fn an_empty_brace_literal_is_rejected() {
 
 #[test]
 fn a_constructed_brace_literal_still_works() {
-    assert!(err("data R = R { x: Double };\nz = R { x: 1.0 };\nmain = 1.0;").is_empty());
+    assert!(err("data R = R { x :: Double };\nz = R { x = 1.0 };\nmain = 1.0;").is_empty());
 }
 
 #[test]
@@ -58,15 +58,15 @@ fn a_brace_literal_inside_an_operator_case_or_let_is_rejected() {
     for (name, src) in [
         (
             "operator operand",
-            "data R = R { x: Double };\nz = R { x: 1.0 + { y: 2.0 } };\nmain = 1.0;",
+            "data R = R { x :: Double };\nz = R { x = 1.0 + { y = 2.0 } };\nmain = 1.0;",
         ),
         (
             "case arm body",
-            "data R = R { x: Double };\nz = R { x: case 1.0 of { q -> { y: 2.0 } } };\nmain = 1.0;",
+            "data R = R { x :: Double };\nz = R { x = case 1.0 of { q -> { y = 2.0 } } };\nmain = 1.0;",
         ),
         (
             "let body",
-            "data R = R { x: Double };\nz = R { x: let q = { y: 2.0 } in 1.0 };\nmain = 1.0;",
+            "data R = R { x :: Double };\nz = R { x = let q = { y = 2.0 } in 1.0 };\nmain = 1.0;",
         ),
     ] {
         assert!(!err(src).is_empty(), "{name} must be a parse error");
@@ -113,23 +113,23 @@ fn the_forward_use_licence_is_limited_to_field_values_and_list_elements() {
     //
     // The constructor-naming spelling is accepted EVERYWHERE.
     assert!(
-        err("data S = S { y: Double };\ndata R = R { x: S };\nz = R { x: S { y: 1.0 } };\nmain = 1.0;")
+        err("data S = S { y :: Double };\ndata R = R { x = S };\nz = R { x = S { y = 1.0 } };\nmain = 1.0;")
             .is_empty(),
         "the constructor-naming spelling must be accepted"
     );
     assert!(
-        err("data S = S { y: Double };\nz = [ S { y: 8.0 } ];\nmain = 1.0;").is_empty(),
+        err("data S = S { y :: Double };\nz = [ S { y = 8.0 } ];\nmain = 1.0;").is_empty(),
         "a NAMED constructor as a list element must be accepted"
     );
     // A top-level declaration using the constructorless shorthand now HAS a
     // track of its own, and a bare `{ … }` has no constructor to lower.
     assert!(
-        !err("data S = S { y: Double };\ndata R = R { x: S };\nz = R { x: { y: 1.0 } };\nmain = 1.0;")
+        !err("data S = S { y :: Double };\ndata R = R { x = S };\nz = R { x = { y = 1.0 } };\nmain = 1.0;")
             .is_empty(),
         "a declaration with its own track must reject the constructorless shorthand"
     );
     assert!(
-        !err("data S = S { y: Double };\nz = [ { y: 8.0 } ];\nmain = 1.0;").is_empty(),
+        !err("data S = S { y :: Double };\nz = [ { y: 8.0 } ];\nmain = 1.0;").is_empty(),
         "a declaration with its own track must reject a constructorless list element"
     );
 }

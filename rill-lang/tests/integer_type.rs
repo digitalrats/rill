@@ -591,13 +591,13 @@ fn a_user_record_field_literal_takes_the_declared_field_type_in_both_modes() {
     // The same rule for a declared `data` record: `x: Double` is the field's
     // declaration, so the field literal is `fromInteger` at `Double`.
     assert_both_modes(
-        "data Point = Point { x: Double, y: Double };\np :: Point;\np = Point { x: 9223372036854775808, y: 1.0 };\nmain = do { write (Just (show (p.x :: Double))) stdout; return () };",
+        "data Point = Point { x :: Double, y :: Double };\np :: Point;\np = Point { x = 9223372036854775808, y = 1.0 };\nmain = do { write (Just (show (p.x :: Double))) stdout; return () };",
         "9.223372036854776e18",
         "9.223372036854776e18",
     );
     // A type SYNONYM of the record is the same declaration.
     assert_both_modes(
-        "data Point = Point { x: Double, y: Double };\ntype P = Point;\np :: P;\np = Point { x: 9223372036854775808, y: 1.0 };\nmain = do { write (Just (show (p.x :: Double))) stdout; return () };",
+        "data Point = Point { x :: Double, y :: Double };\ntype P = Point;\np :: P;\np = Point { x = 9223372036854775808, y = 1.0 };\nmain = do { write (Just (show (p.x :: Double))) stdout; return () };",
         "9.223372036854776e18",
         "9.223372036854776e18",
     );

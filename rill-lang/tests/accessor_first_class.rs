@@ -159,9 +159,9 @@ fn signature_less_single_param_scheme_carries_recovered_type() {
     // projection). The scheme must carry the recovered type (`Thunk([Point],
     // [Double])`), not the `Double` fallback — that is the load-bearing
     // deliverable that lets a later task delete `anchor_param_tys`.
-    let src = "data Point = Point { x: Double, y: Double };\n\
+    let src = "data Point = Point { x :: Double, y :: Double };\n\
                 first p = p.x;\n\
-                main = first (Point { x: 5.0, y: 1.0 });";
+                main = first (Point { x = 5.0, y = 1.0 });";
     assert_eq!(run_num(src), 5.0);
 }
 

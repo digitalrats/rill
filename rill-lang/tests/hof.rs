@@ -65,10 +65,10 @@ fn map_combinator_over_fixed_shape() {
     // A LIBRARY module: `main` below is a probe binding holding a record, not
     // the `Main` entry (`main :: IO t`, Haskell 2010 §5.1 — GHC rejects the
     // headerless form with «Couldn't match expected type 'IO t'»).
-    let prog = run(r"data Tuple2 = Tuple2 { x: Double, y: Double };
-         pair_map = \f -> \p -> Tuple2 { x: f p.x, y: f p.y };
+    let prog = run(r"data Tuple2 = Tuple2 { x :: Double, y :: Double };
+         pair_map = \f -> \p -> Tuple2 { x = f p.x, y = f p.y };
          double = \x -> x * 2.0;
-         main = pair_map double (Tuple2 { x: 1.0, y: 2.0 })");
+         main = pair_map double (Tuple2 { x = 1.0, y = 2.0 })");
     let v = prog.result().unwrap();
     match prog.arena().get(v).unwrap() {
         rill_lang::arena::Value::Sum(_, fields) => {

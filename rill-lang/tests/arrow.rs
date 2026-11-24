@@ -92,7 +92,7 @@ fn tuple_type_desugars_to_pair() {
     // Compilation alone proves the class signature parses and resolves —
     // `main` is a trivial 1.0.
     let src = r#"
-        class T a where { m: a (Double, Double) -> Double; }
+        class T a where { m :: a (Double, Double) -> Double; }
         main = 1.0;
     "#;
     let _prog = run(src);
@@ -106,15 +106,15 @@ fn constraint_instance_container_arg_discharges() {
     // discharges (strictly, by instance lookup), and the class pattern matches
     // the container args AFTER the bound head (`[Double, Double]`).
     let src = r"
-        class Unwrap a where { unwrap: a b c -> c; }
+        class Unwrap a where { unwrap :: a b c -> c; }
         -- `Kleisli` is a PRELUDE type, so a program that re-declares it is
         -- `Ambiguous occurrence` at every use (GHC 9.10.3). This test needs its
         -- OWN constructor class, so it uses a private name.
-        data MyKleisli m a b = MyKleisli { unMyKleisli: a -> m b };
+        data MyKleisli m a b = MyKleisli { unMyKleisli :: a -> m b };
         instance (Monad m) => Unwrap (MyKleisli m) where {
             unwrap k = k.unMyKleisli;
         }
-        main = case ((unwrap (MyKleisli { unMyKleisli: \x -> Just x })) 3.0)
+        main = case ((unwrap (MyKleisli { unMyKleisli = \x -> Just x })) 3.0)
                 of { Just v -> v; Nothing -> 0.0; };
     ";
     let prog = run(src);
@@ -125,8 +125,8 @@ fn constraint_instance_container_arg_discharges() {
 fn field_projection_applies_as_function() {
     // `(b.f) 3.0` applies the projected closure.
     let src = r"
-        data Box = Box { f: Double -> Double };
-        b = Box { f: \x -> x * 2.0 };
+        data Box = Box { f :: Double -> Double };
+        b = Box { f = \x -> x * 2.0 };
         main = (b.f) 3.0;
     ";
     let prog = run(src);
@@ -138,8 +138,8 @@ fn let_bound_projected_closure_applies() {
     // `let u = b.f in u x`: a nullary func-value def whose body is a field
     // projection (not a `Ref`) must not drop the application during reduce.
     let src = r"
-        data Box = Box { f: Double -> Double };
-        b = Box { f: \x -> x * 2.0 };
+        data Box = Box { f :: Double -> Double };
+        b = Box { f = \x -> x * 2.0 };
         apply x = let u = b.f in u x;
         main = apply 3.0;
     ";
@@ -152,8 +152,8 @@ fn bare_field_projection_applies_as_function() {
     // `b.f 3.0` — a bare field projection applied as the callee (the shape
     // Task 9's Arrow instance body writes: `bind (k.unKleisli p.first) …`).
     let src = r"
-        data Box = Box { f: Double -> Double };
-        b = Box { f: \x -> x * 2.0 };
+        data Box = Box { f :: Double -> Double };
+        b = Box { f = \x -> x * 2.0 };
         main = b.f 3.0;
     ";
     let prog = run(src);
@@ -173,8 +173,8 @@ fn hkt_data_field_applies_type_parameter() {
     // TyConApp: without it, constructing `K { f: fn x -> Just x }` fails to
     // unify `m b` with `Maybe Double`.
     let src = r"
-        data K m a b = K { f: a -> m b };
-        k = K { f: \x -> Just x };
+        data K m a b = K { f :: a -> m b };
+        k = K { f = \x -> Just x };
         apply_f = \f -> \x -> f x;
         main = case (apply_f k.f 3.0) of { Just v -> v; Nothing -> 0.0; };
     ";
@@ -190,7 +190,7 @@ fn parses_constraint_instance_head() {
     // constraint syntax PARSES and the instance REGISTERS without a parse
     // error.
     let src = r#"
-        class Arrow a where { arr: (b -> c) -> a b c; }
+        class Arrow a where { arr :: (b -> c) -> a b c; }
         instance (Monad m) => Arrow (Kleisli m) where { arr f = f; }
         main = 1.0;
     "#;
@@ -219,13 +219,13 @@ fn constraint_instance_resolves() {
     // `lifted` is a top-level def so reduce β-reduces the `apply` call
     // (a def-call inside a match scrutinee is not β-reduced).
     let src = r"
-        class Arrow a where { arr: (b -> c) -> a b c; }
+        class Arrow a where { arr :: (b -> c) -> a b c; }
         -- `Kleisli` is a PRELUDE type, so a program that re-declares it is
         -- `Ambiguous occurrence` at every use (GHC 9.10.3). This test needs its
         -- OWN constructor class, so it uses a private name.
-        data MyKleisli m a b = MyKleisli { unMyKleisli: a -> m b };
+        data MyKleisli m a b = MyKleisli { unMyKleisli :: a -> m b };
         instance (Monad m) => Arrow (Kleisli m) where {
-            arr f = Kleisli { unKleisli: \x -> Just (f x) };
+            arr f = Kleisli { unKleisli = \x -> Just (f x) };
         }
         apply k x = k.unKleisli x;
         lifted = apply (arr (\x -> x * 2.0)) 3.0;
@@ -240,7 +240,7 @@ fn single_field_record_newtype_style() {
     // `Box (fn x -> x * 2.0)` constructs a single-field record from the field
     // VALUE — newtype-style, equivalent to `Box { f: fn x -> x * 2.0 }`.
     let src = r"
-        data Box = Box { f: Double -> Double };
+        data Box = Box { f :: Double -> Double };
         b = Box (\x -> x * 2.0);
         main = b.f 21.0;
     ";

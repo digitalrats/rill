@@ -33,8 +33,8 @@ fn value_of(decls: &str, expr: &str) -> String {
 fn a_product_pattern_binds_its_field() {
     assert_eq!(
         value_of(
-            "data P = P { x: Double };",
-            "case (P { x: 7.0 }) of { P r -> r }"
+            "data P = P { x :: Double };",
+            "case (P { x = 7.0 }) of { P r -> r }"
         ),
         "Some(Double(7.0))"
     );
@@ -44,8 +44,8 @@ fn a_product_pattern_binds_its_field() {
 fn a_product_pattern_binds_every_field_in_order() {
     assert_eq!(
         value_of(
-            "data P = P { a: Double, b: Double };",
-            "case (P { a: 1.0, b: 2.0 }) of { P x y -> x + y }"
+            "data P = P { a :: Double, b :: Double };",
+            "case (P { a = 1.0, b = 2.0 }) of { P x y -> x + y }"
         ),
         "Some(Double(3.0))"
     );
@@ -90,8 +90,8 @@ fn a_multi_constructor_sum_is_unchanged() {
 fn a_record_projection_still_reads_each_field() {
     assert_eq!(
         value_of(
-            "data P = P { a: Double, b: Double };",
-            "(P { a: 1.0, b: 2.0 }).b"
+            "data P = P { a :: Double, b :: Double };",
+            "(P { a = 1.0, b = 2.0 }).b"
         ),
         "Some(Double(2.0))"
     );
@@ -150,7 +150,7 @@ fn binding_a_pattern_variable_does_not_extract_every_field() {
     // field, so exactly one `ValueProject` reaches the fragment.
     // The control: both fields read.
     let ir = ir_of_double(
-        "data P = P { a: Double, b: Double };\n\
+        "data P = P { a :: Double, b :: Double };\n\
          f p = case p of { P x y -> x + y };",
         "f (P 1.0 2.0)",
     );
@@ -162,7 +162,7 @@ fn binding_a_pattern_variable_does_not_extract_every_field() {
 
     // Now the measured case: only ONE field is read.
     let ir = ir_of_double(
-        "data P = P { a: Double, b: Double };\n\
+        "data P = P { a :: Double, b :: Double };\n\
          f p = case p of { P x y -> x };",
         "f (P 1.0 2.0)",
     );
@@ -186,22 +186,22 @@ fn a_discarded_projection_is_still_written() {
     // with both binders `[Occ=Dead]`.
     assert_eq!(
         value_of(
-            "data P = P { a: Double, b: Double };",
-            "case (P { a: 1.0, b: 2.0 }) of { P x y -> 9.0 }"
+            "data P = P { a :: Double, b :: Double };",
+            "case (P { a = 1.0, b = 2.0 }) of { P x y -> 9.0 }"
         ),
         "Some(Double(9.0))"
     );
     // Both names used: the discard must not have broken the live case either.
     assert_eq!(
         value_of(
-            "data P = P { a: Double, b: Double };",
-            "case (P { a: 1.0, b: 2.0 }) of { P x y -> x + y }"
+            "data P = P { a :: Double, b :: Double };",
+            "case (P { a = 1.0, b = 2.0 }) of { P x y -> x + y }"
         ),
         "Some(Double(3.0))"
     );
     // The IR: nothing reads field 0 or 1, so no projection is emitted at all.
     let ir = ir_of_double(
-        "data P = P { a: Double, b: Double };\n\
+        "data P = P { a :: Double, b :: Double };\n\
          f p = case p of { P x y -> 9.0 };",
         "f (P 1.0 2.0)",
     );

@@ -1737,11 +1737,11 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         while self.peek().tok != Tok::RBrace {
             let (fname, _) = self.expect_ident()?;
-            if self.peek().tok == Tok::DoubleColon {
-                self.bump();
-            } else {
-                self.eat(&Tok::Colon)?;
-            }
+            // Haskell 2010 §4.2.1: a field is DECLARED `x :: T` and a VALUE is
+            // bound with `=`. A bare `:` is the list constructor, so accepting it
+            // here shadowed that operator and hid the typo from a program that
+            // meant `::`.
+            self.eat(&Tok::DoubleColon)?;
             let strict = if self.peek().tok == Tok::Bang {
                 self.bump();
                 true
@@ -2167,11 +2167,8 @@ impl<'a> Parser<'a> {
             field_name = Some(fname);
             // The record form may spell the field with `::` (Haskell 2010
             // §4.1.2) — the same token a `data` field uses.
-            if self.peek().tok == Tok::DoubleColon {
-                self.bump();
-            } else {
-                self.eat(&Tok::Colon)?;
-            }
+            // Haskell 2010 §4.2.3: a newtype field is declared `f :: T`.
+            self.eat(&Tok::DoubleColon)?;
             if self.peek().tok == Tok::Bang {
                 // Haskell 2010: a newtype cannot declare a strict field.
                 return Err(self.error("a newtype field cannot be strict"));
@@ -2253,7 +2250,8 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-            let sigs_here = self.peek().tok == Tok::Colon;
+            // Haskell 2010 §4.3.1: a class method signature is `::`.
+            let sigs_here = self.peek().tok == Tok::DoubleColon;
             let sig = if sigs_here {
                 self.bump();
                 self.parse_type_expr()?
@@ -2266,7 +2264,7 @@ impl<'a> Parser<'a> {
                     .map(|(_, s): &(String, crate::ast::TypeExpr)| s.clone())
                     .ok_or_else(|| {
                         self.error(&format!(
-                            "method `{mname}` has no signature; declare `{mname}: <type>;` first"
+                            "method `{mname}` has no signature; declare `{mname} :: <type>;` first"
                         ))
                     })?
             };
@@ -3107,7 +3105,8 @@ impl<'a> Parser<'a> {
         }
         loop {
             let (key, _) = self.expect_ident()?;
-            self.eat(&Tok::Colon)?;
+            // Haskell 2010 §3.15: a record CONSTRUCTION binds values with `=`.
+            self.eat(&Tok::Eq)?;
             // A field's value carries the field's type, so a nested record
             // literal needs no constructor of its own (`ch: { vol: 0.8 }`).
             let was = self.brace_value_ok;
@@ -3413,7 +3412,7 @@ impl<'a> Parser<'a> {
                 // the `Tok::Ident` arm): `P { x = 1.0 }` is one node naming `P`,
                 // so no path needs a brace literal standing alone.
                 Err(self
-                    .error("a brace literal needs a constructor on its left, e.g. `R { x: 1.0 }`"))
+                    .error("a brace literal needs a constructor on its left, e.g. `R { x = 1.0 }`"))
             }
             Tok::LBracket => {
                 // `[...]` is not a language form of its own — it is the list
@@ -4414,7 +4413,7 @@ mod tests {
     fn parse_simple_record() {
         // A record construction is ONE node naming its constructor — not an
         // application of the name to a field bundle (see `Expr::RecordCtor`).
-        match body("main = mixer { channels: 3 }") {
+        match body("main = mixer { channels = 3 }") {
             Expr::RecordCtor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 1);
@@ -4431,13 +4430,13 @@ mod tests {
         // '{'` — a brace literal is part of a `constr { … }` construction, so a
         // nested one names its constructor (`Outer { ch = Inner { vol = 0.8 } }`).
         assert!(
-            crate::lexer::tokenize("main = mixer { ch: { vol: 0.8 } }")
-                .and_then(|t| parse(&t, b"main = mixer { ch: { vol: 0.8 } }"))
+            crate::lexer::tokenize("main = mixer { ch = { vol = 0.8 } }")
+                .and_then(|t| parse(&t, b"main = mixer { ch = { vol = 0.8 } }"))
                 .is_err(),
             "a nested brace literal without a constructor must not parse"
         );
         // The named form parses, and the nested node is a `RecordCtor` of its own.
-        match body("main = mixer { ch: Inner { vol: 0.8 } }") {
+        match body("main = mixer { ch = Inner { vol = 0.8 } }") {
             Expr::RecordCtor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields[0].0, "ch");
@@ -4467,7 +4466,7 @@ mod tests {
 
     #[test]
     fn parse_multi_field_record() {
-        match body("main = mixer { channels: 3, gain: 0.8 }") {
+        match body("main = mixer { channels = 3, gain = 0.8 }") {
             Expr::RecordCtor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 2);
@@ -4480,7 +4479,7 @@ mod tests {
 
     #[test]
     fn parse_record_with_trailing_comma() {
-        match body("main = mixer { channels: 3, }") {
+        match body("main = mixer { channels = 3, }") {
             Expr::RecordCtor { fields, .. } => {
                 assert_eq!(fields.len(), 1);
             }
@@ -4551,8 +4550,9 @@ mod tests {
 
     #[test]
     fn parses_data_record_declaration() {
-        let p =
-            prog("data Point = Point { x: Double, y: Double }; main = Point { x: 1.0, y: 2.0 }");
+        let p = prog(
+            "data Point = Point { x :: Double, y :: Double }; main = Point { x = 1.0, y = 2.0 }",
+        );
         assert!(p.decls.iter().any(|d| matches!(d, Decl::Data { .. })));
     }
 
@@ -4567,7 +4567,7 @@ mod tests {
 
     #[test]
     fn parse_strict_product_field() {
-        let p = prog("data P = P { x: !Double, y: Double }; main = P { x: 1.0, y: 2.0 }");
+        let p = prog("data P = P { x :: !Double, y :: Double }; main = P { x = 1.0, y = 2.0 }");
         match &p.decls[0] {
             Decl::Data { ctors, .. } => {
                 let fields = &ctors[0].fields;
@@ -4626,13 +4626,13 @@ mod tests {
 
     #[test]
     fn parses_typeclass_declaration() {
-        let p = prog("class Envelope a where { slope: a; }; main = 1.0");
+        let p = prog("class Envelope a where { slope :: a; }; main = 1.0");
         assert!(p.decls.iter().any(|d| matches!(d, Decl::Typeclass { .. })));
     }
 
     #[test]
     fn parses_parameterized_data_and_typeclass() {
-        let p = prog("data Box a = Box { value: a }; class Functor f where { fmap: (a -> b) -> f a -> f b; }; main = 1.0");
+        let p = prog("data Box a = Box { value :: a }; class Functor f where { fmap :: (a -> b) -> f a -> f b; }; main = 1.0");
         match &p.decls[0] {
             Decl::Data {
                 name,
@@ -4688,7 +4688,7 @@ mod tests {
     fn parses_typeclass_default_bodies() {
         // `mname : sig = p1 p2 body;` — a class-level default body the
         // instances may omit. Params bind between `=` and the body.
-        let p = prog("class Arrow a where { arr: (b -> c) -> a b c; second: a b c -> a (Pair d b) (Pair d c) = k (compose (first k)); both: a b c -> a d e -> a (Pair b d) (Pair c e) = f g (compose (first f) (second g)); }; main = 1.0");
+        let p = prog("class Arrow a where { arr :: (b -> c) -> a b c; second :: a b c -> a (d, b) (d, c) = k (compose (first k)); both :: a b c -> a d e -> a (b, d) (c, e) = f g (compose (first f) (second g)); }; main = 1.0");
         match &p.decls[0] {
             Decl::Typeclass { name, defaults, .. } => {
                 assert_eq!(name, "Arrow");
@@ -4715,7 +4715,7 @@ mod tests {
         // `(Double, Double)` in type position must desugar to `TApp("Tuple2", …)` —
         // typeclass decls store the raw TypeExpr (no resolution), so compilation
         // alone cannot catch a wrong desugar target.
-        let p = prog("class T a where { m: a (Double, Double) -> Double; }; main = 1.0");
+        let p = prog("class T a where { m :: a (Double, Double) -> Double; }; main = 1.0");
         match &p.decls[0] {
             Decl::Typeclass { methods, .. } => {
                 assert_eq!(
@@ -4849,7 +4849,7 @@ mod tests {
 
     #[test]
     fn parses_type_application() {
-        let p = prog("data V = V { xs: [Double] }; main = 1.0");
+        let p = prog("data V = V { xs :: [Double] }; main = 1.0");
         match &p.decls[0] {
             Decl::Data { ctors, .. } => {
                 assert_eq!(

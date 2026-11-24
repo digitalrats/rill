@@ -15024,8 +15024,8 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         // tagless `Record` made a product constructible but unmatchable.
         let ir = ir_of(
             "module Test where\n\
-             data Point = Point { x: Double, y: Double };\n\
-             entry = Point { x: 1.0, y: 2.0 };",
+             data Point = Point { x :: Double, y :: Double };\n\
+             entry = Point { x = 1.0, y = 2.0 };",
         );
         let track = track_of(&ir, "entry");
         assert!(
@@ -15041,7 +15041,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
     #[test]
     fn field_project_lowers_to_value_project() {
         let ir = ir_of(
-            "module Test where\ndata Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; entry = p.x",
+            "module Test where\ndata Point = Point { x :: Double, y :: Double }; p = Point { x = 1.0, y = 2.0 }; entry = p.x",
         );
         assert!(track_of(&ir, "entry").blocks_ref()[0]
             .instrs

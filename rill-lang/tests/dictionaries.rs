@@ -560,7 +560,7 @@ fn every_slot_is_a_fragment_or_a_kernel() {
     // so what this pins is that every slot names something the IR can actually
     // resolve: a `Fragment` a real fragment index, a `Kernel` a real kernel.
     let src = r#"
-class Size a where { size: a -> Int; }
+class Size a where { size :: a -> Int; }
 instance Size Double where { size x = 1; }
 pick x :: Double -> Int = size x;
 leq x y :: Double -> Double -> Bool = (<=) x y;
@@ -728,8 +728,8 @@ fn a_superclass_cycle_is_a_hard_error_naming_the_cycle() {
     // superclass ref points at nothing (or silently cycle). The diagnostic must
     // name the loop so the program's declaration is identifiable.
     let src = r#"
-class (B a) => A a where { am: a -> a; }
-class (A a) => B a where { bm: a -> a; }
+class (B a) => A a where { am :: a -> a; }
+class (A a) => B a where { bm :: a -> a; }
 instance A Double where { am x = x; }
 instance B Double where { bm x = x; }
 call x :: Double -> Double = am x;
@@ -805,14 +805,14 @@ fn a_dictionary_and_its_instance_agree_on_the_type() {
     // under -XHaskell2010 (a head argument must be a type VARIABLE). A nominal
     // type is the legal way to name a distinct instance type.
     let decls = r#"
-data PairIdx = PairIdx { pLo: Int, pHi: Int };
-class Size a where { size: a -> Int; }
+data PairIdx = PairIdx { pLo :: Int, pHi :: Int };
+class Size a where { size :: a -> Int; }
 instance Size Int where { size x = 1; }
 instance Size PairIdx where { size p = 2; }
 on_pair p :: PairIdx -> Int = size p;
 on_int x :: Int -> Int = size x;
 "#;
-    let src = format!("{decls}\nmain = on_pair (PairIdx {{ pLo: 1, pHi: 2 }}) + on_int 5;");
+    let src = format!("{decls}\nmain = on_pair (PairIdx {{ pLo = 1, pHi = 2 }}) + on_int 5;");
     let ir = ir_of(&src);
     assert!(
         has(&ir, "Size", "PairIdx"),
@@ -836,7 +836,7 @@ on_int x :: Int -> Int = size x;
         2,
         "one dictionary per distinct instance key, not per spelling; got {size_keys:?}"
     );
-    let world = eval(decls, "on_pair (PairIdx { pLo: 1, pHi: 2 }) + on_int 5")
+    let world = eval(decls, "on_pair (PairIdx { pLo = 1, pHi = 2 }) + on_int 5")
         .expect("the program must run");
     assert_eq!(
         out_value(&world),
@@ -1123,9 +1123,9 @@ fn a_user_class_tower_is_closed_transitively() {
     // yields all three dictionaries in that order.
     let ir = ir_of(
         r#"
-class A a where { am: a -> a; }
-class (A a) => B a where { bm: a -> a; }
-class (B a) => C a where { cm: a -> a; }
+class A a where { am :: a -> a; }
+class (A a) => B a where { bm :: a -> a; }
+class (B a) => C a where { cm :: a -> a; }
 instance A Double where { am x = x; }
 instance B Double where { bm x = x; }
 instance C Double where { cm x = x; }
@@ -1319,9 +1319,9 @@ fn a_constrained_instance_is_built_as_a_dictionary_function() {
     // emits.
     let ir = ir_of(
         r#"
-        class ProbeArrow a where { arrP: (b -> c) -> a b c; }
-        data K m a b = K { unK: a -> m b };
-        instance (Monad m) => ProbeArrow (K m) where { arrP f = K { unK: \x -> Just (f x) }; }
+        class ProbeArrow a where { arrP :: (b -> c) -> a b c; }
+        data K m a b = K { unK :: a -> m b };
+        instance (Monad m) => ProbeArrow (K m) where { arrP f = K { unK = \x -> Just (f x) }; }
         ap k x = k.unK x;
         lifted = ap (arrP (\x -> x * 2.0)) 3.0;
         main = do { write (Just (show (case lifted of { Just v -> v; Nothing -> 0.0 }))) stdout; return () };
@@ -1362,9 +1362,9 @@ fn a_constrained_instance_is_built_as_a_dictionary_function() {
     // `6.0`).
     let world = eval(
         r#"
-        class Arrow a where { arr: (b -> c) -> a b c; }
-        data K m a b = K { unK: a -> m b };
-        instance (Monad m) => Arrow (K m) where { arr f = K { unK: \x -> Just (f x) }; }
+        class Arrow a where { arr :: (b -> c) -> a b c; }
+        data K m a b = K { unK :: a -> m b };
+        instance (Monad m) => Arrow (K m) where { arr f = K { unK = \x -> Just (f x) }; }
         ap k x = k.unK x;
         "#,
         "case (ap (arr (\\x -> x * 2.0)) 3.0) of { Just v -> v; Nothing -> 0.0 }",
@@ -1406,7 +1406,7 @@ fn a_method_body_that_needs_a_capture_is_reported_not_silently_dropped() {
     // Strict mode inlines top-level definitions at each use site, so the same
     // program describes fine there. Pinning both is what makes this a property
     // of the capture rule rather than a flaky gap.
-    let decls = "class S a where { s: a -> a; }\n\
+    let decls = "class S a where { s :: a -> a; }\n\
                 instance S Double where { s x = double_it x; }\n\
                 double_it y = y + y;\n\
                 use_s x :: Double -> Double = s x;";
@@ -1475,7 +1475,7 @@ fn every_instantiation_of_a_polymorphic_instance_selects_its_own_dictionary() {
     // a spot check: with one, the collapse is invisible.
     let decls = "
         data Box a = Box a;
-        class T a where { t: a -> Int; }
+        class T a where { t :: a -> Int; }
         instance T Int where { t x = 1; }
         instance T Bool where { t x = 2; }
         instance (T a) => T (Box a) where { t p = case p of { Box x -> t x }; }";
@@ -1524,7 +1524,7 @@ fn a_class_variable_inside_a_constructor_is_solved_from_the_signature() {
     // program is under-determined: the signature states `i :: Int` outright, and
     // GHC 9.10.3 compiles it and answers 1.
     let decls = "
-        class T i where { pair: (i, i) -> Int; }
+        class T i where { pair :: (i, i) -> Int; }
         instance T Int where { pair b = 1; }
         instance T Bool where { pair b = 2; }";
     // A BOUND SIGNATURE is the case the old check rejected; a lambda and a
@@ -1570,7 +1570,7 @@ fn the_table_does_not_change_what_a_program_computes() {
         ("method call", "", "(+) 1.0 2.0", Value::Double(3.0)),
         (
             "instance body",
-            "class Twice a where { twice: a -> a; }\n\
+            "class Twice a where { twice :: a -> a; }\n\
              instance Twice Double where { twice x = x + x; }",
             "twice (21.0 :: Double)",
             Value::Double(42.0),

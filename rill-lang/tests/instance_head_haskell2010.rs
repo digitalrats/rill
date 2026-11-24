@@ -36,8 +36,8 @@ fn head_of(class: &str, head: &str) -> Result<(), String> {
     // the spelling the parser currently accepts rather than failing for an
     // unrelated reason.
     let decls = [
-        "class Size0 a where { size0: a -> Int; }",
-        "class Wrap1 f where { wrap1: f a -> Int; }",
+        "class Size0 a where { size0 :: a -> Int; }",
+        "class Wrap1 f where { wrap1 :: f a -> Int; }",
     ]
     .join("\n");
     // A real synonym, so the "T must not be a synonym" rule is tested on an

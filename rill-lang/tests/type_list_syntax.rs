@@ -132,7 +132,7 @@ fn list_syntax_is_an_atom_in_every_type_position() {
     // A data field and a data payload are type positions too.
     assert_eq!(
         sig_of(
-            "data H = H { h: [Int] }; g :: H -> Int; g x = 1; main = 1.0;",
+            "data H = H { h :: [Int] }; g :: H -> Int; g x = 1; main = 1.0;",
             "g"
         ),
         TypeExpr::TFunc(
@@ -141,7 +141,7 @@ fn list_syntax_is_an_atom_in_every_type_position() {
         )
     );
     assert!(
-        try_compile("data H = H { h: [Maybe [Int]] }; main = 1.0;").is_ok(),
+        try_compile("data H = H { h :: [Maybe [Int]] }; main = 1.0;").is_ok(),
         "a nested list field type must compile"
     );
     assert!(
@@ -374,8 +374,8 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
             // A LIBRARY module: `main = 1.0` is a probe binding, not the
             // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
             "module Test where\n\
-             data MyBand = MyBand {{ freq: Double }}\n\
-             data Cfg = Cfg {{ bands: {field_ty} }}\n\
+             data MyBand = MyBand {{ freq :: Double }}\n\
+             data Cfg = Cfg {{ bands :: {field_ty} }}\n\
              main = 1.0"
         );
         let toks = tokenize(&src).unwrap();

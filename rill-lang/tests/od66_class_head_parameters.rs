@@ -38,7 +38,7 @@ fn err(src: &str) -> String {
 fn a_two_parameter_class_head_is_rejected() {
     // Haskell 2010 §4.3.1: a class binds ONE type variable. GHC: `Too many
     // parameters for class 'Rel'`.
-    let e = err("class Rel a b where { rel: a -> b -> Bool; }\nmain = 1.0;");
+    let e = err("class Rel a b where { rel :: a -> b -> Bool; }\nmain = 1.0;");
     assert!(
         !e.is_empty(),
         "Haskell 2010 classes take ONE type variable; GHC rejects `class Rel a b` \
@@ -56,7 +56,7 @@ fn a_two_parameter_class_head_is_rejected() {
 #[test]
 fn a_single_parameter_class_head_still_works() {
     // The control: this must not regress when the head grows a parameter list.
-    let e = err("module Test where\nclass Box a where { unbox: a -> Double; }\nmain = 1.0;");
+    let e = err("module Test where\nclass Box a where { unbox :: a -> Double; }\nmain = 1.0;");
     assert!(
         e.is_empty(),
         "a one-parameter class must keep compiling; got: {e:?}"
@@ -69,7 +69,8 @@ fn a_class_over_a_type_constructor_is_the_standard_way_to_relate_two_arguments()
     // variable relates several arguments through ONE parameter
     // (`class Arrow a where arr :: (b -> c) -> a b c`, §4.3.1), and that is how
     // the Prelude's `Functor`/`Monad`/`Arrow` are written.
-    let e = err("module Test where\nclass Rel2 a where { rel2: a Int Int -> Bool; }\nmain = 1.0;");
+    let e =
+        err("module Test where\nclass Rel2 a where { rel2 :: a Int Int -> Bool; }\nmain = 1.0;");
     assert!(
         e.is_empty(),
         "a class over a type constructor must compile; got: {e:?}"

@@ -171,7 +171,7 @@ pub fn role_of_vty(
 /// no host form contributes nothing. Keeping an enumeration here meant a second
 /// answer that could disagree with the type; measured, it did: `Double` became a
 /// declared `data` type and the enumeration's leaf arm stopped matching, so
-/// `data MyBand = MyBand { freq: Double }` flattened to NOTHING.
+/// `data MyBand = MyBand { freq :: Double }` flattened to NOTHING.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FfiRecordSchema {
     /// Fields in declaration order. `default` comes from

@@ -66,10 +66,10 @@ fn lambda_body(e: &Expr) -> &Expr {
 /// keyed and dispatched by its FULL index type, not by a shared head
 /// constructor — is unchanged; only the spelling is now the standard's.
 const THREE_INDEX_INSTANCES: &str = r#"
-    data Idx1 = Idx1 { lo1: Int, hi1: Int };
-    data Idx2 = Idx2 { lo2: Int, hi2: Int };
-    data Idx3 = Idx3 { lo3: Int, hi3: Int };
-    class C a where { size: a -> Double; }
+    data Idx1 = Idx1 { lo1 :: Int, hi1 :: Int };
+    data Idx2 = Idx2 { lo2 :: Int, hi2 :: Int };
+    data Idx3 = Idx3 { lo3 :: Int, hi3 :: Int };
+    class C a where { size :: a -> Double; }
     instance C Int where { size p = 1.0; }
     instance C Idx1 where { size p = 2.0; }
     instance C Idx2 where { size p = 3.0; }
@@ -143,10 +143,10 @@ fn dispatch_solves_class_var_from_pair_shaped_index() {
     let one_d = format!("{THREE_INDEX_INSTANCES}\n main = size (9 :: Int);");
     assert_eq!(run(&one_d), 1.0, "`C Int` must take `size 9`");
 
-    let two_d = format!("{THREE_INDEX_INSTANCES}\n main = size (Idx1 {{ lo1: 0, hi1: 2 }});");
+    let two_d = format!("{THREE_INDEX_INSTANCES}\n main = size (Idx1 {{ lo1 = 0, hi1 = 2 }});");
     assert_eq!(run(&two_d), 2.0, "`C Idx1` must take `size (Idx1 {{ … }})`");
 
-    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size (Idx2 {{ lo2: 0, hi2: 9 }});");
+    let three_d = format!("{THREE_INDEX_INSTANCES}\n main = size (Idx2 {{ lo2 = 0, hi2 = 9 }});");
     assert_eq!(
         run(&three_d),
         3.0,
@@ -165,15 +165,15 @@ fn dispatch_nullary_method_ref_with_applied_head() {
     // record type reaches lowering as a bare `Tuple2`, and an unused parameter is
     // never lowered, so both would hide the dispatch).
     let src = r#"
-        class C a where { empty: a; }
-        data Idx = Idx { lo: Int, hi: Int };
-        instance C Idx where { empty = Idx { lo: 0, hi: 9 }; }
-        data Holder = Holder { h: Idx };
+        class C a where { empty :: a; }
+        data Idx = Idx { lo :: Int, hi :: Int };
+        instance C Idx where { empty = Idx { lo :: 0, hi :: 9 }; }
+        data Holder = Holder { h :: Idx };
         inner :: Holder -> Idx;
         inner x = x.h;
         hiOf :: Idx -> Int;
         hiOf i = i.hi;
-        main = hiOf (inner (Holder { h: empty }));
+        main = hiOf (inner (Holder { h = empty }));
     "#;
     assert_eq!(run(src), 9.0, "`empty` must resolve the `C Idx` instance");
 }
@@ -189,8 +189,8 @@ fn dispatch_selects_the_class_var_argument_when_it_is_not_first() {
     // and the FIRST method argument is `Double` in both, so a selector that
     // reads argument 0 cannot tell them apart.
     let src = r#"
-        data Idx = Idx { lo: Int, hi: Int };
-        class Pick a where { pick: Double -> a -> Double; }
+        data Idx = Idx { lo :: Int, hi :: Int };
+        class Pick a where { pick :: Double -> a -> Double; }
         instance Pick Int where { pick b p = 1.0; }
         instance Pick Idx where { pick b p = 2.0; }
     "#;
@@ -201,7 +201,7 @@ fn dispatch_selects_the_class_var_argument_when_it_is_not_first() {
     );
     assert_eq!(
         run(&format!(
-            "{src}\n main = pick 1.0 (Idx {{ lo: 0, hi: 9 }});"
+            "{src}\n main = pick 1.0 (Idx {{ lo = 0, hi = 9 }});"
         )),
         2.0,
         "`Idx` must select `Pick Idx`"
@@ -215,7 +215,7 @@ fn dispatch_still_uses_the_head_name_for_bare_constructor_instances() {
     // selector's recovered full type is applied (`[] Double`). Resolution must
     // fall back to the head name.
     let src = r#"
-        class C2 a where { describe: a -> Double; }
+        class C2 a where { describe :: a -> Double; }
         instance C2 Double where { describe x = 1.0; }
         instance C2 [b] where { describe xs = 2.0; }
         main = describe [1.0, 2.0] + describe (3.0 :: Double);

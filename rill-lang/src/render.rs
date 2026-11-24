@@ -124,7 +124,10 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
                             write!(buf, ", ").ok();
                         }
                         match fname {
-                            Some(f) => write!(buf, "{f}: ").ok(),
+                            // Haskell 2010 §4.2.1: a record field is declared
+                            // `x :: T`. The renderer emitted `x: T`, so a
+                            // round-tripped program no longer parsed.
+                            Some(f) => write!(buf, "{f} :: ").ok(),
                             None => Some(()),
                         };
                         if *strict {
@@ -196,7 +199,11 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             write!(buf, "{name} {var} where {{ ").ok();
             for (mname, sig) in methods {
                 render_decl_name(mname, buf);
-                write!(buf, ": ").ok();
+                // Haskell 2010 §4.3.1: a class method signature is `::`. The
+                // renderer emitted `:` — the same non-standard spelling the
+                // parser used to accept — so a ROUND-TRIPPED program no longer
+                // parsed (measured: "method `f` has no signature").
+                write!(buf, " :: ").ok();
                 render_type_expr(sig, buf);
                 write!(buf, "; ").ok();
             }
@@ -653,7 +660,9 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
                 if i > 0 {
                     write!(buf, ", ").ok();
                 }
-                write!(buf, "{name}: ").ok();
+                // Haskell 2010 §3.15: a record CONSTRUCTION binds a value with
+                // `=`. Printing `:` produced a program that did not re-parse.
+                write!(buf, "{name} = ").ok();
                 render_expr(val, buf, 0)?;
             }
             write!(buf, " }}").ok();
@@ -1090,7 +1099,7 @@ mod tests {
     #[test]
     fn render_roundtrip_strict_product_data() {
         let dsl = render_roundtrip_program(
-            "data P = P { x: !Double, y: Double }; main = P { x: 1.0, y: 2.0 }",
+            "data P = P { x :: !Double, y :: Double }; main = P { x = 1.0, y = 2.0 }",
         );
         assert!(
             dsl.contains("!Double"),

@@ -2040,10 +2040,10 @@ instance Eq () where {
 (||) False y = y;
 
 class Functor f where {
-    fmap: (a -> b) -> f a -> f b;
+    fmap :: (a -> b) -> f a -> f b;
     --  GHC 9.10.3 also declares the "fmap-replace" operator here, with the
     --  default `a (fmap-replace) fb = fmap (const a) fb`. It is NOT declared
-    --  yet: the lexer has no token for it (see the operator-token note in
+    --  yet :: the lexer has no token for it (see the operator-token note in
     --  `lexer.rs`). Its only use in GHC's own defaults is the spelling of
     --  `(*>)` below, where the replace IS `fmap (const id) a1` written out.
     --  Declaring the operator is tracked as a separate gap.
@@ -2053,22 +2053,22 @@ class Functor f where {
 --  rule `Num`'s `(+)` already follows. `(*>)` and `(<*)` are `infixl 4` and have
 --  DEFAULTS, so an instance needs only `pure` and `(<*>)`.
 class (Functor f) => Applicative f where {
-    pure: a -> f a;
-    (<*>): f (a -> b) -> f a -> f b;
-    liftA2: (a -> b -> c) -> f a -> f b -> f c;
+    pure :: a -> f a;
+    (<*>) :: f (a -> b) -> f a -> f b;
+    liftA2 :: (a -> b -> c) -> f a -> f b -> f c;
     --  The first parameter must NOT be spelled `f`: that is the CLASS VARIABLE
     --  here, and shadowing it made the body's `(<*>)` unifiable with no
     --  constructor application ("the argument type is not a constructor
     --  application"), so the dictionary could not be built.
     liftA2 g x y = (<*>) (fmap g x) y;
-    (*>): f a -> f b -> f b;
+    (*>) :: f a -> f b -> f b;
     --  GHC 9.10.3 spells this `a1 *> a2 = (id (fmap-replace) a1) <*> a2`, i.e.
     --  it replaces the first action's result with `id` and then applies it — so
     --  the first action RUNS and its result is discarded. `id (fmap-replace) a1`
     --  is exactly `fmap (\_ -> \b -> b) a1`, which is what the body below
     --  writes out, because the replace operator has no token yet.
     (*>) x y = (<*>) (fmap (\_ -> \b -> b) x) y;
-    (<*): f a -> f b -> f a;
+    (<*) :: f a -> f b -> f a;
     --  GHC 9.10.3: `(<*) = liftA2 const`. Written as the equivalent
     --  `(<*>) (fmap const x) y`: a default body here binds ONE parameter per
     --  level (the method is `infixl 4`, arity 2), so `liftA2 const x y` would
@@ -2080,13 +2080,13 @@ class (Functor f) => Applicative f where {
 --  ALSO a method — modern `base` defaults it to `m *> k` — so an instance that
 --  defines only `(>>=)` inherits both it and `return`.
 class (Applicative m) => Monad m where {
-    return: a -> m a;
-    (>>=): m a -> (a -> m b) -> m b;
-    (>>): m a -> m b -> m b;
-    --  GHC 9.10.3 class default: `m >> k = m >>= \_ -> k`.
+    return :: a -> m a;
+    (>>=) :: m a -> (a -> m b) -> m b;
+    (>>) :: m a -> m b -> m b;
+    --  GHC 9.10.3 class default :: `m >> k = m >>= \_ -> k`.
     (>>) m k = (>>=) m (\_ -> k);
 }
-class Monoid m where { mempty: m; mappend: m -> m -> m; }
+class Monoid m where { mempty :: m; mappend :: m -> m -> m; }
 
 --  Equality and ordering. Haskell 2010: `class Eq a` with `==`/`/=`, and
 --  `class Eq a => Ord a` with `compare`/`<`/`<=`/`>`/`>=`/`min`/`max`. The
@@ -2094,20 +2094,20 @@ class Monoid m where { mempty: m; mappend: m -> m -> m; }
 --  `(==)` resolve to the same binding — that is what makes operators sugar
 --  over methods.
 class Eq a where {
-    (==) : a -> a -> Bool;
-    (/=) : a -> a -> Bool = \ x -> \ y -> if x == y then False else True;
+    (==) :: a -> a -> Bool;
+    (/=) :: a -> a -> Bool = \ x -> \ y -> if x == y then False else True;
 }
 --  `compare` returns an ORDER ENCODING: -1 / 0 / 1 (see DOCS-GAPS). The
 --  defaults are written against it, so an instance need only provide
 --  `compare`.
 class (Eq a) => Ord a where {
-    compare : a -> a -> Int;
-    (<)  : a -> a -> Bool = \ x -> \ y -> compare x y < 0;
-    (<=) : a -> a -> Bool = \ x -> \ y -> compare x y <= 0;
-    (>)  : a -> a -> Bool = \ x -> \ y -> compare x y > 0;
-    (>=) : a -> a -> Bool = \ x -> \ y -> compare x y >= 0;
-    min  : a -> a -> a = \ x -> \ y -> if x <= y then x else y;
-    max  : a -> a -> a = \ x -> \ y -> if x <= y then y else x;
+    compare :: a -> a -> Int;
+    (<) :: a -> a -> Bool = \ x -> \ y -> compare x y < 0;
+    (<=) :: a -> a -> Bool = \ x -> \ y -> compare x y <= 0;
+    (>) :: a -> a -> Bool = \ x -> \ y -> compare x y > 0;
+    (>=) :: a -> a -> Bool = \ x -> \ y -> compare x y >= 0;
+    min :: a -> a -> a = \ x -> \ y -> if x <= y then x else y;
+    max :: a -> a -> a = \ x -> \ y -> if x <= y then y else x;
 }
 
 --  The list renderer `Show [a]` uses, written IN THE LANGUAGE.
@@ -2118,8 +2118,7 @@ class (Eq a) => Ord a where {
 --  already-rendered text, which the language expresses directly — `fold` walks
 --  the spine and `concat_string` joins — so no kernel is needed.
 --
---  MEASURED end to end through the real pipeline (both modes agree):
---  `render (map show [1.0,2.0])` = `[1.0,2.0]`, `render (map show ["ab"])` =
+--  MEASURED end to end through the real pipeline (both modes agree) :: --  `render (map show [1.0,2.0])` = `[1.0,2.0]`, `render (map show ["ab"])` =
 --  `["ab"]`.
 --
 --  The separator decision is a `case` on the accumulator rather than
@@ -2147,7 +2146,7 @@ show_list_render xs = concat_string "[" (concat_string (fold show_list_join "" x
 --  `default (Integer, Double)` exactly as GHC does — measured, both answer
 --  `"1.0"` with no annotation.
 class Show a where {
-    show : a -> String;
+    show :: a -> String;
     --  Haskell 2010 §6.1.2 declares `showList :: [a] -> ShowS` on `Show` itself,
     --  and `Show [a]`'s `show` is `showList xs ""`. rill spells the missing
     --  `ShowS` as a plain `String` result — the concatenation it stands for is
@@ -2157,18 +2156,17 @@ class Show a where {
     --  `Show Char` overrides it (to a quoted string), which is exactly what
     --  makes `show "ab"` be `"ab"` while `show [1,2]` stays `[1,2]`.
     --
-    --  The default must NOT be written in the `Show [a]` instance: doing so
+    --  The default must NOT be written in the `Show [a]` instance :: doing so
     --  would make EVERY list a candidate for the string form, and the choice has
     --  to come from the ELEMENT's dictionary.
     --
-    --  `map show xs` is the ELEMENT dispatch: each element is rendered by ITS
+    --  `map show xs` is the ELEMENT dispatch :: each element is rendered by ITS
     --  dictionary (`Show Bool`, `Show Int`, …), which is exactly `showList__` in
     --  GHC (`showList__ shows xs`). `show_list_render` above then only supplies
     --  the brackets and separators over already-rendered text — it never
     --  inspects an element type, so it cannot re-enter this default.
     --
-    --  MEASURED against GHC 9.10.3 with -XHaskell2010 (all agreeing):
-    --  `show True` = `True`, `show (1::Int)` = `1`, `show 'a'` = `'a'`,
+    --  MEASURED against GHC 9.10.3 with -XHaskell2010 (all agreeing) :: --  `show True` = `True`, `show (1::Int)` = `1`, `show 'a'` = `'a'`,
     --  `show "ab"` = `"ab"`, `show ([1,2]::[Int])` = `[1,2]`,
     --  `show [True,False]` = `[True,False]`.
     --
@@ -2179,7 +2177,7 @@ class Show a where {
     --  is why the element dispatch goes through `map`, where `a` is still bound,
     --  and the renderer works on the resulting `[String]`, where no class
     --  variable is left.
-    showList : [a] -> String = \ xs -> show_list_render (map show xs);
+    showList :: [a] -> String = \ xs -> show_list_render (map show xs);
 }
 
 --  --- Rational numbers (`Data.Ratio`) ---------------------------------------
@@ -2192,7 +2190,7 @@ class Show a where {
 --  Rational -> a` (Haskell 2010 §6.4.1) names the type: a signature may only
 --  mention names the environment has already registered, and the prelude's own
 --  kind check enforces that.
-data Ratio a = Ratio { __ratioNum: a, __ratioDen: a };
+data Ratio a = Ratio { __ratioNum :: a, __ratioDen :: a };
 type Rational = Ratio Integer;
 
 --  Numeric tower (Report §9, verbatim).
@@ -2205,25 +2203,25 @@ type Rational = Ratio Integer;
 --  "compiles in rill, rejected by GHC" direction: `Num` declares no
 --  superclasses. Ordering lives on `Real`, one level UP, exactly as §9 has it.
 class Num a where {
-    (+) : a -> a -> a;
-    (-) : a -> a -> a;
-    (*) : a -> a -> a;
-    negate : a -> a;
-    abs : a -> a;
-    signum : a -> a;
+    (+) :: a -> a -> a;
+    (-) :: a -> a -> a;
+    (*) :: a -> a -> a;
+    negate :: a -> a;
+    abs :: a -> a;
+    signum :: a -> a;
     --  Haskell 2010 §6.4.1: an integer literal denotes `fromInteger (n ::
     --  Integer)`, so the method's ARGUMENT is the literal's exact `Integer`
     --  and its RESULT is the `Num` type the context demands.
-    fromInteger : Integer -> a;
+    fromInteger :: Integer -> a;
 }
---  `Real a` (Report §9): `class (Num a, Ord a) => Real a where toRational`.
+--  `Real a` (Report §9) :: `class (Num a, Ord a) => Real a where toRational`.
 --  This is the ONLY place `Ord` enters the numeric tower. `toRational` gives
 --  the exact rational value of its argument, which is what `realToFrac` and
 --  `Ratio`'s arithmetic are built on.
 class (Num a, Ord a) => Real a where {
-    toRational : a -> Rational;
+    toRational :: a -> Rational;
 }
---  `Integral a` (Report §9): `class (Real a, Enum a) => Integral a`. It is the
+--  `Integral a` (Report §9) :: `class (Real a, Enum a) => Integral a`. It is the
 --  meeting point of the numeric chain and the (independent) `Enum` branch, and
 --  it is why `Ratio a` is a `RealFrac` rather than a bare `Num`: its arithmetic
 --  normalises through `gcd`, which lives here.
@@ -2236,16 +2234,16 @@ class (Num a, Ord a) => Real a where {
 --  kernel implementation, measured against GHC 9.10.3:
 --  `(-7) quot 2 = -3`, `(-7) rem 2 = -1`, `(-7) div 2 = -4`, `(-7) mod 2 = 1`.
 class (Real a, Enum a) => Integral a where {
-    quot      : a -> a -> a;
-    rem       : a -> a -> a;
-    div       : a -> a -> a;
-    mod       : a -> a -> a;
-    toInteger : a -> Integer;
+    quot :: a -> a -> a;
+    rem :: a -> a -> a;
+    div :: a -> a -> a;
+    mod :: a -> a -> a;
+    toInteger :: a -> Integer;
 }
 
 class (Num a) => Fractional a where {
-    (/) : a -> a -> a;
-    recip : a -> a;
+    (/) :: a -> a -> a;
+    recip :: a -> a;
     --  `fromRational (r :: Rational)`, the `Fractional` companion of
     --  `fromInteger` (Haskell 2010 §6.4.1). Every fractional literal denotes
     --  this application.
@@ -2254,7 +2252,7 @@ class (Num a) => Fractional a where {
     --  the prelude's own kind check runs before synonyms are registered; the
     --  two spellings are the same type, and a program may write either
     --  (`type Rational = Ratio Integer` is declared below).
-    fromRational : Ratio Integer -> a;
+    fromRational :: Ratio Integer -> a;
 }
 
 --  --- `Enum` (Report §6.3.4) ------------------------------------------------
@@ -2267,10 +2265,10 @@ class (Num a) => Fractional a where {
 --  so an instance need only provide `toEnum` and `fromEnum` — §9's "minimal
 --  complete definition".
 class Enum a where {
-    succ           : a -> a = \ x -> toEnum (fromEnum x + 1);
-    pred           : a -> a = \ x -> toEnum (fromEnum x - 1);
-    toEnum         : Int -> a;
-    fromEnum       : a -> Int;
+    succ :: a -> a = \ x -> toEnum (fromEnum x + 1);
+    pred :: a -> a = \ x -> toEnum (fromEnum x - 1);
+    toEnum :: Int -> a;
+    fromEnum :: a -> Int;
     --  The four `enumFrom*` methods have NO default here. §9's defaults are
     --  written in terms of the CLASS METHOD applied at `Int`
     --  (`enumFrom x = map toEnum [fromEnum x ..]`), and rill has no `[n..]`
@@ -2278,13 +2276,13 @@ class Enum a where {
     --  `enumFrom @Int` — which is the very method being defaulted, i.e.
     --  unbounded recursion. They are declared so the class SHAPE matches §9, and
     --  an instance must provide them until the `[n..]` surface exists.
-    enumFrom       : a -> [a];
-    enumFromThen   : a -> a -> [a];
-    enumFromTo     : a -> a -> [a];
-    enumFromThenTo : a -> a -> a -> [a];
+    enumFrom :: a -> [a];
+    enumFromThen :: a -> a -> [a];
+    enumFromTo :: a -> a -> [a];
+    enumFromThenTo :: a -> a -> a -> [a];
 }
 
---  Index types (`Data.Ix`): the offset/range vocabulary the array surface is
+--  Index types (`Data.Ix`) :: the offset/range vocabulary the array surface is
 --  written against. `range` enumerates the index set in ROW-MAJOR order (last
 --  coordinate fastest), `index` gives an element's flat offset, `inRange` tests
 --  membership and `rangeSize` counts the elements — its value is also the
@@ -2292,18 +2290,18 @@ class Enum a where {
 --  standard prelude, and every offset they compute is an `Int`,
 --  so the flat array primitives only ever see integers.
 class Ix i where {
-    range: Tuple2 i i -> [i];
-    index: Tuple2 i i -> i -> Int;
-    inRange: Tuple2 i i -> i -> Bool;
-    rangeSize: Tuple2 i i -> Int;
+    range :: Tuple2 i i -> [i];
+    index :: Tuple2 i i -> i -> Int;
+    inRange :: Tuple2 i i -> i -> Bool;
+    rangeSize :: Tuple2 i i -> Int;
 }
 
-data Kleisli m a b = Kleisli { unKleisli: a -> m b };
+data Kleisli m a b = Kleisli { unKleisli :: a -> m b };
 
 class Arrow a where {
-    arr: (b -> c) -> a b c;
-    first: a b c -> a (Tuple2 b d) (Tuple2 c d);
-    compose: a b c -> a c d -> a b d;
+    arr :: (b -> c) -> a b c;
+    first :: a b c -> a (Tuple2 b d) (Tuple2 c d);
+    compose :: a b c -> a c d -> a b d;
     --  A DEFAULT body is a lambda-nest over the method's parameters (Haskell
     --  2010 §4.3.1: `cdecl -> (funlhs | var) rhs`, the same shape as any
     --  definition). Every other class in this Prelude writes it that way —
@@ -2316,19 +2314,18 @@ class Arrow a where {
     --  parameter as a FUNCTION of the composition's arguments. The signature
     --  says `second`'s parameter is an ARROW (`a b c`), and `k …` is not how a
     --  value of arrow type is applied, so the instantiation produced
-    --  `k : a b c` applied to an `a (Tuple2 d b) (Tuple2 d c)`, and dispatch
-    --  failed at the class variable:
-    --
+    --  `k :: a b c` applied to an `a (Tuple2 d b) (Tuple2 d c)`, and dispatch
+    --  failed at the class variable :: --
     --    second (arr (\x -> x + 1.0))  →  cannot resolve method `compose` of
     --    `Arrow`: the argument type does not apply `a`          (measured)
     --
     --  GHC 9.10.3 parses an equivalent body and accepts it, because the ORDER
     --  there is the lambda's, not the parameter's.
-    second: a b c -> a (Tuple2 d b) (Tuple2 d c) =
+    second :: a b c -> a (Tuple2 d b) (Tuple2 d c) =
         \ k -> compose (compose (arr (\ p -> case p of { (a, b) -> (b, a) })) (first k)) (arr (\ p -> case p of { (a, b) -> (b, a) }));
-    both: a b c -> a d e -> a (Tuple2 b d) (Tuple2 c e) =
+    both :: a b c -> a d e -> a (Tuple2 b d) (Tuple2 c e) =
         \ f -> \ g -> compose (first f) (second g);
-    fan: a b c -> a b d -> a b (Tuple2 c d) =
+    fan :: a b c -> a b d -> a b (Tuple2 c d) =
         \ f -> \ g -> compose (arr (\ x -> (x, x))) (both f g);
 }
 
@@ -2390,7 +2387,7 @@ instance Show a => Show [a] where {
 };
 
 --  `show` for a RATIO is written IN THE LANGUAGE, like the list renderer and
---  for the same reason (see `show_list_render`): the format is a folding of
+--  for the same reason (see `show_list_render`) :: the format is a folding of
 --  already-rendered text, so no kernel is needed. `concat_string` joins, the
 --  field projections are `numerator`/`denominator` (they ARE the fields), and
 --  the element's own `show` renders each half.
@@ -2420,14 +2417,13 @@ instance Show a => Show (Ratio a) where {
 --  methods is the Report's "minimal complete definition", so the default has to
 --  be reachable — which is why `primitive` must stay false here.
 instance Enum Int where {
-    --  GHC 9.10.3 (`GHC/Internal/Enum.hs`, `instance Enum Int`):
-    --      toEnum   x = x
+    --  GHC 9.10.3 (`GHC/Internal/Enum.hs`, `instance Enum Int`) :: --      toEnum   x = x
     --      fromEnum x = x
     --  Both are the IDENTITY: `Int` is the class's own index type, so no
     --  conversion happens and no instruction is needed. Writing the bodies (an
     --  empty instance left the methods undefined, so lowering fell back to the
     --  `ToEnum` kernel, which converts through `ValueFromInteger` — an `Integer`
-    --  opcode — and faulted on the `Int` it was handed: measured, `succ (1 ::
+    --  opcode — and faulted on the `Int` it was handed :: measured, `succ (1 ::
     --  Int)` died with "`fromInteger` takes an `Integer` ... an `Int` operand is
     --  a lowering bug").
     --
@@ -2440,8 +2436,7 @@ instance Enum Int where {
     fromEnum x = x;
 }
 instance Enum Integer where {
-    --  GHC 9.10.3 (`instance Enum Integer`):
-    --      toEnum (I# n) = IS n          -- Int -> Integer, by constructors
+    --  GHC 9.10.3 (`instance Enum Integer`) :: --      toEnum (I# n) = IS n          -- Int -> Integer, by constructors
     --      fromEnum n    = integerToInt n -- Integer -> Int, a NARROWING
     --  `toInteger`/`fromInteger` are the PRELUDE's own conversions and say
     --  exactly this in the same direction, so the bodies are spelled with them
@@ -2529,7 +2524,7 @@ instance Eq (Ratio a) where {
 --
 --  The kernel is spelled `__ratio_percent`, NOT `%`, and that distinction is
 --  load-bearing: an instance body is inlined BY NAME, so calling the surface
---  `%` would let a program's own `(%) a b = Ratio { __ratioNum: 7, __ratioDen: 1 }` answer
+--  `%` would let a program's own `(%) a b = Ratio { __ratioNum = 7, __ratioDen = 1 }` answer
 --  `a / b`. That is the same defect class Task 3 closed for the zero-
 --  denominator fault (a built-in guarantee must not be reachable through a
 --  name a program can redefine). `__ratio_percent` is a RESERVED SPELLING
@@ -2593,7 +2588,7 @@ instance Ord (Ratio a) where {
 --  `negate` on `Ratio Int` works.
 --
 --  `negate`/`abs` do NOT go through the kernel, because H2010's `negate` is
---  `negate (x :% y) = (-x) :% y` — it does not re-normalise, and it does not
+--  `negate (x :% y) = (-x) :: % y` — it does not re-normalise, and it does not
 --  need to: its input is already in lowest terms with `den > 0`, so the result
 --  is too. That is GHC parity, and it also keeps `negate` payload-generic
 --  (`negate` on `Ratio Int` works; the reduced methods above do not).
@@ -2618,7 +2613,7 @@ instance Ord (Ratio a) where {
 --  which pinned the whole method to `Integer` fields and left `Ratio Int`
 --  unreachable.)
 --
---  `fromInteger n = Ratio { __ratioNum: n, __ratioDen: 1 }` and `fromRational r = r` are
+--  `fromInteger n = Ratio { __ratioNum = n, __ratioDen = 1 }` and `fromRational r = r` are
 --  Haskell 2010 §6.4.1's two literal conversions at `Ratio`: an integer
 --  literal at a `Ratio` type builds the ratio `n/1` (the `1` again from
 --  `fromInteger`, so it is the field's own type), and a fractional literal is
@@ -2632,10 +2627,10 @@ instance (Integral a) => Num (Ratio a) where {
     (+) x y = __ratio_percent (x.__ratioNum * y.__ratioDen + y.__ratioNum * x.__ratioDen) (x.__ratioDen * y.__ratioDen);
     (-) x y = __ratio_percent (x.__ratioNum * y.__ratioDen - y.__ratioNum * x.__ratioDen) (x.__ratioDen * y.__ratioDen);
     (*) x y = __ratio_percent (x.__ratioNum * y.__ratioNum) (x.__ratioDen * y.__ratioDen);
-    negate x = let z = x.__ratioNum - x.__ratioNum in Ratio { __ratioNum: z - x.__ratioNum, __ratioDen: x.__ratioDen };
-    abs x = Ratio { __ratioNum: let z = x.__ratioNum - x.__ratioNum in if x.__ratioNum < z then z - x.__ratioNum else x.__ratioNum, __ratioDen: let z = x.__ratioDen - x.__ratioDen in if x.__ratioDen < z then z - x.__ratioDen else x.__ratioDen };
-    signum x = Ratio { __ratioNum: let z = x.__ratioNum - x.__ratioNum in let one = z + fromInteger 1 in if x.__ratioNum < z then z - one else if x.__ratioNum > z then one else z, __ratioDen: fromInteger 1 };
-    fromInteger n = Ratio { __ratioNum: n, __ratioDen: fromInteger 1 };
+    negate x = let z = x.__ratioNum - x.__ratioNum in Ratio { __ratioNum = z - x.__ratioNum, __ratioDen = x.__ratioDen };
+    abs x = Ratio { __ratioNum = let z = x.__ratioNum - x.__ratioNum in if x.__ratioNum < z then z - x.__ratioNum else x.__ratioNum, __ratioDen = let z = x.__ratioDen - x.__ratioDen in if x.__ratioDen < z then z - x.__ratioDen else x.__ratioDen };
+    signum x = Ratio { __ratioNum = let z = x.__ratioNum - x.__ratioNum in let one = z + fromInteger 1 in if x.__ratioNum < z then z - one else if x.__ratioNum > z then one else z, __ratioDen = fromInteger 1 };
+    fromInteger n = Ratio { __ratioNum = n, __ratioDen = fromInteger 1 };
 }
 
 --  `(/)` multiplies by the reciprocal: `(n1/d1) / (n2/d2) = (n1*d2)/(d1*n2)`.
@@ -2646,7 +2641,7 @@ instance (Integral a) => Num (Ratio a) where {
 --
 --  The fault is spelled `__fault`, NOT `error`. `error` is Prelude §9.1's
 --  ordinary, SHADOWABLE binding, and an instance body is inlined BY NAME, so
---  a program's own `error x = Ratio { __ratioNum: 7, __ratioDen: 1 }` would answer this
+--  a program's own `error x = Ratio { __ratioNum = 7, __ratioDen = 1 }` would answer this
 --  branch and turn `recip (0/1)` into `7/1`. Programs still write `error`;
 --  only the language's own partial operations use `__fault`. (The zero-
 --  denominator fault now occurs inside `__ratio_percent`, which is uncitable
@@ -2681,7 +2676,7 @@ instance (Integral a) => Fractional (Ratio a) where {
 --  builtins: `r.__ratioNum` already reads the field, so a builtin beside it would be
 --  two mechanisms for one thing (design §7). They also normalise NOTHING — a
 --  projection reports what the value holds (a hand-written
---  `Ratio { __ratioNum: 6, __ratioDen: 8 }` answers `6/8`), which is exactly why the
+--  `Ratio { __ratioNum = 6, __ratioDen = 8 }` answers `6/8`), which is exactly why the
 --  ARITHMETIC bodies above must reduce for their answers to match GHC.
 --
 --  A bare signature is enough: the body is a single field projection, so the
@@ -2919,8 +2914,7 @@ instance Monad STM where {
 };
 
 instance Applicative IO where {
-    --  Measured against GHC 9.10.3 (`GHC/Internal/Base.hs`):
-    --      pure = returnIO; (*>) = thenIO; (<*>) = ap; liftA2 = liftM2
+    --  Measured against GHC 9.10.3 (`GHC/Internal/Base.hs`) :: --      pure = returnIO; (*>) = thenIO; (<*>) = ap; liftA2 = liftM2
     --      returnIO x = IO (\s -> (# s, x #))
     --      thenIO (IO m) k = IO (\s -> case m s of (# new_s, _ #) -> unIO k new_s)
     --  Every body below is a STRICT `case` on the action's Tuple2, never a `let`:
@@ -2934,7 +2928,7 @@ instance Applicative IO where {
 }
 instance Monad IO where {
     return x = IO (\w -> (w, x));
-    --  As GHC declares it: `(>>) = (*>)` and `(>>=) = bindIO`, with
+    --  As GHC declares it :: `(>>) = (*>)` and `(>>=) = bindIO`, with
     --  `bindIO (IO m) k = IO (\s -> case m s of (# new_s, a #) -> unIO (k a) new_s)`.
     (>>) m k = (*>) m k;
     (>>=) act k = IO (\w -> case act of { IO run -> case run w of { p -> case p of { (st, a) -> case k a of { IO run2 -> run2 st } } } });
@@ -3001,13 +2995,13 @@ instance Ix Int where {
 --  equations as `Ix Int`; the element track follows the bounds operand.
 instance Ix Integer where {
     range b = listRange b;
-    -- `index : Tuple2 i i -> i -> Int` and `rangeSize : (i, i) -> Int` are `Int`s
+    -- `index :: Tuple2 i i -> i -> Int` and `rangeSize :: (i, i) -> Int` are `Int`s
     -- by the CLASS's own signatures, while the arithmetic here is `Integer`. GHC
     -- derives both with `fromIntegral` from `Integral Integer`; rill has no
     -- `Integral`, and `fromInteger :: Integer -> Int` is the same narrowing (it
     -- truncates, which is exactly what an `Int` offset means).
     --
-    -- The sibling methods are NOT called: an instance body that re-enters its own
+    -- The sibling methods are NOT called :: an instance body that re-enters its own
     -- class cannot resolve the second dispatch (there is one dictionary being
     -- built), so `range b` is written out as `listRange b` and the bound test as
     -- the field comparison it is.
@@ -3038,7 +3032,7 @@ fst (a, b) = a;
 snd (a, b) = b;
 
 --  --- Immutable arrays ------------------------------------------------------
---  `bounds` and `elems` are plain definitions (not builtins): the ST read-backs
+--  `bounds` and `elems` are plain definitions (not builtins) :: the ST read-backs
 --  `getBounds`/`getElems` are the mutable-handle counterparts and stay distinct.
 
 --  Both carry EXPLICIT signatures: without one the inferred parameter type is
@@ -3078,7 +3072,7 @@ elems a :: Array i e -> [e] = arrayElems a;
 --  offset carries no information about the cell it came from.
 checkedOffset b ix :: Ix i => Tuple2 i i -> i -> Int = if inRange b ix then index b ix else -1;
 
---  Lenient constructor (GHC-faithful): a list SHORTER than `rangeSize` pads
+--  Lenient constructor (GHC-faithful) :: a list SHORTER than `rangeSize` pads
 --  the tail with the shared lazy hole (forcing it faults "array: undefined
 --  array element"); a list LONGER than `rangeSize` is silently truncated.
 --  `arrayFromListChecked` carries the pre-computed size to the interpreter,
@@ -3341,8 +3335,8 @@ foreign lofi : Double -> Double -> Double -> Double -> Double -> Double -> Doubl
 foreign eq_parametric : EqConfig -> FixedBuffer Double -> FixedBuffer Double;
 
 
-data EqBand = EqBand { freq: Double, q: Double, gain_db: Double, band_type: Int };
-data EqConfig = EqConfig { bands: [EqBand] };
+data EqBand = EqBand { freq :: Double, q :: Double, gain_db :: Double, band_type :: Int };
+data EqConfig = EqConfig { bands :: [EqBand] };
 
 "#;
 
@@ -3641,11 +3635,13 @@ fn import_embedded_module(
     let toks = crate::lexer::tokenize(src);
     debug_assert!(toks.is_ok(), "prelude must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
-    debug_assert!(
-        program.is_ok(),
-        "prelude must parse: {:?}",
-        program.as_ref().err()
-    );
+    // NOT a `debug_assert`: release builds skipped it, so a prelude that stopped
+    // parsing surfaced as `Option::unwrap() on None` — a message naming neither
+    // the prelude nor the error. The prelude is the program's foundation; a
+    // broken one must say so in every profile.
+    if let Err(e) = &program {
+        panic!("prelude must parse: {e}");
+    }
     // BOUND THE IMPORT BY ITS EXPORT LIST. A module without a list imports
     // everything; a module with one introduces ONLY those names, so a private
     // helper (or `lazy-prelude`'s terminator) can never be reached by an

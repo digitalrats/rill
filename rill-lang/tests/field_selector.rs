@@ -43,10 +43,10 @@ fn rejected(src: &str) -> String {
 #[test]
 fn a_selector_is_a_first_class_value() {
     assert_eq!(
-        run("data P = P { x: Double };\n\
+        run("data P = P { x :: Double };\n\
              get :: P -> Double;\n\
              get = x;\n\
-             main = do { write (Just (show (get (P { x: 3.0 })))) stdout; return () };"),
+             main = do { write (Just (show (get (P { x = 3.0 })))) stdout; return () };"),
         "3.0",
         "`get = x` must bind the selector, and applying it must project the field"
     );
@@ -56,10 +56,10 @@ fn a_selector_is_a_first_class_value() {
 #[test]
 fn a_second_field_selector_projects_its_own_field() {
     assert_eq!(
-        run("data P = P { a: Double, b: Double };\n\
+        run("data P = P { a :: Double, b :: Double };\n\
              getB :: P -> Double;\n\
              getB = b;\n\
-             main = do { write (Just (show (getB (P { a: 1.0, b: 2.0 })))) stdout; return () };"),
+             main = do { write (Just (show (getB (P { a = 1.0, b = 2.0 })))) stdout; return () };"),
         "2.0",
         "a selector must project ITS field, not field 0"
     );
@@ -70,8 +70,8 @@ fn a_second_field_selector_projects_its_own_field() {
 #[test]
 fn a_selector_is_usable_as_a_higher_order_argument() {
     assert_eq!(
-        run("data P = P { x: Double };\n\
-             main = do { write (Just (show (length (map x [P { x: 1.0 }, P { x: 2.0 }])))) stdout; return () };"),
+        run("data P = P { x :: Double };\n\
+             main = do { write (Just (show (length (map x [P { x = 1.0 }, P { x = 2.0 }])))) stdout; return () };"),
         "2",
         "`map x` must accept the selector as a function value"
     );
@@ -103,7 +103,7 @@ fn a_newtype_record_selector_is_a_first_class_value() {
 #[test]
 fn a_selector_checks_its_argument_type() {
     let e = rejected(
-        "data P = P { x: Double };\n\
+        "data P = P { x :: Double };\n\
          bad :: Double;\n\
          bad = x 1.0;\n\
          main = do { write (Just (show bad)) stdout; return () };",
@@ -128,7 +128,7 @@ fn an_unknown_identifier_is_still_rejected() {
 #[test]
 fn a_local_binding_shadows_a_selector() {
     assert_eq!(
-        run("data P = P { x: Double };\n\
+        run("data P = P { x :: Double };\n\
              f :: Double;\n\
              f = 7.0;\n\
              pickle :: Double;\n\

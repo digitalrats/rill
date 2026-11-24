@@ -43,8 +43,8 @@ fn every_declaration_kind_reaches_the_one_table() {
     // The registry question, not a compile question: after registration each
     // declared name has exactly one binding, whatever kind it is.
     let env = env_of(
-        "data R = R { x: Double };\ndata S = A | B;\ndata O;\nnewtype N = N Double;\n\
-         type Al = Double;\nclass C a where { m: a; };",
+        "data R = R { x :: Double };\ndata S = A | B;\ndata O;\nnewtype N = N Double;\n\
+         type Al = Double;\nclass C a where { m :: a; };",
     );
     // Each declaration kind has exactly one binding IN ITS OWN SPACE. `A`/`B`
     // are constructors, so they are VALUE-space names (Haskell 2010 §1.4) —
@@ -83,7 +83,7 @@ fn assert_duplicate(src: &str, what: &str) {
 #[test]
 fn two_data_declarations_of_one_name_collide() {
     assert_duplicate(
-        "data P = P { x: Double };\ndata P = Q { y: Double };\nmain = 1.0;",
+        "data P = P { x :: Double };\ndata P = Q { y = Double };\nmain = 1.0;",
         "data then data",
     );
 }
@@ -127,14 +127,14 @@ fn one_constructor_name_in_two_types_collides() {
 #[test]
 fn a_type_and_a_value_may_share_a_name() {
     assert!(
-        err("data P = P { x: Double };\nP = 1.0;\nmain = 1.0;").is_empty(),
+        err("data P = P { x :: Double };\nP = 1.0;\nmain = 1.0;").is_empty(),
         "Haskell 2010 §1.4 keeps types and values in separate spaces"
     );
 }
 
 #[test]
 fn distinct_names_are_unaffected() {
-    assert!(err("data A = A { x: Double };\ndata B = B { y: Double };\nmain = 1.0;").is_empty());
+    assert!(err("data A = A { x :: Double };\ndata B = B { y = Double };\nmain = 1.0;").is_empty());
 }
 
 // ---------------------------------------------------------------------------

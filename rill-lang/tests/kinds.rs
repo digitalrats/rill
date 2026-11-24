@@ -117,7 +117,7 @@ fn a_bare_binary_constructor_reports_two_missing_arguments() {
 fn a_data_field_type_is_kind_checked() {
     // A field type is a type position, not only a signature.
     assert_kind_error(
-        "data H = H { h: [] }; main = 1.0;",
+        "data H = H { h :: [] }; main = 1.0;",
         "* -> *",
         "1 more argument",
     );
@@ -133,7 +133,7 @@ fn a_constructor_payload_type_is_kind_checked() {
 fn a_class_method_argument_is_kind_checked() {
     // A class method's signature is a type position.
     assert_kind_error(
-        "class C a where { c: [] -> a; } main = 1.0;",
+        "class C a where { c :: [] -> a; } main = 1.0;",
         "* -> *",
         "1 more argument",
     );
@@ -170,7 +170,7 @@ fn well_kinded_types_still_compile() {
         // A type VARIABLE is never a kind error: its binder supplies the kind.
         "f :: FixedBuffer a -> FixedBuffer a; f x = x; main = 1.0;",
         // A higher-kinded VARIABLE head (`m a`) inside a class method.
-        "class F f where { fmap: (a -> b) -> f a -> f b; } main = 1.0;",
+        "class F f where { fmap :: (a -> b) -> f a -> f b; } main = 1.0;",
     ] {
         assert!(
             try_compile(src).is_ok(),
@@ -267,7 +267,7 @@ fn a_binary_constructor_for_a_unary_class_is_a_kind_error() {
     // cannot also declare `Functor` — GHC 9.10.3 reports `Ambiguous occurrence`
     // — and this test is about the KIND rule, not about the collision.
     match try_compile(
-        "class BumpF f where { bump: (a -> b) -> f a -> f b; }\n\
+        "class BumpF f where { bump :: (a -> b) -> f a -> f b; }\n\
          instance BumpF Tuple2 where { bump g p = p; }\n\
          main = 1.0;",
     ) {
@@ -284,7 +284,7 @@ fn a_binary_constructor_for_a_unary_class_is_a_kind_error() {
 fn a_type_for_a_constructor_class_is_a_kind_error() {
     // `Int` has kind `*`, so it cannot bind `BumpF`'s `* -> *` variable.
     match try_compile(
-        "class BumpF f where { bump: (a -> b) -> f a -> f b; }\n\
+        "class BumpF f where { bump :: (a -> b) -> f a -> f b; }\n\
          instance BumpF Int where { bump g p = p; }\n\
          main = 1.0;",
     ) {
@@ -315,7 +315,7 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     // `KindsF`, not `Functor`: a module that imports the Prelude cannot also
     // declare `Functor` (GHC 9.10.3: `Ambiguous occurrence`). This test is
     // about the KIND rule, not about the collision.
-    let src = "class KindsF f where { kfmap: (a -> b) -> f a -> f b; }";
+    let src = "class KindsF f where { kfmap :: (a -> b) -> f a -> f b; }";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     env.register_decls_into(from, &prog.decls)
@@ -371,7 +371,7 @@ fn a_constraint_head_leaves_its_remaining_kind() {
     // `instance (Monad m) => Arrow (Kleisli m)`: `Kleisli` is arity 3, one
     // argument is bound, so the head is `* -> * -> *` — `Arrow`'s kind.
     let src = r"
-        class Arrow a where { arr: (b -> c) -> a b c; }
+        class Arrow a where { arr :: (b -> c) -> a b c; }
         instance (Monad m) => Arrow (Kleisli m) where { arr f = Kleisli (\ x -> return (f x)); }
         main = 1.0;
     ";
@@ -496,7 +496,7 @@ fn a_variable_head_bound_by_the_class_kind_passes() {
     let mut env = TypeEnv::with_builtins();
     // The class is declared HERE, so its heads are checked from this module.
     let from = env.begin_named_module("KindsTest");
-    let src = "class Probe f where { probe: f Int -> Double; }";
+    let src = "class Probe f where { probe :: f Int -> Double; }";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     env.register_decls_into(from, &prog.decls)

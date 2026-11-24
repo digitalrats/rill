@@ -797,7 +797,7 @@ pub struct Equation {
 /// `fields` is the whole shape: an empty list is a nullary constructor
 /// (`data B = Off | On`), and a field's `name` says whether the constructor is
 /// a RECORD or POSITIONAL. The two may mix across a declaration's constructors
-/// (`data R = R { num: Int } | S`), which is why this is per-constructor.
+/// (`data R = R { num :: Int } | S`), which is why this is per-constructor.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Constructor {
@@ -916,7 +916,7 @@ pub enum Decl {
         /// Span of the declaration.
         span: Span,
     },
-    /// `data Name tv1 tv2 = Ctor { f1: T1, f2: T2 }` — product type.
+    /// `data Name tv1 tv2 = Ctor { f1 :: T1, f2 :: T2 }` — product type.
     Data {
         /// The module that declared this.
         ///

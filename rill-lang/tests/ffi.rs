@@ -40,7 +40,7 @@ fn buffer_typeclass_registers_from_signal_prelude() {
     // signal-channel type. `main` is trivial — this proves the SIGNAL_PRELUDE
     // parses, registers, and the instance kind-checks.
     let src = r#"
-        class UsesBuffer a where { use_buf: FixedBuffer a -> FixedBuffer a; }
+        class UsesBuffer a where { use_buf :: FixedBuffer a -> FixedBuffer a; }
         main = 1.0;
     "#;
     // Compile + single run must succeed: the SIGNAL_PRELUDE parses, registers,
@@ -64,7 +64,7 @@ fn foreign_fn_in_brace_where_block_parses() {
     // fail with "expected Semi, found Ident(x)".
     let src = r"
         module Test where
-        main = x where { foreign biquad : FixedBuffer Double -> FixedBuffer Double; x = 1.0; }
+        main = x where { foreign biquad :: FixedBuffer Double -> FixedBuffer Double; x = 1.0; }
     ";
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -756,7 +756,7 @@ fn record_default_ffi_applies() {
     // the legacy `EqBand` defaults (`freq: 1000.0`) — not silently 0.0.
     let src = r#"
         module Test where
-        main = eq_parametric (EqConfig { bands: [ EqBand { q: 2.0 } ] }) (square 0.0 1.0 0.0);
+        main = eq_parametric (EqConfig { bands = [ EqBand { q = 2.0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -777,7 +777,7 @@ fn band_list_flattens_band_fields() {
     // order into the folded param list.
     let src = r#"
         module Test where
-        main = eq_parametric (EqConfig { bands: [ EqBand { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] }) (square 0.0 1.0 0.0);
+        main = eq_parametric (EqConfig { bands = [ EqBand { freq = 1000.0, q = 1.0, gain_db = 0.0, band_type = 0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -839,7 +839,7 @@ fn eq_parametric_ffi_end_to_end() {
 
     let src = r#"
         module Test where
-        main = eq_parametric (EqConfig { bands: [ EqBand { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 } ] }) (square 0.0 1.0 0.0);
+        main = eq_parametric (EqConfig { bands = [ EqBand { freq = 1000.0, q = 1.0, gain_db = 0.0, band_type = 0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
         .rsplit_once("main = ")
@@ -1293,9 +1293,9 @@ fn eq_parametric_ffi_two_bands() {
 
     let src = r#"
         module Test where
-        main = eq_parametric (EqConfig { bands: [
-            EqBand { freq: 1000.0, q: 1.0, gain_db: 0.0, band_type: 0 },
-            EqBand { freq: 3000.0, q: 1.0, gain_db: -3.0, band_type: 4 }
+        main = eq_parametric (EqConfig { bands = [
+            EqBand { freq = 1000.0, q = 1.0, gain_db = 0.0, band_type = 0 },
+            EqBand { freq = 3000.0, q = 1.0, gain_db = -3.0, band_type = 4 }
         ] }) (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src

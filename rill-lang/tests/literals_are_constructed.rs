@@ -17,7 +17,7 @@ fn err(src: &str) -> String {
 
 #[test]
 fn a_type_name_whose_constructor_differs_is_not_a_value() {
-    assert!(!err("data R = MkR { x: Double };\nz = R;\nmain = 1.0;").is_empty());
+    assert!(!err("data R = MkR { x :: Double };\nz = R;\nmain = 1.0;").is_empty());
 }
 
 #[test]
@@ -38,13 +38,13 @@ fn a_constructor_sharing_the_type_name_is_a_function_of_its_payload() {
     // `a_bare_constructor_is_a_function_not_the_type_itself`). Asserting only
     // "no `is a data type` message" could not tell that apart from an unrelated
     // error, or from `""`, so it now states the type the reference must have.
-    let e = err("data R = R { x: Double };\nz :: Double -> R;\nz = R;\nmain = 1.0;");
+    let e = err("data R = R { x :: Double };\nz :: Double -> R;\nz = R;\nmain = 1.0;");
     assert!(
         e.is_empty(),
         "`R` is `Double -> R` (GHC: `:t R`), so the signature must be accepted, got: {e}"
     );
     // and the NEGATIVE half: the type itself is not that function type
-    let e2 = err("data R = R { x: Double };\nz :: R;\nz = R;\nmain = 1.0;");
+    let e2 = err("data R = R { x :: Double };\nz :: R;\nz = R;\nmain = 1.0;");
     assert!(
         !e2.is_empty(),
         "`R` is a function, not an `R`, so this must be rejected (GHC: \
@@ -77,12 +77,12 @@ fn a_constructor_name_is_not_reported_as_a_bare_type() {
     // pins that the DIAGNOSTIC for a same-named constructor is absent. A type
     // name whose constructor differs must say so (`MkR`), while the same-name
     // case must never produce that message.
-    let same = err("data R = R { x: Double };\nz = R;\nmain = 1.0;");
+    let same = err("data R = R { x :: Double };\nz = R;\nmain = 1.0;");
     assert!(
         !same.contains("illegal term-level use") && !same.contains("is a data type"),
         "the constructor name is a VALUE, got: {same}"
     );
-    let differs = err("data R = MkR { x: Double };\nz = R;\nmain = 1.0;");
+    let differs = err("data R = MkR { x :: Double };\nz = R;\nmain = 1.0;");
     assert!(
         differs.contains("illegal term-level use"),
         "a type name whose constructor differs IS the type in term position, got: {differs}"
@@ -94,7 +94,7 @@ fn a_bare_constructor_is_a_function_not_the_type_itself() {
     // `z = R` used to type as `R` and then recurse without bound when forced
     // (measured: stack overflow). `R` is `Double -> R`, so projecting a field
     // from it is a TYPE ERROR in GHC too, and the program must not hang.
-    let e = err("data R = R { x: Double };\nz = R;\nmain = do { write (Just (show (z.x))) stdout; return () };");
+    let e = err("data R = R { x :: Double };\nz = R;\nmain = do { write (Just (show (z.x))) stdout; return () };");
     assert!(
         e.contains("field projection requires a record value"),
         "`R` must type as the function `Double -> R`, so a projection on it is an \
@@ -105,7 +105,7 @@ fn a_bare_constructor_is_a_function_not_the_type_itself() {
 #[test]
 fn a_constructor_applied_to_its_payload_is_a_value() {
     assert_eq!(
-        run("data R = R { x: Double };\nz = R 1.0;\nmain = do { write (Just (show (z.x))) stdout; return () };"),
+        run("data R = R { x :: Double };\nz = R 1.0;\nmain = do { write (Just (show (z.x))) stdout; return () };"),
         "1.0"
     );
 }
@@ -116,11 +116,11 @@ fn no_lifted_value_exists_without_its_constructor() {
     for (name, src) in [
         (
             "brace without ctor",
-            "data R = R { x: Double };\nz = { x: 1.0 };\nmain = 1.0;",
+            "data R = R { x :: Double };\nz = { x: 1.0 };\nmain = 1.0;",
         ),
         (
             "bare type name",
-            "data R = MkR { x: Double };\nz = R;\nmain = 1.0;",
+            "data R = MkR { x :: Double };\nz = R;\nmain = 1.0;",
         ),
     ] {
         assert!(!err(src).is_empty(), "{name} must be rejected");
@@ -161,7 +161,7 @@ fn a_bare_constructor_reference_does_not_recurse_at_lowering() {
     // then a Rust stack overflow — in the default `Complete` mode, on a program
     // GHC accepts.
     assert_eq!(
-        run("data R = R { x: Double };\nh = R;\nmain = do { write (Just (show ((h 1.0).x))) stdout; return () };"),
+        run("data R = R { x :: Double };\nh = R;\nmain = do { write (Just (show ((h 1.0).x))) stdout; return () };"),
         "1.0"
     );
     // A nullary non-record constructor keeps working through the same path.

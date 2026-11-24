@@ -44,7 +44,7 @@ fn list_and_float_are_equal_data() {
 #[test]
 fn record_is_an_ordinary_value_type() {
     let (env, t) = arrowty_typed(
-        "data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }",
+        "data Point = Point { x :: Double, y :: Double }; foo = Point { x = 1.0, y = 2.0 }",
     );
     assert!(matches!(&t.vty, ValueTy::Con(name, _) if name.is(&env, "Point")));
 }

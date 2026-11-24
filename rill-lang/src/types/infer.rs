@@ -13506,7 +13506,7 @@ mod tests {
         // reach the type environment, because ctor lowering reads `DataInfo`
         // (never the AST) when deciding where to force.
         let t = ty_of(
-            "data T = C !Double; data P = P { x: !Double, y: Double }; foo = P { x: 1.0, y: 2.0 }",
+            "data T = C !Double; data P = P { x :: !Double, y :: Double }; foo = P { x = 1.0, y = 2.0 }",
         )
         .unwrap();
         // Both declarations are the ONE data shape; only one has named fields.
@@ -13812,7 +13812,7 @@ mod tests {
     #[test]
     fn int_float_mismatch_errors() {
         // A `Double` field does not unify with an `Int` field type.
-        assert!(ty_of("data P = P { f: Int }; foo = P { f: 1.0 }").is_err());
+        assert!(ty_of("data P = P { f :: Int }; foo = P { f = 1.0 }").is_err());
     }
 
     #[test]
@@ -13866,9 +13866,10 @@ mod tests {
 
     #[test]
     fn data_record_constructor_infers_value_channel() {
-        let t =
-            ty_of("data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }")
-                .unwrap();
+        let t = ty_of(
+            "data Point = Point { x :: Double, y :: Double }; foo = Point { x = 1.0, y = 2.0 }",
+        )
+        .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con(t.type_env.intern("Point"), vec![])
@@ -13878,7 +13879,7 @@ mod tests {
     #[test]
     fn field_project_produces_float_value() {
         let t = ty_of(
-            "data Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x",
+            "data Point = Point { x :: Double, y :: Double }; p = Point { x = 1.0, y = 2.0 }; foo = p.x",
         )
         .unwrap();
         assert_eq!(
@@ -13902,7 +13903,7 @@ mod tests {
     #[test]
     fn field_update_preserves_record_type() {
         let t = ty_of(
-            "data Point = Point { x: Double, y: Double }; p = Point { x: 1.0, y: 2.0 }; foo = p.x := 3.0",
+            "data Point = Point { x :: Double, y :: Double }; p = Point { x = 1.0, y = 2.0 }; foo = p.x := 3.0",
         )
         .unwrap();
         assert_eq!(
@@ -13982,7 +13983,8 @@ mod tests {
         // rather than an error. rill has no `undefined`, so a construction that
         // needs the field refuses at LOWERING; typing it is legal.
         assert!(
-            ty_of("data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0 }").is_ok(),
+            ty_of("data Point = Point { x :: Double, y :: Double }; foo = Point { x = 1.0 }")
+                .is_ok(),
             "an omitted record field is a warning in GHC, not a type error"
         );
     }
@@ -13990,7 +13992,7 @@ mod tests {
     #[test]
     fn record_ctor_duplicate_field_is_error() {
         assert!(ty_of(
-            "data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, x: 2.0, y: 3.0 }"
+            "data Point = Point { x :: Double, y :: Double }; foo = Point { x = 1.0, x = 2.0, y = 3.0 }"
         )
         .is_err());
     }
@@ -14078,7 +14080,7 @@ mod tests {
         // Regression: the synonym is declared AFTER the data type that uses it.
         // Registration must be order-independent (two-phase: aliases first).
         let t =
-            ty_of("data P = P { x: Angles }; type Angles = Double; foo = P { x: 1.0 }").unwrap();
+            ty_of("data P = P { x :: Angles }; type Angles = Double; foo = P { x = 1.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con(t.type_env.intern("P"), vec![])
@@ -14090,8 +14092,8 @@ mod tests {
         // The newtype is declared AFTER the data type that uses it. The field
         // must resolve to `Newtype("Hz")` (not `Data("Hz")`), so constructing
         // it requires the explicit `Hz 440.0` wrapper.
-        let t =
-            ty_of("data P = P { f: Hz }; newtype Hz = Hz Double; foo = P { f: Hz 440.0 }").unwrap();
+        let t = ty_of("data P = P { f :: Hz }; newtype Hz = Hz Double; foo = P { f = Hz 440.0 }")
+            .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con(t.type_env.intern("P"), vec![])
@@ -14100,14 +14102,14 @@ mod tests {
         // field (no automatic wrapping) — this is what the ordering fix buys
         // (a pre-fix `Data("Hz")` field would accept nothing, not even `Hz 440.0`).
         assert!(
-            ty_of("data P = P { f: Hz }; newtype Hz = Hz Double; foo = P { f: 440.0 }").is_err()
+            ty_of("data P = P { f :: Hz }; newtype Hz = Hz Double; foo = P { f = 440.0 }").is_err()
         );
     }
 
     #[test]
     fn chained_alias_resolves() {
-        let t =
-            ty_of("data P = P { f: A }; type A = B; type B = Double; foo = P { f: 1.0 }").unwrap();
+        let t = ty_of("data P = P { f :: A }; type A = B; type B = Double; foo = P { f = 1.0 }")
+            .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con(t.type_env.intern("P"), vec![])
@@ -14138,9 +14140,10 @@ mod tests {
 
     #[test]
     fn acyclic_data_type_still_compiles() {
-        let t =
-            ty_of("data Point = Point { x: Double, y: Double }; foo = Point { x: 1.0, y: 2.0 }")
-                .unwrap();
+        let t = ty_of(
+            "data Point = Point { x :: Double, y :: Double }; foo = Point { x = 1.0, y = 2.0 }",
+        )
+        .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::Con(t.type_env.intern("Point"), vec![])
@@ -14235,7 +14238,7 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
-            ty_with("data Hnd; data Box = Box { w: Hnd }; foo = 1.0").is_ok(),
+            ty_with("data Hnd; data Box = Box { w :: Hnd }; foo = 1.0").is_ok(),
             "an opaque type must be nameable in a type position"
         );
         assert!(
@@ -14250,7 +14253,7 @@ mod tests {
         // match against: both are compile-time errors. The record wrapper
         // pins the binder's type so the projection/match is not deferred.
         let err = match ty_with(
-            "data Hnd; data Box = Box { w: Hnd }; name b = let v = b.w in v.name; foo = 1.0",
+            "data Hnd; data Box = Box { w :: Hnd }; name b = let v = b.w in v.name; foo = 1.0",
         ) {
             Ok(_) => panic!("projecting a field of an opaque type must be rejected"),
             Err(e) => e,
@@ -14260,7 +14263,7 @@ mod tests {
             "unexpected error: {err}"
         );
         let err = match ty_with(
-            "data H; data Box = Box { w: H }; first b = let v = b.w in case v of { H -> 1.0 }; foo = 1.0",
+            "data H; data Box = Box { w :: H }; first b = let v = b.w in case v of { H -> 1.0 }; foo = 1.0",
         ) {
             Ok(_) => panic!("matching an opaque type's nonexistent constructor must be rejected"),
             Err(e) => e,

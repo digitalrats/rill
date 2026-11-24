@@ -112,7 +112,7 @@ fn runst_forces_a_thunk_argument() {
     // answers "Not in scope: 'unST'", so the record spelling this test used was
     // never part of the language.
     let v = run_value_output(
-        "{-# MODE complete #-}\nclass Hold a where { hold: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST (\\t -> (t, x)) in act); }\nmain = hold (5.0 :: Double);",
+        "{-# MODE complete #-}\nclass Hold a where { hold :: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST (\\t -> (t, x)) in act); }\nmain = hold (5.0 :: Double);",
     );
     assert_eq!(v, Value::Double(5.0));
 }

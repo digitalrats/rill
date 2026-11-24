@@ -33,9 +33,9 @@ use rill_lang::types::ty::TypeEnv;
 /// instance's `probeSize` returns a distinct marker so the test can tell which
 /// one a call site specialized to.
 const PROBE_IX: &str = r#"
-    data Ix2 = Ix2 { lo2: Int, hi2: Int };
-    data Ix4 = Ix4 { a4: Ix2, b4: Ix2 };
-    class ProbeIx i where { probeSize: i -> Double; }
+    data Ix2 = Ix2 { lo2 :: Int, hi2 :: Int };
+    data Ix4 = Ix4 { a4 :: Ix2, b4 :: Ix2 };
+    class ProbeIx i where { probeSize :: i -> Double; }
     instance ProbeIx Int where { probeSize b = 1.0; }
     instance ProbeIx Ix2 where { probeSize b = 2.0; }
     instance ProbeIx Ix4 where { probeSize b = 3.0; }
@@ -79,7 +79,7 @@ fn constrained_def_registers_without_eager_body_inference() {
     // class variable: eagerly typing it would bind `p` to `Double` and fail
     // (`no instance of ProbeIx for Double`). A successful load therefore proves the
     // body was DEFERRED, not inferred.
-    let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix2 {{ lo2: 0, hi2: 9 }}) 0.0;");
+    let src = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0;");
     let env = env_of(&src);
     let from = env
         .module_named("Test")
@@ -130,7 +130,7 @@ fn call_site_specializes_the_body_to_the_index_instance() {
     // The index type is written out because the literals alone are
     // `Num`-polymorphic: `i` would stay unsolved (GHC reports the same
     // ambiguity), so the annotation is what makes the choice a compile-time one.
-    let one_d = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix2 {{ lo2: 0, hi2: 9 }}) 0.0;");
+    let one_d = format!("{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0;");
     assert_eq!(
         run(&one_d),
         2.0,
@@ -138,7 +138,7 @@ fn call_site_specializes_the_body_to_the_index_instance() {
     );
 
     let two_d = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix4 {{ a4: Ix2 {{ lo2: 0, hi2: 0 }}, b4: Ix2 {{ lo2: 2, hi2: 2 }} }}) 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
     );
     assert_eq!(
         run(&two_d),
@@ -154,8 +154,8 @@ fn every_call_site_specializes_independently() {
     // Two call sites, two index types, one definition. Both index types are
     // annotated: the literal pair alone leaves `i` open at each site.
     let src = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix2 {{ lo2: 0, hi2: 9 }}) 0.0 \
-         + mk (Ix4 {{ a4: Ix2 {{ lo2: 0, hi2: 0 }}, b4: Ix2 {{ lo2: 2, hi2: 2 }} }}) 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\nmain = mk (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0 \
+         + mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
     );
     assert_eq!(run(&src), 5.0);
 }
@@ -205,11 +205,11 @@ fn partial_application_specializes_and_applies_later() {
     // Partial application is bound at top level: a `let`-bound function value
     // is not yet supported by the v1 lowering (same for plain definitions).
     let src =
-        format!("{PROBE_IX}\n{PROBE_DEF}\np1 = mk (Ix2 {{ lo2: 0, hi2: 9 }});\nmain = p1 0.0;");
+        format!("{PROBE_IX}\n{PROBE_DEF}\np1 = mk (Ix2 {{ lo2 = 0, hi2 = 9 }});\nmain = p1 0.0;");
     assert_eq!(run(&src), 2.0);
 
     let src_2d = format!(
-        "{PROBE_IX}\n{PROBE_DEF}\np1 = mk (Ix4 {{ a4: Ix2 {{ lo2: 0, hi2: 0 }}, b4: Ix2 {{ lo2: 2, hi2: 2 }} }});\nmain = p1 0.0;"
+        "{PROBE_IX}\n{PROBE_DEF}\np1 = mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }});\nmain = p1 0.0;"
     );
     assert_eq!(run(&src_2d), 3.0);
 }
@@ -219,7 +219,7 @@ fn where_block_of_a_constrained_def_is_in_scope() {
     // A `where`-binding of the definition is visible in the (deferred) body and
     // is inlined at its use site — the same scoping plain definitions have.
     let src = format!(
-        "{PROBE_IX}\nmk p v :: ProbeIx i => i -> Double -> Double = probeSize p + off where {{ off = 0.5; }};\nmain = mk (Ix2 {{ lo2: 0, hi2: 9 }}) 0.0;"
+        "{PROBE_IX}\nmk p v :: ProbeIx i => i -> Double -> Double = probeSize p + off where {{ off = 0.5; }};\nmain = mk (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0;"
     );
     assert_eq!(run(&src), 2.5);
 }
@@ -242,7 +242,7 @@ fn constrained_def_can_call_another_constrained_def() {
         "{PROBE_IX}\n\
          inner p :: ProbeIx i => i -> Double = probeSize p;\n\
          outer q :: ProbeIx i => i -> Double = inner q;\n\
-         main = outer (Ix2 {{ lo2: 0, hi2: 9 }}) + outer (Ix4 {{ a4: Ix2 {{ lo2: 0, hi2: 0 }}, b4: Ix2 {{ lo2: 2, hi2: 2 }} }});"
+         main = outer (Ix2 {{ lo2 = 0, hi2 = 9 }}) + outer (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4: Ix2 {{ lo2 = 2, hi2 = 2 }} }});"
     );
     assert_eq!(run(&src), 5.0);
 }
@@ -260,7 +260,7 @@ fn the_position_solves_a_class_variable_the_arguments_leave_open() {
     // `ProbeIx` residual stayed open, and the program was rejected as ambiguous
     // although the annotation determines the instance.
     let ix = r#"
-        class LabIx i where { labSize: Double -> i; }
+        class LabIx i where { labSize :: Double -> i; }
         instance LabIx Int where { labSize x = 7; }
     "#;
     // Positive: the annotation determines the instance, so this must compile.
@@ -343,7 +343,7 @@ fn self_recursion_through_a_where_binding_is_a_compile_error() {
     // reports it directly instead of leaving it to lowering's specialization
     // guard. Either way the program must not compile.
     let src = format!(
-        "{PROBE_IX}\nmk p :: ProbeIx i => Tuple2 i i -> Double = g p where {{ g x = mk x; }};\nmain = mk (Ix2 {{ lo2: 0, hi2: 9 }});"
+        "{PROBE_IX}\nmk p :: ProbeIx i => Tuple2 i i -> Double = g p where {{ g x = mk x; }};\nmain = mk (Ix2 {{ lo2 = 0, hi2 = 9 }});"
     );
     let msg = compile_err(&src);
     assert!(
@@ -373,7 +373,8 @@ fn bare_reference_to_a_constrained_def_is_a_compile_error() {
     //
     // The behaviour that must NOT change: an ANNOTATED index compiles, because
     // the annotation is what solves `i` (GHC accepts this too).
-    let src = format!("{PROBE_IX}\n{PROBE_DEF}\nf = mk;\nmain = f (Ix2 {{ lo2: 0, hi2: 9 }}) 0.0;");
+    let src =
+        format!("{PROBE_IX}\n{PROBE_DEF}\nf = mk;\nmain = f (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0;");
     let msg = compile_err(&src);
     assert!(
         msg.contains("ProbeIx"),

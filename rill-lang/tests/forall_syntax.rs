@@ -32,7 +32,7 @@ fn run(src: &str) -> f64 {
 
 #[test]
 fn forall_parses_and_roundtrips() {
-    let src = "class C a where { f: forall b. a -> b -> a; }; main = 1.0;";
+    let src = "class C a where { f :: forall b. a -> b -> a; }; main = 1.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes());
     assert!(
@@ -57,7 +57,7 @@ fn forall_parses_and_roundtrips() {
 fn forall_requires_at_least_one_type_variable() {
     // Spec: `forall . T` (an empty binder) is a parse error, not a
     // degenerate quantification that silently absorbs the whole type.
-    let src = "class C a where { f: forall . a; }; main = 1.0;";
+    let src = "class C a where { f :: forall . a; }; main = 1.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes());
     assert!(
@@ -85,9 +85,9 @@ fn forall_render_is_fixed_point() {
     // arrow chain on re-parse.
     let src = r#"
         class C a where {
-            f: forall b c. a -> b -> c;
-            g: forall b. forall c. b -> c;
-            h: (forall b. a) -> a -> a;
+            f :: forall b c. a -> b -> c;
+            g :: forall b. forall c. b -> c;
+            h :: (forall b. a) -> a -> a;
         };
         main = 1.0;
     "#;
@@ -119,7 +119,7 @@ fn forall_two_arg_method_compiles() {
     // this test pins is the METHOD'S ARITY (2, not the wildcard's 1), which the
     // annotated call still exercises.
     let src = r#"
-        class C a where { f: forall b. a -> b -> a; }
+        class C a where { f :: forall b. a -> b -> a; }
         instance C Int where { f x y = x; }
         main = f (1 :: Int) (2 :: Integer);
     "#;

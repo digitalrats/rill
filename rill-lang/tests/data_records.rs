@@ -17,7 +17,7 @@ fn record_flow_through_process() {
     // projects a field. The program must compile and run, and the single run
     // result must hold Double(2.0) — the projected `p.x`.
     let src =
-        "data Point = Point { x: Double, y: Double }; p = Point { x: 2.0, y: 3.0 }; main = p.x";
+        "data Point = Point { x :: Double, y :: Double }; p = Point { x = 2.0, y = 3.0 }; main = p.x";
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");

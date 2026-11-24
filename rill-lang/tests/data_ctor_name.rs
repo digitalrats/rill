@@ -31,10 +31,10 @@ fn run(src: &str) -> String {
 #[test]
 fn a_record_constructor_may_differ_from_its_type() {
     assert_eq!(
-        run("data R = Mk { x: Int };\n\
-             main = do { write (Just (show ((Mk { x: 7 }).x))) stdout; return () };"),
+        run("data R = Mk { x :: Int };\n\
+             main = do { write (Just (show ((Mk { x = 7 }).x))) stdout; return () };"),
         "7",
-        "`Mk {{ x: 7 }}` must be an `R` and project its field"
+        "`Mk {{ x = 7 }}` must be an `R` and project its field"
     );
 }
 
@@ -57,8 +57,8 @@ fn a_record_without_a_constructor_is_rejected() {
 #[test]
 fn a_parameterised_constructor_resolves_through_a_synonym() {
     assert_eq!(
-        run("data R a = Mk { x: a };\ntype A = R Int;\n\
-             v :: A;\nv = Mk { x: 5 };\n\
+        run("data R a = Mk { x :: a };\ntype A = R Int;\n\
+             v :: A;\nv = Mk { x = 5 };\n\
              main = do { write (Just (show (v.x))) stdout; return () };"),
         "5",
         "`v :: A` must accept the constructor and project its field"

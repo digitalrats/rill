@@ -181,7 +181,7 @@ fn no_second_registry_of_builtin_classes() {
     // Guards against reintroducing a programmatic `HashMap` of classes next to
     // the prelude text: every built-in class must be *parsed*, so a class with
     // no textual declaration simply does not exist.
-    let src = "class Probe a where { probe: a -> Bool; }; main = 1.0;";
+    let src = "class Probe a where { probe :: a -> Bool; }; main = 1.0;";
     let toks = lexer::tokenize(src).expect("lexes");
     let program = parser::parse(&toks, src.as_bytes()).expect("parses");
     let mut env = TypeEnv::with_builtins();

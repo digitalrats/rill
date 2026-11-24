@@ -29,7 +29,7 @@ fn strict_record_field_divergence_is_bottom() {
     // VM bottom is a first-class value: the force detects the divergence and
     // the field ends up WHNF (`Bottom`) — never an observable thunk.
     let (prog, v) = eval_main(
-        "data P = P { x: !Double, y: Double }; a = a; main = P { x: a, y: 1.0 }",
+        "data P = P { x :: !Double, y :: Double }; a = a; main = P { x = a, y = 1.0 }",
         Mode::Complete,
     );
     let fields = match prog.arena().get(v).unwrap() {
@@ -54,7 +54,7 @@ fn lazy_record_field_stores_divergence_unforced() {
     // the record is WHNF, the field is a thunk. This pins that strictness is
     // per-field, not whole-ctor.
     let (prog, v) = eval_main(
-        "data P = P { x: Double, y: Double }; a = a; main = P { x: a, y: 1.0 }",
+        "data P = P { x :: Double, y :: Double }; a = a; main = P { x = a, y = 1.0 }",
         Mode::Complete,
     );
     let fields = match prog.arena().get(v).unwrap() {
@@ -129,7 +129,7 @@ fn force_count(ir: &rill_lang::Ir) -> usize {
 #[test]
 fn strict_record_field_emits_value_force() {
     let ir = compile_ir(
-        "data P = P { x: !Double, y: Double }; p = P { x: 1.0, y: 2.0 }; main = p.y",
+        "data P = P { x :: !Double, y :: Double }; p = P { x = 1.0, y = 2.0 }; main = p.y",
         Mode::Complete,
     );
     assert_eq!(force_count(&ir), 1);
@@ -138,7 +138,7 @@ fn strict_record_field_emits_value_force() {
 #[test]
 fn lazy_record_field_emits_no_force() {
     let ir = compile_ir(
-        "data P = P { x: Double, y: Double }; p = P { x: 1.0, y: 2.0 }; main = p.y",
+        "data P = P { x :: Double, y :: Double }; p = P { x = 1.0, y = 2.0 }; main = p.y",
         Mode::Complete,
     );
     assert_eq!(force_count(&ir), 0);
@@ -167,7 +167,7 @@ fn strict_fields_are_behavioral_noop_in_strict_mode() {
     // `MODE strict` with strict data fields is behaviorally identical to no
     // `!`: the emitted force is a VM no-op (registers already hold WHNF).
     let (prog, v) = eval_main(
-        "data P = P { x: !Double, y: Double }; p = P { x: 1.0, y: 2.0 }; main = p.y",
+        "data P = P { x :: !Double, y :: Double }; p = P { x = 1.0, y = 2.0 }; main = p.y",
         Mode::Strict,
     );
     match prog.arena().get(v).unwrap() {
@@ -190,7 +190,7 @@ fn strict_fields_are_behavioral_noop_in_strict_mode() {
 fn strict_and_lazy_fields_agree_when_value_terminates() {
     // Strictness changes WHEN evaluation happens, never the result.
     let (prog, v) = eval_main(
-        "data P = P { x: Double, y: Double }; p = P { x: 2.0, y: 3.0 }; main = p.y",
+        "data P = P { x :: Double, y :: Double }; p = P { x = 2.0, y = 3.0 }; main = p.y",
         Mode::Complete,
     );
     match prog.arena().get(v).unwrap() {
@@ -198,7 +198,7 @@ fn strict_and_lazy_fields_agree_when_value_terminates() {
         other => panic!("expected Double(3.0) with lazy x, got {other:?}"),
     }
     let (prog, v) = eval_main(
-        "data P = P { x: !Double, y: Double }; p = P { x: 2.0, y: 3.0 }; main = p.y",
+        "data P = P { x :: !Double, y :: Double }; p = P { x = 2.0, y = 3.0 }; main = p.y",
         Mode::Complete,
     );
     match prog.arena().get(v).unwrap() {
