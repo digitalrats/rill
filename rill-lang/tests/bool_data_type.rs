@@ -27,6 +27,20 @@ fn run(decls: &str, expr: &str) -> Result<Value, String> {
     }
 }
 
+/// Assert `decls` + `expr` evaluates to the LIFTED `Double` `want`.
+///
+/// `data Double = D# Double#` makes a typed result `Sum(D#, [Double#])`, so the
+/// number is one projection down (`un_double`) — never a bare `DoubleHash`.
+fn assert_float(decls: &str, expr: &str, want: f64) {
+    let world = eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Complete)
+        .unwrap_or_else(|e| panic!("`{expr}` must run: {e}"));
+    let v = out_value(&world);
+    match un_double(&world, &v) {
+        Some(got) => assert_eq!(got, want, "`{expr}` produced {v:?}"),
+        None => panic!("expected a Double for `{expr}`, got {v:?}"),
+    }
+}
+
 /// The host boolean a run denotes.
 fn boolean(decls: &str, expr: &str) -> bool {
     let v = run(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must run: {e}"));
@@ -75,14 +89,8 @@ fn constructors_work_in_expression_and_pattern_position() {
     assert!(!boolean("", "False"));
 
     // Pattern position: `case` over both constructors, no wildcard.
-    assert_eq!(
-        run("", "case True of { True -> 1.0; False -> 0.0; }").unwrap(),
-        Value::DoubleHash(1.0)
-    );
-    assert_eq!(
-        run("", "case False of { True -> 1.0; False -> 0.0; }").unwrap(),
-        Value::DoubleHash(0.0)
-    );
+    assert_float("", "case True of { True -> 1.0; False -> 0.0; }", 1.0);
+    assert_float("", "case False of { True -> 1.0; False -> 0.0; }", 0.0);
 
     // Function equations: this is what made `&&` expressible at all.
     let my_and = "myAnd True y = y;\nmyAnd False _ = False;";
@@ -100,14 +108,8 @@ fn constructors_work_in_expression_and_pattern_position() {
     // so `f True False` is TWO arguments and reaches the first equation. The
     // second value distinguishes it from an `f True`-then-`False` reading.
     let two_args = "f True False = 1.0;\nf _ _ = 0.0;";
-    assert_eq!(
-        run(two_args, "f True False").unwrap(),
-        Value::DoubleHash(1.0)
-    );
-    assert_eq!(
-        run(two_args, "f False True").unwrap(),
-        Value::DoubleHash(0.0)
-    );
+    assert_float(two_args, "f True False", 1.0);
+    assert_float(two_args, "f False True", 0.0);
 }
 
 #[test]
@@ -131,14 +133,8 @@ fn the_lowercase_spellings_are_aliases_of_the_constructors() {
     assert_eq!(run("", "false").unwrap(), run("", "False").unwrap());
 
     // In pattern position too.
-    assert_eq!(
-        run("", "case True of { true -> 1.0; false -> 0.0; }").unwrap(),
-        Value::DoubleHash(1.0)
-    );
-    assert_eq!(
-        run("", "case false of { true -> 1.0; false -> 0.0; }").unwrap(),
-        Value::DoubleHash(0.0)
-    );
+    assert_float("", "case True of { true -> 1.0; false -> 0.0; }", 1.0);
+    assert_float("", "case false of { true -> 1.0; false -> 0.0; }", 0.0);
 
     // And in a function equation.
     assert!(boolean(
@@ -219,24 +215,16 @@ fn logic_operators_are_usable_as_first_class_functions() {
 
 #[test]
 fn if_branches_on_the_constructor_tag() {
-    assert_eq!(
-        run("", "if True then 1.0 else 2.0").unwrap(),
-        Value::DoubleHash(1.0)
-    );
-    assert_eq!(
-        run("", "if False then 1.0 else 2.0").unwrap(),
-        Value::DoubleHash(2.0)
-    );
+    assert_float("", "if True then 1.0 else 2.0", 1.0);
+    assert_float("", "if False then 1.0 else 2.0", 2.0);
     // A runtime condition reaches the same constructor-tag branch.
-    assert_eq!(
-        run("x = 1.0;", "if x > 0.5 then 1.0 else 2.0").unwrap(),
-        Value::DoubleHash(1.0)
-    );
+    assert_float("x = 1.0;", "if x > 0.5 then 1.0 else 2.0", 1.0);
     // A boolean-valued EXPRESSION as the condition (bound first: a
     // parenthesized condition followed by an atom parses as an application).
-    assert_eq!(
-        run("c = (True && False) || True;", "if c then 1.0 else 2.0").unwrap(),
-        Value::DoubleHash(1.0)
+    assert_float(
+        "c = (True && False) || True;",
+        "if c then 1.0 else 2.0",
+        1.0,
     );
 }
 
@@ -267,10 +255,7 @@ fn not_is_the_constructor_flip() {
 fn otherwise_is_the_true_constructor() {
     assert_eq!(run("", "otherwise").unwrap(), run("", "True").unwrap());
     // As a guard fallback it is the last alternative.
-    assert_eq!(
-        run("f x | x > 0.0 = 1.0 | otherwise = 2.0;", "f 0.0").unwrap(),
-        Value::DoubleHash(2.0)
-    );
+    assert_float("f x | x > 0.0 = 1.0 | otherwise = 2.0;", "f 0.0", 2.0);
 }
 
 #[test]

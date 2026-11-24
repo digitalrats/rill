@@ -19,10 +19,9 @@ fn float_output(src: &str) -> f64 {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    match prog.arena().get(v).unwrap() {
-        rill_lang::arena::Value::DoubleHash(f) => *f,
-        other => panic!("unexpected output {other:?}"),
-    }
+    let value = prog.arena().get(v).unwrap();
+    // `data Double = D# Double#`: the number is one projection down.
+    un_double(&prog, value).unwrap_or_else(|| panic!("unexpected output {value:?}"))
 }
 
 #[test]

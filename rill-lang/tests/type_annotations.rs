@@ -22,21 +22,21 @@ fn run_value(src: &str) -> Value {
     run_world(src).1
 }
 
-/// Assert a bare (already-projected) value is the `Double` `want`.
-fn assert_double_bare(v: Value, want: f64) {
-    let (world, v) = (None::<()>, v);
-    let _ = world;
-    match v {
-        Value::DoubleHash(f) => assert_eq!(f, want),
-        other => panic!("expected Double, got {other:?}"),
+/// Assert `src` evaluates to the LIFTED `Double` `want` (`Sum(D#, [Double#])`).
+fn assert_double_src(src: &str, want: f64) {
+    let (world, v) = run_world(src);
+    match un_double(&world, &v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected Double, got {v:?}\nsrc:\n{src}"),
     }
 }
 
-/// Assert a bare (already-projected) value is the `Int` `want`.
-fn assert_int_bare(v: Value, want: i64) {
-    match v {
-        Value::IntHash(i) => assert_eq!(i, want),
-        other => panic!("expected Int, got {other:?}"),
+/// Assert `src` evaluates to the LIFTED `Int` `want` (`Sum(I#, [Int#])`).
+fn assert_int_src(src: &str, want: i64) {
+    let (world, v) = run_world(src);
+    match un_int(&world, &v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected Int, got {v:?}\nsrc:\n{src}"),
     }
 }
 
@@ -256,14 +256,14 @@ fn mismatched_annotation_is_a_type_error() {
     );
     // …and the same literal without the annotation compiles, so the error is
     // the annotation's doing and not the literal's.
-    assert_double_bare(run_value("main = 1.5;"), 1.5);
+    assert_double_src("main = 1.5;", 1.5);
 }
 
 #[test]
 fn annotation_erases_at_lowering() {
     // The annotated expression still evaluates to its value…
-    assert_double_bare(run_value("main = (1.5 :: Double);"), 1.5);
-    assert_double_bare(run_value("main = 1.5;"), 1.5);
+    assert_double_src("main = (1.5 :: Double);", 1.5);
+    assert_double_src("main = 1.5;", 1.5);
 
     // …and the IR is IDENTICAL to the un-annotated spelling: an annotation is
     // erased, not a runtime no-op instruction. Comparing the entry block's

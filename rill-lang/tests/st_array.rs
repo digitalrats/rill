@@ -37,6 +37,22 @@ fn run(src: &str) -> (WorldState<f32, 256>, Value) {
 }
 
 /// The single run result of an already-run program.
+/// Assert a value is the LIFTED `Double` `want` — `Sum(D#, [Double#])`.
+fn assert_double_at(prog: &WorldState<f32, 256>, v: &Value, want: f64) {
+    match un_double(prog, v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected a Double, got {v:?}"),
+    }
+}
+
+/// Assert a value is the LIFTED `Int` `want` — `Sum(I#, [Int#])`.
+fn assert_int_at(prog: &WorldState<f32, 256>, v: &Value, want: i64) {
+    match un_int(prog, v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected an Int, got {v:?}"),
+    }
+}
+
 fn output(prog: &WorldState<f32, 256>) -> Value {
     let v = prog.result().expect("the run must produce a single result");
     prog.arena()
@@ -106,12 +122,8 @@ fn starray_read_write_modify_inside_a_region() {
     );
     let (prog, v) = run(&src);
     let (written, modified) = pair_values(&prog, &v);
-    assert_eq!(written, Value::DoubleHash(42.0), "writeArrayFlat stores");
-    assert_eq!(
-        modified,
-        Value::DoubleHash(1.0),
-        "modifyArrayFlat applies the function to the stored element"
-    );
+    assert_double_at(&prog, &written, 42.0);
+    assert_double_at(&prog, &modified, 1.0);
 }
 
 #[test]
@@ -138,12 +150,8 @@ fn starray_bounds_and_elems_read_the_whole_cell() {
     assert_eq!(integral(&prog, &lo), 0, "the lower bound reads back");
     assert_eq!(integral(&prog, &hi), 2, "the upper bound reads back");
     let (count, overwritten) = pair_values(&prog, &elems);
-    assert_eq!(count, Value::IntHash(3), "getElems returns every element");
-    assert_eq!(
-        overwritten,
-        Value::DoubleHash(9.0),
-        "the overwrite is visible in flat element order"
-    );
+    assert_int_at(&prog, &count, 3);
+    assert_double_at(&prog, &overwritten, 9.0);
 }
 
 #[test]
@@ -164,9 +172,9 @@ fn runst_array_freezes_to_an_immutable_array() {
 
     let values: Vec<f64> = elems
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::DoubleHash(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
+        .map(|r| {
+            let v = prog.arena().get(*r).expect("element resolves");
+            un_double(&prog, v).unwrap_or_else(|| panic!("expected a Double element, got {v:?}"))
         })
         .collect();
     assert_eq!(
@@ -196,8 +204,8 @@ fn frozen_array_is_usable_after_the_region_closes() {
     );
     let (prog, v) = run(&src);
     let (len, last) = pair_values(&prog, &v);
-    assert_eq!(len, Value::IntHash(3), "the frozen array's flat length");
-    assert_eq!(last, Value::DoubleHash(30.0), "the frozen last element");
+    assert_int_at(&prog, &len, 3);
+    assert_double_at(&prog, &last, 30.0);
 }
 
 #[test]
@@ -241,9 +249,9 @@ fn freeze_keeps_the_element_claims_balanced() {
     );
     let values: Vec<f64> = elems
         .iter()
-        .map(|r| match prog.arena().get(*r) {
-            Some(Value::DoubleHash(f)) => *f,
-            other => panic!("expected a Double element, got {other:?}"),
+        .map(|r| {
+            let v = prog.arena().get(*r).expect("element resolves");
+            un_double(&prog, v).unwrap_or_else(|| panic!("expected a Double element, got {v:?}"))
         })
         .collect();
     assert_eq!(values, vec![10.0, 20.0, 30.0]);

@@ -11,9 +11,13 @@ use rill_lang::compile_eval;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 
-/// Compile `src`, run it once, and return the single run result's arena value
-/// (cloned out of the program's arena).
-fn run_value_output(src: &str) -> Value {
+/// Compile `src`, run it once, and return the world plus its single result.
+///
+/// The WORLD is what a test needs, not just the value: a LIFTED `Double` is
+/// `Sum(D#, [Double#])`, so reading the number requires the arena the sum's
+/// payload lives in. A `runST` region is closed by the time this returns — the
+/// world is the OUTER one, never a live region.
+fn run_world(src: &str) -> (WorldState<f32, 256>, Value) {
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -21,17 +25,32 @@ fn run_value_output(src: &str) -> Value {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().unwrap();
-    prog.arena().get(v).unwrap().clone()
+    let value = prog.arena().get(v).unwrap().clone();
+    (prog, value)
+}
+
+/// Assert `src` evaluates to the LIFTED `Double` `want`.
+fn assert_out_double(src: &str, want: f64) {
+    let (world, v) = run_world(src);
+    match un_double(&world, &v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected Double, got {v:?}"),
+    }
+}
+
+/// The single run result's value (the common case).
+fn run_value_output(src: &str) -> Value {
+    run_world(src).1
 }
 
 #[test]
 fn stref_read_write_modify_roundtrip() {
     // One region: allocate a cell at 0.0, write 42.0, modify by +1.0, then read
     // it back. The whole `do` block runs through `bind` of `Monad (ST s)`.
-    let v = run_value_output(
+    let (world, v) = run_world(
         "{-# MODE complete #-}\nmain = runST (do { r <- newSTRef 0.0; writeSTRef r 42.0; modifySTRef r (\\x -> x + 1.0); readSTRef r });",
     );
-    assert_eq!(v, Value::DoubleHash(43.0));
+    assert!(matches!(un_double(&world, &v), Some(x) if x == 43.0));
 }
 
 #[test]
@@ -111,8 +130,8 @@ fn runst_forces_a_thunk_argument() {
     // and it has no `unST` field. Measured on GHC 9.10.3: `ST { unST = … }`
     // answers "Not in scope: 'unST'", so the record spelling this test used was
     // never part of the language.
-    let v = run_value_output(
+    let (world, v) = run_world(
         "{-# MODE complete #-}\nclass Hold a where { hold :: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST (\\t -> (t, x)) in act); }\nmain = hold (5.0 :: Double);",
     );
-    assert_eq!(v, Value::DoubleHash(5.0));
+    assert!(matches!(un_double(&world, &v), Some(x) if x == 5.0));
 }

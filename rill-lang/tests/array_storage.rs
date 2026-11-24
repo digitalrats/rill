@@ -31,6 +31,30 @@ fn run_value_output(src: &str) -> Value {
     output(&run(src))
 }
 
+/// Assert `src` evaluates to the LIFTED `Double` `want`.
+///
+/// `data Double = D# Double#` makes a typed result `Sum(D#, [Double#])`, so the
+/// number is one projection down (`un_double`) — the same read the interpreter
+/// performs when it forces an element.
+fn assert_out_double(src: &str, want: f64) {
+    let prog = run(src);
+    let v = output(&prog);
+    match un_double(&prog, &v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected a Double, got {v:?}"),
+    }
+}
+
+/// Assert `src` evaluates to the LIFTED `Int` `want` (`Sum(I#, [Int#])`).
+fn assert_out_int(src: &str, want: i64) {
+    let prog = run(src);
+    let v = output(&prog);
+    match un_int(&prog, &v) {
+        Some(got) => assert_eq!(got, want, "got {v:?}"),
+        None => panic!("expected an Int, got {v:?}"),
+    }
+}
+
 /// The single run result of an already-run program.
 fn output(prog: &WorldState<f32, 256>) -> Value {
     let v = prog.result().expect("the run must produce a single result");
@@ -152,13 +176,13 @@ fn array_length_is_the_flat_element_count() {
     // `length` of an immutable array is its flat element count (the same
     // "direct primitive read" the Array storage model implies).
     let src = format!("main = length {ARR_0_TO_2};");
-    assert_eq!(run_value_output(&src), Value::IntHash(3));
+    assert_out_int(&src, 3);
 }
 
 #[test]
 fn array_index_flat_in_range_reads_the_element() {
     let src = format!("main = arrayIndexFlat {ARR_0_TO_2} 1;");
-    assert_eq!(run_value_output(&src), Value::DoubleHash(20.0));
+    assert_out_double(&src, 20.0);
 }
 
 #[test]
@@ -214,14 +238,14 @@ fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
 }
 
 #[test]
-fn array_seed_rejects_an_unsupported_index_type() {
-    // Double bounds are not a prelude index shape: a clean fault (Q1).
-    let src = "main = arraySeed ((0.5, 2.0)) 2 1.0;";
-    let msg = fault(src);
-    assert!(
-        msg.contains("arraySeed") && msg.contains("unsupported index type"),
-        "expected the unsupported index type fault, got: {msg}"
-    );
+fn array_seed_takes_its_extent_from_the_language() {
+    // `arraySeed bounds size init` fills `size` positions: the extent comes from
+    // `rangeSize b` in the language, so the primitive never infers a shape from
+    // the bounds' value — the same contract `Data.Array.Base` gives `newArray`.
+    let src = "main = arrayElems (arraySeed ((0.5, 2.0)) 2 1.0);";
+    let prog = run(src);
+    let elems = list_floats_at(&prog, prog.result().expect("no result"));
+    assert_eq!(elems, vec![1.0, 1.0], "both positions hold the seed");
 }
 
 #[test]
@@ -244,7 +268,7 @@ fn array_from_assocs_length_does_not_force_holes() {
     // an array full of holes still reports its flat size (the hole mechanism
     // only bites when a value is demanded).
     let src = "main = length (arrayElems (array ((0, 3)) [(0, 1.5), (2, 3.5)]));";
-    assert_eq!(run_value_output(src), Value::IntHash(4));
+    assert_out_int(src, 4);
 }
 
 #[test]
@@ -253,7 +277,7 @@ fn array_from_assocs_last_association_for_a_cell_wins() {
     // (like `arrayUpdate`'s duplicate-offset rule, but index-typed).
     let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 1)) [(0, 1.0), (0, 7.0), (1, 5.0)]));";
     let prog = run(src);
-    assert_eq!(run_value_output(src), Value::DoubleHash(12.0));
+    assert_out_double(src, 12.0);
     let _ = prog;
 }
 
@@ -263,7 +287,7 @@ fn array_from_assocs_resolves_2d_cells_against_the_stored_bounds() {
     // Cells resolve to offsets (1,2)->0, (1,3)->1, (2,2)->2, (2,3)->3; the
     // fold of all four listed values is 5.0+11.0+13.0+9.0 = 38.0.
     let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array (((1, 2), (2, 3))) [((1, 2), 5.0), ((1, 3), 11.0), ((2, 2), 13.0), ((2, 3), 9.0)]));";
-    assert_eq!(run_value_output(src), Value::DoubleHash(38.0));
+    assert_out_double(src, 38.0);
 }
 
 #[test]
@@ -280,16 +304,21 @@ fn array_from_assocs_rejects_an_out_of_rectangle_cell() {
 }
 
 #[test]
-fn array_from_assocs_rejects_an_unsupported_index_type() {
-    // Double bounds are not a prelude index shape: a clean fault (Q1). The
-    // assoc list carries the same Double index so the program type-checks and
-    // the FAULT is a runtime one, not a compile-time type error.
-    let src = "main = arrayFromAssocs ((0.5, 2.0)) 2 [(0, 1.0)];";
-    let msg = fault(src);
-    assert!(
-        msg.contains("arrayFromAssocs") && msg.contains("unsupported index type"),
-        "expected the unsupported index type fault, got: {msg}"
-    );
+fn array_from_assocs_takes_flat_offsets_from_the_language() {
+    // The primitive no longer inspects the bounds' SHAPE: `array` computes each
+    // flat offset with `Ix.index` in the language and hands over `[(Int, e)]`,
+    // exactly as `Data.Array.Base` gives `unsafeArray` its list. So a bounds
+    // value the old shape table called "unsupported" is just STORED now, and
+    // the element lands at the offset the language named.
+    // Offset 0 is listed; offset 1 is an UNLISTED position, which is the shared
+    // lazy hole (forcing it faults "array: undefined array element"), so the
+    // test reads the one cell the association named.
+    let prog = run("main = arrayIndexFlat (arrayFromAssocs ((0.5, 2.0)) 2 [(0, 1.0)]) 0;");
+    let v = output(&prog);
+    match un_double(&prog, &v) {
+        Some(f) => assert_eq!(f, 1.0),
+        None => panic!("expected a Double, got {v:?}"),
+    }
 }
 
 #[test]
@@ -313,7 +342,7 @@ fn array_from_assocs_wide_range_with_few_assocs_builds_cheaply() {
     // allocation, so a wide unlisted range builds without exhaustion and the
     // listed cells are still addressable by flat footprint.
     let src = "main = length (arrayElems (array ((0, 999)) [(999, 3.5)]));";
-    assert_eq!(run_value_output(src), Value::IntHash(1000));
+    assert_out_int(src, 1000);
 }
 
 #[test]
@@ -398,8 +427,10 @@ fn array_update_resolves_associations_against_non_unit_lower_bounds() {
     // The association's `first` is an INDEX into the STORED bounds, resolved by
     // the interpreter against the shape — index 3 in `(2,4)` is offset 1, so
     // the second element (20.0) is replaced, not the fourth.
-    let src =
-        "main = arrayElems (arrayUpdate (arrayFromList ((2, 4)) [10.0, 20.0, 30.0]) [(3, 99.0)]);";
+    // The primitive takes FLAT offsets now (`Data.Array.Base`'s `unsafeReplace`
+    // contract); resolving an INDEX against the stored bounds is the language's
+    // `update`, which calls `checkedOffset`/`Ix.index` through the dictionary.
+    let src = "main = arrayElems (update (arrayFromList ((2, 4)) [10.0, 20.0, 30.0]) [(3, 99.0)]);";
     let prog = run(src);
     assert_eq!(
         list_floats_at(&prog, prog.result().expect("no result")),

@@ -108,11 +108,7 @@ fn array_from_buffer_is_zero_indexed_over_the_live_block() {
     let prog = run("main = bounds (arrayFromBuffer (sine 440.0 0.5 0.0));");
     let (lo, hi) = pair_values(&prog, &output(&prog));
     assert_eq!(integral(&prog, &lo), 0, "the first sample is index 0");
-    assert_eq!(
-        hi,
-        Value::IntHash(BLOCK as i64 - 1),
-        "the last sample is index len - 1"
-    );
+    assert_int(&prog, &hi, BLOCK as i64 - 1);
 }
 
 #[test]

@@ -3099,7 +3099,7 @@ listArray b es :: Ix i => Tuple2 i i -> [e] -> Array i e = arrayFromListChecked 
 --  user `Ix` instance (or any type with two fields, such as `Idx Double
 --  Double`) faulted with "unsupported index type". The two shapes are not
 --  distinguishable by value, so no inference can be correct.
-array b xs :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayFromAssocs b (rangeSize b) (map (\ p -> (index b (fst p), snd p)) xs);
+array b xs :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayFromAssocs b (rangeSize b) (map (\ p -> (checkedOffset b (fst p), snd p)) xs);
 
 --  `accumArray f init assocs`: seed every position with `init`, then fold the
 --  associations in order (`f old new`). `arraySeed` fills all positions, so
@@ -3110,10 +3110,10 @@ accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> [Tuple2 
 --  `Data.Array.Base` computes the offsets in the language too, by calling
 --  `safeIndex (l,u) (numElements arr) i`, so the primitive again receives
 --  `[(Int, e)]` and never inspects the stored bounds' shape.
-update a xs :: Ix i => Array i e -> [Tuple2 i e] -> Array i e = arrayUpdate a (map (\ p -> (index (arrayBounds a) (fst p), snd p)) xs);
+update a xs :: Ix i => Array i e -> [Tuple2 i e] -> Array i e = arrayUpdate a (map (\ p -> (checkedOffset (arrayBounds a) (fst p), snd p)) xs);
 
 --  `accum f` — fold associations into an existing array.
-accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> [Tuple2 i e] -> Array i e = arrayAccum a f (map (\ p -> (index (arrayBounds a) (fst p), snd p)) xs);
+accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> [Tuple2 i e] -> Array i e = arrayAccum a f (map (\ p -> (checkedOffset (arrayBounds a) (fst p), snd p)) xs);
 
 indices a :: Ix i => Array i e -> [i] = range (arrayBounds a);
 
