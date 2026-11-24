@@ -25,8 +25,5 @@ fn record_flow_through_process() {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(2.0)
-    );
+    assert_eq!(un_double(&prog, prog.arena().get(v).unwrap()), Some(2.0));
 }

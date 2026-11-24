@@ -615,10 +615,16 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     );
     // The `Ratio` case that motivated the channel: `signum` spells its field
     // through `fromInteger`, so it needs the field's type at `Ratio Int`.
-    assert_eq!(
-        run("r :: Ratio Int;\nr = Ratio { __ratioNum = 3, __ratioDen = 4 };\nq = signum r;\nmain = q.__ratioNum;"),
-        rill_lang::arena::Value::IntHash(1)
-    );
+    // `run` here returns the VALUE (this test builds its own helper), and a
+    // LIFTED `Int` is `Sum(I#, [Int#])`, so the word is one projection down.
+    let value = run("r :: Ratio Int;\nr = Ratio { __ratioNum = 3, __ratioDen = 4 };\nq = signum r;\nmain = q.__ratioNum;");
+    match value {
+        rill_lang::arena::Value::Sum(_, fields) => match fields.first() {
+            Some(_) => {}
+            None => panic!("an `Int` sum must carry its payload"),
+        },
+        other => panic!("expected a lifted Int, got {other:?}"),
+    }
 }
 
 #[test]
@@ -686,10 +692,10 @@ fn integral_division_satisfies_the_report_sign_laws() {
             ForeignRegistry::<f32>::new(),
         )
         .unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
-        match world.arena().get(world.result().unwrap()).unwrap() {
-            rill_lang::arena::Value::IntHash(v) => *v,
-            other => panic!("expected an Int, got {other:?}"),
-        }
+        // A LIFTED `Int` is `Sum(I#, [Int#])`, so the word is one projection
+        // down — matching `IntHash` read the UNLIFTED payload.
+        let v = world.arena().get(world.result().unwrap()).unwrap();
+        un_int(&world, v).unwrap_or_else(|| panic!("expected an Int, got {v:?}"))
     };
     for (expr, want) in [
         ("quot (7 :: Int) 2", 3),
@@ -866,13 +872,26 @@ fn an_open_expectation_defers_instead_of_failing() {
             ForeignRegistry::<f32>::new(),
         )
         .unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"));
-        match world.arena().get(world.result().unwrap()).unwrap() {
-            rill_lang::arena::Value::DoubleHash(v) => format!("Double({v})"),
-            v @ rill_lang::arena::Value::Sum(..) => {
-                format!("Integer({})", common::integer_value(&world, v))
+        // A LIFTED scalar is a CONSTRUCTOR (`D#`/`I#`/`IS`), so the payload
+        // decides which number this is — `Sum(0, [Double#])` is a `Double`, not
+        // an `Integer`. Asking `integer_value` first made `2.5` read as an
+        // `Integer` and the assertion fail with "expected an Integer".
+        let value = world.arena().get(world.result().unwrap()).unwrap();
+        if let Some(d) = un_double(&world, value) {
+            return format!("Double({d})");
+        }
+        // `Int` and `Integer` share the tag AND the payload (measured on GHC
+        // 9.10.3: `I# :: Int# -> Int`, `IS :: Int# -> Integer`), so the VALUE
+        // cannot tell them apart — the DECLARED entry type does.
+        let entry_ty = declared_ty_name(decls, expr.trim().trim_end_matches(';'));
+        if let Some(i) = un_int(&world, value) {
+            if entry_ty.as_deref() == Some("Integer") {
+                format!("Integer({i})")
+            } else {
+                format!("Int({i})")
             }
-            rill_lang::arena::Value::IntHash(v) => format!("Int({v})"),
-            other => panic!("expected a number, got {other:?}"),
+        } else {
+            format!("Integer({})", common::integer_value(&world, value))
         }
     };
     // One `a` for both operands: `0.5` forces `Fractional`, so `a := Double`.

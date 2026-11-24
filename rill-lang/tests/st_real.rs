@@ -72,8 +72,16 @@ fn two_runst_regions_are_isolated() {
     assert_eq!(fields.len(), 2, "the Tuple2 must have two fields");
     let first = prog.arena().get(fields[0]).unwrap().clone();
     let second = prog.arena().get(fields[1]).unwrap().clone();
-    assert_eq!(first, Value::DoubleHash(1.0), "region A kept its own cell");
-    assert_eq!(second, Value::DoubleHash(2.0), "region B kept its own cell");
+    assert_eq!(
+        un_double(&prog, &first),
+        Some(1.0),
+        "region A kept its own cell"
+    );
+    assert_eq!(
+        un_double(&prog, &second),
+        Some(2.0),
+        "region B kept its own cell"
+    );
 }
 
 #[test]

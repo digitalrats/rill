@@ -124,8 +124,14 @@ fn copy_buffer_is_false_and_writes_nothing_for_a_scalar_result() {
     rill_lang::test_eval(&ir, &mut world).expect("eval");
 
     let r = world.result().expect("the run must produce a result");
+    // `data Double = D# Double#`: the payload is one projection down.
+    let got = world.arena().get(r).expect("live result");
+    let payload = match got {
+        Value::Sum(_, fields) => fields.first().and_then(|p| world.arena().get(*p)),
+        _ => None,
+    };
     assert_eq!(
-        world.arena().get(r),
+        payload,
         Some(&Value::DoubleHash(3.0)),
         "the pinned result is a scalar, not a buffer"
     );

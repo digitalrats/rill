@@ -7668,7 +7668,14 @@ impl<'a> Lowerer<'a> {
         // the same decl, which would specialize forever (its cycle only resolves
         // at runtime through the shared-cell closure path). Keep those on the
         // eager anchor path.
-        if self.recursive_locals.contains(name) {
+        //
+        // The DECLARATION's own body decides, not `recursive_locals`: that set is
+        // built from THIS module's own bodies, so it is blind to a recursive
+        // Prelude definition (`from` lives in the `lazy-prelude` module).
+        // Measured: specializing `from` re-entered this site at every step and
+        // overflowed the compiler stack (13412 frames) on
+        // `head (from 1.0)` in complete mode.
+        if self.recursive_locals.contains(name) || crate::reduce::is_self_recursive(&decl) {
             // Specializing a recursive body would re-enter this site at every
             // step and expand forever, so a recursive definition always keeps
             // the eager path. Complete mode has a SHARED CELL to anchor the

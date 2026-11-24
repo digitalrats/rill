@@ -58,15 +58,20 @@ fn run_num(src: &str) -> f64 {
     let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     let v = prog.result().expect("the run must produce a single result");
-    match prog.arena().get(v).unwrap() {
-        Value::DoubleHash(x) => *x,
-        Value::IntHash(i) => *i as f64,
-        Value::Sum(..) => common::integer_value(&prog, prog.arena().get(v).unwrap())
-            .to_string()
-            .parse::<f64>()
-            .expect("an Integer fits an f64 here"),
-        other => panic!("expected a number, got {other:?}"),
+    // Every LIFTED scalar is a constructor (`D#`/`I#`/`IS`), so the payload
+    // decides which number this is: `Sum(0, [Double#])` is a `Double`, and
+    // asking `integer_value` first rejected it with "expected an Integer".
+    let value = prog.arena().get(v).unwrap();
+    if let Some(d) = common::un_double(&prog, value) {
+        return d;
     }
+    if let Some(i) = common::un_int(&prog, value) {
+        return i as f64;
+    }
+    common::integer_value(&prog, value)
+        .to_string()
+        .parse::<f64>()
+        .expect("an Integer fits an f64 here")
 }
 
 #[test]
@@ -136,5 +141,5 @@ fn signature_less_accessor_call_names_the_missing_annotation() {
     // and reads the array element.
     let src = "at a i :: Array Int Double -> Int -> Double = a ! i;\n\
                main = at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;";
-    assert_eq!(run_value(src), Value::DoubleHash(2.0));
+    assert_eq!(run_num(src), 2.0);
 }

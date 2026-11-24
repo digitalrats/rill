@@ -68,10 +68,7 @@ fn constrained_signature_does_not_break_typechecking() {
     let prog =
         eval_with(decls, expr, ffi).expect("a constrained signature must not break compilation");
     let v = prog.result().expect("the run must produce a single result");
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(1.0)
-    );
+    assert_eq!(un_double(&prog, prog.arena().get(v).unwrap()), Some(1.0));
 }
 
 #[test]

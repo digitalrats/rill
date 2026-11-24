@@ -257,10 +257,15 @@ fn dedent(src: &str) -> String {
 /// });
 /// test_eval(&ir, &mut world).unwrap();
 /// let r = world.result().unwrap();
-/// assert_eq!(
-///     world.arena().get(r).unwrap(),
-///     &rill_lang::arena::Value::DoubleHash(3.0)
-/// );
+/// // A LIFTED `Double` is the constructor `D# Double#` — `data Double = D#
+/// // Double#` — so the payload is one projection down, not the value itself.
+/// let payload = match world.arena().get(r).unwrap() {
+///     rill_lang::arena::Value::Sum(_, fields) => {
+///         world.arena().get(*fields.first().expect("`D#` must carry its payload"))
+///     }
+///     other => panic!("expected a lifted Double, got {other:?}"),
+/// };
+/// assert_eq!(payload, Some(&rill_lang::arena::Value::DoubleHash(3.0)));
 /// ```
 pub fn test_eval<T: Transcendental, const BUF: usize>(
     ir: &Ir,

@@ -178,12 +178,11 @@ fn strict_fields_are_behavioral_noop_in_strict_mode() {
         "data T = C !Double; main = case C 2.0 of { C x -> x }",
         Mode::Strict,
     );
-    match prog.arena().get(v).unwrap() {
-        Value::DoubleHash(x) => assert_eq!(*x, 2.0),
-        other => {
-            panic!("expected Double(2.0) from a strict ctor case in strict mode, got {other:?}")
-        }
-    }
+    assert_eq!(
+        un_double(&prog, prog.arena().get(v).unwrap()),
+        Some(2.0),
+        "a strict constructor case reads its element in strict mode"
+    );
 }
 
 #[test]

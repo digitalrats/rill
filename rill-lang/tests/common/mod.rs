@@ -236,6 +236,29 @@ pub fn integral(prog: &WorldState<f32, 256>, v: &Value32) -> i64 {
     }
 }
 
+/// The declared type NAME of the binding `expr` denotes, when it names one.
+///
+/// The value in the arena cannot distinguish `Int` from `Integer`: GHC declares
+/// `I# :: Int# -> Int` and `IS :: Int# -> Integer`, so both are the SAME tag
+/// over the SAME `Int#` payload (measured on GHC 9.10.3). A test that asks
+/// about the TYPE must therefore read the scheme inference recorded, not the
+/// runtime shape.
+pub fn declared_ty_name(decls: &str, expr: &str) -> Option<String> {
+    let name = "declared_ty_probe";
+    let body = expr.trim();
+    let src = format!("module Test where\n{decls}\n{name} = {body};");
+    let toks = rill_lang::lexer::tokenize(&src).ok()?;
+    let prog = rill_lang::parser::parse(&toks, src.as_bytes()).ok()?;
+    let typed = rill_lang::types::infer::infer_module(&prog, Mode::Strict).ok()?;
+    let scheme = typed.decl_schemes.get(name)?;
+    match &scheme.ty.vty {
+        rill_lang::types::ty::ValueTy::Con(n, args) if args.is_empty() => {
+            Some(n.as_str(&typed.type_env))
+        }
+        _ => None,
+    }
+}
+
 /// The ELEMENT REFS of a list value.
 ///
 /// A list is a `Cons` chain ending in `Nil` — the ONLY representation since the

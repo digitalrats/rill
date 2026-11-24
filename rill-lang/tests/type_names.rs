@@ -47,7 +47,7 @@ fn compile(src: &str) -> Result<String, String> {
             // `IS :: Int# -> Integer`), so the VALUE cannot tell them apart —
             // only the DECLARED type can. These tests ask about the type, so it
             // is read from the entry's scheme rather than guessed from shape.
-            let entry_ty = scheme_of(decls, expr);
+            let entry_ty = common::declared_ty_name(decls, expr);
             match (
                 common::un_double(&world, value),
                 common::un_int(&world, value),
@@ -79,26 +79,6 @@ fn compile(src: &str) -> Result<String, String> {
             }
         }
         Err(e) => Err(format!("{e}")),
-    }
-}
-
-/// The declared type NAME of the binding `expr` denotes, when it names one.
-///
-/// The value in the arena cannot distinguish `Int` from `Integer` (same tag,
-/// same payload), so a test about the type reads the scheme inference recorded.
-fn scheme_of(decls: &str, expr: &str) -> Option<String> {
-    let name = "type_names_probe";
-    let body = expr.trim();
-    let src = format!("module Test where\n{decls}\n{name} = {body};");
-    let toks = rill_lang::lexer::tokenize(&src).ok()?;
-    let prog = rill_lang::parser::parse(&toks, src.as_bytes()).ok()?;
-    let typed = rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Strict).ok()?;
-    let scheme = typed.decl_schemes.get(name)?;
-    match &scheme.ty.vty {
-        rill_lang::types::ty::ValueTy::Con(n, args) if args.is_empty() => {
-            Some(n.as_str(&typed.type_env))
-        }
-        _ => None,
     }
 }
 

@@ -52,8 +52,8 @@ fn buffer_typeclass_registers_from_signal_prelude() {
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
     assert_eq!(
-        prog.arena().get(prog.result().unwrap()).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(1.0)
+        un_double(&prog, prog.arena().get(prog.result().unwrap()).unwrap()),
+        Some(1.0)
     );
 }
 
