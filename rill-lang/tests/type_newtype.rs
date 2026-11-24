@@ -27,8 +27,8 @@ fn newtype_constructor_is_erased() {
     let prog = run("newtype Hz = Hz Double; h = Hz 440.0; main = h");
     let v = prog.result().unwrap();
     assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &rill_lang::arena::Value::DoubleHash(440.0),
+        un_double(&prog, prog.arena().get(v).unwrap()),
+        Some(440.0),
         "a newtype leaves no wrapper: the payload IS the value"
     );
 }
@@ -42,7 +42,7 @@ fn type_synonym_substitutes() {
     );
     let v = prog.result().unwrap();
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::DoubleHash(1.0));
+    assert_eq!(un_double(&prog, &val), Some(1.0));
 }
 
 #[test]
@@ -54,5 +54,5 @@ fn type_declaration_order_does_not_matter() {
     );
     let v = prog.result().unwrap();
     let val = prog.arena().get(v).unwrap();
-    assert_eq!(val, &rill_lang::arena::Value::DoubleHash(12.0));
+    assert_eq!(un_double(&prog, &val), Some(12.0));
 }

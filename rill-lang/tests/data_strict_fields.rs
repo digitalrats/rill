@@ -43,8 +43,7 @@ fn strict_record_field_divergence_is_bottom() {
         }
     }
     match prog.arena().get(fields[1]).unwrap() {
-        Value::DoubleHash(y) => assert_eq!(*y, 1.0),
-        other => panic!("expected y = 1.0, got {other:?}"),
+        v => assert_eq!(un_double(&prog, v), Some(1.0)),
     }
 }
 
@@ -170,10 +169,11 @@ fn strict_fields_are_behavioral_noop_in_strict_mode() {
         "data P = P { x :: !Double, y :: Double }; p = P { x = 1.0, y = 2.0 }; main = p.y",
         Mode::Strict,
     );
-    match prog.arena().get(v).unwrap() {
-        Value::DoubleHash(y) => assert_eq!(*y, 2.0),
-        other => panic!("expected Double(2.0) in strict mode, got {other:?}"),
-    }
+    assert_eq!(
+        un_double(&prog, prog.arena().get(v).unwrap()),
+        Some(2.0),
+        "a strict field is a behavioural no-op in strict mode"
+    );
     let (prog, v) = eval_main(
         "data T = C !Double; main = case C 2.0 of { C x -> x }",
         Mode::Strict,
@@ -193,16 +193,16 @@ fn strict_and_lazy_fields_agree_when_value_terminates() {
         "data P = P { x :: Double, y :: Double }; p = P { x = 2.0, y = 3.0 }; main = p.y",
         Mode::Complete,
     );
-    match prog.arena().get(v).unwrap() {
-        Value::DoubleHash(y) => assert_eq!(*y, 3.0),
-        other => panic!("expected Double(3.0) with lazy x, got {other:?}"),
-    }
+    assert_eq!(
+        un_double(&prog, prog.arena().get(v).unwrap()),
+        Some(3.0),
+        "lazy and strict fields agree when the value terminates"
+    );
     let (prog, v) = eval_main(
         "data P = P { x :: !Double, y :: Double }; p = P { x = 2.0, y = 3.0 }; main = p.y",
         Mode::Complete,
     );
     match prog.arena().get(v).unwrap() {
-        Value::DoubleHash(y) => assert_eq!(*y, 3.0),
-        other => panic!("expected Double(3.0) with strict x, got {other:?}"),
+        v => assert_eq!(un_double(&prog, v), Some(3.0)),
     }
 }

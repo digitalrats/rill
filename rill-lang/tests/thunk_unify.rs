@@ -21,16 +21,30 @@ fn run_complete(src: &str) -> rill_lang::arena::Value32 {
     prog.arena().get(v).unwrap().clone()
 }
 
+/// The same run, read through the constructor projection.
+///
+/// `data Double = D# Double#` makes a typed result `Sum(D#, [Double#])`, so a
+/// test asserting a NUMBER must project — `un_double` needs the arena, hence
+/// the world-returning variant.
+fn complete_double(src: &str) -> f64 {
+    let (decls, expr) = src
+        .rsplit_once("main = ")
+        .expect("the source must bind `main` to the evaluated expression");
+    let expr = expr.trim().trim_end_matches(';');
+    let ffi = rill_lang::ffi::ForeignRegistry::<f32>::new();
+    let prog = eval_mode::<256>(decls, expr, ffi, rill_lang::mode::Mode::Complete).unwrap();
+    let v = prog.result().unwrap();
+    let value = prog.arena().get(v).unwrap();
+    un_double(&prog, value).unwrap_or_else(|| panic!("expected Double, got {value:?}"))
+}
+
 #[test]
 fn eager_and_lazy_calls_still_work() {
     // eager: a named function applied to args; lazy: a thunk over a closure.
     let src = r"{-# MODE complete #-}
 id2 = \x -> x;
 main = case (head (id2 [1.0, 2.0])) of { Nothing -> 0.0; Just x -> x };";
-    match run_complete(src) {
-        rill_lang::arena::Value32::DoubleHash(x) => assert_eq!(x, 1.0),
-        other => panic!("expected Double(1.0), got {other:?}"),
-    }
+    assert_eq!(complete_double(src), 1.0);
 }
 
 #[test]
@@ -41,10 +55,7 @@ fn closure_and_thunk_are_one_variant() {
     let src = r"{-# MODE complete #-}
 id2 = \x -> x;
 main = case (head (let y = id2 [1.0, 2.0] in y)) of { Nothing -> 0.0; Just x -> x };";
-    match run_complete(src) {
-        rill_lang::arena::Value32::DoubleHash(x) => assert_eq!(x, 1.0),
-        other => panic!("expected Double(1.0), got {other:?}"),
-    }
+    assert_eq!(complete_double(src), 1.0);
 }
 
 #[test]
@@ -54,8 +65,5 @@ fn fragment_call_with_record_construction_still_works() {
     let src = r"{-# MODE complete #-}
 mk = \x -> (x, x);
 main = case (head (fst (mk [1.0, 2.0]))) of { Nothing -> 0.0; Just x -> x };";
-    match run_complete(src) {
-        rill_lang::arena::Value32::DoubleHash(x) => assert_eq!(x, 1.0),
-        other => panic!("expected Double(1.0), got {other:?}"),
-    }
+    assert_eq!(complete_double(src), 1.0);
 }
