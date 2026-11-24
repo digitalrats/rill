@@ -42,12 +42,26 @@ fn compile(src: &str) -> Result<String, String> {
             // `Sum`'s tag-0 shape with a scalar payload, so the value is
             // classified by the DECLARED type the test asked about, not by shape
             // alone.
+            // `Int` and `Integer` share BOTH tag 0 and an `Int#` payload
+            // (measured on GHC 9.10.3: `I# :: Int# -> Int` and
+            // `IS :: Int# -> Integer`), so the VALUE cannot tell them apart —
+            // only the DECLARED type can. These tests ask about the type, so it
+            // is read from the entry's scheme rather than guessed from shape.
+            let entry_ty = scheme_of(decls, expr);
             match (
-                common::un_int(&world, value),
                 common::un_double(&world, value),
+                common::un_int(&world, value),
             ) {
-                (Some(i), _) => Ok(format!("Int({i})")),
-                (None, Some(d)) => Ok(format!("Double({d})")),
+                // `{d:?}` keeps the trailing `.0`, which is how a `Double` renders:
+                // `format!("{d}")` printed `Double(1)` for `1.0`.
+                (Some(d), _) => Ok(format!("Double({d:?})")),
+                (None, Some(i)) => {
+                    if entry_ty.as_deref() == Some("Integer") {
+                        Ok(format!("Integer({i})"))
+                    } else {
+                        Ok(format!("Int({i})"))
+                    }
+                }
                 _ => match value {
                     // An `Integer` sum is rendered as its VALUE (`IS`/`IP`/`IN`),
                     // which is what these assertions are about. A byte payload is
@@ -65,6 +79,26 @@ fn compile(src: &str) -> Result<String, String> {
             }
         }
         Err(e) => Err(format!("{e}")),
+    }
+}
+
+/// The declared type NAME of the binding `expr` denotes, when it names one.
+///
+/// The value in the arena cannot distinguish `Int` from `Integer` (same tag,
+/// same payload), so a test about the type reads the scheme inference recorded.
+fn scheme_of(decls: &str, expr: &str) -> Option<String> {
+    let name = "type_names_probe";
+    let body = expr.trim();
+    let src = format!("module Test where\n{decls}\n{name} = {body};");
+    let toks = rill_lang::lexer::tokenize(&src).ok()?;
+    let prog = rill_lang::parser::parse(&toks, src.as_bytes()).ok()?;
+    let typed = rill_lang::types::infer::infer_module(&prog, rill_lang::mode::Mode::Strict).ok()?;
+    let scheme = typed.decl_schemes.get(name)?;
+    match &scheme.ty.vty {
+        rill_lang::types::ty::ValueTy::Con(n, args) if args.is_empty() => {
+            Some(n.as_str(&typed.type_env))
+        }
+        _ => None,
     }
 }
 
