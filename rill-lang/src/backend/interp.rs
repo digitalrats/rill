@@ -3139,12 +3139,17 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            let cell = match world.arena.alloc(Value::ThunkCell(ThunkState::Unforced)) {
-                Ok(c) => c,
-                Err(_) => {
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
+            // The cell is allocated through `alloc_owned` so a REFUSED cell
+            // latches the arena exhaustion. Calling `world.arena.alloc` directly
+            // wrote `None` to `dst` with NO latch, and the walk then kept the
+            // PREVIOUS instruction's value — in `loop x = loop x`'s body that is
+            // the anchor closure, so a divergent program answered
+            // `Callable{cell:None}` instead of reporting exhaustion. Measured:
+            // `True && loop 1.0` returned a Callable while bare `loop 1.0`
+            // latched (its refusal took a different path).
+            let Some(cell) = alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced)) else {
+                world.value_regs[*dst + base] = None;
+                return;
             };
             // The thunk's env is the callee's CAPTURE RECORD, recounted so both
             // the callee and this thunk own it. The ARGUMENT is NOT a field of
@@ -3214,10 +3219,14 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             // it starts at rc 1 and is referenced only by this callable, so
             // copies SHARE the slot (`copy_owned`) and forcing mutates it in
             // place.
+            // Same reason as the suspend path above: `alloc_owned` latches a
+            // refused cell, so a lazy closure that cannot be built reports
+            // exhaustion instead of leaving `dst` empty and letting the walk
+            // keep a stale value.
             let memo = if *lazy {
-                match world.arena.alloc(Value::ThunkCell(ThunkState::Unforced)) {
-                    Ok(c) => Some(c),
-                    Err(_) => {
+                match alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced)) {
+                    Some(c) => Some(c),
+                    None => {
                         world.value_regs[*dst + base] = None;
                         return;
                     }
