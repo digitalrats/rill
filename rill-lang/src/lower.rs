@@ -7497,10 +7497,42 @@ impl<'a> Lowerer<'a> {
                 .collect()
         };
         let saved_inlining = self.inlining_def.replace(inlined_constraints);
+        let mut sig_vars: HashMap<String, ValueTy> = HashMap::new();
         let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
         let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
         for (i, (r, t)) in lowered.iter().enumerate() {
-            scope.insert(decl_params[i].name.clone(), (Local::Reg(*r), t.clone()));
+            // THE PARAMETER'S TYPE, not the argument's.
+            //
+            // The signature's variables are already solved in `bindings` — the
+            // instance key and the position did that — so the parameter type is
+            // the AUTHORITY for what the name denotes inside the body. Reading
+            // the ARGUMENT's own lowered type instead loses that: `array`'s
+            // second argument is built from a λ whose parameter carries no
+            // receiver type, so it lowers as a bare variable, and the same
+            // variable then defaulted to `Double` several frames down.
+            //
+            // Measured on `Array Integer Integer`: `checkedOffset`'s `ix`
+            // parameter has the solved type `Integer` in `bindings`, but was
+            // bound as `a`; the body's `fromInteger (hi - lo + 1)` then reported
+            // "expects an `Integer` argument, got Double" — on a span that
+            // lowers as `Integer` when the same method is called directly.
+            //
+            // A parameter whose signature type is still open (a genuinely
+            // polymorphic parameter) keeps the argument's type, which is the
+            // only concrete thing there is.
+            let sig_ty = arg_tes.get(i).and_then(|te| {
+                crate::types::infer::sig_ty_to_vty(env, te, &bindings, &mut sig_vars, &mut || {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                })
+                .ok()
+            });
+            let bound_ty = match &sig_ty {
+                Some(st) if is_concrete_ty(st) => st.clone(),
+                _ => t.clone(),
+            };
+            scope.insert(decl_params[i].name.clone(), (Local::Reg(*r), bound_ty));
             ctor_scope.insert(
                 decl_params[i].name.clone(),
                 self.static_scrutinee_ctor(&call_args[i]),
