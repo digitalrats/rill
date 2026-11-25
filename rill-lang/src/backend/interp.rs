@@ -728,6 +728,23 @@ const DOUBLE_D_HASH: u32 = 0;
 /// The `Char` sum's constructor tag: `data Char = C# Char#`.
 const CHAR_C_HASH: u32 = 0;
 
+/// The UNIT value `()` — the declared nullary constructor `Sum(0, [])`.
+///
+/// `Compiler::shapes` declares `data () = ()`, one constructor with no fields,
+/// so a unit VALUE is that constructor application and nothing else. It is NOT
+/// [`Value::Void`]: that variant is the CELL sentinel (an unwritten cell), and
+/// conflating the two made `value_reg_ctor` answer `None` for `()`, so
+/// `case () of { () -> … }` fell through to the nonexhaustive fault.
+///
+/// Zero children, so there is no payload to free if the allocation fails —
+/// unlike [`alloc_int`], whose payload outlives its own `Sum` only on success.
+fn alloc_unit<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+) -> Option<ArenaRef> {
+    alloc_owned(ir, world, Value::Sum(0, Vec::new()))
+}
+
 /// Lift an `Int#` payload into the `Int` CONSTRUCTOR — `I# x`.
 ///
 /// GHC's `Int` is `data Int = I# Int#`, so a lifted `Int` is a constructor
@@ -2555,7 +2572,9 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
     match instr {
         ValueInstr::ValueBindCell { dst } => {
             // A cell is a fresh slot holding the cell's value directly; the
-            // register owns the cell ref.
+            // register owns the cell ref. The CELL sentinel: an unwritten cell,
+            // NOT the unit value — `ValueReadCell` maps it to `0.0`, and `()`
+            // is the declared constructor `Sum(0, [])` built by `alloc_unit`.
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Void);
         }
         ValueInstr::ValueReadCell { dst, cell } => {
@@ -3331,7 +3350,11 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             }
         }
         ValueInstr::ValueConstVoid { dst } => {
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Void);
+            // The unit VALUE is the declared constructor `()`, i.e. `Sum(0, [])`.
+            // `Value::Void` is the CELL sentinel and must not stand for `()`:
+            // `value_reg_ctor` answers `None` for it, so a `case () of { () -> … }`
+            // fell through to the nonexhaustive fault.
+            world.value_regs[*dst + base] = alloc_unit(ir, world);
         }
         ValueInstr::ValueConstOpaque { dst, handle } => {
             world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Opaque(*handle));
@@ -6519,7 +6542,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             // `writeTVar t 42 >> readTVar t` is 42, not the pre-write value.
             let shared = pending.or_else(|| val.map(|a| (*a).clone()));
             let Some(shared) = shared else {
-                return alloc_owned(ir, world, Value::Void);
+                return alloc_unit(ir, world);
             };
             rebuild_shared(ir, world, &shared)
         }
@@ -6535,7 +6558,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 // is `STM`-only); fail loudly rather than silently dropping it.
                 None => latch_fault(ir, world, "`writeTVar` outside a transaction"),
             }
-            alloc_owned(ir, world, Value::Void)
+            alloc_unit(ir, world)
         }
         // `orElse a b`: run `a`; if it raised `retry`, run `b` instead.
         // `forkIO action`: take our OWN claim on the action and queue it. The
@@ -6546,7 +6569,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let action = force(ir, world, action, drops);
             let owned = copy_owned(ir, world, action)?;
             world.forked.push(owned);
-            alloc_owned(ir, world, Value::Void)
+            alloc_unit(ir, world)
         }
         // `orElse a b`: an STM-level choice. Run `a`'s transaction body; if it
         // reached `retry`, run `b`'s instead — in the SAME attempt, keeping the
@@ -6591,8 +6614,10 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let h = handle(ir, world, drops)?;
             match st_ref_cell_value(ir, world, h)? {
                 Some(v) => copy_owned(ir, world, v),
-                // An uninitialized cell reads as unit (defensive; typing makes
-                // it unreachable).
+                // The CELL sentinel: a cell that holds no value, which typing
+                // makes unreachable. It is NOT the unit value — `()` is the
+                // declared constructor `Sum(0, [])`, and a cell holding nothing
+                // is a different fact from a cell holding `()`.
                 None => alloc_owned(ir, world, Value::Void),
             }
         }
@@ -6601,7 +6626,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let src = *args.get(1)?;
             let stored = copy_owned(ir, world, src)?;
             st_ref_cell_store(ir, world, h, stored);
-            alloc_owned(ir, world, Value::Void)
+            alloc_unit(ir, world)
         }
         crate::ir::ValueEffectOp::ModifyStRef => {
             let h = handle(ir, world, drops)?;
@@ -6620,7 +6645,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             world.arena.drop_ref(new_value);
             let stored = stored?;
             st_ref_cell_store(ir, world, h, stored);
-            alloc_owned(ir, world, Value::Void)
+            alloc_unit(ir, world)
         }
         // ---- mutable-array (STArray) effects ----
         //
@@ -6857,7 +6882,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             // The cell owns its own ref; the operand's owner keeps its.
             let stored = copy_owned(ir, world, src)?;
             st_array_elem_store(ir, world, h, pos, stored);
-            alloc_owned(ir, world, Value::Void)
+            alloc_unit(ir, world)
         }
         crate::ir::ValueEffectOp::ModifyArrayFlat => {
             let h = handle(ir, world, drops)?;
@@ -6892,7 +6917,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             world.arena.drop_ref(new_value);
             let stored = stored?;
             st_array_elem_store(ir, world, h, pos, stored);
-            alloc_owned(ir, world, Value::Void)
+            alloc_unit(ir, world)
         }
         crate::ir::ValueEffectOp::GetArrayBounds => {
             let h = handle(ir, world, drops)?;
@@ -7166,7 +7191,7 @@ fn exec_stream_write<T: Transcendental, const BUF: usize>(
     if !stream_write(ir, world, h, item, token, drops) {
         return None;
     }
-    alloc_owned(ir, world, Value::Void)
+    alloc_unit(ir, world)
 }
 
 /// Perform `read s`: pull the next element (`Just`) or report EOF (`Nothing`).
@@ -7267,7 +7292,7 @@ fn exec_stream_unread<T: Transcendental, const BUF: usize>(
     if !push_back(ir, world, h, owned) {
         return None;
     }
-    alloc_owned(ir, world, Value::Void)
+    alloc_unit(ir, world)
 }
 
 /// Perform `connect input output`: pull from the input into the output until the
@@ -7299,7 +7324,7 @@ fn exec_stream_connect<T: Transcendental, const BUF: usize>(
     if !stream_write(ir, world, output, None, token, drops) {
         return None;
     }
-    alloc_owned(ir, world, Value::Void)
+    alloc_unit(ir, world)
 }
 
 /// Perform `makeInputStream act`: wrap the program's `IO (Maybe a)` action as a

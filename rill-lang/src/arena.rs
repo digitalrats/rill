@@ -370,15 +370,16 @@ pub enum Value<T: rill_core::math::Transcendental> {
     /// Boxed: a `Vec<u8>` is 24 bytes and would push the
     /// enum past its 48-byte ceiling.
     Bytes(Box<Vec<u8>>),
-    /// The unit value.
+    /// The CELL sentinel: an unwritten or absent cell's placeholder.
+    ///
+    /// This is NOT the unit value `()`. `()` is an ordinary declared nullary
+    /// constructor — `data () = ()`, so its value is `Sum(0, [])`, built by
+    /// the interpreter's `alloc_unit`. This variant exists for the do-block
+    /// machinery, which starts a cell empty and has `ValueReadCell` map the
+    /// empty state to `0.0`; treating it as `()` made `value_reg_ctor` answer
+    /// `None`, so `case () of { () -> … }` fell through to the nonexhaustive
+    /// fault.
     Void,
-    /// A first-class signal buffer: an index into the program-level buffer
-    /// table (a `Vec<RegionHandle<T>>` carved from the program's
-    /// [`BufferAllocator`](rill_core::memory::BufferAllocator) at build). The
-    /// `Value` enum is not `T`-generic, so the handle is represented as an
-    /// opaque region id resolved against the program's allocator (SP-4 §7).
-    /// Leaf value: owns no arena children; the `RegionHandle`'s RC is the
-    /// buffer lifetime.
     /// A first-class signal buffer: the PAGE itself, as a region handle.
     ///
     /// The handle IS the page (backing slab + offset + length) behind an `Rc`,

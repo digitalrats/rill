@@ -74,6 +74,10 @@ fn compile(src: &str) -> Result<String, String> {
                     {
                         Ok(format!("Integer({})", common::integer_value(&world, value)))
                     }
+                    // `()` is the declared nullary constructor `Sum(0, [])`
+                    // (`data () = ()`), so its readable form is the source
+                    // spelling GHC prints — `()` — not the arena shape.
+                    Value::Sum(0, payload) if payload.is_empty() => Ok("()".to_string()),
                     other => Ok(format!("{other:?}")),
                 },
             }
@@ -312,7 +316,10 @@ fn a_declared_data_type_is_accepted() {
 fn the_unit_type_is_the_parentheses() {
     // `()` is the unit type (Haskell 2010 spells it as the empty tuple).
     let out = compile("f :: () -> (); f x = x; main = f ();").expect("`()` must be the unit type");
-    assert!(out.contains("Void"), "got {out}");
+    // The unit VALUE is the declared nullary constructor `Sum(0, [])`, so its
+    // readable form is the source spelling — `()`. It used to render `Void`,
+    // which was the CELL sentinel standing in for a value it does not denote.
+    assert_eq!(out, "()");
 
     let env = TypeEnv::with_builtins();
     // `()` IS the type's name (Haskell 2010 §4.1.2 `gtycon → ()`), so the
