@@ -1177,6 +1177,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
+        let mut head_was_parenthesized_op = false;
         let name = match &self.peek().tok {
             Tok::Ident(n) => {
                 let n = n.clone();
@@ -1202,6 +1203,7 @@ impl<'a> Parser<'a> {
                 };
                 self.bump();
                 self.eat(&Tok::RParen)?;
+                head_was_parenthesized_op = true;
                 op
             }
             other => {
@@ -1218,13 +1220,65 @@ impl<'a> Parser<'a> {
         // ThinArrow`. Haskell 2010 §4.4.1 makes `f :: T` and `f pat = e`
         // distinct productions, so the check belongs before the pattern loop.
         let starts_with_sig = self.peek().tok == Tok::DoubleColon;
-        // Argument patterns of the equation (Haskell 2010 §4.4.3): any pattern,
-        // not only a bare name — `f 0.0 = …`, `f (Just x) = …`, `f _ = …`.
-        let (patterns, pattern_spans) = if starts_with_sig {
-            (Vec::new(), Vec::new())
+        // An INFIX equation head: `a <+> b = e` (Haskell 2010 §4.4.3.1 gives
+        // `funlhs → pat varop pat`). The rule is total for exactly TWO atom
+        // operands — `(qop) a b = e` is what it means — so it needs NO fixity
+        // table: there is nothing to group.
+        //
+        // Only a BARE name head can start this form. A parenthesized head
+        // (`(++) a b = …`) has already named the operator, and an operator
+        // arriving after argument patterns has no `apat` to its right that the
+        // grammar could accept (GHC 9.10.3: `Parse error in pattern: f`).
+        let (name, patterns, pattern_spans) = if !head_was_parenthesized_op
+            && !starts_with_sig
+            && self.peek().tok != Tok::Eq
+            && self.peek().tok != Tok::Pipe
+        {
+            if let Some(op) = self.infix_equation_operator()? {
+                // Right operand: exactly ONE `apat`, so a chain such as
+                // `x + y * z = e` stops at the second operator and is rejected
+                // below (GHC rejects the same program as a pattern error).
+                let span = self.peek().span;
+                let right = self.parse_apat()?;
+                if self.peek().tok != Tok::Eq && self.peek().tok != Tok::Pipe {
+                    return Err(self.error(&format!(
+                        "`{}` here is not a pattern: an infix equation takes exactly \
+                         two argument patterns (`pat op pat = …`)",
+                        op
+                    )));
+                }
+                (
+                    op,
+                    vec![Pattern::Var(name), right],
+                    vec![Span::new(start, start), span],
+                )
+            } else {
+                let (patterns, pattern_spans) = self.parse_equation_arg_patterns()?;
+                (name, patterns, pattern_spans)
+            }
         } else {
-            self.parse_equation_arg_patterns()?
+            // Argument patterns of the equation (Haskell 2010 §4.4.3): any pattern,
+            // not only a bare name — `f 0.0 = …`, `f (Just x) = …`, `f _ = …`.
+            let (patterns, pattern_spans) = if starts_with_sig {
+                (Vec::new(), Vec::new())
+            } else {
+                self.parse_equation_arg_patterns()?
+            };
+            (name, patterns, pattern_spans)
         };
+        // An operator arriving AFTER argument patterns cannot form an infix head:
+        // `funlhs → pat varop pat` wants a pattern on the left, and `f x` is a
+        // function head. GHC 9.10.3 reports `Parse error in pattern: f`.
+        let bang_marker = self.peek().tok == Tok::Bang && is_attached_bang(self.toks, self.cur());
+        if !bang_marker
+            && !patterns.is_empty()
+            && (bare_operator_name(&self.peek().tok).is_some() || self.peek().tok == Tok::Backtick)
+        {
+            return Err(self.error(
+                "an operator here is not a pattern: a definition head is either \
+                 `name pats = …` or the infix form `pat op pat = …`, not both",
+            ));
+        }
         // A separated `!` cannot appear in a definition head (the head is a
         // name plus patterns, never an operator expression), so it is always a
         // mistyped bang parameter.
@@ -1295,6 +1349,33 @@ impl<'a> Parser<'a> {
             spans.push(span);
         }
         Ok((patterns, spans))
+    }
+
+    /// The operator token that makes this head an INFIX equation (Haskell 2010
+    /// §4.4.3.1: `funlhs → pat varop pat`), consumed, or `None` when the head is
+    /// an ordinary function definition.
+    ///
+    /// Backticks name the operator themselves (`` a `plus` b = … ``), so they
+    /// consume three tokens and answer the name between them.
+    fn infix_equation_operator(&mut self) -> Result<Option<String>, CompileError> {
+        if self.peek().tok == Tok::Backtick {
+            self.bump();
+            let (name, _) = self.expect_ident()?;
+            self.eat(&Tok::Backtick)?;
+            return Ok(Some(name));
+        }
+        // `!` is BOTH the infix index operator and the strictness marker, and the
+        // ATTACHMENT decides which: `f !x = …` has a bang PARAMETER (one space
+        // before `!`, none after), while `a ! i = …` has the operator. Reading
+        // the attached form as an operator made every bang parameter unbound.
+        if self.peek().tok == Tok::Bang && is_attached_bang(self.toks, self.cur()) {
+            return Ok(None);
+        }
+        Ok(bare_operator_name(&self.peek().tok).map(|op| {
+            let op = op.to_string();
+            self.bump();
+            op
+        }))
     }
 
     /// One equation LHS argument: an **atomic** pattern (Haskell 2010 §4.4.3.1
@@ -2484,21 +2565,7 @@ impl<'a> Parser<'a> {
         self.eat(&Tok::LBrace)?;
         let mut method_bodies = Vec::new();
         while self.peek().tok != Tok::RBrace {
-            let (mname, _) = self.expect_method_name()?;
-            // Zero or more VARIABLE parameter bindings before `=`: `show f = f`,
-            // `fmap g xs = map g xs`. A constructor-pattern parameter
-            // (`(<*>) (Box g) (Box x) = …`) is legal in GHC but needs
-            // `Decl::Instance` to carry PATTERNS rather than names — recorded as
-            // a gap instead of half-supporting it here.
-            let mut params = Vec::new();
-            while matches!(self.peek().tok, Tok::Ident(_)) {
-                let (pname, pspan) = self.expect_ident()?;
-                params.push(Param {
-                    name: pname,
-                    span: pspan,
-                    bang: false,
-                });
-            }
+            let (mname, params) = self.parse_method_head()?;
             self.eat(&Tok::Eq)?;
             let body = self.parse_expr(0, true)?;
             // Same currying as a top-level definition: the parameters ARE the
@@ -2522,6 +2589,77 @@ impl<'a> Parser<'a> {
             method_bodies,
             span: self.span_from(start),
         })
+    }
+
+    /// One instance/class method head: its name and its PARAMETERS in source
+    /// order.
+    ///
+    /// Haskell 2010 §4.4.3.1's `funlhs` applies inside an instance too, so both
+    /// spellings are accepted:
+    ///
+    /// - `fmap g xs = …`      — a bare name then variable parameters;
+    /// - `a + b = …`           — the INFIX form, `pat varop pat`.
+    ///
+    /// The infix form needs no fixity: exactly two atom operands are in scope,
+    /// so the rewrite to `(+) a b = …` is total.
+    ///
+    /// A constructor-pattern parameter (`(<*>) (Box g) (Box x) = …`) is legal in
+    /// GHC but needs `Decl::Instance` to carry PATTERNS rather than names —
+    /// recorded as a gap instead of half-supporting it here.
+    fn parse_method_head(&mut self) -> Result<(String, Vec<Param>), CompileError> {
+        // The infix spelling starts with a BARE VARIABLE followed by an operator,
+        // which is distinguishable from `fmap g xs` only after looking one token
+        // past the first name. A parenthesized head `(<+>) a b` names the
+        // operator directly and is not the infix form.
+        if let Tok::Ident(first) = &self.peek().tok {
+            let first = first.clone();
+            let after = self.cur() + 1;
+            let op_tok = self.toks.get(after).map(|t| t.tok.clone());
+            let backtick = op_tok.as_ref() == Some(&Tok::Backtick);
+            let operator = op_tok.as_ref().and_then(bare_operator_name);
+            if backtick || operator.is_some() {
+                self.bump();
+                let op = if backtick {
+                    self.bump();
+                    let (name, _) = self.expect_ident()?;
+                    self.eat(&Tok::Backtick)?;
+                    name
+                } else {
+                    let op = operator.expect("checked above").to_string();
+                    self.bump();
+                    op
+                };
+                let (right, rspan) = self.expect_ident()?;
+                return Ok((
+                    op,
+                    vec![
+                        Param {
+                            name: first,
+                            span: self.span_from(after - 2),
+                            bang: false,
+                        },
+                        Param {
+                            name: right,
+                            span: rspan,
+                            bang: false,
+                        },
+                    ],
+                ));
+            }
+        }
+        let (mname, _) = self.expect_method_name()?;
+        // Zero or more VARIABLE parameter bindings before `=`: `show f = f`,
+        // `fmap g xs = map g xs`.
+        let mut params = Vec::new();
+        while matches!(self.peek().tok, Tok::Ident(_)) {
+            let (pname, pspan) = self.expect_ident()?;
+            params.push(Param {
+                name: pname,
+                span: pspan,
+                bang: false,
+            });
+        }
+        Ok((mname, params))
     }
 
     /// `foreign name : TypeExpr;` — a foreign builtin signature declared in the
