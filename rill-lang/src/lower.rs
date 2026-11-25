@@ -7209,6 +7209,18 @@ impl<'a> Lowerer<'a> {
         let saved_pending = self.pending_param_tys.clone();
         let saved_bindings = self.head_arg_bindings.clone();
         let saved_anchor_cells = self.anchor_cells.clone();
+        // The CACHES must roll back with the cells. `anchor_cells` names a
+        // register in the CURRENT list, so the probe restores it; but
+        // `anchor_closures`/`anchor_types` remember what the closure compile
+        // ANSWERED (`compile_anchor_closure` returns its `dst` register), and a
+        // register allocated inside the probe belongs to the probe's discarded
+        // block list. Leaving the cache in place made a later reference reuse
+        // that number: MEASURED on `(\ !x -> 1.0) (spin 1.0)`, `spin`'s cached
+        // `reg=1` was reused by the literal `1.0`, and the call applied the
+        // literal as if it were the function.
+        let saved_anchor_closures = self.anchor_closures.clone();
+        let saved_anchor_types = self.anchor_types.clone();
+        let saved_anchor_compiling = self.anchor_compiling.clone();
         let r = self.lower_value(e).ok();
         self.value_blocks = saved_blocks;
         self.cur_value_block = saved_cur;
@@ -7218,6 +7230,9 @@ impl<'a> Lowerer<'a> {
         self.pending_param_tys = saved_pending;
         self.head_arg_bindings = saved_bindings;
         self.anchor_cells = saved_anchor_cells;
+        self.anchor_closures = saved_anchor_closures;
+        self.anchor_types = saved_anchor_types;
+        self.anchor_compiling = saved_anchor_compiling;
         r.map(|(_, ty)| ty)
     }
 
