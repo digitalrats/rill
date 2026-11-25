@@ -1840,13 +1840,6 @@ pub struct DictDesc {
     /// instantiations of one derived instance are two dictionaries under one
     /// `ty_key`, and only this tells them apart in a report.
     pub id: String,
-    /// Whether `ty_key` names a buffer type.
-    ///
-    /// A kernel's availability can depend on the operand kind
-    /// ([`has_instruction`](crate::kernels::has_instruction): `abs` is
-    /// implemented for buffers, not scalar values), so the kind travels with
-    /// the descriptor instead of being re-derived from the key's spelling.
-    pub is_buffer: bool,
     /// Indices into [`Ir::dicts`] of this class's DIRECT superclass
     /// dictionaries, in the order the class declares them. A superclass's
     /// descriptor always precedes this one, so seat can build in a single

@@ -75,10 +75,6 @@ pub(crate) struct DictPlan {
     pub(crate) ty_key: String,
     /// The FULL spelling of `ty` (see [`type_id`]): this plan entry's identity.
     pub(crate) id: String,
-    /// Whether `ty_key` names a buffer type. A kernel's availability can depend
-    /// on the operand kind (see [`kernels::has_instruction`]), so the kind
-    /// travels with the plan instead of being re-derived from a spelling.
-    pub(crate) is_buffer: bool,
     /// The class's DIRECT superclasses as `(class, id)` pairs, in the order
     /// the class declares them. Each is planned earlier than this pair, so its
     /// descriptor index is already known when this one is materialised.
@@ -234,7 +230,6 @@ pub(crate) fn plan(
         plan.dicts.push(DictPlan {
             class: class.clone(),
             ty: ty.clone(),
-            is_buffer: env.instance_key_is_buffer(&ty_key),
             ty_key,
             id,
             supers,

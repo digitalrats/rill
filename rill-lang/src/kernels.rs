@@ -76,15 +76,16 @@ pub fn kernel_for_method(class: &str, method: &str) -> Option<KernelId> {
     })
 }
 
-/// Whether `kernel` can be executed for an instance of a scalar or a buffer
-/// type.
+/// Whether `kernel` has an IR instruction — the question is about the KERNEL,
+/// not about an instance's operand kind.
 ///
 /// Every kernel is implemented for both operand kinds, and every one of them
-/// has an IR instruction — design §3.9's gap list is **empty**. The `is_buffer`
-/// parameter is kept because the report's shape still passes the instance kind
-/// through ([`MissingKernel`]), and because a future kernel may again be
-/// partial; today no argument changes the answer.
-pub fn has_instruction(kernel: KernelId, _is_buffer: bool) -> bool {
+/// has an IR instruction — design §3.9's gap list is **empty**. The old
+/// `is_buffer` parameter was never read (its name carried the underscore that
+/// says so), and this function's own test proved it: the set of unimplemented
+/// kernels was computed by asking BOTH `false` and `true`, which only makes
+/// sense if the answer cannot depend on the argument.
+pub fn has_instruction(kernel: KernelId) -> bool {
     // Exhaustive so a new `KernelId` cannot be added without deciding whether
     // it is executable: adding a variant here fails to compile until it is
     // classified.
@@ -159,7 +160,7 @@ pub fn missing_kernels_in(descs: &[crate::ir::DictDesc]) -> Vec<MissingKernel> {
             let crate::arena::DictSlot::Kernel(kernel) = slot else {
                 continue;
             };
-            if has_instruction(*kernel, desc.is_buffer) {
+            if has_instruction(*kernel) {
                 continue;
             }
             out.push(MissingKernel {
@@ -257,20 +258,17 @@ mod tests {
             KernelId::Recip,
         ]
         .into_iter()
-        .filter(|k| !has_instruction(*k, false) || !has_instruction(*k, true))
+        .filter(|k| !has_instruction(*k))
         .collect();
         assert_eq!(
             gaps,
             Vec::<KernelId>::new(),
             "design §3.9's list is empty: every kernel has an IR instruction"
         );
-        // `abs` is no longer PARTIAL: the same instruction serves a scalar and a
-        // buffer because it dispatches on the OPERAND, not on the name.
-        assert!(has_instruction(KernelId::Abs, false));
-        assert!(has_instruction(KernelId::Abs, true));
-        // `negate` now exists for buffers too (`UnOp::Neg` through the same
-        // operand dispatch).
-        assert!(has_instruction(KernelId::Negate, true));
-        assert!(has_instruction(KernelId::Negate, false));
+        // `abs` and `negate` are no longer PARTIAL: the instruction dispatches on
+        // the OPERAND, so the answer is the same for a scalar and a buffer — which
+        // is exactly why the operand kind is not a parameter any more.
+        assert!(has_instruction(KernelId::Abs));
+        assert!(has_instruction(KernelId::Negate));
     }
 }

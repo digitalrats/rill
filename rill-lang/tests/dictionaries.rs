@@ -1295,7 +1295,10 @@ fn a_constructor_class_tower_over_a_data_type_is_built() {
             desc.ty_key, "IO",
             "a constructor class keys by the head constructor; desc = {desc:?}"
         );
-        assert!(!desc.is_buffer, "`IO` is not a buffer type");
+        // The operand KIND is derived from `ty_key` on demand
+        // (`TypeEnv::instance_key_is_buffer`), never stored: a stored copy could
+        // disagree with the key that produced it.
+        assert_ne!(desc.ty_key, "FixedBuffer Double");
     }
 
     // `ST s` is the same tower under a different head. The head name is `ST`
@@ -1619,4 +1622,18 @@ fn the_table_does_not_change_what_a_program_computes() {
             "`{what}` must compute the pre-dictionary result"
         );
     }
+}
+
+/// `has_instruction` answers for the KERNEL, not for an instance's operand kind.
+///
+/// The old signature took an `is_buffer` argument its body never read — and the
+/// gap set was computed by asking BOTH `false` and `true`, which only makes
+/// sense when the answer cannot depend on the argument. This is a ONE-argument
+/// call, so it fails to build if the parameter comes back.
+#[test]
+fn has_instruction_takes_only_a_kernel() {
+    use rill_lang::arena::KernelId;
+    assert!(rill_lang::kernels::has_instruction(KernelId::Add));
+    assert!(rill_lang::kernels::has_instruction(KernelId::Compare));
+    assert!(rill_lang::kernels::has_instruction(KernelId::Abs));
 }
