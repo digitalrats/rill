@@ -613,7 +613,13 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                         // freelist without clearing it.
                         let res = force(ir, world, payload, &mut drops);
                         if let Ok(owned) = world.arena.copy(res) {
-                            world.io_result = Some(owned);
+                            // THE RESULT MUST LEAVE THE REGION, exactly as a
+                            // `runST` result does (`exec_runst` calls
+                            // `escape_region` before `finish_region`). `copy`
+                            // only adds a claim; the slot still carries the
+                            // run's REGION TAG, so `finish_region` below would
+                            // collect the retained result.
+                            world.io_result = escape_region(world, Some(owned));
                         }
                     }
                     world.arena.drop_ref(pair);
@@ -1065,8 +1071,20 @@ fn recount_children<T: Transcendental, const BUF: usize>(
                 _ = world.arena.copy(*f);
             }
         }
-        Value::Callable { env, cell, .. } => {
+        Value::Callable { env, arg, cell, .. } => {
             _ = world.arena.copy(*env);
+            // `arg` MUST be recounted, because `visit_refs` RELEASES it. The two
+            // places describe one ownership edge, and only counting it on the
+            // release side made it a weak reference: every clone of a suspended
+            // callable dropped one RC it had never raised.
+            //
+            // MEASURED on `do { w stdout; return () }`: `ref 2` was the `arg` of
+            // six `Callable { fragment: 24 }` clones, its RC walked 2 → 1 → 0
+            // through ordinary `run_call` unwinds, and the next `copy_owned`
+            // reported "copy of a DANGLING arena ref 2".
+            if let Some(a) = arg {
+                _ = world.arena.copy(*a);
+            }
             if let Some(c) = cell {
                 _ = world.arena.copy(*c);
             }
