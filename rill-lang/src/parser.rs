@@ -1319,6 +1319,14 @@ impl<'a> Parser<'a> {
             }
             Tok::LParen => {
                 self.bump();
+                // `()` — the unit constructor as ONE `apat` (Haskell 2010 §4.4.3.1:
+                // `apat → ( )`). `parse_pattern` already has this arm; `parse_apat`
+                // is the equation/lambda argument path and lacked it, so `f () = e`
+                // and `\(), y) -> …` were rejected with "expected a pattern".
+                if self.peek().tok == Tok::RParen {
+                    self.bump();
+                    return Ok(Pattern::Ctor("()".to_string(), Vec::new()));
+                }
                 let p = self.parse_pattern()?;
                 // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3), the
                 // constructor pattern on the pair type. `f (x, y) = x` and

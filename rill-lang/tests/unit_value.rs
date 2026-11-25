@@ -40,9 +40,27 @@ fn unit_in_a_list_shows_as_unit() {
     assert_eq!(out_text(&w), "[(),()]");
 }
 
-/// A unit value produced by an ST EFFECT is the same constructor, not the cell
-/// sentinel. `writeSTRef`/`return` inside `runST` is the measurable form: the
-/// region's result IS the unit value the effect produced.
+/// Haskell 2010 §4.4.3.1: an equation argument is an `apat`, and `()` is a
+/// legal `apat`. GHC 9.10.3 accepts `f () = 1` (measured).
+#[test]
+fn unit_is_a_valid_equation_pattern() {
+    let w = eval("f () = 1.0;", "f ()").unwrap();
+    assert_double(&w, &out_value(&w), 1.0);
+}
+
+/// The same constructor as a FIELD of a declared type: GHC accepts both.
+#[test]
+fn unit_field_pattern_matches() {
+    let w = eval("data P = P ();", "case P () of { P () -> 1.0 }").unwrap();
+    assert_double(&w, &out_value(&w), 1.0);
+}
+
+/// A lambda argument is the same `apat` rule (§3.3). GHC: `(\() -> 1.0) ()` is `1.0`.
+#[test]
+fn unit_is_a_valid_lambda_pattern() {
+    let w = eval("", "(\\() -> 1.0) ()").unwrap();
+    assert_double(&w, &out_value(&w), 1.0);
+}
 #[test]
 fn unit_from_an_effect_is_the_constructor() {
     let w = eval(
