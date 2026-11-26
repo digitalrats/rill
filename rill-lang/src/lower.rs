@@ -552,6 +552,13 @@ fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
             Expr::Ref(name, _) => Some((name.clone(), vec![arg.as_ref().clone()])),
             _ => {
                 let (name, mut acc) = uncurry_apply_chain(callee)?;
+                // MEASUREMENT TOGGLE: with `RILL_UNARY` set, a chain is read ONE
+                // argument deep — the unary model AGENTS.md prescribes ("every
+                // call in the IR applies exactly ONE argument"). Used to measure
+                // how much of lowering depends on the n-ary flattening.
+                if std::env::var("RILL_UNARY").is_ok() {
+                    return None;
+                }
                 acc.push(arg.as_ref().clone());
                 Some((name, acc))
             }
@@ -10493,6 +10500,27 @@ impl<'a> Lowerer<'a> {
                 span,
             })?;
         match decl {
+            // A CLASS-CONSTRAINED nullary definition is NOT inlined here. Its
+            // body mentions methods whose class variable only a CALL SITE can
+            // solve, so inlining it against an unsolved variable produces a
+            // misleading "no instance of … for Double" instead of the real
+            // report. `lower_value_ref_expected` owns that decision — including
+            // the case where the position DOES solve the variable — and this
+            // path used to bypass it for every arity-0 body.
+            //
+            // Measured: `mk p v :: ProbeIx i => … = probeSize p; f = mk` is a
+            // program GHC rejects (`Ambiguous type variable 'i0'`), and it
+            // COMPILED once the constrained body became reachable through this
+            // arm.
+            Decl::Eval { .. } if self.env.is_constrained(name, self.module) => {
+                Err(CompileError::Type {
+                    msg: format!(
+                        "cannot use class-constrained definition `{name}` without applying it: \
+                         its class variable is solved per call site"
+                    ),
+                    span,
+                })
+            }
             Decl::Eval { body, bang, .. } if decl.arity() == 0 => {
                 // Complete mode: a RECURSIVE local definition (`fibs = cons …
                 // fibs …`) is a self-referential THUNK in a shared cell (the
@@ -10560,6 +10588,23 @@ impl<'a> Lowerer<'a> {
                 // only a DECLARED numeric leaf participates, never inference's
                 // default, so a bare `x = 9223372036854775808` keeps the
                 // `Int`-track fallback it had before.
+                // INLINING A BODY IS ANOTHER USE OF IT, so the same rule applies:
+                // a class-constrained definition has no standalone value, and
+                // this arm used to bypass that report entirely. Measured: with
+                // the constrained body reachable here, `mk p v :: ProbeIx i => …
+                // = probeSize p; f = mk; main = f …` COMPILED — a program GHC
+                // rejects with `Ambiguous type variable 'i0'` — because the
+                // convenience inline path never asked.
+                if self.env.is_constrained(name, self.module) {
+                    self.value_inline.remove(name);
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "cannot use class-constrained definition `{name}` without applying \
+                             it: its class variable is solved per call site"
+                        ),
+                        span,
+                    });
+                }
                 let declared = self.declared_binding_ty(name);
                 let res = match declared {
                     Some(ty) => self.lower_value_expected(&body, Some(&ty)),
@@ -14193,8 +14238,31 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
     // from a clean scratch. Every other declaration is visited afterwards and
     // may fail speculatively without affecting it. Measured: `at a i = a ! i;
     // g = at; main = … g …` lowers `main` only when visited before `g`.
-    let ordered: Vec<&crate::ast::Decl> = tp.main_decls.iter().collect();
-    for decl in ordered {
+    // The module's OWN declarations, in source order, through the ONE body path:
+    // `body_of` answers the reducer's output when there is one and the source
+    // otherwise. This replaces `TypedModule::main_decls`, which was a hand-synced
+    // copy of exactly this list (measured: identical names in identical order),
+    // kept in step by a rewrite in `lib.rs` that had to match by name AND
+    // discriminant because two instances of one class share both.
+    //
+    // Reading a DIFFERENT list here from the one `decl_of` reads is how lowering
+    // came to compile one body while answering another — measured,
+    // `f a b = a; g = f "X" "Y"` printed the SECOND argument.
+    //
+    // The ENTRY goes FIRST: its body inlines what it uses, so it must start from
+    // a clean scratch. Every other declaration is visited afterwards and may fail
+    // speculatively without affecting it. Measured: `at a i = a ! i; g = at; main
+    // = … g …` lowers `main` only when visited before `g`.
+    let mut ordered: Vec<(usize, &crate::ast::Decl)> = tp
+        .type_env
+        .own_bodies(tp.module)
+        .iter()
+        .enumerate()
+        .filter_map(|(index, d)| Some((index, tp.type_env.body_of(tp.module, index)?)))
+        .collect();
+    // Stable: the entry (a name this module EXPORTS) first, then source order.
+    ordered.sort_by_key(|(_, d)| !exports.iter().any(|x| x == d.name()));
+    for (_index, decl) in ordered {
         let crate::ast::Decl::Eval { name, body, .. } = decl else {
             continue;
         };

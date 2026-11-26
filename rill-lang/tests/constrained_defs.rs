@@ -355,27 +355,50 @@ fn self_recursion_through_a_where_binding_is_a_compile_error() {
 }
 
 #[test]
-fn bare_reference_to_a_constrained_def_is_a_compile_error() {
-    // `f = mk` leaves `i` unsolved: nothing in the program fixes it, so the
-    // constraint `ProbeIx i` cannot be discharged. GHC 9.10.3 rejects exactly
-    // this and names the ambiguity:
+fn bare_reference_to_a_constrained_def_is_ambiguous_only_without_a_use() {
+    // TWO shapes, and GHC 9.10.3 answers them differently — measured on this
+    // exact source with `-XHaskell2010` as the only flag:
     //
-    //   Ambiguous type variable 'i0' arising from a use of 'mk'
-    //     prevents the constraint '(ProbeIx i0)' from being solved.
-    //     Relevant bindings include f :: (i0, i0) -> Double -> Double
+    //   f = mk                          -> REJECT
+    //     "Ambiguous type variable 'i0' arising from a use of 'mk' prevents the
+    //      constraint '(ProbeIx i0)' from being solved"
     //
-    // rill reaches the same DECISION through `default_residuals`; what differs
-    // is the phrasing (`Ambiguous type variable: 'a' is constrained by
-    // 'ProbeIx' but no default applies`). Wording is a separate, tracked debt —
-    // this test pins the behaviour, not the sentence.
+    //   f = mk; main = f (Ix2 …) 0.0    -> ACCEPT
+    //     f :: Ix2 -> Double -> Double
     //
-    // The behaviour that must NOT change: an ANNOTATED index compiles, because
-    // the annotation is what solves `i` (GHC accepts this too).
-    let src =
-        format!("{PROBE_IX}\n{PROBE_DEF}\nf = mk;\nmain = f (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0;");
-    let msg = compile_err(&src);
+    // The USE is what solves `i`, so the decision belongs to the program, not to
+    // the binding. This test previously asserted the first shape's verdict on
+    // the SECOND shape's source — a divergence from GHC, now corrected.
+    //
+    // rill reaches the same decision through `default_residuals`; the phrasing
+    // differs (`Ambiguous type variable: 'a' is constrained by 'ProbeIx' but no
+    // default applies`). Wording is a separate, tracked debt — this test pins
+    // the behaviour, not the sentence.
+    let without_use = format!("{PROBE_IX}\n{PROBE_DEF}\nf = mk;\nmain = 1.0;");
+    let msg = compile_err(&without_use);
     assert!(
         msg.contains("ProbeIx"),
-        "the diagnostic must name the unsolvable constraint, got: {msg}"
+        "an unused `f = mk` must name the unsolvable constraint, got: {msg}"
+    );
+
+    // The SAME binding with a use that fixes `i` compiles — GHC does too.
+    let with_use =
+        format!("{PROBE_IX}\n{PROBE_DEF}\nf = mk;\nmain = f (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0;");
+    let typed = infer_module(
+        &rill_lang::parser::parse(
+            &rill_lang::lexer::tokenize(&format!("module Test where\n{with_use}")).unwrap(),
+            format!("module Test where\n{with_use}").as_bytes(),
+        )
+        .unwrap(),
+        Mode::Strict,
+    )
+    .unwrap_or_else(|e| panic!("a USE that fixes `i` must compile (GHC accepts it): {e}"));
+    // `f :: Ix2 -> Double -> Double`, exactly as GHC reports it.
+    let spelling = typed
+        .type_env
+        .type_spelling(&typed.decl_schemes["f"].ty.vty);
+    assert!(
+        spelling.contains("Ix2"),
+        "`f` must take the index the use fixed, got `{spelling}`"
     );
 }

@@ -373,6 +373,34 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
         })
         .cloned()
         .collect();
+    // THE COMPILED BODY GOES INTO ITS OWN TABLE, keyed by the source's index.
+    //
+    // `bodies` is the text every span points at, and the reducer INLINES a
+    // definition at its call sites — measured, `even2` grew 1133 -> 2078
+    // characters because `odd2` was unfolded into it. Writing that back made one
+    // list hold original and unfolded text at once: measured, `decl_of("g")` then
+    // answered the PRE-reduction `Apply(Apply(Ref f …))` while the definition's
+    // own track used the reduced one, and `f a b = a; g = f "X" "Y"` printed the
+    // SECOND argument.
+    // The index is the declaration's position in THIS MODULE's `bodies`, not in
+    // the whole `ast.decls` vector (which holds every module). Walking the two
+    // lists in step is the identity an instance actually has: `Decl::name()`
+    // answers a CLASS for an instance, so two instances of one class share both
+    // name and discriminant and cannot be told apart by either.
+    let reduced_decls: Vec<crate::ast::Decl> = typed
+        .ast
+        .decls
+        .iter()
+        .filter(|d| d.module() == module_for_cafs)
+        .cloned()
+        .collect();
+    if true {
+        if let Some(module) = typed.type_env.modules.get_mut(&module_for_cafs) {
+            for (index, decl) in reduced_decls.into_iter().enumerate() {
+                module.reduced.insert(index, decl);
+            }
+        }
+    }
     // NOTE: the reduced body is NOT written back into `ModuleInfo::bodies`.
     // Measured why it cannot be: the reducer INLINES a definition's body at its
     // call sites (`even2` grew 1133 -> 2078 characters because `odd2` was

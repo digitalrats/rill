@@ -183,6 +183,7 @@ pub fn module_info(name: &str, imports: Vec<ModuleId>) -> ModuleInfo {
         bodies: Vec::new(),
         value_tys: std::collections::HashMap::new(),
         values: std::collections::HashMap::new(),
+        reduced: std::collections::HashMap::new(),
     }
 }
 

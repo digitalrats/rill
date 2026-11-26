@@ -839,6 +839,19 @@ pub struct ModuleInfo {
     /// Keys are source spans, so entries from different modules cannot collide:
     /// each module is its own text.
     pub value_tys: std::collections::HashMap<(usize, usize), ValueTy>,
+    /// The COMPILED form of a body, keyed by its index in [`Self::bodies`].
+    ///
+    /// `bodies` stays the text every [`Span`](crate::error::Span) points at: the
+    /// reducer INLINES a definition at its call sites (measured, `even2` grew
+    /// 1133 -> 2078 characters because `odd2` was unfolded into it), so writing
+    /// results BACK into `bodies` makes one list hold original and unfolded text
+    /// at once — and a reader could not tell which body it had.
+    ///
+    /// A temporary table of THIS module's compilation, like everything else on
+    /// `ModuleInfo`: its input is the module's own declarations, its own CAF
+    /// statuses and the mode, so the same module reduces identically wherever it
+    /// is compiled. Dies with the module; the artefact is [`Ir`](crate::ir::Ir).
+    pub reduced: HashMap<usize, Decl>,
     /// EVERY name this module answers, by name space, in ONE table.
     ///
     /// Haskell 2010 §4 puts a signature, a binding, a `data`, a `class` and an
@@ -5687,6 +5700,7 @@ impl TypeEnv {
                 bodies: Vec::new(),
                 value_tys: std::collections::HashMap::new(),
                 values: HashMap::new(),
+                reduced: HashMap::new(),
             },
         );
         self.symbols.insert(id, ModuleSymbols::default());
@@ -5899,6 +5913,19 @@ impl TypeEnv {
     ///
     /// `None` for an unknown or AMBIGUOUS name: picking one of two is a guess,
     /// and GHC reports the use as ambiguous instead.
+    /// The body a REFERENCE reaches for the declaration at `index` in
+    /// `module`: the COMPILED form when the reducer produced one, else the
+    /// source. The ONE body→reader path.
+    ///
+    /// The source stays intact in [`ModuleInfo::bodies`], so a diagnostic span
+    /// always points at text the user wrote, and a body can never be reduced
+    /// twice (the reducer inlines across calls, so re-reducing an already
+    /// unfolded body duplicates code and loses argument positions).
+    pub fn body_of(&self, module: ModuleId, index: usize) -> Option<&Decl> {
+        let m = self.modules.get(&module)?;
+        m.reduced.get(&index).or_else(|| m.bodies.get(index))
+    }
+
     /// Whether `name` is a CLOSED definition (a CAF) as seen from `from` —
     /// zero λ-parameters, judged by the scheme of the module that DECLARES it.
     ///
@@ -5977,11 +6004,15 @@ impl TypeEnv {
         //
         // The LAST match wins WITHIN one module: desugaring merges a `Signature`
         // + `Eval` pair into one `Eval`, so a module holds at most one.
-        let decl =
-            module.bodies.iter().rev().find(|d| {
-                d.name() == name && matches!(d, Decl::Eval { .. } | Decl::Foreign { .. })
-            })?;
-        Some((owner, decl))
+        // THE COMPILED BODY WINS. A module holds the source in `bodies` and the
+        // reducer's output in `reduced`, so a reader must reach the latter or it
+        // would lower one body while the definition's own track used another —
+        // measured, `f a b = a; g = f "X" "Y"` printed the SECOND argument
+        // because this answered the pre-reduction `Apply(Apply(Ref f …))`.
+        let index = module.bodies.iter().rposition(|d| {
+            d.name() == name && matches!(d, Decl::Eval { .. } | Decl::Foreign { .. })
+        })?;
+        Some((owner, self.body_of(owner, index)?))
     }
 
     /// The SIGNATURE a class-constrained definition declares, as visible from

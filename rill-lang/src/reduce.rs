@@ -776,6 +776,65 @@ fn eta_reduce_body(decl: &Decl, ctx: &HashMap<String, Decl>) -> Decl {
     }
 }
 
+/// The names that RECURSE WITH `name` — itself and every other binding in the
+/// same dependency cycle.
+///
+/// A body may not be inlined ACROSS a cycle boundary. Measured: `even2 x = if x
+/// == 0 then True else odd2 (x - 1)` had `odd2` unfolded INTO it (1941 characters,
+/// zero references to `odd2` left) while `odd2` kept its own body — so ONE body
+/// existed in two forms at once, which is exactly the "two representations of one
+/// fact" defect. Lowering then counted λs on one form and applied arguments from
+/// the other, and a mutual-recursion program faulted on an absent operand.
+///
+/// The cycle is computed over the module's own declarations, which is the scope
+/// the reducer walks anyway (`top_ctx`).
+fn recursive_names(decls: &HashMap<String, Decl>) -> HashMap<String, HashSet<String>> {
+    use std::collections::VecDeque;
+
+    let mut refs_of: HashMap<String, HashSet<String>> = HashMap::new();
+    for (name, decl) in decls {
+        let mut refs = HashSet::new();
+        if !decl.is_type_declaration() {
+            crate::lower::collect_decl_ref_names(decl.body(), &mut refs);
+        }
+        refs_of.insert(name.clone(), refs);
+    }
+    // Reachability both ways: `y` recurses with `x` iff `x` reaches `y` AND `y`
+    // reaches `x`. That is the mutual relation an SCC gives, computed here
+    // without a second graph representation.
+    let reachable = |from: &str| -> HashSet<String> {
+        let mut seen = HashSet::new();
+        let mut queue: VecDeque<String> = refs_of
+            .get(from)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        while let Some(cur) = queue.pop_front() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(next) = refs_of.get(&cur) {
+                queue.extend(next.iter().cloned());
+            }
+        }
+        seen
+    };
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    for name in refs_of.keys() {
+        let forward = reachable(name);
+        let mut cycle: HashSet<String> = forward
+            .iter()
+            .filter(|other| reachable(other).contains(name))
+            .cloned()
+            .collect();
+        if cycle.contains(name) {
+            out.insert(name.clone(), cycle);
+        } else {
+            cycle.clear();
+        }
+    }
+    out
+}
+
 pub(crate) fn is_self_recursive(decl: &Decl) -> bool {
     let name = decl.name();
     // EVERY sub-expression is walked. The old version listed only `Ref`,
@@ -886,6 +945,7 @@ fn reduce_decl(
     ctx: &HashMap<String, Decl>,
     cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
+    cycle: &HashSet<String>,
     mode: Mode,
 ) -> Decl {
     if decl.is_type_declaration() {
@@ -893,11 +953,11 @@ fn reduce_decl(
     }
     let name = decl.name().to_string();
     let in_reducing = !reducing.insert(name.clone());
-    let reduced_body = reduce_expr(decl.body(), ctx, cafs, reducing, mode);
+    let reduced_body = reduce_expr(decl.body(), ctx, cafs, reducing, cycle, mode);
     let reduced_where: Vec<Decl> = decl
         .where_decls()
         .iter()
-        .map(|d| reduce_decl(d, ctx, cafs, reducing, mode))
+        .map(|d| reduce_decl(d, ctx, cafs, reducing, cycle, mode))
         .collect();
     let result = match decl {
         Decl::Eval {
@@ -940,10 +1000,18 @@ fn reduce_expr(
     ctx: &HashMap<String, Decl>,
     cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
+    cycle: &HashSet<String>,
     mode: Mode,
 ) -> Expr {
     match e {
         Expr::Ref(name, _) => {
+            // A name in the same recursion cycle is left as a reference:
+            // inlining it here would put one body inside another while both also
+            // exist on their own (measured: `odd2` unfolded into `even2`, 1941
+            // characters, zero references left).
+            if cycle.contains(name) {
+                return e.clone();
+            }
             if cafs(name) {
                 // Closed top-level definition (CAF): keep the shared reference so
                 // lowering can lift it once instead of duplicating state here.
@@ -976,7 +1044,7 @@ fn reduce_expr(
                     if !reducing.insert(name.clone()) {
                         return e.clone();
                     }
-                    let out = reduce_expr(decl.body(), ctx, cafs, reducing, mode);
+                    let out = reduce_expr(decl.body(), ctx, cafs, reducing, cycle, mode);
                     reducing.remove(name);
                     out
                 } else {
@@ -989,7 +1057,7 @@ fn reduce_expr(
             }
         }
         Expr::Apply { callee, arg, span } => {
-            let reduced_args: Vec<Expr> = vec![reduce_expr(arg, ctx, cafs, reducing, mode)];
+            let reduced_args: Vec<Expr> = vec![reduce_expr(arg, ctx, cafs, reducing, cycle, mode)];
             // ONE application node, so ONE inlining decision. Only a NAMED
             // callee can be a definition; anything else (a projection, a
             // lambda, a call result) is an opaque closure application that
@@ -1005,6 +1073,14 @@ fn reduce_expr(
             // callee has no definition to peel, so it never gets here.
             if reduced_args.len() == 1 {
                 if let Some((decl_name, param, body)) = unary_reduct(callee, ctx, cafs) {
+                    // Never inline ACROSS the cycle boundary — see the `Ref` arm.
+                    if decl_name.is_some_and(|n| cycle.contains(n)) {
+                        return Expr::Apply {
+                            callee: Box::new(reduce_expr(callee, ctx, cafs, reducing, cycle, mode)),
+                            arg: Box::new(reduced_args[0].clone()),
+                            span: *span,
+                        };
+                    }
                     // A call to a definition currently on the β-reduction path
                     // is recursion: leave it for lowering to suspend as a lazy
                     // thunk — inlining would recurse forever.
@@ -1050,8 +1126,14 @@ fn reduce_expr(
                         let owner = decl_name.map(str::to_string);
                         let was_present =
                             owner.as_ref().is_some_and(|n| !reducing.insert(n.clone()));
-                        let inlined =
-                            reduce_expr(&substitute(body, &subst), ctx, cafs, reducing, mode);
+                        let inlined = reduce_expr(
+                            &substitute(body, &subst),
+                            ctx,
+                            cafs,
+                            reducing,
+                            cycle,
+                            mode,
+                        );
                         if let Some(n) = owner {
                             if !was_present {
                                 reducing.remove(&n);
@@ -1067,7 +1149,7 @@ fn reduce_expr(
             // runtime dispatches, so it is left in place.
             let Expr::Ref(name, _) = callee.as_ref() else {
                 return Expr::apply_to(
-                    reduce_expr(callee, ctx, cafs, reducing, mode),
+                    reduce_expr(callee, ctx, cafs, reducing, cycle, mode),
                     reduced_args,
                     *span,
                 );
@@ -1211,7 +1293,7 @@ fn reduce_expr(
                     // calls). Guard `name` so a recursive reference inside the
                     // inlined body is left for lowering instead of re-inlined.
                     let in_reducing_here = !reducing.insert(name.clone());
-                    let reduced_inlined = reduce_expr(&wrapped, ctx, cafs, reducing, mode);
+                    let reduced_inlined = reduce_expr(&wrapped, ctx, cafs, reducing, cycle, mode);
                     if !in_reducing_here {
                         reducing.remove(name);
                     }
@@ -1233,7 +1315,7 @@ fn reduce_expr(
             kernel: *kernel,
             args: args
                 .iter()
-                .map(|a| reduce_expr(a, ctx, cafs, reducing, mode))
+                .map(|a| reduce_expr(a, ctx, cafs, reducing, cycle, mode))
                 .collect(),
             span: *span,
         },
@@ -1241,7 +1323,7 @@ fn reduce_expr(
             // Reduce let decls, build context, reduce body
             let reduced_decls: Vec<Decl> = decls
                 .iter()
-                .map(|d| reduce_decl(d, ctx, cafs, reducing, mode))
+                .map(|d| reduce_decl(d, ctx, cafs, reducing, cycle, mode))
                 .collect();
             // A binding read MORE THAN ONCE is a shared COMPUTATION, not a
             // substitution. MEASURED on GHC 9.10.3, `let v = 2 + 3 in v + v`
@@ -1281,7 +1363,7 @@ fn reduce_expr(
                 .cloned()
                 .collect();
             let let_ctx = merge_contexts(ctx, &defs_map(&reduced_decls));
-            let reduced_body = reduce_expr(body, &let_ctx, cafs, reducing, mode);
+            let reduced_body = reduce_expr(body, &let_ctx, cafs, reducing, cycle, mode);
             for n in &held {
                 reducing.remove(n);
             }
@@ -1327,7 +1409,7 @@ fn reduce_expr(
             }
         }
         Expr::Neg(inner, span) => Expr::Neg(
-            Box::new(reduce_expr(inner, ctx, cafs, reducing, mode)),
+            Box::new(reduce_expr(inner, ctx, cafs, reducing, cycle, mode)),
             *span,
         ),
         // An annotation is transparent to β-reduction: the node stays (it is
@@ -1335,7 +1417,7 @@ fn reduce_expr(
         // expression must be reduced exactly as if the annotation were absent,
         // so a call under `:: T` inlines like any other.
         Expr::Annot { expr, ty, span } => Expr::Annot {
-            expr: Box::new(reduce_expr(expr, ctx, cafs, reducing, mode)),
+            expr: Box::new(reduce_expr(expr, ctx, cafs, reducing, cycle, mode)),
             ty: ty.clone(),
             span: *span,
         },
@@ -1377,7 +1459,7 @@ fn reduce_expr(
                     _ => break,
                 }
             }
-            let mut reduced = reduce_expr(cur_body, &cur_ctx, cafs, reducing, mode);
+            let mut reduced = reduce_expr(cur_body, &cur_ctx, cafs, reducing, cycle, mode);
             for (level_param, level_span) in levels.into_iter().rev() {
                 reduced = Expr::Lambda {
                     param: Box::new(level_param),
@@ -1405,7 +1487,7 @@ fn reduce_expr(
                     c
                 });
             Expr::Match {
-                scrutinee: Box::new(reduce_expr(scrutinee, ctx, cafs, reducing, mode)),
+                scrutinee: Box::new(reduce_expr(scrutinee, ctx, cafs, reducing, cycle, mode)),
                 arms: arms
                     .iter()
                     .map(|arm| MatchArm {
@@ -1415,9 +1497,10 @@ fn reduce_expr(
                             .iter()
                             .map(|(g, b)| {
                                 (
-                                    g.as_ref()
-                                        .map(|g| reduce_expr(g, &inner_ctx, cafs, reducing, mode)),
-                                    reduce_expr(b, &inner_ctx, cafs, reducing, mode),
+                                    g.as_ref().map(|g| {
+                                        reduce_expr(g, &inner_ctx, cafs, reducing, cycle, mode)
+                                    }),
+                                    reduce_expr(b, &inner_ctx, cafs, reducing, cycle, mode),
                                 )
                             })
                             .collect(),
@@ -1492,14 +1575,24 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> M
         ctx
     };
 
+    // WHICH NAMES RECURSE WITH WHICH, computed once over the module's own
+    // declarations. A body is never inlined ACROSS a cycle boundary: measured,
+    // `even2` had `odd2` unfolded into it (1941 characters, zero `odd2`
+    // references left) while `odd2` kept its own body, so ONE body existed in two
+    // forms and lowering counted λs on one while applying arguments from the
+    // other — a mutual-recursion program faulted on an absent operand.
+    let cycles = recursive_names(&top_ctx);
+
     let mut reduced_decls: Vec<Decl> = Vec::new();
     for decl in &eta_reduced {
+        let empty: HashSet<String> = HashSet::new();
+        let cycle = cycles.get(decl.name()).unwrap_or(&empty);
         // Build context for this decl: top-level decls + this decl's where_decls
         let mut ctx = top_ctx.clone();
         for wd in decl.where_decls() {
             ctx.insert(wd.name().to_string(), wd.clone());
         }
-        let d = reduce_decl(decl, &ctx, cafs, &mut reducing, mode);
+        let d = reduce_decl(decl, &ctx, cafs, &mut reducing, cycle, mode);
         reduced_decls.push(d);
     }
     // Re-reduce with the reduced decls to handle references between top-level decls
@@ -1523,9 +1616,11 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> M
         for wd in decl.where_decls() {
             ctx.insert(wd.name().to_string(), wd.clone());
         }
+        let empty: HashSet<String> = HashSet::new();
+        let cycle = cycles.get(decl.name()).unwrap_or(&empty);
         result
             .decls
-            .push(reduce_decl(decl, &ctx, cafs, &mut reducing, mode));
+            .push(reduce_decl(decl, &ctx, cafs, &mut reducing, cycle, mode));
     }
     result
 }
