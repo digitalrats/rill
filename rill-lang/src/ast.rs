@@ -1361,6 +1361,15 @@ pub struct Module {
     /// none (measured: GHC 9.10.3 compiles `module Test where main = 0.0`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub exports: Option<Vec<String>>,
+    /// The module's IMPORT DECLARATIONS, in source order (Haskell 2010 §5.1's
+    /// `impdecls`, which precede `topdecls`).
+    ///
+    /// A SEPARATE field, not a `Decl` variant: §5.3 makes an import a
+    /// module-header form, and no expression, pattern or type can contain one —
+    /// while every `Decl` can appear in a `let`/`where` block. Keeping them apart
+    /// means no walk over declarations has to skip them.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub imports: Vec<ImportDecl>,
     /// Top-level definitions.
     pub decls: Vec<Decl>,
     /// Evaluation mode selected by a leading `{-# MODE ... #-}` pragma.
@@ -1371,6 +1380,65 @@ pub struct Module {
     /// API-supplied mode; when false, an API-supplied mode is the default.
     #[cfg_attr(feature = "serde", serde(default))]
     pub mode_explicit: bool,
+}
+
+/// One `import` declaration, Haskell 2010 §5.3.
+///
+///     impdecl -> import [qualified] modid [as modid] [impspec]
+///
+/// The report splits the effect into THREE independent questions, and this type
+/// keeps them separate because they are separate rules:
+///
+///   * WHICH module (§5.3): `module`.
+///   * WHICH ENTITIES (§5.3.1): `spec` — everything, an explicit list, or a
+///     `hiding` list. §5.3.4's table is exactly the product of this and
+///     `qualified`, so both are needed to answer "what is in scope".
+///   * UNDER WHICH NAMES (§5.3.2/§5.3.3): `qualified` and `alias`. An
+///     unqualified import brings in BOTH `x` and `M.x`; a qualified one brings
+///     in only `M.x`; `as A` changes the qualifier to `A`.
+///
+/// Instances are NOT selectable (§5.4): an import brings every instance the
+/// imported module has in scope, and `import M ()` imports nothing but
+/// instances. That is why no field here mentions them.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ImportDecl {
+    /// The module named by the declaration.
+    pub module: String,
+    /// `import qualified M` — only the qualified names are in scope.
+    pub qualified: bool,
+    /// `import M as A` — the qualifier to use instead of the module's name.
+    pub alias: Option<String>,
+    /// `(x, T(..))` / `hiding (x)` / absent. `None` is §5.3.1's "everything the
+    /// module exports"; `Some(spec)` restricts it either way.
+    pub spec: Option<ImportSpec>,
+    /// Span.
+    pub span: Span,
+}
+
+/// `impspec` — the parenthesised part of an import declaration.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ImportSpec {
+    /// `hiding (…)` when true, an explicit list when false.
+    pub hiding: bool,
+    /// The listed names, exactly as written (`T(..)` is recorded as `T` with
+    /// `all_members` set, because the list selects the NAME and its members
+    /// travel with it — §5.2's rule, applied to imports by §5.3.1).
+    pub items: Vec<ImportItem>,
+}
+
+/// One entry of an `impspec`: `x`, `T`, `T(..)`, or `T(C1, C2)`.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ImportItem {
+    /// The entity's name.
+    pub name: String,
+    /// `(..)` — every constructor/method/field in scope.
+    pub all_members: bool,
+    /// An explicit member list (`T(C1, C2)`); empty with `all_members == false`
+    /// means the bare name.
+    pub members: Vec<String>,
 }
 
 impl Module {

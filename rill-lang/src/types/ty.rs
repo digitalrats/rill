@@ -3777,6 +3777,7 @@ pub(crate) fn import_module(
                     // The header of the module it lands in is not this one.
                     module: None,
                     exports: None,
+                    imports: Vec::new(),
                     decls: vec![decl],
                     mode: crate::mode::Mode::Complete,
                     mode_explicit: false,

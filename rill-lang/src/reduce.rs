@@ -1607,6 +1607,10 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> M
         // bodies the reducer rewrites.
         module: program.module.clone(),
         exports: program.exports.clone(),
+        // The imports travel with the module for the same reason its surface
+        // does: they are part of its header, and the bodies the reducer rewrites
+        // are read in the scope those imports create.
+        imports: program.imports.clone(),
         decls: Vec::new(),
         mode: program.mode,
         mode_explicit: program.mode_explicit,

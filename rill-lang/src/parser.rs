@@ -1127,6 +1127,18 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // THE IMPORT DECLARATIONS (Haskell 2010 §5.1: `impdecls` precede
+        // `topdecls`). They are a MODULE-HEADER form, so they are parsed here
+        // rather than as `Decl`s: §5.3 forbids one inside a `let`/`where`, and
+        // keeping them out of `Decl` means no walk over declarations must skip
+        // them.
+        let mut imports: Vec<crate::ast::ImportDecl> = Vec::new();
+        while self.peek_import_keyword() {
+            imports.push(self.parse_import_decl()?);
+            if self.peek().tok == Tok::Semi {
+                self.bump();
+            }
+        }
         let mut decls = Vec::new();
         while self.peek().tok != Tok::Eof {
             decls.push(self.parse_top_def()?);
@@ -1146,10 +1158,123 @@ impl<'a> Parser<'a> {
         Ok(Module {
             module,
             exports,
+            imports,
             mode,
             mode_explicit,
             decls,
         })
+    }
+
+    /// Whether the next token begins an `import` declaration.
+    ///
+    /// `import` is NOT a reserved identifier (Haskell 2010 §5.3: "the terminal
+    /// symbols `as`, `qualified` and `hiding` are each a varid rather than a
+    /// reservedid" — and `import` itself is a module-header keyword, so §5.1
+    /// places it where no expression can occur). Keeping it an IDENTIFIER means
+    /// a program may still define a value named `import`, exactly as GHC allows
+    /// one named `as`; the position, not the spelling, decides which it is.
+    fn peek_import_keyword(&self) -> bool {
+        matches!(&self.peek().tok, Tok::Ident(n) if n == "import")
+    }
+
+    /// One `import` declaration — Haskell 2010 §5.3:
+    ///
+    ///     impdecl -> import [qualified] modid [as modid] [impspec]
+    ///
+    /// `qualified`, `as` and `hiding` are varids (§5.3), so they are matched by
+    /// SPELLING here and remain usable as ordinary identifiers elsewhere.
+    fn parse_import_decl(&mut self) -> Result<crate::ast::ImportDecl, CompileError> {
+        let start = self.peek().span.start;
+        self.bump(); // `import`
+        let mut qualified = false;
+        if matches!(&self.peek().tok, Tok::Ident(n) if n == "qualified") {
+            self.bump();
+            qualified = true;
+        }
+        let module = self.parse_module_name()?;
+        // `as A` — the local qualifier (§5.3.3). Legal on an unqualified import
+        // too, where it brings in BOTH `x` and `A.x`.
+        let mut alias = None;
+        if matches!(&self.peek().tok, Tok::Ident(n) if n == "as") {
+            self.bump();
+            alias = Some(self.parse_module_name()?);
+        }
+        let mut spec = None;
+        let mut hiding = false;
+        if matches!(&self.peek().tok, Tok::Ident(n) if n == "hiding") {
+            self.bump();
+            hiding = true;
+        }
+        if self.peek().tok == Tok::LParen {
+            self.bump();
+            let mut items: Vec<crate::ast::ImportItem> = Vec::new();
+            if self.peek().tok != Tok::RParen {
+                loop {
+                    let (name, _) = self.expect_ident()?;
+                    let mut all_members = false;
+                    let mut members: Vec<String> = Vec::new();
+                    // `T(..)` or `T(C1, C2)`: the members are §5.2's subordinate
+                    // names and they travel WITH the entity, which is why the
+                    // list is parsed and only `all_members` changes meaning.
+                    if self.peek().tok == Tok::LParen {
+                        self.bump();
+                        if self.peek().tok == Tok::Dot {
+                            // `(..)`
+                            self.bump();
+                            self.bump(); // second dot
+                            all_members = true;
+                            self.eat(&Tok::RParen)?;
+                        } else {
+                            loop {
+                                let (m, _) = self.expect_ident()?;
+                                members.push(m);
+                                if self.peek().tok == Tok::Comma {
+                                    self.bump();
+                                    continue;
+                                }
+                                break;
+                            }
+                            self.eat(&Tok::RParen)?;
+                        }
+                    }
+                    items.push(crate::ast::ImportItem {
+                        name,
+                        all_members,
+                        members,
+                    });
+                    if self.peek().tok == Tok::Comma {
+                        self.bump();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.eat(&Tok::RParen)?;
+            spec = Some(crate::ast::ImportSpec { hiding, items });
+        } else if hiding {
+            return Err(self.error("`hiding` must be followed by an import list"));
+        }
+        Ok(crate::ast::ImportDecl {
+            module,
+            qualified,
+            alias,
+            spec,
+            span: Span::new(start, self.peek().span.start),
+        })
+    }
+
+    /// A module NAME — one or more upper-case identifiers joined by dots
+    /// (Haskell 2010 §5: `modid -> {conid .} conid`).
+    fn parse_module_name(&mut self) -> Result<String, CompileError> {
+        let (first, _) = self.expect_ident()?;
+        let mut name = first;
+        while self.peek().tok == Tok::Dot {
+            self.bump();
+            let (part, _) = self.expect_ident()?;
+            name.push('.');
+            name.push_str(&part);
+        }
+        Ok(name)
     }
 
     fn parse_top_def(&mut self) -> Result<Decl, CompileError> {
