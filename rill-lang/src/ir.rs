@@ -1942,6 +1942,20 @@ pub struct DeclIr {
 /// the table that spells it.
 #[derive(Debug, Clone)]
 pub struct Ir {
+    /// Which module this artifact IS.
+    ///
+    /// A declaration's provenance lives on the DECLARATION (`Decl::module`, all
+    /// ten variants; `Decl::span`, all ten), and the IR used to drop it: neither
+    /// [`DeclIr`] nor [`FragmentIr`] named an owner, so a fragment could not say
+    /// whose body it was. Lowering therefore re-lowered every imported body into
+    /// the IMPORTER's IR — measured, `show [1,2]` produced 6 fragments / 57
+    /// instructions from the Prelude — and the only way to type those bodies was
+    /// `value_ty_at`'s walk over the whole import tree (14 sites in `lower`).
+    ///
+    /// Naming the artifact is what lets a later module REFERENCE an import's IR
+    /// instead of re-lowering it, and what makes `compile(m)` depend on its
+    /// imports' artifacts alone.
+    pub module: crate::types::ty::ModuleId,
     /// The name table behind every [`Symbol`](crate::types::symbol::Symbol) the
     /// declarations below carry.
     ///

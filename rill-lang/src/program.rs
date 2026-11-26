@@ -1281,6 +1281,7 @@ mod program_value_tests {
     #[test]
     fn new_program_seats_the_arena_layout() {
         let ir = Ir {
+            module: 0,
             names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
@@ -1314,6 +1315,7 @@ mod program_value_tests {
         // read the new value through `?name` but the bound built-in would keep
         // its constructed default.
         let ir = Ir {
+            module: 0,
             names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
@@ -1369,6 +1371,7 @@ mod program_value_tests {
     #[test]
     fn set_param_clamps_to_the_declared_range() {
         let ir = Ir {
+            module: 0,
             names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
@@ -1420,6 +1423,7 @@ mod program_value_tests {
         // the caller's entry. An in-range pre-seed is the identity and stays
         // untouched; an out-of-range one is pulled into the declared range.
         let ir = Ir {
+            module: 0,
             names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),
@@ -1470,6 +1474,7 @@ mod program_value_tests {
     #[test]
     fn reset_drops_value_track_refs() {
         let ir = Ir {
+            module: 0,
             names: Default::default(),
             decls: Vec::new(),
             exports: Vec::new(),

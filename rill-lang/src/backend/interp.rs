@@ -8701,6 +8701,11 @@ mod closure_dispatch_tests {
     use crate::ir::{FragmentIr, Ir, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
     use crate::program::{WorldConfig, WorldState};
 
+    /// The module id these fixtures stand for. A hand-built `Ir` has no
+    /// compilation behind it, so it has no module of its own; the value is a
+    /// nameless placeholder that only satisfies `Ir::module`'s type.
+    const TEST_MODULE: crate::types::ty::ModuleId = 0;
+
     #[test]
     fn call_dispatch_runs_fragment() {
         // env reg 0 holds a Void cell (dummy env); MakeClosure binds it; the
@@ -8731,6 +8736,7 @@ mod closure_dispatch_tests {
         )
         .0;
         let ir = Ir {
+            module: TEST_MODULE,
             names: Default::default(),
             state: Default::default(),
             builtins: Vec::new(),
@@ -8779,6 +8785,7 @@ mod closure_dispatch_tests {
         // returns an EAGER closure over fragment 1, which echoes its argument;
         // register 3 is that argument (9).
         let ir = Ir {
+            module: TEST_MODULE,
             names: Default::default(),
             state: Default::default(),
             builtins: Vec::new(),
@@ -8872,6 +8879,10 @@ mod closure_dispatch_tests {
 #[cfg(test)]
 mod value_track_tests {
     use super::*;
+
+    /// `Ir::module` for a hand-built fixture: no compilation produced it, so the
+    /// id only satisfies the field's type.
+    const TEST_MODULE: crate::types::ty::ModuleId = 0;
     use crate::ir::{Ir, StateLayout, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
     use crate::program::WorldConfig;
 
@@ -8892,6 +8903,7 @@ mod value_track_tests {
             )),
         }];
         let ir = Ir {
+            module: TEST_MODULE,
             names: Default::default(),
             decls,
             exports: vec!["main".to_string()],
@@ -9678,6 +9690,10 @@ mod value_cmp_tests {
 #[cfg(test)]
 mod lazy_track_tests {
     use super::*;
+
+    /// `Ir::module` for a hand-built fixture: no compilation produced it, so the
+    /// id only satisfies the field's type.
+    const TEST_MODULE: crate::types::ty::ModuleId = 0;
     use crate::arena::{ArenaRef, ThunkState, Value};
     use crate::ir::{FragmentIr, Ir, StateLayout, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
     use crate::program::WorldConfig;
@@ -9731,6 +9747,7 @@ mod lazy_track_tests {
         let (decls, exports) =
             crate::backend::interp::entry_decl("main", value_blocks, num_value_regs);
         let ir = Ir {
+            module: TEST_MODULE,
             names: Default::default(),
             decls,
             exports,

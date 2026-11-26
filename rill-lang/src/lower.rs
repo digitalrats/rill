@@ -14596,6 +14596,10 @@ fn lower_module(
         .max()
         .unwrap_or(0);
     Ok(Ir {
+        // WHOSE artifact this is: the module that was compiled. `lower_module`
+        // takes ONE `TypedModule`, so its `module` is the answer by
+        // construction — there is no per-body scope switch to consult.
+        module: tp.module,
         // The table the decls' `Symbol`s were made in, carried out of the
         // compilation so a reader after `TypedModule` dies can still spell
         // them. A clone of the SAME table (same ids), never a fresh one.

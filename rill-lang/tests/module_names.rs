@@ -215,3 +215,35 @@ fn an_unused_colliding_declaration_is_legal() {
         "declaring a colliding name is legal; got: {e:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 0: a module's IR is an ARTIFACT with an IDENTITY
+// ---------------------------------------------------------------------------
+
+/// `Ir` says which module it IS.
+///
+/// Measured before this: `Decl` carries `module` (10/10 variants) and `span`
+/// (10/10), while `DeclIr` carries neither and `FragmentIr` carries no
+/// provenance at all. So a fragment could not say whose body it was, and
+/// lowering re-lowered every imported body into the importer's IR — measured,
+/// `show [1,2]` produced 6 fragments / 57 instructions from the prelude.
+///
+/// Without an identity on the artifact, `compile(m)` cannot depend on its
+/// imports' IR alone, which is what parallel compilation needs.
+#[test]
+fn an_ir_names_the_module_it_is() {
+    use rill_lang::mode::Mode;
+
+    let ir = rill_lang::compile_eval::<f32, 256>("", "1 + 2 :: Int", Mode::Strict)
+        .expect("`1 + 2 :: Int` must compile");
+    let typed = {
+        let src = "module M where\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).expect("tokenize");
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).expect("parse");
+        rill_lang::types::infer::infer_module(&p, Mode::Strict).expect("infer")
+    };
+    assert_eq!(
+        ir.module, typed.module,
+        "the IR's module must be the module that was compiled"
+    );
+}
