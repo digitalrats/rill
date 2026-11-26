@@ -4994,6 +4994,85 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let text = format!("[{}]", rendered.join(","));
             return chars_to_chain(ir, world, &text);
         }
+        // ---- Unary numeric primitives, ONE PER (operation, representation) ----
+        //
+        // Each arm KNOWS its own representation, because the name says it. That
+        // is the point: a shared `abs` arm would have to choose between
+        // `wrapping_abs` and an exact `BigInt` from the operand's RUNTIME shape,
+        // and the shape cannot say — measured on GHC 9.10.3, `a = I# 42#` and
+        // `b = IS 42#` are the same tag over the same `Int#` payload.
+        NegateInt => {
+            let v = Some(args[0]).and_then(|r| un_int_hash(&world.arena, r));
+            return v.and_then(|i| alloc_int(ir, world, 0i64.wrapping_sub(i)));
+        }
+        AbsInt => {
+            // `wrapping_abs`: `i64::MIN` has no positive counterpart, and GHC
+            // 9.10.3's `abs (minBound :: Int)` is `minBound` — measured. The
+            // exact answer belongs to `AbsInteger` below, not here.
+            let v = Some(args[0]).and_then(|r| un_int_hash(&world.arena, r));
+            return v.and_then(|i| alloc_int(ir, world, i.wrapping_abs()));
+        }
+        SignumInt => {
+            let v = Some(args[0]).and_then(|r| un_int_hash(&world.arena, r));
+            return v.and_then(|i| alloc_int(ir, world, i.signum()));
+        }
+        NegateInteger => {
+            let v = Some(args[0]).and_then(|r| integer_of(&world.arena, r));
+            return v.and_then(|i| alloc_integer(ir, world, num_bigint::BigInt::from(-i)));
+        }
+        AbsInteger => {
+            // EXACT: no machine word, so `abs minBound :: Integer` is `+2^63`
+            // (GHC agrees) — the OPPOSITE of `AbsInt`, which is why one
+            // instruction cannot serve both.
+            let v = Some(args[0]).and_then(|r| integer_of(&world.arena, r));
+            return v.and_then(|i| alloc_integer(ir, world, i.magnitude().clone().into()));
+        }
+        SignumInteger => {
+            let v = Some(args[0]).and_then(|r| integer_of(&world.arena, r));
+            return v.and_then(|i| {
+                let zero = num_bigint::BigInt::from(0);
+                let sign = if i < zero {
+                    num_bigint::BigInt::from(-1)
+                } else if i > num_bigint::BigInt::from(0) {
+                    num_bigint::BigInt::from(1)
+                } else {
+                    num_bigint::BigInt::from(0)
+                };
+                alloc_integer(ir, world, sign)
+            });
+        }
+        NegateDouble => {
+            let v = Some(args[0])
+                .and_then(|r| world.arena.get(r))
+                .and_then(value_to_f64);
+            return v.and_then(|f| alloc_double(ir, world, -f));
+        }
+        AbsDouble => {
+            let v = Some(args[0])
+                .and_then(|r| world.arena.get(r))
+                .and_then(value_to_f64);
+            return v.and_then(|f| alloc_double(ir, world, f.abs()));
+        }
+        SignumDouble => {
+            // GHC: `signum` of `-0.0` is `-0.0` and of `NaN` is `NaN`, so the
+            // value passes through instead of being compared into `0.0`.
+            let v = Some(args[0])
+                .and_then(|r| world.arena.get(r))
+                .and_then(value_to_f64);
+            return v.and_then(|f| {
+                alloc_double(
+                    ir,
+                    world,
+                    if f > 0.0 {
+                        1.0
+                    } else if f < 0.0 {
+                        -1.0
+                    } else {
+                        f
+                    },
+                )
+            });
+        }
         // ---- Immutable array storage (flat, type-agnostic) ----
         ArrayFromList => {
             // arrayFromList bounds xs: store the bounds value verbatim (an

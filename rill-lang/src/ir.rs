@@ -142,6 +142,31 @@ pub enum ValueBuiltinOp {
     /// The ELEMENT's `show` is supplied by the instance, so this kernel only
     /// decides the brackets and separators a list prints with.
     ShowList,
+    // ---- Unary numeric primitives, ONE PER (operation, representation) ----
+    //
+    // The shape `ShowInt`/`ShowInteger` already uses. NOT one kernel per
+    // OPERATION with a type tag: measured on GHC 9.10.3, `a = I# 42#` and
+    // `b = IS 42#` are the same tag over the same `Int#` payload, so a tag
+    // cannot say whether to wrap or to stay exact. The NAME says it.
+    /// `__negate_int` — `Int`'s `negate`, wrapping (`0i64.wrapping_sub`).
+    NegateInt,
+    /// `__negate_integer` — `Integer`'s `negate`, exact.
+    NegateInteger,
+    /// `__negate_double` — `Double`'s `negate`.
+    NegateDouble,
+    /// `__abs_int` — `Int`'s `abs`, `wrapping_abs`, so `abs minBound` stays
+    /// NEGATIVE (GHC 9.10.3 prints `-9223372036854775808`).
+    AbsInt,
+    /// `__abs_integer` — `Integer`'s `abs`, exact.
+    AbsInteger,
+    /// `__abs_double` — `Double`'s `abs`.
+    AbsDouble,
+    /// `__signum_int` — `Int`'s `signum`.
+    SignumInt,
+    /// `__signum_integer` — `Integer`'s `signum`.
+    SignumInteger,
+    /// `__signum_double` — `Double`'s `signum`.
+    SignumDouble,
     // ---- Immutable array storage (flat, type-agnostic primitives) ----
     // Every index computation lives in the language (`Ix`); the interpreter
     // only ever sees a stored `Pair i i`, flat element lists and flat offsets.
@@ -292,6 +317,20 @@ impl ValueBuiltinOp {
             "arraySeed" => ArraySeed,
             "listRange" => ListRange,
             "arrayFromListChecked" => ArrayFromListChecked,
+            // Reserved spellings, resolved by NAME here and by the prelude's
+            // instance bodies. A program cannot intercept them: `Compiler`
+            // declares them, and §5.5.2 means its own chain never reaches a
+            // user module (measured: with the program redeclaring a `Compiler`
+            // name, `resolve` FROM the prelude still answers `Compiler`).
+            "__negate_int" => NegateInt,
+            "__negate_integer" => NegateInteger,
+            "__negate_double" => NegateDouble,
+            "__abs_int" => AbsInt,
+            "__abs_integer" => AbsInteger,
+            "__abs_double" => AbsDouble,
+            "__signum_int" => SignumInt,
+            "__signum_integer" => SignumInteger,
+            "__signum_double" => SignumDouble,
             _ => return None,
         })
     }
@@ -304,7 +343,9 @@ impl ValueBuiltinOp {
             // Unary.
             Length | Head | Tail | ArrayBounds | ArrayElems | ListRange | ArrayFromBuffer
             | BufferFromArray | BufferFromDouble | ShowDouble | ShowInt | ShowInteger
-            | ShowBool | ShowString | ShowChar | ShowList => 1,
+            | ShowBool | ShowString | ShowChar | ShowList | NegateInt | NegateInteger
+            | NegateDouble | AbsInt | AbsInteger | AbsDouble | SignumInt | SignumInteger
+            | SignumDouble => 1,
             // Binary.
             Cons | LazyCons | Map | Filter | ConcatMap | AppendList | ConcatString
             | ArrayFromList | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate => 2,
@@ -2365,6 +2406,15 @@ mod value_builtin_tests {
             ValueBuiltinOp::Gcd,
             ValueBuiltinOp::RatioPercent,
             ValueBuiltinOp::ShowString,
+            ValueBuiltinOp::NegateInt,
+            ValueBuiltinOp::NegateInteger,
+            ValueBuiltinOp::NegateDouble,
+            ValueBuiltinOp::AbsInt,
+            ValueBuiltinOp::AbsInteger,
+            ValueBuiltinOp::AbsDouble,
+            ValueBuiltinOp::SignumInt,
+            ValueBuiltinOp::SignumInteger,
+            ValueBuiltinOp::SignumDouble,
         ];
         // 36, not 42: `InsertMap`, `Lookup`, `Member`, `InsertSet`, `MapEmpty`
         // and `SetEmpty` are gone with `Map`/`Set`, which Haskell 2010 §6.3 does
