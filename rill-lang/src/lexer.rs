@@ -918,18 +918,73 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
             continue;
         }
         if c == b'"' {
+            // A STRING LITERAL expands escapes, exactly as a character literal
+            // does — Haskell 2010 §2.6 gives ONE table (`charesc`:
+            // `\a \b \f \n \r \t \v \\ \" \' \&`) for both, and says so
+            // in one sentence: "Escape codes may be used in characters and
+            // strings to represent special characters."
+            //
+            // MEASURED before this: the text BETWEEN the quotes was copied
+            // raw, so "\n" was TWO characters (backslash, n) while '\n' was
+            // one newline — the same table, two answers — and "\"" could not
+            // be written at all, because the first `\"` closed the string.
+            //
+            // A backslash escapes the NEXT character; §2.6's `gap` (a
+            // backslash, whitespace, a backslash) is not implemented and is
+            // recorded as a gap rather than silently accepted.
             i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
-                i += 1;
+            let mut text = String::new();
+            loop {
+                if i >= bytes.len() {
+                    return Err(CompileError::Lex {
+                        msg: "unterminated string literal".into(),
+                        span: Span::new(start, bytes.len()),
+                    });
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return Err(CompileError::Lex {
+                            msg: "unterminated string escape".into(),
+                            span: Span::new(start, bytes.len()),
+                        });
+                    }
+                    let esc = match bytes[i] {
+                        b'a' => '\u{7}',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'v' => '\u{b}',
+                        b'\\' => '\\',
+                        b'"' => '"',
+                        b'\'' => '\'',
+                        // `\&` is §2.6's null escape: the empty string.
+                        b'&' => {
+                            i += 1;
+                            continue;
+                        }
+                        other => {
+                            return Err(CompileError::Lex {
+                                msg: format!("unknown string escape `\\{}`", other as char),
+                                span: Span::new(start, i + 1),
+                            })
+                        }
+                    };
+                    text.push(esc);
+                    i += 1;
+                    continue;
+                }
+                // An ordinary character: copy it whole (UTF-8 aware).
+                let ch = src[i..].chars().next().expect("a byte boundary has a char");
+                text.push(ch);
+                i += ch.len_utf8();
             }
-            if i >= bytes.len() {
-                return Err(CompileError::Lex {
-                    msg: "unterminated string literal".into(),
-                    span: Span::new(start, bytes.len()),
-                });
-            }
-            i += 1;
-            let text = src[start + 1..i - 1].to_string();
             out.push(Token {
                 tok: Tok::Str(text),
                 span: Span::new(start, i),
