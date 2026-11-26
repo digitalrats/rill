@@ -5189,7 +5189,7 @@ mod tests {
             ty,
             constraints,
             head_args,
-            method_bodies,
+            method_equations,
             ..
         } = inst
         else {
@@ -5199,7 +5199,10 @@ mod tests {
         assert_eq!(ty, "Kleisli");
         assert_eq!(constraints, &[("Monad".to_string(), "m".to_string())]);
         assert_eq!(head_args, &["m".to_string()]);
-        assert_eq!(method_bodies.len(), 1);
+        // The parser produces EQUATIONS; `desugar` is what merges them into one
+        // body per method (Haskell 2010 §4.4.3's Translation), so one equation
+        // here is one method.
+        assert_eq!(method_equations.len(), 1);
     }
 
     #[test]
@@ -5628,13 +5631,41 @@ mod tests {
             msg.contains("bang pattern must be written"),
             "expected a bang-attachment diagnostic, got: {msg}"
         );
-        // Nor is a spaced bang a parameter marker: the head rejects it with the
-        // bang-specific message, not a generic `expected Eq`.
-        let msg = parse_err("main ! x = 1.0");
-        assert!(
-            msg.contains("bang parameter must be written"),
-            "expected a bang-parameter diagnostic, got: {msg}"
-        );
+        // A spaced `!` in a head is NOT a bang parameter and not an error either:
+        // it is an INFIX operator definition (Haskell 2010 §4.4.3.1:
+        // `funlhs -> pat varop pat`), and `!` is a lawful `varsym`.
+        //
+        // MEASURED on GHC 9.10.3 (`-XHaskell2010 -fno-code`): `f ! x = 1.0`
+        // COMPILES, and `-ddump-parsed-ast` shows `FunBind { OccName: ! }` — the
+        // operator `!` defined with `f` and `x` as its operands. There is no
+        // bang-pattern syntax in the report at all; it is `-XBangPatterns`.
+        //
+        // This test used to demand an error here, which was wrong: `af99994`
+        // desugars an infix equation LHS to prefix form, and `!` follows that
+        // rule like `+` does.
+        // The definition is named `!`, so it is NOT `main` — read the one decl.
+        let p = prog("main ! x = 1.0");
+        let d = p.decls.first().expect("one declaration");
+        assert_eq!(d.name(), "!", "the infix head defines the operator `!`");
+        // §4.4.3.1's Translation: `p1 op p2 = e` is `op p1 p2 = e`, so the LEFT
+        // operand is the FIRST parameter. MEASURED on GHC 9.10.3:
+        // `1 \`subtract\` 2` is `1` (= `2 - 1`), which is only true when the left
+        // operand lands in the FIRST argument.
+        match d.body() {
+            Expr::Lambda { param, body, .. } => {
+                assert_eq!(
+                    param.name, "main",
+                    "the LEFT operand is the first parameter"
+                );
+                match body.as_ref() {
+                    Expr::Lambda { param, .. } => {
+                        assert_eq!(param.name, "x", "the right operand is the second")
+                    }
+                    other => panic!("expected the nest `\\main -> \\x -> ! main x`, got {other:?}"),
+                }
+            }
+            other => panic!("expected a lambda nest for the infix `!`, got {other:?}"),
+        }
     }
 
     #[test]

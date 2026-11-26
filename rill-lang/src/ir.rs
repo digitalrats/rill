@@ -2377,6 +2377,22 @@ mod value_builtin_tests {
         // not declare. The count is pinned so the removal cannot be undone by
         // accident — an operation comes back only with a test that says why.
         // 35: `Nil` (the `list` primitive) is gone with the extension.
-        assert_eq!(ops.len(), 35);
+        // 39, from 35: NINE operations arrive and FOUR leave.
+        //
+        //   +9  `Negate`/`Abs`/`Signum` became one operation per REPRESENTATION
+        //       (`Int`, `Integer`, `Double`). A shared arm would have to guess
+        //       the numeric track from the payload, and it cannot: measured on
+        //       GHC 9.10.3, `a = I# 42#` and `b = IS 42#` are the same tag over
+        //       the same `Int#` payload, so only the NAME can say whether the
+        //       result wraps or stays exact.
+        //
+        //   -4  `ShowBool`, `ShowChar`, `ShowList`, `ShowString`. Every one is
+        //       EXPRESSIBLE, so each became a prelude declaration: a Bool is its
+        //       constructor spelling (§6.3.3), a character's rendering is a `case`
+        //       over the §2.6 escapes, and the list structure is the class
+        //       default `showList`. Measured against GHC 9.10.3, byte-identical.
+        //
+        // The count is pinned so neither direction can happen by accident.
+        assert_eq!(ops.len(), 39);
     }
 }
