@@ -945,6 +945,26 @@ impl ValueDecl {
         matches!(self.scheme, SchemeState::Final { explicit: true, .. })
     }
 
+    /// Whether this state exists ONLY while compiling.
+    ///
+    /// §4.5.2's first phase is bookkeeping, not an answer: a `Pending` name has
+    /// no type yet, and a `Placeholder` is the monomorphic variable the group
+    /// shares. Neither is a fact about the program, so neither may be written
+    /// into an artifact — a reader of the IR that saw one would be reading an
+    /// intermediate step as if it were the result.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self.scheme,
+            SchemeState::Pending | SchemeState::Placeholder(_)
+        )
+    }
+
+    /// Whether this state is a DECIDED answer: a principal value scheme or a
+    /// kind. This is the only state an artifact may carry.
+    pub fn is_static(&self) -> bool {
+        !self.is_transient()
+    }
+
     /// Whether this name is a TYPE-space declaration answering a kind.
     pub fn is_kind(&self) -> bool {
         matches!(self.scheme, SchemeState::Kind(_))
@@ -5879,6 +5899,28 @@ impl TypeEnv {
     ///
     /// `None` for an unknown or AMBIGUOUS name: picking one of two is a guess,
     /// and GHC reports the use as ambiguous instead.
+    /// Whether `name` is a CLOSED definition (a CAF) as seen from `from` —
+    /// zero λ-parameters, judged by the scheme of the module that DECLARES it.
+    ///
+    /// A PROJECTION of the scheme, never a name set. The former
+    /// `TypedModule::cafs` was a flat `HashSet<String>` built from
+    /// `{n | scheme.lam_count == 0}` over the whole visible environment, so one
+    /// `String` key could not tell this module's `otherwise` from the Prelude's:
+    /// measured, the set always held the Prelude's `otherwise` and
+    /// `__prelude_end`, and a module that declared its own `otherwise` inherited
+    /// the Prelude's closed-ness.
+    ///
+    /// The criterion is ONLY the λ-count. The old doc also named "zero signal
+    /// input channels" — a concept this language no longer has (measured: no
+    /// `in_channels`/`num_input` anywhere in `ty.rs`), left over from the
+    /// deleted arrow language.
+    pub fn is_caf(&self, name: &str, from: ModuleId) -> bool {
+        match self.value_of(name, from).map(|r| r.final_scheme()) {
+            Some(Some(scheme)) => scheme.lam_count == 0,
+            _ => false,
+        }
+    }
+
     /// The RECORD for `name` as visible from `from` — the declaration that
     /// introduced it and the stage its type has reached.
     ///

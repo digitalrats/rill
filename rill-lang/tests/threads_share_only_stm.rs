@@ -46,7 +46,7 @@ fn compile(src: &str) -> Ir {
     prog.mode = rill_lang::mode::Mode::Strict;
     let mut typed = rill_lang::types::infer::infer_module(&prog, prog.mode).expect("infer");
     typed.ast = rill_lang::reduce::reduce(&typed.ast);
-    rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).expect("lower")
+    rill_lang::lower::lower_with_cafs(&typed).expect("lower")
 }
 
 /// Seat a world over `ir`, sharing `store`, and run it.

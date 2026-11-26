@@ -340,26 +340,50 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
     // checker needs no knowledge of them.
     desugar::desugar_program(&mut program)?;
     let mut typed = types::infer::infer_module(&program, program.mode)?;
-    typed.ast = reduce::reduce_with_cafs_mode(&typed.ast, &typed.cafs, typed.mode);
-    // The reducer rewrites the MERGED list, so the module's own declarations
-    // must be taken from the reduced program or lowering would see the
-    // pre-reduction bodies (a different, partially-applied shape). Measured:
-    // `at a i = a ! i; g = at; main = … g …` lowers only from the reduced form
-    // and raised "`main` has no standalone lowering" from the stale one.
+    // CAF-ness is asked PER NAME of the module that declares it. A flat
+    // `HashSet<String>` mixed this module's names with every import's, so a
+    // module declaring its own `otherwise` inherited the Prelude's closed-ness
+    // (measured). The predicate reads the module graph, which is where the
+    // scheme that answers the question lives.
+    let module_for_cafs = typed.module;
+    typed.ast = reduce::reduce_with_cafs_mode(
+        &typed.ast,
+        &|name: &str| typed.type_env.is_caf(name, module_for_cafs),
+        typed.mode,
+    );
+    // The reducer rewrites `typed.ast`, so the module's own declarations must be
+    // taken from the REDUCED program — lowering would otherwise see the
+    // pre-reduction bodies (a different, partially-applied shape). Measured
+    // BEFORE this was here: `at a i = a ! i; g = at; main = … g …` lowers only
+    // from the reduced form and raised "`main` has no standalone lowering" from
+    // the stale one.
+    //
+    // `main_decls` is the LAST hand-synced copy of a declaration list and is
+    // scheduled for removal with `decl_schemes`; until then it must stay in step,
+    // and the match is positional (an instance's `name()` is its CLASS, so two
+    // instances of one class are indistinguishable by name).
     typed.main_decls = typed
-        .main_decls
+        .ast
+        .decls
         .iter()
-        .filter_map(|d| {
-            typed
-                .ast
-                .decls
-                .iter()
-                .find(|p| {
-                    p.name() == d.name() && std::mem::discriminant(*p) == std::mem::discriminant(d)
-                })
-                .cloned()
+        .filter(|p| {
+            typed.main_decls.iter().any(|d| {
+                d.name() == p.name() && std::mem::discriminant(d) == std::mem::discriminant(p)
+            })
         })
+        .cloned()
         .collect();
+    // NOTE: the reduced body is NOT written back into `ModuleInfo::bodies`.
+    // Measured why it cannot be: the reducer INLINES a definition's body at its
+    // call sites (`even2` grew 1133 -> 2078 characters because `odd2` was
+    // unfolded into it), so writing the results back makes `bodies` a mix of
+    // original and unfolded text — "the i-th declaration" would then mean two
+    // different bodies depending on when it was read, and `decl_of("odd2")`
+    // returned a body that still contained a copy of `even2`.
+    //
+    // `bodies` stays the text the spans point at. The compiled form belongs in a
+    // table of its own (Task 0's `ModuleInfo::reduced`), which is what the
+    // arity defect needs and what keeps diagnostics honest.
     // WHICH DECLARATIONS THIS ARTEFACT CARRIES. Without a probe that is the
     // module's own surface, which inference wrote from the header — one source,
     // no guessing here. WITH a probe, the caller is running that one name and
@@ -368,9 +392,9 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
     match probe {
         Some(name) => {
             let exports = vec![name.to_string()];
-            lower::lower_with_cafs_mode_exports(&typed, &typed.cafs, typed.mode, &exports)
+            lower::lower_with_cafs_mode_exports(&typed, typed.mode, &exports)
         }
-        None => lower::lower_with_cafs_mode(&typed, &typed.cafs, typed.mode),
+        None => lower::lower_with_cafs_mode(&typed, typed.mode),
     }
 }
 

@@ -715,7 +715,6 @@ struct Lowerer<'a> {
     /// `decls` and the registry could disagree about which module a name meant
     /// (OD-130).
     decls: HashMap<String, Decl>,
-    cafs: &'a HashSet<String>,
     /// Interned fragments: body -> the id it was compiled to.
     ///
     /// The same body compiled twice is ONE function, called from both sites.
@@ -1512,8 +1511,28 @@ impl<'a> Lowerer<'a> {
     /// same answer in a second map beside the scheme; measured identical on
     /// every definition in five of six programs, so the copy is gone and the
     /// answer is computed here.
+    /// The scheme of `name`, resolved in the module being compiled.
+    ///
+    /// The ONE scheme fetch: `TypeEnv::value_of` walks the import chain
+    /// (§5.5.2), so a name this module never imported cannot answer and its own
+    /// declaration always wins. The flat `decl_schemes` map used to answer
+    /// here — with NO module in its key — which is how a program's
+    /// `concat_string` re-pointed the Prelude's `show`.
+    ///
+    /// `decl_schemes` remains as a fallback for a Lowerer built without the
+    /// module-graph record (a hand-seeded unit fixture); every production path
+    /// has the record, so the fallback is the exception, not the rule.
+    fn scheme_of(&self, name: &str) -> Option<&crate::types::ty::Scheme> {
+        if let Some(rec) = self.env.value_of(name, self.module) {
+            if let Some(s) = rec.final_scheme() {
+                return Some(s);
+            }
+        }
+        self.decl_schemes.get(name)
+    }
+
     fn fn_param_tys(&self, name: &str) -> Option<Vec<ValueTy>> {
-        let scheme = self.decl_schemes.get(name)?;
+        let scheme = self.scheme_of(name)?;
         let ValueTy::Thunk(..) = &scheme.ty.vty else {
             return None;
         };
@@ -1533,7 +1552,7 @@ impl<'a> Lowerer<'a> {
     /// caller's expected type pins, and pinning reads the scheme's return —
     /// there is nothing here the scheme does not already say.
     fn decl_result_tys(&self, name: &str) -> Option<Vec<ValueTy>> {
-        let scheme = self.decl_schemes.get(name)?;
+        let scheme = self.scheme_of(name)?;
         let (_, ret) = crate::types::ty::flatten_thunk(&scheme.ty.vty);
         Some(vec![ret.clone()])
     }
@@ -1545,7 +1564,7 @@ impl<'a> Lowerer<'a> {
     /// its result. Either way the answer is the scheme, which is why a second
     /// map beside it carried the same value verbatim.
     fn shared_cell_ty(&self, name: &str) -> Option<ValueTy> {
-        self.decl_schemes.get(name).map(|s| s.ty.vty.clone())
+        self.scheme_of(name).map(|s| s.ty.vty.clone())
     }
 
     /// The type inference resolved for the expression at `span` — the ONE
@@ -13220,7 +13239,7 @@ impl<'a> Lowerer<'a> {
     /// than recursing forever.
     fn caf_const_impl(&self, e: &Expr, visited: &mut HashSet<String>) -> Option<f64> {
         if let Expr::Ref(ref_name, _) = e {
-            if self.cafs.contains(ref_name) {
+            if self.env.is_caf(ref_name, self.module) {
                 if visited.contains(ref_name) {
                     return None;
                 }
@@ -13915,13 +13934,13 @@ pub fn lower(tp: &TypedModule) -> Result<Ir, CompileError> {
 
 /// Like [`lower`] (retained as the named entry point).
 pub fn lower_with(tp: &TypedModule) -> Result<Ir, CompileError> {
-    lower_with_cafs(tp, &HashSet::new())
+    lower_with_cafs(tp)
 }
 
 /// Like [`lower_with`], but treats the given names as closed CAFs that are
 /// lifted once and shared across reference sites.
-pub fn lower_with_cafs(tp: &TypedModule, cafs: &HashSet<String>) -> Result<Ir, CompileError> {
-    lower_with_cafs_mode(tp, cafs, tp.mode)
+pub fn lower_with_cafs(tp: &TypedModule) -> Result<Ir, CompileError> {
+    lower_with_cafs_mode(tp, tp.mode)
 }
 
 /// Like [`lower_with_cafs`], carrying the evaluation mode. The mode gates
@@ -13929,17 +13948,13 @@ pub fn lower_with_cafs(tp: &TypedModule, cafs: &HashSet<String>) -> Result<Ir, C
 /// contract); complete allows them (thunk-emitting lowering in a later task —
 /// for now a recursive reference breaks the cycle with a fresh placeholder
 /// register).
-pub fn lower_with_cafs_mode(
-    tp: &TypedModule,
-    cafs: &HashSet<String>,
-    mode: Mode,
-) -> Result<Ir, CompileError> {
+pub fn lower_with_cafs_mode(tp: &TypedModule, mode: Mode) -> Result<Ir, CompileError> {
     // The surface is the MODULE's, so it comes from the module — not from this
     // layer guessing `main`. `TypedModule::exports` is the header's list
     // (`module M (x, y) where …`) or, when absent, every declaration the module
     // holds (§5.2). `Main`'s list is `["main"]`, which is where the `IO t`
     // contract lives; a library module has no `main` and needs none.
-    lower_with_cafs_mode_exports(tp, cafs, mode, &tp.ast.exports.clone().unwrap_or_default())
+    lower_with_cafs_mode_exports(tp, mode, &tp.ast.exports.clone().unwrap_or_default())
 }
 
 /// Like [`lower_with_cafs_mode`], naming the module's EXPORTS.
@@ -13952,11 +13967,10 @@ pub fn lower_with_cafs_mode(
 /// does not, rather than a generic "no track").
 pub(crate) fn lower_with_cafs_mode_exports(
     tp: &TypedModule,
-    cafs: &HashSet<String>,
     mode: Mode,
     exports: &[String],
 ) -> Result<Ir, CompileError> {
-    lower_module(tp, cafs, mode, exports)
+    lower_module(tp, mode, exports)
 }
 
 /// Whether a declaration's body lowers WITHOUT a call site.
@@ -14035,12 +14049,7 @@ fn free_value_vars(t: &ValueTy) -> Vec<crate::types::TypeVarId> {
 /// There is no channel parameter. `main :: IO t` takes no arguments — a
 /// program's input arrives through the IO monad (`read stdin`,
 /// `makeInputStream`), not as pre-materialized buffers.
-fn lower_module(
-    tp: &TypedModule,
-    cafs: &HashSet<String>,
-    mode: Mode,
-    exports: &[String],
-) -> Result<Ir, CompileError> {
+fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, CompileError> {
     let program: &Module = &tp.ast;
     // The two policy decisions this whole lowering is parameterised by. Read
     // once, here, so no later site has to compare against `Mode`.
@@ -14086,7 +14095,6 @@ fn lower_module(
     //
     let mut lw = Lowerer {
         decls,
-        cafs,
         fragment_intern: HashMap::new(),
         builtins: Vec::new(),
         params: Vec::new(),
@@ -14658,8 +14666,9 @@ mod tests {
     fn ir_with_cafs(src: &str) -> Ir {
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.ast, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+            typed.type_env.is_caf(n, typed.module)
+        });
         let tp = crate::types::infer::TypedModule {
             // The REAL program module: every name query lowering makes starts at
             // the module the declarations came from, and module `0` does not
@@ -14670,13 +14679,12 @@ mod tests {
             ast: reduced,
             main_decls: typed.main_decls.clone(),
             decl_schemes: typed.decl_schemes.clone(),
-            cafs,
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
-        lower_with_cafs(&tp, &tp.cafs).unwrap()
+        lower_with_cafs(&tp).unwrap()
     }
 
     #[test]
@@ -14718,7 +14726,6 @@ mod tests {
             literal_instances: HashMap::new(),
             decls: HashMap::new(),
             decl_schemes: &no_schemes,
-            cafs,
             fragment_intern: HashMap::new(),
             builtins: Vec::new(),
             params: Vec::new(),
@@ -15018,21 +15025,21 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let src = r"x = param 1.0; osc = x; entry = lowpass osc 0.7 (sine 440.0 1.0 0.0);";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.ast, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+            typed.type_env.is_caf(n, typed.module)
+        });
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
-            cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
-        let res = lower_with_cafs(&tp, &cafs);
+        let res = lower_with_cafs(&tp);
         assert!(res.is_err());
     }
 
@@ -15046,21 +15053,21 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         )
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.ast, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+            typed.type_env.is_caf(n, typed.module)
+        });
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
-            cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
-        let res = lower_with_cafs(&tp, &cafs);
+        let res = lower_with_cafs(&tp);
         assert!(res.is_err());
     }
 
@@ -15079,21 +15086,21 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         )
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.ast, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+            typed.type_env.is_caf(n, typed.module)
+        });
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
-            cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
-        let res = lower_with_cafs(&tp, &cafs);
+        let res = lower_with_cafs(&tp);
         assert!(res.is_err());
     }
 
@@ -15119,21 +15126,21 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         )
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let cafs = typed.cafs.clone();
-        let reduced = reduce_with_cafs(&typed.ast, &cafs);
+        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+            typed.type_env.is_caf(n, typed.module)
+        });
         let tp = crate::types::infer::TypedModule {
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
-            cafs: cafs.clone(),
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
-        let res = lower_with_cafs(&tp, &cafs);
+        let res = lower_with_cafs(&tp);
         assert!(res.is_err());
     }
 
@@ -15577,7 +15584,7 @@ mod gap_od64_double_is_a_constructor {
         let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
         let mut typed = crate::types::infer::infer_module(&program, Mode::Complete).unwrap();
         typed.ast = crate::reduce::reduce(&typed.ast);
-        lower_with_cafs(&typed, &typed.cafs).unwrap()
+        lower_with_cafs(&typed).unwrap()
     }
 
     fn instrs(ir: &crate::ir::Ir) -> Vec<String> {

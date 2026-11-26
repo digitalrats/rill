@@ -135,7 +135,7 @@ fn ids_advance_monotonically() {
     let reduced = rill_lang::reduce::reduce(&typed.ast);
     let mut t2 = typed;
     t2.ast = reduced;
-    let ir = rill_lang::lower::lower_with_cafs(&t2, &t2.cafs).unwrap();
+    let ir = rill_lang::lower::lower_with_cafs(&t2).unwrap();
 
     let mut w = WorldState::<f32, 256>::new(WorldConfig {
         ffi: Some(ffi()),

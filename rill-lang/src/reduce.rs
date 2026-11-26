@@ -847,16 +847,26 @@ fn group_mentions(decl: &Decl, group: &HashSet<&str>) -> bool {
 /// `f = \x -> e` are the SAME definition (Haskell 2010 §4.4.3.1), so both are
 /// β-reducts. CAFs (shared closed definitions), class-constrained
 /// definitions, and non-lambda definitions are not reducible here.
+/// Whether a name is CLOSED in the module being reduced — a CAF, whose single
+/// instance is shared instead of inlined.
+///
+/// A PREDICATE, not a `HashSet<String>`. The set used to be built from every
+/// visible scheme, so one `String` key mixed this module's `otherwise` with the
+/// Prelude's and a module that declared its own inherited the Prelude's
+/// closed-ness. A predicate is asked per USE, so the answer comes from the
+/// module that declares the name.
+pub type IsCaf<'a> = &'a dyn Fn(&str) -> bool;
+
 fn unary_reduct<'a>(
     callee: &'a Expr,
     ctx: &'a HashMap<String, Decl>,
-    cafs: &HashSet<String>,
+    cafs: IsCaf<'_>,
 ) -> Option<(Option<&'a str>, &'a str, &'a Expr)> {
     match callee {
         Expr::Lambda { param, body, .. } if !param.bang => {
             Some((None, param.name.as_str(), body.as_ref()))
         }
-        Expr::Ref(name, _) if !cafs.contains(name) => {
+        Expr::Ref(name, _) if !cafs(name) => {
             let decl = ctx.get(name.as_str())?;
             if !decl.is_type_declaration() && !is_constrained_decl(decl) {
                 if let Expr::Lambda { param, body, .. } = decl.body() {
@@ -874,7 +884,7 @@ fn unary_reduct<'a>(
 fn reduce_decl(
     decl: &Decl,
     ctx: &HashMap<String, Decl>,
-    cafs: &HashSet<String>,
+    cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
     mode: Mode,
 ) -> Decl {
@@ -896,6 +906,7 @@ fn reduce_decl(
             sig,
             bang,
             span,
+            wrote_params,
             ..
         } => Decl::Eval {
             module: *module,
@@ -905,7 +916,16 @@ fn reduce_decl(
             sig: sig.clone(),
             bang: *bang,
             span: *span,
-            wrote_params: false,
+            // `wrote_params` is NOT a property of the BODY: it records how the
+            // binding was SPELLED (`f x = e` versus `f = \x -> e`), which
+            // §4.5.5's monomorphism restriction turns into different typing.
+            // Reducing the body does not change the spelling, and hard-coding
+            // `false` re-classified every `f x = …` definition as a simple
+            // pattern binding: measured, `mk p v :: ProbeIx i => … = probeSize
+            // p` became monomorphic, so `f = mk` stopped being an ambiguous
+            // reference to a constrained definition and a program GHC rejects
+            // compiled.
+            wrote_params: *wrote_params,
         },
         _ => decl.clone(),
     };
@@ -918,13 +938,13 @@ fn reduce_decl(
 fn reduce_expr(
     e: &Expr,
     ctx: &HashMap<String, Decl>,
-    cafs: &HashSet<String>,
+    cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
     mode: Mode,
 ) -> Expr {
     match e {
         Expr::Ref(name, _) => {
-            if cafs.contains(name) {
+            if cafs(name) {
                 // Closed top-level definition (CAF): keep the shared reference so
                 // lowering can lift it once instead of duplicating state here.
                 e.clone()
@@ -1430,14 +1450,14 @@ fn merge_contexts(
 /// would fork the stateful process. They are left as `Expr::Ref`s so lowering
 /// can lift them once and route multiple consumers to the single instance.
 /// Open blocks (macros) are still inlined as before.
-pub fn reduce_with_cafs(program: &Module, cafs: &HashSet<String>) -> Module {
+pub fn reduce_with_cafs(program: &Module, cafs: IsCaf<'_>) -> Module {
     reduce_with_cafs_mode(program, cafs, program.mode)
 }
 
 /// Like [`reduce_with_cafs`], carrying the evaluation mode. The mode is
 /// preserved on the returned program; a later task uses it for mode-aware
 /// reduction (recursion-aware CAF extraction in `complete` mode).
-pub fn reduce_with_cafs_mode(program: &Module, cafs: &HashSet<String>, mode: Mode) -> Module {
+pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> Module {
     let mut reducing: HashSet<String> = HashSet::new();
     let top_ctx: HashMap<String, Decl> = program
         .decls
@@ -1517,7 +1537,7 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: &HashSet<String>, mode: Mod
 /// With no CAF set, every closed top-level local is inlined (back-compat
 /// for callers that do not distinguish CAFs).
 pub fn reduce(program: &Module) -> Module {
-    reduce_with_cafs(program, &HashSet::new())
+    reduce_with_cafs(program, &|_: &str| false)
 }
 
 #[cfg(test)]
@@ -1546,14 +1566,22 @@ mod tests {
         let tokens = tokenize(&src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let typed = infer_module(&program, program.mode).unwrap();
-        typed.cafs
+        // The CAF set as a test fixture: a projection of THIS module's schemes.
+        let names: Vec<String> = typed
+            .type_env
+            .own_bodies(typed.module)
+            .iter()
+            .filter(|d| typed.type_env.is_caf(d.name(), typed.module))
+            .map(|d| d.name().to_string())
+            .collect();
+        names.into_iter().collect()
     }
 
     fn reduced_with_cafs(src: &str) -> Module {
         let tokens = tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let cafs = caf_names(src);
-        reduce_with_cafs(&program, &cafs)
+        reduce_with_cafs(&program, &|n: &str| cafs.contains(n))
     }
 
     fn contains_name(e: &Expr, name: &str) -> bool {

@@ -113,7 +113,7 @@ fn a_repeated_seat_does_not_accumulate_instances() {
     let reduced = rill_lang::reduce::reduce(&typed.ast);
     let mut t2 = typed;
     t2.ast = reduced;
-    let ir = rill_lang::lower::lower_with_cafs(&t2, &t2.cafs).unwrap();
+    let ir = rill_lang::lower::lower_with_cafs(&t2).unwrap();
 
     let mut w = rill_lang::program::WorldState::<f32, 256>::new(rill_lang::program::WorldConfig {
         ffi: Some(ffi()),

@@ -355,3 +355,99 @@ fn one_declaration_serves_several_names() {
         "both methods belong to ONE declaration"
     );
 }
+
+/// A CLOSED module holds no TRANSIENT state: §4.5.2's `Pending`/`Placeholder`
+/// are bookkeeping for a group still being inferred, and inference has finished
+/// by the time a module's table is read.
+///
+/// This is the invariant that makes the state machine safe to store: without it
+/// a reader could take an intermediate step for the answer — measured, the two
+/// pass writes left a `Placeholder`'s variable in a `Final`, producing a scheme
+/// quantified over a variable its own type did not contain (`vars=[7]`,
+/// `fv(ty)=[]`).
+#[test]
+fn a_closed_module_holds_no_transient_state() {
+    let typed = {
+        let src =
+            "module Test where\nf x = x + 1.0;\ng = f;\nh :: Int -> Int; h y = y;\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).unwrap();
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+        rill_lang::types::infer::infer_module(&p, rill_lang::mode::Mode::Complete)
+            .expect("the probe program must infer")
+    };
+    let m = typed
+        .type_env
+        .module_named("Test")
+        .and_then(|id| typed.type_env.modules.get(&id))
+        .expect("the probe module");
+    for (key, rec) in &m.values {
+        assert!(
+            rec.is_static(),
+            "`{}` in {:?} is still transient after inference: {:?}",
+            key.0,
+            key.1,
+            rec.state()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 0: CAF-ness is a property of the DECLARING module, not a flat name set
+// ---------------------------------------------------------------------------
+
+/// A name this module declares is a CAF iff THIS module's scheme for it has no
+/// parameters — never because an import happens to declare a CAF of the same
+/// name.
+///
+/// Measured before this: `TypedModule::cafs` was
+/// `{n | scheme.lam_count == 0}` over the WHOLE visible environment (it always
+/// held the Prelude's `otherwise` and `__prelude_end`), so one `String` key
+/// could not tell this module's `otherwise` from the Prelude's. A module that
+/// declared its own `otherwise` inherited the Prelude's closed-ness.
+#[test]
+fn a_local_name_is_not_closed_because_an_import_is() {
+    let typed = {
+        let src = "module Test where\notherwise = 5.0;\nspin x = otherwise + x;\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).unwrap();
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+        rill_lang::types::infer::infer_module(&p, rill_lang::mode::Mode::Complete)
+            .expect("the probe program must infer")
+    };
+    // THIS module's `otherwise` is a bare literal: closed.
+    assert!(
+        typed.type_env.is_caf("otherwise", typed.module),
+        "this module's own `otherwise = 5.0` IS closed"
+    );
+    // A definition WITH a parameter is open, whatever its name.
+    assert!(
+        !typed.type_env.is_caf("spin", typed.module),
+        "`spin x = …` has a parameter, so it is not closed"
+    );
+}
+
+/// Redefining a Prelude CAF must not leak into an import's answer: the Prelude's
+/// `otherwise` stays closed when asked FROM the Prelude, and a module's own
+/// `otherwise` is answered from that module.
+#[test]
+fn caf_ness_is_answered_by_the_declaring_module() {
+    let typed = {
+        let src = "module Test where\notherwise = \\x -> x;\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).unwrap();
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+        rill_lang::types::infer::infer_module(&p, rill_lang::mode::Mode::Complete)
+            .expect("the probe program must infer")
+    };
+    let prelude = typed
+        .type_env
+        .module_named("prelude")
+        .expect("the prelude is a module");
+    // The module's `otherwise` takes a λ, so from THIS module it is open.
+    assert!(
+        !typed.type_env.is_caf("otherwise", typed.module),
+        "this module's `otherwise = \\x -> x` takes a parameter"
+    );
+    assert!(
+        typed.type_env.is_caf("otherwise", prelude),
+        "asked FROM the Prelude, `otherwise` is the Prelude's own closed CAF"
+    );
+}

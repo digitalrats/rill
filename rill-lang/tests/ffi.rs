@@ -299,7 +299,7 @@ fn foreign_fn_lowers_to_callblock() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
-    let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
+    let ir = lower_with_cafs(&typed).unwrap();
     let gain = ir
         .builtins
         .iter()
@@ -594,7 +594,7 @@ fn combinator_sugar_lowers_positionally() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
-    let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
+    let ir = lower_with_cafs(&typed).unwrap();
     let bi = ir.builtins.iter().find(|b| b.name == "onepole").unwrap();
     // A one-pole filter has ONE control (its cutoff); the `q` slot was a
     // phantom that reached nothing and has been removed.
@@ -761,7 +761,7 @@ fn record_default_ffi_applies() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
-    let ir = rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).unwrap();
+    let ir = rill_lang::lower::lower_with_cafs(&typed).unwrap();
     let bi = ir
         .builtins
         .iter()
@@ -782,7 +782,7 @@ fn band_list_flattens_band_fields() {
     let toks = rill_lang::lexer::tokenize(src).unwrap();
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = rill_lang::types::infer::infer_module(&prog, prog.mode).unwrap();
-    let ir = rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).unwrap();
+    let ir = rill_lang::lower::lower_with_cafs(&typed).unwrap();
     let bi = ir
         .builtins
         .iter()

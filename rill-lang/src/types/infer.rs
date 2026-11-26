@@ -61,9 +61,13 @@ pub struct TypedModule {
     /// The entry definition's scheme (`decl_schemes[entry]`) replaces the old
     /// `process_ty`: lowering reads the entry's resolved type from here.
     pub decl_schemes: HashMap<String, Scheme>,
-    /// Names of closed top-level definitions (CAFs): zero λ-parameters and
-    /// zero signal input channels. Referenced by name, shared across the graph.
-    pub cafs: HashSet<String>,
+    // NO `cafs` FIELD. CAF-ness is a property of a DECLARATION, answered by the
+    // module that declares it (`TypeEnv::is_caf`), not a flat name set. Measured
+    // why the set could not work: it was `{n | scheme.lam_count == 0}` over the
+    // whole visible environment, so it always held the Prelude's `otherwise` and
+    // `__prelude_end`, and one `String` key could not tell them from a program's
+    // names. The old doc also said "zero signal input channels" — a concept this
+    // language does not have (measured: no `in_channels` anywhere).
     /// The compile-time type environment (aliases, newtypes, data types),
     /// built once here and shared with lowering.
     pub type_env: TypeEnv,
@@ -4559,6 +4563,15 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
         let prelude_module_out = pc.into_module_out();
         if let Some(m) = env.modules.get_mut(&prelude_module) {
             m.value_tys = prelude_module_out.value_tys.clone();
+            // The Prelude is a MODULE: its names answer exactly as a program's
+            // do. Without this its table stayed empty, so `is_caf("otherwise",
+            // prelude)` answered `false` for a Prelude that declares it.
+            let out_schemes: Vec<(String, Scheme)> = prelude_module_out
+                .schemes
+                .iter()
+                .map(|(n, s, _)| (n.clone(), s.clone()))
+                .collect();
+            fill_module_values(m, &out_schemes);
         }
         Some(prelude_module_out)
     } else {
@@ -4768,12 +4781,6 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // former `env.visible_bodies(module)` built the same list by scanning the
     // import graph for `Vec<Decl>` COPIES, and every field read from those
     // copies (`name`, `body`) is already on the scheme.
-    let cafs: HashSet<String> = ctx
-        .decls
-        .iter()
-        .filter(|(_, s)| s.lam_count == 0)
-        .map(|(n, _)| n.clone())
-        .collect();
 
     // `literal_types` reads only `subst`/`literal_vars`, so compute it BEFORE
     // `ctx.env` is moved out: the env is the largest field `Ctx` holds, and
@@ -4826,100 +4833,14 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // reaches them the way it reaches the Prelude's (`value_ty_at`'s import
     // walk), and nothing is special-cased by "is this the prelude".
     let mut env = ctx.env;
+    let own_schemes: Vec<(String, Scheme)> = ctx
+        .decls
+        .iter()
+        .map(|(n, s)| (n.clone(), s.clone()))
+        .collect();
     if let Some(m) = env.modules.get_mut(&ctx.module) {
         m.value_tys = ctx.value_tys.clone();
-        // ONE TABLE: every name this module answers, beside its declarations.
-        //
-        // A VALUE name is `Final` here — inference has finished, so no name of
-        // this module is `Pending` or `Placeholder` when the module closes. A
-        // record holds an INDEX because ONE declaration may introduce several
-        // names: a class introduces its methods (measured: 0 of the Prelude's 56
-        // method names appear as declarations of their own), a `data` introduces
-        // its constructors.
-        let bodies = &m.bodies;
-        let value_scheme = |name: &str| -> Option<(usize, Scheme)> {
-            let idx = bodies.iter().position(|d| {
-                matches!(
-                    d,
-                    Decl::Data { .. }
-                        | Decl::Newtype { .. }
-                        | Decl::TypeAlias { .. }
-                        | Decl::Abstract { .. }
-                        | Decl::Typeclass { .. }
-                ) && d.name() == name
-            });
-            let scheme = ctx
-                .decls
-                .iter()
-                .find(|(n, _)| n.as_str() == name)
-                .map(|(_, s)| s.clone());
-            match (idx, scheme) {
-                (Some(i), Some(s)) => Some((i, s)),
-                _ => None,
-            }
-        };
-        // An ordinary binding: its declaration is its own `Eval`/`Foreign`/...
-        for (name, scheme) in ctx.decls.iter() {
-            if m.values.contains_key(&(name.clone(), NameSpace::Value)) {
-                continue;
-            }
-            let Some(idx) = bodies.iter().position(|d| d.name() == name) else {
-                continue;
-            };
-            let explicit = bodies.get(idx).map(|d| d.sig().is_some()).unwrap_or(false);
-            m.values.insert(
-                (name.clone(), NameSpace::Value),
-                ValueDecl::new(
-                    idx,
-                    SchemeState::Final {
-                        scheme: scheme.clone(),
-                        explicit,
-                    },
-                ),
-            );
-        }
-        // Every TYPE-space declaration answers a KIND (§4.1.1).
-        for (i, d) in bodies.iter().enumerate() {
-            let (name, arity) = match d {
-                Decl::Data { name, tyvars, .. } | Decl::Abstract { name, tyvars, .. } => {
-                    (name, tyvars.len())
-                }
-                Decl::Newtype { name, tyvars, .. } => (name, tyvars.len()),
-                // A synonym's arity is how many parameters its target declares;
-                // `type Al = Double` takes none.
-                Decl::TypeAlias { name, .. } => (name, 0),
-                // A class expects exactly ONE type argument: `class C a` is `∗ → ∗`.
-                Decl::Typeclass { name, .. } => (name, 1),
-                _ => continue,
-            };
-            m.values.insert(
-                (name.clone(), NameSpace::Type),
-                ValueDecl::new(i, SchemeState::Kind(Kind::of_arity(arity))),
-            );
-        }
-        // A CONSTRUCTOR name points at its `data`/`newtype` declaration.
-        for (i, d) in bodies.iter().enumerate() {
-            let ctors: Vec<&str> = match d {
-                Decl::Data { ctors, .. } => ctors.iter().map(|c| c.name.as_str()).collect(),
-                Decl::Newtype { ctor, .. } => vec![ctor.as_str()],
-                _ => continue,
-            };
-            for cname in ctors {
-                let Some((_, scheme)) = value_scheme(cname) else {
-                    continue;
-                };
-                m.values.insert(
-                    (cname.to_string(), NameSpace::Value),
-                    ValueDecl::new(
-                        i,
-                        SchemeState::Final {
-                            scheme,
-                            explicit: true,
-                        },
-                    ),
-                );
-            }
-        }
+        fill_module_values(m, &own_schemes);
     }
     // The recorded dictionary evidence leaves inference SUBSTITUTED.
     //
@@ -4945,13 +4866,108 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
         module: ctx.module,
         main_decls: user_decls,
         decl_schemes: all_schemes,
-        cafs,
         type_env: env,
         mode,
         dict_selections,
         literal_tys,
         literal_instances: ctx.literal_instances.clone(),
     })
+}
+
+/// Fill ONE module's name table: every name it answers, with its scheme STAGE.
+///
+/// Shared by EVERY module the compiler types — the Prelude, the compiler's own
+/// modules and the program — because a module is a module: the Prelude's
+/// `otherwise` must be answerable exactly like a program's `otherwise`, and a
+/// table filled for one module but not another makes `is_caf` (and every other
+/// name query) disagree depending on which module is asked.
+///
+/// `schemes` is that module's own finished schemes: `Ctx::decls` when the module
+/// was just typed, `ModuleOut::schemes` when it was typed in an earlier pass.
+fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(String, Scheme)]) {
+    let bodies = &module.bodies;
+    let value_scheme = |name: &str| -> Option<(usize, Scheme)> {
+        let idx = bodies.iter().position(|d| {
+            matches!(
+                d,
+                Decl::Data { .. }
+                    | Decl::Newtype { .. }
+                    | Decl::TypeAlias { .. }
+                    | Decl::Abstract { .. }
+                    | Decl::Typeclass { .. }
+            ) && d.name() == name
+        });
+        let scheme = schemes
+            .iter()
+            .find(|(n, _)| n.as_str() == name)
+            .map(|(_, s)| s.clone());
+        match (idx, scheme) {
+            (Some(i), Some(s)) => Some((i, s)),
+            _ => None,
+        }
+    };
+    // An ordinary binding: its declaration is its own `Eval`/`Foreign`/…
+    for (name, scheme) in schemes {
+        if module
+            .values
+            .contains_key(&(name.clone(), NameSpace::Value))
+        {
+            continue;
+        }
+        let Some(idx) = bodies.iter().position(|d| d.name() == name) else {
+            continue;
+        };
+        let explicit = bodies.get(idx).map(|d| d.sig().is_some()).unwrap_or(false);
+        module.values.insert(
+            (name.clone(), NameSpace::Value),
+            ValueDecl::new(
+                idx,
+                SchemeState::Final {
+                    scheme: scheme.clone(),
+                    explicit,
+                },
+            ),
+        );
+    }
+    // Every TYPE-space declaration answers a KIND (§4.1.1).
+    for (i, d) in bodies.iter().enumerate() {
+        let (name, arity) = match d {
+            Decl::Data { name, tyvars, .. } | Decl::Abstract { name, tyvars, .. } => {
+                (name, tyvars.len())
+            }
+            Decl::Newtype { name, tyvars, .. } => (name, tyvars.len()),
+            Decl::TypeAlias { name, .. } => (name, 0),
+            Decl::Typeclass { name, .. } => (name, 1),
+            _ => continue,
+        };
+        module.values.insert(
+            (name.clone(), NameSpace::Type),
+            ValueDecl::new(i, SchemeState::Kind(Kind::of_arity(arity))),
+        );
+    }
+    // A CONSTRUCTOR name points at its `data`/`newtype` declaration.
+    for (i, d) in bodies.iter().enumerate() {
+        let ctors: Vec<&str> = match d {
+            Decl::Data { ctors, .. } => ctors.iter().map(|c| c.name.as_str()).collect(),
+            Decl::Newtype { ctor, .. } => vec![ctor.as_str()],
+            _ => continue,
+        };
+        for cname in ctors {
+            let Some((_, scheme)) = value_scheme(cname) else {
+                continue;
+            };
+            module.values.insert(
+                (cname.to_string(), NameSpace::Value),
+                ValueDecl::new(
+                    i,
+                    SchemeState::Final {
+                        scheme,
+                        explicit: true,
+                    },
+                ),
+            );
+        }
+    }
 }
 
 /// The type each literal's `fromInteger`/`fromRational` finally produced, read
@@ -13932,14 +13948,14 @@ mod tests {
     fn closed_top_level_local_is_caf() {
         // osc = sine 440 0.5 0  (0 input channels, 0 λ-params) -> CAF
         let typed = ty_with("osc = sine 440 0.5 0; foo = 0.5 * 0.5").unwrap();
-        assert!(typed.cafs.contains("osc"));
+        assert!(typed.type_env.is_caf("osc", typed.module));
     }
 
     #[test]
     fn open_block_is_not_caf() {
         // gain x = x * 0.5  (has a λ-param) -> macro, not CAF
         let typed = ty_with("gain x = x * 0.5; foo = gain 0.5").unwrap();
-        assert!(!typed.cafs.contains("gain"));
+        assert!(!typed.type_env.is_caf("gain", typed.module));
     }
 
     #[test]
@@ -13953,8 +13969,8 @@ mod tests {
             "osc = sine 440 0.5 0; voice amp = osc * bufferFromDouble amp; foo = voice 0.5",
         )
         .unwrap();
-        assert!(typed.cafs.contains("osc"));
-        assert!(!typed.cafs.contains("voice"));
+        assert!(typed.type_env.is_caf("osc", typed.module));
+        assert!(!typed.type_env.is_caf("voice", typed.module));
     }
 
     #[test]

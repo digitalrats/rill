@@ -24,8 +24,12 @@ fn compile_ir(src: &str, mode: Mode) -> Ir {
     let mut program = rill_lang::parser::parse(&tokens, src.as_bytes()).expect("parse");
     program.mode = mode;
     let mut typed = rill_lang::types::infer::infer_module(&program, mode).expect("infer");
-    typed.ast = rill_lang::reduce::reduce_with_cafs_mode(&typed.ast, &typed.cafs, typed.mode);
-    rill_lang::lower::lower_with_cafs(&typed, &typed.cafs).expect("lower")
+    typed.ast = rill_lang::reduce::reduce_with_cafs_mode(
+        &typed.ast,
+        &|n: &str| typed.type_env.is_caf(n, typed.module),
+        typed.mode,
+    );
+    rill_lang::lower::lower_with_cafs(&typed).expect("lower")
 }
 
 #[test]

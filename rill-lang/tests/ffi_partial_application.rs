@@ -70,7 +70,7 @@ fn partial_application_keeps_scalars_folded() {
     // The compile pipeline reduces before lowering: `fp` is inlined at its use
     // site, so `main = fp (…)` is an ordinary buffer application.
     typed.ast = rill_lang::reduce::reduce(&typed.ast);
-    let ir = lower_with_cafs(&typed, &typed.cafs).unwrap();
+    let ir = lower_with_cafs(&typed).unwrap();
     let bi = ir
         .builtins
         .iter()
