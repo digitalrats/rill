@@ -4528,12 +4528,16 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
         .filter(|d| matches!(d, crate::ast::Decl::Eval { .. }))
         .map(|d| d.name())
         .collect();
-    let all_prelude_bodies = env.compiler_module_bodies();
-    let prelude_decls: Vec<crate::ast::Decl> = all_prelude_bodies
-        .iter()
-        .filter(|d| !user_value_names.contains(d.name()))
-        .cloned()
-        .collect();
+    // NO `prelude_decls`. It USED to build a flat list — every compiler module's
+    // body except a name the program also defines — and MEASURED as dead: the
+    // binding is computed and never read (its only appearance was its own
+    // definition). The Prelude is a MODULE, and a reader reaches its bodies
+    // through `ModuleInfo::bodies` from `prelude`'s own id; a flat copy beside
+    // that is the shape this pipeline keeps removing.
+    //
+    // The program's OVERRIDE rule stays where it belongs — in resolution, where
+    // a local declaration shadows an import (§5.5.2) — instead of being applied
+    // by dropping names from a list.
     // One module out: the Prelude is exactly a module whose declarations come
     // from the compiler rather than the source file. It gets `Ctx::for_module`
     // like any other, which is what keeps the fresh-vs-accumulated split in ONE
