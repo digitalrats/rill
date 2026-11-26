@@ -3757,24 +3757,6 @@ fn curry_expr(e: &mut Expr) {
             // and then apply `b` to its result (measured: "`__gcd` expects 2
             // argument(s), got 1").
             let kernel = match e.flatten_apply() {
-                // MEASUREMENT TOGGLE (RILL_NO_SHOW_KERNEL): a `__show_*`
-                // spelling that IS a `Decl::Builtin` must stay a plain `Ref`, so
-                // resolution finds the declaration through the module chain
-                // instead of a parser-side table.
-                (Expr::Ref(name, _), _) if std::env::var("RILL_SHOW_AS_REF").is_ok() => {
-                    match Kernel::from_reserved_spelling(name) {
-                        Some(
-                            Kernel::ShowInt
-                            | Kernel::ShowInteger
-                            | Kernel::ShowDouble
-                            | Kernel::ShowBool
-                            | Kernel::ShowChar
-                            | Kernel::ShowString
-                            | Kernel::ShowList,
-                        ) => None,
-                        other => other,
-                    }
-                }
                 (Expr::Ref(name, _), _) => Kernel::from_reserved_spelling(name),
                 _ => None,
             };

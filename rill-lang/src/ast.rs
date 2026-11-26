@@ -471,27 +471,26 @@ pub enum Kernel {
     IntegerToBytes,
     /// The inverse (`__integer_from_bytes`): those bytes back to the exact value.
     IntegerFromBytes,
-    /// Render a value as the `String` its `Show` instance produces
-    /// (`__show_double`, `__show_int`, `__show_integer`, `__show_bool`,
-    /// `__show_string`).
+    /// Render a NUMBER as the `String` its `Show` instance produces
+    /// (`__show_double`, `__show_int`, `__show_integer`).
     ///
-    /// One variant per rendering rule, not one per class: `Show`'s instances
-    /// differ in the PAYLOAD they read (an `f64`, an `i64`, a `BigInt`, a
-    /// constructor tag, a `String`), so the kernel is chosen where the instance
-    /// body is written and the class supplies only the type-directed dispatch.
+    /// One variant per rendering rule, not one per class: `Show`'s numeric
+    /// instances differ in the PAYLOAD they read (an `f64`, an `i64`, a
+    /// `BigInt`), so the kernel is chosen where the instance body is written and
+    /// the class supplies only the type-directed dispatch.
+    ///
+    /// There is deliberately NO `ShowBool`/`ShowChar`/`ShowString`/`ShowList`
+    /// here. Every one of those is EXPRESSIBLE in the language and is written as
+    /// a prelude declaration: a `Bool` is its constructor spelling (§6.3.3's
+    /// derived `show` for a nullary sum), a character's rendering is a `case`
+    /// over the §2.6 escapes, and the list structure is a `fold` + the class
+    /// default `showList`. Each was MEASURED against GHC 9.10.3 and needed
+    /// nothing a program cannot write.
     ShowDouble,
     /// See [`Kernel::ShowDouble`].
     ShowInt,
     /// See [`Kernel::ShowDouble`].
     ShowInteger,
-    /// See [`Kernel::ShowDouble`].
-    ShowBool,
-    /// See [`Kernel::ShowDouble`].
-    ShowString,
-    /// `__show_char` — `Char`'s `Show`, quoted.
-    ShowChar,
-    /// `__show_list` — the list `Show`, brackets and separators.
-    ShowList,
 }
 
 impl Kernel {
@@ -512,10 +511,6 @@ impl Kernel {
             Kernel::ShowDouble => crate::ir::SHOW_DOUBLE_PRIMITIVE,
             Kernel::ShowInt => crate::ir::SHOW_INT_PRIMITIVE,
             Kernel::ShowInteger => crate::ir::SHOW_INTEGER_PRIMITIVE,
-            Kernel::ShowBool => crate::ir::SHOW_BOOL_PRIMITIVE,
-            Kernel::ShowString => crate::ir::SHOW_STRING_PRIMITIVE,
-            Kernel::ShowChar => crate::ir::SHOW_CHAR_PRIMITIVE,
-            Kernel::ShowList => crate::ir::SHOW_LIST_PRIMITIVE,
         }
     }
 
@@ -536,10 +531,6 @@ impl Kernel {
             crate::ir::SHOW_DOUBLE_PRIMITIVE => Some(Kernel::ShowDouble),
             crate::ir::SHOW_INT_PRIMITIVE => Some(Kernel::ShowInt),
             crate::ir::SHOW_INTEGER_PRIMITIVE => Some(Kernel::ShowInteger),
-            crate::ir::SHOW_BOOL_PRIMITIVE => Some(Kernel::ShowBool),
-            crate::ir::SHOW_STRING_PRIMITIVE => Some(Kernel::ShowString),
-            crate::ir::SHOW_CHAR_PRIMITIVE => Some(Kernel::ShowChar),
-            crate::ir::SHOW_LIST_PRIMITIVE => Some(Kernel::ShowList),
             _ => None,
         }
     }

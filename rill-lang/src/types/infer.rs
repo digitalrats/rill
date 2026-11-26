@@ -10394,11 +10394,7 @@ fn infer_kernel(
         // nothing to infer beyond checking the operand.
         crate::ast::Kernel::ShowDouble
         | crate::ast::Kernel::ShowInt
-        | crate::ast::Kernel::ShowInteger
-        | crate::ast::Kernel::ShowBool
-        | crate::ast::Kernel::ShowChar
-        | crate::ast::Kernel::ShowList
-        | crate::ast::Kernel::ShowString => {
+        | crate::ast::Kernel::ShowInteger => {
             let (from, what) = match kernel {
                 // The LIFTED types, spelled the one way the registry does:
                 // `Con("Double")` / `Con("Int")` (both are `data` with `D#`/`I#`
@@ -10414,23 +10410,6 @@ fn infer_kernel(
                 crate::ast::Kernel::ShowInteger => {
                     (ValueTy::Con(ctx.env.intern("Integer"), vec![]), "`Integer`")
                 }
-                crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(&ctx.env), "`Bool`"),
-                crate::ast::Kernel::ShowChar => {
-                    (ValueTy::Con(ctx.env.intern("Char"), vec![]), "`Char`")
-                }
-                // The list instance: the operand is a list, and the ELEMENT's
-                // `show` already produced each rendered element.
-                // The operand is `[a]` for the instance's OWN `a`: the kernel
-                // takes whatever element the `Show a` context supplied, so the
-                // element is a FRESH variable rather than an empty application
-                // (an empty `[]` does not unify with `[Char]`).
-                crate::ast::Kernel::ShowList => (
-                    ValueTy::Con(
-                        ctx.env.intern(crate::types::ty::LIST_TY),
-                        vec![ctx.fresh_vty()],
-                    ),
-                    "a list",
-                ),
                 _ => (ValueTy::string_ty(&ctx.env), "`String`"),
             };
             if args.len() != 1 {
@@ -13448,20 +13427,6 @@ fn infer_collection_call(
             }
             let _ = arg_vty(ctx, 0)?;
             let _ = arg_vty(ctx, 1)?;
-            Ok(ValueTy::string_ty(&ctx.env))
-        }
-        "show_string" => {
-            if args.len() != 1 {
-                return Err(arity_err("1", args.len()));
-            }
-            let a = arg_vty(ctx, 0)?;
-            unify_value(
-                &ctx.env,
-                &ValueTy::string_ty(&ctx.env),
-                &a,
-                &mut ctx.subst,
-                args[0].span(),
-            )?;
             Ok(ValueTy::string_ty(&ctx.env))
         }
         "list" => {

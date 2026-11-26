@@ -2098,8 +2098,8 @@ impl<'a> Lowerer<'a> {
         Ok((dst, ValueTy::int_ty(&self.env)))
     }
 
-    /// Lower a `Show` rendering kernel (`__show_double`, `__show_int`,
-    /// `__show_integer`, `__show_bool`, `__show_string`).
+    /// Lower a NUMERIC `Show` rendering kernel (`__show_double`, `__show_int`,
+    /// `__show_integer`).
     ///
     /// The operand type is FIXED by the kernel, so there is no class variable
     /// and no instance to select: the PRELUDE's instance body states which
@@ -2134,29 +2134,10 @@ impl<'a> Lowerer<'a> {
                 ValueTy::Con(self.env.intern("Integer"), vec![]),
                 ValueBuiltinOp::ShowInteger,
             ),
-            crate::ast::Kernel::ShowBool => (ValueTy::bool_ty(&self.env), ValueBuiltinOp::ShowBool),
-            // `Char`: the operand is the DECLARED type `Con("Char", [])`, not a
-            // leaf, because `Char` is `data Char = C# Char#`.
-            crate::ast::Kernel::ShowChar => (
-                ValueTy::Con(self.env.intern("Char"), vec![]),
-                ValueBuiltinOp::ShowChar,
-            ),
-            // The LIST instance: its operand is `[a]`, and the element's own
-            // `show` is applied by the body before this kernel sees the result.
-            // `__show_list` is `showList`'s DEFAULT, and its operand is the
-            // ELEMENTS ALREADY RENDERED (`map show xs`), so the list is
-            // `List String` — `[Char]` is `String`. Spelling it `List` with no
-            // argument made the kernel's operand an unresolved variable, and
-            // `map show xs` (a `List String`) then could not unify with it
-            // (the occurs-check reported a self-referential `Con(#0, [Var])`).
-            crate::ast::Kernel::ShowList => (
-                ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
-                    vec![ValueTy::string_ty(&self.env)],
-                ),
-                ValueBuiltinOp::ShowList,
-            ),
-            _ => (ValueTy::string_ty(&self.env), ValueBuiltinOp::ShowString),
+            // Every OTHER kernel has its own lowering below, and the callers
+            // above route on the same set — so reaching here with one of them
+            // would be a dispatch bug, not a program error.
+            other => unreachable!("`{}` is not a numeric Show kernel", other.spelling()),
         };
         let (src, _) = self.lower_value_expected(&call_args[0], Some(&operand_ty))?;
         // One argument, one application.
@@ -3114,11 +3095,7 @@ impl<'a> Lowerer<'a> {
                 }
                 crate::ast::Kernel::ShowDouble
                 | crate::ast::Kernel::ShowInt
-                | crate::ast::Kernel::ShowInteger
-                | crate::ast::Kernel::ShowBool
-                | crate::ast::Kernel::ShowChar
-                | crate::ast::Kernel::ShowList
-                | crate::ast::Kernel::ShowString => {
+                | crate::ast::Kernel::ShowInteger => {
                     self.lower_show_kernel(*kernel, call_args, *span)
                 }
             },
@@ -3289,11 +3266,7 @@ impl<'a> Lowerer<'a> {
                         }
                         crate::ast::Kernel::ShowDouble
                         | crate::ast::Kernel::ShowInt
-                        | crate::ast::Kernel::ShowInteger
-                        | crate::ast::Kernel::ShowBool
-                        | crate::ast::Kernel::ShowChar
-                        | crate::ast::Kernel::ShowList
-                        | crate::ast::Kernel::ShowString => {
+                        | crate::ast::Kernel::ShowInteger => {
                             self.lower_show_kernel(kernel, call_args, *span)
                         }
                     };

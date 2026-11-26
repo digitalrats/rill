@@ -114,47 +114,6 @@ pub enum ValueBuiltinOp {
     /// Render an `Integer` as a String (`show_integer`): the exact decimal
     /// expansion of the arbitrary-precision value.
     ShowInteger,
-    /// Render a Bool as a String (`show_bool`): `True` → `"True"`,
-    /// `False` → `"False"` (the Haskell constructor spelling).
-    ShowBool,
-    /// Render a String as a String (`show_string`): the Rust `{:?}` form —
-    /// quoted, with `"`/`\`/control escapes and NON-ASCII PASSED THROUGH as
-    /// UTF-8 text.
-    ///
-    /// MEASURED DIVERGENCE from GHC 9.10.3, recorded deliberately: GHC's
-    /// `show "λ"` is `"\955"` (every non-printable-ASCII char becomes a decimal
-    /// escape), so its output is pure 7-bit ASCII. rill keeps the UTF-8 text
-    /// because the payload IS UTF-8 (`Value::String(String)`), and re-encoding a
-    /// correct string into escapes loses the information the type carries. The
-    /// divergence is confined to this ONE kernel: replacing the body with GHC's
-    /// `showLitChar` rule is a one-function change, and no test pins the current
-    /// spelling of a non-ASCII string.
-    ShowString,
-    /// `__show_char` — `Char`'s `Show`: the character QUOTED, with escapes.
-    ///
-    /// Haskell 2010 §6.1.2 makes a character literal a constructor of `Char`,
-    /// and the Prelude's `Show Char` prints it the way the source writes it
-    /// (`show 'a'` is `"'a'"`). The quoting lives HERE rather than in the list
-    /// instance so `show "ab"` gets it per element.
-    ShowChar,
-    /// `__show_list` — the list `Show`: `[a]` with `Show a`.
-    ///
-    /// The ELEMENT's `show` is supplied by the instance, so this kernel only
-    /// decides the brackets and separators a list prints with.
-    ShowList,
-    /// `__show_chars` — the ATOM renderer for characters: a `List Char` in the
-    /// literal form (§6.1.2), i.e. quoted with the lexical escapes.
-    ///
-    /// ONE primitive for `show 'a'` and for `showList "ab"`, because `String` is
-    /// `type String = [Char]` and rill inherits GHC's indistinguishability of
-    /// synonyms — measured, both spellings have the SAME value type. The
-    /// difference between the two calls is the LIST LENGTH, not the operation.
-    ///
-    /// The list STRUCTURE (`[`, `,`, `]`, the spine walk) is NOT here: it is
-    /// expressible in the language, and the prelude's own `show_list_render`
-    /// already does it with `fold` + `concat_string` — measured to produce
-    /// `[1.0,2.0]`. Only the atom needs a primitive.
-    ShowChars,
     // ---- Unary numeric primitives, ONE PER (operation, representation) ----
     //
     // The shape `ShowInt`/`ShowInteger` already uses. NOT one kernel per
@@ -316,7 +275,6 @@ impl ValueBuiltinOp {
             "concat_map" => ConcatMap,
             "append_list" => AppendList,
             "concat_string" => ConcatString,
-            "show_string" => ShowString,
             "arrayFromList" => ArrayFromList,
             "arrayBounds" => ArrayBounds,
             "arrayElems" => ArrayElems,
@@ -344,7 +302,6 @@ impl ValueBuiltinOp {
             "__signum_int" => SignumInt,
             "__signum_integer" => SignumInteger,
             "__signum_double" => SignumDouble,
-            "__show_chars" => ShowChars,
             _ => return None,
         })
     }
@@ -357,9 +314,8 @@ impl ValueBuiltinOp {
             // Unary.
             Length | Head | Tail | ArrayBounds | ArrayElems | ListRange | ArrayFromBuffer
             | BufferFromArray | BufferFromDouble | ShowDouble | ShowInt | ShowInteger
-            | ShowBool | ShowString | ShowChar | ShowList | ShowChars | NegateInt
-            | NegateInteger | NegateDouble | AbsInt | AbsInteger | AbsDouble | SignumInt
-            | SignumInteger | SignumDouble => 1,
+            | NegateInt | NegateInteger | NegateDouble | AbsInt | AbsInteger | AbsDouble
+            | SignumInt | SignumInteger | SignumDouble => 1,
             // Binary.
             Cons | LazyCons | Map | Filter | ConcatMap | AppendList | ConcatString
             | ArrayFromList | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate => 2,
@@ -766,14 +722,6 @@ pub const SHOW_DOUBLE_PRIMITIVE: &str = "__show_double";
 pub const SHOW_INT_PRIMITIVE: &str = "__show_int";
 /// See [`SHOW_DOUBLE_PRIMITIVE`].
 pub const SHOW_INTEGER_PRIMITIVE: &str = "__show_integer";
-/// See [`SHOW_DOUBLE_PRIMITIVE`].
-pub const SHOW_BOOL_PRIMITIVE: &str = "__show_bool";
-/// See [`SHOW_DOUBLE_PRIMITIVE`].
-pub const SHOW_STRING_PRIMITIVE: &str = "__show_string";
-/// `Char`'s `Show` primitive: the character, quoted.
-pub const SHOW_CHAR_PRIMITIVE: &str = "__show_char";
-/// The list `Show` primitive: brackets and separators.
-pub const SHOW_LIST_PRIMITIVE: &str = "__show_list";
 
 /// The literal-constructor choice (`__integer_tag n`): 0 when `n` fits `Int#`
 /// (so a literal would be `IS`), 1 when it is positive and too large (`IP`),
@@ -2400,11 +2348,6 @@ mod value_builtin_tests {
             ValueBuiltinOp::ShowDouble,
             ValueBuiltinOp::ShowInt,
             ValueBuiltinOp::ShowInteger,
-            ValueBuiltinOp::ShowBool,
-            ValueBuiltinOp::ShowChar,
-            ValueBuiltinOp::ShowList,
-            ValueBuiltinOp::ShowString,
-            ValueBuiltinOp::ShowChars,
             ValueBuiltinOp::ArrayFromList,
             ValueBuiltinOp::ArrayBounds,
             ValueBuiltinOp::ArrayElems,
@@ -2420,7 +2363,6 @@ mod value_builtin_tests {
             ValueBuiltinOp::ArraySeed,
             ValueBuiltinOp::Gcd,
             ValueBuiltinOp::RatioPercent,
-            ValueBuiltinOp::ShowString,
             ValueBuiltinOp::NegateInt,
             ValueBuiltinOp::NegateInteger,
             ValueBuiltinOp::NegateDouble,
