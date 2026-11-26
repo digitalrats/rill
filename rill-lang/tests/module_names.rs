@@ -247,3 +247,111 @@ fn an_ir_names_the_module_it_is() {
         "the IR's module must be the module that was compiled"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 0: ONE table per module — declaration + scheme STATE
+// ---------------------------------------------------------------------------
+
+/// A name's record answers the DECLARATION and the SCHEME together, and the
+/// scheme says which STAGE it is in (§4.5.2).
+///
+/// Measured before this: `ModuleInfo::bodies` held declarations, `decl_schemes`
+/// held schemes in a flat `HashMap<String, Scheme>` **with no module in the
+/// key**, and lowering fetched one declaration's two halves with four separate
+/// calls (`decl_of_cloned`, `fn_param_tys`, `decl_result_tys`,
+/// `shared_cell_ty`) — four tables for one fact, which is how a program's
+/// `concat_string` re-pointed the Prelude's `show`.
+#[test]
+fn a_name_answers_its_declaration_and_its_scheme_state() {
+    let typed = {
+        let src = "module Test where\nf x = x + 1.0;\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).unwrap();
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+        rill_lang::types::infer::infer_module(&p, rill_lang::mode::Mode::Complete)
+            .expect("the probe program must infer")
+    };
+
+    let rec = typed
+        .type_env
+        .value_of("f", typed.module)
+        .expect("`f` is a declaration of this module");
+    assert_eq!(
+        typed.type_env.own_bodies(typed.module)[rec.decl_index()].name(),
+        "f",
+        "the record points at the declaration that introduced the name"
+    );
+    assert!(
+        rec.is_final(),
+        "after inference the scheme is Final, not Pending/Placeholder"
+    );
+    assert!(
+        !rec.is_explicit(),
+        "`f x = x + 1.0` wrote no signature, so its scheme was inferred"
+    );
+}
+
+/// A class METHOD has no `Decl` of its own — measured, 0 of the Prelude's 56
+/// method names appear as declarations in `bodies` — and it answers through the
+/// class that introduced it, with the class's KIND-level declaration beside it.
+#[test]
+fn a_class_method_answers_through_its_class() {
+    let typed = {
+        let src = "module Test where\nclass C a where { m :: a -> Int };\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).unwrap();
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+        rill_lang::types::infer::infer_module(&p, rill_lang::mode::Mode::Complete)
+            .expect("the probe program must infer")
+    };
+    let m = typed
+        .type_env
+        .value_of("m", typed.module)
+        .expect("`m` is a value name introduced by `class C`");
+    assert_eq!(
+        typed.type_env.own_bodies(typed.module)[m.decl_index()].name(),
+        "C",
+        "a method's declaration is the CLASS declaration"
+    );
+}
+
+/// A TYPE-space name answers a KIND, not a value type (§4.1.1): `class C a` has
+/// no value, its answer is `∗ → ∗`.
+#[test]
+fn a_type_name_answers_a_kind() {
+    let typed = {
+        let src = "module Test where\nclass C a where { m :: a -> Int };\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).unwrap();
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+        rill_lang::types::infer::infer_module(&p, rill_lang::mode::Mode::Complete)
+            .expect("the probe program must infer")
+    };
+    let c = typed
+        .type_env
+        .value_of("C", typed.module)
+        .expect("`C` is a type-space declaration");
+    assert!(
+        c.is_kind(),
+        "a class answers a KIND, not a value scheme: {c:?}"
+    );
+}
+
+/// One declaration, several names: `class C a where { m :: …; n :: … }` is ONE
+/// declaration and TWO value names, so both records point at the SAME
+/// declaration and each carries its own scheme.
+#[test]
+fn one_declaration_serves_several_names() {
+    let typed = {
+        let src =
+            "module Test where\nclass C a where { m :: a -> Int; n :: a -> Int };\nmain = 1.0;";
+        let toks = rill_lang::lexer::tokenize(src).unwrap();
+        let p = rill_lang::parser::parse(&toks, src.as_bytes()).unwrap();
+        rill_lang::types::infer::infer_module(&p, rill_lang::mode::Mode::Complete)
+            .expect("the probe program must infer")
+    };
+    let m = typed.type_env.value_of("m", typed.module).expect("m");
+    let n = typed.type_env.value_of("n", typed.module).expect("n");
+    assert_eq!(
+        m.decl_index(),
+        n.decl_index(),
+        "both methods belong to ONE declaration"
+    );
+}

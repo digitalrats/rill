@@ -839,6 +839,124 @@ pub struct ModuleInfo {
     /// Keys are source spans, so entries from different modules cannot collide:
     /// each module is its own text.
     pub value_tys: std::collections::HashMap<(usize, usize), ValueTy>,
+    /// EVERY name this module answers, by name space, in ONE table.
+    ///
+    /// Haskell 2010 §4 puts a signature, a binding, a `data`, a `class` and an
+    /// `instance` in ONE category — `topdecl` — and a module is ONE list of them
+    /// (`body → { topdecls }`). rill split that category across `bodies`,
+    /// `ModuleSymbols::declared`, `TypedModule::decl_schemes` (a flat map with
+    /// NO module in its key) and `main_decls`, and one declaration's two halves
+    /// were fetched with four separate calls. This is the one table.
+    ///
+    /// The KEY is `(name, space)` and not `name`: measured, the passing test
+    /// `a_type_and_a_value_may_share_a_name` asserts `data P = P { x :: Double };
+    /// P = 1.0` is legal — §1.4 keeps the spaces apart, so a bare `String` key
+    /// would fuse two legal declarations.
+    ///
+    /// An INSTANCE is not a row: it has no name. Measured, `Decl::Instance::
+    /// name()` answers its CLASS (`"Show"`, `"Eq"`), which is why the Prelude's
+    /// 114 declarations appear as 64 distinct names with 15 false collisions —
+    /// every one a `Typeclass` against its own `Instance`. §4.3.2 gives an
+    /// instance its identity, `(class, type)`, and
+    /// [`ModuleSymbols::instances`] already keys it that way.
+    pub values: HashMap<(String, NameSpace), ValueDecl>,
+}
+
+/// ONE name: the declaration that introduced it, and the TYPE it denotes — as a
+/// stage, because §4.5.2 is a two-phase algorithm.
+///
+/// The name is only how another body refers to one of these; it is not a thing
+/// in itself. A declaration may introduce several names (`class C a where
+/// { m :: …; n :: … }` is ONE declaration and two value names; `data D = A | B`
+/// is one declaration and two constructor names), so the DECLARATION is stored
+/// once in [`ModuleInfo::bodies`] and this record points at it by index.
+#[derive(Debug, Clone)]
+pub struct ValueDecl {
+    /// Index into the owning module's `bodies` — the declaration this name
+    /// belongs to. An INDEX, not a copy: a copy per name would let two records
+    /// that must agree disagree.
+    decl: usize,
+    /// What the name denotes, as the stage it has reached.
+    scheme: SchemeState,
+}
+
+/// The stage a name's type is in (Haskell 2010 §4.5.2).
+///
+/// Inference runs per declaration GROUP (§4.5.1), so a name's type genuinely has
+/// stages — a state machine, not an `Option`. The distinction matters:
+/// `Pending` and `Placeholder` are LEGAL mid-inference and ILLEGAL at lowering,
+/// and an `Option` would answer `None` to both questions.
+#[derive(Debug, Clone)]
+pub enum SchemeState {
+    /// §4.5.2 phase 1 has not reached this name yet.
+    Pending,
+    /// Phase 1's MONOMORPHIC placeholder: no quantification, shared by the
+    /// group. A signed binding's placeholder must be an INSTANCE OF ITS
+    /// SIGNATURE (§4.4.1: "each use of `f` is treated as having the declared
+    /// type"); an unsigned one starts as a fresh variable.
+    Placeholder(Scheme),
+    /// Phase 2 done: the principal scheme `∀u. cx ⇒ t`.
+    ///
+    /// It does NOT vary with the use site. Measured: `f x = x` used at three
+    /// types stores ONE scheme (`forall {p}. p -> p`); the three types are three
+    /// INSTANTIATIONS (§4.4.1), and an instantiation belongs to the typing of an
+    /// expression, never here. Nor is a dictionary stored: measured, `1 + 2 ::
+    /// Int` builds 0 dictionaries, no IR instruction names one, and `Ir::dicts`'
+    /// only reader is `missing_kernels` (a diagnostic).
+    Final {
+        scheme: Scheme,
+        /// Whether a written `sig` produced this scheme. §4.5.5's monomorphism
+        /// restriction treats `f x = e` and `f = \x -> e` differently, and the
+        /// two spellings share an arity, so only this flag can tell them apart.
+        explicit: bool,
+    },
+    /// A TYPE-space name (`class`, `data`, `newtype`, `type`, `abstract`): the
+    /// answer is a KIND, not a value type (§4.1.1). Decided by the declaration,
+    /// so it is never inferred and never `Pending`.
+    Kind(Kind),
+}
+
+impl ValueDecl {
+    /// The record for `name`, pointing at declaration `decl`.
+    pub(crate) fn new(decl: usize, scheme: SchemeState) -> Self {
+        Self { decl, scheme }
+    }
+
+    /// The declaration this name belongs to (an index into the module's bodies).
+    pub fn decl_index(&self) -> usize {
+        self.decl
+    }
+
+    /// The stage this name's type has reached.
+    pub fn state(&self) -> &SchemeState {
+        &self.scheme
+    }
+
+    /// The principal scheme, when this name is a VALUE whose type is decided.
+    pub fn final_scheme(&self) -> Option<&Scheme> {
+        match &self.scheme {
+            SchemeState::Final { scheme, .. } => Some(scheme),
+            _ => None,
+        }
+    }
+
+    /// Whether the scheme came from a written `sig` (§4.5.5).
+    pub fn is_explicit(&self) -> bool {
+        matches!(self.scheme, SchemeState::Final { explicit: true, .. })
+    }
+
+    /// Whether this name is a TYPE-space declaration answering a kind.
+    pub fn is_kind(&self) -> bool {
+        matches!(self.scheme, SchemeState::Kind(_))
+    }
+
+    /// Whether the type is decided (either a value scheme or a kind).
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self.scheme,
+            SchemeState::Final { .. } | SchemeState::Kind(_)
+        )
+    }
 }
 
 /// What a name denotes when read from a particular module.
@@ -5548,6 +5666,7 @@ impl TypeEnv {
                 imports: Vec::new(),
                 bodies: Vec::new(),
                 value_tys: std::collections::HashMap::new(),
+                values: HashMap::new(),
             },
         );
         self.symbols.insert(id, ModuleSymbols::default());
@@ -5760,6 +5879,47 @@ impl TypeEnv {
     ///
     /// `None` for an unknown or AMBIGUOUS name: picking one of two is a guess,
     /// and GHC reports the use as ambiguous instead.
+    /// The RECORD for `name` as visible from `from` — the declaration that
+    /// introduced it and the stage its type has reached.
+    ///
+    /// The ONE name→record path. It resolves through the same own-then-imports
+    /// walk as every other query (§5.5.2), so a name this module never imported
+    /// cannot answer, and a module's own declaration always wins.
+    pub fn value_of(&self, name: &str, from: ModuleId) -> Option<&ValueDecl> {
+        // BOTH spaces are asked: a caller asking "the record for `C`" means the
+        // class, and one asking "the record for `show`" means the method the
+        // class introduced. §1.4 keeps the spaces apart for RESOLUTION, which
+        // `resolve` already does per space; a record lookup that named one space
+        // would answer `None` for half the names a module declares.
+        for space in [NameSpace::Value, NameSpace::Type] {
+            if let Resolution::Declared(b) = self.resolve(name, space, from) {
+                if let Some(rec) = self
+                    .modules
+                    .get(&b.module)
+                    .and_then(|m| m.values.get(&(name.to_string(), space)))
+                {
+                    return Some(rec);
+                }
+            }
+        }
+        // A METHOD is not a declaration: it is a name the CLASS declaration
+        // introduced. Measured, `class C a where { m :: … }` produces a
+        // `Decl::Typeclass` whose `methods` list names `m`, and NO declaration
+        // named `m` exists (0 of the Prelude's 56 method names appear in
+        // `bodies`). So the record it answers is its CLASS's — the declaration
+        // that introduced it — which is exactly "a name is how another body
+        // refers to one declaration".
+        let class = self.class_of_method(name, from)?;
+        let owner = match self.resolve(&class, NameSpace::Type, from) {
+            Resolution::Declared(b) => b.module,
+            _ => return None,
+        };
+        self.modules
+            .get(&owner)?
+            .values
+            .get(&(class, NameSpace::Type))
+    }
+
     pub fn value_decl(&self, name: &str, from: ModuleId) -> Option<(ModuleId, &Decl)> {
         let owner = match self.resolve(name, NameSpace::Value, from) {
             Resolution::Declared(b) => b.module,

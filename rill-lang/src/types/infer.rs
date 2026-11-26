@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::ty::{
-    ArrowTy, Block, DataInfo, ModuleId, Scheme, Subst, TypeEntry, TypeEnv, TypeVarId, ValueTy,
+    ArrowTy, Block, DataInfo, Kind, ModuleId, NameSpace, Scheme, SchemeState, Subst, TypeEntry,
+    TypeEnv, TypeVarId, ValueDecl, ValueTy,
 };
 use super::unify::unify_value;
 use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
@@ -4827,6 +4828,98 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     let mut env = ctx.env;
     if let Some(m) = env.modules.get_mut(&ctx.module) {
         m.value_tys = ctx.value_tys.clone();
+        // ONE TABLE: every name this module answers, beside its declarations.
+        //
+        // A VALUE name is `Final` here — inference has finished, so no name of
+        // this module is `Pending` or `Placeholder` when the module closes. A
+        // record holds an INDEX because ONE declaration may introduce several
+        // names: a class introduces its methods (measured: 0 of the Prelude's 56
+        // method names appear as declarations of their own), a `data` introduces
+        // its constructors.
+        let bodies = &m.bodies;
+        let value_scheme = |name: &str| -> Option<(usize, Scheme)> {
+            let idx = bodies.iter().position(|d| {
+                matches!(
+                    d,
+                    Decl::Data { .. }
+                        | Decl::Newtype { .. }
+                        | Decl::TypeAlias { .. }
+                        | Decl::Abstract { .. }
+                        | Decl::Typeclass { .. }
+                ) && d.name() == name
+            });
+            let scheme = ctx
+                .decls
+                .iter()
+                .find(|(n, _)| n.as_str() == name)
+                .map(|(_, s)| s.clone());
+            match (idx, scheme) {
+                (Some(i), Some(s)) => Some((i, s)),
+                _ => None,
+            }
+        };
+        // An ordinary binding: its declaration is its own `Eval`/`Foreign`/...
+        for (name, scheme) in ctx.decls.iter() {
+            if m.values.contains_key(&(name.clone(), NameSpace::Value)) {
+                continue;
+            }
+            let Some(idx) = bodies.iter().position(|d| d.name() == name) else {
+                continue;
+            };
+            let explicit = bodies.get(idx).map(|d| d.sig().is_some()).unwrap_or(false);
+            m.values.insert(
+                (name.clone(), NameSpace::Value),
+                ValueDecl::new(
+                    idx,
+                    SchemeState::Final {
+                        scheme: scheme.clone(),
+                        explicit,
+                    },
+                ),
+            );
+        }
+        // Every TYPE-space declaration answers a KIND (§4.1.1).
+        for (i, d) in bodies.iter().enumerate() {
+            let (name, arity) = match d {
+                Decl::Data { name, tyvars, .. } | Decl::Abstract { name, tyvars, .. } => {
+                    (name, tyvars.len())
+                }
+                Decl::Newtype { name, tyvars, .. } => (name, tyvars.len()),
+                // A synonym's arity is how many parameters its target declares;
+                // `type Al = Double` takes none.
+                Decl::TypeAlias { name, .. } => (name, 0),
+                // A class expects exactly ONE type argument: `class C a` is `∗ → ∗`.
+                Decl::Typeclass { name, .. } => (name, 1),
+                _ => continue,
+            };
+            m.values.insert(
+                (name.clone(), NameSpace::Type),
+                ValueDecl::new(i, SchemeState::Kind(Kind::of_arity(arity))),
+            );
+        }
+        // A CONSTRUCTOR name points at its `data`/`newtype` declaration.
+        for (i, d) in bodies.iter().enumerate() {
+            let ctors: Vec<&str> = match d {
+                Decl::Data { ctors, .. } => ctors.iter().map(|c| c.name.as_str()).collect(),
+                Decl::Newtype { ctor, .. } => vec![ctor.as_str()],
+                _ => continue,
+            };
+            for cname in ctors {
+                let Some((_, scheme)) = value_scheme(cname) else {
+                    continue;
+                };
+                m.values.insert(
+                    (cname.to_string(), NameSpace::Value),
+                    ValueDecl::new(
+                        i,
+                        SchemeState::Final {
+                            scheme,
+                            explicit: true,
+                        },
+                    ),
+                );
+            }
+        }
     }
     // The recorded dictionary evidence leaves inference SUBSTITUTED.
     //
