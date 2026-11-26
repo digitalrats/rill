@@ -1108,6 +1108,39 @@ pub enum Decl {
         /// Span.
         span: Span,
     },
+    /// A LANGUAGE PRIMITIVE: a name, its signature, and the Rust operation that
+    /// implements it — declared in the `Compiler` module, which is assembled in
+    /// Rust and whose declarations a user module cannot reach (§5.5.2, measured:
+    /// with a program redeclaring `integerToBytes`, `resolve` FROM the prelude
+    /// still answers `Compiler`).
+    ///
+    /// Distinct from [`Decl::Foreign`] by NATURE, not by convenience. A foreign
+    /// declaration is a boundary to the rill ecosystem — a Buffer-slot factory
+    /// registered by name in `ForeignRegistry`, whose parameters and result must
+    /// have host forms. A builtin is a primitive OF THE LANGUAGE: `length`, `map`,
+    /// `length :: List a -> Int`, `map :: (a -> b) -> List a -> List b`. No host
+    /// form exists for those, and they need none: the interpreter runs them.
+    ///
+    /// This is what makes the SIGNATURE authoritative. `length`'s type used to
+    /// live in `infer_collection_call` (460 lines of `match name`) and
+    /// `__show_int`'s in `infer_kernel` — two hand-written tables beside
+    /// `ValueBuiltinOp::arity()`, three descriptions of one fact. A declared
+    /// signature is the ONE place the type is written, so a call is checked by
+    /// the same rule every user definition uses.
+    Builtin {
+        /// The module that declared this (always `Compiler`).
+        module: ModuleId,
+        /// The name the language spells, e.g. `length` or `__negate_int`.
+        name: String,
+        /// The DECLARED type. This is the authority: `length : List a -> Int`
+        /// rejects a `Double` operand because `Double` does not unify with
+        /// `List a`, not because a table said so.
+        sig: TypeExpr,
+        /// The Rust operation that implements it.
+        op: crate::ir::ValueBuiltinOp,
+        /// Span.
+        span: Span,
+    },
 }
 
 impl Decl {
@@ -1139,7 +1172,8 @@ impl Decl {
             | Decl::Newtype { module, .. }
             | Decl::Typeclass { module, .. }
             | Decl::Instance { module, .. }
-            | Decl::Foreign { module, .. } => *module = id,
+            | Decl::Foreign { module, .. }
+            | Decl::Builtin { module, .. } => *module = id,
         }
     }
 
@@ -1154,7 +1188,8 @@ impl Decl {
             | Decl::Newtype { module, .. }
             | Decl::Typeclass { module, .. }
             | Decl::Instance { module, .. }
-            | Decl::Foreign { module, .. } => *module,
+            | Decl::Foreign { module, .. }
+            | Decl::Builtin { module, .. } => *module,
         }
     }
 
@@ -1170,6 +1205,7 @@ impl Decl {
             Decl::Typeclass { name, .. } => name,
             Decl::Instance { class, .. } => class,
             Decl::Foreign { name, .. } => name,
+            Decl::Builtin { name, .. } => name,
         }
     }
 
@@ -1240,6 +1276,12 @@ impl Decl {
             Decl::Eval { sig, .. } => sig.as_ref(),
             Decl::Equations { sig, .. } => sig.as_ref(),
             Decl::Signature { sig, .. } => Some(sig),
+            // A BUILTIN's declared signature IS its type — the same role a
+            // `foreign` declaration's `sig` plays. This is what makes the
+            // declaration the authority: `length : List a -> Int` types a call,
+            // instead of a hand-written table beside it.
+            Decl::Builtin { sig, .. } => Some(sig),
+            Decl::Foreign { sig, .. } => Some(sig),
             _ => None,
         }
     }
@@ -1265,6 +1307,12 @@ impl Decl {
                 | Decl::Typeclass { .. }
                 | Decl::Instance { .. }
                 | Decl::Foreign { .. }
+                // A BUILTIN is metadata for inference in exactly the way a
+                // `foreign` declaration is: its TYPE is its declared `sig` and
+                // its body is the interpreter's operation, so no inference pass
+                // types a body for it. `sig()` still answers `Some` — a
+                // declaration's type is always present, written or inferred.
+                | Decl::Builtin { .. }
                 | Decl::Equations { .. }
                 | Decl::Signature { .. }
         )

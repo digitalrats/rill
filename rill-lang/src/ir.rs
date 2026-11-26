@@ -142,6 +142,19 @@ pub enum ValueBuiltinOp {
     /// The ELEMENT's `show` is supplied by the instance, so this kernel only
     /// decides the brackets and separators a list prints with.
     ShowList,
+    /// `__show_chars` — the ATOM renderer for characters: a `List Char` in the
+    /// literal form (§6.1.2), i.e. quoted with the lexical escapes.
+    ///
+    /// ONE primitive for `show 'a'` and for `showList "ab"`, because `String` is
+    /// `type String = [Char]` and rill inherits GHC's indistinguishability of
+    /// synonyms — measured, both spellings have the SAME value type. The
+    /// difference between the two calls is the LIST LENGTH, not the operation.
+    ///
+    /// The list STRUCTURE (`[`, `,`, `]`, the spine walk) is NOT here: it is
+    /// expressible in the language, and the prelude's own `show_list_render`
+    /// already does it with `fold` + `concat_string` — measured to produce
+    /// `[1.0,2.0]`. Only the atom needs a primitive.
+    ShowChars,
     // ---- Unary numeric primitives, ONE PER (operation, representation) ----
     //
     // The shape `ShowInt`/`ShowInteger` already uses. NOT one kernel per
@@ -331,6 +344,7 @@ impl ValueBuiltinOp {
             "__signum_int" => SignumInt,
             "__signum_integer" => SignumInteger,
             "__signum_double" => SignumDouble,
+            "__show_chars" => ShowChars,
             _ => return None,
         })
     }
@@ -343,9 +357,9 @@ impl ValueBuiltinOp {
             // Unary.
             Length | Head | Tail | ArrayBounds | ArrayElems | ListRange | ArrayFromBuffer
             | BufferFromArray | BufferFromDouble | ShowDouble | ShowInt | ShowInteger
-            | ShowBool | ShowString | ShowChar | ShowList | NegateInt | NegateInteger
-            | NegateDouble | AbsInt | AbsInteger | AbsDouble | SignumInt | SignumInteger
-            | SignumDouble => 1,
+            | ShowBool | ShowString | ShowChar | ShowList | ShowChars | NegateInt
+            | NegateInteger | NegateDouble | AbsInt | AbsInteger | AbsDouble | SignumInt
+            | SignumInteger | SignumDouble => 1,
             // Binary.
             Cons | LazyCons | Map | Filter | ConcatMap | AppendList | ConcatString
             | ArrayFromList | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate => 2,
@@ -2390,6 +2404,7 @@ mod value_builtin_tests {
             ValueBuiltinOp::ShowChar,
             ValueBuiltinOp::ShowList,
             ValueBuiltinOp::ShowString,
+            ValueBuiltinOp::ShowChars,
             ValueBuiltinOp::ArrayFromList,
             ValueBuiltinOp::ArrayBounds,
             ValueBuiltinOp::ArrayElems,

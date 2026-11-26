@@ -1140,6 +1140,74 @@ impl Compiler {
         for (name, sig) in out {
             kinds.push((name, NameKind::Signature(sig)));
         }
+        // ---- The `Show` primitives, as `Decl::Builtin` declarations ----
+        //
+        // A primitive is a DECLARATION here, not a reserved spelling a parser
+        // recognises. The signature is the authority: `__show_int : Int ->
+        // List Char` states the operand AND the result, so the type comes from
+        // the declaration rather than from a hand-written table.
+        //
+        // `String` is `type String = [Char]` (Haskell 2010 §6.1.2), and rill
+        // inherits GHC's indistinguishability of synonyms — measured, the value
+        // type of both IS `List Char` — so there is no "String type" to name
+        // here, and a program cannot tell the two spellings apart.
+        //
+        // The LIST STRUCTURE is not a primitive: `[`, `,` and `]` around
+        // already-rendered elements are expressible (the prelude's own
+        // `show_list_render` is a `fold` + `concat_string` and is measured to
+        // produce `[1.0,2.0]`), so `__show_list` is dead. Only the ATOM needs a
+        // primitive.
+        let char_ty = crate::ast::TypeExpr::TName("Char".to_string());
+        let string_ty = crate::ast::TypeExpr::TApp(
+            crate::types::ty::LIST_TY.to_string(),
+            vec![crate::ast::TypeExpr::TName("Char".to_string())],
+        );
+        let int_ty = crate::ast::TypeExpr::TName("Int".to_string());
+        let integer_ty = crate::ast::TypeExpr::TName("Integer".to_string());
+        let double_ty = crate::ast::TypeExpr::TName("Double".to_string());
+        let mut show_builtins: Vec<crate::ast::Decl> = Vec::new();
+        for (name, op, from) in [
+            (
+                "__show_int",
+                crate::ir::ValueBuiltinOp::ShowInt,
+                int_ty.clone(),
+            ),
+            (
+                "__show_integer",
+                crate::ir::ValueBuiltinOp::ShowInteger,
+                integer_ty.clone(),
+            ),
+            (
+                "__show_double",
+                crate::ir::ValueBuiltinOp::ShowDouble,
+                double_ty.clone(),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(vec![from], Box::new(string_ty.clone())),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // `__show_chars :: List Char -> List Char` — the ATOM renderer for
+        // characters, which is what `Show Char`'s `showList` needs. ONE
+        // primitive for `show 'a'` and for `showList "ab"`, because `String` IS
+        // `[Char]`: the difference is the length of the list, not the operation.
+        show_builtins.push(crate::ast::Decl::Builtin {
+            module: 0,
+            name: "__show_chars".to_string(),
+            sig: crate::ast::TypeExpr::TFunc(
+                vec![crate::ast::TypeExpr::TApp(
+                    crate::types::ty::LIST_TY.to_string(),
+                    vec![char_ty],
+                )],
+                Box::new(string_ty.clone()),
+            ),
+            op: crate::ir::ValueBuiltinOp::ShowChars,
+            span: crate::error::Span::new(0, 0),
+        });
         Compiler {
             kinds,
             defs: vec![
@@ -1155,7 +1223,10 @@ impl Compiler {
                     crate::ast::TypeExpr::TName("ByteArray#".to_string()),
                     crate::ast::TypeExpr::TName("Integer".to_string()),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(show_builtins)
+            .collect(),
         }
     }
 }

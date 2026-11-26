@@ -248,6 +248,16 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             write!(buf, ";").ok();
             Ok(())
         }
+        // A BUILTIN is the language's own primitive, so it renders with the
+        // same `name : Sig` shape a `foreign` declaration has — the difference
+        // is which module owns it and that its body is the interpreter's, not
+        // a host factory's.
+        Decl::Builtin { name, sig, .. } => {
+            write!(buf, r"{pad}builtin {name}: ").ok();
+            render_type_expr(sig, buf);
+            write!(buf, ";").ok();
+            Ok(())
+        }
         // The parser's intermediate equation forms never survive
         // [`crate::desugar`], which runs before this renderer in every
         // pipeline. Rendering them anyway keeps the error local to the

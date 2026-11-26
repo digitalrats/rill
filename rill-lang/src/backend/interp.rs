@@ -4994,6 +4994,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let text = format!("[{}]", rendered.join(","));
             return chars_to_chain(ir, world, &text);
         }
+        ShowChars => {
+            // The ATOM renderer for characters: a `List Char` in the literal
+            // form (§6.1.2) — quoted, with the lexical escapes. ONE operation
+            // for `show 'a'` (a one-element list) and for `showList "ab"`,
+            // because `String` IS `[Char]`.
+            let text = Some(args[0]).and_then(|r| chain_to_text(world, r));
+            return text.and_then(|t| chars_to_chain(ir, world, &format!("{:?}", t.as_str())));
+        }
         // ---- Unary numeric primitives, ONE PER (operation, representation) ----
         //
         // Each arm KNOWS its own representation, because the name says it. That

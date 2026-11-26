@@ -4678,6 +4678,21 @@ impl TypeEnv {
                         },
                     )?;
                 }
+                // A LANGUAGE PRIMITIVE binds its name like any other value, so
+                // `resolve(name, Value, from)` answers for it and §5.5.2 scopes
+                // it to the modules that can see `Compiler`. That is the whole
+                // protection a primitive needs — no private AST node (measured:
+                // with a program redeclaring `integerToBytes`, `resolve` FROM
+                // the prelude still answers `Compiler`).
+                Decl::Builtin { name, sig, .. } => {
+                    self.bind(
+                        name,
+                        module,
+                        NameKind::Value {
+                            arity: sig.arg_types().len(),
+                        },
+                    )?;
+                }
                 // A class-constrained definition (`mk :: Ix i => …`, also under
                 // a `forall` binder): register it for per-call-site
                 // specialization. Its body is NOT typed here (nor by the eager
@@ -6009,9 +6024,23 @@ impl TypeEnv {
         // would lower one body while the definition's own track used another —
         // measured, `f a b = a; g = f "X" "Y"` printed the SECOND argument
         // because this answered the pre-reduction `Apply(Apply(Ref f …))`.
+        // A DECLARATION WITH A BODY is `Eval` (a definition), `Foreign` (a host
+        // factory) or `Builtin` (a language primitive). A `Builtin` carries no
+        // `Expr`: its implementation is the Rust operation in `op`, and its TYPE
+        // is its declared `sig` — the same shape `Foreign` has. It must therefore
+        // NOT go through `body_of`, which would answer a reduced body it does not
+        // have.
         let index = module.bodies.iter().rposition(|d| {
-            d.name() == name && matches!(d, Decl::Eval { .. } | Decl::Foreign { .. })
+            d.name() == name
+                && matches!(
+                    d,
+                    Decl::Eval { .. } | Decl::Foreign { .. } | Decl::Builtin { .. }
+                )
         })?;
+        let is_builtin = matches!(module.bodies.get(index), Some(Decl::Builtin { .. }));
+        if is_builtin {
+            return Some((owner, module.bodies.get(index)?));
+        }
         Some((owner, self.body_of(owner, index)?))
     }
 
@@ -8357,6 +8386,9 @@ impl TypeEnv {
                 for (_, body) in method_bodies {
                     self.validate_body_type_names(body, &tyvars, from)?;
                 }
+            }
+            Decl::Builtin { sig, span, .. } => {
+                self.validate_type_expr(sig, &[], from, *span)?;
             }
             Decl::Foreign { sig, span, .. } => {
                 self.validate_type_expr(sig, &[], from, *span)?;
