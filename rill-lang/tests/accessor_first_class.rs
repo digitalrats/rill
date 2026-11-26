@@ -232,6 +232,7 @@ fn render_accessor_def_is_idempotent() {
     let render_prog = rill_lang::ast::Module {
         module: program.module.clone(),
         exports: None,
+        imports: Vec::new(),
         mode: program.mode,
         mode_explicit: program.mode_explicit,
         decls: typed
@@ -256,6 +257,7 @@ fn render_accessor_def_is_idempotent() {
     let at_prog = rill_lang::ast::Module {
         module: typed.ast.module.clone(),
         exports: None,
+        imports: Vec::new(),
         mode: typed.mode,
         mode_explicit: false,
         decls: vec![at_def.clone()],

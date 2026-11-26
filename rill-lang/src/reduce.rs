@@ -1846,6 +1846,7 @@ mod tests {
         let reduced = Module {
             module: program.module.clone(),
             exports: program.exports.clone(),
+            imports: Vec::new(),
             decls: program
                 .decls
                 .iter()

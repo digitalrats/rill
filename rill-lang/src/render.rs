@@ -920,6 +920,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            imports: Vec::new(),
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -942,6 +943,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            imports: Vec::new(),
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -967,6 +969,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            imports: Vec::new(),
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -1001,6 +1004,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            imports: Vec::new(),
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
@@ -1040,6 +1044,7 @@ mod tests {
         let main_program = Module {
             module: program.module.clone(),
             exports: None,
+            imports: Vec::new(),
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![program.main_decl().unwrap().clone()],
@@ -1133,6 +1138,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            imports: Vec::new(),
             mode: Mode::Strict,
             mode_explicit: false,
             decls: vec![Decl::Eval {
