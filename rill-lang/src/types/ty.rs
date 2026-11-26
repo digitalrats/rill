@@ -2526,9 +2526,28 @@ instance Show Bool where { show x = __show_bool x; }
 --  `Char`'s instance quotes the character; the LIST instance delegates through
 --  the element's `show`, so `show "ab"` is `""ab""` without a String-specific
 --  kernel.
+--  `Show Char` is written IN THE LANGUAGE, like the list renderer above.
+--
+--  Haskell 2010 §2.6 gives ONE escape table for characters and strings, and
+--  §6.1.2 gives the rendering: `show 'a'` is the character quoted, `showList`
+--  of a `Char` list is the list as a quoted STRING.
+--
+--  Two helpers, both ordinary definitions:
+--    show_char_atom  — one character, escaped if §2.6 says so
+--    show_chars_body — prepend one rendered character to an accumulator
+--  and the instance itself is two equations. No kernel: the escape table is a
+--  `case` over CHAR LITERALS, which the language has (§2.6), and a one-character
+--  String is `e : []` — a `Char` and a one-element `[Char]` are the same type by
+--  §6.1.2, not by a conversion.
+--
+--  MEASURED against GHC 9.10.3 (-XHaskell2010): `show 'a'` is `'a'`,
+--  `show '\n'` is `'\n'`, `show "ab"` is `"ab"`.
+show_char_atom c =
+    case c of { '\n' -> "\\n"; '\t' -> "\\t"; '\r' -> "\\r"; '\\' -> "\\\\"; '\'' -> "\\'"; '"' -> "\\\""; e -> e : [] };
+show_chars_body acc c = concat_string acc (show_char_atom c);
 instance Show Char where {
-    show c = __show_char c;
-    showList xs = __show_string xs;
+    show c = concat_string "'" (concat_string (show_char_atom c) "'");
+    showList xs = concat_string "\"" (concat_string (fold show_chars_body "" xs) "\"");
 }
 --  `show` for a list IS `showList` — Haskell 2010 §6.1.2's own equation
 --  (`showList xs ""` in GHC; rill spells the `ShowS` result as the `String` it
