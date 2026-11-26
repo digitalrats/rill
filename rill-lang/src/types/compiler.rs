@@ -150,6 +150,47 @@ fn integer_bytes_wrapper(
     }
 }
 
+/// Whether `name` is a LIFTED type the LANGUAGE gives a program (Haskell 2010
+/// §6.1), as opposed to a REPRESENTATION name.
+///
+/// The distinction is the whole reason `primitives` and `Compiler` are separate
+/// modules: §6.1 lets a program write `Int` and never `Int#`, so hiding the
+/// representation must not hide `Int`.
+///
+/// The unlifted names (`Int#`, `Double#`, `Char#`, `ByteArray#`) and the
+/// primitive value constructors (`I#`, `D#`, `C#`, `IS`, `IP`, `IN`) answer
+/// `false`; every other type `Compiler` declares answers `true`.
+/// Whether `name` is an UNLIFTED primitive TYPE (`Int#`, `Double#`, `Char#`,
+/// `ByteArray#`).
+///
+/// These four are the bottom of the dependency graph: their declarations name
+/// nothing, so they can live in a module BELOW every other — which is what makes
+/// the split acyclic. `data Int = I# Int#` needs `Int#`; `__show_int :: Int ->
+/// Char` needs `Int`; nothing needs `__show_int`. Three layers, one direction:
+///
+///     Unlifted   ->  (nothing)
+///     Compiler   ->  Unlifted        the lifted types and their constructors
+///     primitives ->  Compiler        the operations over them
+///     prelude    ->  primitives      the classes, instances and language code
+///
+/// MEASURED: putting the lifted types in `primitives` and the representation in
+/// `Compiler` made the graph CYCLIC — `primitives` needed `Compiler` (for `Int#`)
+/// and `Compiler` needed `primitives` (for `Int` in `__show_int`'s signature).
+pub fn is_unlifted_primitive(name: &str) -> bool {
+    matches!(name, "Int#" | "Double#" | "Char#" | "ByteArray#")
+}
+
+/// Whether `name` is a REPRESENTATION name — an unlifted type or a primitive
+/// value constructor — as opposed to a lifted type the LANGUAGE gives a program.
+///
+/// Haskell 2010 §6.1 lets a program write `Int` and never `Int#`, so these names
+/// must not cross out of the compiler's own modules.
+pub fn is_representation_name(name: &str) -> bool {
+    name.ends_with('#')
+        || name.starts_with("__")
+        || matches!(name, "I#" | "D#" | "C#" | "IS" | "IP" | "IN")
+}
+
 impl Compiler {
     /// The `data` SHAPES the compiler supplies, by name.
     ///

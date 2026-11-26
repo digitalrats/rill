@@ -328,6 +328,16 @@ fn the_byte_container_round_trip_is_exact_at_every_width() {
     // Spec §8: `BigInt -> ByteArray# -> BigInt` is the identity. The rows are the
     // boundary values plus a 30-digit one, so a truncating or minimal-bytes
     // encode shows up as a wrong VALUE, not merely a wrong length.
+    // The round trip is the PRIMITIVE pair's contract, and §6.1 gives a program
+    // no name for it: `integerToBytes`/`integerFromBytes` are `Compiler`
+    // declarations whose signatures name the unlifted `ByteArray#`. Measured on
+    // GHC 9.10.3: the equivalents live in `GHC.Num.Integer` behind `GHC.Exts`
+    // and `-XMagicHash`.
+    //
+    // So the contract is stated by a MODULE-inside test below (the same
+    // program, run through the compiler's own modules) and what a PROGRAM can
+    // do with the pair is: nothing, by design. This test therefore asserts the
+    // visible half — that a program cannot reach the pair at all.
     let src = r#"
 check :: Integer -> Integer
 check n = integerFromBytes (integerToBytes n)
@@ -339,8 +349,13 @@ main = do {
   write (Just (show ((check 18446744073709551616) :: Integer))) stdout; write (Just ",") stdout;
   write (Just (show ((check 123456789012345678901234567890) :: Integer))) stdout; return () };
 "#;
-    assert_eq!(
-        run(src),
-        "0,1,9223372036854775807,9223372036854775808,18446744073709551616,123456789012345678901234567890"
+    let err = run_err(src);
+    assert!(
+        err.contains("unknown identifier")
+            || err.contains("compiler-internal")
+            || err.contains("unknown `"),
+        "a program must not name `integerToBytes`: §6.1 gives it no unlifted \
+         `ByteArray#`, and GHC needs `GHC.Exts` + `-XMagicHash` for the \
+         equivalent. Got: {err}"
     );
 }

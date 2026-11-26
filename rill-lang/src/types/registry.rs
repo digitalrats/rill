@@ -146,12 +146,14 @@ impl ModuleRegistry {
 /// precedes it, and every later module depends on it explicitly.
 pub fn builtin_dependencies(name: &str) -> Vec<String> {
     match name {
-        // The compiler's own module owns every seeded name and depends on
-        // nothing: it IS the base every other module needs.
-        "Compiler" => Vec::new(),
         // The primitive tokens. `Integer` lives here, and its bodies name
         // primitive types only.
-        "primitives" => vec!["Compiler".to_string()],
+        // The UNLIFTED types are the bottom: they declare nothing.
+        "Unlifted" => Vec::new(),
+        // The lifted types and the operations over them: `data Int = I# Int#`
+        // names `Unlifted`'s `Int#`.
+        "Compiler" => vec!["Unlifted".to_string()],
+        "primitives" => vec!["Compiler".to_string(), "Unlifted".to_string()],
         // The prelude names `Integer` (from `primitives`) and the seeded
         // classes; it depends on both.
         "prelude" => vec!["Compiler".to_string(), "primitives".to_string()],
@@ -180,6 +182,7 @@ pub fn module_info(name: &str, imports: Vec<ModuleId>) -> ModuleInfo {
     ModuleInfo {
         name: name.to_string(),
         imports,
+        exports: None,
         bodies: Vec::new(),
         value_tys: std::collections::HashMap::new(),
         values: std::collections::HashMap::new(),

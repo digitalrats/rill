@@ -4549,7 +4549,31 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
             .find(|(_, m)| m.name == "prelude")
             .map(|(id, _)| *id)
             .expect("the prelude is a compiled module");
-        let mut pc = Ctx::for_module(env.clone(), prelude_module, mode, &[], 0);
+        // THE PRELUDE IS TYPED IN ITS OWN SCOPE: what it DECLARES plus what its
+        // DIRECT imports export (Haskell 2010 §5.3.2 — "the top-level
+        // environment is extended"). It used to be seeded with `&[]`, an EMPTY
+        // scope, which worked only while every module implicitly imported
+        // `Compiler` and the resolver walked the graph.
+        //
+        // The seed is the SCOPE, not the export list: the Prelude may CALL
+        // `__show_int` (declared by `Compiler`) without re-exporting it, exactly
+        // as a module may use what it imports without exporting it (§5.2).
+        let prelude_scope: Vec<(String, Scheme, Option<Expr>)> = {
+            let mut seeds: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
+            let mut modules: Vec<ModuleId> = vec![prelude_module];
+            if let Some(info) = env.modules.get(&prelude_module) {
+                modules.extend(info.imports.iter().copied());
+            }
+            for id in modules {
+                for (name, scheme) in env.module_value_schemes(id) {
+                    if !seeds.iter().any(|(n, _, _)| *n == name) {
+                        seeds.push((name, scheme, None));
+                    }
+                }
+            }
+            seeds
+        };
+        let mut pc = Ctx::for_module(env.clone(), prelude_module, mode, &prelude_scope, 0);
         pc.in_instance_body = true;
         let prelude_bodies = env.compiler_module_bodies();
         infer_decl_group(&mut pc, &prelude_bodies)?;
@@ -4900,6 +4924,115 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
 ///
 /// `schemes` is that module's own finished schemes: `Ctx::decls` when the module
 /// was just typed, `ModuleOut::schemes` when it was typed in an earlier pass.
+/// The scheme a `Decl::Builtin` declares, keyed by its name.
+pub(crate) fn builtin_scheme_for(
+    env: &crate::types::ty::TypeEnv,
+    name: &str,
+    sig: &crate::ast::TypeExpr,
+) -> Option<(String, Scheme)> {
+    let mut vars: Vec<TypeVarId> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let vty = builtin_sig_vty(env, sig, &mut vars, &mut seen)?;
+    Some((
+        name.to_string(),
+        Scheme {
+            lam_count: sig.arg_types().len(),
+            wrote_params: true,
+            vars,
+            constraints: Vec::new(),
+            ty: ArrowTy { vty },
+            body: None,
+        },
+    ))
+}
+
+/// One `TypeExpr` of a declared builtin signature → the `ValueTy` it denotes.
+///
+/// A FREE lower-case name is implicitly quantified (Haskell 2010 §4.1.2): ONE
+/// variable per SPELLING, so `[a] -> a` links its two occurrences — which is
+/// what makes `cons : a -> List a -> List a` demand one element type.
+fn builtin_sig_vty(
+    env: &crate::types::ty::TypeEnv,
+    te: &crate::ast::TypeExpr,
+    vars: &mut Vec<TypeVarId>,
+    seen: &mut HashMap<String, usize>,
+) -> Option<ValueTy> {
+    use crate::ast::TypeExpr;
+    match te {
+        TypeExpr::TName(n) => {
+            if let Some(v) = env.vty_of_name(n) {
+                return Some(v);
+            }
+            if !n
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_')
+            {
+                return None;
+            }
+            let idx = *seen.entry(n.clone()).or_insert_with(|| {
+                let v = vars.len() as TypeVarId;
+                vars.push(v);
+                vars.len() - 1
+            });
+            Some(ValueTy::Var(vars[idx]))
+        }
+        TypeExpr::TApp(head, args) => {
+            let (head, args) = env.expand_alias_head(head, args.clone());
+            let targs: Option<Vec<ValueTy>> = args
+                .iter()
+                .map(|a| builtin_sig_vty(env, a, vars, seen))
+                .collect();
+            Some(env.ctor_application(&head, targs?))
+        }
+        TypeExpr::TFunc(args, ret) => {
+            let targs: Option<Vec<ValueTy>> = args
+                .iter()
+                .map(|a| builtin_sig_vty(env, a, vars, seen))
+                .collect();
+            let r = builtin_sig_vty(env, ret, vars, seen)?;
+            Some(nest_thunk(&targs?, r))
+        }
+        TypeExpr::TForall(bound, inner) => {
+            for b in bound {
+                seen.entry(b.clone()).or_insert_with(|| {
+                    let v = vars.len() as TypeVarId;
+                    vars.push(v);
+                    vars.len() - 1
+                });
+            }
+            builtin_sig_vty(env, inner, vars, seen)
+        }
+        TypeExpr::TConstrained(_, inner) => builtin_sig_vty(env, inner, vars, seen),
+    }
+}
+
+/// Put each builtin's derived scheme into its OWNER's table.
+pub(crate) fn fill_module_values_builtin(
+    module: &mut crate::types::ty::ModuleInfo,
+    schemes: &[(String, Scheme)],
+) {
+    for (name, scheme) in schemes {
+        let key = (name.clone(), crate::types::ty::NameSpace::Value);
+        if module.values.contains_key(&key) {
+            continue;
+        }
+        let Some(idx) = module.bodies.iter().position(|d| d.name() == name) else {
+            continue;
+        };
+        module.values.insert(
+            key,
+            ValueDecl::new(
+                idx,
+                SchemeState::Final {
+                    scheme: scheme.clone(),
+                    explicit: true,
+                },
+            ),
+        );
+    }
+}
+
 fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(String, Scheme)]) {
     let bodies = &module.bodies;
     let value_scheme = |name: &str| -> Option<(usize, Scheme)> {

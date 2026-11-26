@@ -814,6 +814,16 @@ pub struct ModuleInfo {
     /// Modules this one sees. One entity reachable through several of these is
     /// still ONE entity (Haskell 2010 §5.5.2).
     pub imports: Vec<ModuleId>,
+    /// The EXPORT LIST this module declares, `None` when it wrote none
+    /// (Haskell 2010 §5.2).
+    ///
+    /// `None` means "everything this module DEFINES" — deliberately not
+    /// "everything it can see": §5.2 says "all values, types and classes
+    /// **defined in the module** are exported, but **not those that are
+    /// imported**". `Some(list)` is the written list, and §5.2 lets an entry be
+    /// "an entity that it declares, or that it imports from some other module",
+    /// which is how §9's Prelude hands out `Int`.
+    pub exports: Option<Vec<String>>,
     /// The DECLARATIONS this module contributes.
     ///
     /// The module's own half of its contents, beside the names it owns
@@ -3871,11 +3881,107 @@ fn import_embedded_module(
             .filter(|d| allowed.contains(&d.name()))
             .collect(),
     };
-    match import_module(env, module, decls, DeclTrust::Compiler) {
+    let imported = match import_module(env, module, decls, DeclTrust::Compiler) {
         Ok(d) => d,
         Err(e) => panic!("compiler-owned prelude/catalog is ill-formed: {e}"),
-    }
+    };
+    // THE MODULE'S EXPORT LIST (Haskell 2010 §5.2).
+    //
+    // A compiler-owned module has no header text, so its surface is stated here:
+    //   * a written `import.only` restriction, when the `Import` entry has one
+    //     (`lazy-prelude` exports exactly `from`);
+    //   * otherwise §9.1's own answer — everything the module DECLARES, plus the
+    //     entities §9's Prelude export list NAMES even though they are declared
+    //     elsewhere. `Int`, `Integer`, `Char`, `Double`, `IO` are `Compiler`'s
+    //     and appear in §9's list, which is how a program sees them.
+    //
+    // The second half is not a convenience: §5.2 allows an export list entry to
+    // be "an entity that it imports from some other module", and §9 does exactly
+    // that for the built-in types. Without it a program would lose `Int` the
+    // moment `Compiler` stopped being transitively visible.
+    let exports = match exports {
+        Some(only) => Some(only.iter().map(|n| (*n).to_string()).collect::<Vec<_>>()),
+        None => {
+            // Every name the module DECLARES — from its SYMBOL table, not from
+            // `Decl::name()`: a `Decl::Typeclass` is named by its CLASS, and its
+            // METHODS (`show`, `fmap`, …) are values a user program calls, so
+            // reading declarations alone dropped them and `show` became
+            // `unknown identifier`.
+            let mut listed: Vec<String> = env
+                .symbols
+                .get(&module)
+                .map(|syms| syms.declared.keys().map(|(n, _)| n.clone()).collect())
+                .unwrap_or_else(|| imported.iter().map(|d| d.name().to_string()).collect());
+            if module == env.module_named("prelude").unwrap_or(module) {
+                // §9.1's Prelude export list names the built-in TYPES (§6.1:
+                // `Int`, `Integer`, `Char`, `Double`, `Bool`, the tuples) even
+                // though their REPRESENTATIONS are declared by `Compiler`. §5.2
+                // lets an export list name "an entity … that it imports from some
+                // other module", so every such entity the Prelude imports is
+                // re-exported by name.
+                //
+                // MEASURED without this: a program lost `Tuple2` and answered
+                // "`Tuple2` is not a sum type" (the name resolved to nothing, so
+                // the tuple became opaque), which broke 453 tests the moment
+                // `Compiler` stopped being transitively visible.
+                // The §9 names whose REPRESENTATION is declared elsewhere.
+                for n in PRELUDE_REEXPORTS {
+                    if !listed.iter().any(|x| x == n) {
+                        listed.push((*n).to_string());
+                    }
+                }
+                // And the TUPLE family, whose arity varies.
+                for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
+                    let n = crate::types::ty::tuple_name(arity);
+                    if !listed.iter().any(|x| x == &n) {
+                        listed.push(n);
+                    }
+                }
+            }
+            listed.sort();
+            listed.dedup();
+            Some(listed)
+        }
+    };
+    env.set_module_exports(module, exports);
+    imported
 }
+
+/// The names §9.1's Prelude export list takes from the built-in layer.
+///
+/// Haskell 2010 §9: `module Prelude (… Bool(False, True), Maybe(Nothing, Just),
+/// Either(Left, Right), Ordering(LT, EQ, GT), Char, String, Int, Integer, Float,
+/// Double, Rational, IO, …)`. Their REPRESENTATIONS are declared by `Compiler`
+/// (`data Int = I# Int#`), and §5.2 lets an export list name an imported entity,
+/// so they are re-exported here by name.
+const PRELUDE_REEXPORTS: &[&str] = &[
+    // §9.1's own export list: the built-in types and classes whose
+    // REPRESENTATION lives in `Compiler` (§6.1).
+    "Bool",
+    "Char",
+    "Double",
+    "Either",
+    "IO",
+    "Int",
+    "Integer",
+    "Maybe",
+    "Ordering",
+    "Rational",
+    "String",
+    // The list type: §9.1's syntax section gives `data [] a = [] | a : [a]`, and
+    // its constructors `[]` / `:` are what a list literal lowers to.
+    "[]",
+    // The trivial type: §9.1 gives `data () = ()`, and §6.1 makes its single
+    // value the empty tuple. An empty-bracket literal lowers to it.
+    "()",
+    // `otherwise` is an ordinary `Bool` binding §9.1 declares, and every guard
+    // reads it.
+    "otherwise",
+    // §9.1 `PreludeList`'s names. They are `Decl::Builtin` in `Compiler` — a
+    // primitive states its type in `sig`, so it is a declaration there — and the
+    // Prelude re-exports them by name, exactly as §9 does.
+    "length",
+];
 
 /// What a method call's class variable resolves to, or why it does not.
 ///
@@ -4306,9 +4412,39 @@ impl TypeEnv {
         // before `Pair` is declared — measured: it reported `too many arguments
         // in (i, i); Pair has kind *`.
         let signatures: Vec<crate::ast::TypeExpr> = compiler.kind_signatures().cloned().collect();
+        // ---- `Unlifted`: the four unlifted primitive types ----------------
+        //
+        // The BOTTOM of the graph: `Int#`, `Double#`, `Char#`, `ByteArray#`
+        // declare nothing, so this module depends on NOTHING. That is what makes
+        // the layers acyclic:
+        //
+        //     Unlifted    -> nothing
+        //     Compiler    -> Unlifted    `data Int = I# Int#`
+        //     primitives  -> Compiler    `__show_int`, `length`
+        //     prelude     -> primitives  classes, instances, language code
+        //
+        // MEASURED why the other order cannot work: a module ABOVE `Compiler`
+        // holding the lifted types needed `Compiler` for `Int#` in
+        // `data Int = I# Int#`, while `Compiler` needed it for `Int` in
+        // `__show_int :: Int -> Char` — two real edges and no order.
+        let unlifted_module = env.begin_named_module("Unlifted");
+        for (name, kind) in compiler.kinds.iter() {
+            if crate::types::compiler::is_unlifted_primitive(name) {
+                env.bind(name, unlifted_module, kind.clone())
+                    .unwrap_or_else(|e| panic!("`Unlifted` declares `{name}` twice: {e}"));
+            }
+        }
         let compiler_module = env.begin_named_module("Compiler");
-        for (name, kind) in compiler.kinds {
-            env.bind(&name, compiler_module, kind)
+        // `Compiler` names `Unlifted`'s types in its own declarations, so the
+        // edge is an ordinary import.
+        env.add_import(compiler_module, unlifted_module);
+        for (name, kind) in compiler.kinds.iter() {
+            // The UNLIFTED types live one layer below (`Unlifted`); everything
+            // else — the lifted types AND the operations — is declared here.
+            if crate::types::compiler::is_unlifted_primitive(name) {
+                continue;
+            }
+            env.bind(name, compiler_module, kind.clone())
                 .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
         }
         // The compiler's own DEFINITIONS, assembled in Rust (see
@@ -4325,6 +4461,62 @@ impl TypeEnv {
             .unwrap_or_else(|e| panic!("a compiler definition is ill-formed: {e}"));
         if let Some(module) = env.modules.get_mut(&compiler_module) {
             module.bodies.extend(compiler_defs);
+        }
+        // ---- `primitives`: THE LIFTED LANGUAGE TYPES ---------------------
+        //
+        // Haskell 2010 §6.1 gives a program these names — `Int`, `Integer`,
+        // `Char`, `Double`, `Bool`, `Maybe`, `Either`, `Ordering`, `IO`,
+        // `String`, the tuples, `()`, `[]`, `Array` — and §6.1 gives it NO
+        // unlifted name and no primitive value constructor. The two sets must
+        // therefore live in DIFFERENT modules, or hiding the representation
+        // also hides the language:
+        //
+        //   * `Compiler`  — the REPRESENTATION: `Int#`, `ByteArray#`, `Char#`,
+        //                   `I#`, `D#`, `C#`, `IS`, `IP`, `IN`, `__*`.
+        //   * `primitives` — the LIFTED types a program may name.
+        //
+        // `primitives` is imported IMPLICITLY BY EVERY MODULE (§5.6.1's role for
+        // the Prelude's own vocabulary), which is what lets a program, the
+        // Prelude and `Compiler` itsel all see `Int` while `Int#` stays out of
+        // reach. A module that wants the representation must import `Compiler`
+        // explicitly, and only the compiler's own modules do.
+        // `Compiler` was created BEFORE its declarations existed (the module is
+        // the frame they are registered into), so its surface and its OWN scheme
+        // table are stated NOW.
+        //
+        // A `Decl::Builtin` states its type in `sig` and no inference pass ever
+        // sees it, so its scheme must be derived here — MEASURED without this,
+        // `Compiler.values` was EMPTY while the module declared 203 names, so a
+        // seeding pass could not see `__show_int` or `integerFromBytes`.
+        {
+            let sigs: Vec<(String, crate::ast::TypeExpr)> = env
+                .modules
+                .get(&compiler_module)
+                .map(|m| {
+                    m.bodies
+                        .iter()
+                        .filter_map(|d| match d {
+                            Decl::Builtin { name, sig, .. } => Some((name.clone(), sig.clone())),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let schemes: Vec<(String, Scheme)> = sigs
+                .iter()
+                .filter_map(|(n, sig)| crate::types::infer::builtin_scheme_for(&env, n, sig))
+                .collect();
+            if let Some(module) = env.modules.get_mut(&compiler_module) {
+                crate::types::infer::fill_module_values_builtin(module, &schemes);
+            }
+            let mut listed: Vec<String> = env
+                .symbols
+                .get(&compiler_module)
+                .map(|syms| syms.declared.keys().map(|(n, _)| n.clone()).collect())
+                .unwrap_or_default();
+            listed.sort();
+            listed.dedup();
+            env.set_module_exports(compiler_module, Some(listed));
         }
         // The catalog is assembled in Rust, so it never passes the program-level
         // kind walk — hold it to the SAME contract here.
@@ -5760,6 +5952,7 @@ impl TypeEnv {
             ModuleInfo {
                 name,
                 imports: Vec::new(),
+                exports: None,
                 bodies: Vec::new(),
                 value_tys: std::collections::HashMap::new(),
                 values: HashMap::new(),
@@ -5767,36 +5960,58 @@ impl TypeEnv {
             },
         );
         self.symbols.insert(id, ModuleSymbols::default());
-        // A MODULE SEES THE IMPLICIT LIBRARY, always — Haskell 2010 §5.6.1:
-        // every module gets `import Prelude` without writing it. Here the
-        // compiler's own modules (`Compiler`, `primitives`, `prelude`,
-        // `foreign-catalog`) are that library.
+        // A MODULE SEES THE PRELUDE, and only the Prelude, without writing an
+        // `import` — Haskell 2010 §5.6.1: "The Prelude module is imported
+        // automatically into all modules as if by the statement `import
+        // Prelude`". ONE module, because that is the only one the report names.
         //
-        // Added HERE, at creation, because this is the only point where "this
-        // module exists" and "the library exists" are both true; a module
-        // created later sees more of it. Two rules, both from measured defects:
+        // It used to receive EVERY compiler-owned module (`Compiler`,
+        // `primitives`, `prelude`, `lazy-prelude`, `foreign-catalog`) as a DIRECT
+        // import. That made the graph one step deep by construction, so no
+        // resolution rule could keep `Compiler` out of a program's scope: §5.3.2
+        // extends the environment with what a direct import EXPORTS, and
+        // `Compiler` was a direct import of every module.
         //
-        //   * NEVER ITSELF — the earlier auto-fill scanned every registered
-        //     module AFTER inserting this one, so `prelude` imported its own id.
-        //   * ONLY WHAT ALREADY EXISTS — `Compiler` is created first and imports
-        //     nothing; `prelude` picks up `Compiler` and `primitives`.
+        // The rest of the chain is the dependency graph the modules themselves
+        // declare: `prelude` imports `primitives`, which imports `Compiler`. A
+        // name crosses a boundary only where the importing module genuinely
+        // imports the module that exports it.
         //
-        // `add_import` is idempotent, so a caller that also records the declared
-        // dependency graph cannot disagree with this.
-        let implicit: Vec<ModuleId> = {
-            let mut ids: Vec<ModuleId> = self
-                .modules
-                .iter()
-                .filter(|(other, m)| {
-                    **other != id && implicit_imports().iter().any(|i| i.name == m.name)
-                })
-                .map(|(other, _)| *other)
-                .collect();
-            ids.sort_unstable();
-            ids
-        };
+        // NEVER ITSELF: `Compiler` is created first and imports nothing.
+        // `prelude` is §5.6.1's automatic import; `primitives` carries the LIFTED
+        // language types (§6.1) and is imported by everything for the same
+        // reason — a module that could not name `Int` would not be a Haskell
+        // module. NOTE the deliberate absence of `Compiler`: the REPRESENTATION
+        // is imported only by the compiler's own modules, which state it in
+        // `builtin_dependencies`.
+        let implicit: Vec<ModuleId> = self
+            .modules
+            .iter()
+            .filter(|(other, m)| {
+                **other != id && matches!(m.name.as_str(), "prelude" | "primitives")
+            })
+            .map(|(other, _)| *other)
+            .collect();
         for dep in implicit {
             self.add_import(id, dep);
+        }
+        // EVERY module exports what it DECLARES, so state that now — after the
+        // imports exist, which a surface list needs (§5.2 lets an entry be an
+        // imported entity). A module whose declarations arrive LATER (the
+        // compiler's own `Compiler` module, assembled after this call) states its
+        // surface again when it is filled.
+        let declared: Vec<String> = self
+            .symbols
+            .get(&id)
+            .map(|syms| syms.declared.keys().map(|(n, _)| n.clone()).collect())
+            .unwrap_or_default();
+        if let Some(info) = self.modules.get_mut(&id) {
+            if info.exports.is_none() && !declared.is_empty() {
+                let mut listed = declared;
+                listed.sort();
+                listed.dedup();
+                info.exports = Some(listed);
+            }
         }
         id
     }
@@ -6293,8 +6508,75 @@ impl TypeEnv {
                 return;
             }
         }
+        // ONE STEP, AND ONLY ITS OWN DECLARATIONS.
+        //
+        // `m`'s declarations were checked above. Each DIRECT import is then
+        // asked only what IT declares — its own imports are never followed.
+        //
+        // So: A imports B, B imports C ⟹ A gets B's declarations and NOT C's.
+        // A module is not a channel for what it happens to import.
+        //
+        // MEASURED before this: the walk recursed through the whole graph, so
+        // `Main → lazy-prelude → prelude → primitives → Compiler` handed a
+        // program every `Compiler` name — `__show_int 1` compiled and `IS`
+        // resolved. MEASURED on GHC 9.10.3 that a module does not pass on what it
+        // imports.
+        //
+        // INSTANCES ARE EXEMPT (§5.4): they are transitive over the whole chain
+        // and cannot be named in a list, so their collection is a separate walk
+        // that never comes here.
         for dep in self.imports_of(m).iter().copied() {
-            self.collect_routes(name, space, dep, seen, routes);
+            if !seen.insert(dep) {
+                continue;
+            }
+            // The dependency DECLARES the name: the binding is its own.
+            if let Some(one) = self.declared_in(dep, name, space) {
+                if !routes.iter().any(|r| r.module == dep) {
+                    routes.push(one);
+                }
+                continue;
+            }
+            // The dependency RE-EXPORTS a name it imports (Haskell 2010 §5.2:
+            // "an entity that it declares, or that it imports from some other
+            // module"). §9's Prelude is exactly this for `Int`, `Maybe`, the
+            // tuples: their REPRESENTATIONS are `Compiler`'s, and §9's export
+            // list names them. The binding is still the DECLARING module's — an
+            // entity reached by two routes is one entity (§5.5.2) — which is why
+            // the search continues into the re-exporting module's OWN imports,
+            // one more step and no further.
+            let reexports = self
+                .modules
+                .get(&dep)
+                .and_then(|i| i.exports.as_ref())
+                .is_some_and(|list| list.iter().any(|n| n == name));
+            if !reexports {
+                continue;
+            }
+            for origin in self.imports_of(dep).iter().copied() {
+                if let Some(one) = self.declared_in(origin, name, space) {
+                    if !routes.iter().any(|r| r.module == origin) {
+                        routes.push(one);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether `m` EXPORTS `name` — Haskell 2010 §5.2.
+    ///
+    /// Three answers, and the report gives all three:
+    ///   * a written list: the name must be in it (it may name an entity `m`
+    ///     declares OR one it imports — §5.2);
+    ///   * no list: `m` must DECLARE it ("all values, types and classes
+    ///     **defined in the module** are exported, but **not those that are
+    ///     imported**");
+    ///   * `Some([])`: nothing.
+    fn exports_name(&self, m: ModuleId, name: &str, space: NameSpace) -> bool {
+        match self.modules.get(&m).map(|i| &i.exports) {
+            Some(Some(list)) => list.iter().any(|n| n == name),
+            Some(None) => self.declared_in(m, name, space).is_some(),
+            None => false,
         }
     }
 
@@ -6312,6 +6594,35 @@ impl TypeEnv {
             .get(&id)
             .map(String::as_str)
             .unwrap_or("<unknown>")
+    }
+
+    /// Every VALUE scheme the module `id` OWNS, with its name.
+    ///
+    /// A scheme belongs to the module that DECLARES it, so a seeding pass reads
+    /// the owner's table instead of carrying a flat copy beside it. A name whose
+    /// scheme has not reached `Final` has no stable type yet and is skipped.
+    pub fn module_value_schemes(&self, id: ModuleId) -> Vec<(String, Scheme)> {
+        let Some(info) = self.modules.get(&id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, Scheme)> = Vec::new();
+        for ((name, space), decl) in &info.values {
+            if !matches!(space, NameSpace::Value) {
+                continue;
+            }
+            if let SchemeState::Final { scheme, .. } = &decl.scheme {
+                out.push((name.clone(), scheme.clone()));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Record `m`'s export list (Haskell 2010 §5.2).
+    pub fn set_module_exports(&mut self, m: ModuleId, exports: Option<Vec<String>>) {
+        if let Some(info) = self.modules.get_mut(&m) {
+            info.exports = exports;
+        }
     }
 
     /// Record one module's declaration of `name`.
