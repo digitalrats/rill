@@ -9303,6 +9303,14 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
         let ty = nest_thunk(&[s.clone(), s.clone()], s);
         return Ok(ArrowTy::value(ty));
     }
+    // A LANGUAGE PRIMITIVE used as a VALUE: its scheme IS the declared
+    // signature, so a bare reference needs no separate table (and `map fold`
+    // works because the arity comes from the signature).
+    if let Some(sig) = ctx.env.builtin_sig(name, ctx.module).cloned() {
+        if let Some(vty) = ctx.env.vty_of_expr(&sig) {
+            return Ok(ArrowTy::value_channel(vty));
+        }
+    }
     // Foreign (FFI) declaration: type through the language-side signature. A bare
     // ref is valid when every param is a signal channel (no scalar params yet).
     if let Some(fsig) = ctx.env.foreign_sig(name, ctx.module).cloned() {
@@ -12317,6 +12325,27 @@ fn infer_apply_impl_inner(
                 },
             )?;
             return Ok(ArrowTy::value_channel(body_vty));
+        }
+    }
+    // A LANGUAGE PRIMITIVE: an ordinary curried application of its DECLARED
+    // signature. No table decides the type — the declaration does — so a call
+    // is checked by the same rule every user definition uses.
+    if let Some(sig) = ctx.env.builtin_sig(name, ctx.module).cloned() {
+        if let Some(vty) = ctx.env.vty_of_expr(&sig) {
+            let what = format!("builtin `{name}`");
+            return apply_args_curried(
+                ctx,
+                &crate::types::ty::flatten_thunk(&vty)
+                    .0
+                    .iter()
+                    .map(|t| (*t).clone())
+                    .collect::<Vec<_>>(),
+                &crate::types::ty::flatten_thunk(&vty).1.clone(),
+                args,
+                span,
+                &what,
+                ArgUnify::Exact,
+            );
         }
     }
     // Foreign (FFI) declaration: validate arity + scalar params from the

@@ -10500,6 +10500,23 @@ impl<'a> Lowerer<'a> {
                 span,
             })?;
         match decl {
+            // A LANGUAGE PRIMITIVE used as a VALUE (a bare reference, or a
+            // partial application whose arguments the `Apply` arm supplies): a
+            // callable over its Rust operation. The operation comes from the
+            // DECLARATION, not from a table keyed by name, and the result type is
+            // the declared signature's.
+            Decl::Builtin { op, sig, .. } => {
+                let dst = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
+                    dst,
+                    op: crate::arena::PrimOp::Value(op),
+                });
+                let vty = self
+                    .env
+                    .vty_of_expr(&sig)
+                    .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+                Ok((dst, vty))
+            }
             // A CLASS-CONSTRAINED nullary definition is NOT inlined here. Its
             // body mentions methods whose class variable only a CALL SITE can
             // solve, so inlining it against an unsolved variable produces a

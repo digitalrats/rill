@@ -6078,6 +6078,23 @@ impl TypeEnv {
     /// [`Self::constrained_sig`] takes. The flat [`Self::foreign_sigs`] map was
     /// the only route before this existed: `resolve("sine")` answered `Unknown`
     /// because a `foreign` declaration never bound its NAME.
+    /// The DECLARED signature of a language primitive, as visible from `from`.
+    ///
+    /// A projection of [`Self::value_decl`], exactly like [`Self::foreign_sig`]:
+    /// a `Decl::Builtin` is a value declaration, so it is found by the same
+    /// resolution every other value name uses (§5.5.2).
+    ///
+    /// This is the ONE place a primitive's type is written. It replaces the
+    /// hand-written tables that had to agree with each other: `length`'s type
+    /// used to live in `infer_collection_call` (460 lines of `match name`) and
+    /// `__show_int`'s in `infer_kernel`, beside `ValueBuiltinOp::arity()`.
+    pub fn builtin_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
+        self.value_decl(name, from).and_then(|(_, d)| match d {
+            Decl::Builtin { sig, .. } => Some(sig),
+            _ => None,
+        })
+    }
+
     pub fn foreign_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
         // A PROJECTION of `value_decl`, like `constrained_sig`. A `foreign`
         // declaration is a value binding, so it is found by the SAME resolution
