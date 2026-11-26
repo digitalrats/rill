@@ -1191,6 +1191,48 @@ impl Compiler {
                 span: crate::error::Span::new(0, 0),
             });
         }
+        // ---- The COLLECTION primitives, as `Decl::Builtin` declarations ----
+        //
+        // Each of these was previously a NAME in a hand-written table, and its
+        // TYPE lived somewhere else entirely:
+        //   * `length`/`head`/`tail`/`map`/`fold`/`filter`/`cons`/`concat_*` had
+        //     NO signature at all — their types were the 444-line
+        //     `infer_collection_call` plus `ValueBuiltinOp::arity()`;
+        //   * the array primitives had a `NameKind::Signature` entry AND were
+        //     matched again by name in `ValueBuiltinOp::of_name` and
+        //     `Lowerer::value_builtin`.
+        // A declaration states both facts ONCE: `length : List a -> Int` is the
+        // whole of `length`'s typing, checked by the same rule a user definition
+        // uses, so a `Double` operand is rejected because `Double` does not
+        // unify with `List a` — not because a table compared a string.
+        //
+        // The signatures are the REPORT's (Haskell 2010 §9.1 `PreludeList`),
+        // which types every one of these over LIST and nothing else. `foldl` is
+        // the report's name for the left fold; the old spelling `fold` is not in
+        // the report and collides with `Foldable`'s `fold :: Monoid m => t m -> m`
+        // in GHC, so it is gone.
+        let a = || tv("a");
+        let b = || tv("b");
+        let list = |t: crate::ast::TypeExpr| list_of(t);
+        let int_ty2 = || crate::ast::TypeExpr::TName("Int".to_string());
+        let bool_ty2 = || crate::ast::TypeExpr::TName("Bool".to_string());
+        let mut collection_builtins: Vec<crate::ast::Decl> = Vec::new();
+        let mut push_builtin = |name: &str, sig: crate::ast::TypeExpr, op| {
+            collection_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig,
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        };
+        // `length :: [a] -> Int` (§9.1).
+        push_builtin(
+            "length",
+            crate::ast::TypeExpr::TFunc(vec![list(a())], Box::new(int_ty2())),
+            crate::ir::ValueBuiltinOp::Length,
+        );
+
         // NO `__show_bool`, `__show_char`, `__show_string` or `__show_list`.
         // All four are EXPRESSIBLE, and the prelude writes them:
         //   * a `Bool` is its constructor spelling (§6.3.3's derived `show`);
@@ -1219,6 +1261,7 @@ impl Compiler {
             ]
             .into_iter()
             .chain(show_builtins)
+            .chain(collection_builtins)
             .collect(),
         }
     }

@@ -268,7 +268,6 @@ impl ValueBuiltinOp {
             "cons" => LazyCons,
             "head" => Head,
             "tail" => Tail,
-            "length" => Length,
             "map" => Map,
             "fold" => Fold,
             "filter" => Filter,

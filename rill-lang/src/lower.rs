@@ -576,8 +576,13 @@ fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
 /// to a fresh unification variable, which the caller must NOT thread as an
 /// expected type — it would pin an unrelated type at the argument. Concrete
 /// entries are what make a literal take the declared parameter's track.
-fn builtin_param_tys(env: &TypeEnv, name: &str) -> Vec<ValueTy> {
-    let Some(sig) = env.signature(name) else {
+fn builtin_param_tys(env: &TypeEnv, name: &str, from: crate::types::ty::ModuleId) -> Vec<ValueTy> {
+    // The DECLARATION is the authority. A `Decl::Builtin`'s type is its `sig`
+    // field (`builtin_sig`), not a `NameKind::Signature` — the two were
+    // separate stores and a primitive could be in either, which is exactly the
+    // duplication `Decl::Builtin` removes. Falling back to `signature` keeps the
+    // seeded `runST`-style entries working.
+    let Some(sig) = env.builtin_sig(name, from).or_else(|| env.signature(name)) else {
         return Vec::new();
     };
     let mut vars: HashMap<String, ValueTy> = HashMap::new();
@@ -3972,12 +3977,70 @@ impl<'a> Lowerer<'a> {
                 {
                     return self.lower_error_apply(name, call_args, span, expected);
                 }
+                // A LANGUAGE PRIMITIVE applied to arguments: an ordinary
+                // curried application of its DECLARED operation.
+                //
+                // This is the ONE primitive-call path. The operation comes from
+                // the DECLARATION (`Decl::Builtin::op`) and the result type from
+                // the node's inferred type, so no name table and no second
+                // signature list exist to fall out of step. A `Decl::Builtin`
+                // that is ALSO in the old `value_builtin` table below keeps
+                // that arm until it is migrated; the declaration is the
+                // authority either way.
+                //
+                // MEASURED before this: a primitive's name, arity, operand
+                // types and result type lived in FOUR places — `of_name`,
+                // `value_builtin`, `value_builtin_ty` and a 444-line
+                // `infer_collection_call` — and `length 5.0` COMPILED because
+                // the table's `Var(_) => {}` arm deferred every operand. With
+                // the signature as the authority it is a type error.
+                if let Some(op) = self
+                    .decl_of(name)
+                    .and_then(|d| match d {
+                        Decl::Builtin { op, .. } => Some(*op),
+                        _ => None,
+                    })
+                    .filter(|_| self.value_builtin(name, call_args.len()).is_none())
+                {
+                    let param_tys = builtin_param_tys(self.env, name, self.module);
+                    let mut arg_regs = Vec::with_capacity(call_args.len());
+                    for (i, a) in call_args.iter().enumerate() {
+                        let expected_arg = param_tys.get(i).filter(|t| is_concrete_ty(t));
+                        let (r, _) = match expected_arg {
+                            Some(e) => self.lower_value_expected(a, Some(e))?,
+                            None => self.lower_value(a)?,
+                        };
+                        arg_regs.push(r);
+                    }
+                    let ret = self
+                        .value_ty_at((span.start, span.end))
+                        .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+                    let callee = self.fresh_value_reg();
+                    self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
+                        dst: callee,
+                        op: crate::arena::PrimOp::Value(op),
+                    });
+                    let mut cur = callee;
+                    let n = arg_regs.len();
+                    for (i, arg) in arg_regs.into_iter().enumerate() {
+                        let out = self.fresh_value_reg();
+                        self.emit_call_one(out, cur, Some(arg));
+                        cur = out;
+                        if i + 1 == n {
+                            return Ok((out, ret));
+                        }
+                    }
+                    // A niladic primitive completes with one empty application.
+                    let out = self.fresh_value_reg();
+                    self.emit_call_one(out, cur, None);
+                    return Ok((out, ret));
+                }
                 // Collection operation (`length`, `cons`, `head`, `tail`, `map`,
-                // `fold`, `filter`, `list`, `insert`, `lookup`, `member`,
-                // `empty_map`, `empty_set`): a reserved name dispatched by
-                // `ValueCallBuiltin`. Checked before the record/sum/newtype/
-                // method/user-decl resolution so a collection op can never be
-                // shadowed by a definition of the same name.
+                // `fold`, `filter`): the LEGACY name table, still used by the
+                // primitives that have not moved onto a `Decl::Builtin`.
+                //
+                // It is checked before the record/sum/newtype/method/user-decl
+                // resolution so a collection op can never be shadowed.
                 if let Some(op) = self.value_builtin(name, call_args.len()) {
                     let mut arg_regs = Vec::with_capacity(call_args.len());
                     let mut arg_tys = Vec::with_capacity(call_args.len());
@@ -4058,7 +4121,7 @@ impl<'a> Lowerer<'a> {
                         // lowers `show_double 9223372036854775808` as the
                         // `fromInteger` conversion of the literal, instead of
                         // the `Int` truncation `lower_value` would pick.
-                        let declared = builtin_param_tys(self.env, name);
+                        let declared = builtin_param_tys(self.env, name, self.module);
                         for (i, a) in call_args.iter().enumerate() {
                             let exp = declared.get(i).filter(|t| is_concrete_ty(t));
                             let (r, t) = match exp {
@@ -6051,7 +6114,6 @@ impl<'a> Lowerer<'a> {
             "cons",
             "head",
             "tail",
-            "length",
             "map",
             "fold",
             "filter",
@@ -6124,7 +6186,6 @@ impl<'a> Lowerer<'a> {
             // In complete mode `list`/`[]` is the empty lazy list (Nil).
             ("head", _) => Head,
             ("tail", _) => Tail,
-            ("length", _) => Length,
             ("map", _) => Map,
             ("fold", _) => Fold,
             ("filter", _) => Filter,

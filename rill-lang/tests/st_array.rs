@@ -195,7 +195,7 @@ fn frozen_array_is_usable_after_the_region_closes() {
     // `arrayIndexFlat`) exactly like an `arrayFromList` array — proof that the
     // freeze produced a first-class value, not a dangling handle.
     let src = format!(
-        "{{-# MODE complete #-}}\nmain = (\\arr -> (length arr, arrayIndexFlat arr 2)) (runSTArray (do {{ \
+        "{{-# MODE complete #-}}\nmain = (\\arr -> (length (elems arr), arrayIndexFlat arr 2)) (runSTArray (do {{ \
            a <- {}; \
            writeArrayFlat a 2 30.0; \
            return a \

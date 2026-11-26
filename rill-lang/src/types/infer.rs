@@ -9323,7 +9323,12 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // signature, so a bare reference needs no separate table (and `map fold`
     // works because the arity comes from the signature).
     if let Some(sig) = ctx.env.builtin_sig(name, ctx.module).cloned() {
-        if let Some(vty) = ctx.env.vty_of_expr(&sig) {
+        // INSTANTIATE, do not read structurally: a declared signature's free
+        // lower-case names are implicitly quantified (`length :: [a] -> Int`),
+        // so a bare `[a]` must become fresh unification variables — `vty_of_expr`
+        // answers `None` for an unbound `a` and the name then read as unknown.
+        let mut vars: HashMap<String, ValueTy> = HashMap::new();
+        if let Ok(vty) = instantiate_builtin_sig_vty(ctx, &sig, &mut vars) {
             return Ok(ArrowTy::value_channel(vty));
         }
     }
@@ -9562,7 +9567,19 @@ fn type_expr_to_vty_inner(ctx: &Ctx, te: &crate::ast::TypeExpr) -> Result<ValueT
 /// resolves. The registry is the single answer — this is the type-variable arm
 /// of [`TypeEnv::type_entry`], not a private name list.
 fn is_builtin_sig_var(ctx: &Ctx, name: &str) -> bool {
+    // A signature's FREE lower-case name is a type variable, whether or not the
+    // registry has met it as one. Haskell 2010 §4.1.2 binds an unbound type
+    // variable IMPLICITLY (`length :: [a] -> Int` quantifies `a`), so a
+    // declaration written in `Compiler` needs no `forall` around it.
+    //
+    // MEASURED: without this, the first `Decl::Builtin` with an implicit
+    // variable (`length`) failed with "unknown type name `a`" — the registry
+    // only knew `a` as a variable after some OTHER signature mentioned it.
     ctx.env.is_type_variable(name)
+        || name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_lowercase() || c == '_')
 }
 
 /// Collect every `forall`-bound name in a type expression, nested ones
@@ -12326,16 +12343,17 @@ fn infer_apply_impl_inner(
     // signature. No table decides the type — the declaration does — so a call
     // is checked by the same rule every user definition uses.
     if let Some(sig) = ctx.env.builtin_sig(name, ctx.module).cloned() {
-        if let Some(vty) = ctx.env.vty_of_expr(&sig) {
+        // INSTANTIATE so the implicit variables share ONE mapping across the
+        // whole application: `cons : a -> [a] -> [a]` must use the same `a` in
+        // both parameters and the result.
+        let mut vars: HashMap<String, ValueTy> = HashMap::new();
+        if let Ok(vty) = instantiate_builtin_sig_vty(ctx, &sig, &mut vars) {
+            let (params, ret) = crate::types::ty::flatten_thunk(&vty);
             let what = format!("builtin `{name}`");
             return apply_args_curried(
                 ctx,
-                &crate::types::ty::flatten_thunk(&vty)
-                    .0
-                    .iter()
-                    .map(|t| (*t).clone())
-                    .collect::<Vec<_>>(),
-                &crate::types::ty::flatten_thunk(&vty).1.clone(),
+                &params.iter().map(|t| (*t).clone()).collect::<Vec<_>>(),
+                &ret.clone(),
                 args,
                 span,
                 &what,
@@ -13121,39 +13139,6 @@ fn infer_collection_call(
     // either (see `list_elem` above).
     let list_of = |t: &ValueTy| ValueTy::Con(list_sym, vec![list_elem(t)]);
     match name {
-        "length" => {
-            if args.len() != 1 {
-                return Err(arity_err("1", args.len()));
-            }
-            // `length :: [a] -> Int` (Prelude). A non-collection has no
-            // length, so it must be a TYPE error rather than a silent `0`:
-            // the old arm discarded the argument's type entirely, which is how
-            // `length (mappend 1.0 2.0)` — a Double — answered 0.
-            //
-            // `Map`/`Set`/`Array` are rill's other sized containers and keep
-            // their documented `length` (the interpreter counts their entries).
-            //
-            // An UNRESOLVED variable is left unconstrained: several containers
-            // have a length, so pinning it to `List a` here would make a later
-            // use that names another one (`length arr` before `arr` is known to
-            // be an `Array`) a spurious unification failure.
-            let at = arg_vty(ctx, 0)?;
-            match ctx.subst.resolve_value(&at) {
-                ValueTy::Con(n, _) if n.is(&ctx.env, crate::types::ty::LIST_TY) => {}
-                ValueTy::Con(n, _)
-                    if n.is(&ctx.env, "Map")
-                        || n.is(&ctx.env, "Set")
-                        || n.is(&ctx.env, "Array") => {}
-                ValueTy::Var(_) => {}
-                other => {
-                    return Err(CompileError::Type {
-                        msg: format!("`length` expects a List, got {other:?}"),
-                        span: args[0].span(),
-                    })
-                }
-            }
-            Ok(ValueTy::Con(ctx.env.intern("Int"), vec![]))
-        }
         "cons" => {
             if args.len() != 2 {
                 return Err(arity_err("2", args.len()));

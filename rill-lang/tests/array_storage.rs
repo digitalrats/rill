@@ -175,7 +175,7 @@ fn array_from_list_bounds_and_elems_read_back() {
 fn array_length_is_the_flat_element_count() {
     // `length` of an immutable array is its flat element count (the same
     // "direct primitive read" the Array storage model implies).
-    let src = format!("main = length {ARR_0_TO_2};");
+    let src = format!("main = length (elems {ARR_0_TO_2});");
     assert_out_int(&src, 3);
 }
 
@@ -464,7 +464,7 @@ fn array_from_list_accepts_a_cons_built_list() {
     // reported a fault; that was honest but still a divergence, so it is now
     // implemented.
     let src = "{-# MODE complete #-}\n\
-               main = (length (arrayFromList ((0, 2)) (1.0 : 2.0 : [])), \
+               main = (length (elems (arrayFromList ((0, 2)) (1.0 : 2.0 : []))), \
                              arrayIndexFlat (arrayFromList ((0, 1)) (1.0 : 2.0 : [])) 1);";
     let prog = run(src);
     let (len, second) = pair_values(&prog, &output(&prog));
@@ -482,7 +482,7 @@ fn empty_array_has_the_empty_range_bounds_and_no_elements() {
     // range — with zero elements. Reading and indexing it are both defined
     // (indexing latches the clean fault).
     let empty = "(arrayFromList ((0, -1)) [])";
-    let src = format!("main = (\\arr -> (arrayBounds arr, length arr)) {empty};");
+    let src = format!("main = (\\arr -> (arrayBounds arr, length (elems arr))) {empty};");
     let prog = run(&src);
     let (bounds, len) = pair_values(&prog, &output(&prog));
     let (lo, hi) = pair_values(&prog, &bounds);

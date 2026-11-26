@@ -869,7 +869,7 @@ fn array_from_buffer_round_trips_through_buffer_from_array() {
     // generator is a FOREIGN builtin, so the program compiles against the
     // generator registry (the same fixture Task 7's bridge tests use).
     let src = "{-# MODE complete #-}\n\
-        main = (\\ arr -> (length arr, bufferFromArray arr)) \
+        main = (\\ arr -> (length (elems arr), bufferFromArray arr)) \
             (arrayFromBuffer (sine 440.0 0.5 0.0));";
     let (prog, v) = buffer_program(src);
     let (len, _buf) = pair_values(&prog, &v);

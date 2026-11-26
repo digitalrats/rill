@@ -1001,7 +1001,7 @@ fn a_literal_at_a_builtin_buffer_parameter_is_that_buffers_constant() {
     let mut ffi = ForeignRegistry::<f32>::new();
     rill_lang::register::register_foreign_generators(&mut ffi);
     let ir = rill_lang::compile_eval::<f32, 256>(
-        "main = length (arrayFromBuffer 1);",
+        "main = length (elems (arrayFromBuffer 1));",
         "main",
         Mode::Strict,
     )
