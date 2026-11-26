@@ -2516,7 +2516,15 @@ instance Show Double where { show x = __show_double x; }
 --  is the whole rendering (Haskell 2010 §6.3.3's derived `show` for a nullary
 --  sum, spelled out). A primitive here would have to read a constructor TAG —
 --  representation access for something the language already says.
-instance Show Bool where { show x = __show_bool x; }
+--
+--  Two clauses of ONE method, which is what an instance body may hold exactly
+--  as a top-level binding may (§4.4.3): `desugar` merges them into the `case`
+--  above. MEASURED against GHC 9.10.3 -XHaskell2010: `show True` is `"True"`,
+--  `show False` is `"False"`, `show [True, False]` is `"[True,False]"`.
+instance Show Bool where {
+    show True = "True";
+    show False = "False";
+}
 --  `String` is `[Char]`, so its `Show` is the LIST instance at `Char`.
 --  §4.3.2 forbids both a synonym head (`instance Show String`) and a concrete
 --  argument (`instance Show [Char]`: `Char` is not a type variable), so the
