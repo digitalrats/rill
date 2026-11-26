@@ -2563,15 +2563,17 @@ impl<'a> Parser<'a> {
         let (ty, head_args) = instance_head_key(&head);
         self.eat(&Tok::KwWhere)?;
         self.eat(&Tok::LBrace)?;
-        let mut method_bodies = Vec::new();
+        let mut method_equations: Vec<(String, Vec<crate::ast::Equation>)> = Vec::new();
         while self.peek().tok != Tok::RBrace {
-            let (mname, params) = self.parse_method_head()?;
-            self.eat(&Tok::Eq)?;
-            let body = self.parse_expr(0, true)?;
-            // Same currying as a top-level definition: the parameters ARE the
-            // body's leading λ-nest, so the equation stores ONE thing.
-            let body = Param::lambda_wrap(&params, body);
-            method_bodies.push((mname, body));
+            let start_of_eq = self.cur();
+            let (mname, patterns) = self.parse_method_head()?;
+            // The equation itself — guards, `where`, body — is the SAME shape a
+            // top-level definition's is, so it is parsed by the same function.
+            let equation = self.parse_one_equation(patterns, start_of_eq)?;
+            match method_equations.iter_mut().find(|(n, _)| *n == mname) {
+                Some((_, eqs)) => eqs.push(equation),
+                None => method_equations.push((mname, vec![equation])),
+            }
             // Optional before `}`: `instance C T where { m x = e }` is accepted
             // by GHC 9.10.3, and requiring the `;` rejected it.
             if self.peek().tok != Tok::RBrace {
@@ -2586,7 +2588,11 @@ impl<'a> Parser<'a> {
             ty,
             constraints,
             head_args,
-            method_bodies,
+            method_equations,
+            // Filled by `desugar` from `method_equations` — the parser states the
+            // equations, and the clause merge is `desugar`'s job (one
+            // implementation, shared with top-level definitions).
+            method_bodies: Vec::new(),
             span: self.span_from(start),
         })
     }
@@ -2606,7 +2612,23 @@ impl<'a> Parser<'a> {
     /// A constructor-pattern parameter (`(<*>) (Box g) (Box x) = …`) is legal in
     /// GHC but needs `Decl::Instance` to carry PATTERNS rather than names —
     /// recorded as a gap instead of half-supporting it here.
-    fn parse_method_head(&mut self) -> Result<(String, Vec<Param>), CompileError> {
+    /// The PATTERN an already-consumed identifier spelling denotes: a
+    /// constructor application if it begins with an upper-case letter, a variable
+    /// binding otherwise (Haskell 2010 §2.4 — the two are distinguished
+    /// LEXICALLY, not by resolution).
+    ///
+    /// Used only for the INFIX method head (`a + b = …`), whose left operand has
+    /// to be read as a name before the operator can be recognised.
+    fn ident_as_apat(first: &str) -> Pattern {
+        let name = ctor_alias(first).to_string();
+        if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+            Pattern::Ctor(name, Vec::new())
+        } else {
+            Pattern::Var(name)
+        }
+    }
+
+    fn parse_method_head(&mut self) -> Result<(String, Vec<Pattern>), CompileError> {
         // The infix spelling starts with a BARE VARIABLE followed by an operator,
         // which is distinguishable from `fmap g xs` only after looking one token
         // past the first name. A parenthesized head `(<+>) a b` names the
@@ -2629,37 +2651,33 @@ impl<'a> Parser<'a> {
                     self.bump();
                     op
                 };
-                let (right, rspan) = self.expect_ident()?;
+                let right = self.parse_apat()?;
                 return Ok((
                     op,
                     vec![
-                        Param {
-                            name: first,
-                            span: self.span_from(after - 2),
-                            bang: false,
-                        },
-                        Param {
-                            name: right,
-                            span: rspan,
-                            bang: false,
-                        },
+                        // The LEFT operand was read as an `Ident` above (the
+                        // infix test needs to look past it), so it is rebuilt as
+                        // the pattern its spelling denotes: a CONSTRUCTOR if it
+                        // begins with an upper-case letter (§2.4), a VARIABLE
+                        // otherwise.
+                        Self::ident_as_apat(&first),
+                        right,
                     ],
                 ));
             }
         }
         let (mname, _) = self.expect_method_name()?;
-        // Zero or more VARIABLE parameter bindings before `=`: `show f = f`,
-        // `fmap g xs = map g xs`.
-        let mut params = Vec::new();
-        while matches!(self.peek().tok, Tok::Ident(_)) {
-            let (pname, pspan) = self.expect_ident()?;
-            params.push(Param {
-                name: pname,
-                span: pspan,
-                bang: false,
-            });
-        }
-        Ok((mname, params))
+        // Haskell 2010 §4.4.3: `funlhs → var apat {apat}`. An `apat` is ANY
+        // atomic pattern — a constructor (`show True = …`), a literal, a tuple,
+        // or a variable — so the arguments are parsed as PATTERNS, never as
+        // names.
+        //
+        // MEASURED before this: the loop accepted only `Tok::Ident(_)`, which
+        // includes a CONSTRUCTOR identifier, so `show True = "True"` bound a
+        // VARIABLE named `True`; with two clauses the second then overwrote the
+        // first and `show True` answered `"False"`.
+        let (patterns, _) = self.parse_equation_arg_patterns()?;
+        Ok((mname, patterns))
     }
 
     /// `foreign name : TypeExpr;` — a foreign builtin signature declared in the
@@ -3739,6 +3757,24 @@ fn curry_expr(e: &mut Expr) {
             // and then apply `b` to its result (measured: "`__gcd` expects 2
             // argument(s), got 1").
             let kernel = match e.flatten_apply() {
+                // MEASUREMENT TOGGLE (RILL_NO_SHOW_KERNEL): a `__show_*`
+                // spelling that IS a `Decl::Builtin` must stay a plain `Ref`, so
+                // resolution finds the declaration through the module chain
+                // instead of a parser-side table.
+                (Expr::Ref(name, _), _) if std::env::var("RILL_SHOW_AS_REF").is_ok() => {
+                    match Kernel::from_reserved_spelling(name) {
+                        Some(
+                            Kernel::ShowInt
+                            | Kernel::ShowInteger
+                            | Kernel::ShowDouble
+                            | Kernel::ShowBool
+                            | Kernel::ShowChar
+                            | Kernel::ShowString
+                            | Kernel::ShowList,
+                        ) => None,
+                        other => other,
+                    }
+                }
                 (Expr::Ref(name, _), _) => Kernel::from_reserved_spelling(name),
                 _ => None,
             };

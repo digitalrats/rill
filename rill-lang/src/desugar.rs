@@ -158,12 +158,28 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
             ty,
             constraints,
             head_args,
-            mut method_bodies,
+            method_equations,
             span,
+            ..
         } => {
-            for (_, body) in method_bodies.iter_mut() {
-                let taken = std::mem::replace(body, Expr::Void(span));
-                *body = desugar_expr(taken)?;
+            // EACH METHOD'S EQUATIONS ARE DESUGARED BY THE SAME FUNCTION A
+            // TOP-LEVEL DEFINITION USES. Haskell 2010 §4.4.3's Translation is
+            // the same for both — several clauses of one function become ONE
+            // `case` over the argument tuple — so `instance Show Bool where
+            // { show True = "True"; show False = "False" }` becomes the table it
+            // spells out, with no second implementation for instance bodies.
+            //
+            // The method has no `sig` of its own (an `idecl` may not carry one —
+            // §4.3.2), so `desugar_equations` is given `None` and the type comes
+            // from the class declaration, which is where it is written.
+            let mut desugared: Vec<(String, Expr)> = Vec::with_capacity(method_equations.len());
+            for (mname, equations) in &method_equations {
+                let decl = desugar_equations(mname, equations, None, span, module)?;
+                let body = match decl {
+                    Decl::Eval { body, .. } => body,
+                    other => other.body().clone(),
+                };
+                desugared.push((mname.clone(), body));
             }
             Decl::Instance {
                 module,
@@ -172,7 +188,11 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
                 ty,
                 constraints,
                 head_args,
-                method_bodies,
+                // The REGISTERED form: one body per method, carrying its
+                // parameters as the leading λ-nest (Haskell 2010 §4.4.3.1), which
+                // is the shape the instance table has always held.
+                method_equations: Vec::new(),
+                method_bodies: desugared,
                 span,
             }
         }

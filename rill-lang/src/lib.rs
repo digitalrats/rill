@@ -331,14 +331,11 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
     let program = parser::parse(&tokens, src.as_bytes())?;
     let mut program = program;
     apply_api_mode(&mut program, mode);
-    // The ONE place the parser's equation surface becomes core AST nodes:
-    // guard alternatives and equation sets become `Expr::Match`, argument
-    // patterns a chain of matches over the formal parameters, `where` an
-    // `Expr::Let` around the body, and standalone signatures are attached to
-    // their bindings. Inference and lowering therefore never see the surface
-    // forms — System FC makes `case` the only branching form, so the type
-    // checker needs no knowledge of them.
-    desugar::desugar_program(&mut program)?;
+    // `infer_module` desugars as its FIRST stage — the parser's equation
+    // surface becomes core AST nodes there (guards and equation sets become
+    // `Expr::Match`, `where` an `Expr::Let`, standalone signatures are attached).
+    // Keeping it inside is what makes a NEW caller correct by construction:
+    // three callers omitted it and each lost instance bodies.
     let mut typed = types::infer::infer_module(&program, program.mode)?;
     // CAF-ness is asked PER NAME of the module that declares it. A flat
     // `HashSet<String>` mixed this module's names with every import's, so a

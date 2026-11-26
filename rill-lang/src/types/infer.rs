@@ -4276,6 +4276,22 @@ pub fn infer_module(m: &Module, mode: Mode) -> Result<TypedModule, CompileError>
     if !m.mode_explicit {
         m.mode = mode;
     }
+    // DESUGAR IS A STAGE OF INFERENCE, not a duty of every caller.
+    //
+    // The parser produces SURFACE forms — equation sets, guards, `where`, `do`,
+    // operator sections, standalone signatures — and inference is written
+    // against the CORE ones (`Expr::Match` is the only branching form). Making
+    // that split every caller's responsibility meant every NEW caller had to
+    // remember it and three did not: `import_embedded_module` registered the
+    // Prelude with no instance bodies at all (measured: `instance Monad (ST s)`
+    // arrived with no methods and `>>=` reported "no instance"), the derived
+    // instance template registered empty tuple `Show`s, and a test helper
+    // calling this function directly lost every method of every instance.
+    //
+    // Idempotent, so a caller that already desugared (the program pipeline does,
+    // before this call) is unaffected: `desugar_decls` returns an `Eval` it was
+    // given unchanged, and `curry_expr` has nothing to split in a unary `Apply`.
+    crate::desugar::desugar_program(&mut m)?;
     infer_module_in(&m, m.mode)
 }
 

@@ -85,3 +85,45 @@ fn a_builtin_call_is_checked_against_its_signature() {
         "a Double has no length — the signature must reject it"
     );
 }
+
+/// A method declared by SEVERAL equations keeps all of them.
+///
+/// Haskell 2010 §4.4.3 gives an `idecl` the same `(funlhs | var) rhs` shape a
+/// top-level binding has, so `instance Show Bool where { show True = "True";
+/// show False = "False" }` is TWO equations of ONE method — exactly like
+/// `f True = …; f False = …` at the top level.
+///
+/// Measured before this: the parser collected both (`parser.rs` pushes each into
+/// `method_bodies`) and REGISTRATION destroyed one — `ty.rs` folded them into a
+/// `HashMap<String, (Vec<String>, Expr)>`, so the second equation overwrote the
+/// first and `show True` answered `"False"`.
+///
+/// This is what a language-written instance needs: without multiple equations it
+/// cannot express a table, so `Show Bool`, the `Char` escape table and the list
+/// renderer all had to stay primitives.
+#[test]
+fn a_method_keeps_every_equation() {
+    use rill_lang::ffi::ForeignRegistry;
+
+    // A method with TWO equations, used from INSIDE the same program so the
+    // class and the instance are both in scope.
+    let src = "{-# MODE complete #-}\nmodule M where\n\
+               data B = T | F;\n\
+               class R a where { r :: a -> String };\n\
+               instance R B where { r T = \"t\"; r F = \"f\"; };\n\
+               main = do { write (Just (r T)) stdout; write (Just (r F)) stdout; return () };";
+    let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
+        src,
+        rill_lang::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("must compile: {e}"));
+    prog.run().unwrap_or_else(|e| panic!("must run: {e:?}"));
+    let out = prog.stdout().concat();
+    assert_eq!(
+        out, "tf",
+        "`r T` then `r F`: every equation of the method is part of the instance"
+    );
+}

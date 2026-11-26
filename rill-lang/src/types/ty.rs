@@ -2511,6 +2511,11 @@ instance Fractional Double where { }
 instance Show Int where { show x = __show_int x; }
 instance Show Integer where { show x = __show_integer x; }
 instance Show Double where { show x = __show_double x; }
+--  `Show Bool` is TWO EQUATIONS, written in the language. It needs no
+--  primitive: the constructor IS the value, so a `case` over the two spellings
+--  is the whole rendering (Haskell 2010 §6.3.3's derived `show` for a nullary
+--  sum, spelled out). A primitive here would have to read a constructor TAG —
+--  representation access for something the language already says.
 instance Show Bool where { show x = __show_bool x; }
 --  `String` is `[Char]`, so its `Show` is the LIST instance at `Char`.
 --  §4.3.2 forbids both a synonym head (`instance Show String`) and a concrete
@@ -3601,7 +3606,14 @@ fn instance_from_template_with(
     debug_assert!(toks.is_ok(), "derived instance template must lex");
     let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
     debug_assert!(program.is_ok(), "derived instance template must parse");
-    let decls = program.ok().unwrap().decls;
+    // DESUGAR, like every other path that turns instance TEXT into a
+    // declaration. `method_bodies` is produced by the clause merge (§4.4.3's
+    // Translation), so a template read straight from the parser has NONE —
+    // measured, every tuple's `Show` registered with an empty method table and
+    // `show (1, 2, 3)` reported "no instance of `Show` for type `Tuple3`".
+    let mut parsed = program.ok().unwrap();
+    crate::desugar::desugar_program(&mut parsed).expect("a derived instance template must desugar");
+    let decls = parsed.decls;
     let inst = decls
         .iter()
         .find(|d| matches!(d, Decl::Instance { .. }))
@@ -3813,11 +3825,19 @@ fn import_embedded_module(
     // everything; a module with one introduces ONLY those names, so a private
     // helper (or `lazy-prelude`'s terminator) can never be reached by an
     // importer that did not ask for it.
+    // DESUGAR FIRST, exactly as the program path does (`lib.rs`). A compiler-
+    // owned module is a module: its `instance` bodies need the SAME clause merge
+    // a user module's do, and registering the raw AST left every instance's
+    // `method_bodies` EMPTY — measured, `instance Monad (ST s)` registered with
+    // no methods at all and `>>=` reported "no instance of `Monad` for
+    // constructor `ST`".
+    let mut parsed = program.ok().unwrap();
+    if let Err(e) = crate::desugar::desugar_program(&mut parsed) {
+        panic!("the compiler-owned module `{}` must desugar: {e}", module);
+    }
     let decls: Vec<crate::ast::Decl> = match exports {
-        None => program.ok().unwrap().decls,
-        Some(allowed) => program
-            .ok()
-            .unwrap()
+        None => parsed.decls,
+        Some(allowed) => parsed
             .decls
             .into_iter()
             .filter(|d| allowed.contains(&d.name()))

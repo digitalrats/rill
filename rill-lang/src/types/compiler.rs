@@ -1195,6 +1195,32 @@ impl Compiler {
         // characters, which is what `Show Char`'s `showList` needs. ONE
         // primitive for `show 'a'` and for `showList "ab"`, because `String` IS
         // `[Char]`: the difference is the length of the list, not the operation.
+        // `__show_bool` and `__show_char` are EXPRESSIBLE in the language
+        // (`if b then "True" else "False"`; a char is its own escape), but the
+        // prelude's instances name them, so they are declared here until the
+        // instances move onto the expressible forms. Declaring them keeps ONE
+        // path: a primitive is resolved through the module chain, never through
+        // a parser-side table.
+        show_builtins.push(crate::ast::Decl::Builtin {
+            module: 0,
+            name: "__show_bool".to_string(),
+            sig: crate::ast::TypeExpr::TFunc(
+                vec![crate::ast::TypeExpr::TName("Bool".to_string())],
+                Box::new(string_ty.clone()),
+            ),
+            op: crate::ir::ValueBuiltinOp::ShowBool,
+            span: crate::error::Span::new(0, 0),
+        });
+        show_builtins.push(crate::ast::Decl::Builtin {
+            module: 0,
+            name: "__show_char".to_string(),
+            sig: crate::ast::TypeExpr::TFunc(
+                vec![crate::ast::TypeExpr::TName("Char".to_string())],
+                Box::new(string_ty.clone()),
+            ),
+            op: crate::ir::ValueBuiltinOp::ShowChar,
+            span: crate::error::Span::new(0, 0),
+        });
         show_builtins.push(crate::ast::Decl::Builtin {
             module: 0,
             name: "__show_chars".to_string(),

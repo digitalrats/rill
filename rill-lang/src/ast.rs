@@ -1080,13 +1080,34 @@ pub enum Decl {
         /// Bound type variables of a partial head, in order (`Kleisli m` →
         /// `["m"]`); empty for a bare or fully concrete head.
         head_args: Vec<String>,
-        /// Method bodies: (method name, body expr).
+        /// Method EQUATIONS: (method name, the equations written for it).
         ///
-        /// The parameters ARE the body's leading λ-nest (Haskell 2010 §4.4.3.1),
-        /// exactly as for a top-level definition — so the body alone carries
-        /// them, one parameter per λ level. A `Vec<Param>` beside it was the
-        /// n-ary form this model does not have, and every consumer had to glue
-        /// or unglue the two representations.
+        /// Haskell 2010 §4.3.2 gives an `idecl` the same `(funlhs | var) rhs`
+        /// shape §4.4.3 gives a top-level binding, and §4.4.3's Translation is
+        /// explicit: a function with several clauses IS
+        ///
+        /// ```text
+        ///   x = \x1 … xk -> case (x1, …, xk) of (p11, …, p1k) match1
+        ///                                     …
+        ///                                     (pn1, …, pnk) matchn
+        /// ```
+        ///
+        /// so the equations are a LIST, exactly as [`Decl::Equations`] holds a
+        /// top-level definition's. Keeping them means the same `desugar` chain
+        /// renders both, and it is what makes a table expressible:
+        /// `instance Show Bool where { show True = "True"; show False = "False" }`.
+        ///
+        /// MEASURED before this: the parser collected every equation and
+        /// registration folded them into a `HashMap` keyed by name, so the
+        /// SECOND clause overwrote the first — `show True` answered `"False"`.
+        method_equations: Vec<(String, Vec<Equation>)>,
+        /// The REGISTERED shape: one body per method, its parameters as the
+        /// leading λ-nest (Haskell 2010 §4.4.3.1).
+        ///
+        /// `desugar` produces this FROM [`Self::method_equations`] — the two are
+        /// the same fact before and after the clause merge, so this field is
+        /// `desugar`'s output and never a second source of truth: the parser
+        /// leaves it empty and every reader past `desugar` uses it.
         method_bodies: Vec<(String, Expr)>,
         /// Span.
         span: Span,
