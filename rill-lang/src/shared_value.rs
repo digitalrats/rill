@@ -47,7 +47,7 @@ pub enum SharedValue {
     Set(Vec<SharedValue>),
     /// An immutable array: its bounds record and flat elements.
     Array {
-        /// The bounds as an ordinary value (`Pair i i`).
+        /// The bounds as an ordinary value (`Tuple2 i i`).
         bounds: Box<SharedValue>,
         /// The elements in `lo..=hi` order.
         elems: Vec<SharedValue>,

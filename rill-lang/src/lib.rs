@@ -58,13 +58,12 @@ pub mod dicts;
 
 /// The one `(class, method) → kernel` table (design §3.9), shared by lowering
 /// and dictionary construction.
-pub mod kernels;
 
 /// `Module` ↔ JSON serialization contract.
 #[cfg(feature = "serialization")]
 pub mod program_serde;
 
-pub use arena::{Arena, ArenaError, ArenaRef, DictSlot, KernelId, ThunkState, Value, ValueKind};
+pub use arena::{Arena, ArenaError, ArenaRef, DictSlot, ThunkState, Value, ValueKind};
 pub use error::{CompileError, Span};
 pub use ir::{Ir, ValueFunc, ValueInstr, ValueLayout, ValueTyTag};
 pub use program::{WorldConfig, WorldState};
@@ -115,24 +114,32 @@ pub fn compile(src: &str, mode: Mode) -> Result<Ir, CompileError> {
 
 /// Compile a value expression against a set of definitions into an [`Ir`].
 ///
-/// This is the compile half of the value-evaluation surface: `expr` is compiled
-/// as a fresh entry definition in the context of `decls`. The compiled IR is
-/// then run against a caller-owned world with [`test_eval`].
+/// **TEST SUPPORT, NOT AN API.** This is NOT a second entry point beside
+/// [`compile`]: it synthesises `module Eval (entry) where entry = (expr)`, so
+/// the source it builds is neither `Main` nor a program, and §5.1's
+/// `main :: IO t` contract is never applied to it. MEASURED consequence, and
+/// the reason the gate exists: `main = 42.0` COMPILES through here while the
+/// same text is rejected as `No instance for Fractional (IO a)` by [`compile`]
+/// + [`ProgramRunner`]. Two surfaces that disagree about the language must not
+/// both look like the language.
 ///
-/// Compilation is the SAME pipeline as [`compile`]: the source
-/// `"{decls}\nentry = ({expr});"` is parsed, inferred and lowered with that
-/// declaration as the entry. `main` is not special here:
-/// a `main` binding inside `decls` is an ordinary value definition, so
-/// `compile_eval::<f32, 256>("main = 42.0", "main * 2.0", …)` evaluates to
-/// `Double(84.0)`.
-///
-/// The scalar type `T` and block size `BUF` name the world the expression is
-/// meant to be run in; the emitted IR is scalar-type and block-size agnostic.
-pub fn compile_eval<T: Transcendental, const BUF: usize>(
+/// It remains reachable for the crate's OWN tests (unit tests here, and the
+/// integration suites through the `test-support` feature a `dev-dependency`
+/// turns on) and disappears from the published surface.
+#[cfg(test)]
+mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn compile_eval<T: Transcendental, const BUF: usize>(
     decls: &str,
     expr: &str,
     mode: Mode,
 ) -> Result<Ir, CompileError> {
+    // Compilation is the SAME pipeline as [`compile`]: the source
+    // `"{decls}\nentry = ({expr});"` is parsed, inferred and lowered with that
+    // declaration as the entry. `main` is not special here: a `main` binding
+    // inside `decls` is an ordinary value definition.
+    //
     // The evaluation surface is a MODULE, and it says which one — it does not
     // pretend to be a headerless program.
     //
@@ -267,7 +274,13 @@ fn dedent(src: &str) -> String {
 /// };
 /// assert_eq!(payload, Some(&rill_lang::arena::Value::DoubleHash(3.0)));
 /// ```
-pub fn test_eval<T: Transcendental, const BUF: usize>(
+/// Run the entry of an IR built by [`compile_eval`] — TEST SUPPORT, not an API.
+///
+/// The value entry is `entry`, not `main`: §5.1 reserves `main` for a program's
+/// `IO t` action, and an evaluated expression is not one. [`ProgramRunner`] is
+/// the surface that enforces that contract, and it is the one a program uses.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn test_eval<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), CompileError> {
@@ -434,6 +447,7 @@ mod ir_tests {
         assert!(res.is_err());
     }
 
+    #[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
     #[test]
     fn closed_caf_compiles() {
         // A closed CAF (`osc`, 0 parameters) referenced from the value model

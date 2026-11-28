@@ -286,7 +286,7 @@ fn equation_chain(
         return equation_leaf(&equations[0], params);
     }
     let span = equations[0].span;
-    let scrutinee = Expr::Ref(params[idx].name.clone(), span);
+    let scrutinee = Expr::Ref(params[idx].name.clone(), None, span);
     // The equations a branch still admits, in source order: those matching its
     // pattern at this position, and every variable-pattern equation.
     let branch_of = |pattern: &Pattern, with_variables: bool| -> Vec<Equation> {
@@ -395,7 +395,7 @@ fn equation_leaf(equation: &Equation, params: &[Param]) -> Result<Expr, CompileE
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),
                 name: name.clone(),
-                body: Expr::Ref(param.name.clone(), span),
+                body: Expr::Ref(param.name.clone(), None, span),
                 where_decls: Vec::new(),
                 sig: None,
                 bang,
@@ -724,13 +724,6 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             arg: Box::new(desugar_expr(*arg)?),
             span,
         },
-        // A kernel node is already core (the parser binds it): only its
-        // arguments can carry surface sugar.
-        Expr::Kernel { kernel, args, span } => Expr::Kernel {
-            kernel,
-            args: desugar_exprs(args)?,
-            span,
-        },
         Expr::Neg(inner, span) => Expr::Neg(Box::new(desugar_expr(*inner)?), span),
         Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
             ctor,
@@ -889,7 +882,7 @@ mod tests {
         // constant — an ordinary `Ref`, not a keyword.
         assert!(matches!(
             &arms[0].guards[1].0,
-            Some(Expr::Ref(n, _)) if n == "otherwise"
+            Some(Expr::Ref(n, _, _)) if n == "otherwise"
         ));
     }
 

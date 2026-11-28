@@ -217,7 +217,7 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             ..
         } => {
             write!(buf, "{pad}instance {class} ").ok();
-            // An applied head (`Kleisli m`, `Pair Int Int`) must be
+            // An applied head (`Kleisli m`, `Tuple2 Int Int`) must be
             // parenthesized to re-parse; a bare head is written as-is.
             if matches!(head, TypeExpr::TApp(..)) {
                 write!(buf, "(").ok();
@@ -349,13 +349,13 @@ fn render_type_expr(t: &TypeExpr, buf: &mut String) {
 }
 
 /// Write the built-in list or tuple constructor in its SOURCE spelling —
-/// `[Int]` for `List Int`, `(a, b)` for `Pair a b` — and report whether it did.
+/// `[Int]` for `List Int`, `(a, b)` for `Tuple2 a b` — and report whether it did.
 ///
 /// Haskell 2010 §3.7 spells these two constructors with bracket/comma syntax;
 /// the parser desugars that syntax to the nominal application
 /// (`TApp(crate::types::ty::LIST_TY, [t])`, `TApp("Tuple2", [a, b])`), so printing the nominal form
 /// back would show a spelling nobody writes. A PARTIALLY applied constructor
-/// (`Pair a`, `List`) has no source spelling and returns `false`, keeping the
+/// (`Tuple2 a`, `List`) has no source spelling and returns `false`, keeping the
 /// nominal form the diag must still be able to name.
 fn render_builtin_type_sugar(
     head: &str,
@@ -401,13 +401,13 @@ fn render_type_arg(t: &TypeExpr, buf: &mut String) {
 }
 
 /// Canonical single-line spelling of a type, used as an instance-registry key:
-/// `Pair Int (Pair Int Int)`. Unlike [`render_type_expr`], a nested
+/// `Tuple2 Int (Tuple2 Int Int)`. Unlike [`render_type_expr`], a nested
 /// application is parenthesized so the spelling is unambiguous (a flat
-/// `Pair Int Pair Int Int` would not re-parse to the same tree).
+/// `Tuple2 Int Tuple2 Int Int` would not re-parse to the same tree).
 ///
 /// This is deliberately NOT the source spelling: it must agree byte for byte
 /// with [`crate::types::ty::value_type_key`] (dispatch keys a selector's value
-/// type that way), so it keeps the nominal `Pair`/`List` names. Diagnostics
+/// type that way), so it keeps the nominal `Tuple2`/`List` names. Diagnostics
 /// that quote what a user wrote go through [`render_type_spelling`].
 pub(crate) fn render_type_key(t: &TypeExpr) -> String {
     let mut buf = String::new();
@@ -418,7 +418,7 @@ pub(crate) fn render_type_key(t: &TypeExpr) -> String {
 /// The SOURCE spelling of a type expression for diagnostics: the built-in list
 /// and tuple applications read back as `[t]` / `(a, b)`, exactly as a program
 /// writes them (Haskell 2010 §3.7). A partially applied constructor keeps its
-/// nominal name (`Pair Int`, `List`) — those have no sugar spelling.
+/// nominal name (`Tuple2 Int`, `List`) — those have no sugar spelling.
 pub(crate) fn render_type_spelling(t: &TypeExpr) -> String {
     let mut buf = String::new();
     render_type_spelling_into(t, &mut buf);
@@ -445,7 +445,7 @@ fn render_type_key_into(t: &TypeExpr, buf: &mut String) {
 /// Which spelling a single-line type renderer produces.
 #[derive(Clone, Copy, PartialEq)]
 enum Spelling {
-    /// Nominal constructor application: `Pair Int (List Int)`, `(a, b)`-free.
+    /// Nominal constructor application: `Tuple2 Int (List Int)`, `(a, b)`-free.
     /// The instance-registry key; must agree with
     /// [`crate::types::ty::value_type_key`].
     Nominal,
@@ -540,7 +540,7 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             write!(buf, "\"{s}\"").ok();
             Ok(())
         }
-        Expr::Ref(name, _) => {
+        Expr::Ref(name, _, _) => {
             render_ref_name(name, buf);
             Ok(())
         }
@@ -554,7 +554,7 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             // application argument (`(((+) a) b)`) — renders INFIX. There is ONE
             // AST for both spellings (Haskell 2010 §3.4; System FC has no
             // operator node), so one renderer covers it.
-            if let (Expr::Ref(name, _), [lhs, rhs]) = (head, spine.as_slice()) {
+            if let (Expr::Ref(name, _, _), [lhs, rhs]) = (head, spine.as_slice()) {
                 if let Some(info) = infix_spelling(name) {
                     return render_bin(lhs, rhs, buf, outer_bp, info);
                 }
@@ -565,7 +565,7 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             // round-trippable: without it every list in the source would come
             // back as `cons 1.0 (cons 2.0 ([]))`, which re-parses to the same
             // AST but is not what anyone wrote.
-            if let (Expr::Ref(name, _), [elem, tail]) = (head, spine.as_slice()) {
+            if let (Expr::Ref(name, _, _), [elem, tail]) = (head, spine.as_slice()) {
                 if name.as_str() == "cons" {
                     if let Some(elems) = cons_chain_elements(elem, tail) {
                         write!(buf, "[").ok();
@@ -583,7 +583,7 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             // A NAMED callee renders bare; any other expression is
             // parenthesized so the round-trip re-parses to the same node.
             match head {
-                Expr::Ref(name, _) => render_callee_name(name, buf),
+                Expr::Ref(name, _, _) => render_callee_name(name, buf),
                 other => {
                     write!(buf, "(").ok();
                     render_expr(other, buf, 0)?;
@@ -599,19 +599,6 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
         Expr::Neg(inner, _) => {
             write!(buf, "-").ok();
             render_expr(inner, buf, 15)?;
-            Ok(())
-        }
-        // A kernel renders back as its reserved spacing — the spelling is
-        // internal, and the renderer's contract is a SOURCE round-trip (the
-        // re-parsed program must be the same AST, not necessarily a program a
-        // user wrote). The name is the one `Kernel::from_reserved_spelling`
-        // recognises, so the round-trip re-binds the same node.
-        Expr::Kernel { kernel, args, .. } => {
-            write!(buf, "{}", kernel.spelling()).ok();
-            for a in args {
-                write!(buf, " ").ok();
-                render_expr(a, buf, 20)?; // application args are tight
-            }
             Ok(())
         }
         Expr::Annot { expr, ty, .. } => {
@@ -773,13 +760,13 @@ fn cons_chain_elements<'a>(first: &'a Expr, tail: &'a Expr) -> Option<Vec<&'a Ex
     let mut cur = tail;
     loop {
         match cur {
-            Expr::Ref(n, _) if n.as_str() == crate::types::ty::LIST_TY => return Some(out),
+            Expr::Ref(n, _, _) if n.as_str() == crate::types::ty::LIST_TY => return Some(out),
             Expr::Apply { callee, arg, .. } => match callee.as_ref() {
                 Expr::Apply {
                     callee: head,
                     arg: elem,
                     ..
-                } if matches!(head.as_ref(), Expr::Ref(n, _) if n.as_str() == "cons") => {
+                } if matches!(head.as_ref(), Expr::Ref(n, _, _) if n.as_str() == "cons") => {
                     out.push(elem);
                     cur = arg;
                 }
@@ -983,7 +970,7 @@ mod tests {
                     }),
                     body: Box::new(Expr::apply_chain(
                         "*",
-                        vec![fl("2.0"), Expr::Ref("gain".into(), span())],
+                        vec![fl("2.0"), Expr::Ref("gain".into(), None, span())],
                         span(),
                     )),
                     span: span(),
@@ -1018,7 +1005,7 @@ mod tests {
                     }),
                     body: Box::new(Expr::apply_chain(
                         "*",
-                        vec![Expr::Ref("x".into(), span()), fl("2.0")],
+                        vec![Expr::Ref("x".into(), None, span()), fl("2.0")],
                         span(),
                     )),
                     span: span(),
@@ -1047,7 +1034,7 @@ mod tests {
             imports: Vec::new(),
             mode: Mode::Strict,
             mode_explicit: false,
-            decls: vec![program.main_decl().unwrap().clone()],
+            decls: vec![program.decl_named("main").unwrap().clone()],
         };
         let first = render(&main_program).unwrap();
         let tokens2 = crate::lexer::tokenize(&first).unwrap();

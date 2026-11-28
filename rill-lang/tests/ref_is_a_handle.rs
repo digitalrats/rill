@@ -67,9 +67,9 @@ fn walk(e: &Expr, bad: &mut Vec<String>) {
 fn a_bare_name_is_a_reference_not_a_zero_argument_application() {
     let toks = tokenize("c = 42.0; main = c;").unwrap();
     let p = parse(&toks, b"c = 42.0; main = c;").unwrap();
-    let main = p.decls.iter().find(|d| d.name() == "main").unwrap();
+    let main = p.decl_named("main").unwrap();
     assert!(
-        matches!(main.body(), Expr::Ref(n, _) if n == "c"),
+        matches!(main.body(), Expr::Ref(n, _, _) if n == "c"),
         "`main = c` must be a REFERENCE (a handle), got {:?}",
         main.body()
     );

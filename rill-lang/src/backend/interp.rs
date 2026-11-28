@@ -468,7 +468,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
 /// [`WorldState`](crate::program::WorldState).
 ///
 /// Evaluates `main`'s value through the value track (this is where the `IO`
-/// action — a `{ unIO: World -> Pair World () }` record — is built), projects
+/// action — a `{ unIO: World -> Tuple2 World () }` record — is built), projects
 /// `unIO`, applies it to the realized `World` token, and forces the resulting
 /// pair so every effect the action requests actually runs. The final token is
 /// discarded; the effects' observable state stays in the program's world
@@ -550,7 +550,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     let mut applied = false;
     if let Some(action) = world.main {
         let action = force(ir, world, action, &mut drops);
-        // `IO a = IO (World -> Pair World a)` is a NEWTYPE, and a newtype's
+        // `IO a = IO (World -> Tuple2 World a)` is a NEWTYPE, and a newtype's
         // in-memory representation IS its field's (GHC: `mk = \ds -> ds `cast``,
         // a bare `jmp`). So the value at `main` IS the computation itself —
         // there is no record, no field, no tag to project. `apply_callable`
@@ -728,6 +728,12 @@ const DOUBLE_D_HASH: u32 = 0;
 /// The `Char` sum's constructor tag: `data Char = C# Char#`.
 const CHAR_C_HASH: u32 = 0;
 
+/// `data Ordering = LT | EQ | GT` — the tags FOLLOW the declaration order and
+/// therefore encode the order itself (`LT` is 0, `GT` is 2).
+const ORDERING_LT: u32 = 0;
+const ORDERING_EQ: u32 = 1;
+const ORDERING_GT: u32 = 2;
+
 /// The UNIT value `()` — the declared nullary constructor `Sum(0, [])`.
 ///
 /// `Compiler::shapes` declares `data () = ()`, one constructor with no fields,
@@ -801,8 +807,8 @@ fn alloc_char<T: Transcendental, const BUF: usize>(
 }
 
 /// The `ByteArray#` magnitude bytes for a value, zero-padded to whole 8-byte
-/// words. The ONE place the padding rule lives, so `integerToBytes` and the
-/// constructor encoder cannot disagree.
+/// words. The ONE place the padding rule lives, so every `IP`/`IN` — from a
+/// literal, from `integerMagnitudeBytes`, from `alloc_integer` — agrees.
 fn integer_magnitude_bytes(v: &BigInt) -> Vec<u8> {
     let mut bytes = v.magnitude().to_bytes_be();
     while !bytes.len().is_multiple_of(8) {
@@ -889,6 +895,74 @@ fn un_double_hash<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Op
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The `Char#` payload of a code point: `data Char = C# Char#`.
+///
+/// Like [`un_int_hash`], the reader accepts EITHER the bare payload or the
+/// `C#`-wrapped sum, because the literal path allocates the payload and the
+/// constructor separately.
+fn un_char_hash<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Option<u32> {
+    // MEASURED: a `Char` LITERAL lowers to `ValueConstInt { 97 }` wrapped in
+    // the `C#` sum — the code point travels as an `IntHash`, the same word
+    // `Char#` holds. `Value::CharHash` is the other spelling, produced by
+    // `alloc_char` on the `show` path, so both are accepted and neither is
+    // preferred: the declaration `data Char = C# Char#` is the authority for
+    // the SUM, not for which arena leaf carries the word.
+    match arena.get(r)? {
+        Value::CharHash(c) => Some(*c),
+        Value::IntHash(c) => u32::try_from(*c).ok(),
+        Value::Sum(_, payload) => match arena.get(*payload.first()?)? {
+            Value::CharHash(c) => Some(*c),
+            Value::IntHash(c) => u32::try_from(*c).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Build an `Ordering` value: `data Ordering = LT | EQ | GT`.
+///
+/// The tags 0/1/2 ARE the order (declaration order fixes them, exactly as
+/// `False`/`True` fix `Bool`'s), so `Ord`'s `case compare x y of LT -> …`
+/// matches the same constructor this builds, and no encoding is invented.
+fn alloc_ordering<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    o: std::cmp::Ordering,
+) -> Option<ArenaRef> {
+    let tag = match o {
+        std::cmp::Ordering::Less => ORDERING_LT,
+        std::cmp::Ordering::Equal => ORDERING_EQ,
+        std::cmp::Ordering::Greater => ORDERING_GT,
+    };
+    alloc_owned(ir, world, Value::Sum(tag, Vec::new()))
+}
+
+/// A binary primitive that answers a `Bool`.
+///
+/// `f` returns `Some(answer)` when its operands were readable and `Err(reason)`
+/// when they were not, so the fault message names the OPERATION's operand
+/// requirement instead of a generic one.
+fn scalar_bin_bool<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    args: &[ArenaRef],
+    drops: &mut Vec<ArenaRef>,
+    f: impl Fn(&Arena<Value<T>>, ArenaRef, ArenaRef) -> Result<bool, &'static str>,
+) -> Option<ArenaRef> {
+    let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+        latch_fault(ir, world, "a binary operation needs two operands");
+        return None;
+    };
+    let (x, y) = (force(ir, world, a, drops), force(ir, world, b, drops));
+    match f(&world.arena, x, y) {
+        Ok(b) => alloc_owned(ir, world, Value::bool(b)),
+        Err(reason) => {
+            latch_fault(ir, world, reason);
+            None
+        }
     }
 }
 
@@ -1459,6 +1533,28 @@ fn value_cmp_ref<T: Transcendental>(arena: &Arena<Value<T>>, a: &Value<T>, b: &V
     use Value::*;
     match (a, b) {
         (IntHash(x), IntHash(y)) => x.cmp(y) as i8,
+        // A BUFFER COMPARES BY ITS SAMPLES, not by its handle.
+        //
+        // The handle names a page (backing slab + offset + length), so comparing
+        // handles would compare ADDRESSES: two distinct blocks holding the same
+        // samples would differ, and a block would equal its alias. The value of a
+        // buffer is its contents, so the comparison is element-wise and
+        // lexicographic — the same shape `Array` uses for its elements, and the
+        // only order under which `Eq` and `Ord` can agree.
+        //
+        // `NaN` is handled by `total_cmp` for the reason the `DoubleHash` arm
+        // gives: a total order is what makes the result transitive and a map key
+        // well-defined. Read-only — neither side is mutated, which is why `Eq`
+        // and `Ord` are lawful for a buffer even though `Num` is not.
+        (Buffer(x), Buffer(y)) => {
+            let mut out = 0i8;
+            x.with_data(|xs| {
+                y.with_data(|ys| {
+                    out = cmp_sample_slices(xs, ys);
+                });
+            });
+            out
+        }
         // An `Integer` is a SUM now, so the numeric order it needs is the
         // `ValueCompareBigInt` instruction's job (it decodes through
         // `integer_of`). Reaching here means a structural comparison was asked
@@ -1518,6 +1614,26 @@ fn value_cmp_ref<T: Transcendental>(arena: &Arena<Value<T>>, a: &Value<T>, b: &V
         // `Eq`-over-dictionaries cannot collapse distinct vtables into one key.
         _ => kind_rank(a).cmp(&kind_rank(b)) as i8,
     }
+}
+
+/// Lexicographic comparison of two SAMPLE blocks.
+///
+/// The order `Ord (FixedBuffer a)` needs: element-wise, shorter-is-less when the
+/// prefix matches. `total_cmp` gives a genuine total order (`NaN` sorts greatest
+/// and `NaN ≡ NaN`) so the relation stays transitive and a buffer is usable as a
+/// sorted-collection key — the same reason the `DoubleHash` arm uses it.
+fn cmp_sample_slices<T: PartialOrd + Copy>(xs: &[T], ys: &[T]) -> i8 {
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let c = x.partial_cmp(y).map(|o| o as i8).unwrap_or_else(|| {
+            match (x.partial_cmp(y), y.partial_cmp(x)) {
+                _ => 0,
+            }
+        });
+        if c != 0 {
+            return c;
+        }
+    }
+    xs.len().cmp(&ys.len()) as i8
 }
 
 fn cmp_ref_slices<T: Transcendental>(
@@ -1813,6 +1929,325 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
     }
 }
 
+/// A whole block filled with one sample — a buffer's `fromInteger`.
+fn alloc_buffer_filled<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    f: f64,
+) -> Option<ArenaRef> {
+    let n = world.block_len;
+    let value = T::from_f64(f);
+    let page = take_buffer_page(ir, world)?;
+    page.with_data_mut(|b| b[..n].fill(value));
+    alloc_owned(ir, world, Value::Buffer(page))
+}
+
+/// An element-wise ring operation over two blocks.
+fn buffer_bin_op<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    args: &[ArenaRef],
+    drops: &mut Vec<ArenaRef>,
+    op: BinArith,
+) -> Option<ArenaRef> {
+    let (Some(&ar), Some(&br)) = (args.first(), args.get(1)) else {
+        latch_fault(ir, world, "a binary buffer operation needs two operands");
+        return None;
+    };
+    // A scalar operand is materialized as a constant block, exactly as the
+    // instruction path does — `b + 1.0` is legal and means "add 1 to every
+    // sample".
+    // `buffer_page` takes the ARENA ref and faults on a non-buffer; a scalar
+    // operand is not accepted here, and the declaration's signature makes that
+    // unreachable (`(+) :: fb -> fb -> fb`).
+    let a = buffer_page(ir, world, Some(ar));
+    let b = buffer_page(ir, world, Some(br));
+    let n = world.block_len;
+    let di = take_buffer_page(ir, world)?;
+    let mut sa = [T::ZERO; BUF];
+    let mut sb = [T::ZERO; BUF];
+    a.with_data(|s| sa[..n].copy_from_slice(&s[..n]));
+    b.with_data(|s| sb[..n].copy_from_slice(&s[..n]));
+    di.with_data_mut(|out| match op {
+        BinArith::Add => {
+            for i in 0..n {
+                out[i] = sa[i] + sb[i];
+            }
+        }
+        BinArith::Sub => {
+            for i in 0..n {
+                out[i] = sa[i] - sb[i];
+            }
+        }
+        BinArith::Mul => {
+            for i in 0..n {
+                out[i] = sa[i] * sb[i];
+            }
+        }
+        BinArith::Div => {
+            for i in 0..n {
+                out[i] = sa[i] / sb[i];
+            }
+        }
+        _ => {}
+    });
+    alloc_owned(ir, world, Value::Buffer(di))
+}
+
+/// `fromInteger`'s conversion, as a VALUE operation: the argument is an
+/// `Integer`, the result is built on `target`'s track.
+///
+/// The instruction path ([`exec_value_from_integer`]) writes a register; a
+/// `Decl::Builtin` returns a value, so the conversion is factored here and both
+/// callers share it.
+fn alloc_from_integer<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    arg: ArenaRef,
+    target: crate::ir::ValueTyTag,
+    drops: &mut Vec<ArenaRef>,
+) -> Option<ArenaRef> {
+    match target {
+        crate::ir::ValueTyTag::Int => {
+            let v = integer_of(&world.arena, arg)?;
+            alloc_int(ir, world, crate::lower::literal_to_i64(&v))
+        }
+        crate::ir::ValueTyTag::Integer => {
+            let v = integer_of(&world.arena, arg)?;
+            alloc_integer(ir, world, v)
+        }
+        crate::ir::ValueTyTag::Double => {
+            let v = integer_of(&world.arena, arg)?;
+            alloc_double(ir, world, integer_to_f64(&v))
+        }
+        crate::ir::ValueTyTag::Buffer => None,
+    }
+}
+
+/// `fromRational`'s conversion: an exact `Ratio` to the `Double` track.
+fn alloc_from_rational<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    arg: ArenaRef,
+    target: crate::ir::ValueTyTag,
+    drops: &mut Vec<ArenaRef>,
+) -> Option<ArenaRef> {
+    if !matches!(target, crate::ir::ValueTyTag::Double) {
+        return None;
+    }
+    let Some(ArithmeticOperand::Rational(r)) = ratio_operand(&world.arena, arg) else {
+        // A zero denominator is BOTTOM, not a value: the `Ratio` smart
+        // constructor refuses it, so reaching here means the value could not
+        // have been built.
+        return None;
+    };
+    // Exact ratio -> f64, correctly rounded: the parts are integers, so each
+    // converts by its decimal text and the division rounds once.
+    use num_traits::ToPrimitive;
+    let f = r.numer().to_f64()? / r.denom().to_f64()?;
+    alloc_double(ir, world, f)
+}
+
+/// An `Integer` as `f64`, CORRECTLY ROUNDED (the decimal text parses exactly),
+/// which is what `num_bigint`'s `to_f64` does not do.
+fn integer_to_f64(v: &BigInt) -> f64 {
+    v.to_str_radix(10)
+        .parse::<f64>()
+        .expect("decimal integer text always parses as f64")
+}
+
+/// The three binary helpers the per-type ring operations run on.
+///
+/// Each takes the operands on ITS OWN track — that is the whole point of the
+/// split: `Int` wraps, `Integer` is exact, `Double` is `f64`, and the three
+/// share runtime shapes (an `Int` and an `IS`-held `Integer` are the same `Sum`
+/// tag over the same `IntHash`). A wrong operand is a FAULT, never a value: a
+/// `Double` reaching `__add_int` means lowering chose the wrong declaration.
+fn scalar_bin_int<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    args: &[ArenaRef],
+    drops: &mut Vec<ArenaRef>,
+    f: impl Fn(i64, i64) -> i64,
+) -> Option<ArenaRef> {
+    let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+        latch_fault(ir, world, "a binary operation needs two operands");
+        return None;
+    };
+    let (x, y) = (un_int_hash(&world.arena, a), un_int_hash(&world.arena, b));
+    match (x, y) {
+        (Some(x), Some(y)) => alloc_int(ir, world, f(x, y)),
+        _ => {
+            latch_fault(ir, world, "`Int` arithmetic needs `Int` operands");
+            None
+        }
+    }
+}
+
+/// A binary `Int` operation that may be UNDEFINED (`quot`/`rem` by zero,
+/// `minBound quot -1`), answering a clean fault instead of panicking.
+fn scalar_bin_int_checked<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    args: &[ArenaRef],
+    drops: &mut Vec<ArenaRef>,
+    f: impl Fn(i64, i64) -> Option<i64>,
+) -> Option<ArenaRef> {
+    let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+        latch_fault(ir, world, "a binary operation needs two operands");
+        return None;
+    };
+    let (x, y) = (un_int_hash(&world.arena, a), un_int_hash(&world.arena, b));
+    match (x, y) {
+        (Some(x), Some(y)) => match f(x, y) {
+            Some(v) => alloc_int(ir, world, v),
+            None => {
+                latch_fault(ir, world, "`Int` division: divide by zero or overflow");
+                None
+            }
+        },
+        _ => {
+            latch_fault(ir, world, "`Int` division needs `Int` operands");
+            None
+        }
+    }
+}
+
+/// A binary `Integer` operation that may be undefined (division by zero).
+fn scalar_bin_integer_checked<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    args: &[ArenaRef],
+    drops: &mut Vec<ArenaRef>,
+    f: impl Fn(BigInt, BigInt) -> Option<BigInt>,
+) -> Option<ArenaRef> {
+    let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+        latch_fault(ir, world, "a binary operation needs two operands");
+        return None;
+    };
+    let (x, y) = (integer_of(&world.arena, a), integer_of(&world.arena, b));
+    match (x, y) {
+        (Some(x), Some(y)) => match f(x, y) {
+            Some(v) => alloc_integer(ir, world, v),
+            None => {
+                latch_fault(ir, world, "`Integer` division by zero");
+                None
+            }
+        },
+        _ => {
+            latch_fault(ir, world, "`Integer` division needs `Integer` operands");
+            None
+        }
+    }
+}
+
+/// `div` for `Int`: division truncated toward NEGATIVE INFINITY (§6.4.2), so
+/// `(-7) div 2` is `-4` where `quot` answers `-3`.
+fn int_div_floor(a: i64, b: i64) -> Option<i64> {
+    let q = a.checked_div(b)?;
+    let r = a.checked_rem(b)?;
+    // A non-zero remainder with the opposite sign to the divisor means the
+    // truncated quotient is one too large (toward zero).
+    Some(if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    })
+}
+
+/// `mod` for `Int`: the remainder of `div`, so it carries the DIVISOR's sign.
+fn int_mod_floor(a: i64, b: i64) -> Option<i64> {
+    let r = a.checked_rem(b)?;
+    Some(if r != 0 && ((r < 0) != (b < 0)) {
+        r + b
+    } else {
+        r
+    })
+}
+
+/// `div` for `Integer`, the same rounding as [`int_div_floor`] at any width.
+fn integer_div_floor(a: BigInt, b: BigInt) -> BigInt {
+    let q = &a / &b;
+    let r = &a % &b;
+    if r != BigInt::from(0) && ((r < BigInt::from(0)) != (b < BigInt::from(0))) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// `mod` for `Integer`: the remainder of `div`.
+fn integer_mod_floor(a: BigInt, b: BigInt) -> BigInt {
+    let r = &a % &b;
+    if r != BigInt::from(0) && ((r < BigInt::from(0)) != (b < BigInt::from(0))) {
+        r + b
+    } else {
+        r
+    }
+}
+
+fn scalar_bin_integer<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    args: &[ArenaRef],
+    drops: &mut Vec<ArenaRef>,
+    f: impl Fn(BigInt, BigInt) -> BigInt,
+) -> Option<ArenaRef> {
+    let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+        latch_fault(ir, world, "a binary operation needs two operands");
+        return None;
+    };
+    match (integer_of(&world.arena, a), integer_of(&world.arena, b)) {
+        (Some(x), Some(y)) => alloc_integer(ir, world, f(x, y)),
+        _ => {
+            latch_fault(ir, world, "`Integer` arithmetic needs `Integer` operands");
+            None
+        }
+    }
+}
+
+fn scalar_bin_double<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    args: &[ArenaRef],
+    drops: &mut Vec<ArenaRef>,
+    f: impl Fn(f64, f64) -> f64,
+) -> Option<ArenaRef> {
+    let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+        latch_fault(ir, world, "a binary operation needs two operands");
+        return None;
+    };
+    match (
+        double_operand(ir, world, Some(a), drops),
+        double_operand(ir, world, Some(b), drops),
+    ) {
+        (Some(x), Some(y)) => alloc_double(ir, world, f(x, y)),
+        _ => {
+            latch_fault(ir, world, "`Double` arithmetic needs `Double` operands");
+            None
+        }
+    }
+}
+
+/// The `f64` a LIFTED `Double` carries: one projection down from `D#`.
+///
+/// The declared `*Double` operations take a lifted operand, so the payload is
+/// behind the constructor — `value_to_f64` reads a BARE `DoubleHash`, which only
+/// hand-written IR puts in a value position. Going through
+/// [`arithmetic_operand`] is what makes the read agree with the binary
+/// operations.
+fn double_operand<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    r: Option<ArenaRef>,
+    drops: &mut Vec<ArenaRef>,
+) -> Option<f64> {
+    match arithmetic_operand(ir, world, r, drops) {
+        ArithmeticOperand::Double(f) => Some(f),
+        _ => None,
+    }
+}
+
 /// Read a scalar value as `f64`: a Double reads directly, an Int widens.
 /// Non-numeric values (records, sums, closures, `Void`) read as `None`.
 ///
@@ -2032,186 +2467,19 @@ enum ValueUnOp {
     Recip,
 }
 
-/// Whether `op` produces a `Double` regardless of the operand's track.
-fn value_un_yields_double(op: ValueUnOp) -> bool {
-    // `recip` is `Fractional`'s, and `Fractional` has no `Int`/`Integer`
-    // instance (Haskell 2010 §6.4.4), so every legal operand is a `Double`.
-    matches!(op, ValueUnOp::Recip)
-}
-
-/// Execute `ValueNegate`/`ValueAbs`/`ValueSignum`/`ValueRecip` on a SCALAR
-/// operand and store the result in `dst`.
+/// The PAGE an element-wise unary operation produces, or `None` after latching.
 ///
-/// Each track keeps its identity:
-///
-/// - `Int`: `negate`/`abs` wrap (`i64::MIN` is its own negation, exactly as GHC
-///   9.10.3 prints it) and `signum` yields an `Int`;
-/// - `Integer`: all three are exact — a bignum never round-trips through `f64`;
-/// - `Double`: `f64`'s own semantics, so `signum (-0.0) = -0.0`, `signum NaN =
-///   NaN`, `abs (-0.0) = 0.0` and `negate (-0.0) = 0.0`, matching GHC;
-/// - `recip` yields a `Double` on every reachable path.
-///
-/// A `Buffer` operand is handled by the caller; an ABSENT or non-numeric
-/// operand latches a fault rather than substituting a plausible number, the
-/// same policy [`exec_value_arith`] applies.
-fn exec_value_unary<T: Transcendental, const BUF: usize>(
+/// Split from [`exec_value_buffer_unary`] because the CALLABLE path has no
+/// destination REGISTER: a `Decl::Builtin`'s result is a value, so the op must
+/// be able to hand back the page itself. One implementation, two consumers.
+fn buffer_unary_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
     op: ValueUnOp,
-    dst: usize,
-    src: usize,
-    drops: &mut Vec<ArenaRef>,
-) {
-    let v = arithmetic_operand(ir, world, operand_ref(world, src), drops);
-    // Release the previous `dst` occupant AFTER the operand is read/forced, so
-    // `dst` may alias `src` (hand-written IR) without losing its value.
-    if let Some(r) = world.value_regs.get_mut(dst).and_then(|r| r.take()) {
-        drops.push(r);
-    }
-    if matches!(v, ArithmeticOperand::Bottom) {
-        world.value_regs[dst] = alloc_owned(ir, world, Value::Bottom);
-        return;
-    }
-    let result = match v {
-        ArithmeticOperand::Bottom => unreachable!("bottom is handled above"),
-        ArithmeticOperand::Absent => {
-            latch_fault(
-                ir,
-                world,
-                "unary numeric operand is absent (it produced no value)",
-            );
-            world.value_regs[dst] = None;
-            return;
-        }
-        ArithmeticOperand::Int(i) => {
-            if value_un_yields_double(op) {
-                // Unreachable for a well-lowered program (`Fractional Int` does
-                // not exist); a fault beats a silent `1/x ≈ 0`.
-                latch_fault(ir, world, "`recip` on an Int operand");
-                world.value_regs[dst] = None;
-                return;
-            }
-            let out = match op {
-                ValueUnOp::Negate => 0i64.wrapping_sub(i),
-                // `i64::MIN` has no positive counterpart; GHC's `abs` returns
-                // it unchanged, and `wrapping_abs` reproduces exactly that.
-                ValueUnOp::Abs => i.wrapping_abs(),
-                ValueUnOp::Signum => i.signum(),
-                ValueUnOp::Recip => unreachable!("checked above"),
-            };
-            Value::IntHash(out)
-        }
-        ArithmeticOperand::Integer(i) => {
-            if value_un_yields_double(op) {
-                latch_fault(ir, world, "`recip` on an Integer operand");
-                world.value_regs[dst] = None;
-                return;
-            }
-            // EXACT: no `f64` round-trip, which would lose every digit past
-            // 2^53 (`abs (10^28 :: Integer)` would print a rounded number).
-            // `num-bigint`'s `abs`/`signum` live on `num_traits::Signed`, which
-            // is not a direct dependency of this crate, so the sign is read off
-            // the `Sign` enum instead — the same source of truth `BigInt`'s own
-            // `Ord` uses.
-            let out = match op {
-                ValueUnOp::Negate => -i,
-                ValueUnOp::Abs => {
-                    if i.sign() == num_bigint::Sign::Minus {
-                        -i
-                    } else {
-                        i
-                    }
-                }
-                ValueUnOp::Signum => match i.sign() {
-                    num_bigint::Sign::Minus => BigInt::from(-1),
-                    num_bigint::Sign::NoSign => BigInt::from(0),
-                    num_bigint::Sign::Plus => BigInt::from(1),
-                },
-                ValueUnOp::Recip => unreachable!("checked above"),
-            };
-            // A `Sum` is not a plain `Value`, so the integer arm allocates here
-            // and stores directly — the remaining arms build a plain `Value`.
-            if let Some(r) = alloc_integer(ir, world, out) {
-                world.value_regs[dst] = Some(r);
-            }
-            return;
-        }
-        // A LIFTED `Double` result is a CONSTRUCTOR application — `D# (negate
-        // f)` — so the number does not become a bare `Double#`. Measured why
-        // this matters: `recip 0.0 == 1.0 / 0.0` answered False, because the
-        // division result was `Sum(D#, [inf])` and the negation produced a bare
-        // `DoubleHash(inf)`, which no structural comparison can match.
-        ArithmeticOperand::Double(f) => {
-            let out = match op {
-                ValueUnOp::Negate => -f,
-                ValueUnOp::Abs => f.abs(),
-                ValueUnOp::Signum => signum_f64(f),
-                ValueUnOp::Recip => 1.0 / f,
-            };
-            world.value_regs[dst] = alloc_double(ir, world, out);
-            return;
-        }
-        // A `Rational` operand is decoded by `ratio_operand` from a declared
-        // `Ratio` value, so the unary kernels can only be handed one that a
-        // `Ratio` produced. `Ratio` has its own SOURCE equations for `negate`,
-        // `abs`, `signum` and `recip` (`Num (Ratio a)` / `Fractional (Ratio a)`),
-        // so no well-typed program routes them here — measured: this arm is not
-        // reached by the suite. It is kept explicit rather than silently
-        // rounding an exact value or inventing a second rational representation
-        // now that `Value::Rational` is gone.
-        ArithmeticOperand::Rational(_) => {
-            latch_fault(ir, world, "exact rational reached a scalar unary kernel");
-            world.value_regs[dst] = None;
-            return;
-        }
-    };
-    world.value_regs[dst] = alloc_owned(ir, world, result);
-}
-
-/// Whether a value register holds a whole-buffer value, AFTER forcing it.
-fn reg_is_buffer<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    reg: usize,
-    drops: &mut Vec<ArenaRef>,
-) -> Option<rill_core::memory::RegionHandle<T>> {
-    let r = forced_operand(ir, world, reg, drops)?;
-    match world.arena.get(r) {
-        Some(Value::Buffer(handle)) => Some(handle.clone()),
-        _ => None,
-    }
-}
-
-/// Execute a [`ValueInstr::ValueNegate`]-family instruction over a whole
-/// `Buffer` operand (identified by its handle index).
-///
-/// The block is copied out of the source handle into a stack scratch (the
-/// destination handle may alias the source), then transformed through
-/// [`apply_un_slice`], so the `Abs` case runs the SAME
-/// `abs_slice::<T, 4, ScalarVector4<T>>` the by-name buffer branch used.
-/// `signum`/`recip` have no `UnOp` of their own — they are the element-wise
-/// scalar operations over the block, which is the identical arithmetic.
-///
-/// `dst` is the FRAGMENT-RELATIVE destination register and `base` its offset
-/// into the world's register store — the same convention [`ValueBufferUn`]
-/// uses. Passing an already-absolute `dst` with `base: 0` would make
-/// [`buffer_page`]'s guard compare against the wrong length and index past
-/// the end of the buffer table whenever a user definition (not just the
-/// program's own top level) is what reaches the kernel.
-///
-/// [`ValueBufferUn`]: crate::ir::ValueInstr::ValueBufferUn
-fn exec_value_buffer_unary<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    op: ValueUnOp,
-    dst: usize,
     src_idx: rill_core::memory::RegionHandle<T>,
-    base: usize,
-) {
+) -> Option<rill_core::memory::RegionHandle<T>> {
     let n = world.block_len;
-    let Some(di) = take_buffer_page(ir, world) else {
-        return;
-    };
+    let di = take_buffer_page(ir, world)?;
     let mut scratch = [T::ZERO; BUF];
     src_idx.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
     di.with_data_mut(|b| match op {
@@ -2228,7 +2496,7 @@ fn exec_value_buffer_unary<T: Transcendental, const BUF: usize>(
             }
         }
     });
-    world.value_regs[dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+    Some(di)
 }
 
 /// Take a fresh page for a buffer constructor, or fault.
@@ -2283,41 +2551,6 @@ fn signum_sample<T: Transcendental>(x: T) -> T {
     } else {
         x
     }
-}
-
-/// Execute one value-track unary numeric instruction, dispatching on the
-/// OPERAND kind.
-///
-/// A `Buffer` operand runs the whole-block path
-/// ([`exec_value_buffer_unary`]); every other operand is a scalar on its own
-/// numeric track ([`exec_value_unary`]). The branch is on the VALUE, not on the
-/// method name: `abs` is one instruction for `Int`, `Integer`, `Double` and
-/// `Buffer`, exactly as `+` is one instruction for all four.
-///
-/// The operand is FORCED first: in lazy mode a buffer-typed binding is a thunk
-/// whose register holds a `ThunkCell`, and inspecting the register without
-/// forcing would misclassify it as a non-numeric scalar (a fault). `dst`/`src`
-/// are FRAGMENT-RELATIVE here and `base` is their offset into the world's
-/// register store, so the buffer half can resolve its destination through
-/// [`buffer_page`] with the same convention [`ValueBufferUn`](crate::ir::ValueInstr::ValueBufferUn)
-/// uses — an already-absolute register would be offset a second time.
-fn exec_value_unary_instr<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    op: ValueUnOp,
-    dst: usize,
-    src: usize,
-    base: usize,
-    drops: &mut Vec<ArenaRef>,
-) {
-    // Force exactly as the scalar path would, then decide. `force` is
-    // idempotent (a memoized thunk is already a plain ref), so the scalar path
-    // re-reading the operand costs nothing.
-    if let Some(src_idx) = reg_is_buffer(ir, world, src + base, drops) {
-        exec_value_buffer_unary(ir, world, op, dst, src_idx, base);
-        return;
-    }
-    exec_value_unary(ir, world, op, dst + base, src + base, drops);
 }
 
 /// Execute a [`ValueInstr::ValueFromInteger`] conversion and store the result
@@ -2733,53 +2966,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     .and_then(|r| copy_owned(ir, world, r));
             }
         }
-        ValueInstr::ValueIntegerToBytes { dst, src } => {
-            // The bytes ARE the magnitude, big-endian over whole 8-byte limbs.
-            // Nothing but an `Integer` has a magnitude, so a non-integer faults
-            // rather than encoding an empty container.
-            match world
-                .value_regs
-                .get(*src + base)
-                .copied()
-                .flatten()
-                .and_then(|r| forced_bigint(ir, world, r, drops))
-            {
-                Some(big) => {
-                    let mut bytes = big.magnitude().to_bytes_be();
-                    while !bytes.len().is_multiple_of(8) {
-                        bytes.insert(0, 0);
-                    }
-                    world.value_regs[*dst + base] =
-                        alloc_owned(ir, world, Value::Bytes(Box::new(bytes)));
-                }
-                None => latch_fault(ir, world, "`integerToBytes` needs an Integer operand"),
-            }
-        }
-        ValueInstr::ValueIntegerFromBytes { dst, src } => {
-            // Decoding is `BigInt`'s: the container holds no arithmetic of its
-            // own, so the round trip is exact by construction.
-            // Force first: the operand may be a thunk producing the container,
-            // exactly like every other kernel's operand.
-            let decoded = world
-                .value_regs
-                .get(*src + base)
-                .copied()
-                .flatten()
-                .and_then(|r| {
-                    let forced = force(ir, world, r, drops);
-                    match world.arena.get(forced) {
-                        Some(Value::Bytes(b)) => Some(b.to_vec()),
-                        _ => None,
-                    }
-                })
-                .map(|bytes| BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes));
-            match decoded {
-                Some(v) => {
-                    world.value_regs[*dst + base] = alloc_integer(ir, world, v);
-                }
-                None => latch_fault(ir, world, "`integerFromBytes` needs a `ByteArray#` operand"),
-            }
-        }
         ValueInstr::ValueConstBytes { dst, value } => {
             world.value_regs[*dst + base] =
                 alloc_owned(ir, world, Value::Bytes(Box::new(value.clone())));
@@ -2881,18 +3067,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             *target,
             drops,
         ),
-        ValueInstr::ValueNegate { dst, src } => {
-            exec_value_unary_instr(ir, world, ValueUnOp::Negate, *dst, *src, base, drops)
-        }
-        ValueInstr::ValueAbs { dst, src } => {
-            exec_value_unary_instr(ir, world, ValueUnOp::Abs, *dst, *src, base, drops)
-        }
-        ValueInstr::ValueSignum { dst, src } => {
-            exec_value_unary_instr(ir, world, ValueUnOp::Signum, *dst, *src, base, drops)
-        }
-        ValueInstr::ValueRecip { dst, src } => {
-            exec_value_unary_instr(ir, world, ValueUnOp::Recip, *dst, *src, base, drops)
-        }
         ValueInstr::ValueCompare3 { dst, a, b } => {
             let (ar, br) = (
                 forced_operand(ir, world, *a + base, drops),
@@ -2951,7 +3125,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
         }
         // `I# payload` / `D# payload`: the LIFTING constructor. Measured on GHC
         // 9.10.3, it has NO runtime cost — `h n = I# (unbox n)` is a register
-        // move, while a real `data Pair` allocates — so the payload IS the
+        // move, while a real `data Tuple2` allocates — so the payload IS the
         // representation and this COPIES it, exactly like
         // `ValuePrimitiveConvert`. The copy (not a move) matters: `src` may be a
         // `Ref`'s own register that a second use still needs.
@@ -3492,55 +3666,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     cell: None,
                 },
             );
-        }
-        ValueInstr::ValueCallBuiltin { dst, op, args } => {
-            {
-                // The env must OWN its fields: each operand register keeps its
-                // own claim, so the record takes a COPY (RC++). Collecting the
-                // raw refs would leave the record borrowing slots that the
-                // instruction's own demand step drops, and the operation then
-                // read a released slot ("index out of bounds: the len is 0").
-                let mut fields: Vec<ArenaRef> = Vec::with_capacity(args.len());
-                let mut faulted = false;
-                for a in args {
-                    match world.value_regs.get(*a + base).copied().flatten() {
-                        Some(r) => match world.arena.copy(r) {
-                            Ok(c) => fields.push(c),
-                            Err(_) => {
-                                faulted = true;
-                                break;
-                            }
-                        },
-                        None => {
-                            faulted = true;
-                            break;
-                        }
-                    }
-                }
-                if faulted {
-                    for f in &fields {
-                        world.arena.drop_ref(*f);
-                    }
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-                match alloc_owned(ir, world, Value::Sum(0, fields)) {
-                    Some(env) => {
-                        // The operation RETURNS its value; the caller is the one
-                        // that names a destination.
-                        world.value_regs[*dst + base] =
-                            exec_value_call_builtin(ir, world, *op, env, drops);
-                        // The env was this instruction's OWN temporary: the
-                        // callable shape holds an env, so building one to hand
-                        // it the arguments is necessary, but it must not
-                        // outlive the call. Without this, every builtin call
-                        // leaked its argument record (measured: 9 slots from one
-                        // `listArray`).
-                        world.arena.drop_ref(env);
-                    }
-                    None => world.value_regs[*dst + base] = None,
-                }
-            }
         }
         ValueInstr::ValueEffectOp { dst, op, args } => match op {
             crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray => {
@@ -4112,10 +4237,10 @@ fn copy_array_elems<T: Transcendental, const BUF: usize>(
     Some(out)
 }
 
-/// Read an index-typed `Pair i e` association: the pair's index ref and value
+/// Read an index-typed `Tuple2 i e` association: the pair's index ref and value
 /// ref.
 ///
-/// The pair is a `Pair` record (`first` = index, `second` = value) — the shape
+/// The pair is a `Tuple2` record (`first` = index, `second` = value) — the shape
 /// the type checker enforces. A malformed pair is reported as a distinct fault
 /// reason rather than a panic, so the caller can name the actual cause. The
 /// index itself is resolved against the bounds shape by the caller.
@@ -4125,22 +4250,22 @@ fn indexed_assoc<T: Transcendental, const BUF: usize>(
 ) -> Result<(ArenaRef, ArenaRef), &'static str> {
     let fields = match world.arena.get(pair) {
         Some(Value::Sum(_, fields)) if fields.len() == 2 => fields,
-        _ => return Err("association is not a Pair"),
+        _ => return Err("association is not a Tuple2"),
     };
     Ok((fields[0], fields[1]))
 }
 
 /// The run-time shape of an array's bounds — the interpreter-side mirror of the
 /// prelude `Ix` instances for the two supported index types (`Int`,
-/// `Pair Int Int`). Everything else is a clean "unsupported index type" fault
+/// `Tuple2 Int Int`). Everything else is a clean "unsupported index type" fault
 /// (Q1): construction/update offsets are resolved HERE against the bounds
 /// shape instead of being computed in the language, so the supported surface is
 /// exactly the two prelude shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArrayShape {
-    /// One-dimensional: `bounds = Pair lo hi` over `Int` indices.
+    /// One-dimensional: `bounds = Tuple2 lo hi` over `Int` indices.
     Dim1 { lo: i64, hi: i64 },
-    /// Row-major 2-D: `bounds = Pair (Pair lo1 lo2) (Pair hi1 hi2)`.
+    /// Row-major 2-D: `bounds = Tuple2 (Tuple2 lo1 lo2) (Tuple2 hi1 hi2)`.
     Dim2 {
         lo1: i64,
         lo2: i64,
@@ -4174,10 +4299,10 @@ fn array_shape<T: Transcendental, const BUF: usize>(
     // "Integral" covers `Int` AND `Integer`: `default (Integer, Double)` types an
     // unconstrained bounds literal `Integer` (Haskell 2010 §4.3.4, and exactly
     // what GHC 9.10.3 answers), so the standard `Ix Integer` /
-    // `Ix (Pair Integer Integer)` instances reach here. Both tracks denote the
+    // `Ix (Tuple2 Integer Integer)` instances reach here. Both tracks denote the
     // same number for any bounds an arena can hold.
     //
-    // Deciding by the value's SHAPE is not enough: a product (`Pair`) is
+    // Deciding by the value's SHAPE is not enough: a product (`Tuple2`) is
     // `Sum(0, …)` just like an `Integer` is `Sum(tag, …)`, so "is a Sum" cannot
     // mean "is a number". The DECISIVE question is whether the field reads as
     // an integer at all, which is what `forced_i64` answers.
@@ -4210,7 +4335,7 @@ fn array_shape<T: Transcendental, const BUF: usize>(
         });
     }
     match (world.arena.get(f0), world.arena.get(f1)) {
-        // A `Pair` is a product — constructor 0 of its type — so it may arrive
+        // A `Tuple2` is a product — constructor 0 of its type — so it may arrive
         // as a TAGLESS `Record` or as a `Sum(0, …)`, INDEPENDENTLY on each side.
         // Every combination is spelled out: the tuple whose fields are
         // positional (`Tuple2`) is built as a `Record`, so `(Record, Record)`
@@ -4274,7 +4399,7 @@ impl ArrayShape {
                     None
                 }
             }
-            // A 2-D index is a `Pair i1 i2` record. Non-record / non-Int
+            // A 2-D index is a `Tuple2 i1 i2` record. Non-record / non-Int
             // fields are simply out of the supported surface (=> `None`, so the
             // caller reports an out-of-range / unsupported fault).
             (ArrayShape::Dim2 { lo1, lo2, hi1, hi2 }, _) => {
@@ -4301,7 +4426,7 @@ impl ArrayShape {
     }
 
     /// The cause string for an association index that `offset` rejected: a
-    /// structurally-wrong index (a non-`Int`, or a non-`Pair`-of-`Int`s for the
+    /// structurally-wrong index (a non-`Int`, or a non-`Tuple2`-of-`Int`s for the
     /// 2-D shape) is reported with a shape-specific cause, and an index inside
     /// the right structure but outside the bounded rectangle is plain
     /// "index out of range".
@@ -4323,14 +4448,14 @@ impl ArrayShape {
             ArrayShape::Dim2 { .. } => {
                 let fields = match world.arena.get(index) {
                     Some(Value::Sum(_, f)) if f.len() == 2 => [f[0], f[1]],
-                    _ => return "association index is not a Pair of Ints",
+                    _ => return "association index is not a Tuple2 of Ints",
                 };
                 if forced_i64(ir, world, fields[0], drops).is_some()
                     && forced_i64(ir, world, fields[1], drops).is_some()
                 {
                     "index out of range"
                 } else {
-                    "association index is not a Pair of Ints"
+                    "association index is not a Tuple2 of Ints"
                 }
             }
         }
@@ -4342,7 +4467,7 @@ fn flat_index_in_range(offset: i64, len: usize) -> Option<usize> {
     usize::try_from(offset).ok().filter(|i| *i < len)
 }
 
-/// Allocate a `Pair Int Int` bounds record holding `(lo, hi)`.
+/// Allocate a `Tuple2 Int Int` bounds record holding `(lo, hi)`.
 ///
 /// The array records its bounds as an ordinary value (design §Value-level
 /// design), so the buffer bridge builds the `Int`-indexed pair `(0, len - 1)`
@@ -4514,7 +4639,6 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         _ => Vec::new(),
     };
     let args: &[ArenaRef] = &args;
-    if let Some(&a0) = args.first() {}
     // LazyCons is the lazy list constructor (`:` in complete mode): it must
     // NOT force its tail (that is the laziness), so it bypasses the blanket
     // demand loop below. Nil has no arguments to demand.
@@ -4547,6 +4671,21 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     for &a in args {
         let head = force(ir, world, a, drops);
         if matches!(world.arena.get(head), Some(Value::Bottom)) {
+            // A bottom operand is a fault, and a CLASSIFIER states which one.
+            // The blank propagation that follows would reach the consumer
+            // (`write`) and be reported there, naming the stream instead of the
+            // operation — measured: `show (integerTag a)` with `a = a` said
+            // "stdio stream expects a String element" where the instruction it
+            // replaced said "`integerTag` needs an Integer operand".
+            match op {
+                IntegerTag => latch_fault(ir, world, "`integerTag` needs an Integer operand"),
+                IntegerMagnitudeBytes => latch_fault(
+                    ir,
+                    world,
+                    "`integerMagnitudeBytes` needs an Integer operand",
+                ),
+                _ => {}
+            }
             return write_bottom_value(ir, world, drops);
         }
         forced_args.push(head);
@@ -4912,6 +5051,51 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             };
             return v.and_then(|s| chars_to_chain(ir, world, &s));
         }
+        IntegerTag => {
+            // The `IS`/`IP`/`IN` boundary: "fits `Int#`" is
+            // `BigInt::to_i64().is_some()`, NOT "magnitude below 64 bits" —
+            // measured, `-2^63` is `IS` although its magnitude needs 64 bits.
+            let big = forced_bigint(ir, world, args[0], drops);
+            let Some(big) = big else {
+                latch_fault(ir, world, "`integerTag` needs an Integer operand");
+                return None;
+            };
+            let tag: i64 = if big.to_i64().is_some() {
+                0
+            } else if big.sign() == num_bigint::Sign::Minus {
+                2
+            } else {
+                1
+            };
+            return alloc_int(ir, world, tag);
+        }
+        IntegerMagnitudeBytes => {
+            let big = forced_bigint(ir, world, args[0], drops);
+            let Some(big) = big else {
+                latch_fault(ir, world, "`integerMagnitudeBytes` needs an Integer");
+                return None;
+            };
+            return alloc_int(ir, world, integer_magnitude_bytes(&big).len() as i64);
+        }
+        Fault => {
+            // `__fault` — the language's own bottom. It LATCHES; there is no value
+            // to return. Its MESSAGE is its argument: the declaration is
+            // `String -> a`, so the string is the fault text. The literal
+            // `"__fault"` was the message before, which made the kernel's own
+            // text the answer instead of the caller's.
+            // `args` are ARENA refs (the same shape every other arm reads),
+            // not register indices.
+            // `String` is `[Char]`, so the message is a CONS CHAIN, not a
+            // `Value::String` — reading the latter answered `None` and made the
+            // kernel's own text the message (measured: `__fault "boom"` reported
+            // `__fault`).
+            let msg = args
+                .first()
+                .and_then(|r| chain_to_text(world, *r))
+                .unwrap_or_else(|| "__fault".to_string());
+            latch_fault(ir, world, &msg);
+            return None;
+        }
         // ---- Unary numeric primitives, ONE PER (operation, representation) ----
         //
         // Each arm KNOWS its own representation, because the name says it. That
@@ -4960,23 +5144,22 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             });
         }
         NegateDouble => {
-            let v = Some(args[0])
-                .and_then(|r| world.arena.get(r))
-                .and_then(value_to_f64);
-            return v.and_then(|f| alloc_double(ir, world, -f));
+            // The operand is a LIFTED `Double` — `Sum(D#, [DoubleHash])` — so
+            // the number is one projection down. Reading the arena slot
+            // directly answered `None` for every real operand and the whole
+            // application produced nothing (measured: `abs (0.0 - 3.5)`
+            // returned the unapplied `BuiltinCallable`).
+            let f = double_operand(ir, world, Some(args[0]), drops);
+            return f.and_then(|f| alloc_double(ir, world, -f));
         }
         AbsDouble => {
-            let v = Some(args[0])
-                .and_then(|r| world.arena.get(r))
-                .and_then(value_to_f64);
-            return v.and_then(|f| alloc_double(ir, world, f.abs()));
+            let f = double_operand(ir, world, Some(args[0]), drops);
+            return f.and_then(|f| alloc_double(ir, world, f.abs()));
         }
         SignumDouble => {
             // GHC: `signum` of `-0.0` is `-0.0` and of `NaN` is `NaN`, so the
             // value passes through instead of being compared into `0.0`.
-            let v = Some(args[0])
-                .and_then(|r| world.arena.get(r))
-                .and_then(value_to_f64);
+            let v = double_operand(ir, world, Some(args[0]), drops);
             return v.and_then(|f| {
                 alloc_double(
                     ir,
@@ -4991,10 +5174,279 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 )
             });
         }
+        RecipDouble => {
+            let f = double_operand(ir, world, Some(args[0]), drops);
+            return f.and_then(|f| alloc_double(ir, world, 1.0 / f));
+        }
+        RecipBuffer => {
+            let handle = {
+                let h = force(ir, world, args[0], drops);
+                match world.arena.get(h) {
+                    Some(Value::Buffer(handle)) => Some(handle.clone()),
+                    _ => None,
+                }
+            };
+            let Some(handle) = handle else {
+                latch_fault(ir, world, "`recip` on a buffer needs a buffer operand");
+                return None;
+            };
+            let page = buffer_unary_page(ir, world, ValueUnOp::Recip, handle)?;
+            return alloc_owned(ir, world, Value::Buffer(page));
+        }
+        // ---- The BUFFER family ----
+        //
+        // A buffer is a whole block, not a number: `fromInteger` fills it with
+        // the scalar and the ring operations are element-wise. One declaration
+        // per operation covers every element type, because the element is a
+        // type variable in the instance head.
+        FromIntegerBuffer | FromRationalBuffer => {
+            let v = match arithmetic_operand(ir, world, Some(args[0]), drops) {
+                ArithmeticOperand::Double(f) => Some(f),
+                ArithmeticOperand::Int(i) => Some(i as f64),
+                ArithmeticOperand::Integer(ref i) => Some(integer_to_f64(i)),
+                _ => None,
+            };
+            let Some(f) = v else {
+                latch_fault(ir, world, "a buffer literal needs a numeric operand");
+                return None;
+            };
+            return alloc_buffer_filled(ir, world, f);
+        }
+        AddBuffer => return buffer_bin_op(ir, world, args, drops, BinArith::Add),
+        SubBuffer => return buffer_bin_op(ir, world, args, drops, BinArith::Sub),
+        MulBuffer => return buffer_bin_op(ir, world, args, drops, BinArith::Mul),
+        DivBuffer => return buffer_bin_op(ir, world, args, drops, BinArith::Div),
+        // ---- The conversions the numeric instances' bodies call ----
+        //
+        // They were reached only through the kernel path (`ValueFromInteger` /
+        // `ValueFromRational` instructions emitted from `KernelId`). A method
+        // with a BODY has to call a named operation instead, and the operation
+        // is the same conversion: `fromInteger n = __from_integer_int n`.
+        FromIntegerInt => {
+            let src = alloc_from_integer(ir, world, args[0], crate::ir::ValueTyTag::Int, drops)?;
+            return Some(src);
+        }
+        FromIntegerInteger => {
+            let src =
+                alloc_from_integer(ir, world, args[0], crate::ir::ValueTyTag::Integer, drops)?;
+            return Some(src);
+        }
+        FromIntegerDouble => {
+            let src = alloc_from_integer(ir, world, args[0], crate::ir::ValueTyTag::Double, drops)?;
+            return Some(src);
+        }
+        FromRationalDouble => {
+            let src =
+                alloc_from_rational(ir, world, args[0], crate::ir::ValueTyTag::Double, drops)?;
+            return Some(src);
+        }
+        // ---- Binary ring operations, one per type ----
+        //
+        // The operand is read on the DECLARATION's track, so `Int` wraps and
+        // `Integer` is exact — the two share a runtime shape, so this is the
+        // only place that can tell them apart.
+        AddInt => scalar_bin_int(ir, world, args, drops, |a, b| a.wrapping_add(b)),
+        SubInt => scalar_bin_int(ir, world, args, drops, |a, b| a.wrapping_sub(b)),
+        MulInt => scalar_bin_int(ir, world, args, drops, |a, b| a.wrapping_mul(b)),
+        AddInteger => scalar_bin_integer(ir, world, args, drops, |a, b| a + b),
+        SubInteger => scalar_bin_integer(ir, world, args, drops, |a, b| a - b),
+        MulInteger => scalar_bin_integer(ir, world, args, drops, |a, b| a * b),
+        AddDouble => scalar_bin_double(ir, world, args, drops, |a, b| a + b),
+        SubDouble => scalar_bin_double(ir, world, args, drops, |a, b| a - b),
+        MulDouble => scalar_bin_double(ir, world, args, drops, |a, b| a * b),
+        DivDouble => scalar_bin_double(ir, world, args, drops, |a, b| a / b),
+        // ---- Ordering and equality, one per TYPE ----
+        //
+        // A type supplies `(==)` and `(<)`; `compare` is written in the
+        // LANGUAGE over them, so these are the only two ordering facts a
+        // declaration carries.
+        LtInt => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            match (un_int_hash(arena, a), un_int_hash(arena, b)) {
+                (Some(x), Some(y)) => Some(x < y),
+                _ => None,
+            }
+            .ok_or("`__lt_int` needs two `Int` operands")
+        }),
+        LtInteger => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            match (integer_of(arena, a), integer_of(arena, b)) {
+                (Some(x), Some(y)) => Some(x < y),
+                _ => None,
+            }
+            .ok_or("`__lt_integer` needs two `Integer` operands")
+        }),
+        LtDouble => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            // IEEE 754: `NaN < x` and `x < NaN` are both False, which is what
+            // makes `compare` answer `GT` for an unordered pair in GHC's
+            // definition (`if x < y then LT else if x == y then EQ else GT`).
+            match (un_double_hash(arena, a), un_double_hash(arena, b)) {
+                (Some(x), Some(y)) => Some(x < y),
+                _ => None,
+            }
+            .ok_or("`__lt_double` needs two `Double` operands")
+        }),
+        LtChar => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            match (un_char_hash(arena, a), un_char_hash(arena, b)) {
+                (Some(x), Some(y)) => Some(x < y),
+                _ => None,
+            }
+            .ok_or("`__lt_char` needs two `Char` operands")
+        }),
+        EqInt => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            match (un_int_hash(arena, a), un_int_hash(arena, b)) {
+                (Some(x), Some(y)) => Some(x == y),
+                _ => None,
+            }
+            .ok_or("`__eq_int` needs two `Int` operands")
+        }),
+        EqInteger => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            match (integer_of(arena, a), integer_of(arena, b)) {
+                (Some(x), Some(y)) => Some(x == y),
+                _ => None,
+            }
+            .ok_or("`__eq_integer` needs two `Integer` operands")
+        }),
+        EqDouble => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            // IEEE 754: `NaN /= NaN`, which is why `Eq Double` cannot be a
+            // structural comparison of two `DoubleHash` leaves.
+            match (un_double_hash(arena, a), un_double_hash(arena, b)) {
+                (Some(x), Some(y)) => Some(x == y),
+                _ => None,
+            }
+            .ok_or("`__eq_double` needs two `Double` operands")
+        }),
+        EqChar => scalar_bin_bool(ir, world, args, drops, |arena, a, b| {
+            match (un_char_hash(arena, a), un_char_hash(arena, b)) {
+                (Some(x), Some(y)) => Some(x == y),
+                _ => None,
+            }
+            .ok_or("`__eq_char` needs two `Char` operands")
+        }),
+        // ---- `Integral`, one declaration per (operation, type) ----
+        //
+        // §6.4.2's four division methods. `checked_*` because division by zero
+        // and `Int`'s overflow have no total answer: GHC raises
+        // `divide by zero` and, for `quot minBound (-1)`, overflows — so the
+        // fault path here is the one place the arithmetic is allowed to be
+        // partial, exactly as the `ValueQuot` kernel was.
+        QuotInt => scalar_bin_int_checked(ir, world, args, drops, i64::checked_div),
+        RemInt => scalar_bin_int_checked(ir, world, args, drops, i64::checked_rem),
+        DivInt => scalar_bin_int_checked(ir, world, args, drops, int_div_floor),
+        ModInt => scalar_bin_int_checked(ir, world, args, drops, int_mod_floor),
+        QuotInteger => scalar_bin_integer_checked(ir, world, args, drops, |a, b| {
+            if b == BigInt::from(0) {
+                None
+            } else {
+                Some(a / b)
+            }
+        }),
+        RemInteger => scalar_bin_integer_checked(ir, world, args, drops, |a, b| {
+            if b == BigInt::from(0) {
+                None
+            } else {
+                Some(a % b)
+            }
+        }),
+        DivInteger => scalar_bin_integer_checked(ir, world, args, drops, |a, b| {
+            if b == BigInt::from(0) {
+                None
+            } else {
+                Some(integer_div_floor(a, b))
+            }
+        }),
+        ModInteger => scalar_bin_integer_checked(ir, world, args, drops, |a, b| {
+            if b == BigInt::from(0) {
+                None
+            } else {
+                Some(integer_mod_floor(a, b))
+            }
+        }),
+        ToIntegerInt => {
+            let Some(&a) = args.first() else {
+                latch_fault(ir, world, "`toInteger` needs one operand");
+                return None;
+            };
+            let x = force(ir, world, a, drops);
+            match un_int_hash(&world.arena, x) {
+                Some(i) => alloc_integer(ir, world, BigInt::from(i)),
+                None => {
+                    latch_fault(ir, world, "`__to_integer_int` needs an `Int` operand");
+                    None
+                }
+            }
+        }
+        ToIntegerInteger => {
+            // The identity on `Integer`: `toInteger (n :: Integer)` is `n`, and
+            // the operand is already the declared representation.
+            let Some(&a) = args.first() else {
+                latch_fault(ir, world, "`toInteger` needs one operand");
+                return None;
+            };
+            let x = force(ir, world, a, drops);
+            match integer_of(&world.arena, x) {
+                Some(n) => alloc_integer(ir, world, n),
+                None => {
+                    latch_fault(
+                        ir,
+                        world,
+                        "`__to_integer_integer` needs an `Integer` operand",
+                    );
+                    None
+                }
+            }
+        }
         // ---- Immutable array storage (flat, type-agnostic) ----
+        // The BUFFER instance's unary operations. A buffer is a whole block, so
+        // these are element-wise slice operations rather than scalar payload
+        // readers — and that is exactly why they are separate names: `Num
+        // (FixedBuffer e)` is a `Num`, but its `negate` is not a number's.
+        NegateBuffer => {
+            let handle = {
+                let h = force(ir, world, args[0], drops);
+                match world.arena.get(h) {
+                    Some(Value::Buffer(handle)) => Some(handle.clone()),
+                    _ => None,
+                }
+            };
+            let Some(handle) = handle else {
+                latch_fault(ir, world, "`negate` on a buffer needs a buffer operand");
+                return None;
+            };
+            let page = buffer_unary_page(ir, world, ValueUnOp::Negate, handle)?;
+            return alloc_owned(ir, world, Value::Buffer(page));
+        }
+        AbsBuffer => {
+            let handle = {
+                let h = force(ir, world, args[0], drops);
+                match world.arena.get(h) {
+                    Some(Value::Buffer(handle)) => Some(handle.clone()),
+                    _ => None,
+                }
+            };
+            let Some(handle) = handle else {
+                latch_fault(ir, world, "`abs` on a buffer needs a buffer operand");
+                return None;
+            };
+            let page = buffer_unary_page(ir, world, ValueUnOp::Abs, handle)?;
+            return alloc_owned(ir, world, Value::Buffer(page));
+        }
+        SignumBuffer => {
+            let handle = {
+                let h = force(ir, world, args[0], drops);
+                match world.arena.get(h) {
+                    Some(Value::Buffer(handle)) => Some(handle.clone()),
+                    _ => None,
+                }
+            };
+            let Some(handle) = handle else {
+                latch_fault(ir, world, "`signum` on a buffer needs a buffer operand");
+                return None;
+            };
+            let page = buffer_unary_page(ir, world, ValueUnOp::Signum, handle)?;
+            return alloc_owned(ir, world, Value::Buffer(page));
+        }
         ArrayFromList => {
             // arrayFromList bounds xs: store the bounds value verbatim (an
-            // ordinary `Pair i i`) together with the flat elements. Both the
+            // ordinary `Tuple2 i i`) together with the flat elements. Both the
             // bounds ref and every element ref are recounted, so the new array
             // owns them independently of the source registers.
             //
@@ -5207,7 +5659,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 let fields = match world.arena.get(*pair) {
                     Some(Value::Sum(_, fields)) if fields.len() == 2 => [fields[0], fields[1]],
                     _ => {
-                        fault = Some(String::from("arrayFromAssocs: association is not a Pair"));
+                        fault = Some(String::from("arrayFromAssocs: association is not a Tuple2"));
                         aborted = true;
                         break;
                     }
@@ -5417,17 +5869,17 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let bounds_fields: Option<Vec<ArenaRef>> = Some(args[0])
                 .and_then(|r| world.arena.get(r))
                 .map(|v| match v {
-                    // A `Pair` is a product — constructor 0 of its type — so it
+                    // A `Tuple2` is a product — constructor 0 of its type — so it
                     // may arrive as a tagless `Record` or a `Sum(0, …)`.
                     Value::Sum(_, fields) => fields.clone(),
                     _ => Vec::new(),
                 });
             let Some(fields) = bounds_fields else {
-                latch_fault(ir, world, "listRange: bounds operand is not a Pair");
+                latch_fault(ir, world, "listRange: bounds operand is not a Tuple2");
                 return None;
             };
             if fields.len() != 2 {
-                latch_fault(ir, world, "listRange: bounds operand is not a Pair");
+                latch_fault(ir, world, "listRange: bounds operand is not a Tuple2");
                 return None;
             }
             // An `Int` bounds pair is the ordinary case; an `Integer` pair is
@@ -5822,6 +6274,51 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
             });
             return alloc_owned(ir, world, Value::Buffer(di));
+        }
+        BufferCompare => {
+            // Element-wise comparison of two blocks, IN PLACE.
+            //
+            // Both operands are read through their pages; nothing is copied. The
+            // answer is the `Ordering` tag (0 LT, 1 EQ, 2 GT) — the shape
+            // `compare` returns, so the language-side `Ord (FixedBuffer a)` can
+            // be `bufferCompare x y` with no conversion.
+            //
+            // A CURRIED primitive is applied ONE argument per call, so a partial
+            // application arrives with fewer than two. `buffer_page` is the ONE
+            // accessor (it faults on a non-buffer rather than inventing a page),
+            // and `first`/`get` keep a partial application from indexing past the
+            // end — measured, `args[1]` panicked with "index out of bounds: the
+            // len is 1" on `bufferCompare b1`.
+            let (Some(&ar), Some(&br)) = (args.first(), args.get(1)) else {
+                latch_fault(ir, world, "bufferCompare needs two operands");
+                return None;
+            };
+            let xa = buffer_page(ir, world, Some(ar));
+            let ya = buffer_page(ir, world, Some(br));
+            // Read both blocks, then compare. `total_cmp` is a genuine total
+            // order (`NaN` sorts greatest and `NaN ≡ NaN`), so the relation is
+            // transitive and a buffer stays usable as a sorted-collection key —
+            // the same reason the `DoubleHash` arm of `value_cmp` uses it.
+            let mut tag = 1u32; // EQ
+            xa.with_data(|xs| {
+                ya.with_data(|ys| {
+                    tag = 1;
+                    for (x, y) in xs.iter().zip(ys.iter()) {
+                        let c = x.to_f64().total_cmp(&y.to_f64());
+                        if c != std::cmp::Ordering::Equal {
+                            tag = if c == std::cmp::Ordering::Less { 0 } else { 2 };
+                            return;
+                        }
+                    }
+                    tag = match xs.len().cmp(&ys.len()) {
+                        std::cmp::Ordering::Less => 0,
+                        std::cmp::Ordering::Equal => 1,
+                        std::cmp::Ordering::Greater => 2,
+                    };
+                });
+            });
+            // The `Ordering` VALUE: `data Ordering = LT | EQ | GT` is the tag.
+            return alloc_owned(ir, world, Value::Sum(tag, Vec::new()));
         }
         BufferFromDouble => {
             // bufferFromDouble x: fill the WHOLE live block with the scalar.
@@ -6443,12 +6940,12 @@ fn forced_i64<T: Transcendental, const BUF: usize>(
 }
 
 /// Execute one primitive effect against the threading `state` token and return
-/// `Pair token result` as a fresh owner.
+/// `Tuple2 token result` as a fresh owner.
 ///
 /// `env` is the effect closure's captured argument record (in application
 /// order); `state` is the current token (`Value::Opaque`): the region id for the
 /// `STRef`/`STArray` operations, the realized `World` token for the io-streams
-/// operations. The returned `Pair` holds a FRESH token and the operation's
+/// operations. The returned `Tuple2` holds a FRESH token and the operation's
 /// result:
 /// - `NewStRef` → the new cell handle,
 /// - `ReadStRef` → the cell's value,
@@ -6456,7 +6953,7 @@ fn forced_i64<T: Transcendental, const BUF: usize>(
 /// - `NewArrayFlat` → the new array cell handle,
 /// - `ReadArrayFlat` → the element at the flat offset,
 /// - `WriteArrayFlat`/`ModifyArrayFlat` → `Void`,
-/// - `GetArrayBounds` → the cell's `Pair i i` bounds,
+/// - `GetArrayBounds` → the cell's `Tuple2 i i` bounds,
 /// - `GetArrayElems` → the cell's current elements as a `List e`,
 /// - `StreamFromList` → the stream handle,
 /// - `StreamToList` → the drained `List`,
@@ -6572,7 +7069,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
         // reached `retry`, run `b`'s instead — in the SAME attempt, keeping the
         // writes `b` makes and discarding `a`'s.
         //
-        // Both operands are `STM` values (`{ unSTM: state -> Pair state a }`),
+        // Both operands are `STM` values (`{ unSTM: state -> Tuple2 state a }`),
         // so each is applied to the very token this effect received: they are
         // alternatives at the same point of the transaction, not nested actions.
         crate::ir::ValueEffectOp::OrElse => {
@@ -6582,7 +7079,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let first = run_stm_value(ir, world, a, state, drops);
             if !world.retry_pending {
                 // A branch yields a VALUE; the shared tail wraps it in the
-                // `Pair(next_state, value)` every STM effect produces. Returning
+                // `Tuple2 next_state value` every STM effect produces. Returning
                 // the branch's pair here would double-wrap it.
                 first
             } else {
@@ -7682,7 +8179,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
         latch_fault(ir, world, "`make*Stream` operand is not an IO action");
         return None;
     };
-    // `IO a = { unIO: World -> Pair World a }`: apply to a fresh World token.
+    // `IO a = { unIO: World -> Tuple2 World a }`: apply to a fresh World token.
     let token_ref = alloc_owned(ir, world, Value::Opaque(token))?;
     let pair = apply_callable(ir, world, un_io, token_ref, drops);
     world.arena.drop_ref(token_ref);
@@ -7732,7 +8229,7 @@ fn stream_handle_index<T: Transcendental, const BUF: usize>(
 /// "field 0" has nothing to project and must take the value itself.
 ///
 /// `Record`/`Sum` are still accepted because a value can reach a runner inside
-/// one (a `Pair`'s field, an older lowering path).
+/// one (a `Tuple2`'s field, an older lowering path).
 ///
 /// Anything else IS the computation: a newtype has no representation, so there
 /// is no wrapper node to strip.
@@ -7862,7 +8359,7 @@ fn run_forked<T: Transcendental, const BUF: usize>(
 
 /// Apply one `STM` value to the region token and yield its result.
 ///
-/// `STM a = { unSTM: State -> Pair State a }`: field 0 is the computation, the
+/// `STM a = { unSTM: State -> Tuple2 State a }`: field 0 is the computation, the
 /// result is the pair's `second`. Shared by `atomically` and `orElse` so both
 /// drive a transaction body the same way.
 fn run_stm_value<T: Transcendental, const BUF: usize>(
@@ -7914,7 +8411,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         // dropping it, which is what makes `retry` leave no trace.
         world.tx = Some(crate::stm::TxLog::default());
         let st_ref = force(ir, world, st_value, drops);
-        // `STM a` is `newtype STM a = STM (State -> Pair State a)`, shaped like
+        // `STM a` is `newtype STM a = STM (State -> Tuple2 State a)`, shaped like
         // `ST a`: the transaction body IS the value.
         let un_st = newtype_payload(world, st_ref);
         let region_id = world.next_region;
@@ -7999,7 +8496,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
     // Force it to WHNF before projecting `unST`. (`force` memoizes in place and
     // the caller keeps ownership of `st_value`, so no drop happens here.)
     let st_ref = force(ir, world, st_value, drops);
-    // `ST s a` is `newtype ST s a = ST (STState -> Pair STState a)`, so the
+    // `ST s a` is `newtype ST s a = ST (STState -> Tuple2 STState a)`, so the
     // region computation IS the value (no wrapper node).
     let un_st = newtype_payload(world, st_ref);
     // A region id is a HANDLE, not a stack depth: two live regions must not
@@ -8022,7 +8519,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
                 return None;
             };
             // `unST` is a complete-mode computation: the applied result may be
-            // a suspended call, so force it to WHNF before reading the Pair.
+            // a suspended call, so force it to WHNF before reading the Tuple2.
             let pair = apply_callable(ir, world, un_st, state, drops)
                 .and_then(|p| force_owned(ir, world, p, drops));
             // The effect closure only borrowed the token.
@@ -9269,7 +9766,7 @@ mod value_track_tests {
     #[test]
     fn array_shape_size_and_offset_follow_the_prelude_ix_instances() {
         // The interpreter-side shape mirror must reproduce the prelude `Ix Int`
-        // and `Ix (Pair Int Int)` bodies exactly (Sharing the shape helper).
+        // and `Ix (Tuple2 Int Int)` bodies exactly (Sharing the shape helper).
         let (ir, mut world) = prog_with(vec![], 0, 0);
         // Dim1 (0..=2): size 3; offset of 1 is 1; out-of-range 3 is None.
         let dim1 = ArrayShape::Dim1 { lo: 0, hi: 2 };

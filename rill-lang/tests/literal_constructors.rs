@@ -328,16 +328,16 @@ fn the_byte_container_round_trip_is_exact_at_every_width() {
     // Spec §8: `BigInt -> ByteArray# -> BigInt` is the identity. The rows are the
     // boundary values plus a 30-digit one, so a truncating or minimal-bytes
     // encode shows up as a wrong VALUE, not merely a wrong length.
-    // The round trip is the PRIMITIVE pair's contract, and §6.1 gives a program
-    // no name for it: `integerToBytes`/`integerFromBytes` are `Compiler`
-    // declarations whose signatures name the unlifted `ByteArray#`. Measured on
-    // GHC 9.10.3: the equivalents live in `GHC.Num.Integer` behind `GHC.Exts`
-    // and `-XMagicHash`.
+    // The round trip is the CONSTRUCTOR pair's contract, and §6.1 gives a
+    // program no name for it: `IP`/`IN` carry the unlifted `ByteArray#`, and a
+    // program can neither spell that type nor produce a value of it. The old
+    // `integerToBytes`/`integerFromBytes` wrappers are DELETED — a program could
+    // not call one either, and their spelling was the reachable one.
     //
-    // So the contract is stated by a MODULE-inside test below (the same
-    // program, run through the compiler's own modules) and what a PROGRAM can
-    // do with the pair is: nothing, by design. This test therefore asserts the
-    // visible half — that a program cannot reach the pair at all.
+    // So the contract is stated by `integer_constructors.rs`, from the payload
+    // a LITERAL produces, and what a PROGRAM can do with the pair is: nothing,
+    // by design. This test therefore asserts the visible half — that a program
+    // cannot reach either spelling at all.
     let src = r#"
 check :: Integer -> Integer
 check n = integerFromBytes (integerToBytes n)

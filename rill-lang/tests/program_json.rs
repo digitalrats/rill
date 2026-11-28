@@ -99,7 +99,7 @@ fn a_fractional_literal_survives_json_with_its_exact_value() {
     // as the nearest double.
     let program = parse("main = 0.1");
     let back = program_from_json(&program_to_json(&program).unwrap()).unwrap();
-    match back.main_decl().unwrap().body() {
+    match back.decl_named("main").unwrap().body() {
         rill_lang::ast::Expr::FractionalLit(v, text, _) => {
             assert_eq!(
                 **v,

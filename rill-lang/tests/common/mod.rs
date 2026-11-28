@@ -30,50 +30,11 @@ use rill_lang::error::CompileError;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::mode::Mode;
 use rill_lang::program::WorldConfig;
-use rill_lang::{compile_eval, test_eval};
 
 pub use rill_lang::program::WorldState;
 
 /// The default world sample rate for these suites.
 pub const RATE: f32 = 44_100.0;
-
-/// Compile `expr` against `decls` with an empty foreign registry, run it once in
-/// a fresh `Strict`-mode world, and return that world.
-pub fn eval(decls: &str, expr: &str) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Strict)
-}
-
-/// [`eval`] for an expression that CALLS registered builtins: the registry is
-/// moved into the fresh world, because a built-in instance is created by
-/// execution against the world's own factory table.
-///
-/// The name says what the CALL does (evaluate, with a registry), not which
-/// subsystem the expression happens to use: an expression that calls nothing
-/// passes `ForeignRegistry::new()` and is otherwise identical to [`eval`].
-pub fn eval_with(
-    decls: &str,
-    expr: &str,
-    ffi: ForeignRegistry<f32>,
-) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(decls, expr, ffi, Mode::Strict)
-}
-
-/// Like [`eval_with`], under an explicit evaluation mode and block size.
-pub fn eval_mode<const BUF: usize>(
-    decls: &str,
-    expr: &str,
-    ffi: ForeignRegistry<f32>,
-    mode: Mode,
-) -> Result<WorldState<f32, BUF>, CompileError> {
-    let ir = compile_eval::<f32, BUF>(decls, expr, mode)?;
-    let mut world = WorldState::<f32, BUF>::new(WorldConfig {
-        ffi: Some(ffi),
-        params: rill_core::Params::new(RATE),
-        ..Default::default()
-    });
-    test_eval(&ir, &mut world)?;
-    Ok(world)
-}
 
 /// The run result value of `world` (a clone of the arena slot).
 pub fn out_value(world: &WorldState<f32, 256>) -> Value32 {

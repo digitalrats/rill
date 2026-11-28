@@ -298,6 +298,21 @@ The same rule applies to an individual file (`git checkout <file>`) as to the
 whole branch: both destroy uncommitted work, and the second has already done so
 twice on this branch.
 
+**A MECHANICAL EDIT IS NOT AN EXCEPTION.** Undoing your own failed scripted edit
+with `git checkout -- <files>` feels like "reverting my own change", but git has
+no idea whose change a line is: it restores the whole file to HEAD and takes
+every uncommitted edit in it, including work from earlier in the same branch. On
+this branch that destroyed the kernel-removal work in four files, and no copy
+existed to recover from — `git stash` was older than the loss and `git fsck`
+found no blob.
+
+The cheap rule, which needs no backup discipline: **undo a mechanical edit with
+another mechanical edit.** The script that broke the file can usually be run
+backwards, or inverted, against the same text; when it cannot, copy the file to
+`/tmp/opencode` first and restore from that copy, never from git. Reaching for
+`git checkout -- <file>` to clean up your own mistake is the exact motion this
+rule is about.
+
 **Escalation is not a rollback.** Stopping, reporting a measured failure and
 asking how to proceed is always allowed and needs no permission. What needs
 permission is erasing the attempt.

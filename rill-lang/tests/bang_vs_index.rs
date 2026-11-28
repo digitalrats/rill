@@ -26,7 +26,10 @@ use rill_lang::{compile, run_on_stack};
 /// The `IO` interpreter nests one `bind` per statement, so the work runs on a
 /// grown stack (see [`rill_lang::run_on_stack`]).
 fn run(src: &str) -> String {
-    let src = src.to_string();
+    // The array surface lives in `Data.Array` (Haskell 2010 Part II, chapter 14),
+    // so every source here writes the import a program writes. A headerless
+    // source IS `Main` (§5.1) and its impdecls precede the topdecls.
+    let src = format!("import Data.Array; {src}");
     run_on_stack(16 << 20, move || {
         let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(
             &src,
@@ -44,7 +47,7 @@ fn run(src: &str) -> String {
 
 /// Compile `src`, expecting a TYPE error, and return its rendered message.
 fn compile_err(src: &str) -> String {
-    let src = src.to_string();
+    let src = format!("import Data.Array; {src}");
     run_on_stack(16 << 20, move || {
         match compile(&src, rill_lang::mode::Mode::Complete) {
             Err(e) => e.to_string(),

@@ -41,7 +41,7 @@ pub(crate) fn unguarded_arm_body(arm: &MatchArm) -> Option<&Expr> {
 
 pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
     match e {
-        Expr::Ref(name, _) => {
+        Expr::Ref(name, _, _) => {
             // CAF references are not inlined during substitution: they pass
             // through unchanged — `reduce_expr` keeps them once the β-reduction
             // completes.
@@ -72,9 +72,9 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             // happened to be spelled in, and that branch was itself a place for
             // the two shapes to disagree.
             let new_callee = match callee.as_ref() {
-                Expr::Ref(name, _) => match subst.get(name) {
+                Expr::Ref(name, _, _) => match subst.get(name) {
                     Some(replacement) => replacement.clone(),
-                    None => Expr::Ref(name.clone(), *span),
+                    None => Expr::Ref(name.clone(), None, *span),
                 },
                 other => substitute(other, subst),
             };
@@ -161,16 +161,6 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                 .collect(),
             span: *span,
         },
-        // A kernel node has NO NAME, so no substitution entry can reach it —
-        // that is the whole point of binding the operation to a node instead of
-        // a spelling. Only its arguments are walked (a `kernel` call can appear
-        // inside an inlined body, and its own arguments may contain names being
-        // substituted).
-        Expr::Kernel { kernel, args, span } => Expr::Kernel {
-            kernel: *kernel,
-            args: args.iter().map(|a| substitute(a, subst)).collect(),
-            span: *span,
-        },
         Expr::Let { decls, body, span } => {
             // Let bindings shadow outer names inside the body: drop them from
             // the substitution while descending. The decl bodies themselves are
@@ -243,7 +233,7 @@ fn pattern_binds(pattern: &crate::ast::Pattern, name: &str) -> bool {
 fn occurrences(e: &Expr, name: &str) -> usize {
     fn walk(e: &Expr, name: &str, count: &mut usize) {
         match e {
-            Expr::Ref(n, _) => {
+            Expr::Ref(n, _, _) => {
                 if n == name {
                     *count += 1;
                 }
@@ -369,7 +359,7 @@ fn is_closure_def(ctx: &HashMap<String, Decl>, name: &str, seen: &mut HashSet<St
     }
     match ctx.get(name) {
         Some(Decl::Eval { body, .. }) => match body {
-            Expr::Ref(next, _) => is_closure_def(ctx, next, seen),
+            Expr::Ref(next, _, _) => is_closure_def(ctx, next, seen),
             Expr::Apply { .. } => true,
             _ => false,
         },
@@ -474,11 +464,6 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
                 }
             }
             f(result);
-        }
-        Expr::Kernel { args, .. } => {
-            for a in args {
-                f(a);
-            }
         }
     }
 }
@@ -600,7 +585,7 @@ fn is_inlinable(decl: &Decl) -> bool {
 fn eta_redex_target<'e>(e: &'e Expr, param: &str) -> Option<&'e Expr> {
     match e {
         Expr::Apply { callee, arg, .. } => match arg.as_ref() {
-            Expr::Ref(name, _) if name == param => {
+            Expr::Ref(name, _, _) if name == param => {
                 // `f` must not mention the parameter it is being applied to, or
                 // the reduction would produce a term that still needs `x`.
                 if !is_free_in(callee, param) {
@@ -618,7 +603,7 @@ fn eta_redex_target<'e>(e: &'e Expr, param: &str) -> Option<&'e Expr> {
 /// Whether `name` occurs free in `e` (binding-aware for the forms that bind).
 fn is_free_in(e: &Expr, name: &str) -> bool {
     match e {
-        Expr::Ref(n, _) => n == name,
+        Expr::Ref(n, _, _) => n == name,
         Expr::IntegerLit(_, _)
         | Expr::FractionalLit(_, _, _)
         | Expr::Void(_)
@@ -678,7 +663,7 @@ fn is_total(e: &Expr, ctx: &HashMap<String, Decl>, seen: &mut Vec<String>) -> bo
         // A reference is total when the thing it names is total. The CYCLE guard
         // makes a self-referential definition answer `false` (its totality is
         // exactly what is in doubt), which is the sound direction.
-        Expr::Ref(name, _) => {
+        Expr::Ref(name, _, _) => {
             if seen.iter().any(|s| s == name) {
                 return false;
             }
@@ -852,7 +837,7 @@ pub(crate) fn is_self_recursive(decl: &Decl) -> bool {
         // `case` and let the definition be inlined into an infinite expansion.
         let mut found = false;
         walk_subexprs(e, &mut |sub| {
-            if !found && (matches!(sub, Expr::Ref(n, _) if n == name) || mentions(sub, name)) {
+            if !found && (matches!(sub, Expr::Ref(n, _, _) if n == name) || mentions(sub, name)) {
                 found = true;
             }
         });
@@ -884,7 +869,7 @@ fn group_mentions(decl: &Decl, group: &HashSet<&str>) -> bool {
     // in a `do` block looked non-recursive and was inlined — the same class of
     // defect OD-112 fixed one function over. One walker, one answer.
     fn walk(e: &Expr, group: &HashSet<&str>) -> bool {
-        if matches!(e, Expr::Ref(n, _) if group.contains(n.as_str())) {
+        if matches!(e, Expr::Ref(n, _, _) if group.contains(n.as_str())) {
             return true;
         }
         let mut found = false;
@@ -925,7 +910,7 @@ fn unary_reduct<'a>(
         Expr::Lambda { param, body, .. } if !param.bang => {
             Some((None, param.name.as_str(), body.as_ref()))
         }
-        Expr::Ref(name, _) if !cafs(name) => {
+        Expr::Ref(name, _, _) if !cafs(name) => {
             let decl = ctx.get(name.as_str())?;
             if !decl.is_type_declaration() && !is_constrained_decl(decl) {
                 if let Expr::Lambda { param, body, .. } = decl.body() {
@@ -1004,7 +989,7 @@ fn reduce_expr(
     mode: Mode,
 ) -> Expr {
     match e {
-        Expr::Ref(name, _) => {
+        Expr::Ref(name, _, _) => {
             // A name in the same recursion cycle is left as a reference:
             // inlining it here would put one body inside another while both also
             // exist on their own (measured: `odd2` unfolded into `even2`, 1941
@@ -1147,7 +1132,7 @@ fn reduce_expr(
             // (a projection, a lambda that the unary reduction above did not
             // consume, a call result) is an opaque closure application the
             // runtime dispatches, so it is left in place.
-            let Expr::Ref(name, _) = callee.as_ref() else {
+            let Expr::Ref(name, _, _) = callee.as_ref() else {
                 return Expr::apply_to(
                     reduce_expr(callee, ctx, cafs, reducing, cycle, mode),
                     reduced_args,
@@ -1276,8 +1261,8 @@ fn reduce_expr(
                     let wrapped = if reduced_args.len() > np {
                         let leftover = reduced_args[np..].to_vec();
                         match inlined {
-                            Expr::Ref(inner_name, _) => {
-                                Expr::apply_to(Expr::Ref(inner_name, *span), leftover, *span)
+                            Expr::Ref(inner_name, _, _) => {
+                                Expr::apply_to(Expr::Ref(inner_name, None, *span), leftover, *span)
                             }
                             // A nullary func-value decl whose body is not a `Ref`
                             // (a field projection, a lambda, an application
@@ -1304,21 +1289,6 @@ fn reduce_expr(
                 Expr::apply_to(callee.as_ref().clone(), reduced_args, *span)
             }
         }
-        // A kernel application: never a user definition, so never inlined — its
-        // arguments are reduced like any other expression's. This arm is the one
-        // place a β-reduction pass could have been fooled by a reserved spelling,
-        // and it is now structurally incapable of it: there is no NAME to look
-        // up. The node is what the parser bound, so a user `__gcd` with a
-        // signature (which `infer`'s spelling guard used to miss because
-        // `reduce` ran between the passes) cannot substitute anything here.
-        Expr::Kernel { kernel, args, span } => Expr::Kernel {
-            kernel: *kernel,
-            args: args
-                .iter()
-                .map(|a| reduce_expr(a, ctx, cafs, reducing, cycle, mode))
-                .collect(),
-            span: *span,
-        },
         Expr::Let { decls, body, span } => {
             // Reduce let decls, build context, reduce body
             let reduced_decls: Vec<Decl> = decls
@@ -1650,7 +1620,7 @@ mod tests {
         let tokens = tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let reduced = reduce(&program);
-        let main = reduced.main_decl().unwrap();
+        let main = reduced.decl_named("main").unwrap();
         main.body().clone()
     }
 
@@ -1685,7 +1655,7 @@ mod tests {
 
     fn contains_name(e: &Expr, name: &str) -> bool {
         match e {
-            Expr::Ref(n, _) => n == name,
+            Expr::Ref(n, _, _) => n == name,
             Expr::Apply { callee, arg, .. } => {
                 contains_name(callee.as_ref(), name) || contains_name(arg.as_ref(), name)
             }
@@ -1709,7 +1679,7 @@ mod tests {
         fn head(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
             match e {
                 Expr::Apply { callee, arg, .. } => match callee.as_ref() {
-                    Expr::Ref(n, _) => Some((n.as_str(), vec![arg.as_ref()])),
+                    Expr::Ref(n, _, _) => Some((n.as_str(), vec![arg.as_ref()])),
                     _ => {
                         let (n, mut all) = head(callee)?;
                         all.push(arg.as_ref());
@@ -1739,7 +1709,7 @@ mod tests {
         // c = 440.0 is a closed top-level local (CAF): main must keep the shared
         // reference `c` instead of inlining the constant at both use sites.
         let reduced = reduced_with_cafs("c = 440.0; main = c + c");
-        let main = reduced.main_decl().unwrap();
+        let main = reduced.decl_named("main").unwrap();
         assert!(contains_name(main.body(), "c"));
     }
 
@@ -1748,7 +1718,7 @@ mod tests {
         // gain x = x * 0.5 is open (1 λ-parameter) — a macro. After reduce, no
         // `gain` reference may remain in main.
         let reduced = reduced_with_cafs("gain x = x * 0.5; main = gain 2.0");
-        let main = reduced.main_decl().unwrap();
+        let main = reduced.decl_named("main").unwrap();
         assert!(!contains_name(main.body(), "gain"));
     }
 
@@ -1787,7 +1757,7 @@ mod tests {
             e = callee;
         }
         match e {
-            Expr::Ref(name, _) => assert_eq!(name, "lowpass"),
+            Expr::Ref(name, _, _) => assert_eq!(name, "lowpass"),
             other => panic!("expected the lowpass builtin chain, got {other:?}"),
         }
     }
@@ -1804,8 +1774,8 @@ mod tests {
         .unwrap();
         let reduced = reduce(&program);
         assert!(matches!(
-            reduced.main_decl().unwrap().body(),
-            Expr::Ref(name, _) if name == "Point"
+            reduced.decl_named("main").unwrap().body(),
+            Expr::Ref(name, _, _) if name == "Point"
         ));
     }
 
@@ -1824,7 +1794,7 @@ mod tests {
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let reduced = reduce(&program);
         // `\x -> total` is NOT a redex: `total` does not APPLY `x`.
-        let f = reduced.decls.iter().find(|d| d.name() == "f").expect("f");
+        let f = reduced.decl_named("f").expect("f");
         assert!(
             matches!(f.body(), Expr::Lambda { .. }),
             "an ignored parameter must NOT be reduced (it changes the type): {:?}",
@@ -1855,7 +1825,7 @@ mod tests {
             mode: program.mode,
             mode_explicit: program.mode_explicit,
         };
-        let f = reduced.decls.iter().find(|d| d.name() == "f").expect("f");
+        let f = reduced.decl_named("f").expect("f");
         assert!(
             !matches!(f.body(), Expr::Lambda { .. }),
             "a total η-redex must reduce to its target, got: {:?}",
@@ -1873,7 +1843,7 @@ mod tests {
                 param, body: inner, ..
             } => {
                 assert_eq!(param.name, "x");
-                assert!(matches!(inner.as_ref(), Expr::Ref(name, _) if name == "x"));
+                assert!(matches!(inner.as_ref(), Expr::Ref(name, _, _) if name == "x"));
             }
             other => panic!("expected Lambda, got {other:?}"),
         }

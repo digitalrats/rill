@@ -798,11 +798,11 @@ pub(crate) struct RegionState {
 pub(crate) enum StCell {
     /// An `STRef s a` cell: the current value.
     Ref(crate::arena::ArenaRef),
-    /// An `STArray s i e` cell: the stored bounds (a `Pair i i` value) and the
+    /// An `STArray s i e` cell: the stored bounds (a `Tuple2 i i` value) and the
     /// flat elements in `lo..=hi` order. `runSTArray` freezes the pair into an
     /// immutable `Array` by transferring these claims.
     Array {
-        /// Stored bounds as an ordinary value (`Pair i i`).
+        /// Stored bounds as an ordinary value (`Tuple2 i i`).
         bounds: crate::arena::ArenaRef,
         /// Flat elements, one claim each.
         elems: Vec<crate::arena::ArenaRef>,

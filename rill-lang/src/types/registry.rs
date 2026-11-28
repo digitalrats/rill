@@ -149,11 +149,11 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // The primitive tokens. `Integer` lives here, and its bodies name
         // primitive types only.
         // The UNLIFTED types are the bottom: they declare nothing.
-        "Unlifted" => Vec::new(),
+        "RLC.unlifted" => Vec::new(),
         // The lifted types and the operations over them: `data Int = I# Int#`
         // names `Unlifted`'s `Int#`.
-        "Compiler" => vec!["Unlifted".to_string()],
-        "primitives" => vec!["Compiler".to_string(), "Unlifted".to_string()],
+        "Compiler" => vec!["RLC.unlifted".to_string()],
+        "primitives" => vec!["Compiler".to_string(), "RLC.unlifted".to_string()],
         // The prelude names `Integer` (from `primitives`) and the seeded
         // classes; it depends on both.
         "prelude" => vec!["Compiler".to_string(), "primitives".to_string()],
@@ -164,6 +164,9 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
             "prelude".to_string(),
         ],
         // The FFI catalog names prelude types.
+        // The storage library: its signatures name `Array`, `Tuple2`, `Int`,
+        // which `Compiler` declares.
+        "Data.Array" => vec!["Compiler".to_string()],
         "foreign-catalog" => vec![
             "Compiler".to_string(),
             "primitives".to_string(),
@@ -181,6 +184,7 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
 pub fn module_info(name: &str, imports: Vec<ModuleId>) -> ModuleInfo {
     ModuleInfo {
         name: name.to_string(),
+        import_specs: std::collections::HashMap::new(),
         imports,
         exports: None,
         bodies: Vec::new(),

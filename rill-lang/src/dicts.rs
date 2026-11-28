@@ -31,19 +31,13 @@
 
 use std::collections::HashMap;
 
-use crate::arena::KernelId;
 use crate::error::{CompileError, Span};
 use crate::ir::DictGap;
-use crate::kernels;
 use crate::types::ty::{InstanceInfo, ModuleId, TypeEnv, ValueTy};
 
 /// How one method slot of a planned dictionary is provided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotKind {
-    /// The instance is primitive and a compiler kernel implements the method.
-    /// Chosen by [`kernels::kernel_for_method`] — the ONE `(class, method)`
-    /// table, which lowering's primitive-call path also consults.
-    Kernel(KernelId),
     /// A source body: the instance's equation, or the class default when the
     /// instance omits the method. Lowering compiles it into one fragment.
     Body,
@@ -101,7 +95,7 @@ pub(crate) struct Plan {
 ///
 /// The registry's own identity, in the registry's own order: the full
 /// [`value_type_key`](crate::types::ty::value_type_key) when an instance is
-/// registered under it (`Pair Int Int`, `FixedBuffer Double`), otherwise the
+/// registered under it (`Tuple2 Int Int`, `FixedBuffer Double`), otherwise the
 /// head name a partial or derived instance is keyed by (`Kleisli`, `ST`).
 ///
 /// When neither exists, the pair has no registry identity at all — an abstract
@@ -460,12 +454,11 @@ fn unbuildable_reason(
 /// default bodies even on a primitive instance, so they fall through to
 /// [`SlotKind::Body`] and are compiled like any other equation. This is the same
 /// decision lowering's primitive-call path makes, from the same table.
-fn slot_kind(class: &str, method: &str, info: &InstanceInfo) -> SlotKind {
-    if info.primitive {
-        if let Some(kernel) = kernels::kernel_for_method(class, method) {
-            return SlotKind::Kernel(kernel);
-        }
-    }
+fn slot_kind(_class: &str, _method: &str, _info: &InstanceInfo) -> SlotKind {
+    // EVERY method is a source body now. The primitive instances (`Eq`/`Ord`/
+    // `Num`/`Integral`/`Enum` at each type) carry one-line equations over their
+    // `Compiler` primitives, so there is no kernel to select, and `Ord`'s
+    // `min`/`max`/`compare` defaults are ordinary bodies like everything else.
     SlotKind::Body
 }
 
@@ -479,13 +472,43 @@ pub(crate) fn body_of(
     ty_key: &str,
     method: &str,
 ) -> Option<(Vec<String>, crate::ast::Expr)> {
+    body_of_owned(env, from, class, ty_key, method).map(|(p, b, _)| (p, b))
+}
+
+/// [`body_of`] WITH the module that DECLARES the body it returned.
+///
+/// The owner is not decoration: a method body is written in ONE module and is
+/// inlined wherever the dictionary is built, so its free names belong to that
+/// module's scope, never the caller's (§5.5.2). MEASURED, and the reason this
+/// exists: `Show Double`'s body is `__show_double x`, the body's owner is
+/// `prelude`, and `__show_double` is declared by `Compiler` — a module `Main`
+/// imports only through `prelude`. Without the owner, lowering the slot reported
+/// "unknown collection op `__show_double`".
+///
+/// A CLASS DEFAULT belongs to the module that declares the CLASS, which is where
+/// its text was written.
+pub(crate) fn body_of_owned(
+    env: &TypeEnv,
+    from: ModuleId,
+    class: &str,
+    ty_key: &str,
+    method: &str,
+) -> Option<(Vec<String>, crate::ast::Expr, ModuleId)> {
+    // An INSTANCE body: the owner is the instance's declaring module.
+    let owner = env
+        .instance_sources(class, ty_key, from)
+        .into_iter()
+        .find(|(_, info)| info.methods.contains_key(method))
+        .map(|(m, _)| m);
     if let Some(found) = env
         .instance_of(class, ty_key, from)
         .and_then(|i| i.methods.get(method))
         .cloned()
     {
-        return Some(found);
+        return Some((found.0, found.1, owner.unwrap_or(from)));
     }
-    env.class_of(class, from)
-        .and_then(|c| c.defaults.get(method).cloned())
+    // A CLASS DEFAULT: the class's own module wrote the default body.
+    let (c, class_owner) = env.class_owner_of(class)?;
+    let (p, b) = c.defaults.get(method)?.clone();
+    Some((p, b, class_owner))
 }

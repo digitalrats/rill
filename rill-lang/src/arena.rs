@@ -130,95 +130,6 @@ pub enum DictSlot {
         /// Index into [`Ir::fragments`](crate::ir::Ir::fragments).
         fragment: u32,
     },
-    /// A primitive kernel: comparison, scalar arithmetic, buffer element-wise.
-    /// A primitive method has no source body, so its slot names the operation
-    /// instead of a fragment.
-    Kernel(KernelId),
-}
-
-/// A primitive **operation** the interpreter can execute as a dictionary
-/// method (see [`DictSlot::Kernel`]).
-///
-/// This is deliberately one variant per primitive operation, **not** one per
-/// class method: `(+)` for `Int`, for `Double` and for a buffer all select
-/// [`KernelId::Add`], and a new class that reuses existing operations does not
-/// grow the enum. The compiler maps `(class, method)` to a kernel through
-/// `TypeEnv`, so the runtime value stays a positional vtable.
-///
-/// The variant names mirror the operation, not the class: the whole
-/// `Eq`/`Ord` comparison family (which the interpreter already runs through
-/// `ValueCompare`/`CmpOp`) is here as the six predicates plus the three-way
-/// [`KernelId::Compare`], and the numeric family covers both the scalar
-/// instructions and the whole-buffer kernels — a kernel implementation
-/// dispatches on its operand kinds, so `Add` serves `Num Double` and
-/// `Num (FixedBuffer a)` alike.
-///
-/// **Implementation status.** Every variant is executable. `Eq`/`Ne`/`Lt`/`Gt`/
-/// `Le`/`Ge` map to `ValueCompare`, `Add`/`Sub`/`Mul`/`Div` to the `ValueAdd`
-/// family and `ValueBufferBin`, `Compare` to `ValueCompare3`, `FromInteger` to
-/// `ValueFromInteger`, and `Negate`/`Abs`/`Signum`/`Recip` to the
-/// `ValueNegate`/`ValueAbs`/`ValueSignum`/`ValueRecip` family — each of which
-/// dispatches on its OPERAND (scalar track or whole buffer), so one instruction
-/// serves `Num Double` and `Num (FixedBuffer a)` alike. Design §3.9's gap list
-/// is therefore empty ([`has_instruction`](crate::kernels::has_instruction)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum KernelId {
-    /// `(==)`: structural equality (`ValueCompare`/`CmpOp::Eq`).
-    Eq,
-    /// `(/=)`: structural inequality (`ValueCompare`/`CmpOp::Ne`).
-    Ne,
-    /// `(<)`: ordering predicate (`ValueCompare`/`CmpOp::Lt`).
-    Lt,
-    /// `(>)`: ordering predicate (`ValueCompare`/`CmpOp::Gt`).
-    Gt,
-    /// `(<=)`: ordering predicate (`ValueCompare`/`CmpOp::Le`).
-    Le,
-    /// `(>=)`: ordering predicate (`ValueCompare`/`CmpOp::Ge`).
-    Ge,
-    /// `compare`: the three-way order as an `Int` (`-1`/`0`/`1`) over the same
-    /// total order the predicates use (`ValueCompare3`).
-    Compare,
-    /// `(+)`: addition, scalar or whole-buffer element-wise.
-    Add,
-    /// `(-)`: subtraction, scalar or whole-buffer element-wise.
-    Sub,
-    /// `(*)`: multiplication, scalar or whole-buffer element-wise.
-    Mul,
-    /// `(/)`: division, scalar or whole-buffer element-wise.
-    Div,
-    /// `negate`: unary minus, scalar or whole-buffer (`ValueNegate`).
-    Negate,
-    /// `abs`: absolute value, scalar or whole-buffer (`ValueAbs`).
-    Abs,
-    /// `signum`: sign as `-1`/`0`/`1` of the same type (`ValueSignum`).
-    Signum,
-    /// `fromInteger`: widen an `Int`/`Integer` operand to the instance's type
-    /// (`ValueFromInteger`). Literal elaboration needs it.
-    FromInteger,
-    /// `fromRational`: convert an exact `Rational` operand to the instance's
-    /// type. Fractional literal elaboration needs it.
-    FromRational,
-    /// `recip`: `1 / x` (`ValueRecip`).
-    Recip,
-    /// `toEnum`: `Int -> a` (Report §6.3.4). For the numeric instances this is
-    /// the widening `Int -> Int`/`Integer`, i.e. the SAME conversion
-    /// `fromInteger` performs, so the kernel reuses `ValueFromInteger`.
-    ToEnum,
-    /// `fromEnum`: `a -> Int`, the narrowing companion. `Int`/`Integer` both fit
-    /// `Int` for representable values; an out-of-range `Integer` is the Report's
-    /// runtime error, not a silent wrap.
-    FromEnum,
-    /// `quot`: integer division truncated toward zero (Report §6.4.2).
-    Quot,
-    /// `rem`: the remainder of `quot`, carrying the dividend's sign.
-    Rem,
-    /// `div`: integer division truncated toward negative infinity.
-    IntDiv,
-    /// `mod`: the remainder of `div`, carrying the divisor's sign.
-    Mod,
-    /// `toInteger`: widen the instance's integer to `Integer`. Exact — no
-    /// rounding, no truncation — so it reuses `ValueFromInteger`'s conversion.
-    ToInteger,
 }
 
 /// The shared handle count of one built-in instance.
@@ -350,13 +261,13 @@ pub enum Value<T: rill_core::math::Transcendental> {
         elems: Vec<ArenaRef>,
     },
     /// A first-class immutable array: stored bounds as an ordinary value (a
-    /// `Pair i i` record where each index is an `Int`; a matrix's index type
-    /// is itself `Pair Int Int`, so its bounds nest as
-    /// `Pair (Pair Int Int) (Pair Int Int)`) plus flat elements in `lo..=hi`
+    /// `Tuple2 i i` record where each index is an `Int`; a matrix's index type
+    /// is itself `Tuple2 Int Int`, so its bounds nest as
+    /// `Tuple2 (Tuple2 Int Int) (Tuple2 Int Int)`) plus flat elements in `lo..=hi`
     /// order, row-major for multi-dim arrays. Boxed and strict: the elements
     /// are arena refs (like [`Value::Set`]).
     Array {
-        /// Stored bounds as an ordinary value (`Pair i i`).
+        /// Stored bounds as an ordinary value (`Tuple2 i i`).
         bounds: ArenaRef,
         /// Flat elements, row-major for multi-dim, in `lo..=hi` order.
         elems: Vec<ArenaRef>,

@@ -114,6 +114,16 @@ pub enum ValueBuiltinOp {
     /// Render an `Integer` as a String (`show_integer`): the exact decimal
     /// expansion of the arbitrary-precision value.
     ShowInteger,
+    /// Which literal constructor a value's magnitude maps to (`__integer_tag`):
+    /// 0 fits `Int#`, 1 is positive beyond it, 2 negative beyond it. A function
+    /// of the VALUE, never of a type variable (design 2026-11-02 §1.2).
+    IntegerTag,
+    /// The `ByteArray#` length a magnitude would occupy
+    /// (`__integer_magnitude_bytes`): whole 8-byte limbs, never minimal bytes.
+    IntegerMagnitudeBytes,
+    /// The Prelude-internal bottom (`__fault message`): a `String` operand whose
+    /// result the call site decides, because bottom inhabits every type.
+    Fault,
     // ---- Unary numeric primitives, ONE PER (operation, representation) ----
     //
     // The shape `ShowInt`/`ShowInteger` already uses. NOT one kernel per
@@ -139,13 +149,139 @@ pub enum ValueBuiltinOp {
     SignumInteger,
     /// `__signum_double` — `Double`'s `signum`.
     SignumDouble,
+    // ---- Ordering primitives, ONE DECLARATION PER TYPE ----
+    //
+    // A type supplies TWO facts — `(==)` and `(<)` — and `Ord.compare` is then
+    // written IN THE LANGUAGE on top of them, exactly as GHC defines it:
+    //
+    //   compare x y = if x < y then LT else if x == y then EQ else GT
+    //
+    // There is deliberately no `__compare_*`: the three-way order is a
+    // LANGUAGE-expressible operation (two branches over two primitives), so it
+    // is not a primitive. These are the less-than bodies it rests on.
+    //
+    // One name per type for the same reason the arithmetic has one: `Int` and
+    // `Integer` share a runtime shape, so the DECLARATION is what says whether
+    // to compare 64-bit words or arbitrary-precision values. `Double` needs its
+    // own because IEEE comparison is not a total order (`NaN` is unordered),
+    // which is why `Ord Double` cannot be a structural comparison.
+    /// `__lt_int` — `Int`'s `(<)`, 64-bit signed.
+    LtInt,
+    /// `__lt_integer` — `Integer`'s `(<)`, arbitrary precision.
+    LtInteger,
+    /// `__lt_double` — `Double`'s `(<)`, IEEE 754.
+    LtDouble,
+    /// `__lt_char` — `Char`'s `(<)`, by code point.
+    LtChar,
+    /// `__eq_int` — `Int`'s `(==)`, 64-bit.
+    EqInt,
+    /// `__eq_integer` — `Integer`'s `(==)`, arbitrary precision.
+    EqInteger,
+    /// `__eq_double` — `Double`'s `(==)`, IEEE 754 (so `NaN == NaN` is False).
+    EqDouble,
+    /// `__eq_char` — `Char`'s `(==)`, by code point.
+    EqChar,
+    // ---- `Integral` primitives, ONE DECLARATION PER (operation, type) ----
+    //
+    // `quot`/`rem`/`div`/`mod` are the four division methods of §6.4.2 and
+    // `toInteger` is the widening. They are the LAST group still implemented by
+    // a `KernelId`, and they become declarations for the same reason the rest
+    // did: `Int` and `Integer` share a runtime shape, so the DECLARATION is the
+    // only thing that can say whether to wrap at 64 bits or stay exact.
+    //
+    // `quot` and `div` differ in ROUNDING, not in kind: `quot` truncates toward
+    // zero, `div` toward negative infinity, and their remainders (`rem`/`mod`)
+    // take the dividend's and the divisor's sign respectively. Report §6.4.2:
+    // `(-7) quot 2 = -3`, `(-7) div 2 = -4`, `(-7) rem 2 = -1`, `(-7) mod 2 = 1`.
+    /// `__quot_int` — `Int`'s `quot`, truncating toward zero.
+    QuotInt,
+    /// `__quot_integer` — `Integer`'s `quot`, exact.
+    QuotInteger,
+    /// `__rem_int` — `Int`'s `rem`, the truncating division's remainder.
+    RemInt,
+    /// `__rem_integer` — `Integer`'s `rem`, exact.
+    RemInteger,
+    /// `__div_int` — `Int`'s `div`, flooring.
+    DivInt,
+    /// `__div_integer` — `Integer`'s `div`, exact.
+    DivInteger,
+    /// `__mod_int` — `Int`'s `mod`, the flooring division's remainder.
+    ModInt,
+    /// `__mod_integer` — `Integer`'s `mod`, exact.
+    ModInteger,
+    /// `__to_integer_int` — `Int`'s `toInteger`, the widening.
+    ToIntegerInt,
+    /// `__to_integer_integer` — `Integer`'s `toInteger`, the identity.
+    ToIntegerInteger,
+    /// `__negate_buffer` — `Num (FixedBuffer e)`'s `negate`, whole block.
+    NegateBuffer,
+    /// `__abs_buffer` — the buffer instance's `abs`, element-wise.
+    AbsBuffer,
+    /// `__signum_buffer` — the buffer instance's `signum`, element-wise.
+    SignumBuffer,
+    /// `__recip_double` — `Fractional Double`'s `recip`.
+    RecipDouble,
+    /// `__recip_buffer` — `Fractional (FixedBuffer a)` / `(Tape a)`'s `recip`,
+    /// element-wise. A block is not a number, so it needs its own name.
+    RecipBuffer,
+    // ---- Binary ring operations, ONE DECLARATION PER TYPE ----
+    //
+    // `(+)` is a `Num` METHOD, and a method needs a BODY. These are the bodies'
+    // operations: `(+) x y = __add_int x y`. One per type, because `Int` and
+    // `Integer` are both `Sum(tag 0, [IntHash …])` at run time — the runtime
+    // cannot tell them apart, so the DECLARATION has to.
+    /// `__add_int` — `Int`'s `(+)`, wrapping.
+    AddInt,
+    /// `__add_integer` — `Integer`'s `(+)`, exact.
+    AddInteger,
+    /// `__add_double` — `Double`'s `(+)`.
+    AddDouble,
+    /// `__sub_int` — `Int`'s `(-)`, wrapping.
+    SubInt,
+    /// `__sub_integer` — `Integer`'s `(-)`, exact.
+    SubInteger,
+    /// `__sub_double` — `Double`'s `(-)`.
+    SubDouble,
+    /// `__mul_int` — `Int`'s `(*)`, wrapping.
+    MulInt,
+    /// `__mul_integer` — `Integer`'s `(*)`, exact.
+    MulInteger,
+    /// `__mul_double` — `Double`'s `(*)`.
+    MulDouble,
+    /// `__from_integer_int/_integer/_double` — `fromInteger`, one per TARGET
+    /// track. §6.4.1 makes the argument an `Integer` and the RESULT the
+    /// instance's type, so the target is the declaration's business.
+    FromIntegerInt,
+    FromIntegerInteger,
+    FromIntegerDouble,
+    /// `__from_rational_double` — `Fractional Double`'s `fromRational`.
+    FromRationalDouble,
+    /// `__from_integer_buffer` — `Num (FixedBuffer e)`'s `fromInteger`: the
+    /// whole block is FILLED with the scalar, which is what a buffer's
+    /// `fromInteger` means.
+    FromIntegerBuffer,
+    /// `__from_rational_buffer` — `Fractional (FixedBuffer e)`'s
+    /// `fromRational`, the same block fill.
+    FromRationalBuffer,
+    /// The BUFFER ring operations, one name for the whole family (the element
+    /// type is `a`, so one declaration covers every block).
+    AddBuffer,
+    SubBuffer,
+    MulBuffer,
+    DivBuffer,
+    /// `__div_double` — `Fractional Double`'s `(/)`.
+    ///
+    /// There is no `__div_int`/`__div_integer`: §6.4.4 gives `Fractional` only
+    /// `Double` (and `Float`), so an `Int` division arrives as `Integral`'s
+    /// `quot`/`div`, not as `(/)`.
+    DivDouble,
     // ---- Immutable array storage (flat, type-agnostic primitives) ----
     // Every index computation lives in the language (`Ix`); the interpreter
-    // only ever sees a stored `Pair i i`, flat element lists and flat offsets.
+    // only ever sees a stored `Tuple2 i i`, flat element lists and flat offsets.
     /// Build an immutable array from its bounds and flat element list:
     /// `arrayFromList bounds elems`.
     ArrayFromList,
-    /// Read the stored bounds (`Pair i i`) back out: `arrayBounds arr`.
+    /// Read the stored bounds (`Tuple2 i i`) back out: `arrayBounds arr`.
     ArrayBounds,
     /// Read the flat elements back out as a `List e`: `arrayElems arr`.
     ArrayElems,
@@ -164,6 +300,23 @@ pub enum ValueBuiltinOp {
     /// Copy an immutable `Int`-indexed `Double` array into a signal buffer:
     /// `bufferFromArray arr`.
     BufferFromArray,
+    /// Element-wise comparison of two signal buffers, answering the three-way
+    /// `Ordering` tag (0 = LT, 1 = EQ, 2 = GT).
+    ///
+    /// `Eq`/`Ord` FOR A BUFFER are lawful — unlike `Num`, a comparison only
+    /// READS, so no effect escapes through a pure-looking method. What a buffer
+    /// cannot be is a `Num` (see `bufferFromDouble`), because `(+)` promises a
+    /// fresh value while a block addition writes in place.
+    ///
+    /// The comparison is over the SAMPLES, lexicographically, shorter-is-less on
+    /// a common prefix. Comparing the handles would compare ADDRESSES: two
+    /// distinct blocks with equal contents would differ, and a block would equal
+    /// its own alias. This is the same rule `Array` uses for its elements.
+    ///
+    /// It copies nothing: both operands are read in place through their pages,
+    /// which is why it is a primitive rather than `arrayFromBuffer` + `==` (that
+    /// round trip allocates an array per comparison).
+    BufferCompare,
     /// Fill a whole signal block with one scalar: `bufferFromDouble x`.
     ///
     /// This is the EXPLICIT constructor for `Double → FixedBuffer Double`. A
@@ -177,7 +330,7 @@ pub enum ValueBuiltinOp {
     /// `[l, l+1, …, u]` (the empty list when `u < l`). The single
     /// list-GENERATING primitive — the language has no recursion in strict mode
     /// and no `enumFromTo`, so `Ix.range` needs it to build its result. It takes
-    /// a `Pair Int Int`, so it is Int-only by construction.
+    /// a `Tuple2 Int Int`, so it is Int-only by construction.
     ListRange,
     /// `arrayFromList` with the STRICT length check behind the language-level
     /// `listArray`: `arrayFromListChecked bounds rangeSize elems`. A mismatch
@@ -186,7 +339,7 @@ pub enum ValueBuiltinOp {
     /// mis-indexed array.
     ArrayFromListChecked,
     /// Build an immutable array from its bounds and an index-typed
-    /// `List (Pair i e)` of associations: every unlisted position becomes one
+    /// `List (Tuple2 i e)` of associations: every unlisted position becomes one
     /// shared lazy hole whose force latches a clean fault (Task 2 lands the
     /// hole mechanism; the arm latches `not implemented yet` until then).
     ArrayFromAssocs,
@@ -283,6 +436,7 @@ impl ValueBuiltinOp {
             "arrayFromBuffer" => ArrayFromBuffer,
             "bufferFromArray" => BufferFromArray,
             "bufferFromDouble" => BufferFromDouble,
+            "bufferCompare" => BufferCompare,
             "arrayFromAssocs" => ArrayFromAssocs,
             "arraySeed" => ArraySeed,
             "listRange" => ListRange,
@@ -301,6 +455,63 @@ impl ValueBuiltinOp {
             "__signum_int" => SignumInt,
             "__signum_integer" => SignumInteger,
             "__signum_double" => SignumDouble,
+            "__lt_int" => LtInt,
+            "__lt_integer" => LtInteger,
+            "__lt_double" => LtDouble,
+            "__lt_char" => LtChar,
+            "__eq_int" => EqInt,
+            "__eq_integer" => EqInteger,
+            "__eq_double" => EqDouble,
+            "__eq_char" => EqChar,
+            "__quot_int" => QuotInt,
+            "__quot_integer" => QuotInteger,
+            "__rem_int" => RemInt,
+            "__rem_integer" => RemInteger,
+            "__div_int" => DivInt,
+            "__div_integer" => DivInteger,
+            "__mod_int" => ModInt,
+            "__mod_integer" => ModInteger,
+            "__to_integer_int" => ToIntegerInt,
+            "__to_integer_integer" => ToIntegerInteger,
+            // Buffer instances (`Num (FixedBuffer e)`) keep their own
+            // whole-block operations; they are not scalar and have no payload
+            // reader to classify.
+            "__abs_buffer" => AbsBuffer,
+            "__negate_buffer" => NegateBuffer,
+            "__signum_buffer" => SignumBuffer,
+            "__add_int" => AddInt,
+            "__add_integer" => AddInteger,
+            "__add_double" => AddDouble,
+            "__sub_int" => SubInt,
+            "__sub_integer" => SubInteger,
+            "__sub_double" => SubDouble,
+            "__mul_int" => MulInt,
+            "__mul_integer" => MulInteger,
+            "__mul_double" => MulDouble,
+            "__div_double" => DivDouble,
+            "__from_integer_int" => FromIntegerInt,
+            "__from_integer_integer" => FromIntegerInteger,
+            "__from_integer_double" => FromIntegerDouble,
+            "__from_rational_double" => FromRationalDouble,
+            "__from_integer_buffer" => FromIntegerBuffer,
+            "__from_rational_buffer" => FromRationalBuffer,
+            "__add_buffer" => AddBuffer,
+            "__sub_buffer" => SubBuffer,
+            "__mul_buffer" => MulBuffer,
+            "__div_buffer" => DivBuffer,
+            // The PRELUDE's reserved kernels. They are `Decl::Builtin`s in
+            // `Compiler` like every other primitive, so they answer here too —
+            // `of_name` is the ONE `name → operation` table, and a second one
+            // in a lowering pass is what made a migrated primitive report
+            // "unknown collection op".
+            "__fault" => Fault,
+            "__gcd" => Gcd,
+            "__ratio_percent" => RatioPercent,
+            "__show_double" => ShowDouble,
+            "__show_int" => ShowInt,
+            "__show_integer" => ShowInteger,
+            "__integer_tag" => IntegerTag,
+            "__integer_magnitude_bytes" => IntegerMagnitudeBytes,
             _ => return None,
         })
     }
@@ -311,13 +522,47 @@ impl ValueBuiltinOp {
             // Niladic: the empty containers.
             ListEmpty => 0,
             // Unary.
-            Length | Head | Tail | ArrayBounds | ArrayElems | ListRange | ArrayFromBuffer
-            | BufferFromArray | BufferFromDouble | ShowDouble | ShowInt | ShowInteger
-            | NegateInt | NegateInteger | NegateDouble | AbsInt | AbsInteger | AbsDouble
-            | SignumInt | SignumInteger | SignumDouble => 1,
+            Length
+            | Head
+            | Tail
+            | ArrayBounds
+            | ArrayElems
+            | ListRange
+            | ArrayFromBuffer
+            | BufferFromArray
+            | BufferFromDouble
+            | ShowDouble
+            | ShowInt
+            | ShowInteger
+            | IntegerTag
+            | IntegerMagnitudeBytes
+            | Fault
+            | NegateInt
+            | NegateInteger
+            | NegateDouble
+            | AbsInt
+            | AbsInteger
+            | AbsDouble
+            | SignumInt
+            | SignumInteger
+            | SignumDouble
+            | NegateBuffer
+            | AbsBuffer
+            | SignumBuffer
+            | RecipDouble
+            | RecipBuffer
+            | ToIntegerInt
+            | ToIntegerInteger => 1,
             // Binary.
             Cons | LazyCons | Map | Filter | ConcatMap | AppendList | ConcatString
-            | ArrayFromList | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate => 2,
+            | ArrayFromList | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate | AddInt
+            | AddInteger | AddDouble | SubInt | SubInteger | SubDouble | MulInt | MulInteger
+            | MulDouble | DivDouble | AddBuffer | SubBuffer | MulBuffer | DivBuffer | LtInt
+            | LtInteger | LtDouble | LtChar | EqInt | EqInteger | EqDouble | EqChar | QuotInt
+            | QuotInteger | RemInt | RemInteger | DivInt | DivInteger | ModInt | ModInteger
+            | BufferCompare => 2,
+            FromIntegerInt | FromIntegerInteger | FromIntegerDouble | FromRationalDouble
+            | FromIntegerBuffer | FromRationalBuffer => 1,
             // Ternary. `arraySeed`/`arrayFromAssocs` take the bounds, the SIZE
             // (computed in the language by `rangeSize b`) and the seed/flat
             // assocs — the shape `Data.Array.Base` gives `unsafeArray`, which
@@ -402,7 +647,7 @@ pub enum ValueEffectOp {
     /// `modifySTRef r f`: overwrite the cell value with `f` applied to it.
     ModifyStRef,
     /// `newArrayFlat bounds n init`: allocate a mutable array cell in the
-    /// current region. `bounds` is the stored `Pair i i` value, `n` the flat
+    /// current region. `bounds` is the stored `Tuple2 i i` value, `n` the flat
     /// element count (the language computes it via `rangeSize`), and `init`
     /// the initial value of every element.
     NewArrayFlat,
@@ -413,7 +658,7 @@ pub enum ValueEffectOp {
     /// `modifyArrayFlat a i f`: overwrite the element at the flat offset `i`
     /// with `f` applied to its current value.
     ModifyArrayFlat,
-    /// `getBounds a`: read the cell's stored bounds back out as a `Pair i i`.
+    /// `getBounds a`: read the cell's stored bounds back out as a `Tuple2 i i`.
     GetArrayBounds,
     /// `getElems a`: read the cell's current elements back out as a `List e`.
     GetArrayElems,
@@ -543,19 +788,6 @@ pub enum FragmentBody {
         value_blocks: Vec<ValueBlock>,
         /// Entry block of the fragment's value track.
         entry: usize,
-    },
-    /// A body implemented by the interpreter: the primitive method of a
-    /// primitive instance.
-    ///
-    /// Measured: a kernel appears ONLY for `Int`, `Integer`, `Double` and
-    /// `Buffer` dictionaries, which is exactly what [`ValueTyTag`] names — the
-    /// `ty` a kernel cannot infer at run time, because `Int` wraps, `Integer`
-    /// is exact and `Double` is IEEE.
-    Kernel {
-        /// Which primitive method body to run.
-        kernel: crate::arena::KernelId,
-        /// The instance's own type, from the solved dictionary.
-        ty: ValueTyTag,
     },
 }
 
@@ -715,7 +947,7 @@ pub const GCD_PRIMITIVE: &str = "__gcd";
 /// bypassing [`crate::types::ty::Module::exports`] — so `show_double` was
 /// directly reachable from user code and could be redefined to answer the
 /// Prelude's own instances. A kernel bound to an AST NODE has no name for a
-/// later pass to substitute (see [`crate::ast::Expr::Kernel`]).
+/// later pass to substitute.
 pub const SHOW_DOUBLE_PRIMITIVE: &str = "__show_double";
 /// See [`SHOW_DOUBLE_PRIMITIVE`].
 pub const SHOW_INT_PRIMITIVE: &str = "__show_int";
@@ -748,15 +980,6 @@ pub const INTEGER_MAGNITUDE_BYTES_PRIMITIVE: &str = "__integer_magnitude_bytes";
 // runtime shares the word the conversion carried no work at all: it only
 // restated a type. Haskell 2010 has no such functions and GHC spells the pair
 // `I#` / `case n of { I# w -> w }`.
-
-/// The magnitude as a real byte container (`__integer_to_bytes`): big-endian,
-/// zero-padded to whole 8-byte limbs, which is the `ByteArray#` payload's shape.
-///
-/// Its MATHEMATICS is `BigInt`'s — the bytes are only ever decoded back into one
-/// — so the two representations of a magnitude cannot drift apart.
-pub const INTEGER_TO_BYTES_PRIMITIVE: &str = "__integer_to_bytes";
-/// The inverse (`__integer_from_bytes`): bytes back to the EXACT value.
-pub const INTEGER_FROM_BYTES_PRIMITIVE: &str = "__integer_from_bytes";
 
 /// A value instruction. Runs in the value-track phase of the program's single
 /// execution (the entry fragment body), operating on value registers and the
@@ -834,20 +1057,6 @@ pub enum ValueInstr {
         /// Destination value register.
         dst: usize,
         /// The operand register.
-        src: usize,
-    },
-    /// `Integer` -> its magnitude as a real byte container.
-    ValueIntegerToBytes {
-        /// Destination value register.
-        dst: usize,
-        /// The `Integer` register whose magnitude is encoded.
-        src: usize,
-    },
-    /// A byte container -> the `Integer` it encodes.
-    ValueIntegerFromBytes {
-        /// Destination value register.
-        dst: usize,
-        /// The `ByteArray#` register decoded.
         src: usize,
     },
     /// Compare two `Integer` sums NUMERICALLY.
@@ -1017,62 +1226,6 @@ pub enum ValueInstr {
         /// `Sum`, and they are told apart by TYPE, never by shape.
         target: ValueTyTag,
     },
-    /// `negate x`: the additive inverse, on the operand's own numeric track.
-    ///
-    /// Dispatches on the OPERAND, never on the method name (the shape `+`
-    /// already has): an `Int` computes `0i64.wrapping_sub(x)` and yields an
-    /// `Int`, an `Integer` computes exactly and yields an `Integer`, a `Double`
-    /// negates and yields a `Double`, and a `Buffer` negates the whole block
-    /// element-wise through the `UnOp::Neg` slice path.
-    ///
-    /// A `Ratio` never reaches here: its `negate` is a source equation
-    /// (Haskell 2010's `negate (x :% y) = (-x) :% y`).
-    ValueNegate {
-        /// Destination value register (the result, on the operand's track).
-        dst: usize,
-        /// Operand value register.
-        src: usize,
-    },
-    /// `abs x`: the magnitude, on the operand's own numeric track.
-    ///
-    /// Dispatches on the OPERAND: `Int` wraps (`abs i64::MIN` stays
-    /// `i64::MIN`, which is what GHC 9.10.3 prints), `Integer` stays exact,
-    /// `Double` is `f64::abs`, and a `Buffer` runs the SAME
-    /// `abs_slice::<T, 4, ScalarVector4<T>>` the by-name branch used — the
-    /// function is a `ScalarVector4` loop, so routing it from this instruction
-    /// is byte-identical to routing it from lowering's buffer branch.
-    ValueAbs {
-        /// Destination value register (the result, on the operand's track).
-        dst: usize,
-        /// Operand value register.
-        src: usize,
-    },
-    /// `signum x`: `-1`, `0` or `1` of the operand's OWN type (Haskell 2010
-    /// §6.4.4).
-    ///
-    /// Dispatches on the OPERAND: `Int` yields an `Int`, `Integer` an exact
-    /// `Integer` (no `f64` round-trip — a bignum would lose every digit past
-    /// 2^53), `Double` an `f64` (so `signum (-0.0) = -0.0` and `signum NaN =
-    /// NaN`, exactly as GHC prints them), and a `Buffer` the element-wise
-    /// result over the block.
-    ValueSignum {
-        /// Destination value register (the result, on the operand's track).
-        dst: usize,
-        /// Operand value register.
-        src: usize,
-    },
-    /// `recip x`: `1 / x`, always on the `Double` track.
-    ///
-    /// `Fractional` has no `Int`/`Integer` instance (Haskell 2010 §6.4.4), so
-    /// every reachable operand is a `Double` or a `Buffer`; an `Int` or
-    /// `Integer` operand is a lowering bug and latches a fault rather than
-    /// silently truncating `1/x`.
-    ValueRecip {
-        /// Destination value register (a `Double`, or a `Buffer`).
-        dst: usize,
-        /// Operand value register.
-        src: usize,
-    },
     /// `compare a b`: the three-way order as an `Int` (`-1`/`0`/`1`).
     ///
     /// The order is [`value_cmp_ref`](crate::backend::interp::value_cmp_ref) —
@@ -1174,7 +1327,7 @@ pub enum ValueInstr {
     ///   only AFTER the constructor has produced a lifted value;
     /// * `I#` has NO runtime cost: `h :: Int -> Int; h n = I# (unbox n)`
     ///   compiles to a register move with no heap allocation, while a real
-    ///   `data Pair = Pair Int Int` allocates (`addq $24` + heap check).
+    ///   `data Tuple2 = Tuple2 Int Int` allocates (`addq $24` + heap check).
     ///
     /// So the payload IS the representation and this instruction COPIES it into
     /// `dst`: `Value::IntHash(7)` is simultaneously `7#` and `I# 7#`, exactly as in
@@ -1358,15 +1511,6 @@ pub enum ValueInstr {
         dst: usize,
         /// Source value register (cleared by the move).
         src: usize,
-    },
-    /// Dispatch a collection operation.
-    ValueCallBuiltin {
-        /// Destination value register.
-        dst: usize,
-        /// Collection operation.
-        op: ValueBuiltinOp,
-        /// Argument value registers.
-        args: Vec<usize>,
     },
     /// Dispatch an effect operation.
     ///
@@ -1574,12 +1718,6 @@ impl ValueInstr {
             ValueIntegerTag { src, .. }
             | ValueIntegerMagnitudeBytes { src, .. }
             | ValuePrimitiveConvert { src, .. }
-            | ValueIntegerToBytes { src, .. }
-            | ValueIntegerFromBytes { src, .. }
-            | ValueNegate { src, .. }
-            | ValueAbs { src, .. }
-            | ValueSignum { src, .. }
-            | ValueRecip { src, .. }
             | ValueFromInteger { src, .. }
             | ValueFromRational { src, .. }
             | ValueUnwrap { src, .. }
@@ -1604,7 +1742,7 @@ impl ValueInstr {
                     f(*a);
                 }
             }
-            ValueEffectOp { args, .. } | ValueCallBuiltin { args, .. } => {
+            ValueEffectOp { args, .. } => {
                 for r in args.iter() {
                     f(*r);
                 }
@@ -1669,8 +1807,6 @@ impl ValueInstr {
             | ValueIntegerTag { dst, .. }
             | ValueIntegerMagnitudeBytes { dst, .. }
             | ValuePrimitiveConvert { dst, .. }
-            | ValueIntegerToBytes { dst, .. }
-            | ValueIntegerFromBytes { dst, .. }
             | ValueCompareBigInt { dst, .. }
             | ValueAdd { dst, .. }
             | ValueSub { dst, .. }
@@ -1680,10 +1816,6 @@ impl ValueInstr {
             | ValueIntDiv { dst, .. }
             | ValueMod { dst, .. }
             | ValueDiv { dst, .. }
-            | ValueNegate { dst, .. }
-            | ValueAbs { dst, .. }
-            | ValueSignum { dst, .. }
-            | ValueRecip { dst, .. }
             | ValueFromInteger { dst, .. }
             | ValueFromRational { dst, .. }
             | ValueConstructSum { dst, .. }
@@ -1697,7 +1829,6 @@ impl ValueInstr {
             | ValueNot { dst, .. }
             | ValueFault { dst, .. }
             | ValueMove { dst, .. }
-            | ValueCallBuiltin { dst, .. }
             | ValueEffectOp { dst, .. }
             | ValueForce { dst, .. }
             | ValueBufferConst { dst, .. }
@@ -2083,27 +2214,6 @@ impl FragmentIr {
         }
     }
 
-    /// A method whose body is interpreter code.
-    ///
-    /// A primitive instance (`Num Int`, `Ord Double`) has no source equations,
-    /// so its methods have no blocks — but they ARE callables a program can
-    /// hold, partially apply and pass around. The `ty` is the method's own
-    /// (a `Bool` for `(==)`, a `Double` for `(+)` at `Double`), while `tag`
-    /// names the instance the kernel must compute on.
-    pub fn kernel(
-        kernel: crate::arena::KernelId,
-        tag: ValueTyTag,
-        ty: crate::types::ty::ValueTy,
-        num_value_regs: usize,
-    ) -> Self {
-        Self {
-            body: FragmentBody::Kernel { kernel, ty: tag },
-            ty,
-            num_value_regs,
-            num_capture_cells: 0,
-        }
-    }
-
     /// A body written in the language, entering at a block other than 0.
     pub fn blocks_from(
         value_blocks: Vec<ValueBlock>,
@@ -2127,11 +2237,6 @@ impl FragmentIr {
     pub fn blocks_ref(&self) -> &[ValueBlock] {
         match &self.body {
             FragmentBody::Blocks { value_blocks, .. } => value_blocks,
-            // A kernel body has no blocks. Every caller that walks a body is
-            // asking "how does this run", and for a kernel the answer is the
-            // interpreter — so an empty graph is the honest answer here and
-            // `run_blocks` never reaches it (`run_call` dispatches first).
-            FragmentBody::Kernel { .. } => &[],
         }
     }
 
@@ -2139,15 +2244,6 @@ impl FragmentIr {
     pub fn entry(&self) -> usize {
         match &self.body {
             FragmentBody::Blocks { entry, .. } => *entry,
-            FragmentBody::Kernel { .. } => 0,
-        }
-    }
-
-    /// The kernel and its instance type, when this body is interpreter code.
-    pub fn kernel_ref(&self) -> Option<(crate::arena::KernelId, ValueTyTag)> {
-        match &self.body {
-            FragmentBody::Kernel { kernel, ty } => Some((*kernel, *ty)),
-            FragmentBody::Blocks { .. } => None,
         }
     }
 }
@@ -2347,6 +2443,9 @@ mod value_builtin_tests {
             ValueBuiltinOp::ShowDouble,
             ValueBuiltinOp::ShowInt,
             ValueBuiltinOp::ShowInteger,
+            ValueBuiltinOp::IntegerTag,
+            ValueBuiltinOp::IntegerMagnitudeBytes,
+            ValueBuiltinOp::Fault,
             ValueBuiltinOp::ArrayFromList,
             ValueBuiltinOp::ArrayBounds,
             ValueBuiltinOp::ArrayElems,
@@ -2371,12 +2470,73 @@ mod value_builtin_tests {
             ValueBuiltinOp::SignumInt,
             ValueBuiltinOp::SignumInteger,
             ValueBuiltinOp::SignumDouble,
+            ValueBuiltinOp::NegateBuffer,
+            ValueBuiltinOp::AbsBuffer,
+            ValueBuiltinOp::SignumBuffer,
+            ValueBuiltinOp::RecipDouble,
+            ValueBuiltinOp::RecipBuffer,
+            ValueBuiltinOp::AddInt,
+            ValueBuiltinOp::AddInteger,
+            ValueBuiltinOp::AddDouble,
+            ValueBuiltinOp::SubInt,
+            ValueBuiltinOp::SubInteger,
+            ValueBuiltinOp::SubDouble,
+            ValueBuiltinOp::MulInt,
+            ValueBuiltinOp::MulInteger,
+            ValueBuiltinOp::MulDouble,
+            ValueBuiltinOp::DivDouble,
+            ValueBuiltinOp::FromIntegerInt,
+            ValueBuiltinOp::FromIntegerInteger,
+            ValueBuiltinOp::FromIntegerDouble,
+            ValueBuiltinOp::FromRationalDouble,
+            ValueBuiltinOp::FromIntegerBuffer,
+            ValueBuiltinOp::FromRationalBuffer,
+            ValueBuiltinOp::AddBuffer,
+            ValueBuiltinOp::SubBuffer,
+            ValueBuiltinOp::MulBuffer,
+            ValueBuiltinOp::DivBuffer,
         ];
         // 36, not 42: `InsertMap`, `Lookup`, `Member`, `InsertSet`, `MapEmpty`
         // and `SetEmpty` are gone with `Map`/`Set`, which Haskell 2010 §6.3 does
         // not declare. The count is pinned so the removal cannot be undone by
         // accident — an operation comes back only with a test that says why.
         // 35: `Nil` (the `list` primitive) is gone with the extension.
+        // 67, from 61: SIX buffer operations — the four ring operations plus
+        // the two conversions. A block is not a number: its `fromInteger` FILLS
+        // the block with a scalar, so it cannot share the scalar conversion.
+        //
+        // 61, from 57: FOUR conversions — `fromInteger` per target track and
+        // `fromRational` for `Double`. They were reachable only through the
+        // kernel instructions; a method with a BODY calls a named operation.
+        //
+        // 57, from 47: TEN binary operations — `+`/`-`/`*` on each scalar
+        // track and `Double`'s `/`. They are the BODIES of `Num`'s methods:
+        // `(+) x y = __add_int x y` is what replaces the empty
+        // `instance Num Int where { }`, and the declaration is what names the
+        // track (`Int` and `Integer` share a runtime shape).
+        //
+        // 47, from 45: `recip` gets the same per-type treatment as
+        // `negate`/`abs`/`signum` (`RecipDouble`, `RecipBuffer`), because the
+        // result type is the SIGNATURE's and a block's is not a `Double`.
+        //
+        // 45, from 42: THREE buffer operations arrive with the nine scalar ones
+        // (`NegateBuffer`/`AbsBuffer`/`SignumBuffer`) — a buffer is a whole
+        // block and has no scalar payload reader.
+        //
+        // 42, from 39: THREE operations arrive with the reserved primitives and
+        // the Ratio normalisation (`IntegerTag`, `IntegerMagnitudeBytes`,
+        // `Fault`). They are the REPRESENTATION access the deleted
+        // `Expr::Kernel` nodes used to hide: a `Decl::Builtin` names its
+        // operation, so the operation must exist as an operation.
+        //
+        // `IntegerToBytes`/`IntegerFromBytes` are DELETED, not counted: no
+        // lowering ever emitted them, no prelude text called them, and their
+        // only consumer was a test that wanted a `ByteArray#` to hand to
+        // `IP`/`IN`. A program cannot MINT an unlifted value, and it does not
+        // need to: the literal path constructs `IP`/`IN` itself
+        // (`Lowerer::emit_integer_constructor`), which is what that test now
+        // checks through the arena.
+        //
         // 39, from 35: NINE operations arrive and FOUR leave.
         //
         //   +9  `Negate`/`Abs`/`Signum` became one operation per REPRESENTATION
@@ -2393,6 +2553,6 @@ mod value_builtin_tests {
         //       default `showList`. Measured against GHC 9.10.3, byte-identical.
         //
         // The count is pinned so neither direction can happen by accident.
-        assert_eq!(ops.len(), 39);
+        assert_eq!(ops.len(), 67);
     }
 }

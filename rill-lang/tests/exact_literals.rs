@@ -41,7 +41,7 @@ fn program_of(src: &str) -> Module {
 /// The exact value of the fractional literal in `main`'s body.
 fn main_literal_value(src: &str) -> BigRational {
     let program = program_of(src);
-    match program.main_decl().unwrap().body() {
+    match program.decl_named("main").unwrap().body() {
         Expr::FractionalLit(v, _, _) => (**v).clone(),
         other => panic!("expected a fractional literal in `{src}`, got {other:?}"),
     }
@@ -64,7 +64,7 @@ fn denominator_digit_count(literal: &str) -> usize {
 /// The source TEXT the AST carries, and the payload, for a `main = <literal>`.
 fn main_literal_payload(src: &str) -> (BigRational, String) {
     let program = program_of(src);
-    match program.main_decl().unwrap().body() {
+    match program.decl_named("main").unwrap().body() {
         Expr::FractionalLit(v, text, _) => ((**v).clone(), text.clone()),
         other => panic!("expected a fractional literal in `{src}`, got {other:?}"),
     }
@@ -135,7 +135,7 @@ fn a_trailing_zero_fraction_keeps_every_digit() {
     // to 1. The SPELLING is what pins it apart from `1.0`, and that survives.
     assert_eq!(main_literal_value("main = 1.00"), ratio(1, 1));
     let program = program_of("main = 1.00");
-    match program.main_decl().unwrap().body() {
+    match program.decl_named("main").unwrap().body() {
         Expr::FractionalLit(_, text, _) => assert_eq!(text, "1.00"),
         other => panic!("expected a fractional literal, got {other:?}"),
     }

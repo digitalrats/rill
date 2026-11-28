@@ -92,62 +92,15 @@ pub struct Compiler {
     pub kinds: Vec<(String, NameKind)>,
     /// The DEFINITIONS the compiler supplies — assembled in Rust, never parsed.
     ///
-    /// They exist because a kernel has a reserved SPELLING
-    /// (`__integer_to_bytes`) but no user-facing NAME: `integerToBytes` is the
-    /// wrapper that gives it a signature a program can call. Writing that
-    /// wrapper in source text would need the UNLIFTED payloads in the text
-    /// (`ByteArray#`), and `#` is not a lexeme of the language — so the
-    /// definition is built here, where its body is an ordinary
-    /// `Apply { Ref("__integer_to_bytes"), n }` and no lexer sees it.
+    /// A definition lands here when its SIGNATURE names a type the language
+    /// cannot spell. `#` is not a lexeme, so `Int#`/`ByteArray#` can only be
+    /// written in Rust — which is exactly where these declarations are built.
+    ///
+    /// (`integerToBytes`/`integerFromBytes` used to be the only pair here, as
+    /// wrappers over reserved spellings. They are gone: nothing called them,
+    /// their spelling was the one a program could reach, and the literal path
+    /// builds `IP`/`IN` itself — see `Lowerer::emit_integer_constructor`.)
     pub defs: Vec<crate::ast::Decl>,
-}
-
-/// The wrapper that gives a kernel a callable name and a signature.
-///
-/// `integerToBytes n :: Integer -> ByteArray# = __integer_to_bytes n` — an
-/// ordinary definition whose BODY is the kernel's reserved spelling. Built in
-/// Rust for one reason: the payload is the UNLIFTED `ByteArray#`, and `#` is
-/// not a lexeme of the language (the lexer stops an identifier at an ASCII
-/// alphanumeric), so that line cannot be parsed. Here the body is
-/// `Apply { Ref("__integer_to_bytes"), Ref("n") }` — the parser never sees it,
-/// and neither does any pass that compares names (`Expr::Kernel` is recognised
-/// from the spelling at parse time only).
-fn integer_bytes_wrapper(
-    kernel: crate::ast::Kernel,
-    name: &str,
-    from: crate::ast::TypeExpr,
-    to: crate::ast::TypeExpr,
-) -> crate::ast::Decl {
-    let span = crate::error::Span::new(0, 0);
-    let param = crate::ast::Param {
-        name: "n".to_string(),
-        span,
-        bang: false,
-    };
-    // An `Expr::Kernel`, NOT a `Ref` to the reserved spelling. A `Ref` would be
-    // resolved as a value name and the kernel is not one — measured:
-    // `unknown __integer_from_bytes in value lowering`. The parser builds this
-    // node from the spelling, so building it directly is the same tree with no
-    // text in between.
-    let body = crate::ast::Expr::Kernel {
-        kernel,
-        args: vec![crate::ast::Expr::Ref("n".to_string(), span)],
-        span,
-    };
-    crate::ast::Decl::Eval {
-        module: 0,
-        name: name.to_string(),
-        body: crate::ast::Expr::Lambda {
-            param: Box::new(param),
-            body: Box::new(body),
-            span,
-        },
-        where_decls: Vec::new(),
-        sig: Some(crate::ast::TypeExpr::TFunc(vec![from], Box::new(to))),
-        bang: false,
-        wrote_params: true,
-        span,
-    }
 }
 
 /// Whether `name` is a LIFTED type the LANGUAGE gives a program (Haskell 2010
@@ -537,6 +490,43 @@ impl Compiler {
                 )),
             ),
         ));
+        // WHOLE-BLOCK ARITHMETIC, BY NAME — not `Num`.
+        //
+        // A buffer is MUTATED IN PLACE, so it cannot be a `Num`: `(+) :: a -> a
+        // -> a` promises a fresh value with no effect, while a block addition
+        // writes into the destination block. That is why `Num`/`Fractional` for
+        // `FixedBuffer` were REMOVED (see `tests/typeclass.rs`'s `#[ignore]`
+        // notes) and why the operations have names of their own.
+        //
+        //     bufferAdd, bufferSub, bufferMul, bufferDiv
+        //         :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double
+        //
+        // The SCALAR operand form (`bufferMul b 0.5`) is the same signature: a
+        // `Double` argument is accepted by a Buffer parameter through the
+        // broadcast rule `buffer_operand` applies (it fills a block with the
+        // scalar), which is why the parameter type here is the buffer type
+        // rather than a union.
+        for op in ["bufferAdd", "bufferSub", "bufferMul", "bufferDiv"] {
+            out.push((
+                op.to_string(),
+                crate::ast::TypeExpr::TFunc(
+                    vec![
+                        crate::ast::TypeExpr::TApp(
+                            "FixedBuffer".to_string(),
+                            vec![crate::ast::TypeExpr::TName("Double".into())],
+                        ),
+                        crate::ast::TypeExpr::TApp(
+                            "FixedBuffer".to_string(),
+                            vec![crate::ast::TypeExpr::TName("Double".into())],
+                        ),
+                    ],
+                    Box::new(crate::ast::TypeExpr::TApp(
+                        "FixedBuffer".to_string(),
+                        vec![crate::ast::TypeExpr::TName("Double".into())],
+                    )),
+                ),
+            ));
+        }
         // `forkIO :: IO () -> IO ()` — the action runs later, in its own region.
         out.push((
             "forkIO".to_string(),
@@ -927,7 +917,7 @@ impl Compiler {
         //   arrayFromAssocs :: Tuple2 i i -> List (Tuple2 i e) -> Array i e
         //   arraySeed       :: Tuple2 i i -> e -> Array i e
         //
-        // The tuple is spelled `Tuple2`, the name the registry knows: `Pair` is
+        // The tuple is spelled `Tuple2`, the name the registry knows: `Tuple2` is
         // not a type in this language (Haskell 2010 §6.3 declares no `Tuple2`),
         // and `pair` below builds `Tuple2`. These lines used the old spelling
         // and disagreed with the code they document.
@@ -959,157 +949,178 @@ impl Compiler {
         let arr_ie = || array(vec![tv("i"), tv("e")]);
         // `List (Tuple2 i e)`: the index-typed (cell, value) association list.
         let assocs_ie = || list(pair(vec![tv("i"), tv("e")]));
-        out.push((
-            "arrayFromList".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![pair(vec![tv("i"), tv("i")]), list(tv("e"))],
-                Box::new(arr_ie()),
-            )),
-        ));
-        out.push((
-            "arrayBounds".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![arr_ie()],
-                Box::new(pair(vec![tv("i"), tv("i")])),
-            )),
-        ));
-        out.push((
-            "arrayElems".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![arr_ie()],
-                Box::new(list(tv("e"))),
-            )),
-        ));
-        out.push((
-            "arrayIndexFlat".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![arr_ie(), tv("Int")],
-                Box::new(tv("e")),
-            )),
-        ));
-        out.push((
-            "arrayUpdate".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![arr_ie(), assocs_ie()],
-                Box::new(arr_ie()),
-            )),
-        ));
-        out.push((
-            "arrayAccum".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![
-                    arr_ie(),
-                    crate::ast::TypeExpr::TFunc(
-                        vec![tv("e")],
-                        Box::new(crate::ast::TypeExpr::TFunc(
-                            vec![tv("e")],
-                            Box::new(tv("e")),
-                        )),
-                    ),
-                    assocs_ie(),
-                ],
-                Box::new(arr_ie()),
-            )),
-        ));
-        // Index-typed construction ops (the M8 shape): `arrayFromAssocs` takes
-        // an index-typed `List (Tuple2 i e)` association list whose offsets are
-        // resolved against the construction bounds by the interpreter;
-        // `arraySeed` fills every position with one value. Both are
-        // UNCONSTRAINED like their siblings — the language decls carry the
-        // `Ix i =>` context.
-        // `arrayFromAssocs :: (i,i) -> Int -> [(Int, e)] -> Array i e` and
-        // `arraySeed :: (i,i) -> Int -> e -> Array i e`: the SIZE is a separate
-        // `Int` argument, and the associations carry FLAT `Int` offsets — both
-        // computed in the language (`rangeSize b`, `index b i`), exactly as
-        // `Data.Array.Base` hands `unsafeArray` a `[(Int, e)]`. The bounds are
-        // passed only so the array can STORE them, which is why they keep the
-        // `i` type while nothing else does.
-        out.push((
-            "arrayFromAssocs".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![
-                    pair(vec![tv("i"), tv("i")]),
-                    tv("Int"),
-                    list(pair(vec![tv("Int"), tv("e")])),
-                ],
-                Box::new(arr_ie()),
-            )),
-        ));
-        out.push((
-            "arraySeed".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![pair(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
-                Box::new(arr_ie()),
-            )),
-        ));
-        // Buffer bridge: concrete over the `Int`-indexed `Double` array the
-        // `FixedBuffer Double` maps to. The value-level type of a signal buffer is
-        // `Buffer` (that is what the FFI apply path produces for a fully applied
-        // generator and what a buffer-returning `main` yields), so these are
-        // written against `Buffer` rather than the `FixedBuffer Double` spelling
-        // used inside `foreign` declarations.
-        // `Buffer` is a CLASS, not a type: a buffer value's type is the
-        // constructor application `FixedBuffer Double` (the class's instance is
-        // `instance Buffer (FixedBuffer Double)`). A signature naming `Buffer`
-        // as a type would be `unknown type name` — measured.
+        // ---- The STORAGE primitives, as `Decl::Builtin` declarations ----
+        //
+        // These thirteen used to be `NameKind::Signature` entries ONLY. A
+        // signature is a TYPE, not a BINDING: it says what the name means when
+        // APPLIED, and nothing about the name existing. MEASURED consequence —
+        // every one of them worked in call position and failed as a VALUE:
+        //
+        //     arrayBounds arr          OK      (the call site reads the name)
+        //     arrayBounds              ERROR   unknown identifier
+        //     let f = arrayBounds in f ERROR   unknown identifier
+        //
+        // GHC 9.10.3 accepts all three (`b1 = bounds :: Array Int Double ->
+        // (Int, Int)` is a legal binding, and `let f = bounds in f` a legal
+        // value). A function IS a value (Haskell 2010 §1.4), so a primitive that
+        // cannot be named in value position is not a function.
+        //
+        // A `Decl::Builtin` states BOTH facts once — the signature for typing
+        // and the operation for execution — which is exactly what the list
+        // family already does (`cons`…`length`). The `op` comes from
+        // `ValueBuiltinOp::of_name`, so the name/operation pairing cannot drift
+        // from the table the interpreter's arms are keyed by.
+        // The value-level type of a signal buffer is `FixedBuffer Double`; the
+        // `Buffer` class is not a type, so a signature naming it would be
+        // `unknown type name` (measured).
         let buf = || {
             crate::ast::TypeExpr::TApp(
                 "FixedBuffer".to_string(),
                 vec![crate::ast::TypeExpr::TName("Double".into())],
             )
         };
-        out.push((
-            "arrayFromBuffer".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![buf()],
-                Box::new(array(vec![tv("Int"), tv("Double")])),
+        let mut storage_builtins: Vec<crate::ast::Decl> = Vec::new();
+        for (name, sig) in [
+            (
+                "arrayFromList",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![pair(vec![tv("i"), tv("i")]), list(tv("e"))],
+                    Box::new(arr_ie()),
+                )),
             ),
-        ));
-        out.push((
-            "bufferFromArray".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![array(vec![tv("Int"), tv("Double")])],
-                Box::new(buf()),
+            (
+                "arrayBounds",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![arr_ie()],
+                    Box::new(pair(vec![tv("i"), tv("i")])),
+                )),
             ),
-        ));
-        // The explicit `Double → Buffer` constructor. There is no implicit
-        // widening in either direction (OD-69): a scalar reaches a buffer
-        // parameter only through this name, exactly as an array does through
-        // `bufferFromArray`.
-        out.push((
-            "bufferFromDouble".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(buf())),
-        ));
-        // The two primitives the language-level array surface needs but the
-        // flat storage layer cannot express:
-        //
-        //   listRange           :: Tuple2 Int Int -> List Int
-        //   arrayFromListChecked :: Tuple2 i i -> Int -> List e -> Array i e
-        //
-        // `listRange` is the only list-GENERATING primitive (strict mode bans
-        // recursion and there is no `enumFromTo`), so `Ix.range` builds on it.
-        // `arrayFromListChecked` is `arrayFromList` plus the strict length check
-        // behind `listArray` (and `newArrayFromListFlat` is its ST twin).
-        out.push((
-            "listRange".to_string(),
-            // `listRange : (i, i) -> List i` over the INTEGRAL index types the
-            // `Ix` instances use: an `Int` pair and an `Integer` pair are the
-            // same concept (an inclusive integral range) and the element type
-            // follows the operand. The `Ix Integer` instance needs the
-            // `Integer` form, and `default (Integer, Double)` is what makes an
-            // unconstrained bounds literal arrive there.
-            forall_i(crate::ast::TypeExpr::TFunc(
-                vec![pair(vec![tv("i"), tv("i")])],
-                Box::new(list(tv("i"))),
-            )),
-        ));
-        out.push((
-            "arrayFromListChecked".to_string(),
-            forall_ie(crate::ast::TypeExpr::TFunc(
-                vec![pair(vec![tv("i"), tv("i")]), tv("Int"), list(tv("e"))],
-                Box::new(arr_ie()),
-            )),
-        ));
+            // `bufferCompare :: FixedBuffer Double -> FixedBuffer Double ->
+            // Ordering`.
+            //
+            // A `Decl::Builtin`, not a bare SIGNATURE: a signature states a type
+            // but carries no operation, so lowering reports `unknown
+            // bufferCompare in value lowering` — measured. The `Eq`/`Ord
+            // (FixedBuffer a)` instances in the Prelude are its callers.
+            //
+            // It compares the SAMPLES in place and copies nothing, which is why
+            // it is a primitive rather than `arrayFromBuffer` + `==` (that round
+            // trip allocates an array per comparison).
+            (
+                "bufferCompare",
+                crate::ast::TypeExpr::TFunc(
+                    vec![
+                        crate::ast::TypeExpr::TApp(
+                            "FixedBuffer".to_string(),
+                            vec![crate::ast::TypeExpr::TName("Double".into())],
+                        ),
+                        crate::ast::TypeExpr::TApp(
+                            "FixedBuffer".to_string(),
+                            vec![crate::ast::TypeExpr::TName("Double".into())],
+                        ),
+                    ],
+                    Box::new(crate::ast::TypeExpr::TName("Ordering".into())),
+                ),
+            ),
+            (
+                "arrayElems",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![arr_ie()],
+                    Box::new(list(tv("e"))),
+                )),
+            ),
+            (
+                "arrayIndexFlat",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![arr_ie(), tv("Int")],
+                    Box::new(tv("e")),
+                )),
+            ),
+            (
+                "arrayUpdate",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![arr_ie(), assocs_ie()],
+                    Box::new(arr_ie()),
+                )),
+            ),
+            (
+                "arrayAccum",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![
+                        arr_ie(),
+                        crate::ast::TypeExpr::TFunc(
+                            vec![tv("e")],
+                            Box::new(crate::ast::TypeExpr::TFunc(
+                                vec![tv("e")],
+                                Box::new(tv("e")),
+                            )),
+                        ),
+                        assocs_ie(),
+                    ],
+                    Box::new(arr_ie()),
+                )),
+            ),
+            (
+                "arrayFromAssocs",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![
+                        pair(vec![tv("i"), tv("i")]),
+                        tv("Int"),
+                        list(pair(vec![tv("Int"), tv("e")])),
+                    ],
+                    Box::new(arr_ie()),
+                )),
+            ),
+            (
+                "arraySeed",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![pair(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
+                    Box::new(arr_ie()),
+                )),
+            ),
+            (
+                "arrayFromBuffer",
+                crate::ast::TypeExpr::TFunc(
+                    vec![buf()],
+                    Box::new(array(vec![tv("Int"), tv("Double")])),
+                ),
+            ),
+            (
+                "bufferFromArray",
+                crate::ast::TypeExpr::TFunc(
+                    vec![array(vec![tv("Int"), tv("Double")])],
+                    Box::new(buf()),
+                ),
+            ),
+            (
+                "bufferFromDouble",
+                crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(buf())),
+            ),
+            (
+                "listRange",
+                forall_i(crate::ast::TypeExpr::TFunc(
+                    vec![pair(vec![tv("i"), tv("i")])],
+                    Box::new(list(tv("i"))),
+                )),
+            ),
+            (
+                "arrayFromListChecked",
+                forall_ie(crate::ast::TypeExpr::TFunc(
+                    vec![pair(vec![tv("i"), tv("i")]), tv("Int"), list(tv("e"))],
+                    Box::new(arr_ie()),
+                )),
+            ),
+        ] {
+            let op = crate::ir::ValueBuiltinOp::of_name(name)
+                .unwrap_or_else(|| panic!("storage primitive `{name}` must have a ValueBuiltinOp"));
+            storage_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig,
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
 
         // Turn the vocabulary into KINDS, once, here.
         let scalars = scalar_kinds(names);
@@ -1267,6 +1278,120 @@ impl Compiler {
                 span: crate::error::Span::new(0, 0),
             });
         };
+        // `cons`/`head`/`tail`/`map`/`fold`/`filter`/`concat_map`/
+        // `append_list`/`concat_string` used to live ONLY in two Rust tables
+        // (`ValueBuiltinOp::of_name` for the operation and
+        // `infer_collection_call` for the type), with NO declaration. MEASURED
+        // consequence: `TypeEnv::resolve("map", Value, prelude)` was `Unknown`,
+        // so `qualify_refs` could not attach an owner to a `map` inside an
+        // inlined body, and every such body had to fall back on whichever
+        // module happened to be compiling.
+        //
+        // A declaration states the type ONCE and puts the name under §5.2 like
+        // every other primitive. The shapes are GHC's (§9.1 `PreludeList`),
+        // which is the report's, so nothing here is invented.
+        //
+        // `fold` is NOT the report's `foldl`: it is this language's fold, with
+        // an accumulator FUNCTION rather than a starting value, so no §9.1
+        // signature covers it and its type is stated here as the shape the
+        // interpreter takes — `(a -> a -> a) -> a -> List a -> a`.
+        //
+        // `cons` IS the list constructor `(:)` (§4.1.3), so its signature is
+        // `a -> List a -> List a`; `append_list`/`concat_string` are the two
+        // monomorphic spellings of `(++)` (the second over `String`).
+        for (name, sig) in [
+            (
+                "cons",
+                crate::ast::TypeExpr::TFunc(vec![a(), list(a())], Box::new(list(a()))),
+            ),
+            // `head : List a -> Maybe a`. NOT §9.1's `[a] -> a`: this language
+            // has no partial function that faults, so an empty list is the
+            // `Nothing` case rather than an error. The interpreter's own arm
+            // states the same thing (`ValueTy::Con("Maybe", [elem])`).
+            (
+                "head",
+                crate::ast::TypeExpr::TFunc(
+                    vec![list(a())],
+                    Box::new(crate::ast::TypeExpr::TApp("Maybe".to_string(), vec![a()])),
+                ),
+            ),
+            (
+                "tail",
+                crate::ast::TypeExpr::TFunc(vec![list(a())], Box::new(list(a()))),
+            ),
+            (
+                "map",
+                crate::ast::TypeExpr::TFunc(
+                    vec![
+                        crate::ast::TypeExpr::TFunc(vec![a()], Box::new(b())),
+                        list(a()),
+                    ],
+                    Box::new(list(b())),
+                ),
+            ),
+            (
+                "filter",
+                crate::ast::TypeExpr::TFunc(
+                    vec![
+                        crate::ast::TypeExpr::TFunc(vec![a()], Box::new(bool_ty2())),
+                        list(a()),
+                    ],
+                    Box::new(list(a())),
+                ),
+            ),
+            // `fold : (b -> a -> b) -> b -> List a -> b` — the accumulator is
+            // the FIRST parameter of the closure and the SECOND argument.
+            (
+                "fold",
+                crate::ast::TypeExpr::TFunc(
+                    vec![
+                        crate::ast::TypeExpr::TFunc(vec![b(), a()], Box::new(b())),
+                        b(),
+                        list(a()),
+                    ],
+                    Box::new(b()),
+                ),
+            ),
+        ] {
+            let op = crate::ir::ValueBuiltinOp::of_name(name)
+                .expect("every declared collection op has a ValueBuiltinOp");
+            push_builtin(name, sig, op);
+        }
+        // `String` IS `[Char]` (§6.1.2), so the string concatenation is
+        // `[Char] -> [Char] -> [Char]`.
+        // `concatMap :: (a -> [b]) -> [a] -> [b]` (§9.1).
+        push_builtin(
+            "concat_map",
+            crate::ast::TypeExpr::TFunc(
+                vec![
+                    crate::ast::TypeExpr::TFunc(vec![a()], Box::new(list(b()))),
+                    list(a()),
+                ],
+                Box::new(list(b())),
+            ),
+            crate::ir::ValueBuiltinOp::ConcatMap,
+        );
+        // `(++) :: [a] -> [a] -> [a]` (§9.1).
+        push_builtin(
+            "append_list",
+            crate::ast::TypeExpr::TFunc(vec![list(a()), list(a())], Box::new(list(a()))),
+            crate::ir::ValueBuiltinOp::AppendList,
+        );
+        // `concat_string : [Char] -> [Char] -> [Char]`. `String` IS `[Char]`
+        // (§6.1.2), so this is the SAME type as `append_list`'s at `a = Char`;
+        // it exists as its own name because the interpreter joins two strings
+        // without building a list spine.
+        push_builtin(
+            "concat_string",
+            crate::ast::TypeExpr::TFunc(
+                vec![
+                    list(crate::ast::TypeExpr::TName("Char".to_string())),
+                    list(crate::ast::TypeExpr::TName("Char".to_string())),
+                ],
+                Box::new(list(crate::ast::TypeExpr::TName("Char".to_string()))),
+            ),
+            crate::ir::ValueBuiltinOp::ConcatString,
+        );
         // `length :: [a] -> Int` (§9.1).
         push_builtin(
             "length",
@@ -1284,26 +1409,531 @@ impl Compiler {
         // Each was measured against GHC 9.10.3 and matched. Keeping a primitive
         // here would be representation access for something the language states.
         let _ = char_ty;
+        // ---- The PRELUDE-INTERNAL operations, as `Decl::Builtin` ----
+        //
+        // These are the bodies BEHIND shadowable Prelude bindings: a program may
+        // replace `gcd` without replacing what `Ratio`'s arithmetic computes, and
+        // §5.2 keeps them inside `Compiler` because `prelude` never re-exports a
+        // `__`-prefixed name.
+        //
+        // They used to be `Expr::Kernel` nodes the PARSER built from the
+        // spelling, so they never passed through name resolution at all — which
+        // is why a program could call `__gcd`. A declaration puts them under
+        // §5.2 like everything else. MEASURED while converting: with the node
+        // gone and no declaration, every Prelude body that called one reported
+        // `unknown identifier __gcd` (1201 test failures) — the honest signal
+        // that the declaration was missing, not that the node was load-bearing.
+        let integer_t = || crate::ast::TypeExpr::TName("Integer".to_string());
+        let int_t = || crate::ast::TypeExpr::TName("Int".to_string());
+        let string_t = || {
+            crate::ast::TypeExpr::TApp(
+                crate::types::ty::LIST_TY.to_string(),
+                vec![crate::ast::TypeExpr::TName("Char".to_string())],
+            )
+        };
+        let forall = |vars: &[&str], ty: crate::ast::TypeExpr| {
+            crate::ast::TypeExpr::TForall(
+                vars.iter().map(|v| v.to_string()).collect(),
+                Box::new(ty),
+            )
+        };
+        // The monomorphic primitives: one declared shape each, read straight
+        // from the signature by every caller.
+        for (name, params, ret, op) in [
+            (
+                "__gcd",
+                vec![integer_t(), integer_t()],
+                integer_t(),
+                crate::ir::ValueBuiltinOp::Gcd,
+            ),
+            (
+                "__integer_tag",
+                vec![integer_t()],
+                int_t(),
+                crate::ir::ValueBuiltinOp::IntegerTag,
+            ),
+            (
+                "__integer_magnitude_bytes",
+                vec![integer_t()],
+                int_t(),
+                crate::ir::ValueBuiltinOp::IntegerMagnitudeBytes,
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(params, Box::new(ret)),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // The UNARY numeric operations, ONE DECLARATION PER TYPE.
+        //
+        // They are not one operation with a type tag: `abs` on `Int` wraps
+        // (`abs minBound` STAYS `minBound` — GHC 9.10.3, measured) while `abs`
+        // on `Integer` is exact, and `Int`/`Integer` are BOTH `Sum(tag 0,
+        // [IntHash …])` at run time, so no runtime shape can tell them apart.
+        // The DECLARATION's signature is what picks the operation, which is why
+        // there are nine names and not one.
+        //
+        // MEASURED before this: `Num`'s unary methods lowered to the TAGGED-less
+        // `ValueAbs`/`ValueNegate`/`ValueSignum`, whose reader classifies by
+        // payload — so `abs (minBound :: Int)` computed exactly in `BigInt` and
+        // came back as `IP` (`Sum(1, Bytes([128,0,…]))`), i.e. the `Int`
+        // instance silently answered on the `Integer` track.
+        for (name, op, ty) in [
+            (
+                "__negate_int",
+                crate::ir::ValueBuiltinOp::NegateInt,
+                int_t(),
+            ),
+            (
+                "__negate_integer",
+                crate::ir::ValueBuiltinOp::NegateInteger,
+                integer_t(),
+            ),
+            (
+                "__negate_double",
+                crate::ir::ValueBuiltinOp::NegateDouble,
+                crate::ast::TypeExpr::TName("Double".to_string()),
+            ),
+            ("__abs_int", crate::ir::ValueBuiltinOp::AbsInt, int_t()),
+            (
+                "__abs_integer",
+                crate::ir::ValueBuiltinOp::AbsInteger,
+                integer_t(),
+            ),
+            (
+                "__abs_double",
+                crate::ir::ValueBuiltinOp::AbsDouble,
+                crate::ast::TypeExpr::TName("Double".to_string()),
+            ),
+            (
+                "__signum_int",
+                crate::ir::ValueBuiltinOp::SignumInt,
+                int_t(),
+            ),
+            (
+                "__signum_integer",
+                crate::ir::ValueBuiltinOp::SignumInteger,
+                integer_t(),
+            ),
+            (
+                "__signum_double",
+                crate::ir::ValueBuiltinOp::SignumDouble,
+                crate::ast::TypeExpr::TName("Double".to_string()),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(vec![ty.clone()], Box::new(ty)),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // ---- Ordering and equality primitives, ONE DECLARATION PER TYPE ----
+        //
+        // A type supplies TWO facts — `(==)` and `(<)` — and every other `Ord`
+        // method, INCLUDING `compare`, is written in the language on top of
+        // them. That is GHC's own arrangement, and it is why there is no
+        // `__compare_*` here: the three-way order is expressible in the
+        // language (two branches over the two primitives), so making it a
+        // primitive would duplicate a definition the class already carries.
+        //
+        // One name per TYPE because the DECLARATION is the only thing that can
+        // say which comparison to perform: `Int` and `Integer` are the same
+        // runtime shape but different ranges, and `Double` needs IEEE semantics,
+        // which is neither an integer order nor a total order (`NaN` is
+        // unordered, so `NaN == NaN` is `False` while `<` is `False` too).
+        for (name, op, ty) in [
+            ("__lt_int", crate::ir::ValueBuiltinOp::LtInt, int_t()),
+            ("__eq_int", crate::ir::ValueBuiltinOp::EqInt, int_t()),
+            (
+                "__lt_integer",
+                crate::ir::ValueBuiltinOp::LtInteger,
+                integer_t(),
+            ),
+            (
+                "__eq_integer",
+                crate::ir::ValueBuiltinOp::EqInteger,
+                integer_t(),
+            ),
+            (
+                "__lt_double",
+                crate::ir::ValueBuiltinOp::LtDouble,
+                crate::ast::TypeExpr::TName("Double".to_string()),
+            ),
+            (
+                "__eq_double",
+                crate::ir::ValueBuiltinOp::EqDouble,
+                crate::ast::TypeExpr::TName("Double".to_string()),
+            ),
+            (
+                "__lt_char",
+                crate::ir::ValueBuiltinOp::LtChar,
+                crate::ast::TypeExpr::TName("Char".to_string()),
+            ),
+            (
+                "__eq_char",
+                crate::ir::ValueBuiltinOp::EqChar,
+                crate::ast::TypeExpr::TName("Char".to_string()),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(
+                    vec![ty.clone(), ty.clone()],
+                    Box::new(crate::ast::TypeExpr::TName("Bool".to_string())),
+                ),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // ---- `Integral`, ONE DECLARATION PER (operation, type) ----
+        //
+        // The last group that was still a `KernelId`. Same reason as the rest:
+        // `Int` and `Integer` are one runtime shape, so the DECLARATION states
+        // whether to wrap at 64 bits or stay exact, and `quot` vs `div` states
+        // WHICH rounding (§6.4.2: `(-7) quot 2 = -3`, `(-7) div 2 = -4`).
+        for (name, op, ty) in [
+            ("__quot_int", crate::ir::ValueBuiltinOp::QuotInt, int_t()),
+            ("__rem_int", crate::ir::ValueBuiltinOp::RemInt, int_t()),
+            ("__div_int", crate::ir::ValueBuiltinOp::DivInt, int_t()),
+            ("__mod_int", crate::ir::ValueBuiltinOp::ModInt, int_t()),
+            (
+                "__quot_integer",
+                crate::ir::ValueBuiltinOp::QuotInteger,
+                integer_t(),
+            ),
+            (
+                "__rem_integer",
+                crate::ir::ValueBuiltinOp::RemInteger,
+                integer_t(),
+            ),
+            (
+                "__div_integer",
+                crate::ir::ValueBuiltinOp::DivInteger,
+                integer_t(),
+            ),
+            (
+                "__mod_integer",
+                crate::ir::ValueBuiltinOp::ModInteger,
+                integer_t(),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(vec![ty.clone(), ty.clone()], Box::new(ty)),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // `toInteger :: a -> Integer` at the two `Integral` types. One per
+        // SOURCE type, because the argument's representation is what the
+        // operation has to decode.
+        for (name, op, ty) in [
+            (
+                "__to_integer_int",
+                crate::ir::ValueBuiltinOp::ToIntegerInt,
+                int_t(),
+            ),
+            (
+                "__to_integer_integer",
+                crate::ir::ValueBuiltinOp::ToIntegerInteger,
+                integer_t(),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(vec![ty], Box::new(integer_t())),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // The BUFFER instance's unary operations. A buffer is a whole block and
+        // its operations are element-wise, so they are a separate family: the
+        // scalar reader classifies a lifted payload and a buffer has none.
+        //
+        // The signature is the `Num (FixedBuffer e)` occurrence the class
+        // declares — `abs :: fb -> fb` — spelled over the element type so the
+        // instance key (`FixedBuffer Double`) matches its own parameter.
+        for (name, op, method) in [
+            (
+                "__negate_buffer",
+                crate::ir::ValueBuiltinOp::NegateBuffer,
+                "FixedBuffer",
+            ),
+            (
+                "__abs_buffer",
+                crate::ir::ValueBuiltinOp::AbsBuffer,
+                "FixedBuffer",
+            ),
+            (
+                "__signum_buffer",
+                crate::ir::ValueBuiltinOp::SignumBuffer,
+                "FixedBuffer",
+            ),
+        ] {
+            let elem = crate::ast::TypeExpr::TName("a".to_string());
+            let block = crate::ast::TypeExpr::TApp(method.to_string(), vec![elem]);
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TForall(
+                    vec!["a".to_string()],
+                    Box::new(crate::ast::TypeExpr::TFunc(
+                        vec![block.clone()],
+                        Box::new(block),
+                    )),
+                ),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        let double_t = || crate::ast::TypeExpr::TName("Double".to_string());
+        let ratio_t = || crate::ast::TypeExpr::TApp("Ratio".to_string(), vec![integer_t()]);
+        // The BUFFER family: one declaration per operation, because the element
+        // type is a variable in `instance Num a => Num (FixedBuffer a)`.
+        for (name, op) in [
+            ("__add_buffer", crate::ir::ValueBuiltinOp::AddBuffer),
+            ("__sub_buffer", crate::ir::ValueBuiltinOp::SubBuffer),
+            ("__mul_buffer", crate::ir::ValueBuiltinOp::MulBuffer),
+            ("__div_buffer", crate::ir::ValueBuiltinOp::DivBuffer),
+        ] {
+            let elem = crate::ast::TypeExpr::TName("a".to_string());
+            let block = crate::ast::TypeExpr::TApp("FixedBuffer".to_string(), vec![elem]);
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TForall(
+                    vec!["a".to_string()],
+                    Box::new(crate::ast::TypeExpr::TFunc(
+                        vec![block.clone(), block.clone()],
+                        Box::new(block),
+                    )),
+                ),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        for (name, op) in [
+            (
+                "__from_integer_buffer",
+                crate::ir::ValueBuiltinOp::FromIntegerBuffer,
+            ),
+            (
+                "__from_rational_buffer",
+                crate::ir::ValueBuiltinOp::FromRationalBuffer,
+            ),
+        ] {
+            let elem = crate::ast::TypeExpr::TName("a".to_string());
+            let block = crate::ast::TypeExpr::TApp("FixedBuffer".to_string(), vec![elem]);
+            let arg = if name.contains("rational") {
+                ratio_t()
+            } else {
+                integer_t()
+            };
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TForall(
+                    vec!["a".to_string()],
+                    Box::new(crate::ast::TypeExpr::TFunc(vec![arg], Box::new(block))),
+                ),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // The conversions, one per TARGET track. `fromInteger :: Integer -> a`
+        // (§6.4.1) and `fromRational :: Rational -> a` (§6.4.4) both take their
+        // argument on ONE track and build the instance's — so the target is the
+        // declaration's business, never a runtime guess.
+        for (name, op, arg, ret) in [
+            (
+                "__from_integer_int",
+                crate::ir::ValueBuiltinOp::FromIntegerInt,
+                integer_t(),
+                int_t(),
+            ),
+            (
+                "__from_integer_integer",
+                crate::ir::ValueBuiltinOp::FromIntegerInteger,
+                integer_t(),
+                integer_t(),
+            ),
+            (
+                "__from_integer_double",
+                crate::ir::ValueBuiltinOp::FromIntegerDouble,
+                integer_t(),
+                double_t(),
+            ),
+            (
+                "__from_rational_double",
+                crate::ir::ValueBuiltinOp::FromRationalDouble,
+                ratio_t(),
+                double_t(),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(vec![arg], Box::new(ret)),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // The BINARY ring operations, one per type — the BODIES of `Num`'s
+        // methods. `Int` and `Integer` are the same runtime shape, so the
+        // declaration is what names the track; `(/)` exists only for `Double`
+        // because §6.4.4 gives `Fractional` no integral instance.
+        let ratio_t = || crate::ast::TypeExpr::TApp("Ratio".to_string(), vec![integer_t()]);
+        for (name, op, ty) in [
+            ("__add_int", crate::ir::ValueBuiltinOp::AddInt, int_t()),
+            ("__sub_int", crate::ir::ValueBuiltinOp::SubInt, int_t()),
+            ("__mul_int", crate::ir::ValueBuiltinOp::MulInt, int_t()),
+            (
+                "__add_integer",
+                crate::ir::ValueBuiltinOp::AddInteger,
+                integer_t(),
+            ),
+            (
+                "__sub_integer",
+                crate::ir::ValueBuiltinOp::SubInteger,
+                integer_t(),
+            ),
+            (
+                "__mul_integer",
+                crate::ir::ValueBuiltinOp::MulInteger,
+                integer_t(),
+            ),
+            (
+                "__add_double",
+                crate::ir::ValueBuiltinOp::AddDouble,
+                double_t(),
+            ),
+            (
+                "__sub_double",
+                crate::ir::ValueBuiltinOp::SubDouble,
+                double_t(),
+            ),
+            (
+                "__mul_double",
+                crate::ir::ValueBuiltinOp::MulDouble,
+                double_t(),
+            ),
+            (
+                "__div_double",
+                crate::ir::ValueBuiltinOp::DivDouble,
+                double_t(),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(vec![ty.clone(), ty.clone()], Box::new(ty)),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // `recip` (`Fractional`), one per type for the same reason as the `Num`
+        // unaries: the DECLARATION fixes the result type, which is `Double` for
+        // a scalar and the block itself for a buffer.
+        for (name, op, ty) in [(
+            "__recip_double",
+            crate::ir::ValueBuiltinOp::RecipDouble,
+            crate::ast::TypeExpr::TName("Double".to_string()),
+        )] {
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(vec![ty.clone()], Box::new(ty)),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        for (name, op) in [("__recip_buffer", crate::ir::ValueBuiltinOp::RecipBuffer)] {
+            let elem = crate::ast::TypeExpr::TName("a".to_string());
+            let block = crate::ast::TypeExpr::TApp("FixedBuffer".to_string(), vec![elem]);
+            show_builtins.push(crate::ast::Decl::Builtin {
+                module: 0,
+                name: name.to_string(),
+                sig: crate::ast::TypeExpr::TForall(
+                    vec!["a".to_string()],
+                    Box::new(crate::ast::TypeExpr::TFunc(
+                        vec![block.clone()],
+                        Box::new(block),
+                    )),
+                ),
+                op,
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // `__fault :: forall a. String -> a`. BOTTOM has every type, so the
+        // result is a quantified variable — declaring it `String` made
+        // `show ((__fault "boom") :: Integer)` a type error instead of the fault
+        // the language promises.
+        show_builtins.push(crate::ast::Decl::Builtin {
+            module: 0,
+            name: "__fault".to_string(),
+            sig: forall(
+                &["a"],
+                crate::ast::TypeExpr::TFunc(
+                    vec![string_t()],
+                    Box::new(crate::ast::TypeExpr::TName("a".to_string())),
+                ),
+            ),
+            op: crate::ir::ValueBuiltinOp::Fault,
+            span: crate::error::Span::new(0, 0),
+        });
+        // `__ratio_percent :: forall a. a -> a -> Ratio a`. `Ratio Int` is a
+        // legal instantiation of `Num (Ratio a)`, so the monomorphic
+        // `Integer -> Integer -> Ratio Integer` made `Ratio Int`'s `(+)` a type
+        // error (measured: "argument 1 of `__ratio_percent` has type Int, but
+        // the parameter has type Integer"). The operation already reads the
+        // operand TRACK and builds the fields on it, so the representation was
+        // never the limit — the declaration was. `Integral a` is not restated
+        // here: the instance that calls it already carries that context, and
+        // the primitive itself only normalises.
+        show_builtins.push(crate::ast::Decl::Builtin {
+            module: 0,
+            name: "__ratio_percent".to_string(),
+            sig: forall(
+                &["a"],
+                crate::ast::TypeExpr::TFunc(
+                    vec![
+                        crate::ast::TypeExpr::TName("a".to_string()),
+                        crate::ast::TypeExpr::TName("a".to_string()),
+                    ],
+                    Box::new(crate::ast::TypeExpr::TApp(
+                        "Ratio".to_string(),
+                        vec![crate::ast::TypeExpr::TName("a".to_string())],
+                    )),
+                ),
+            ),
+            op: crate::ir::ValueBuiltinOp::RatioPercent,
+            span: crate::error::Span::new(0, 0),
+        });
         Compiler {
             kinds,
-            defs: vec![
-                integer_bytes_wrapper(
-                    crate::ast::Kernel::IntegerToBytes,
-                    "integerToBytes",
-                    crate::ast::TypeExpr::TName("Integer".to_string()),
-                    crate::ast::TypeExpr::TName("ByteArray#".to_string()),
-                ),
-                integer_bytes_wrapper(
-                    crate::ast::Kernel::IntegerFromBytes,
-                    "integerFromBytes",
-                    crate::ast::TypeExpr::TName("ByteArray#".to_string()),
-                    crate::ast::TypeExpr::TName("Integer".to_string()),
-                ),
-            ]
-            .into_iter()
-            .chain(show_builtins)
-            .chain(collection_builtins)
-            .collect(),
+            defs: Vec::new()
+                .into_iter()
+                .chain(show_builtins)
+                .chain(collection_builtins)
+                // THE FLAT STORAGE PRIMITIVES (`arrayFromList`, `arrayBounds`,
+                // `arrayIndexFlat`, `arrayUpdate`, `arrayAccum`,
+                // `arrayFromAssocs`, `arraySeed`, …).
+                //
+                // They are `Compiler`'s DECLARATIONS because a `Decl::Builtin`
+                // can only be assembled in Rust, and `Data.Array` — the Haskell
+                // view over them — IMPORTS `Compiler` for them, exactly as a
+                // library imports what it builds on. A program reaches the
+                // LIBRARY through `import Data.Array`, never these.
+                .chain(storage_builtins)
+                .collect(),
         }
     }
 }

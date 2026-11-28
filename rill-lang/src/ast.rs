@@ -52,6 +52,22 @@ impl TypeExpr {
             _ => &[],
         }
     }
+    /// The DECLARED result type of a signature: the tail of a `TFunc`, the
+    /// signature ITSELF when it is not a function (a bare selector `a`, a
+    /// nullary `mempty: m`), delegating through a `TForall` binder or a class
+    /// context.
+    ///
+    /// The sibling of [`Self::arg_types`], and it obeys the same wrapper rules —
+    /// a signature's result is a FACT of the declaration, never something a
+    /// caller should re-derive from the arguments it happens to see.
+    pub fn result_type(&self) -> &TypeExpr {
+        match self {
+            TypeExpr::TFunc(args, ret) if !args.is_empty() => ret,
+            TypeExpr::TForall(_, inner) => inner.result_type(),
+            TypeExpr::TConstrained(_, inner) => inner.result_type(),
+            other => other,
+        }
+    }
     /// The number of arguments a method signature accepts: the arity of a
     /// `TFunc`, `1` for a bare (class-var selector) signature, delegating
     /// through a `TForall` binder or a class context.
@@ -218,7 +234,24 @@ pub enum Expr {
     /// [`Expr::Apply`] therefore always carries at least one argument; an
     /// `Apply` with an empty `args` is not a "reference", it is the malformed
     /// state this node exists to prevent.
-    Ref(String, Span),
+    /// A REFERENCE to a name, optionally QUALIFIED by the module that owns it.
+    ///
+    /// `owner: None` means "resolve from the module the code is being lowered
+    /// in" — the ordinary case for a name the source wrote.
+    ///
+    /// `owner: Some(m)` is a QUALIFIED reference, and it exists for exactly one
+    /// job: a body INLINED from another module must resolve its free names in
+    /// ITS OWN scope, not in the caller's. MEASURED: the Prelude's
+    /// `show x = __show_int x` is inlined into `Main`, and `__show_int` is
+    /// declared by `Compiler` — reachable from `prelude`, NOT from `Main`
+    /// (§5.5.2: a module never exports what it merely imports). Without
+    /// qualification the body failed with "unknown `__show_int`", and the
+    /// workaround was a RESERVED `__`-prefix arm in `resolve` that made the name
+    /// visible to every program too.
+    ///
+    /// This is GHC's `Name` with its `NameSort`/`Module` attached: an `OccName`
+    /// alone cannot say which module's binding it denotes.
+    Ref(String, Option<crate::types::ty::ModuleId>, Span),
     /// Application `e a1 a2 …` — `App` in GHC Core. `args` is NEVER empty (see
     /// [`Expr::Ref`]): a bare name is a reference, not an application.
     ///
@@ -423,117 +456,6 @@ pub enum Expr {
         /// Full span of the block.
         span: Span,
     },
-    /// A primitive kernel call (a reserved `__name`), already core: only its
-    /// arguments can carry surface sugar.
-    Kernel {
-        /// Which kernel is applied.
-        kernel: Kernel,
-        /// Arguments, in source order. Arity is checked by `infer`, not here,
-        /// so the diagnostic for a wrong arity is the same one the name-based
-        /// path produced.
-        args: Vec<Expr>,
-        /// Full span of the application.
-        span: Span,
-    },
-}
-
-/// One of the PRELUDE's internal kernels — the operations that must not be
-/// reachable through a name a program can redefine.
-///
-/// These are the bodies behind surface bindings that Haskell 2010 requires to
-/// stay SHADOWABLE: `(%)` and `gcd` are Prelude functions, and `Ratio`'s
-/// arithmetic normalises through them. A program may replace `%` or `gcd`;
-/// it must not thereby replace what `a / b` computes, nor what `recip (0/1)`
-/// does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum Kernel {
-    /// The Prelude-internal bottom (`__fault message`).
-    Fault,
-    /// `Ratio` normalisation (`__ratio_percent n d`).
-    RatioPercent,
-    /// Arbitrary-precision integer gcd (`__gcd a b`).
-    Gcd,
-    /// Which literal constructor a value's magnitude maps to
-    /// (`__integer_tag n`): 0 = fits `Int#`, 1 = positive beyond `Int#`,
-    /// 2 = negative beyond `Int#`.
-    ///
-    /// This is the ONE definition of the `IS`/`IP`/`IN` boundary (design
-    /// 2026-11-02 §1.2). It is a function of the VALUE, never of a type
-    /// variable, which is why it is a kernel rather than a class method.
-    IntegerTag,
-    /// The `ByteArray#` length a value's magnitude would occupy
-    /// (`__integer_magnitude_bytes n`): whole 8-byte limbs, never a minimal
-    /// byte string.
-    IntegerMagnitudeBytes,
-    /// The byte container itself (`__integer_to_bytes`): the magnitude as
-    /// big-endian bytes, zero-padded to whole 8-byte limbs.
-    IntegerToBytes,
-    /// The inverse (`__integer_from_bytes`): those bytes back to the exact value.
-    IntegerFromBytes,
-    /// Render a NUMBER as the `String` its `Show` instance produces
-    /// (`__show_double`, `__show_int`, `__show_integer`).
-    ///
-    /// One variant per rendering rule, not one per class: `Show`'s numeric
-    /// instances differ in the PAYLOAD they read (an `f64`, an `i64`, a
-    /// `BigInt`), so the kernel is chosen where the instance body is written and
-    /// the class supplies only the type-directed dispatch.
-    ///
-    /// There is deliberately NO `ShowBool`/`ShowChar`/`ShowString`/`ShowList`
-    /// here. Every one of those is EXPRESSIBLE in the language and is written as
-    /// a prelude declaration: a `Bool` is its constructor spelling (§6.3.3's
-    /// derived `show` for a nullary sum), a character's rendering is a `case`
-    /// over the §2.6 escapes, and the list structure is a `fold` + the class
-    /// default `showList`. Each was MEASURED against GHC 9.10.3 and needed
-    /// nothing a program cannot write.
-    ShowDouble,
-    /// See [`Kernel::ShowDouble`].
-    ShowInt,
-    /// See [`Kernel::ShowDouble`].
-    ShowInteger,
-}
-
-impl Kernel {
-    /// The reserved SOURCE spelling of this kernel.
-    ///
-    /// Used for rendering only — resolution no longer goes through a name
-    /// (see [`Expr::Kernel`]). Kept in step with the `ir` constants by
-    /// [`Kernel::from_reserved_spelling`], the ONE mapping in the compiler.
-    pub fn spelling(self) -> &'static str {
-        match self {
-            Kernel::Fault => crate::ir::VALUE_FAULT_PRIMITIVE,
-            Kernel::RatioPercent => crate::ir::RATIO_PERCENT_PRIMITIVE,
-            Kernel::Gcd => crate::ir::GCD_PRIMITIVE,
-            Kernel::IntegerTag => crate::ir::INTEGER_TAG_PRIMITIVE,
-            Kernel::IntegerMagnitudeBytes => crate::ir::INTEGER_MAGNITUDE_BYTES_PRIMITIVE,
-            Kernel::IntegerToBytes => crate::ir::INTEGER_TO_BYTES_PRIMITIVE,
-            Kernel::IntegerFromBytes => crate::ir::INTEGER_FROM_BYTES_PRIMITIVE,
-            Kernel::ShowDouble => crate::ir::SHOW_DOUBLE_PRIMITIVE,
-            Kernel::ShowInt => crate::ir::SHOW_INT_PRIMITIVE,
-            Kernel::ShowInteger => crate::ir::SHOW_INTEGER_PRIMITIVE,
-        }
-    }
-
-    /// The kernel a reserved spelling denotes, or `None` for any other name.
-    ///
-    /// The ONLY place the reserved spellings are recognised. Every pass sees
-    /// [`Expr::Kernel`] instead of a name, so this list cannot be forgotten by
-    /// a later pass.
-    pub fn from_reserved_spelling(name: &str) -> Option<Kernel> {
-        match name {
-            crate::ir::VALUE_FAULT_PRIMITIVE => Some(Kernel::Fault),
-            crate::ir::RATIO_PERCENT_PRIMITIVE => Some(Kernel::RatioPercent),
-            crate::ir::GCD_PRIMITIVE => Some(Kernel::Gcd),
-            crate::ir::INTEGER_TAG_PRIMITIVE => Some(Kernel::IntegerTag),
-            crate::ir::INTEGER_MAGNITUDE_BYTES_PRIMITIVE => Some(Kernel::IntegerMagnitudeBytes),
-            crate::ir::INTEGER_TO_BYTES_PRIMITIVE => Some(Kernel::IntegerToBytes),
-            crate::ir::INTEGER_FROM_BYTES_PRIMITIVE => Some(Kernel::IntegerFromBytes),
-            crate::ir::SHOW_DOUBLE_PRIMITIVE => Some(Kernel::ShowDouble),
-            crate::ir::SHOW_INT_PRIMITIVE => Some(Kernel::ShowInt),
-            crate::ir::SHOW_INTEGER_PRIMITIVE => Some(Kernel::ShowInteger),
-            _ => None,
-        }
-    }
 }
 
 impl Expr {
@@ -547,7 +469,7 @@ impl Expr {
     /// multi-argument spelling becomes nodes.
     pub fn apply(name: impl Into<String>, arg: Expr, span: Span) -> Expr {
         Expr::Apply {
-            callee: Box::new(Expr::Ref(name.into(), span)),
+            callee: Box::new(Expr::Ref(name.into(), None, span)),
             arg: Box::new(arg),
             span,
         }
@@ -563,7 +485,7 @@ impl Expr {
         let name: String = name.into();
         let mut it = args.into_iter();
         let Some(first) = it.next() else {
-            return Expr::Ref(name, span);
+            return Expr::Ref(name, None, span);
         };
         let mut chain = Expr::apply(name, first, span);
         for a in it {
@@ -621,7 +543,7 @@ impl Expr {
     pub fn callee_name(&self) -> Option<&str> {
         match self {
             Expr::Apply { callee, .. } => match callee.as_ref() {
-                Expr::Ref(name, _) => Some(name.as_str()),
+                Expr::Ref(name, _, _) => Some(name.as_str()),
                 _ => None,
             },
             _ => None,
@@ -635,7 +557,7 @@ impl Expr {
     /// the name and the borrowed node.
     pub fn callee_ref_name(&self) -> Option<&str> {
         match self {
-            Expr::Ref(name, _) => Some(name.as_str()),
+            Expr::Ref(name, _, _) => Some(name.as_str()),
             _ => None,
         }
     }
@@ -710,11 +632,10 @@ impl Expr {
             | Expr::Void(s)
             | Expr::Str(_, s)
             | Expr::Ch(_, s)
-            | Expr::Ref(_, s)
+            | Expr::Ref(_, _, s)
             | Expr::Neg(_, s) => *s,
             Expr::Do { span, .. } => *span,
             Expr::Apply { span, .. }
-            | Expr::Kernel { span, .. }
             | Expr::Let { span, .. }
             | Expr::RecordCtor { span, .. }
             | Expr::ActorParam { span, .. }
@@ -968,7 +889,7 @@ pub enum Decl {
         module: ModuleId,
         /// Alias name.
         name: String,
-        /// Target type expression (`Ratio Integer`, `Double`, `Pair Int Int`).
+        /// Target type expression (`Ratio Integer`, `Double`, `Tuple2 Int Int`).
         target: TypeExpr,
         /// Span.
         span: Span,
@@ -978,7 +899,7 @@ pub enum Decl {
     /// A newtype declares ONE constructor with EXACTLY ONE field (GHC-23517
     /// rejects a two-field constructor), and the declaration may bind type
     /// parameters (`newtype Box a = Box a`). The payload is a full type
-    /// expression, so `Fn (Double -> Double)` and `P a b = MkP (Pair a b)` are
+    /// expression, so `Fn (Double -> Double)` and `P a b = MkP (Tuple2 a b)` are
     /// spellable.
     Newtype {
         /// The module that declared this.
@@ -1057,13 +978,13 @@ pub enum Decl {
         /// Class name.
         class: String,
         /// The instance head as parsed: a bare type (`List`, `Int`) or an
-        /// applied one (`(Kleisli m)`, `(Pair Int Int)`).
+        /// applied one (`(Kleisli m)`, `(Tuple2 Int Int)`).
         head: TypeExpr,
         /// Instance registry key, derived from `head`. A head that binds type
         /// variables is a PARTIAL instance and keys by its constructor
         /// (`Kleisli m` → `Kleisli`); a head whose arguments are all concrete
-        /// types is keyed by the FULL applied type (`Pair Int Int` → `Pair Int
-        /// Int`) so `Ix Int` and `Ix (Pair Int Int)` do not collide.
+        /// types is keyed by the FULL applied type (`Tuple2 Int Int` → `Tuple2 Int
+        /// Int`) so `Ix Int` and `Ix (Tuple2 Int Int)` do not collide.
         ty: TypeName,
         /// Optional constraint list: (class, type variable) before `=>`,
         /// e.g. `Monad m` in `instance Monad m => Arrow (Kleisli m)`.
@@ -1123,7 +1044,7 @@ pub enum Decl {
     /// A LANGUAGE PRIMITIVE: a name, its signature, and the Rust operation that
     /// implements it — declared in the `Compiler` module, which is assembled in
     /// Rust and whose declarations a user module cannot reach (§5.5.2, measured:
-    /// with a program redeclaring `integerToBytes`, `resolve` FROM the prelude
+    /// with a program redeclaring a `Compiler` name, `resolve` FROM the prelude
     /// still answers `Compiler`).
     ///
     /// Distinct from [`Decl::Foreign`] by NATURE, not by convenience. A foreign
@@ -1442,9 +1363,25 @@ pub struct ImportItem {
 }
 
 impl Module {
-    /// Returns the `main` definition, if present.
-    pub fn main_decl(&self) -> Option<&Decl> {
-        self.decls.iter().find(|d| d.name() == "main")
+    /// The top-level declaration `name` denotes, if this module declares one.
+    ///
+    /// ONE lookup for every caller. It used to be `main_decl()`, which named
+    /// ONE spelling — and named it as if that spelling meant something:
+    ///
+    /// * §5.1 binds the entry contract to the MODULE `Main`, not to the
+    ///   identifier `main`. MEASURED on GHC 9.10.3: `module Test where main =
+    ///   1.0` compiles (`main :: Double` there), while `module Main where main =
+    ///   1.0` is `No instance for Fractional (IO t0)`. A method answerable from
+    ///   any module therefore named the wrong entity;
+    /// * its callers never wanted an entry point. They wanted the declaration
+    ///   they already knew by name: `.body()`, `.clone()`, `.unwrap()` — and
+    ///   one of them read `main` in a module that has no such name at all.
+    ///
+    /// The entry contract lives where the MODULE is visible:
+    /// `ProgramRunner::new` (the runnable-program surface) and `infer`'s
+    /// `Main.main` expectation. This method answers a NAME question only.
+    pub fn decl_named(&self, name: &str) -> Option<&Decl> {
+        self.decls.iter().find(|d| d.name() == name)
     }
 }
 

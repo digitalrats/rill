@@ -84,7 +84,7 @@ pub struct TypedModule {
     ///
     /// The evidence is one of:
     ///
-    /// - a **concrete type** (`Int`, `Pair Int Int`) — the call site solved the
+    /// - a **concrete type** (`Int`, `Tuple2 Int Int`) — the call site solved the
     ///   class variable and that instance's dictionary is the argument;
     /// - **`ValueTy::Dict(g)`** — the call sits inside a class-constrained
     ///   body, so the class variable is ABSTRACT and the witness is the GIVEN
@@ -147,7 +147,7 @@ pub(crate) struct Ctx {
     /// The compile-time type environment (aliases, newtypes, data types).
     ///
     /// Holds EVERY module's tables. A symbol query must NOT read it directly:
-    /// the flat tables are keyed by SPELLING and shared, so a user `data Pair`
+    /// the flat tables are keyed by SPELLING and shared, so a user `data Tuple2`
     /// overwrites the `Compiler` module's entry and the already-typed prelude
     /// bodies then project the user's fields (measured: `no field 'first' in
     /// 'Tuple2'` at a PRELUDE span). Queries go through [`Self::data_of`] and
@@ -159,7 +159,7 @@ pub(crate) struct Ctx {
     /// Not ambient state: a context types exactly one module, and the id is
     /// fixed at construction by whoever began that module. It is the `<module>`
     /// in `<module>.<name>`, which is the entity identity (Haskell 2010
-    /// §5.5.2), so it is what makes `Compiler.Pair` and `Main.Pair` two names
+    /// §5.5.2), so it is what makes `Compiler.Tuple2` and `Main.Tuple2` two names
     /// rather than one.
     module: ModuleId,
     /// Recursion guard for typeclass method inlining: resolved
@@ -412,7 +412,7 @@ impl Ctx {
 
     // THE NAME ACCESSORS. Every symbol query goes through one of these, and
     // each starts at `self.module` and descends the import chain. A flat shape
-    // table bypasses ownership and lets one module's `data Pair` answer another
+    // table bypasses ownership and lets one module's `data Tuple2` answer another
     // module's question — measured as `no field 'first' in 'Tuple2'` at a PRELUDE
     // span, which is why no such table exists.
     //
@@ -709,7 +709,7 @@ impl GivenVar {
     /// variable.
     ///
     /// An arity-0 class (`Ix i`) is witnessed by the variable occurring
-    /// ANYWHERE in the type (`Pair i i` for `rangeSize`, bare `a` for `==`). A
+    /// ANYWHERE in the type (`Tuple2 i i` for `rangeSize`, bare `a` for `==`). A
     /// constructor class (`Functor f`) is witnessed by a type whose head is the
     /// class variable (`f a`), which the signature conversion spells with the
     /// variable's name.
@@ -897,7 +897,7 @@ fn given_for_method_call(
 /// routing remains the general rule for any user definition that shadows a
 /// method name with a constrained definition.
 ///
-/// The test is the method's own class-var PATTERN (`Pair i i` for `Ix`), not
+/// The test is the method's own class-var PATTERN (`Tuple2 i i` for `Ix`), not
 /// mere mention: a signature whose class variable also appears in a container
 /// argument (`C i => Array i e -> i -> e`) must not have that argument's type
 /// read as the class variable, or the pattern would match a shape the method
@@ -922,7 +922,7 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
         return false;
     };
     // The method's class-var parameter PATTERN with the given variable in the
-    // class-var position (`Pair i i` for `Ix.index`). A method with no such
+    // class-var position (`Tuple2 i i` for `Ix.index`). A method with no such
     // pattern (`mempty: m`) has nothing to match, so a dual name cannot occur.
     let Some(arg_idx) = crate::types::ty::class_var_param_pattern(&sig, &class_var) else {
         return false;
@@ -987,14 +987,14 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
 /// variable), never a concrete instance.
 ///
 /// This is the `Ix i =>` judgement applied to one call: `inRange b ix` inside
-/// `checkedOffset :: Ix i => …` has type `Pair i i -> i -> Bool` for the SAME
+/// `checkedOffset :: Ix i => …` has type `Tuple2 i i -> i -> Bool` for the SAME
 /// abstract `i` the enclosing body was annotated with, so the call composes with
 /// the body's parameters. Nothing is selected: the dictionary is the caller's.
 ///
 /// The class variable is spelled the way the definition's own signature
 /// conversion spells it, so the call's type meets the body's types:
 ///
-/// - arity-0 (`Ix i`): the bare variable id (`Pair i i` → `Pair Var(i) Var(i)`);
+/// - arity-0 (`Ix i`): the bare variable id (`Tuple2 i i` → `Tuple2 Var(i) Var(i)`);
 /// - constructor class (`Functor f`): the abstract application head, which the
 ///   signature conversion spells as the class variable's NAME (`f a` →
 ///   `App("f", [a])`), so keeping the name keeps the two in step.
@@ -1241,7 +1241,7 @@ fn apply_args_curried(
 ///
 /// The fallback exists so a structurally DERIVED instance (`Eq Array`, keyed by
 /// the head `Array`) answers every `Array i e`. For a class whose instances are
-/// keyed by the FULL type (`Ix`, keyed by `Pair Int Int`) the same fallback
+/// keyed by the FULL type (`Ix`, keyed by `Tuple2 Int Int`) the same fallback
 /// names a type no instance exists for, and the class variable is the unsolved
 /// thing the caller must still default.
 fn cv_subst_is_head_only(cv: &ClassVarSubst, head: &str) -> bool {
@@ -1340,7 +1340,7 @@ fn require_context_witness(
         }
         // An instance is keyed EITHER by the constructor HEAD (`Eq Array`, a
         // structurally derived marker) OR by the FULL applied type
-        // (`Num (FixedBuffer Double)`, `Ix (Pair Int Int)`). Both spellings are
+        // (`Num (FixedBuffer Double)`, `Ix (Tuple2 Int Int)`). Both spellings are
         // legitimate, so the registry is asked for both — rejecting on one
         // failed lookup would report a missing instance for a type that has one.
         let head = ctx.env.type_name_of_vty(evidence);
@@ -1643,7 +1643,7 @@ fn max_placeholder(ty: &ValueTy) -> u32 {
 
 /// Convert a data-declaration field/payload type expression into a value type,
 /// substituting type-variable names with placeholder positions (`data Box a` →
-/// field `value: a` becomes `Var(1)`, mirroring the builtin `Maybe`/`Pair`
+/// field `value: a` becomes `Var(1)`, mirroring the builtin `Maybe`/`Tuple2`
 /// shapes). Concrete type names resolve through [`TypeEnv::vty_of_name`].
 ///
 /// A free lowercase name that no declaration shadows is a TYPE VARIABLE by
@@ -1821,7 +1821,7 @@ fn fragment_target(
     match decls.get(name) {
         Some(Decl::Eval { body, .. }) if leading_lambda_count(body) == 0 => match body {
             Expr::Apply { .. } => Some(name.to_string()),
-            Expr::Ref(next, _) => fragment_target(decls, next, seen),
+            Expr::Ref(next, _, _) => fragment_target(decls, next, seen),
             _ => None,
         },
         Some(decl @ Decl::Eval { .. }) if decl.arity() > 0 => Some(name.to_string()),
@@ -1936,7 +1936,7 @@ fn collect_static_calls(
             // Only a NAMED callee is a call edge; an expression callee (a
             // projection, a lambda) calls into the graph through whichever
             // name its own subtree mentions, which the walk below records.
-            if let Expr::Ref(name, _) = callee.as_ref() {
+            if let Expr::Ref(name, _, _) = callee.as_ref() {
                 if !bound.contains(name) && nodes.contains(name) {
                     out.push((src.to_string(), name.clone()));
                 }
@@ -1944,15 +1944,7 @@ fn collect_static_calls(
             collect_static_calls(callee, src, bound, nodes, out);
             collect_static_calls(arg, src, bound, nodes, out);
         }
-        // A kernel is a compiler primitive, not a call to a named definition, so
-        // it contributes no edge to the static call graph — the same reason a
-        // `builtin_sigs` call does not. Its arguments may still contain calls.
-        Expr::Kernel { args, .. } => {
-            for a in args {
-                collect_static_calls(a, src, bound, nodes, out);
-            }
-        }
-        Expr::Ref(_, _)
+        Expr::Ref(_, _, _)
         | Expr::IntegerLit(_, _)
         | Expr::FractionalLit(_, _, _)
         | Expr::Str(_, _)
@@ -2190,7 +2182,7 @@ fn literal_fills_buffer(ctx: &Ctx, param: &ValueTy, actual: &ValueTy, arg: &Expr
 /// argument's concrete type.
 fn is_bare_nullary_method_ref(ctx: &Ctx, e: &Expr, class_name: &str) -> bool {
     match e {
-        Expr::Ref(name, _) => ctx
+        Expr::Ref(name, _, _) => ctx
             .env
             .is_nullary_method(class_name, name.as_str(), ctx.module),
         _ => false,
@@ -2273,8 +2265,8 @@ fn bind_constraint_instance(
                 span,
             })?;
         // An ARITY-0 class (`Ix i`) keys its instances by the FULL applied type
-        // (`Pair Int Int`), so asking only for the head (`Pair`) reports "no
-        // instance of Ix for type Pair" for a type that HAS one. A constructor
+        // (`Tuple2 Int Int`), so asking only for the head (`Tuple2`) reports "no
+        // instance of Ix for type Tuple2" for a type that HAS one. A constructor
         // class (`Monad m`) keys by the head. Both spellings are tried, exactly
         // as the constraint check below does — this arm used to look at the head
         // alone, which is why `runSTArray`'s frozen index lost its `Ix`.
@@ -2321,7 +2313,7 @@ pub enum ClassVarSubst {
     /// named. `Vec::new()` is the bare head, which is what a fully concrete
     /// instance keys by.
     Ctor(String, Vec<ValueTy>),
-    /// The class variable's fully resolved TYPE (`Int`, `Pair Int Int`) — an
+    /// The class variable's fully resolved TYPE (`Int`, `Tuple2 Int Int`) — an
     /// arity-0 dispatch recovered it by unification, or an instance head binds
     /// it directly.
     Ty(ValueTy),
@@ -2334,8 +2326,8 @@ pub enum ClassVarSubst {
 /// Convert one method-signature argument type into a unification PATTERN in
 /// which the class variable is the live variable `class_var_var` and every
 /// other type variable is fresh, so unifying the pattern against a call site's
-/// concrete argument type solves the class variable (`Pair i i` vs
-/// `Pair Int Int` → `i := Int`).
+/// concrete argument type solves the class variable (`Tuple2 i i` vs
+/// `Tuple2 Int Int` → `i := Int`).
 pub(crate) fn class_var_pattern_vty(
     env: &TypeEnv,
     class_var: &str,
@@ -2357,7 +2349,7 @@ pub(crate) fn class_var_pattern_vty(
 /// Whether a method signature's RESULT is the bare class variable itself
 /// (`mempty: m`, `empty: a`) — the only shape for which a call site's expected
 /// type IS the class variable's value. A signature that merely MENTIONS the
-/// class variable in its result (`wrap: Double -> Pair a a`) does not qualify:
+/// class variable in its result (`wrap: Double -> Tuple2 a a`) does not qualify:
 /// its expected type is an application of the class variable, not the variable
 /// itself, so taking it as the solved value would dispatch on the wrong key.
 /// `forall`/constraint wrappers are transparent (mirrors [`sig_result_directed`]).
@@ -2378,7 +2370,7 @@ fn sig_result_is_bare_class_var(sig: &crate::ast::TypeExpr, class_var: &str) -> 
 /// must come from an argument whose signature type CONSTRAINS it:
 ///
 /// 1. the argument's signature type MENTIONS the class variable — otherwise its
-///    value says nothing about the instance (`pick: Bool -> Pair a a -> Double`
+///    value says nothing about the instance (`pick: Bool -> Tuple2 a a -> Double`
 ///    must select on argument 1, not on the `Bool` at 0), and
 /// 2. the argument is not a bare nullary method reference — `mappend mempty xs`
 ///    must select on `xs`, even though `mappend: m -> m -> m` mentions the class
@@ -2409,11 +2401,11 @@ pub(crate) fn class_var_selector_index(
 /// type otherwise).
 ///
 /// For an ARITY-0 class (`C i`) the selector's head constructor cannot identify
-/// the instance: `C Int` and `C (Pair Int Int)` share the head `Pair`. The class
+/// the instance: `C Int` and `C (Tuple2 Int Int)` share the head `Tuple2`. The class
 /// variable is therefore recovered by UNIFYING the method's class-var parameter
-/// pattern (`Pair i i` in `index: Pair i i -> ...`) against the selector's
-/// concrete type (`Pair Int Int` -> `i := Int`) and rendered canonically
-/// ([`crate::types::ty::value_type_key`]: `Int`, `Pair Int Int`) -- exactly the
+/// pattern (`Tuple2 i i` in `index: Tuple2 i i -> ...`) against the selector's
+/// concrete type (`Tuple2 Int Int` -> `i := Int`) and rendered canonically
+/// ([`crate::types::ty::value_type_key`]: `Int`, `Tuple2 Int Int`) -- exactly the
 /// spelling a fully concrete instance head registers under
 /// ([`crate::render::render_type_key`]). A signature with no class-var
 /// parameter (`mempty: m`) takes the class variable to BE the selector type.
@@ -2461,7 +2453,7 @@ pub(crate) fn method_dispatch_key(
                 // No parameter mentions the class variable, so the variable can
                 // only be the method's RESULT — and only when the result IS the
                 // bare class variable (`mempty: m`). A result that merely
-                // MENTIONS it (`wrap: Double -> Pair a a`) says nothing about the
+                // MENTIONS it (`wrap: Double -> Tuple2 a a`) says nothing about the
                 // instance, so the head-name fallback below handles it.
                 let in_params = crate::types::ty::class_var_param_pattern(sig, class_var).is_some();
                 if in_params || !sig_result_is_bare_class_var(sig, class_var) {
@@ -2884,7 +2876,7 @@ fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
 /// A declared shape's parameters are placeholders living in the same numeric
 /// space as live unification variables, so using the shape's ids directly as an
 /// EXPECTED type silently binds unrelated inference state: `IO`'s declared field
-/// `World -> Pair World a` carries the placeholder `Var(1)`, and unifying it
+/// `World -> Tuple2 World a` carries the placeholder `Var(1)`, and unifying it
 /// against an `IO ()` payload pinned the payload to whatever `Var(1)` already
 /// meant — the `Unit` vs `Double` failures on every `IO`/`ST`/`STM` bind.
 fn freshen_placeholders(
@@ -3261,6 +3253,27 @@ fn type_shape(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> Str
 }
 
 /// Inline an instance body; see [`InlineCall`].
+/// Run `$e`, restoring the recursion guard's key on the ERROR path.
+///
+/// The guard is a `HashSet` on the whole context, so a key left behind by a
+/// FAILED inlining makes every LATER, unrelated call of the same method report
+/// "recursive class method". MEASURED: `(1 :: Int) + (2 :: Integer)` fails to
+/// unify its operands inside the `Num` body and then reported
+/// `recursive class method '+' for type 'Int'` for that program, instead of the
+/// real `cannot unify Int with Integer` — and `Ratio`'s `Num` body poisoned
+/// `(1::Integer) + 2` the same way once the typed `Eq`/`Ord` bodies landed.
+macro_rules! guarded_inline {
+    ($ctx:expr, $key:expr, $e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => {
+                $ctx.method_lifting.remove(&$key);
+                return Err(e);
+            }
+        }
+    };
+}
+
 fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, CompileError> {
     let InlineCall {
         class_name,
@@ -3346,10 +3359,44 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         method.to_string(),
     );
     if ctx.method_lifting.contains(&key) {
-        return Err(CompileError::Type {
-            msg: format!("recursive class method `{method}` for type `{ty_name}` [key={key:?}]"),
-            span,
-        });
+        // A RE-ENTRY AT THE SAME INSTANCE IS LEGAL RECURSION, not a cycle.
+        //
+        // `instance Eq a => Eq [a]` (§6.1.3) compares the tails: its body ends
+        // in `b == qb` with `b, qb :: [a]` — the SAME instance, one level down.
+        // GHC accepts that (measured: `[1] == [1]` is `True`), because it types
+        // an instance body ONCE and resolves the recursive call against the
+        // method's SIGNATURE; it never pastes the body into itself.
+        //
+        // This used to answer `Err`, which made every recursive instance
+        // unusable — `Eq [a]`, `Ord [a]`, `Show [a]` are all built this way, so
+        // `[1.0] == [1.0]` and `"ab" == "ac"` did not type at all.
+        //
+        // The signature is the answer: the method's declared result, with the
+        // class variable substituted and this inlining's head arguments
+        // restored. The instance for the recursive call is selected where the
+        // type is CONCRETE (that is why `method_dispatch_key` defers instead of
+        // guessing), and the dictionary planner builds it there.
+        //
+        // An INFINITE cycle is still caught, by a different judgement: a body
+        // that re-enters WITHOUT consuming anything never reaches a concrete
+        // type, so the residual it leaves is never discharged and stage 3
+        // reports it. Measured on GHC: `instance S Double where s x = s x` is
+        // `Ambiguous type variable`, not a hang.
+        let mut head_tys = signature_param_tys(ctx, class_var, &cv_subst, sig);
+        prepend_instance_head_args(
+            &ctx.env,
+            ctx.module,
+            class_name,
+            &mut head_tys,
+            ty_name,
+            &ctx.type_var_bindings,
+            || ValueTy::Var(ctx.bump()),
+        );
+        let (_, ret) =
+            signature_param_and_result_tys_conv(&ctx.env, class_var, &cv_subst, sig, || {
+                ValueTy::Var(ctx.bump())
+            });
+        return Ok(ret.unwrap_or_else(|| ctx.fresh_vty()));
     }
     ctx.method_lifting.insert(key.clone());
     // A FRAME of its own for this inlining's head bindings. `bind_constraint_instance`
@@ -3403,7 +3450,11 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
                 let sig_ty = param_tys.get(i).cloned();
                 match (arg, sig_ty) {
                     (Some(a), Some(pt)) => {
-                        unify_value(&ctx.env, &a, &pt, &mut ctx.subst, span)?;
+                        guarded_inline!(
+                            ctx,
+                            key,
+                            unify_value(&ctx.env, &a, &pt, &mut ctx.subst, span)
+                        );
                         a
                     }
                     (Some(a), None) => a,
@@ -3430,13 +3481,18 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         for (i, av) in arg_vtys.iter().enumerate() {
             if let Some(p) = params.get(i) {
                 if let Some(bound) = ctx.locals.get(p).cloned() {
-                    unify_value(&ctx.env, av, &bound.vty, &mut ctx.subst, span)?;
+                    guarded_inline!(
+                        ctx,
+                        key,
+                        unify_value(&ctx.env, av, &bound.vty, &mut ctx.subst, span)
+                    );
                 }
             }
         }
     }
     // 4. The instance's own context, as a GIVEN (Haskell 2010 §4.3.2).
     let saved_given = set_instance_given(ctx, class_name, ty_name);
+
     // 5. Type the body. This IS an instance body (its context comes from the
     // instance head, not a definition signature), so the §4.1.3 signature
     // check does not apply here.
@@ -3666,11 +3722,11 @@ pub(crate) fn sig_func_parts(
 /// signature's type variables.
 type DefSigTys = (Vec<ValueTy>, ValueTy, HashMap<String, ValueTy>);
 
-/// Convert a definition signature (`mk :: Ix i => Pair i i -> Double -> Double`)
+/// Convert a definition signature (`mk :: Ix i => Tuple2 i i -> Double -> Double`)
 /// into its parameter and RESULT value types. Every signature type variable —
 /// the class variables of the context included — becomes a fresh unification
 /// variable shared by name, so a call site solves them by unifying its
-/// arguments (`Pair Var(i) Var(i)` vs `Pair Int Int` → `i := Int`).
+/// arguments (`Tuple2 Var(i) Var(i)` vs `Tuple2 Int Int` → `i := Int`).
 ///
 /// Returns the variable map too: it is where the constraint discharge reads the
 /// solved class variable (`i → Int`).
@@ -3703,7 +3759,7 @@ fn decl_sig_tys_conv(
 }
 
 /// Whether `name` is a DECLARED type rather than a signature type variable
-/// (`Double`, `Pair`, a user `data` type).
+/// (`Double`, `Tuple2`, a user `data` type).
 ///
 /// A thin alias for [`TypeEnv::is_type_name`] — the registry is the ONE
 /// predicate, so this cannot drift from the resolver
@@ -3739,7 +3795,7 @@ pub(crate) fn discharge_def_constraints(
             continue;
         }
         // An arity-0 class (`Ix i`) keys its instances by the FULL applied type
-        // (`Pair Int Int`); a constructor class (`Monad m`) by the constructor
+        // (`Tuple2 Int Int`); a constructor class (`Monad m`) by the constructor
         // name (`Maybe`). Mirrors `method_dispatch_key`.
         let arity = env.class_of(class, from).map(|c| c.arity).unwrap_or(0);
         let key = if arity == 0 {
@@ -3831,8 +3887,8 @@ fn bind_refining(pat: &str, actual: &ValueTy, out: &mut HashMap<String, ValueTy>
     }
 }
 
-/// Bind the type variables of a signature pattern (`Pair i i`) to the concrete
-/// call-site types they stand for (`Pair Int Int` → `i := Int`).
+/// Bind the type variables of a signature pattern (`Tuple2 i i`) to the concrete
+/// call-site types they stand for (`Tuple2 Int Int` → `i := Int`).
 ///
 /// Lowering has no unification substitution, so this structural match is how it
 /// recovers a constrained definition's class variable from the already-lowered
@@ -3883,8 +3939,8 @@ pub(crate) fn bind_sig_type_vars(
                 }
             }
             // A synonym HEAD expands first, so the pattern's arguments line up
-            // with the actual type's spine: with `type F = Pair Int`, the
-            // pattern `F a` is `Pair Int a` and binds `a` to the SECOND
+            // with the actual type's spine: with `type F = Tuple2 Int`, the
+            // pattern `F a` is `Tuple2 Int a` and binds `a` to the SECOND
             // argument, not the first.
             let (_, args) = env.expand_alias_head(head, args.clone());
             for (a, av) in args.iter().zip(actual_args.iter()) {
@@ -3914,7 +3970,7 @@ pub(crate) fn bind_sig_type_vars(
 }
 
 /// Convert a signature type expression into a value type with the call-site
-/// class-variable bindings substituted (`Pair i i` + `i := Int` → `App("Tuple2",
+/// class-variable bindings substituted (`Tuple2 i i` + `i := Int` → `App("Tuple2",
 /// [Int, Int])`). Variables the call site did not solve become fresh
 /// unification variables, shared by name through `vars`.
 pub(crate) fn sig_ty_to_vty(
@@ -4010,7 +4066,7 @@ fn sig_ty_to_vty_inner(
 ///
 /// Every instance HEAD is KIND-checked here, prelude instances included
 /// ([`TypeEnv::check_instance_head`]): the class variable's kind comes from the
-/// class's arity, so `instance Functor Pair` (`* -> * -> *` bound to a `* -> *`
+/// class's arity, so `instance Functor Tuple2` (`* -> * -> *` bound to a `* -> *`
 /// variable) and `instance Functor Int` (a type, not a constructor) are kind
 /// errors. The recursion guard applies here too, so self-inlining bodies are
 /// rejected even when the instance is dead code.
@@ -4100,8 +4156,8 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             continue;
         }
         // How the class variable is spelled in the signature conversion: an
-        // arity-0 class binds it to the WHOLE instance type (`C (Pair Int Int)`
-        // → `Pair Int Int`, an application), a constructor class to the head
+        // arity-0 class binds it to the WHOLE instance type (`C (Tuple2 Int Int)`
+        // → `Tuple2 Int Int`, an application), a constructor class to the head
         // constructor name (`Functor Maybe` → `Maybe`, so that `f a` becomes
         // `App("Maybe", [a])` rather than the environment's placeholder shape).
         let class_arity = ctx.class_of(&class).map(|c| c.arity).unwrap_or(0);
@@ -4155,10 +4211,26 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             let (params, body) = &info.methods[mname];
             let key = (class.clone(), instance_id.clone(), mname.clone());
             if ctx.method_lifting.contains(&key) {
-                return Err(CompileError::Type {
-                    msg: format!("recursive class method `{mname}` for type `{ty_name}`"),
-                    span: body.span(),
-                });
+                // ALREADY BEING CHECKED HIGHER UP THE STACK: legal recursion, not
+                // a cycle.
+                //
+                // `instance Eq a => Eq [a]` (§6.1.3) ends its body in
+                // `b == qb` with `b, qb :: [a]` — the SAME instance one level
+                // down. This walk is a CHECK (it types every instance body of
+                // the module), so re-entering it is exactly the recursive call
+                // it is supposed to accept. GHC accepts it: measured,
+                // `[1] == [1]` is `True`.
+                //
+                // Erroring here refused every recursive instance — `Eq [a]`,
+                // `Ord [a]`, `Show [a]` — so `[1.0] == [1.0]` and
+                // `"ab" == "ac"` did not type at all.
+                //
+                // A body that really loops without consuming anything never
+                // reaches a concrete type, so the residual it leaves is never
+                // discharged and stage 3 reports THAT. Measured on GHC:
+                // `instance S Double where s x = s x` is `Ambiguous type
+                // variable`, not a hang.
+                continue;
             }
             ctx.method_lifting.insert(key.clone());
             let saved = ctx.locals.clone();
@@ -4441,7 +4513,7 @@ fn program_has_surface_sugar(m: &Module) -> bool {
 ///
 /// The Prelude is ordinary code and is TYPED FIRST, then merged into one
 /// declaration list with the user's. Typing it first is an ORDER requirement (a
-/// user `data Pair` must not shadow the builtin record the Prelude bodies use),
+/// user `data Tuple2` must not shadow the builtin record the Prelude bodies use),
 /// not a separate-namespace one.
 /// The name a source file's module has, given its header: Haskell 2010 §5.1
 /// spells a headerless file as `module Main where`, so `None` IS `Main`.
@@ -4506,7 +4578,7 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // accessors, … — 36 in Strict mode, 37 in Complete) are typed HERE, in their
     // own module context. The Prelude is a DECLARED DEPENDENCY of `Main` (see
     // the implicit imports below), so it is compiled and typed before `Main`
-    // registers anything: a user `data Pair` adds a SECOND entity and can never
+    // registers anything: a user `data Tuple2` adds a SECOND entity and can never
     // change what the Prelude's own bodies project.
     //
     // The Prelude is typed as a WHOLE. One of its decls may call another (`from`
@@ -4650,9 +4722,9 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     //
     // It used to get an EMPTY import list, which was invisible while readers
     // consulted the shared `data_types` table: the table held every module's
-    // shapes, so `Main` found `Pair` without any route. Reading through
+    // shapes, so `Main` found `Tuple2` without any route. Reading through
     // OWNERSHIP exposed it — measured: `data_of("Tuple2", main)` was `None` while
-    // `data_types` still held `Pair`, because `Main` imported nothing.
+    // `data_types` still held `Tuple2`, because `Main` imported nothing.
     let main_module = env.begin_named_module(&module_name);
     // The program's IMPLICIT imports: the prelude its mode selects (Haskell
     // 2010 §5.6.1) plus the compiler's FFI catalog, which supplies the foreign
@@ -4668,6 +4740,58 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     for name in [implicit_prelude, "foreign-catalog"] {
         if let Some(id) = env.module_named(name) {
             env.add_import(main_module, id);
+        }
+    }
+    // THE MODULE'S OWN IMPORT DECLARATIONS (Haskell 2010 §5.3).
+    //
+    // Until now `Module::imports` was parsed and never read — measured: the
+    // only `ImportDecl` consumers were the parser itself, so `import Nope` on a
+    // nonexistent module COMPILED. The graph was stated entirely in Rust
+    // (`builtin_dependencies` + the implicit list above), which is why `import`
+    // could not be used to reach anything.
+    //
+    // §5.6.1: the automatic import applies "if and only if it is not imported
+    // with an explicit import declaration", so an explicit `import Prelude (…)`
+    // REPLACES the implicit one rather than adding to it.
+    let mut explicit_prelude = false;
+    for decl in &m.imports {
+        // §5.3: the name is a module NAME, not a path. A module must exist —
+        // an unresolvable one is an error, never a silent skip.
+        let Some(target) = env.module_named(&decl.module) else {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "import of unknown module `{}` (§5.3: the imported module must exist)",
+                    decl.module
+                ),
+                span: decl.span,
+            });
+        };
+        if decl.module == "prelude" || decl.module == "lazy-prelude" {
+            explicit_prelude = true;
+        }
+        env.add_import(main_module, target);
+        // The SPEC (§5.3.1) is recorded on the edge, not applied here: which
+        // names an edge lets through is a question `resolve` answers, because
+        // only it knows what the exporting module exports.
+        env.set_import_spec(main_module, target, decl.spec.clone());
+    }
+    if explicit_prelude {
+        // §5.6.1 — the automatic import is suppressed by an explicit one. The
+        // program's OWN import decides what it sees; leaving the implicit edge
+        // would make `import Prelude (a)` bring every Prelude name in.
+        for name in ["prelude", "lazy-prelude"] {
+            if let Some(id) = env.module_named(name) {
+                env.remove_import(main_module, id);
+            }
+        }
+        // …and re-add the ones the program named, WITH their spec: the removal
+        // above drops the edge's spec too, so re-adding without it would
+        // silently turn `import Prelude (show)` into "import everything".
+        for decl in &m.imports {
+            if let Some(target) = env.module_named(&decl.module) {
+                env.add_import(main_module, target);
+                env.set_import_spec(main_module, target, decl.spec.clone());
+            }
         }
     }
     // The program module's BODIES: what `Main` itself declares.
@@ -5333,7 +5457,7 @@ fn check_top_level_binding_levity(ctx: &mut Ctx, decl: &Decl) -> Result<(), Comp
 }
 
 fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError> {
-    // ONE path. A class-constrained definition (`mk p v :: Ix i => Pair i i -> …`)
+    // ONE path. A class-constrained definition (`mk p v :: Ix i => Tuple2 i i -> …`)
     // and an unconstrained one differ in exactly two things, and both follow
     // from the context being NON-EMPTY (design §3.0):
     //
@@ -5720,15 +5844,15 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
 /// Type a class-constrained definition's body ONCE, under its GIVEN constraints
 /// (design §3.0).
 ///
-/// `mk p v :: Ix i => Pair i i -> Double -> Double` is the judgement
-/// `Ix i => Pair i i -> Double -> Double`: the class variable `i` is ASSUMED, not
+/// `mk p v :: Ix i => Tuple2 i i -> Double -> Double` is the judgement
+/// `Ix i => Tuple2 i i -> Double -> Double`: the class variable `i` is ASSUMED, not
 /// solved. The body is therefore typed with `Ix i` in scope, so `rangeSize p`
 /// resolves against the incoming `Ix` DICTIONARY (an abstract witness) instead
 /// of demanding a concrete index type — which is exactly the old bug this
 /// replaces (typing `p` as the scalar `Double` default and failing).
 ///
 /// The body's result is then checked against the signature's declared result
-/// type, so an ill-typed constrained body (`mk p :: Ix i => Pair i i -> Double =
+/// type, so an ill-typed constrained body (`mk p :: Ix i => Tuple2 i i -> Double =
 /// "nope"`) is rejected at LOAD rather than per call site.
 ///
 /// GIVEN constraints are visible to nested λ-bodies and `where` definitions too
@@ -5909,7 +6033,7 @@ fn declaration_groups(decls: &[Decl]) -> Vec<Vec<usize>> {
 /// callee) into `out`.
 fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
     match e {
-        Expr::Ref(name, _) => {
+        Expr::Ref(name, _, _) => {
             out.insert(name.to_string());
         }
         Expr::Apply { callee, arg, .. } => {
@@ -5922,12 +6046,6 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
         // retry). Stopping at the node left a mutual-recursion partner on its
         // signal-rate placeholder, so a value-demanding site inside the
         // kernel argument failed.
-        Expr::Kernel { args, .. } => {
-            for a in args {
-                collect_ref_names(a, out);
-            }
-        }
-
         Expr::Neg(inner, _) => collect_ref_names(inner, out),
         // A DEFINITION's body is a λ-nest (Haskell 2010 §4.4.3.1: `f x = e` IS
         // `f = \x -> e`), so a walk that stopped at a λ found NO references for
@@ -6147,7 +6265,7 @@ fn infer_decl_group_inner(
         // not the scheme itself: `g`'s own quantified variables belong to `g`,
         // and re-using its ids here would alias two bindings' variables.
         let alias_shape: Option<(usize, ValueTy)> = match decl.body() {
-            Expr::Ref(target, _) => {
+            Expr::Ref(target, _, _) => {
                 let resolved = ctx
                     .locals
                     .get(target)
@@ -6630,10 +6748,10 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                         span: r.span,
                     });
                 }
-                // A structure whose COMPONENTS are still variables (`Pair a b`
+                // A structure whose COMPONENTS are still variables (`Tuple2 a b`
                 // before its fields default) is not a concrete type yet: stage 3
                 // may still fix it, so a missing instance here is not the final
-                // answer. Deferring is what lets `Ix (Pair Integer Integer)`
+                // answer. Deferring is what lets `Ix (Tuple2 Integer Integer)`
                 // become reachable after defaulting.
                 //
                 // But deferring is only sound when the HEAD still admits an
@@ -7495,7 +7613,7 @@ fn guard_is_always_true(guard: &Expr) -> bool {
     match guard {
         // The Report spells the constructor `True`; the lowercase spelling is
         // an alias the parser resolves to the same reference.
-        Expr::Ref(name, _) => name == "True" || name == "otherwise",
+        Expr::Ref(name, _, _) => name == "True" || name == "otherwise",
         _ => false,
     }
 }
@@ -7573,7 +7691,7 @@ fn bind_pattern(
             let sum_name = match &resolved {
                 // ANY declared type can be pattern-matched, including a
                 // product: its single constructor is a constructor like any
-                // other (`Void`'s field, `Pair`'s `first`/`second`). Requiring
+                // other (`Void`'s field, `Tuple2`'s `first`/`second`). Requiring
                 // more than one constructor made a product's constructor
                 // unknown to the matcher.
                 ValueTy::Con(n, _)
@@ -7991,7 +8109,20 @@ fn infer_expr_expected(
         Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
         Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
         Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::unit_ty(&ctx.env))),
-        Expr::Ref(name, span) => infer_ref_expected(ctx, name, *span, expected),
+        // THE REFERENCE'S QUALIFIER decides the scope (§5.5.2).
+        //
+        // `owner` is `Some(m)` for a name copied out of module `m` — an inlined
+        // body, whose free names belong to ITS module, never the caller's. It is
+        // `None` for an ordinary source-written name.
+        //
+        // MEASURED, and the whole reason the `__`-prefix reservation existed: with
+        // the qualifier dropped here, the Prelude's `show x = __show_double x`
+        // was typed under `Main`, so `builtin_decl("__show_double", Main)` was
+        // `None` and the call reported "unknown collection op `__show_double`".
+        // The reservation papered over it by answering every `__` name from
+        // `Compiler` regardless of context — which also made those names visible
+        // to programs.
+        Expr::Ref(name, owner, span) => infer_ref_owned(ctx, name, *owner, *span, expected),
         // Unary minus keeps the operand's type: `-3` is an `Int`, `-3.0` a
         // `Double`, `-3 :: Integer` an `Integer`. Haskell 2010 spells it
         // `negate x`, whose `Num` dictionary is a later stage's slot
@@ -8019,10 +8150,16 @@ fn infer_expr_expected(
             // the WHOLE SPINE's arguments, because a method's arity is a
             // property of its declaration — `f a b` is two nodes and the rule
             // needs the pair.
-            Expr::Ref(name, _) => {
+            Expr::Ref(name, callee_owner, _) => {
                 let (_, spine) = e.flatten_apply();
                 let args: Vec<Expr> = spine.into_iter().cloned().collect();
-                infer_apply_expected(ctx, name, &args, *span, expected)
+                // THE QUALIFIER travels with the callee (§5.5.2): an inlined
+                // body dispatches in ITS module's scope, not the caller's.
+                // MEASURED: the Prelude's `show x = __show_double x` is typed
+                // with `ctx.module = Main`, so without this the builtin
+                // declaration was looked up in `Main` and the call reported
+                // "unknown collection op `__show_double`".
+                infer_apply_impl_owned(ctx, name, *callee_owner, &args, *span, expected)
             }
             // Any other callee (a projection, a lambda, an application result)
             // has no name to dispatch on: infer the callee as a function value
@@ -8033,7 +8170,6 @@ fn infer_expr_expected(
         // A Prelude-internal kernel, bound at parse time. Its typing rule lives
         // in [`infer_kernel`], shared with the name-based fallback, so this node
         // and a hand-built application of the same kernel cannot disagree.
-        Expr::Kernel { kernel, args, span } => infer_kernel(ctx, *kernel, args, *span, expected),
         Expr::Str(_, _) => Ok(ArrowTy::value_channel(ValueTy::string_ty(&ctx.env))),
         // `Char` is `data Char = C# Char#` (GHC's own declaration), so a
         // character literal has the declared application, not a leaf.
@@ -8090,7 +8226,7 @@ fn infer_expr_expected(
         // existed only because it could not.
         Expr::RecordCtor { ctor, fields, span } => {
             // The DECLARED fields of this constructor, with the type parameters
-            // freshened so a parameterized record (`Pair a b`,
+            // freshened so a parameterized record (`Tuple2 a b`,
             // `data Kleisli m a b`) unifies against the values instead of
             // pinning to the declaration's placeholder ids.
             // The registry is keyed by the TYPE, so a constructor whose name
@@ -8256,7 +8392,7 @@ fn infer_expr_expected(
                 .collect();
             let rec_expected = if rec_candidates.len() == 1 {
                 let rec_name = &rec_candidates[0];
-                // A builtin constructor (`Pair a b`) lives in `ctor_kinds`, not
+                // A builtin constructor (`Tuple2 a b`) lives in `ctor_kinds`, not
                 // `data_arities`; `type_ctor_arity` is the ONE answer, so the
                 // record's type args are FRESH vars, not the placeholder
                 // positions `Var(1)`/`Var(2)` from [`DataInfo::Record`] — those
@@ -8323,8 +8459,8 @@ fn infer_expr_expected(
                 // A record-style newtype projects its single field, exactly
                 // like a record. The guard asks the REGISTRY, because a newtype
                 // and a data type share the one `Con` shape: without it every
-                // non-record `Con` (`Pair`) fell into this arm and reported
-                // "unknown newtype `Pair`".
+                // non-record `Con` (`Tuple2`) fell into this arm and reported
+                // "unknown newtype `Tuple2`".
                 ValueTy::Con(name, args) if ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
                     // A record-style newtype projects its single field, exactly
                     // like a record: `newtype Age = Age { unAge :: Int }` makes
@@ -8842,12 +8978,31 @@ fn infer_ref_expected(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
+    infer_ref_owned(ctx, name, None, span, expected)
+}
+
+/// [`infer_ref_expected`] WITH the reference's QUALIFIER.
+///
+/// `owner` is `Some(m)` for a name copied out of module `m`; every lookup inside
+/// resolves from `m` instead of the module being inferred (§5.5.2 — a body
+/// belongs to the module that wrote it, not to its inlining site).
+fn infer_ref_owned(
+    ctx: &mut Ctx,
+    name: &str,
+    owner: Option<crate::types::ty::ModuleId>,
+    span: Span,
+    expected: Option<ValueTy>,
+) -> Result<ArrowTy, CompileError> {
+    // THE SCOPE: the reference's OWNER when it was copied out of a module, else
+    // the module being inferred (§5.5.2).
+    let from = owner.unwrap_or(ctx.module);
+
     // Result-directed typeclass method: `mempty` / `pure` / `return`. The class
     // variable appears only in the RESULT of the signature, so the instance is
     // selected by the expected result type. `g` (a lambda or match binding) and
     // user definitions shadow class methods.
     if !ctx.locals.contains_key(name) && !ctx.decls.contains_key(name) {
-        if let Some(class_name) = ctx.env.class_of_method(name, ctx.module) {
+        if let Some(class_name) = ctx.env.class_of_method(name, from) {
             let class_info = ctx.class_of(&class_name).cloned().unwrap();
             let sig = class_info
                 .methods
@@ -8882,7 +9037,7 @@ fn infer_ref_expected(
                 // here is what made the same program depend on how the
                 // reference was spelled: `map show (["ab"] :: [String])` was
                 // rejected while `let g = show in map g ["ab"]` compiled.
-                let scheme = infer_ref_inner(ctx, name, span)?;
+                let scheme = infer_ref_inner_owned(ctx, name, owner, span)?;
                 if let Some(exp) = expected.as_ref() {
                     // The position's demand is the SCHEME's meaning here: its
                     // argument variable must BECOME the expected argument type
@@ -8996,7 +9151,7 @@ fn infer_ref_expected(
                 } else {
                     match method_dispatch_key(
                         &ctx.env,
-                        ctx.module,
+                        from,
                         &class_name,
                         &class_var,
                         sig,
@@ -9024,7 +9179,7 @@ fn infer_ref_expected(
                 );
                 if ctx
                     .env
-                    .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
+                    .instance_of(class_name.as_str(), ty_name.as_str(), from)
                     .map(|i| i.primitive)
                     .unwrap_or(false)
                 {
@@ -9056,16 +9211,15 @@ fn infer_ref_expected(
                         ArgUnify::Exact,
                     );
                 }
-                let (_, params, body) =
-                    match ctx.env.resolve_method(name, ty_name.as_str(), ctx.module) {
-                        Some(r) => r,
-                        None => {
-                            return Err(CompileError::Type {
-                                msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
-                                span,
-                            });
-                        }
-                    };
+                let (_, params, body) = match ctx.env.resolve_method(name, ty_name.as_str(), from) {
+                    Some(r) => r,
+                    None => {
+                        return Err(CompileError::Type {
+                            msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
+                            span,
+                        });
+                    }
+                };
                 // The inline itself is the shared act (see
                 // `inline_instance_body`): it binds the instance head arguments
                 // from the expected container, takes the recursion guard,
@@ -9096,7 +9250,7 @@ fn infer_ref_expected(
                                 ValueTy::Con(_, a) => {
                                     let n = ctx
                                         .env
-                                        .instance_of(&class_name, &ty_name, ctx.module)
+                                        .instance_of(&class_name, &ty_name, from)
                                         .map(|i| i.head_args.len())
                                         .unwrap_or(0);
                                     a.iter().take(n).cloned().collect()
@@ -9134,7 +9288,7 @@ fn infer_ref_expected(
                     // Primitive instance used as a value: kernel-backed.
                     if ctx
                         .env
-                        .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
+                        .instance_of(class_name.as_str(), ty_name.as_str(), from)
                         .map(|i| i.primitive)
                         .unwrap_or(false)
                     {
@@ -9164,7 +9318,7 @@ fn infer_ref_expected(
                         );
                     }
                     let (_, params, body) =
-                        match ctx.env.resolve_method(name, ty_name.as_str(), ctx.module) {
+                        match ctx.env.resolve_method(name, ty_name.as_str(), from) {
                             Some(r) => r,
                             None => {
                                 return Err(CompileError::Type {
@@ -9246,7 +9400,7 @@ fn infer_ref_expected(
     // while `g (0.5)` (a literal, typed BEFORE the parameter is seen) was
     // REJECT, so the carve-out was the only difference. The explicit spelling is
     // `g (bufferFromDouble y)`.
-    let t = infer_ref_inner(ctx, name, span)?;
+    let t = infer_ref_inner_owned(ctx, name, owner, span)?;
     // Thread the expected type into a bare reference whose value type is
     // still an unresolved variable: a local (`k` in `k.unKleisli`) or a
     // definition used through a parameterized function has no type of its
@@ -9274,10 +9428,23 @@ fn infer_ref_expected(
 /// The original `infer_ref` body: resolve a named reference (data type, sum
 /// constructor, newtype, nullary constructor, method, builtin, decl, local).
 fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, CompileError> {
+    infer_ref_inner_owned(ctx, name, None, span)
+}
+
+/// [`infer_ref_inner`] WITH the reference's QUALIFIER: every registry lookup
+/// resolves from the module the body came from (§5.5.2), not from the module
+/// being inferred.
+fn infer_ref_inner_owned(
+    ctx: &mut Ctx,
+    name: &str,
+    owner: Option<crate::types::ty::ModuleId>,
+    span: Span,
+) -> Result<ArrowTy, CompileError> {
+    let from = owner.unwrap_or(ctx.module);
     // A CONSTRUCTOR reference is handled FIRST: it is a value name, and
     // `data_of` would answer with its OWNER's shape, which would make the
     // constructor look like the type (`False` reported "is a sum type").
-    if let Some((owner, owner_module)) = ctx.env.constructor_owner_of(name, ctx.module) {
+    if let Some((owner, owner_module)) = ctx.env.constructor_owner_of(name, from) {
         // The scheme is built from the OWNER's arity and the CONSTRUCTOR's
         // payload, resolved from the module that DECLARED them: `Just` lives in
         // `Compiler`, and looking it up from the reader's chain made its type
@@ -9311,7 +9478,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
                 // type-check as the TYPE and then recurse without bound when the
                 // value was forced (measured: stack overflow on `main = z`),
                 // because the reference resolved back to itself.
-                let (params, ret) = sum_ctor_scheme_from(ctx, name, name, ctx.module);
+                let (params, ret) = sum_ctor_scheme_from(ctx, name, name, from);
                 let what = format!("constructor `{name}`");
                 return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
             }
@@ -9386,7 +9553,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // methods (a user `eq`/`lt` is a plain function, not the builtin Eq/Ord
     // method), so this only fires when no decl/local of that name exists.
     if !ctx.locals.contains_key(name) && !ctx.decls.contains_key(name) {
-        if let Some(class_name) = ctx.env.class_of_method(name, ctx.module) {
+        if let Some(class_name) = ctx.env.class_of_method(name, from) {
             // A PRIMITIVE method is an ordinary curried value
             // (`(+) :: Num a => a -> a -> a`): a bare `(+)` or a partial
             // `(+) 1.0` is legal Haskell 2010 (§4.3.3). Only a method whose
@@ -9459,7 +9626,7 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     // A LANGUAGE PRIMITIVE used as a VALUE: its scheme IS the declared
     // signature, so a bare reference needs no separate table (and `map fold`
     // works because the arity comes from the signature).
-    if let Some(sig) = ctx.env.builtin_sig(name, ctx.module).cloned() {
+    if let Some(sig) = ctx.env.builtin_sig(name, from).cloned() {
         // INSTANTIATE, do not read structurally: a declared signature's free
         // lower-case names are implicitly quantified (`length :: [a] -> Int`),
         // so a bare `[a]` must become fresh unification variables — `vty_of_expr`
@@ -9471,10 +9638,8 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     }
     // Foreign (FFI) declaration: type through the language-side signature. A bare
     // ref is valid when every param is a signal channel (no scalar params yet).
-    if let Some(fsig) = ctx.env.foreign_sig(name, ctx.module).cloned() {
-        if let Some(sig) =
-            crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, ctx.module)
-        {
+    if let Some(fsig) = ctx.env.foreign_sig(name, from).cloned() {
+        if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, from) {
             if sig
                 .roles(&ctx.env)
                 .iter()
@@ -9506,7 +9671,34 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
     if let Some(t) = ctx.locals.get(name) {
         return Ok(t.clone());
     }
-    if let Some(scheme) = ctx.decls.get(name).cloned() {
+    // THE MODULE'S SCHEME, from ONE of two places.
+    //
+    // `ctx.decls` holds THIS module's names while it is being inferred — a
+    // `Placeholder` (§4.5.2 phase 1) is not `Final` yet and therefore cannot
+    // come from the registry. For a name this module did NOT declare, the
+    // registry is the authority: `env.modules[owner].values` is where a module
+    // stores what it declares, and `resolve` is how §5.5.2 says which module
+    // that is. MEASURED without the fallback: `map` as a VALUE was
+    // `unknown identifier`, because it was absent from the copied seed list
+    // although `Compiler` declares it and `prelude` imports it.
+    let own = ctx.decls.get(name).cloned();
+    let scheme = own.or_else(|| {
+        let owner = match ctx
+            .env
+            .resolve(name, crate::types::ty::NameSpace::Value, from)
+        {
+            crate::types::ty::Resolution::Declared(b) => b.module,
+            _ => return None,
+        };
+        ctx.env
+            .modules
+            .get(&owner)?
+            .values
+            .get(&(name.to_string(), crate::types::ty::NameSpace::Value))?
+            .final_scheme()
+            .cloned()
+    });
+    if let Some(scheme) = scheme {
         // A bare reference instantiates the definition's scheme, giving the
         // reference that definition's FUNCTION type — `at1` is
         // `Array i e -> e`, so a bare `at1` is a function value of that type,
@@ -9622,7 +9814,9 @@ fn func_target(ctx: &Ctx, name: &str) -> String {
             // scheme to instantiate: stopping here types the call from the
             // alias's own scheme, which is the builtin operator's curried
             // signature.
-            Some(Expr::Ref(next, _)) if is_func_value && ctx.decls.contains_key(next.as_str()) => {
+            Some(Expr::Ref(next, _, _))
+                if is_func_value && ctx.decls.contains_key(next.as_str()) =>
+            {
                 cur = next.clone();
                 continue;
             }
@@ -9985,12 +10179,26 @@ fn infer_chain_over_named(
 }
 
 fn uncurry_name_chain(e: &Expr) -> Option<(String, Vec<&Expr>)> {
+    uncurry_name_chain_owned(e).map(|(n, a, _)| (n, a))
+}
+
+/// [`uncurry_name_chain`] WITH the head reference's QUALIFIER.
+///
+/// The qualifier is what an inlined body carries, and dropping it here made every
+/// name-dispatched arm resolve the callee from the CALLER's module. MEASURED:
+/// the Prelude's `show x = __show_double x` arrived as
+/// `Ref("__show_double", Some(Compiler))`, and the call still asked
+/// `builtin_decl("__show_double", Main)` — `None` — reporting "unknown
+/// collection op `__show_double`".
+fn uncurry_name_chain_owned(
+    e: &Expr,
+) -> Option<(String, Vec<&Expr>, Option<crate::types::ty::ModuleId>)> {
     match e {
-        Expr::Ref(name, _) => Some((name.clone(), Vec::new())),
+        Expr::Ref(name, owner, _) => Some((name.clone(), Vec::new(), *owner)),
         Expr::Apply { callee, arg, .. } => {
-            let (name, mut chain) = uncurry_name_chain(callee)?;
+            let (name, mut chain, owner) = uncurry_name_chain_owned(callee)?;
             chain.push(arg);
-            Some((name, chain))
+            Some((name, chain, owner))
         }
         _ => None,
     }
@@ -10015,7 +10223,10 @@ fn infer_apply_expr(
     // reference (a lambda, a field projection, a nested application of another
     // expression) keeps the generic runtime-application path below.
     //
-    if let Some((name, chain_args)) = uncurry_name_chain(callee) {
+    if let Some((name, chain_args, callee_owner)) = uncurry_name_chain_owned(callee) {
+        // THE CALLEE'S QUALIFIER travels with the name: an inlined body resolves
+        // its own module's entities (§5.5.2).
+        let from = callee_owner.unwrap_or(ctx.module);
         let mut all: Vec<&Expr> = chain_args;
         all.extend(args.iter());
         let owned: Vec<Expr> = all.into_iter().cloned().collect();
@@ -10046,7 +10257,14 @@ fn infer_apply_expr(
                     // `Kleisli a (b, c) (b, d)`), so its container stayed an
                     // unsolved `a` and dispatch reported "the argument type does
                     // not apply `a`".
-                    let head_ty = infer_apply_impl(ctx, &name, &head_args, span, expected.clone())?;
+                    let head_ty = infer_apply_impl_owned(
+                        ctx,
+                        &name,
+                        callee_owner,
+                        &head_args,
+                        span,
+                        expected.clone(),
+                    )?;
                     // The surplus applies to the method's RESULT — but only when
                     // that result IS a function. When it is not, this is genuine
                     // over-application and the shared arity rule must report it
@@ -10055,7 +10273,7 @@ fn infer_apply_expr(
                     // inventing a different error.
                     let head_vty = ctx.subst.resolve_value(&head_ty.vty);
                     if matches!(head_vty, ValueTy::Thunk(..)) {
-                        let head_expr = Expr::Ref(name.clone(), span);
+                        let head_expr = Expr::Ref(name.clone(), callee_owner, span);
                         return infer_chain_over(
                             ctx, &head_expr, &head_vty, &surplus, span, expected,
                         );
@@ -10063,7 +10281,7 @@ fn infer_apply_expr(
                 }
             }
         }
-        return infer_apply_impl(ctx, &name, &owned, span, expected);
+        return infer_apply_impl_owned(ctx, &name, callee_owner, &owned, span, expected);
     }
     // Thread the call's expected result type into the callee as a `Func`
     // signature (`Thunk([fresh; arity], [expected])`) so a result-directed
@@ -10184,7 +10402,7 @@ fn is_concrete_vty(t: &ValueTy) -> bool {
 /// Type a call to a class-constrained definition WITHOUT inlining its body.
 ///
 /// The signature's parameter patterns are unified against the call's arguments,
-/// which solves the class variables (`Pair i i` vs `Pair Int Int` → `i := Int`).
+/// which solves the class variables (`Tuple2 i i` vs `Tuple2 Int Int` → `i := Int`).
 /// Each constraint is then discharged against the solved type: a concrete type
 /// with no instance is a compile error, an unresolved variable defers. The
 /// call's result is the signature's result type, so a caller learns the
@@ -10229,7 +10447,7 @@ fn infer_constrained_apply(
         if !matches!(pt, ValueTy::Thunk(..)) {
             continue;
         }
-        let Expr::Ref(rname, _) = a else { continue };
+        let Expr::Ref(rname, _, _) = a else { continue };
         if ctx.locals.contains_key(rname) {
             continue;
         }
@@ -10319,7 +10537,7 @@ fn infer_constrained_apply(
 /// A plain user definition shadows a class method outright (a user `eq`/`lt` is
 /// a plain function). A class-CONSTRAINED definition that shares its name with
 /// a method is DUAL: the FIRST argument's static type decides — an argument that
-/// solves the method's class variable (`Pair Int Int` for `Ix`) routes to the
+/// solves the method's class variable (`Tuple2 Int Int` for `Ix`) routes to the
 /// method, anything else to the definition. Lowering applies the same predicate
 /// to the same recovered type, so the passes cannot disagree.
 ///
@@ -10387,202 +10605,6 @@ fn probe_first_arg_solves_class_var(ctx: &mut Ctx, name: &str, first: &Expr) -> 
 /// into their call sites, so a program's own `(%)` or `gcd` must never be able
 /// to answer `a / b` or the Prelude's `gcd` — binding the operation at the node
 /// makes that structural rather than a lookup order a later pass can undo.
-fn infer_kernel(
-    ctx: &mut Ctx,
-    kernel: crate::ast::Kernel,
-    args: &[Expr],
-    span: Span,
-    _expected: Option<ValueTy>,
-) -> Result<ArrowTy, CompileError> {
-    let name = kernel.spelling();
-    match kernel {
-        // `__fault msg` — the Prelude's internal bottom. Its result type is a
-        // FRESH variable: it is bottom, so the call site's expectation decides
-        // it, exactly like `error`'s.
-        crate::ast::Kernel::Fault => {
-            if args.len() != 1 {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                    span,
-                });
-            }
-            let msg = infer_const_value(ctx, &args[0])?;
-            if !ctx.subst.resolve_value(&msg).is_string_ty(&ctx.env) {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects a String message, got {msg:?}"),
-                    span: args[0].span(),
-                });
-            }
-            let ret = ctx.fresh_vty();
-            Ok(ArrowTy::value_channel(ret))
-        }
-        // `__ratio_percent n d` and `__gcd a b` — `Integral a => a -> a -> …`.
-        //
-        // The Report types both at `Integral a` (§6.4.2: `gcd :: (Integral a) =>
-        // a -> a -> a`, and `Data.Ratio.%` normalises through it), so the field
-        // type is whatever `Integral` instance the context supplies — `Integer`
-        // for `Rational`, `Int` for `Ratio Int`. Both are measured against GHC:
-        // `Ratio Int` arithmetic compiles there and `Ratio Double` does not.
-        crate::ast::Kernel::RatioPercent | crate::ast::Kernel::Gcd => {
-            if args.len() != 2 {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects 2 argument(s), got {}", args.len()),
-                    span,
-                });
-            }
-            // ONE field type shared by both arguments: `gcd :: Integral a => a ->
-            // a -> a` has a single `a`, so the pair must be the same type.
-            let field = ctx.fresh_vty();
-            for (i, a) in args.iter().enumerate() {
-                let t = infer_method_value_vty(ctx, a, "argument")?;
-                if let Err(e) = unify_value(&ctx.env, &t, &field, &mut ctx.subst, a.span()) {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "`{name}` expects both arguments at one `Integral` type; argument {} \
-                             is {t:?}: {e}",
-                            i + 1
-                        ),
-                        span: a.span(),
-                    });
-                }
-            }
-            // The field must BE an `Integral` instance — and it is only a
-            // QUESTION when it is still unsolved. A field the context already
-            // fixed (`Ratio Int`'s arithmetic runs at `Integral Int`) is settled:
-            // recording it as a residual asked a question with an answer, and a
-            // FRESH variable cannot carry that answer (`Var(fresh)` has no
-            // binding), so the dictionary came out `Integer` — the default — and
-            // `Ratio Int` arithmetic was then rejected by the `Integral` kernel
-            // for an operand GHC accepts.
-            let field = ctx.subst.resolve_value(&field);
-            if let ValueTy::Var(v) = field {
-                ctx.residual.push(Residual {
-                    class: "Integral".to_string(),
-                    var: v,
-                    span,
-                    literal: false,
-                });
-            }
-            // A CONCRETE field records the instance it demands, so lowering
-            // reaches the same answer instead of defaulting afresh.
-            if matches!(&field, ValueTy::Con(..)) && !contains_unresolved(&field, &ctx.subst) {
-                ctx.dict_selections
-                    .insert((span, "Integral".to_string()), field.clone());
-            }
-            let ret = if kernel == crate::ast::Kernel::RatioPercent {
-                ValueTy::Con(ctx.env.intern("Ratio"), vec![field])
-            } else {
-                field
-            };
-            Ok(ArrowTy::value_channel(ret))
-        }
-        // `__integer_tag n` — which literal constructor a value maps to. A plain
-        // `Integer -> Int` function: the answer depends on the VALUE, so there is
-        // no class variable and no residual (design 2026-11-02 §2.3).
-        crate::ast::Kernel::IntegerTag | crate::ast::Kernel::IntegerMagnitudeBytes => {
-            if args.len() != 1 {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                    span,
-                });
-            }
-            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(
-                &ctx.env,
-                &operand,
-                &ValueTy::Con(ctx.env.intern("Integer"), vec![]),
-                &mut ctx.subst,
-                args[0].span(),
-            )
-            .map_err(|e| CompileError::Type {
-                msg: format!("`{name}` expects an `Integer` argument: {e}"),
-                span: args[0].span(),
-            })?;
-            // The result is a COUNT (`integerMagnitudeBytes` answers a byte
-            // length) or a TAG (`integerTag` answers a constructor index) — an
-            // ordinary number, not a raw word. So it is the LIFTED `Int`, the
-            // type the signature names; nothing has to be boxed afterwards.
-            Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern("Int"),
-                vec![],
-            )))
-        }
-        // The four primitive conversions. Each is exactly one arrow, so there is
-        // no type variable to solve: the boxed leaf and the opaque primitive are
-        // different types and the conversion is the only bridge (design §2.3).
-        // The byte container's two directions. `Integer -> ByteArray#` and
-        // `ByteArray# -> Integer`: a fixed one-arrow type each, so there is no
-        // class variable and no position to guess (design §2.6).
-        crate::ast::Kernel::IntegerToBytes | crate::ast::Kernel::IntegerFromBytes => {
-            let (from, to, what) = if kernel == crate::ast::Kernel::IntegerToBytes {
-                (
-                    ValueTy::Con(ctx.env.intern("Integer"), vec![]),
-                    ValueTy::Prim(ctx.env.intern("ByteArray#")),
-                    "an `Integer`",
-                )
-            } else {
-                (
-                    ValueTy::Prim(ctx.env.intern("ByteArray#")),
-                    ValueTy::Con(ctx.env.intern("Integer"), vec![]),
-                    "a `ByteArray#`",
-                )
-            };
-            if args.len() != 1 {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                    span,
-                });
-            }
-            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
-                |e| CompileError::Type {
-                    msg: format!("`{name}` expects {what} argument: {e}"),
-                    span: args[0].span(),
-                },
-            )?;
-            Ok(ArrowTy::value_channel(to))
-        }
-        // The `Show` rendering kernels (`__show_double` etc.): one operand of
-        // the instance's own type, always a `String` result. The type is FIXED
-        // per kernel — the instance body states which one it needs, so there is
-        // nothing to infer beyond checking the operand.
-        crate::ast::Kernel::ShowDouble
-        | crate::ast::Kernel::ShowInt
-        | crate::ast::Kernel::ShowInteger => {
-            let (from, what) = match kernel {
-                // The LIFTED types, spelled the one way the registry does:
-                // `Con("Double")` / `Con("Int")` (both are `data` with `D#`/`I#`
-                // constructors). The UNLIFTED words are `Prim("Double#")` /
-                // `Prim("Int#")` and are a DIFFERENT type — `show` takes the
-                // lifted value, so it names `Con`.
-                crate::ast::Kernel::ShowDouble => {
-                    (ValueTy::Con(ctx.env.intern("Double"), vec![]), "`Double`")
-                }
-                crate::ast::Kernel::ShowInt => {
-                    (ValueTy::Con(ctx.env.intern("Int"), vec![]), "`Int`")
-                }
-                crate::ast::Kernel::ShowInteger => {
-                    (ValueTy::Con(ctx.env.intern("Integer"), vec![]), "`Integer`")
-                }
-                _ => (ValueTy::string_ty(&ctx.env), "`String`"),
-            };
-            if args.len() != 1 {
-                return Err(CompileError::Type {
-                    msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                    span,
-                });
-            }
-            let operand = infer_method_value_vty(ctx, &args[0], "argument")?;
-            unify_value(&ctx.env, &operand, &from, &mut ctx.subst, args[0].span()).map_err(
-                |e| CompileError::Type {
-                    msg: format!("`{name}` expects a {what} argument: {e}"),
-                    span: args[0].span(),
-                },
-            )?;
-            Ok(ArrowTy::value_channel(ValueTy::string_ty(&ctx.env)))
-        }
-    }
-}
 
 fn infer_apply_impl(
     ctx: &mut Ctx,
@@ -10591,6 +10613,19 @@ fn infer_apply_impl(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
+    infer_apply_impl_owned(ctx, name, None, args, span, expected)
+}
+
+/// [`infer_apply_impl`] WITH the callee reference's QUALIFIER.
+fn infer_apply_impl_owned(
+    ctx: &mut Ctx,
+    name: &str,
+    owner: Option<crate::types::ty::ModuleId>,
+    args: &[Expr],
+    span: Span,
+    expected: Option<ValueTy>,
+) -> Result<ArrowTy, CompileError> {
+    let from = owner.unwrap_or(ctx.module);
     // ARITY IS NOT A SEPARATE JUDGEMENT. Application is curried (Haskell 2010
     // §4.3.3), so extra arguments apply to the RESULT: `f a b c` is
     // `(f a b) c`. A call with more arguments than the callee's declared arity
@@ -10601,20 +10636,17 @@ fn infer_apply_impl(
     // The declared arity is the callee's when it has one; a callee whose arity
     // is not knowable here keeps every argument (the surplus pass below then
     // sees an exhausted parameter list and applies the rest to the result).
-    let arity = ctx
-        .env
-        .class_of_method(name, ctx.module)
-        .and_then(|class_name| {
-            ctx.class_of(&class_name)
-                .and_then(|info| info.methods.iter().find(|(m, _)| m == name))
-                .map(|(_, sig)| sig.arg_count())
-        });
+    let arity = ctx.env.class_of_method(name, from).and_then(|class_name| {
+        ctx.class_of(&class_name)
+            .and_then(|info| info.methods.iter().find(|(m, _)| m == name))
+            .map(|(_, sig)| sig.arg_count())
+    });
     let split = arity.filter(|a| *a > 0 && args.len() > *a);
     let (call_args, surplus): (&[Expr], &[Expr]) = match split {
         Some(a) => args.split_at(a),
         None => (args, &[]),
     };
-    let head = infer_apply_impl_inner(ctx, name, call_args, span, expected.clone())?;
+    let head = infer_apply_impl_scoped(ctx, name, owner, call_args, span, expected.clone())?;
     if surplus.is_empty() {
         return Ok(head);
     }
@@ -10631,6 +10663,24 @@ fn infer_apply_impl_inner(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
+    infer_apply_impl_scoped(ctx, name, None, args, span, expected)
+}
+
+/// [`infer_apply_impl_inner`] WITH the callee's QUALIFIER.
+///
+/// The module a name resolves in is a PARAMETER, not ambient state: an inlined
+/// body's calls belong to the body's module (§5.5.2). MEASURED, and the reason
+/// the `__`-prefix reservation existed: `builtin_decl(name, ctx.module)` was
+/// asked with `ctx.module = Main` while typing the Prelude's `show`.
+fn infer_apply_impl_scoped(
+    ctx: &mut Ctx,
+    name: &str,
+    owner: Option<crate::types::ty::ModuleId>,
+    args: &[Expr],
+    span: Span,
+    expected: Option<ValueTy>,
+) -> Result<ArrowTy, CompileError> {
+    let from = owner.unwrap_or(ctx.module);
     // `runST` / `runSTArray` — built-in functions whose signatures
     // (`(forall s. ST s a) -> a` and
     // `(forall s. ST s (STArray s i e)) -> Array i e`) are registered in
@@ -10736,7 +10786,7 @@ fn infer_apply_impl_inner(
                 span,
             });
         }
-        // Real ST (`data ST s a = ST { unST: STState -> Pair STState a }`): the
+        // Real ST (`data ST s a = ST { unST: STState -> Tuple2 STState a }`): the
         // body's type is `ST s a`, so its state parameter must be THIS region's
         // phantom and the region's result is the payload `a`. Unifying the
         // parameter with `TyConVar(s_id)` links every `STRef` the body created
@@ -10954,14 +11004,6 @@ fn infer_apply_impl_inner(
     if name == "param" {
         return infer_param(&ctx.env, args, span);
     }
-    // A reserved kernel spelling that reached THIS name-based path (only the
-    // PRELUDE's own `numerator`/`denominator`-style bodies and a program text
-    // parsed before the node existed can): type it exactly like the node form.
-    // The node ([`Expr::Kernel`]) is the REAL carrier — this is the fallback,
-    // kept so a hand-built AST in a test types the same way a parsed one does.
-    if let Some(kernel) = crate::ast::Kernel::from_reserved_spelling(name) {
-        return infer_kernel(ctx, kernel, args, span, expected);
-    }
     // `error :: String -> a` (Haskell 2010 Prelude §9.1). Its result type is a
     // FRESH variable: it is bottom, so the call site's expectation decides it
     // and a use in `Ratio a`'s field position types just as one at `Double`
@@ -11006,31 +11048,37 @@ fn infer_apply_impl_inner(
         // primitive could only be CALLED, never referenced. The arity comes from
         // [`crate::ir::ValueBuiltinOp::arity`] — the same table lowering uses —
         // so the two passes cannot disagree.
-        _ if crate::ir::ValueBuiltinOp::of_name(name).is_some() => {
-            let op = crate::ir::ValueBuiltinOp::of_name(name).unwrap();
-            let want = op.arity();
-            if args.len() < want {
-                // A partial application. Type each argument for its side
-                // effects (an inner lambda gets its parameter type threaded),
-                // then hand back a curried nest over the parameters still
-                // missing: `map f` is `[a] -> [b]`.
-                //
-                // The arguments are checked against the FULL application's rules
-                // where possible, but the container position may not have
-                // arrived yet, so only the operands that ARE present are
-                // inferred. A wrong-arity closure in an early position is still
-                // rejected: `map ( ->  -> b)` reports the binary closure.
-                for a in args {
-                    let _ = infer_const_value(ctx, a)?;
-                }
-                let mut ty = ctx.fresh_vty();
-                for _ in args.len()..want {
-                    ty = ValueTy::thunk(ctx.fresh_vty(), ty);
-                }
-                return Ok(ArrowTy::value_channel(ty));
+        // A DECLARED primitive answers its own SIGNATURE. `Compiler` states the
+        // type of every `__`-prefixed primitive (`__add_int`,
+        // `__from_integer_int`, `__eq_double`, …), so that declaration — not a
+        // table here — is the authority (§4.3.2: the class environment is what
+        // says which instances exist, and a primitive's type is its
+        // declaration's).
+        //
+        // This arm comes FIRST because `ValueBuiltinOp::of_name` covers BOTH the
+        // collection operations (`length`, `map`) and the declared primitives,
+        // and only the former have a shape `infer_collection_call` knows how to
+        // read. Without this, a migrated primitive fell into that function's
+        // catch-all and reported "unknown collection op".
+        name if crate::ir::ValueBuiltinOp::of_name(name).is_some()
+            && ctx.env.builtin_decl(name, from).is_some() =>
+        {
+            // THE ARM ALREADY RESOLVED IN `from`; the reference must too, or the
+            // gate and the lookup disagree. MEASURED: `Ord Double`'s
+            // `(<) x y = __lt_double x y`, inlined into `Main`, passed the gate
+            // (`builtin_decl(name, prelude)`) and then asked the SAME question
+            // from `Main`, where `__lt_double` is not reachable — reported as
+            // "unknown identifier `__lt_double`".
+            let callee = infer_ref_owned(ctx, name, owner, span, None)?;
+            if args.is_empty() {
+                return Ok(callee);
             }
-            let ret = infer_collection_call(ctx, name, args, span, expected.as_ref())?;
-            return Ok(ArrowTy::value_channel(ret));
+            let mut cur = callee;
+            for a in args {
+                let at = infer_expr(ctx, a)?;
+                cur = apply_one(ctx, &cur, &at, name, a.span())?;
+            }
+            return Ok(cur);
         }
         _ => {}
     }
@@ -11775,8 +11823,8 @@ fn infer_apply_impl_inner(
                 // Selector: the argument whose signature type mentions the class
                 // variable AND which is not a bare nullary method ref — both
                 // criteria must agree, because the same argument's concrete type
-                // solves the class variable (`pick: Bool -> Pair a a -> Double`
-                // selects on the `Pair`, `mappend mempty xs` on `xs`).
+                // solves the class variable (`pick: Bool -> Tuple2 a a -> Double`
+                // selects on the `Tuple2`, `mappend mempty xs` on `xs`).
                 let Some(selector_idx) =
                     class_var_selector_index(sig, &class_var, args.len(), |i| {
                         is_bare_nullary_method_ref(ctx, &args[i], &class_name)
@@ -11913,12 +11961,12 @@ fn infer_apply_impl_inner(
                 // constrained-body cases alike.
                 // A dispatch key can name a HEAD with no registered instance:
                 // `method_dispatch_key` falls back to the selector's
-                // constructor name (`Pair`), which is right for a structurally
+                // constructor name (`Tuple2`), which is right for a structurally
                 // derived instance (`Eq Array`) and WRONG for a class whose
-                // instances are keyed by the full type (`Ix (Pair Int Int)`).
+                // instances are keyed by the full type (`Ix (Tuple2 Int Int)`).
                 // Such a key is not an instance, it is an unsolved class
                 // variable, so it defers like one — reporting "no instance of
-                // `Ix` for type `Pair`" for `range (0, 1)` would name a type the
+                // `Ix` for type `Tuple2`" for `range (0, 1)` would name a type the
                 // program never wrote.
                 let dispatch = dispatch.filter(|(ty_name, cv_subst)| {
                     let registered = ctx
@@ -12102,7 +12150,7 @@ fn infer_apply_impl_inner(
                         // the signature's param type as expected so it unifies
                         // (`list` -> `List ?a`).
                         let arg_name = match &args[i] {
-                            Expr::Ref(n, _) => n.as_str(),
+                            Expr::Ref(n, _, _) => n.as_str(),
                             _ => unreachable!("nullary arg must be a Ref"),
                         };
                         let (_, _, nbody) = ctx
@@ -12118,7 +12166,7 @@ fn infer_apply_impl_inner(
                     param_bind.push(pt);
                 }
                 // The method's DECLARED RESULT is the body's expected type:
-                // `index : Pair a a -> a -> Int` makes `fromInteger (...)` in the
+                // `index : Tuple2 a a -> a -> Int` makes `fromInteger (...)` in the
                 // body's tail a `Num Int` application instead of a result-directed
                 // call with no expected type.
                 let body_expected = {
@@ -12590,7 +12638,7 @@ fn infer_apply_impl_inner(
             return apply_args_curried(ctx, &arg_tys, &ret, args, span, &what, ArgUnify::Exact);
         }
     }
-    // Class-constrained definition (`mk :: Ix i => Pair i i -> …`): the scheme
+    // Class-constrained definition (`mk :: Ix i => Tuple2 i i -> …`): the scheme
     // came from the definition's signature, so its class variable is solved from
     // the call's arguments and its context discharged against them. A DUAL name
     // (a method that is also a constrained definition — `index` is both `Ix`'s
@@ -13087,7 +13135,7 @@ fn check_def_call_args(
 /// x`, `mempty`) needs a container — and when the formal is a FUNCTION type,
 /// where the parameter and result types are what the check compares. Threading
 /// it unconditionally would retype an integer literal in a `Double` parameter
-/// position (`sum2 (Pair { first: 1, … })`) and reject a program that the
+/// position (`sum2 (Tuple2 { first: 1, … })`) and reject a program that the
 /// `Num`-polymorphic reading accepts, so plain inference comes first.
 fn infer_argument_ty(ctx: &mut Ctx, e: &Expr, formal: &ValueTy) -> Result<ValueTy, CompileError> {
     if matches!(formal, ValueTy::Thunk(..)) {
@@ -13397,12 +13445,12 @@ fn infer_collection_call(
                 }
                 _ => (Vec::new(), ValueTy::double_ty(&ctx.env)),
             };
-            if !closure_args.is_empty() && closure_args.len() != 1 {
-                return Err(CompileError::Type {
-                    msg: "`map` expects a unary function".to_string(),
-                    span: args[0].span(),
-                });
-            }
+            // NO ARITY REQUIREMENT. `\a b -> b` is `\a -> \b -> b` (§3.3), so
+            // it is a unary function whose RESULT is a function: GHC measures
+            // `map (\a b -> b) :: [a] -> [t -> t]`, and this arm must agree.
+            // `flatten_thunk` is what reads the closure's shape, and a chain of
+            // two thunks is a unary function returning a unary function — not a
+            // "binary function" that `map` rejects.
             let ret_ty = closure_ret;
             Ok(ValueTy::Con(
                 ctx.env.intern(crate::types::ty::LIST_TY),
@@ -13472,7 +13520,18 @@ fn infer_collection_call(
             if args.len() != 2 {
                 return Err(arity_err("2", args.len()));
             }
-            expect_closure(ctx, 1, "unary")?;
+            // NO ARITY REQUIREMENT ON THE CLOSURE. Haskell 2010 §3.3 makes
+            // `\a b -> e` the same value as `\a -> \b -> e`, so it IS a unary
+            // function — of result type `t -> u`. MEASURED on GHC 9.10.3:
+            //
+            //     filter (\a b -> b) :: [a] -> [a -> a]
+            //     map    (\a b -> b) :: [a] -> [t -> t]
+            //
+            // The check that used to stand here rejected both, and it was not
+            // a typing rule: the runtime calls the closure ONE argument at a
+            // time (`call_closure_single` in the interpreter's `Map` arm), so a
+            // binary closure simply returns a function and the list holds
+            // functions — exactly what its type says.
             let elem = require_list(ctx, 1, "source")?;
             Ok(ValueTy::Con(
                 ctx.env.intern(crate::types::ty::LIST_TY),
@@ -13483,7 +13542,6 @@ fn infer_collection_call(
             if args.len() != 2 {
                 return Err(arity_err("2", args.len()));
             }
-            expect_closure(ctx, 1, "unary")?;
             let elem = require_list(ctx, 1, "source")?;
             let ft0 = arg_vty(ctx, 0)?;
             let ft = ctx.subst.resolve_value(&ft0);
@@ -13687,7 +13745,7 @@ mod tests {
     fn only_a_bare_class_var_result_is_selected_by_expected_type() {
         // A `mempty: m`-shaped result IS the class variable, so a call site's
         // expected type is its value — the "result-directed" solve. A result
-        // that merely MENTIONS the variable (`wrap: Double -> Pair a a`) is an
+        // that merely MENTIONS the variable (`wrap: Double -> Tuple2 a a`) is an
         // APPLICATION of it: taking the expected type as the solved value would
         // dispatch on the wrong key, so that shape must not qualify.
         let expected_shape =
@@ -13706,7 +13764,7 @@ mod tests {
         );
         assert!(
             !sig_result_is_bare_class_var(&expected_shape(pair_of_var), "a"),
-            "`Double -> Pair a a` only MENTIONS the class variable"
+            "`Double -> Tuple2 a a` only MENTIONS the class variable"
         );
         assert!(
             !sig_result_is_bare_class_var(
@@ -14022,7 +14080,7 @@ mod tests {
                     span: Span::new(0, 0),
                     bang: false,
                 }),
-                body: Box::new(Expr::Ref("rangeSize".into(), Span::new(0, 0))),
+                body: Box::new(Expr::Ref("rangeSize".into(), None, Span::new(0, 0))),
                 span: Span::new(0, 0),
             },
             where_decls: vec![],
@@ -14401,7 +14459,7 @@ mod tests {
 
     #[test]
     fn lambda_body_value_tuple_is_pair() {
-        // `(x , x)` with a value λ-param is a channel tuple → `Pair`, a single
+        // `(x , x)` with a value λ-param is a channel tuple → `Tuple2`, a single
         // 0→1 value channel, so the lambda body is well-typed (the tuple no
         // longer parses as two signal channels).
         let t = ty_of(r"foo = \x -> (x , x)").unwrap();
@@ -14410,7 +14468,7 @@ mod tests {
                 ValueTy::Con(name, _) => {
                     assert_eq!(name.as_str(&t.type_env), "Tuple2");
                 }
-                other => panic!("expected Pair result, got {other:?}"),
+                other => panic!("expected Tuple2 result, got {other:?}"),
             },
             other => panic!("expected Func type, got {other:?}"),
         }
@@ -14544,7 +14602,7 @@ mod tests {
         // parser binds to the node.
         let src = r"f = __gcd (h 1) (h 2); h x = x; foo = f";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        let body = p.decls.iter().find(|d| d.name() == "f").unwrap().body();
+        let body = p.decl_named("f").unwrap().body();
         let mut refs = HashSet::new();
         collect_ref_names(body, &mut refs);
         assert!(

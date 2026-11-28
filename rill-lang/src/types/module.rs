@@ -7,7 +7,7 @@
 //! * [`TextModule`] parses the text the compiler carries (`PRIMITIVES`,
 //!   `PRELUDE`, `LAZY_PRELUDE`, the FFI catalog);
 //! * [`BuiltinModule`] assembles them in Rust (the `Compiler` module, which owns
-//!   every seeded name: `Pair`, `Maybe`, `runST`, the opaque handles);
+//!   every seeded name: `Tuple2`, `Maybe`, `runST`, the opaque handles);
 //! * [`FileModule`] reads a file and parses it (a user module).
 //!
 //! The point of the trait is that the REGISTRY never asks which kind it is. It
@@ -127,7 +127,7 @@ impl Module for TextModule {
 /// A module whose declarations are assembled in Rust.
 ///
 /// The `Compiler` module is the only one today: it owns every seeded name
-/// (`Pair`, `Maybe`, `Set`, `runST`, the opaque handles). It is an ordinary
+/// (`Tuple2`, `Maybe`, `Set`, `runST`, the opaque handles). It is an ordinary
 /// module in every other respect — a name, an id, its own symbol table, and
 /// other modules import it — which is why the registry treats it like any other
 /// entry.

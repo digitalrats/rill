@@ -22,7 +22,7 @@
 //! numbering, and the sender's table may be dropped before the receiver runs.
 //!
 //! Measured: two units whose tables assign different numbers to the same name
-//! (`Pair` = `#0` in one, `#3` in the other) unify correctly after
+//! (`Tuple2` = `#0` in one, `#3` in the other) unify correctly after
 //! export/import, while the same two types compared WITHOUT the round trip fail
 //! with `cannot unify value`.
 
@@ -36,7 +36,7 @@ use super::ty::{TypeVarId, ValueTy};
 /// happens in the receiving unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundTy {
-    /// A named type applied to arguments — `Pair Double Double`, `List a`.
+    /// A named type applied to arguments — `Tuple2 Double Double`, `List a`.
     ///
     /// The name is the SPELLING, which the receiver resolves in its own table.
     Named {

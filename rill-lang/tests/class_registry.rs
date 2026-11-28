@@ -90,21 +90,30 @@ fn num_and_fractional_form_a_tower() {
 }
 
 #[test]
-fn buffer_is_a_numeric_subclass_and_reuses_the_operators() {
-    // `Buffer` declares NO operators of its own: it is a subclass of `Num`
-    // (which is itself Eq/Ord-bounded), so it uses the same vocabulary through
-    // entailment. Re-declaring `+`/`-`/… here would make `class_of_method`
-    // ambiguous and no operator would resolve.
+fn buffer_is_a_marker_class_and_a_block_is_not_a_number() {
+    // `Buffer` is a MARKER class: it declares no method and has NO superclass.
+    //
+    // It used to be `class Num b => Buffer b`, which said "a block of samples
+    // is a number". That is false, and the falsehood was observable: `abs b`,
+    // `negate b`, `b + b` and `5 :: FixedBuffer Double` all resolved through
+    // the buffer's `Num` instance to whole-block kernels whose `Eq`/`Ord`
+    // could not agree with them (measured: `value_cmp_ref` has no
+    // `(Buffer, Buffer)` arm, so ANY two blocks compared equal).
+    //
+    // The NUMERIC vocabulary is therefore NOT reachable from `Buffer` any more,
+    // and that is the property pinned here. A block is still an ordinary value
+    // — it has `Eq`/`Ord`, it can be built, read and passed — but it is not a
+    // number.
     let e = env_after_decls();
     assert!(
         methods(&e, "Buffer").is_empty(),
-        "Buffer must not re-declare operators; got {:?}",
+        "Buffer must not declare methods; got {:?}",
         methods(&e, "Buffer")
     );
-    assert_eq!(
-        class_of(&e, "Buffer").superclasses,
-        vec![("Num".to_string(), "b".to_string())],
-        "class Num b => Buffer b"
+    assert!(
+        class_of(&e, "Buffer").superclasses.is_empty(),
+        "`Buffer` must have NO superclass: a block is not a number. Got {:?}",
+        class_of(&e, "Buffer").superclasses
     );
     // `Num` declares NO superclasses: Report §9 gives `(Eq a, Show a)`, GHC
     // gives none, and rill takes the intersection (measured:
@@ -114,14 +123,30 @@ fn buffer_is_a_numeric_subclass_and_reuses_the_operators() {
         "Num must have no superclasses; got {:?}",
         class_of(&e, "Num").superclasses
     );
-    for op in ["+", "-", "*", "min", "max", "abs"] {
+    let from = top_scope(&e);
+    for (class, op) in [
+        ("Num", "+"),
+        ("Num", "*"),
+        ("Num", "abs"),
+        ("Num", "fromInteger"),
+        ("Fractional", "/"),
+    ] {
         assert!(
-            e.entails("Buffer", "Num", top_scope(&e)) || e.entails("Buffer", "Ord", top_scope(&e)),
-            "a Buffer satisfies the numeric/ordering tower that declares `{op}`"
+            !e.entails("Buffer", class, from),
+            "`Buffer` must NOT entail `{class}`, or `{op}` would be a buffer operator"
         );
     }
-    // Through OWNERSHIP: the instances reachable from the prelude chain.
-    let from = top_scope(&e);
+    // And the instances themselves are GONE, so no path reaches them.
+    assert!(
+        e.instance_of("Num", "FixedBuffer", from).is_none(),
+        "`instance Num (FixedBuffer a)` must not exist"
+    );
+    assert!(
+        e.instance_of("Fractional", "FixedBuffer", from).is_none(),
+        "`instance Fractional (FixedBuffer a)` must not exist"
+    );
+    // The `Buffer` MARKER instances still exist: that is what the FFI boundary
+    // and the element check ask about.
     let has = |k: &str| e.instance_of("Buffer", k, from).is_some();
     // The head is `Buffer (FixedBuffer a)` — §4.3.2 requires the argument to be
     // a type VARIABLE, so the element can no longer be named IN the head (GHC

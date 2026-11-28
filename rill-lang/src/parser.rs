@@ -1,6 +1,6 @@
 //! Recursive-descent + Pratt (operator-precedence) parser.
 
-use crate::ast::{Decl, Expr, Kernel, MatchArm, Module, Param, Pattern, TypeExpr};
+use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern, TypeExpr};
 use crate::error::{CompileError, Span};
 use crate::lexer::{Tok, Token};
 use crate::mode::Mode;
@@ -482,7 +482,7 @@ fn is_pattern_start(tok: &Tok) -> bool {
 
 /// Whether a type expression is a bare type VARIABLE (Haskell 2010: a lowercase
 /// name). Used to tell a partial instance head (`(Kleisli m)`) from a fully
-/// concrete one (`(Pair Int Int)`).
+/// concrete one (`(Tuple2 Int Int)`).
 fn is_type_var(te: &TypeExpr) -> bool {
     matches!(te, TypeExpr::TName(n) if n.chars().next().is_some_and(char::is_lowercase))
 }
@@ -492,9 +492,9 @@ fn is_type_var(te: &TypeExpr) -> bool {
 /// A head that binds type variables is a PARTIAL instance: it keys by its
 /// constructor (`(Kleisli m)` → `Kleisli`) and lists the bound slots in
 /// `head_args`. A head whose arguments are all concrete types is keyed by the
-/// FULL applied type (`(Pair Int Int)` → `Pair Int Int`), which is what lets
-/// `Ix Int`, `Ix (Pair Int Int)` and `Ix (Pair Int (Pair Int Int))` coexist
-/// without colliding on the `Pair` constructor.
+/// FULL applied type (`(Tuple2 Int Int)` → `Tuple2 Int Int`), which is what lets
+/// `Ix Int`, `Ix (Tuple2 Int Int)` and `Ix (Tuple2 Int (Tuple2 Int Int))` coexist
+/// without colliding on the `Tuple2` constructor.
 pub(crate) fn instance_head_key(head: &TypeExpr) -> (String, Vec<String>) {
     let ctor = match head {
         TypeExpr::TName(n) => n.clone(),
@@ -767,7 +767,26 @@ impl<'a> Parser<'a> {
         Ok(callee)
     }
 
+    /// One pattern, INCLUDING the infix cons form.
+    ///
+    /// `:` is `infixr 5` (Haskell 2010 §4.4.2), so `a : b : c` parses as
+    /// `a : (b : c)`. It is handled HERE, above the atom, because it must work
+    /// wherever a pattern is expected: the parenthesised case, a tuple component
+    /// (`([], qa : qb)`), a λ parameter, a `case` alternative. Handling it only
+    /// inside the `(`-arm — where it started — made `([], qa : qb)` a parse error
+    /// ("expected RParen, found Colon"), which is exactly the shape a generated
+    /// `Eq` arm for `data [a] = [] | a : [a]` produces.
     fn parse_pattern(&mut self) -> Result<Pattern, CompileError> {
+        let head = self.parse_pattern_atom()?;
+        if self.peek().tok == Tok::Colon {
+            self.bump();
+            let tail = self.parse_pattern()?;
+            return Ok(Pattern::Ctor(":".to_string(), vec![head, tail]));
+        }
+        Ok(head)
+    }
+
+    fn parse_pattern_atom(&mut self) -> Result<Pattern, CompileError> {
         let t = self.peek().clone();
         match &t.tok {
             Tok::Wire => {
@@ -817,12 +836,39 @@ impl<'a> Parser<'a> {
                     self.bump();
                     return Ok(Pattern::Ctor("()".to_string(), Vec::new()));
                 }
+                // `((:) x xs)` — an OPERATOR used in PREFIX position as a
+                // CONSTRUCTOR. Haskell 2010 §4.4.1 lets any operator stand in
+                // prefix position when parenthesised, but in a PATTERN only a
+                // `consym` can be a constructor, and `consym → : {symbol}`
+                // (§4.2.1). So the spelling must START WITH `:`; `((!) x xs)`
+                // is `Parse error in pattern: !` on GHC 9.10.3 (measured),
+                // because `!` is a `varsym`.
+                //
+                // The unparenthesised `(: x xs)` is also a parse error on GHC —
+                // the parentheses around the operator are what make it a
+                // constructor reference.
+                //
+                // MEASURED on GHC 9.10.3: `((:) x xs)` parses as a PATTERN and
+                // `((:+:) x y)` does too. rill accepted only the infix spelling,
+                // so a generated `deriving` body for `data [a] = [] | a : [a]`
+                // (§6.1.3) had no way to name the cons constructor.
+                if let Some(op) =
+                    bare_operator_name(&self.peek().tok).filter(|o| o.starts_with(':'))
+                {
+                    self.bump();
+                    self.eat(&Tok::RParen)?;
+                    let mut args = Vec::new();
+                    while is_pattern_start(&self.peek().tok) {
+                        args.push(self.parse_pattern()?);
+                    }
+                    return Ok(Pattern::Ctor(op.to_string(), args));
+                }
                 let p = self.parse_pattern()?;
                 // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3). It is a
                 // constructor pattern on the pair type, which rill spells
-                // `Pair`; the components are the constructor's fields, so
+                // `Tuple2`; the components are the constructor's fields, so
                 // `\(x, y) -> x` and `f (x, y) = x` bind exactly what the
-                // `Pair` record's selectors would read.
+                // `Tuple2` record's selectors would read.
                 if self.peek().tok == Tok::Comma {
                     let mut items = vec![p];
                     while self.peek().tok == Tok::Comma {
@@ -846,16 +892,8 @@ impl<'a> Parser<'a> {
                         items,
                     ));
                 }
-                // `(x : xs)` — the INFIX constructor pattern, an ordinary match
-                // (GHC: `len (_ : xs)` is `case ds of { : _ xs -> … }`, NOT
-                // sugar). `:` is right-associative, so the tail is the next
-                // pattern and the chain nests to the right.
-                if self.peek().tok == Tok::Colon {
-                    self.bump();
-                    let tail = self.parse_pattern()?;
-                    self.eat(&Tok::RParen)?;
-                    return Ok(Pattern::Ctor(":".to_string(), vec![p, tail]));
-                }
+                // `(x : xs)` needs no arm here: the infix `:` is consumed by
+                // `parse_pattern` before this atom returns.
                 self.eat(&Tok::RParen)?;
                 Ok(p)
             }
@@ -989,7 +1027,7 @@ impl<'a> Parser<'a> {
     /// a signature ends at the next declaration, so a juxtaposed type
     /// application (`Double f x` out of `f :: Double` followed by `f x = …`) must
     /// not swallow that declaration's head. Inside one source LINE a type may
-    /// still continue (`Pair Int\n    Int` stays one application).
+    /// still continue (`Tuple2 Int\n    Int` stays one application).
     fn type_arg_closes_layout(&self) -> bool {
         match self.type_layout_col {
             Some(col) => self.at_line_start() && self.cur_col() <= col,
@@ -2237,7 +2275,7 @@ impl<'a> Parser<'a> {
     /// Whether the next tokens spell a signature class context. Decided by
     /// lookahead because a parenthesized TYPE opens with the same `(`: only the
     /// shape `C v` / `(C v, …)` followed by `=>` is a context, so
-    /// `(Pair i i) -> …` falls through to the ordinary type parser.
+    /// `(Tuple2 i i) -> …` falls through to the ordinary type parser.
     fn at_sig_constraints(&self) -> bool {
         let mut i = self.skip_newlines(self.pos);
         match self.toks.get(i).map(|t| &t.tok) {
@@ -2647,7 +2685,7 @@ impl<'a> Parser<'a> {
         }
         let (class, _) = self.expect_ident()?;
         // Head: either a bare type (`List`, `Int`) or a parenthesized applied
-        // type (`(Kleisli m)`, `(Pair Int Int)`, `(Pair Int (Pair Int Int))`).
+        // type (`(Kleisli m)`, `(Tuple2 Int Int)`, `(Tuple2 Int (Tuple2 Int Int))`).
         // The head is a TYPE: a bare name (`List`, `Int`), a parenthesized
         // applied type (`(Kleisli m)`), or a BRACKETED one (`[Int]`, `[]`).
         // Haskell 2010 §4.3.2 puts no restriction on the head beyond its being a
@@ -2669,7 +2707,7 @@ impl<'a> Parser<'a> {
                 } else {
                     // `parse_paren_type` reads everything up to AND INCLUDING
                     // the closing `)`, which is exactly the state the `(` left
-                    // us in: `(a, b)` becomes `Tuple2 a b`, `(Pair Int)` an
+                    // us in: `(a, b)` becomes `Tuple2 a b`, `(Tuple2 Int)` an
                     // application, a bare `(Kleisli m)` an application too.
                     // `parse_type_atom` was wrong here — it reads ONE atom and
                     // stopped at the comma (`expected RParen, found Comma`), so
@@ -3091,30 +3129,52 @@ impl<'a> Parser<'a> {
             }
             Tok::Backslash => {
                 self.bump();
-                // A lambda is strictly unary: `\x -> body`. Multi-parameter
-                // currying lives in definitions (`foo x y = body` ≡
-                // `foo = \x -> \y -> body`) and applications (`f a b` ≡
-                // `((f a) b)`), never in a single lambda literal.
+                // Haskell 2010 §3.3, verbatim:
                 //
-                // A CHAIN of lambdas (`\a -> \b -> … -> e`) is parsed in a
-                // LOOP. Recursing once per level made the parser's stack
-                // proportional to the NESTING DEPTH: measured, a 56-lambda
-                // expression aborted the compiler on a 2 MiB stack before
-                // desugaring even started. Each level's parameter is collected
-                // and its span recorded, then the chain is rebuilt outward.
+                //     lexp  →  \ apat1 … apatn -> exp     (n ≥ 1)
+                //
+                // `n ≥ 1` is the REPORT's rule: a lambda takes one OR MORE
+                // parameters. This used to be rejected ("a lambda is strictly
+                // unary"), which refused a legal program at PARSE time — before
+                // any typing could disagree. MEASURED against GHC 9.10.3
+                // (-XHaskell2010), which accepts all of these and types the two
+                // spellings identically:
+                //
+                //     a = \x y z -> x        :: p1 -> p2 -> p3 -> p1
+                //     b = \x -> \y -> \z -> x :: p1 -> p2 -> p3 -> p1
+                //     c = map (\a b -> b)     :: [a] -> [t -> t]
+                //
+                // The CORE stays unary: `\p1 … pn -> e` is the nest
+                // `\p1 -> … -> \pn -> e` (§3.3's own translation introduces one
+                // variable per parameter). The arity is therefore SOURCE SUGAR,
+                // and accepting it costs the core nothing.
+                //
+                // Both forms are collected by ONE loop: consecutive `apat`s
+                // before a `->` are parameters of the same LEVEL, and a `\`
+                // after the `->` opens the next level. A LOOP rather than
+                // recursion, because each level would otherwise cost a stack
+                // frame: measured, a 56-lambda expression aborted the compiler
+                // on a 2 MiB stack before desugaring even started.
                 let mut levels: Vec<(Param, Option<Pattern>, Span)> = Vec::new();
-                let mut start = t.span;
                 loop {
                     // A λ-parameter is a PATTERN (Haskell 2010 §3.3: `\apat -> e`).
                     // `\x -> e` binds a variable; `\(x, y) -> e` destructures,
                     // which is the same match a `case` performs.
+                    let level_span = self.peek().span;
                     let (param, pattern) = self.parse_lambda_param()?;
-                    self.eat(&Tok::ThinArrow)?;
-                    levels.push((param, pattern, start));
+                    levels.push((param, pattern, level_span));
+                    if self.peek().tok != Tok::ThinArrow {
+                        // No `->` yet: this apat is followed by ANOTHER apat of
+                        // the SAME level (`\x y -> …`), so keep collecting. A
+                        // non-parameter here is a genuine syntax error, and
+                        // `parse_lambda_param` reports it.
+                        continue;
+                    }
+                    self.bump();
                     if self.peek().tok != Tok::Backslash {
                         break;
                     }
-                    start = self.peek().span;
+                    // `… -> \y -> …`: the next LEVEL of the nest.
                     self.bump();
                 }
                 let mut body = self.parse_expr(0, true)?;
@@ -3132,7 +3192,7 @@ impl<'a> Parser<'a> {
                         // The scrutinee name is `$`-prefixed so no source
                         // identifier can capture it.
                         Some(pat) => {
-                            let scrutinee = Expr::Ref(param.name.clone(), level_span);
+                            let scrutinee = Expr::Ref(param.name.clone(), None, level_span);
                             Expr::Lambda {
                                 param: Box::new(param.clone()),
                                 body: Box::new(Expr::Match {
@@ -3187,7 +3247,7 @@ impl<'a> Parser<'a> {
                     return Ok(ctor);
                 }
                 if self.peek().tok == Tok::Dot {
-                    let proj = self.parse_field(Expr::Ref(name, t.span), start)?;
+                    let proj = self.parse_field(Expr::Ref(name, None, t.span), start)?;
                     if is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                         // `k.unKleisli p.first` — apply a field projection as
                         // the callee (field access binds tighter than
@@ -3218,7 +3278,7 @@ impl<'a> Parser<'a> {
                     let span = t.span.merge(args.last().unwrap().span());
                     Ok(Expr::apply_chain(name, args, span))
                 } else {
-                    Ok(Expr::Ref(name, t.span))
+                    Ok(Expr::Ref(name, None, t.span))
                 }
             }
             _ => self.parse_atom(false),
@@ -3457,7 +3517,7 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 })
             }
-            Tok::Plus => Ok(Expr::Ref("+".into(), t.span)),
+            Tok::Plus => Ok(Expr::Ref("+".into(), None, t.span)),
             Tok::Minus => {
                 // A `-` directly attached to a number is a negative literal
                 // (applying unary minus to the literal); a separated `-` is the
@@ -3467,7 +3527,7 @@ impl<'a> Parser<'a> {
                 // next token. A number directly attached (no whitespace) is a
                 // negative literal.
                 let Some(next) = self.toks.get(self.pos) else {
-                    return Ok(Expr::Ref("-".into(), t.span));
+                    return Ok(Expr::Ref("-".into(), None, t.span));
                 };
                 if matches!(next.tok, Tok::Int(_) | Tok::FractionalLit(..))
                     && next.span.start == t.span.end
@@ -3486,25 +3546,25 @@ impl<'a> Parser<'a> {
                             Box::new(Expr::IntegerLit(v.clone(), next.span)),
                             t.span,
                         )),
-                        _ => Ok(Expr::Ref("-".into(), t.span)),
+                        _ => Ok(Expr::Ref("-".into(), None, t.span)),
                     }
                 } else {
-                    Ok(Expr::Ref("-".into(), t.span))
+                    Ok(Expr::Ref("-".into(), None, t.span))
                 }
             }
-            Tok::Star => Ok(Expr::Ref("*".into(), t.span)),
-            Tok::Slash => Ok(Expr::Ref("/".into(), t.span)),
-            Tok::Percent => Ok(Expr::Ref("%".into(), t.span)),
-            Tok::Hash => Ok(Expr::Ref("#".into(), t.span)),
+            Tok::Star => Ok(Expr::Ref("*".into(), None, t.span)),
+            Tok::Slash => Ok(Expr::Ref("/".into(), None, t.span)),
+            Tok::Percent => Ok(Expr::Ref("%".into(), None, t.span)),
+            Tok::Hash => Ok(Expr::Ref("#".into(), None, t.span)),
             Tok::Ident(name) => {
                 // `true` / `false` resolve to the constructors `True` /
                 // `False` they name (the Report's spelling is canonical).
                 let name = ctor_alias(&name).to_string();
                 if self.peek().tok == Tok::Dot {
-                    let proj = self.parse_field(Expr::Ref(name, t.span), t.span.start)?;
+                    let proj = self.parse_field(Expr::Ref(name, None, t.span), t.span.start)?;
                     Ok(proj)
                 } else {
-                    Ok(Expr::Ref(name, t.span))
+                    Ok(Expr::Ref(name, None, t.span))
                 }
             }
             Tok::LParen => {
@@ -3532,7 +3592,7 @@ impl<'a> Parser<'a> {
                     }
                     self.eat(&Tok::RParen)?;
                     let ctor = crate::types::ty::tuple_ctor_name(commas + 1);
-                    let callee = Expr::Ref(ctor, self.span_from(start));
+                    let callee = Expr::Ref(ctor, None, self.span_from(start));
                     // `(,) 1.0 2.0` applies the constructor, exactly like any
                     // other named constructor in value position.
                     if !arg_list
@@ -3555,7 +3615,7 @@ impl<'a> Parser<'a> {
                     let start = t.span.start;
                     self.bump(); // the operator token
                     self.bump(); // the `)`
-                    let callee = Expr::Ref(op_name.to_string(), self.span_from(start));
+                    let callee = Expr::Ref(op_name.to_string(), None, self.span_from(start));
                     // `(++) xs ys` applies the operator value, exactly like
                     // `(+) 1.0 2.0`. As an argument (`f (++)`), the callee is
                     // the whole atom.
@@ -3599,13 +3659,14 @@ impl<'a> Parser<'a> {
                         let param = implicit_section_param();
                         let op = infix_op_from_name(op_name)
                             .expect("a bare operator name always maps to an InfixOp");
-                        let body = desugar_infix_op(op, Expr::Ref(param.clone(), t.span), operand);
+                        let body =
+                            desugar_infix_op(op, Expr::Ref(param.clone(), None, t.span), operand);
                         return self.finish_section(start, param, body, arg_list);
                     }
                     // `(op e1 e2 …)`: the operator is a first-class function and
                     // the group is an ordinary application of it. `(% 1 2)` is
                     // `((% 1) 2)`, exactly the curried form GHC measures.
-                    let callee = Expr::Ref(op_name.to_string(), self.span_from(start));
+                    let callee = Expr::Ref(op_name.to_string(), None, self.span_from(start));
                     let mut args = vec![operand];
                     while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                         args.push(self.parse_atom(true)?);
@@ -3631,7 +3692,7 @@ impl<'a> Parser<'a> {
                     let param = implicit_section_param();
                     let op = infix_op_from_name(op_name)
                         .expect("a bare operator name always maps to an InfixOp");
-                    let body = desugar_infix_op(op, inner, Expr::Ref(param.clone(), t.span));
+                    let body = desugar_infix_op(op, inner, Expr::Ref(param.clone(), None, t.span));
                     return self.finish_section(start, param, body, arg_list);
                 }
                 let inner = self.parse_expr(0, false)?;
@@ -3669,7 +3730,7 @@ impl<'a> Parser<'a> {
                     {
                         let span = self.span_from(start);
                         let callee =
-                            Expr::Ref(crate::types::ty::tuple_ctor_name(items.len()), span);
+                            Expr::Ref(crate::types::ty::tuple_ctor_name(items.len()), None, span);
                         Expr::apply_to(callee, items, span)
                     }
                 } else {
@@ -3718,7 +3779,7 @@ impl<'a> Parser<'a> {
                 let span = self.span_from(start);
                 if self.peek().tok == Tok::RBracket {
                     self.bump();
-                    return Ok(Expr::Ref(crate::types::ty::LIST_TY.to_string(), span));
+                    return Ok(Expr::Ref(crate::types::ty::LIST_TY.to_string(), None, span));
                 }
                 let mut elems = Vec::new();
                 loop {
@@ -3746,7 +3807,7 @@ impl<'a> Parser<'a> {
                 // wraps it in `cons`. The span of a link is its own ARGUMENT's
                 // (`apply_chain` documents why), so each element keeps the
                 // position inference recorded it at.
-                let mut acc = Expr::Ref(crate::types::ty::LIST_TY.to_string(), span);
+                let mut acc = Expr::Ref(crate::types::ty::LIST_TY.to_string(), None, span);
                 for elem in elems.into_iter().rev() {
                     acc = Expr::apply_chain("cons", vec![elem, acc], span);
                 }
@@ -3855,45 +3916,15 @@ fn curry_decls_in(decls: &mut Vec<Decl>) {
 /// name-based applications; expression callees already parse left-associatively
 /// as juxtaposition).
 ///
-/// This walk is ALSO where a reserved kernel spelling becomes an
-/// [`Expr::Kernel`] node — the ONE point the spellings are recognised
-/// ([`Kernel::from_reserved_spelling`]). Every expression in the program,
-/// including the PRELUDE's own text, passes through here, so binding the
-/// operation to a node happens before `infer`, `reduce` and `lower` run. A
-/// name-based binding would have left a `Ref` for a pass to substitute; a node
-/// leaves nothing to substitute, which is what makes the interception-proofness
-/// a property of the AST rather than a list every pass must remember to copy.
+/// The walk that USED to bind a reserved kernel spelling to an `Expr::Kernel`
+/// node is gone with the node. A spelling is now an ordinary `Ref` that
+/// resolution answers from the compiler module that declares it (see
+/// `ir::is_reserved_primitive`), so there is nothing here to recognise and no
+/// second binding of the operation for a later pass to keep in step.
 fn curry_expr(e: &mut Expr) {
     match e {
         Expr::Apply { span, .. } => {
             let span = *span;
-            // THE KERNEL BINDING READS THE SPINE, BEFORE ANY RECURSION.
-            //
-            // A kernel is the ONE genuinely n-ary application form: its payload
-            // is a fixed operation signature, so `__gcd a b` must become
-            // `Kernel { Gcd, [a, b] }` — the whole argument list in one node.
-            //
-            // The arguments are NOT a field of this node any more (an
-            // application carries exactly one), so the list is the SPINE's:
-            // `f a b` is `Apply(Apply(Ref f, a), b)` and `flatten_apply` reads
-            // `[a, b]`. Asking the head rather than this node's callee is also
-            // what makes the OUTERMOST node the only match — a walk that
-            // recursed first would bind a one-argument kernel to the INNER node
-            // and then apply `b` to its result (measured: "`__gcd` expects 2
-            // argument(s), got 1").
-            let kernel = match e.flatten_apply() {
-                (Expr::Ref(name, _), _) => Kernel::from_reserved_spelling(name),
-                _ => None,
-            };
-            if let Some(kernel) = kernel {
-                let mut args: Vec<Expr> = e.flatten_apply().1.into_iter().cloned().collect();
-                // Each argument may itself carry a kernel application.
-                for a in args.iter_mut() {
-                    curry_expr(a);
-                }
-                *e = Expr::Kernel { kernel, args, span };
-                return;
-            }
             // Not a kernel spelling: recurse into the callee and the argument.
             if let Expr::Apply { callee, arg, .. } = e {
                 curry_expr(callee);
@@ -3944,7 +3975,7 @@ mod tests {
     /// The callee's name, for a test that asserts a NAMED application.
     fn callee_name_or_panic(callee: &Expr) -> &str {
         match callee {
-            Expr::Ref(name, _) => name.as_str(),
+            Expr::Ref(name, _, _) => name.as_str(),
             other => panic!("expected a named callee, got {other:?}"),
         }
     }
@@ -3957,7 +3988,7 @@ mod tests {
     }
     fn body(src: &str) -> Expr {
         let p = prog(src);
-        let main = p.main_decl().expect("no main decl");
+        let main = p.decl_named("main").expect("no main decl");
         main.body().clone()
     }
 
@@ -3970,7 +4001,7 @@ mod tests {
     fn curry_head(e: &Expr) -> Option<(&str, Vec<&Expr>)> {
         match e {
             Expr::Apply { callee, arg, .. } => match callee.as_ref() {
-                Expr::Ref(name, _) => Some((name.as_str(), vec![arg.as_ref()])),
+                Expr::Ref(name, _, _) => Some((name.as_str(), vec![arg.as_ref()])),
                 _ => {
                     let (name, mut collected) = curry_head(callee)?;
                     collected.push(arg.as_ref());
@@ -4054,7 +4085,7 @@ mod tests {
     #[test]
     fn parses_main_without_params() {
         let p = prog("main = 1.0 * 0.5");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         assert_eq!(main.arity(), 0);
         assert!(!matches!(main.body(), Expr::Lambda { .. }));
     }
@@ -4062,7 +4093,7 @@ mod tests {
     #[test]
     fn parses_main_with_params() {
         let p = prog("main f x = 1.0 * 0.5");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         // Haskell 2010 §4.4.3.1: `main f x = body` IS `main = \f -> \x -> body`.
         assert_eq!(main.arity(), 2);
         match main.body() {
@@ -4087,7 +4118,7 @@ mod tests {
     fn parses_main_with_where_block() {
         let p =
             prog("main = osc where { osc freq = sin freq * 0.5; lpf cut = lowpass 1.0 cut 0.7; }");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         assert_eq!(main.where_decls().len(), 2);
         // `osc freq = …` binds `freq` in the BODY's leading λ (Haskell 2010
         // §4.4.3.1) — there is no separate parameter list on the decl.
@@ -4120,7 +4151,7 @@ mod tests {
     #[test]
     fn parses_where_local_binding() {
         let p = prog("main = osc where { freq = 440; }");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         assert_eq!(main.where_decls().len(), 1);
         matches!(&main.where_decls()[0], Decl::Eval { name, .. } if name == "freq");
     }
@@ -4154,7 +4185,7 @@ mod tests {
                     Some(("cons", args)) => {
                         assert_eq!(args.len(), 2);
                         assert!(is_fl(args[0], "2.0"));
-                        assert!(matches!(args[1], Expr::Ref(r, _) if r == "list"));
+                        assert!(matches!(args[1], Expr::Ref(r, _, _) if r == "list"));
                     }
                     other => panic!("expected nested cons, got {other:?}"),
                 }
@@ -4166,7 +4197,7 @@ mod tests {
     #[test]
     fn application_uses_juxtaposition() {
         let p = prog("main = gain 1.0 2");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         match curry_head(main.body()) {
             Some(("gain", args)) => {
                 assert_eq!(args.len(), 2);
@@ -4246,12 +4277,12 @@ mod tests {
         match curry_head(&body("main = xs ++ ys ++ zs")) {
             Some(("++", args)) => {
                 assert_eq!(args.len(), 2);
-                assert!(matches!(args[0], Expr::Ref(r, _) if r == "xs"));
+                assert!(matches!(args[0], Expr::Ref(r, _, _) if r == "xs"));
                 match curry_head(args[1]) {
                     Some(("++", inner)) => {
                         assert_eq!(inner.len(), 2);
-                        assert!(matches!(inner[0], Expr::Ref(r, _) if r == "ys"));
-                        assert!(matches!(inner[1], Expr::Ref(r, _) if r == "zs"));
+                        assert!(matches!(inner[0], Expr::Ref(r, _, _) if r == "ys"));
+                        assert!(matches!(inner[1], Expr::Ref(r, _, _) if r == "zs"));
                     }
                     other => panic!("expected the right-nested append, got {other:?}"),
                 }
@@ -4267,7 +4298,7 @@ mod tests {
         match curry_head(&body("main = x : xs ++ ys")) {
             Some(("cons", args)) => {
                 assert_eq!(args.len(), 2);
-                assert!(matches!(args[0], Expr::Ref(r, _) if r == "x"));
+                assert!(matches!(args[0], Expr::Ref(r, _, _) if r == "x"));
                 match curry_head(args[1]) {
                     Some(("++", inner)) => assert_eq!(inner.len(), 2),
                     other => panic!("expected `++` in the cons tail, got {other:?}"),
@@ -4286,12 +4317,12 @@ mod tests {
         match curry_head(&body("main = xs ++ ys : zs")) {
             Some(("++", args)) => {
                 assert_eq!(args.len(), 2);
-                assert!(matches!(args[0], Expr::Ref(r, _) if r == "xs"));
+                assert!(matches!(args[0], Expr::Ref(r, _, _) if r == "xs"));
                 match curry_head(args[1]) {
                     Some(("cons", inner)) => {
                         assert_eq!(inner.len(), 2);
-                        assert!(matches!(inner[0], Expr::Ref(r, _) if r == "ys"));
-                        assert!(matches!(inner[1], Expr::Ref(r, _) if r == "zs"));
+                        assert!(matches!(inner[0], Expr::Ref(r, _, _) if r == "ys"));
+                        assert!(matches!(inner[1], Expr::Ref(r, _, _) if r == "zs"));
                     }
                     other => panic!("expected cons as the append tail, got {other:?}"),
                 }
@@ -4440,7 +4471,7 @@ mod tests {
             head = callee;
         }
         match head {
-            Expr::Ref(n, _) if n.starts_with('(') && n.ends_with(')') => Some(n.clone()),
+            Expr::Ref(n, _, _) if n.starts_with('(') && n.ends_with(')') => Some(n.clone()),
             _ => None,
         }
         .filter(|_| args > 0)
@@ -4457,7 +4488,7 @@ mod tests {
         }
         args.reverse();
         match head {
-            Expr::Ref(n, _) => {
+            Expr::Ref(n, _, _) => {
                 assert_eq!(
                     n,
                     &crate::types::ty::tuple_ctor_name(arity),
@@ -4473,11 +4504,11 @@ mod tests {
     #[test]
     fn application_arg_may_be_a_composed_expression() {
         let p = prog("main = let g = 1.0 : list in f g 2");
-        match p.main_decl().unwrap().body() {
+        match p.decl_named("main").unwrap().body() {
             Expr::Let { body, .. } => match curry_head(body) {
                 Some(("f", args)) => {
                     assert_eq!(args.len(), 2);
-                    assert!(matches!(args[0], Expr::Ref(g, _) if g == "g"));
+                    assert!(matches!(args[0], Expr::Ref(g, _, _) if g == "g"));
                     assert!(matches!(&args[1], Expr::IntegerLit(v, _) if *v == 2.into()));
                 }
                 other => panic!("expected Apply, got {other:?}"),
@@ -4490,10 +4521,10 @@ mod tests {
     fn juxtaposition_parse() {
         let p = prog("main regs = ay38910 1750000.0 regs : list");
         // `main regs = …` IS `main = \regs -> …` (Haskell 2010 §4.4.3.1).
-        let Expr::Lambda { body, .. } = p.main_decl().unwrap().body() else {
+        let Expr::Lambda { body, .. } = p.decl_named("main").unwrap().body() else {
             panic!(
                 "expected `main = \\regs -> …`, got {:?}",
-                p.main_decl().unwrap().body()
+                p.decl_named("main").unwrap().body()
             );
         };
         match curry_head(body) {
@@ -4503,11 +4534,11 @@ mod tests {
                     Some(("ay38910", args)) => {
                         assert_eq!(args.len(), 2);
                         assert!(is_fl(args[0], "1750000.0"));
-                        assert!(matches!(args[1], Expr::Ref(r, _) if r == "regs"));
+                        assert!(matches!(args[1], Expr::Ref(r, _, _) if r == "regs"));
                     }
                     other => panic!("expected ay38910 apply, got {other:?}"),
                 }
-                assert!(matches!(args[1], Expr::Ref(r, _) if r == "list"));
+                assert!(matches!(args[1], Expr::Ref(r, _, _) if r == "list"));
             }
             other => panic!("expected cons, got {other:?}"),
         }
@@ -4520,7 +4551,7 @@ mod tests {
             r#"main = f "x""#.as_bytes(),
         )
         .unwrap();
-        match p.main_decl().unwrap().body() {
+        match p.decl_named("main").unwrap().body() {
             Expr::Apply { callee, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "f");
@@ -4563,13 +4594,13 @@ mod tests {
     #[test]
     fn parses_let_expression() {
         let p = prog("main = let gain = 1.0 * 0.5 in gain");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         match main.body() {
             Expr::Let { decls, body, .. } => {
                 assert_eq!(decls.len(), 1);
                 assert_eq!(decls[0].name(), "gain");
                 match body.as_ref() {
-                    Expr::Ref(name, _) => assert_eq!(name, "gain"),
+                    Expr::Ref(name, _, _) => assert_eq!(name, "gain"),
                     _ => panic!("expected Ref"),
                 }
             }
@@ -4580,7 +4611,7 @@ mod tests {
     #[test]
     fn parses_let_with_braces() {
         let p = prog("main = let { g = 1.0 * 0.5; } in g");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         assert!(matches!(main.body(), Expr::Let { .. }));
     }
 
@@ -4640,12 +4671,12 @@ mod tests {
         // context's column (no `;`).
         let src = "main = myFilter where\n    myFilter = sin 440.0\n    gain = 1.0 * 0.5\n";
         let p = prog(src);
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         let where_decls = main.where_decls();
         assert_eq!(where_decls.len(), 2);
         assert_eq!(where_decls[0].name(), "myFilter");
         assert_eq!(where_decls[1].name(), "gain");
-        assert!(matches!(main.body(), Expr::Ref(name, _) if name == "myFilter"));
+        assert!(matches!(main.body(), Expr::Ref(name, _, _) if name == "myFilter"));
     }
 
     #[test]
@@ -4654,7 +4685,7 @@ mod tests {
         let src =
             "main = run where\n    run = do\n        write (Just 1.0) stdout\n        return ()\n";
         let p = prog(src);
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         let where_decls = main.where_decls();
         assert_eq!(where_decls.len(), 1);
         assert_eq!(where_decls[0].name(), "run");
@@ -4694,7 +4725,7 @@ mod tests {
     fn main_with_where_and_top_level() {
         let p = prog("gain = 1.0 * 0.5; main = gain where { x = 1; }");
         assert_eq!(p.decls.len(), 2);
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         assert_eq!(main.where_decls().len(), 1);
     }
 
@@ -4779,7 +4810,7 @@ mod tests {
     #[test]
     fn parse_actor_param_no_default() {
         let p = prog("main = 1.0 * ?gain");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         match curry_head(main.body()) {
             Some(("*", args)) => match args[1] {
                 Expr::ActorParam { name, default, .. } => {
@@ -4795,7 +4826,7 @@ mod tests {
     #[test]
     fn parse_actor_param_with_default() {
         let p = prog("main = 1.0 * ?gain=0.5");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         match curry_head(main.body()) {
             Some(("*", args)) => match args[1] {
                 Expr::ActorParam { name, default, .. } => {
@@ -4814,7 +4845,7 @@ mod tests {
     #[test]
     fn parse_multiple_actor_params() {
         let p = prog("main = lofi ?bitdepth=8 ?sr=44100 0.5 1.0");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         match curry_head(main.body()) {
             Some(("lofi", args)) => {
                 assert_eq!(args.len(), 4);
@@ -5091,9 +5122,9 @@ mod tests {
 
     #[test]
     fn parenthesized_type_is_not_a_constraint_context() {
-        // `(Pair i i) -> Double` starts with `(` but holds ONE type, not a
+        // `(Tuple2 i i) -> Double` starts with `(` but holds ONE type, not a
         // `C v` constraint pair — the constraint lookahead must not swallow it.
-        let sig = eval_sig("f :: (Pair i i) -> Double = f; main = 1.0");
+        let sig = eval_sig("f :: (Tuple2 i i) -> Double = f; main = 1.0");
         match &sig {
             TypeExpr::TFunc(args, _) => assert_eq!(args.len(), 1),
             other => panic!("expected an unconstrained TFunc, got {other:?}"),
@@ -5168,7 +5199,7 @@ mod tests {
         let p = prog(
             r"main = x where { foreign biquad : FixedBuffer Double -> FixedBuffer Double; x = 1.0; }",
         );
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         assert_eq!(main.where_decls().len(), 2);
         match &main.where_decls()[0] {
             Decl::Foreign { name, .. } => assert_eq!(name, "biquad"),
@@ -5229,7 +5260,7 @@ mod tests {
     #[test]
     fn parses_match_expression() {
         let p = prog(r"area x = case x of { Circle r -> r; Rect w h -> w; }; main = area");
-        let area = p.decls.iter().find(|d| d.name() == "area").unwrap();
+        let area = p.decl_named("area").unwrap();
         // `area x = …` IS `area = \x -> …` (Haskell 2010 §4.4.3.1), so the
         // match sits under the definition's own λ.
         assert!(
@@ -5245,7 +5276,7 @@ mod tests {
     #[test]
     fn parse_if_expression() {
         let p = prog("main = if true then 1.0 else 2.0;");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         // `if` is SUGAR: the parser produces the `case` it denotes (Haskell 2010
         // §3.14), so there is no `Expr::If` to match — the arms are the proof.
         let Expr::Match { arms, .. } = main.body() else {
@@ -5259,7 +5290,7 @@ mod tests {
         let p = prog(
             r"data Shape = Circle Double | Rect Double Double; main = case s of { Circle r -> r; 0 -> 0.0; _ -> 1.0; n | n > 0 -> n; };",
         );
-        let Expr::Match { arms, .. } = p.main_decl().unwrap().body() else {
+        let Expr::Match { arms, .. } = p.decl_named("main").unwrap().body() else {
             panic!("expected a match expression");
         };
         assert_eq!(arms.len(), 4, "mixed ctor/literal/wildcard/var arms");
@@ -5319,7 +5350,7 @@ mod tests {
     fn parses_field_projection() {
         let p = prog("main = p.x");
         assert!(matches!(
-            p.main_decl().unwrap().body(),
+            p.decl_named("main").unwrap().body(),
             Expr::FieldProject { .. }
         ));
     }
@@ -5328,7 +5359,7 @@ mod tests {
     fn parses_field_update() {
         let p = prog("main = p.x := 1.0");
         assert!(matches!(
-            p.main_decl().unwrap().body(),
+            p.decl_named("main").unwrap().body(),
             Expr::FieldUpdate { .. }
         ));
     }
@@ -5336,7 +5367,7 @@ mod tests {
     #[test]
     fn parses_field_access_as_argument() {
         let p = prog("main = f p.x");
-        match p.main_decl().unwrap().body() {
+        match p.decl_named("main").unwrap().body() {
             Expr::Apply { callee, arg, .. } => {
                 let name = callee_name_or_panic(callee.as_ref());
                 assert_eq!(name, "f");
@@ -5349,14 +5380,14 @@ mod tests {
     #[test]
     fn parses_lambda_literal() {
         let p = prog(r"double = \x -> x * 2.0; main = double");
-        let d = p.decls.iter().find(|d| d.name() == "double").unwrap();
+        let d = p.decl_named("double").unwrap();
         assert!(matches!(d.body(), Expr::Lambda { .. }));
     }
 
     #[test]
     fn parses_nested_lambda() {
         let p = prog(r"adder = \n -> \x -> x + n; main = adder 2.0");
-        let d = p.decls.iter().find(|d| d.name() == "adder").unwrap();
+        let d = p.decl_named("adder").unwrap();
         assert!(matches!(d.body(), Expr::Lambda { .. }));
     }
 
@@ -5378,14 +5409,14 @@ mod tests {
                 panic!("`cons` is applied to two arguments")
             };
             assert!(
-                matches!(head.as_ref(), Expr::Ref(n, _) if n.as_str() == "cons"),
+                matches!(head.as_ref(), Expr::Ref(n, _, _) if n.as_str() == "cons"),
                 "every link of a list literal is `cons`"
             );
             let _ = (expected_elem, elem);
             chain = *arg;
         }
         assert!(
-            matches!(&chain, Expr::Ref(n, _) if n.as_str() == "[]"),
+            matches!(&chain, Expr::Ref(n, _, _) if n.as_str() == "[]"),
             "the chain ends at the empty-list constructor, got {chain:?}"
         );
         // A string-keyed `{ "a": 1.0 }` is a PARSE ERROR: there is no map
@@ -5399,7 +5430,7 @@ mod tests {
         // `true` / `false` are aliases of the Prelude constructors, so they
         // parse as ordinary references to `True` / `False`.
         match body("main = true") {
-            Expr::Ref(name, _) => assert_eq!(name, "True"),
+            Expr::Ref(name, _, _) => assert_eq!(name, "True"),
             other => panic!("expected Ref(True), got {other:?}"),
         }
         match curry_head(&body("main = 1.0 < 2.0 && 3.0 > 1.0")) {
@@ -5461,8 +5492,8 @@ mod tests {
             panic!("expected a `(!)` application, got {e:?}");
         };
         assert_eq!(args.len(), 2);
-        assert!(matches!(args[0], Expr::Ref(n, _) if n == "a"));
-        assert!(matches!(args[1], Expr::Ref(n, _) if n == "i"));
+        assert!(matches!(args[0], Expr::Ref(n, _, _) if n == "a"));
+        assert!(matches!(args[1], Expr::Ref(n, _, _) if n == "i"));
     }
 
     #[test]
@@ -5474,7 +5505,7 @@ mod tests {
         };
         assert_eq!(args.len(), 2);
         assert!(matches!(curry_head(args[0]), Some(("!", inner)) if inner.len() == 2));
-        assert!(matches!(args[1], Expr::Ref(n, _) if n == "c"));
+        assert!(matches!(args[1], Expr::Ref(n, _, _) if n == "c"));
     }
 
     #[test]
@@ -5504,7 +5535,7 @@ mod tests {
                 panic!("expected a `(!)` application for `{src}`, got {e:?}");
             };
             assert_eq!(args.len(), 2, "`{src}` must desugar to a two-arg `(!)`");
-            assert!(matches!(args[0], Expr::Ref(n, _) if n == "a"));
+            assert!(matches!(args[0], Expr::Ref(n, _, _) if n == "a"));
         }
         // A numeric index parses the same way: `a!1` ≡ `(!) a 1`.
         let e = body("main = a!1");
@@ -5520,7 +5551,7 @@ mod tests {
         // `f !x = …` — the bang marker rides on the parameter, and the
         // parameter IS the body's leading λ (Haskell 2010 §4.4.3.1).
         let p = prog("main !x = 1.0");
-        let main = p.main_decl().unwrap();
+        let main = p.decl_named("main").unwrap();
         assert_eq!(main.arity(), 1);
         match main.body() {
             Expr::Lambda { param, .. } => {
@@ -5674,7 +5705,7 @@ mod tests {
             Expr::Match {
                 scrutinee, arms, ..
             } => {
-                assert!(matches!(scrutinee.as_ref(), Expr::Ref(n, _) if n == "x"));
+                assert!(matches!(scrutinee.as_ref(), Expr::Ref(n, _, _) if n == "x"));
                 assert_eq!(arms.len(), 2);
             }
             other => panic!("expected Match, got {other:?}"),

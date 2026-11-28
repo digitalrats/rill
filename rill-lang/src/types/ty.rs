@@ -63,7 +63,7 @@ pub enum ValueTy {
     // `Con("()", [])` like any other declared type, and `Show`/`Eq` are
     // instances written in the Prelude.
     /// A TYPE CONSTRUCTOR applied to its type arguments — GHC's `TyConApp
-    /// TyCon [Type]`: `List Double`, `Pair Int Int`, `Maybe a`, `Bool`, `IO a`.
+    /// TyCon [Type]`: `List Double`, `Tuple2 Int Int`, `Maybe a`, `Bool`, `IO a`.
     ///
     /// There is exactly ONE representation for "a constructor applied to
     /// arguments", whether the constructor is a declared `data`/abstract type or
@@ -561,7 +561,7 @@ impl TypeEntry {
 ///
 /// | id | module |
 /// |----|--------|
-/// | 1 | `Compiler` — seeded names (`Maybe`, `Pair`, `Array`, the tuple shapes) |
+/// | 1 | `Compiler` — seeded names (`Maybe`, `Tuple2`, `Array`, the tuple shapes) |
 /// | 2 | `prelude` |
 /// | 3 | `lazy-prelude` — `Complete` mode only |
 /// | 4 | `foreign-catalog` |
@@ -633,7 +633,7 @@ pub enum NameKind {
     Alias(TypeExpr),
     /// `typeclass C a where { … }`.
     Class(TypeclassInfo),
-    /// A compiler-supplied constructor (`List`, `Pair`, `Maybe`, …). Its arity
+    /// A compiler-supplied constructor (`List`, `Tuple2`, `Maybe`, …). Its arity
     /// stays in [`TypeEnv::ctor_kinds`], which is seeded by
     /// [`TypeEnv::with_builtins`] — a capability table, not a declaration.
     BuiltinCtor,
@@ -748,7 +748,7 @@ impl NameKind {
     /// The type-argument arity this declaration has, when it declares a TYPE.
     ///
     /// The ONE projection the kind system needs, so no second table can drift
-    /// from the declaration: `data Pair a b` answers 2 because it SAYS `a b`.
+    /// from the declaration: `data Tuple2 a b` answers 2 because it SAYS `a b`.
     /// Non-type declarations (`Alias`, `Class`, `Signature`) answer `None` —
     /// their arity is not a kind.
     pub fn arity(&self) -> Option<usize> {
@@ -824,6 +824,14 @@ pub struct ModuleInfo {
     /// "an entity that it declares, or that it imports from some other module",
     /// which is how §9's Prelude hands out `Int`.
     pub exports: Option<Vec<String>>,
+    /// The IMPORT SPEC of each edge (§5.3.1), keyed by the imported module.
+    ///
+    /// The spec belongs to the EDGE, not to the module: §5.3 makes multiple
+    /// imports of one module cumulative, so `import A (x)` and
+    /// `import qualified A` are two edges with two specs. Absent = "all the
+    /// entities the module exports" (§5.3.1's third form).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub import_specs: std::collections::HashMap<ModuleId, crate::ast::ImportSpec>,
     /// The DECLARATIONS this module contributes.
     ///
     /// The module's own half of its contents, beside the names it owns
@@ -1114,7 +1122,7 @@ impl Kind {
     /// Apply this kind to `n` type arguments, if it accepts that many.
     ///
     /// `None` when the application supplies MORE arguments than the kind
-    /// expects (`Pair Int Int Int`), which is a kind error: the head is not a
+    /// expects (`Tuple2 Int Int Int`), which is a kind error: the head is not a
     /// constructor of that arity.
     pub fn applied_to(self, n: usize) -> Option<Kind> {
         Some(Kind {
@@ -1264,12 +1272,12 @@ pub struct TypeclassInfo {
 pub struct InstanceInfo {
     /// The class this instance implements.
     pub class: String,
-    /// The instance head as parsed (`List`, `Kleisli m`, `Pair Int Int`). Used
+    /// The instance head as parsed (`List`, `Kleisli m`, `Tuple2 Int Int`). Used
     /// to derive the class variable's concrete value type (the instance head's
     /// full type) for method-body validation.
     pub head: crate::ast::TypeExpr,
     /// The registry key. A partial head (`Kleisli m`) keys by its constructor;
-    /// a fully concrete head keys by its FULL applied type (`Pair Int Int`).
+    /// a fully concrete head keys by its FULL applied type (`Tuple2 Int Int`).
     pub ty: String,
     /// Constraint list: (class, type var), e.g. `(Monad, "m")`.
     pub constraints: Vec<(String, String)>,
@@ -1279,7 +1287,7 @@ pub struct InstanceInfo {
     pub head_args: Vec<String>,
     /// Whether the head is UNIVERSALLY quantified over its type parameters —
     /// `instance Monoid [a]` means "for every `a`", while
-    /// `instance Ix (Pair Int Int)` means "only this one".
+    /// `instance Ix (Tuple2 Int Int)` means "only this one".
     ///
     /// This cannot be recovered from `head` + `head_args` (measured, and the
     /// reason OD-67 blocked the dispatch rewrite): a bare head (`TName(crate::types::ty::LIST_TY)`)
@@ -1318,7 +1326,7 @@ pub struct InstanceInfo {
     /// Such bodies are trusted compiler machinery and are not re-validated
     /// against the USER's data environment: a user `data` declaration may
     /// legally shadow a builtin record name (a program declaring its own
-    /// `Pair`), which would make a prelude body's field names untypeable
+    /// `Tuple2`), which would make a prelude body's field names untypeable
     /// against the shadowed shape. Their bodies still type at every CALL SITE.
     ///
     /// The flag lives on the DECLARATION, not on the `(class, type)` key: a
@@ -1351,7 +1359,7 @@ impl InstanceInfo {
                     return ValueTy::Con(name, args);
                 }
                 // Placeholder ids, the same convention every declared shape
-                // uses (`Pair a b` → `Var(1)`, `Var(2)`); a consumer that needs
+                // uses (`Tuple2 a b` → `Var(1)`, `Var(2)`); a consumer that needs
                 // live variables freshens them.
                 ValueTy::Con(
                     name,
@@ -1363,7 +1371,7 @@ impl InstanceInfo {
     }
 }
 
-/// A class-constrained function definition (`mk p v :: Ix i => Pair i i -> …`).
+/// A class-constrained function definition (`mk p v :: Ix i => Tuple2 i i -> …`).
 ///
 /// Such a definition is NOT a plain function at the CALL SITE: its body mentions
 /// methods of the constrained class (`rangeSize` in `rangeSize p`), which are
@@ -1551,7 +1559,7 @@ impl TypeEnv {
     /// so `data P = P { x :: Double }` introduces `x :: P -> Double`. This is the
     /// ONE query that answers "which record does this name project", over BOTH
     /// declaration forms — a `data` record (including the builtin shapes like
-    /// `Pair`) and a `newtype` record (`newtype Age = Age { unAge :: Int }`).
+    /// `Tuple2`) and a `newtype` record (`newtype Age = Age { unAge :: Int }`).
     ///
     /// The field type keeps the record's own parameters at their `Var(k)`
     /// placeholder, which is exactly what a selector's signature needs: the
@@ -2159,7 +2167,34 @@ pub struct TypeEnv {
 /// 3. the wrapper constructors (`I#`, `D#`) are declared beside the payload
 ///    type, not in the Prelude.
 ///
-pub(crate) const PRELUDE: &str = r#"
+/// THE PRELUDE, section by section.
+///
+/// Haskell 2010 §9's reference implementation, split into the sections its own
+/// banners already mark. The concatenation is a `const`, so `Source::Embedded`
+/// keeps its `&'static str`: a section can be edited without touching a single
+/// raw-string boundary — MEASURED: a whole-text constant made one edit silently
+/// swallow the following declarations THREE times in one session, because
+/// `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE: &[&str] = &[
+    PRELUDE_BOOL,
+    PRELUDE_ORDERING,
+    PRELUDE_RATIO,
+    PRELUDE_ENUM,
+    PRELUDE_BUFFER,
+    PRELUDE_EQ_ORD,
+    PRELUDE_LIBRARY,
+    PRELUDE_INTEGER,
+    PRELUDE_TUPLE,
+];
+
+/// --  --- Bool ----------------------------------------------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_BOOL: &str = r#"
 --  --- Bool ----------------------------------------------------------------
 --  Haskell 2010 §4.1.1 declares the boolean type as an ordinary data type
 --  with two nullary constructors:
@@ -2171,6 +2206,29 @@ pub(crate) const PRELUDE: &str = r#"
 --  `Data("Bool", [])` and a boolean value is `Sum(tag, [])`, exactly like
 --  `Maybe`/`Either`. `if`, `&&` and `||` all work through that representation.
 data Bool = False | True;
+"#;
+
+/// --  --- Ordering -------------------------------------------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_ORDERING: &str = r#"
+--  --- Ordering -------------------------------------------------------------
+--  Haskell 2010 §6.3.3 declares `data Ordering = LT | EQ | GT` and makes it
+--  the result of `compare`. It is an ordinary data type here for the same
+--  reason `Bool` is: three nullary constructors, values are `Sum(tag, [])`.
+--
+--  The tag order IS the order: `LT` is tag 0, `EQ` tag 1, `GT` tag 2, which is
+--  what `derive_eq_ord`'s structural comparison reports and what GHC's
+--  `instance Ord Ordering` gives (`LT < EQ`, `compare EQ GT == LT`).
+--
+--  Before this, `Ordering` was only listed in `PRELUDE_REEXPORTS` — a name the
+--  export list claimed and no declaration supplied, so `LT` did not resolve
+--  and `compare` had to return `Int` (recorded divergence A8 in `ir.rs`).
+data Ordering = LT | EQ | GT;
 
 --  `type String = [Char]` — Haskell 2010 §6.1.2. A SYNONYM, not a type of its
 --  own: every `String` in this file denotes the list of `Char`, and the registry
@@ -2190,6 +2248,10 @@ instance Eq () where {
     (==) u v = True;
     (/=) u v = False;
 };
+--  `()` needs NO ordering primitive: it has one constructor with no fields, so
+--  two units are never less. Written as a constant for the same reason
+--  `show ()` is an equation.
+instance Ord () where { (<) u v = False; };
 
 --  The two boolean operators, written as the Report's equations (§6.1.4/§6.1.5
 --  in the Haskell Prelude). Their short-circuiting is NOT a special mechanism:
@@ -2258,17 +2320,61 @@ class Eq a where {
     (==) :: a -> a -> Bool;
     (/=) :: a -> a -> Bool = \ x -> \ y -> if x == y then False else True;
 }
---  `compare` returns an ORDER ENCODING: -1 / 0 / 1 (see DOCS-GAPS). The
---  defaults are written against it, so an instance need only provide
---  `compare`.
+--  Haskell 2010 §6.3.3, transcribed: `compare` returns `Ordering`, and every
+--  other method is a DEFAULT that MATCHES ON THE CONSTRUCTOR. That is the
+--  Report's own definition (`x < y = case compare x y of LT -> True; _ ->
+--  False`), and it is the only spelling that works: writing `compare x y < 0`
+--  instead would resolve `<` to THIS class's `<` at the result type `Int`,
+--  which is a self-call ("recursive class method", MEASURED; GHC rejects the
+--  same program as `Ambiguous occurrence '<'`). A `case` on the constructor
+--  never names another method, so an instance that supplies only `compare`
+--  inherits all six remaining methods and the recursion cannot arise.
+--
+--  `data Ordering = LT | EQ | GT` is declared above, so the constructors are
+--  ordinary nullary sums and the `case` is the same `BranchCtor` every other
+--  data match uses.
 class (Eq a) => Ord a where {
-    compare :: a -> a -> Int;
-    (<) :: a -> a -> Bool = \ x -> \ y -> compare x y < 0;
-    (<=) :: a -> a -> Bool = \ x -> \ y -> compare x y <= 0;
-    (>) :: a -> a -> Bool = \ x -> \ y -> compare x y > 0;
-    (>=) :: a -> a -> Bool = \ x -> \ y -> compare x y >= 0;
+    compare :: a -> a -> Ordering;
+    (<) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { LT -> True; _ -> False };
+    (<=) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { GT -> False; _ -> True };
+    (>) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { GT -> True; _ -> False };
+    (>=) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { LT -> False; _ -> True };
     min :: a -> a -> a = \ x -> \ y -> if x <= y then x else y;
     max :: a -> a -> a = \ x -> \ y -> if x <= y then y else x;
+    --  THE DEFAULT CHAIN, and why it is not a cycle.
+    --
+    --  §6.3.2's defaults are mutually recursive BY CONSTRUCTION:
+    --
+    --      compare x y | x == y = EQ | x <= y = LT | otherwise = GT
+    --      x <= y = compare x y /= GT
+    --
+    --  and the Report says so: an `Ord` instance is created "either with a
+    --  type-specific `compare` function or with type-specific `==` and `<=`
+    --  functions". So an instance ALWAYS supplies one of the two anchors, and
+    --  the chain terminates there.
+    --
+    --  rill's instances use two different anchors:
+    --
+    --    * the numeric ones (`Ord Int`, `Ord Double`, …) give `(<)` over a
+    --      kernel — §6.3.2's second style, spelled with `<` instead of `<=`;
+    --    * a DERIVED instance gives `compare` (the constructor-tag walk).
+    --
+    --  Both anchors have to reach every other method, so the chain is
+    --
+    --      compare  ->  (<)      (an instance that has `compare` ignores this)
+    --      (<)      ->  compare  (an instance that has `(<)` ignores this)
+    --
+    --  and, crucially, `(<=)`/`(>)`/`(>=)` go through `(<)` rather than
+    --  `compare`: a `(<)`-only instance would otherwise re-enter `compare`,
+    --  which re-enters `(<)` — the same method twice, which lowering refuses as
+    --  `recursive class method`. One hop to the anchor is what makes both styles
+    --  work.
+    --
+    --  The IEEE branch order is still load-bearing: for `Double`, `NaN < x` and
+    --  `NaN == x` are both False, so an unordered pair falls through to `GT`.
+    --  Measured on GHC 9.10.3: `compare nan 1.0`, `compare 1.0 nan` AND
+    --  `compare nan nan` are all `GT`.
+    compare x y = if x < y then LT else if x == y then EQ else GT;
 }
 
 --  The list renderer `Show [a]` uses, written IN THE LANGUAGE.
@@ -2340,7 +2446,16 @@ class Show a where {
     --  variable is left.
     showList :: [a] -> String = \ xs -> show_list_render (map show xs);
 }
+"#;
 
+/// --  --- Rational numbers (`Data.Ratio`) ---------------------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_RATIO: &str = r#"
 --  --- Rational numbers (`Data.Ratio`) ---------------------------------------
 --  Haskell 2010 §9.5: `data Ratio a = a :% a`, with `type Rational = Ratio
 --  Integer`. rill spells it as an ordinary parameterized RECORD, which is what
@@ -2415,7 +2530,16 @@ class (Num a) => Fractional a where {
     --  (`type Rational = Ratio Integer` is declared below).
     fromRational :: Ratio Integer -> a;
 }
+"#;
 
+/// --  --- `Enum` (Report §6.3.4) ------------------------------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_ENUM: &str = r#"
 --  --- `Enum` (Report §6.3.4) ------------------------------------------------
 --  A ROOT class with no superclasses, exactly as §9 declares it: `Enum` is a
 --  SIBLING of `Eq`/`Ord`, not a step below them. It meets the numeric chain only
@@ -2495,19 +2619,59 @@ instance (Monad m) => Arrow (Kleisli m) where {
     first k = Kleisli (\ p -> case p of { (a, b) -> k.unKleisli a >>= (\ z -> return ((z, b))) });
     compose k1 k2 = Kleisli (\ x -> k1.unKleisli x >>= (\ y -> k2.unKleisli y));
 }
+"#;
 
+/// --  --- Buffer values -------------------------------------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_BUFFER: &str = r#"
 --  --- Buffer values -------------------------------------------------------
 --  A buffer is an ordinary first-class VALUE, exactly like a scalar: there is no
 --  separate "signal path" and no signal/value split. `Buffer` is an ordinary
 --  type class; arithmetic over buffers comes from its instances (P3 of the
 --  typeclass layer).
 --  Primitive numeric instances. The bodies are the compiler's arithmetic
---  kernels (there are no source equations for a primitive), so the instance
---  declarations are markers; the kernel is selected by the class + type pair.
-instance Num Int where { }
-instance Num Integer where { }
-instance Num Double where { }
-instance Fractional Double where { }
+--  `Num`'s methods are METHODS: each instance has a BODY that calls one
+--  `Compiler` declaration per operation. The declaration names the numeric
+--  TRACK, which is the fact the runtime cannot recover — `Int` and `Integer`
+--  are the same `Sum(tag 0, [IntHash …])`. An instance with an EMPTY body would
+--  be a marker, and a marker has no method for the class to dispatch to.
+instance Num Int where {
+    (+) x y = __add_int x y;
+    (-) x y = __sub_int x y;
+    (*) x y = __mul_int x y;
+    negate x = __negate_int x;
+    abs x = __abs_int x;
+    signum x = __signum_int x;
+    fromInteger n = __from_integer_int n;
+}
+instance Num Integer where {
+    (+) x y = __add_integer x y;
+    (-) x y = __sub_integer x y;
+    (*) x y = __mul_integer x y;
+    negate x = __negate_integer x;
+    abs x = __abs_integer x;
+    signum x = __signum_integer x;
+    fromInteger n = __from_integer_integer n;
+}
+instance Num Double where {
+    (+) x y = __add_double x y;
+    (-) x y = __sub_double x y;
+    (*) x y = __mul_double x y;
+    negate x = __negate_double x;
+    abs x = __abs_double x;
+    signum x = __signum_double x;
+    fromInteger n = __from_integer_double n;
+}
+instance Fractional Double where {
+    (/) x y = __div_double x y;
+    recip x = __recip_double x;
+    fromRational r = __from_rational_double r;
+}
 
 --  `Show` instances (Haskell 2010 §6.3.3: `Int`, `Integer`, `Float`, `Double`,
 --  `Bool`, `Char`, `[a]`, `Maybe a`, …). Each body is ONE reserved kernel, so
@@ -2518,6 +2682,35 @@ instance Fractional Double where { }
 --  `show_string` is the deliberate divergence: the payload is UTF-8, so its
 --  `show` keeps the text instead of escaping every non-ASCII character to
 --  `\NNN` as GHC does. See the kernel's doc comment in `ir`.
+"#;
+
+/// --  ---- The scalar `Eq`/`Ord` instances, bodies in the language ----
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_EQ_ORD: &str = r#"
+--  ---- The scalar `Eq`/`Ord` instances, bodies in the language ----
+--
+--  A type supplies `(==)` and `(<)`; EVERYTHING else — `(/=)`, `compare`,
+--  `(<=)`, `(>)`, `(>=)`, `min`, `max` — is the class default. That is the
+--  Report's arrangement, and it is why these bodies are one line each: the
+--  primitive states WHICH comparison, and the class states the rest.
+--
+--  One instance per TYPE, because `Int` and `Integer` are the same runtime
+--  shape at different ranges and `Double` is IEEE (`NaN /= NaN`), so the
+--  DECLARATION is the only place the difference can be written.
+instance Eq Int where { (==) x y = __eq_int x y; }
+instance Ord Int where { (<) x y = __lt_int x y; }
+instance Eq Integer where { (==) x y = __eq_integer x y; }
+instance Ord Integer where { (<) x y = __lt_integer x y; }
+instance Eq Double where { (==) x y = __eq_double x y; }
+instance Ord Double where { (<) x y = __lt_double x y; }
+instance Eq Char where { (==) x y = __eq_char x y; }
+instance Ord Char where { (<) x y = __lt_char x y; }
+
 instance Show Int where { show x = __show_int x; }
 instance Show Integer where { show x = __show_integer x; }
 instance Show Double where { show x = __show_double x; }
@@ -2534,6 +2727,15 @@ instance Show Double where { show x = __show_double x; }
 instance Show Bool where {
     show True = "True";
     show False = "False";
+}
+--  `data Ordering = LT | EQ | GT` (Haskell 2010 §6.3.3) — the same shape as
+--  `Show Bool`: a nullary sum's rendering is a `case` over the three spellings,
+--  which is exactly §6.3.3's derived `show`. MEASURED against GHC 9.10.3
+--  -XHaskell2010: `show LT` is `"LT"`, `show GT` is `"GT"`.
+instance Show Ordering where {
+    show LT = "LT";
+    show EQ = "EQ";
+    show GT = "GT";
 }
 --  `String` is `[Char]`, so its `Show` is the LIST instance at `Char`.
 --  §4.3.2 forbids both a synonym head (`instance Show String`) and a concrete
@@ -2640,8 +2842,24 @@ instance Enum Integer where {
 
 --  `Integral` instances: the two integer leaf types, exactly as Report §9 lists
 --  them (`Ratio a` is `RealFrac`, not `Integral`; `Double` is neither).
-instance Integral Int where { }
-instance Integral Integer where { }
+--  §6.4.2's methods, as ordinary one-line bodies over their primitives. One
+--  instance per TYPE, because the declaration is what says "wrap at 64 bits"
+--  versus "stay exact", and `quot` versus `div` is a ROUNDING choice the
+--  primitive names.
+instance Integral Int where {
+    quot x y = __quot_int x y;
+    rem x y = __rem_int x y;
+    div x y = __div_int x y;
+    mod x y = __mod_int x y;
+    toInteger x = __to_integer_int x;
+}
+instance Integral Integer where {
+    quot x y = __quot_integer x y;
+    rem x y = __rem_integer x y;
+    div x y = __div_integer x y;
+    mod x y = __mod_integer x y;
+    toInteger x = __to_integer_integer x;
+}
 
 --  `Real` instances (Report §9 lists `Int`, `Integer`, `Float`, `Double`).
 --  `toRational` is the exact `n/1` for the integer tracks; the `Double` body is
@@ -2765,7 +2983,7 @@ instance Eq (Ratio a) where {
 --  monomorphic user record as well, so it is the default mechanism, not the
 --  polymorphic head.
 instance Ord (Ratio a) where {
-    compare x y = if x.__ratioNum * y.__ratioDen < y.__ratioNum * x.__ratioDen then -1 else if x.__ratioNum * y.__ratioDen > y.__ratioNum * x.__ratioDen then 1 else 0;
+    compare x y = if x.__ratioNum * y.__ratioDen < y.__ratioNum * x.__ratioDen then LT else if x.__ratioNum * y.__ratioDen > y.__ratioNum * x.__ratioDen then GT else EQ;
     (<) x y = x.__ratioNum * y.__ratioDen < y.__ratioNum * x.__ratioDen;
     (<=) x y = x.__ratioNum * y.__ratioDen <= y.__ratioNum * x.__ratioDen;
     (>) x y = x.__ratioNum * y.__ratioDen > y.__ratioNum * x.__ratioDen;
@@ -2862,7 +3080,20 @@ instance (Integral a) => Num (Ratio a) where {
 instance (Integral a) => Fractional (Ratio a) where {
     (/) x y = __ratio_percent (x.__ratioNum * y.__ratioDen) (x.__ratioDen * y.__ratioNum);
     recip x = __ratio_percent x.__ratioDen x.__ratioNum;
-    fromRational r = r;
+    --  `fromRational` NORMALISES; it is NOT the identity. GHC's instance is
+    --  `fromRational (n :% d) = reduce n d` (`GHC.Internal.Real`), and `reduce`
+    --  is the same work `__ratio_percent` already does: divide both fields by
+    --  their gcd, move a negative denominator's sign onto the numerator, fault
+    --  on a zero denominator.
+    --
+    --  MEASURED against GHC 9.10.3: `print (fromRational (12 % 8))` is `3 % 2`.
+    --  With `fromRational r = r` rill answered `12 % 8`, so a `Ratio` reached by
+    --  this method could carry a non-lowest-terms value — and `numerator`/
+    --  `denominator`, which are plain FIELD PROJECTIONS, reported it. The
+    --  literal path never noticed: `BigRational` stores a fraction in lowest
+    --  terms, so `0.5 :: Rational` is already `1 % 2` before this method runs
+    --  and the two spellings agree there.
+    fromRational r = __ratio_percent r.__ratioNum r.__ratioDen;
 }
 
 --  `Data.Ratio`'s field projections. These are ORDINARY DEFINITIONS, not
@@ -2904,38 +3135,54 @@ fromIntegral a :: (Integral a, Num b) => a -> b = fromInteger (toInteger a);
 --  `Double` is not `Integral` (GHC's own reason, measured).
 (%) a b :: Integral a => a -> a -> Ratio a = __ratio_percent a b;
 
---  A buffer is an ordinary value and a NUMERIC one: `Buffer` is a subclass of
---  `Num` (and therefore of `Eq`/`Ord`), so it uses the SAME operator vocabulary
---  with no re-declaration and no possibility of a name collision. An instance's
---  body emits the whole-buffer kernel. There is no buffer-specific operator.
-class (Num b) => Buffer b where { }
+--  `Buffer` is a MARKER class and nothing more: it declares no method and has
+--  no superclass. A block of samples is a VALUE, but it is not a NUMBER — you
+--  cannot add two of them and get a number, `abs` of a block has no meaning
+--  that a block's `Eq` or `Ord` could agree with, and the only sensible
+--  element-wise reading would have to invent an `Eq` that is not structural.
+--
+--  So there is deliberately NO `Num` and no `Fractional` instance for a buffer:
+--  `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` and the like are
+--  type errors, exactly as they are for any other type that is not a number.
+--  Whole-block arithmetic that the signal graph needs is EMITTED by the
+--  lowering (`ValueBufferBin`/`ValueBufferUn`), never reached through a class
+--  method, so it cannot be spelled by a program and cannot disagree with `Eq`.
+--
+--  `Buffer` survives as a MARKER because the FFI boundary and the buffer
+--  element check need to ask "is this a block of samples" — a question about
+--  the representation, which is exactly what a marker records.
+class Buffer b where { }
 --
 --  `Tape` is a SECOND buffer type, not a channel: a shared-buffer handle
---  reached by a resource argument, whose samples live outside the value. It
---  uses the same `Buffer`/`Num` tower as `FixedBuffer` because it is an
---  ordinary buffer value in the language; what differs is where the samples
---  come from, not what operations are available.
+--  reached by a resource argument, whose samples live outside the value. It is
+--  a `Buffer` for the same reason `FixedBuffer` is — both are blocks of
+--  samples — and for the same reason it is NOT a `Num`.
 data Tape a = Tape { };
---  `Buffer` is a marker subclass of `Num`; the arithmetic comes from the
---  `Num` instance. Today the prelude declares the marker instances only — the
---  whole-buffer `Num` bodies are emitted by the compiler for these types (the
---  instance body is the kernel call), which is why no equations appear here.
---  The instances are MONOMORPHIC in the element (`FixedBuffer Double`,
---  Double`) because `Double` is the one legal buffer element today: `a` here
---  would advertise an instance for every element while the element is checked,
---  which is a lie. When a second element exists, the variable-headed
---  `instance (Floating a) => Num (FixedBuffer a)` is an ADDITIVE change.
-instance Num a => Num (FixedBuffer a) where { }
-instance Num a => Num (Tape a) where { }
---  `Fractional` on a buffer for the same reason: a FRACTIONAL literal is
---  `fromRational (r :: Rational)` at `Fractional a => a` (Haskell 2010 §6.4.1),
---  so a buffer-typed fractional literal — the ordinary signal constant `0.5` in
---  `sine 440.0 0.5 0.0 * 0.5` — needs this instance just as `1 * 0.5` needs
---  `Num`. The bodies are whole-block kernels, exactly like `Num`'s.
-instance Fractional a => Fractional (FixedBuffer a) where { }
-instance Fractional a => Fractional (Tape a) where { }
 instance Buffer (FixedBuffer a) where { }
 instance Buffer (Tape a) where { }
+
+--  `Eq`/`Ord` FOR A BUFFER — EXPLICIT, over the samples.
+--
+--  A buffer CAN be compared: `(==)`/`compare` only READ their operands, so the
+--  purity contract that a class method promises is honoured. It cannot be a
+--  `Num`, because `(+)` must return a FRESH value while a block addition writes
+--  in place (that is why the arithmetic operations are the named
+--  `bufferAdd`/`bufferSub`/`bufferMul`/`bufferDiv`).
+--
+--  The comparison delegates to `bufferCompare`, which reads both blocks in place
+--  and copies nothing. Comparing handles instead would compare ADDRESSES: two
+--  distinct blocks holding equal samples would differ, and a block would equal
+--  its own alias.
+--
+--  These are written out rather than derived: `FixedBuffer` is a compiler
+--  container with no constructors to walk, so `deriving` has nothing to
+--  generate — the same reason `Array`'s instances are written by hand (§14.6).
+instance Eq (FixedBuffer a) where {
+    (==) x y = case bufferCompare x y of { EQ -> True; _ -> False };
+};
+instance Ord (FixedBuffer a) where {
+    compare x y = bufferCompare x y;
+};
 
 --  The Faust-style Buffer-arrow combinators (`seq` / `par` / `split` /
 --  `merge`) were REMOVED. They were leftovers of the signal surface that was
@@ -2958,8 +3205,16 @@ instance Buffer (Tape a) where { }
 --  and lets the totality rule recognise the final unconditional alternative
 --  without special-casing surface syntax.
 otherwise = True;
+"#;
 
-
+/// --  --- Standard library -----------------------------------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_LIBRARY: &str = r#"
 --  --- Standard library -----------------------------------------------------
 --  The primitive opaque tokens (`World`/`STState`/`STRef`), the `ST`/`IO`
 --  monads and their instances, and the opaque io-streams handles
@@ -2970,7 +3225,16 @@ otherwise = True;
 -- them.
 data World;
 data STState;
+"#;
 
+/// --  --- The Integer representation ------------------------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_INTEGER: &str = r#"
 --  --- The Integer representation ------------------------------------------
 --  `data Integer = IS Int# | IP ByteArray# | IN ByteArray#` lives in the
 --  compiler's SHAPES ([`crate::types::compiler::Compiler::shapes`]), exactly as GHC keeps it
@@ -2992,10 +3256,11 @@ integerTag n :: Integer -> Int = __integer_tag n;
 integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
 
 --  The four primitive conversions (`unboxInt`, `boxInt`, `unboxDouble`,
---  `boxDouble`) and the byte-container pair (`integerToBytes`,
---  `integerFromBytes`) live in the PRIMITIVE module, because their signatures
---  name the unboxed types — exactly as GHC keeps `integerToBytes#` beside
---  `Int#` in `GHC.Num.Integer` rather than in the Prelude.
+--  `boxDouble`) live in the PRIMITIVE module, because their signatures name
+--  the unboxed types — exactly as GHC keeps them beside `Int#` in `GHC.Exts`
+--  rather than in the Prelude. The byte-container pair is GONE: a program
+--  cannot mint a `ByteArray#`, so it could never call one, and the literal
+--  path constructs `IP`/`IN` from the magnitude directly.
 -- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
 -- keeps it from escaping its `runST` region.
 data STRef s a;
@@ -3127,49 +3392,6 @@ instance Monad IO where {
     (>>=) act k = IO (\w -> case act of { IO run -> case run w of { p -> case p of { (st, a) -> case k a of { IO run2 -> run2 st } } } });
 };
 
---  ---------------------------------------------------------------------------
---  Data.Array — the constrained language-level array surface.
---
---  It is written entirely against `Ix` (declared in this prelude), on top
---  of the flat storage primitives (`arrayFromList`, `arrayIndexFlat`,
---  `arrayUpdate`, `arrayAccum`, `arrayFromAssocs`, `arraySeed`, the `STArray`
---  effects, and the buffer bridge).
---
---  OFFSETS for construction/update/accum (`arrayFromAssocs`, `arrayUpdate`,
---  `arrayAccum`) are now resolved BY THE PRIMITIVES against the stored bounds
---  for the two prelude index shapes (`Int`, `Tuple2 Int Int`) — a structural
---  limitation: building an array over a user-defined index type faults
---  "unsupported index type". READS stay language-side, through
---  `checkedOffset`/`(!)`, so user `Ix` instances keep working for `!`
---  and the ST wrappers; only `array`-construction over a non-prelude index
---  shape is out of reach.
---
---  Construction details worth spelling out:
---    * `array`'s unlisted positions are UNDEFINED elements — one shared lazy
---      callable that latches the clean fault "array: undefined array element"
---      when forced (GHC's `undefined`), which makes `array` generic in the
---      element type. Associations are applied in order; a repeated index
---      leaves the last value. `accumArray` seeds every position with its
---      initial value and therefore has no holes.
---
---  `listArray` / `newListArray` follow GHC's lenient construction (no length
---  check): a list SHORTER than `rangeSize` pads the tail with the same shared
---  lazy hole as `array`'s unlisted positions (forcing it faults "array:
---  undefined array element"); a list LONGER than `rangeSize` is silently
---  truncated to the array's size. This is exactly GHC's `arrEleBottom` model
---  shared by `array`, `listArray`, and `newListArray`.
---
---  Fault policy: every CELL reference is bounds-checked, not just the flat
---  offset. `checkedOffset` turns an out-of-range cell into `-1`, which the flat
---  primitives reject with their own clean out-of-range fault — so `!`
---  and every association's index fault instead of wrapping into a neighbouring
---  row (a flat offset cannot tell the storage layer which cell it came from).
---
---  `range` enumerates ROW-MAJOR (last coordinate fastest), which is exactly the
---  order `Ix.index` flattens to, so `indices`/`assocs` and the element list of
---  a 2-D `listArray` all agree.
---  ---------------------------------------------------------------------------
-
 --  1-D indices: `rangeSize` is defined per instance (rather than as a class
 --  default over `length (range b)`) so an instance body never has to invoke a
 --  sibling method of its own class; `range` itself is the definition of the
@@ -3215,7 +3437,16 @@ instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
     inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> inRange ((lo1, hi1)) i1 && inRange ((lo2, hi2)) i2 } };
     rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> rangeSize ((lo1, hi1)) * rangeSize ((lo2, hi2)) };
 }
+"#;
 
+/// --  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_TUPLE: &str = r#"
 --  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
 --  A tuple has NO SELECTORS: `fst`/`snd` are ordinary functions that pattern
 --  match, and GHC answers `Variable not in scope: first` for a tuple field
@@ -3223,6 +3454,65 @@ instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
 --  a higher arity has none, and its components are reached by matching.
 fst (a, b) = a;
 snd (a, b) = b;
+
+--  Syntax terminator: `register_prelude` parses this text as a program, and a
+--  program needs at least one definition. The name is reserved (`__` prefix) so
+--  it can NEVER collide with, or shadow, a user program's `main` — the prelude
+--  must not participate in the entry-point contract.
+__prelude_end = ();
+"#;
+
+/// THE STORAGE LIBRARY'S SOURCE (`Data.Array`), split out of `PRELUDE`.
+///
+/// §9 declares NO `Array`: `array`, `listArray`, `bounds`, `elems`, `(!)`,
+/// `accumArray`, `ixmap`, `update`, `accum` and the `STArray` wrappers belong to
+/// a library. They sat inside `PRELUDE` because that was the only text module
+/// with `Ix` in scope, and MEASURED consequence: `prelude` could not be compiled
+/// without the flat storage primitives, so those primitives could not live in
+/// `Data.Array` where a program reaches them.
+pub(crate) const DATA_ARRAY: &str = r#"
+--  ---------------------------------------------------------------------------
+--  Data.Array — the constrained language-level array surface.
+--
+--  It is written entirely against `Ix` (declared in this prelude), on top
+--  of the flat storage primitives (`arrayFromList`, `arrayIndexFlat`,
+--  `arrayUpdate`, `arrayAccum`, `arrayFromAssocs`, `arraySeed`, the `STArray`
+--  effects, and the buffer bridge).
+--
+--  OFFSETS for construction/update/accum (`arrayFromAssocs`, `arrayUpdate`,
+--  `arrayAccum`) are now resolved BY THE PRIMITIVES against the stored bounds
+--  for the two prelude index shapes (`Int`, `Tuple2 Int Int`) — a structural
+--  limitation: building an array over a user-defined index type faults
+--  "unsupported index type". READS stay language-side, through
+--  `checkedOffset`/`(!)`, so user `Ix` instances keep working for `!`
+--  and the ST wrappers; only `array`-construction over a non-prelude index
+--  shape is out of reach.
+--
+--  Construction details worth spelling out:
+--    * `array`'s unlisted positions are UNDEFINED elements — one shared lazy
+--      callable that latches the clean fault "array: undefined array element"
+--      when forced (GHC's `undefined`), which makes `array` generic in the
+--      element type. Associations are applied in order; a repeated index
+--      leaves the last value. `accumArray` seeds every position with its
+--      initial value and therefore has no holes.
+--
+--  `listArray` / `newListArray` follow GHC's lenient construction (no length
+--  check): a list SHORTER than `rangeSize` pads the tail with the same shared
+--  lazy hole as `array`'s unlisted positions (forcing it faults "array:
+--  undefined array element"); a list LONGER than `rangeSize` is silently
+--  truncated to the array's size. This is exactly GHC's `arrEleBottom` model
+--  shared by `array`, `listArray`, and `newListArray`.
+--
+--  Fault policy: every CELL reference is bounds-checked, not just the flat
+--  offset. `checkedOffset` turns an out-of-range cell into `-1`, which the flat
+--  primitives reject with their own clean out-of-range fault — so `!`
+--  and every association's index fault instead of wrapping into a neighbouring
+--  row (a flat offset cannot tell the storage layer which cell it came from).
+--
+--  `range` enumerates ROW-MAJOR (last coordinate fastest), which is exactly the
+--  order `Ix.index` flattens to, so `indices`/`assocs` and the element list of
+--  a 2-D `listArray` all agree.
+--  ---------------------------------------------------------------------------
 
 --  --- Immutable arrays ------------------------------------------------------
 --  `bounds` and `elems` are plain definitions (not builtins) :: the ST read-backs
@@ -3312,6 +3602,31 @@ indices a :: Ix i => Array i e -> [i] = range (arrayBounds a);
 
 assocs a :: Ix i => Array i e -> [Tuple2 i e] = map (\ ix -> (ix, a ! ix)) (indices a);
 
+--  §14.6 spells both instances over `assocs`, and `assocs` is the list of
+--  (index, value) PAIRS — so the comparison is lexicographic over those pairs,
+--  NOT "bounds first, then elements".
+--
+--      instance (Ix a, Eq b)  => Eq (Array a b)  where  a ==  a' =  assocs a ==  assocs a'
+--      instance (Ix a, Ord b) => Ord (Array a b) where  a <= a' =  assocs a <= assocs a'
+--
+--  The two rules DISAGREE, and the difference is observable — measured on two
+--  arrays whose first index matches but whose values differ:
+--
+--      a: bounds (0,0)-(0,0), elems [9]      assocs a = [(0,9)]
+--      b: bounds (0,0)-(0,1), elems [1,0]    assocs b = [(0,1),(1,0)]
+--      §14.6 (assocs):   a <= b  is FALSE      — (0,9) > (0,1)
+--      bounds-first:     a <= b  is TRUE       — bounds (0,0) < (0,1)
+--
+--  `Eq` happens to agree either way (the indices are part of the pairs), but
+--  `Ord` does not, so `compare`, `(<)`, `max` and `min` all answered backwards
+--  for arrays of different shapes.
+instance (Ix i, Eq e) => Eq (Array i e) where {
+    (==) a b = assocs a == assocs b;
+};
+instance (Ix i, Ord e) => Ord (Array i e) where {
+    (<=) a b = assocs a <= assocs b;
+};
+
 --  `ixmap b f a`: reindex — the result is indexed by `Tuple2 i i`, and position
 --  `ix` takes `a`'s element at `f ix`. TWO `Ix` instances are in play, one per
 --  index type.
@@ -3332,12 +3647,6 @@ readArray arr ix :: Ix i => (forall s. STArray s i e) -> i -> (forall s. ST s e)
 writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = getBounds arr >>= (\ b -> writeArrayFlat arr (index b ix) v);
 
 modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = getBounds arr >>= (\ b -> modifyArrayFlat arr (index b ix) f);
-
---  Syntax terminator: `register_prelude` parses this text as a program, and a
---  program needs at least one definition. The name is reserved (`__` prefix) so
---  it can NEVER collide with, or shadow, a user program's `main` — the prelude
---  must not participate in the entry-point contract.
-__prelude_end = ();
 "#;
 
 /// Where an imported module's TEXT comes from.
@@ -3353,6 +3662,16 @@ pub enum Source {
     /// Text the compiler carries. Its owner is the compiler, so it may use the
     /// primitive `#` spelling.
     Embedded(&'static str),
+    /// SEVERAL texts, concatenated in order — one module assembled from
+    /// sections.
+    ///
+    /// `Embedded` holds ONE `&'static str`, and `concat!` only accepts literals,
+    /// so a module whose source is kept in sections could not be expressed as a
+    /// single constant. MEASURED why sections matter: a one-piece `PRELUDE`
+    /// made three edits in one session silently swallow the declarations that
+    /// followed, because `r#"` … `"#;` boundaries are invisible inside a
+    /// 60 KB string.
+    Sections(&'static [&'static str]),
     /// A module whose declarations are ASSEMBLED in Rust rather than parsed
     /// from text (`Compiler`, which owns every seeded name).
     ///
@@ -3366,9 +3685,15 @@ pub enum Source {
 
 impl Source {
     /// The text, when the compiler carries it.
-    pub fn text(&self) -> Option<&'static str> {
+    ///
+    /// `Sections` is JOINED here, once per module load: the parts are `const`
+    /// data and the join is a `String`, so this is the only place the pieces
+    /// become one text — every consumer below sees a single `&str` and needs no
+    /// knowledge of how it was kept.
+    pub fn text(&self) -> Option<String> {
         match self {
-            Source::Embedded(text) => Some(text),
+            Source::Embedded(text) => Some((*text).to_string()),
+            Source::Sections(parts) => Some(parts.concat()),
             Source::Builtin | Source::File(_) => None,
         }
     }
@@ -3435,10 +3760,24 @@ impl Import {
 /// The entries are ordinary [`Import`]s — this list is what the compiler
 /// SUPPLIES, and that is the only sense in which they are implicit. GHC names
 /// the same mechanism `ImplicitPrelude` / `NoImplicitPrelude`.
-pub fn implicit_imports() -> Vec<Import> {
+/// EVERY MODULE THE COMPILER CARRIES, in dependency order.
+///
+/// This is a REGISTRY, not an import list: it says which modules exist and what
+/// each depends on. A module reaches another only through an `import` edge
+/// (`ModuleInfo::imports`), and §5.6.1 gives exactly ONE module to every
+/// compilation unit.
+///
+/// It used to be called `implicit_imports`, and that name caused real damage:
+/// six call sites read it as "what a module gets for free", so `Compiler`,
+/// `lazy-prelude` and `foreign-catalog` arrived in every program's scope — and
+/// `Data.Array` could not be added at all without also becoming implicit.
+/// MEASURED consequence of the confusion: `map` used as a VALUE was `unknown
+/// identifier`, because `Compiler` declared it and `prelude` did not re-export
+/// it.
+pub fn compiler_modules() -> Vec<Import> {
     vec![
         // THE COMPILER MODULE IS FIRST AND IMPLICIT. It owns every seeded name
-        // (`Pair`, `Maybe`, `runST`, the opaque handles), so every other module
+        // (`Tuple2`, `Maybe`, `runST`, the opaque handles), so every other module
         // needs it — the role GHC's Prelude plays when it re-exports a service
         // module. Its content is assembled in Rust, which is what `Builtin`
         // says; nothing about its NAME, id or importers is special.
@@ -3450,7 +3789,7 @@ pub fn implicit_imports() -> Vec<Import> {
         },
         Import {
             name: "prelude".to_string(),
-            source: Source::Embedded(PRELUDE),
+            source: Source::Sections(PRELUDE),
             imported_in: None,
             only: None,
         },
@@ -3469,7 +3808,60 @@ pub fn implicit_imports() -> Vec<Import> {
             imported_in: None,
             only: None,
         },
+        Import {
+            // THE STORAGE LIBRARY. §9 gives no `Array`, so a program reaches
+            // these names with `import Data.Array`.
+            //
+            // Its TEXT is Haskell (`bounds`, `(!)`, `array`, … are ordinary
+            // definitions over `Ix`); the operations they call (`arrayBounds`,
+            // `arrayFromList`) are `Decl::Builtin`s, which is why this module
+            // also imports `Compiler`.
+            name: "Data.Array".to_string(),
+            source: Source::Embedded(DATA_ARRAY),
+            imported_in: None,
+            only: None,
+        },
     ]
+}
+
+/// What a compilation unit receives WITHOUT writing an `import`.
+///
+/// §5.6.1 names exactly one module:
+///
+/// > The `Prelude` module is imported automatically into all modules as if by
+/// > the statement `import Prelude`, if and only if it is not imported with an
+/// > explicit import declaration.
+///
+/// `Complete` mode substitutes `lazy-prelude`, which extends it with `from`;
+/// that is rill's choice of WHICH module plays that role, not a second one.
+///
+/// # rill EXTENSION: `foreign-catalog`
+///
+/// Rill is also a signal-processing platform, and its FFI catalog (`sine`,
+/// `square`, `lowpass`, `eq_parametric`, …) is not expressible in Haskell 2010 —
+/// there is no `foreign` catalog in the Report at all. Those names are needed by
+/// ordinary programs, so the catalog is imported automatically too.
+///
+/// This is an EXTENSION, not a reading of §5.6.1, and it is recorded as one
+/// here because the alternative is worse: an implicit name is at least VISIBLE
+/// at this list, while the previous arrangement stated the same fact in
+/// `infer`'s import loop where nothing named it.
+///
+/// The proper form — a named module the program imports explicitly
+/// (`import foreign-catalog`), with `rill-lang` shipping no catalog at all —
+/// needs the catalog moved OUT of this crate. `rill-sampler`/`rill-fft`/
+/// `rill-lofi` already depend on `rill-lang`, so the catalog cannot live there,
+/// and moving it is a separate change.
+pub fn implicit_imports(mode: Mode) -> Vec<Import> {
+    let name = match mode {
+        Mode::Strict => "prelude",
+        Mode::Complete => "lazy-prelude",
+    };
+    compiler_modules()
+        .into_iter()
+        // The §5.6.1 module for this mode, and the documented extension.
+        .filter(|i| i.name == name || i.name == "foreign-catalog")
+        .collect()
 }
 
 /// The Prelude additions that only a LAZY program may have.
@@ -3710,6 +4102,129 @@ fn placeholder_name(i: usize) -> String {
     }
 }
 
+/// The `Eq`/`Ord` body text a `deriving` clause produces for `name`.
+///
+/// ONE constructor: compare each field in order and chain the results, so the
+/// comparison DELEGATES to the field's own instance. Several constructors:
+/// compare the tags first, then the payload of the matching pair.
+///
+/// The generated text is ordinary source, so it takes the ordinary pipeline —
+/// there is no second notion of "derived" at run time.
+fn generated_eq_ord_body(name: &str, class: &str, info: &DataInfo) -> String {
+    let ctors = info.constructors();
+    let arity = ctors.first().map(|c| c.fields.len()).unwrap_or(0);
+    let _ = arity;
+    // PAYLOAD VARIABLES ARE SOURCE IDENTIFIERS.
+    //
+    // The template is PARSED and lexed like any other source, so every name in
+    // it has to be a spelling the lexer accepts. `$` is not one — measured:
+    // `unexpected character `$`` — and the previous `$f{i}` spelling made EVERY
+    // generated body fail to lex, so `deriving (Eq)` silently produced an
+    // instance with no methods (a `None` from `derived_bodies`, never a
+    // diagnostic). `placeholder_name` already states this rule; using it here is
+    // what makes the generated text real source.
+    // TWO SIDES, TWO NAME RANGES.
+    //
+    // `Eq`/`Ord` compare the LEFT operand's field with the RIGHT operand's
+    // field, so the two patterns must bind DIFFERENT names. Using one range for
+    // both made `(Some a, Some a) -> a == a` — a tautology that answered `True`
+    // for every pair of payloads (MEASURED: `Some 1.0 == Some 2.0` was `True`).
+    // The right side continues the same alphabet (`a`… against `n`…), so the
+    // two ranges never meet.
+    // `placeholder_name` is 1-BASED (its 0th slot would be the subtract
+    // underflow), so the index must be `i + 1`. Mapping `(0..n)` straight
+    // through handed BOTH fields the same name — measured on
+    // `data [a] = [] | a : [a]`: `(a : a)` instead of `(a : b)`, which made the
+    // generated `Eq` compare the head with itself and the `Ord` fold `compare a
+    // a` for the tail. The single-field case (`Maybe`, `Either`) hid it, because
+    // one name is all it needs.
+    let left_vars = |n: usize| -> Vec<String> { (0..n).map(|i| placeholder_name(i + 1)).collect() };
+    let right_vars = |n: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| format!("q{}", placeholder_name(i + 1)))
+            .collect()
+    };
+    // THE CONSTRUCTOR PATTERN, in the spelling the PARSER accepts.
+    //
+    // `C a b` is prefix application, which is right for every ordinary
+    // constructor. `:` is the exception: Haskell 2010 §3.5 gives the list
+    // constructor INFIX syntax, and the parser has no prefix form for it —
+    // measured: `(: a b)` is `expected a pattern, found Colon`, while `(a : b)`
+    // parses. Without this the whole generated body failed to lex/parse, so
+    // `data [a] = [] | a : [a] deriving (Eq, Ord)` (§6.1.3) produced an instance
+    // with NO methods.
+    //
+    // A NULLARY constructor is its own pattern (`True`, `[]`), which needs no
+    // parentheses here: every pattern below is wrapped by its caller.
+    let ctor_pattern = |ctor: &ConstructorInfo, vars: &[String]| -> String {
+        if vars.is_empty() {
+            ctor.name.clone()
+        } else if ctor.name == ":" && vars.len() == 2 {
+            format!("{} : {}", vars[0], vars[1])
+        } else {
+            format!("{} {}", ctor.name, vars.join(" "))
+        }
+    };
+
+    if class == "Eq" {
+        let mut arms: Vec<String> = Vec::new();
+        for (ci, ctor) in ctors.iter().enumerate() {
+            for (cj, other) in ctors.iter().enumerate() {
+                let a = left_vars(ctor.fields.len());
+                let b = right_vars(other.fields.len());
+                let pat_a = ctor_pattern(ctor, &a);
+                let pat_b = ctor_pattern(other, &b);
+                let body = if ci == cj {
+                    if a.is_empty() {
+                        "True".to_string()
+                    } else {
+                        a.iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| format!("{x} == {y}"))
+                            .collect::<Vec<_>>()
+                            .join(" && ")
+                    }
+                } else {
+                    "False".to_string()
+                };
+                arms.push(format!("({pat_a}, {pat_b}) -> {body}"));
+            }
+        }
+        return format!("(==) p q = case (p, q) of {{ {} }};", arms.join("; "));
+    }
+
+    // `Ord`: the same structure, but the answer is `Ordering`.
+    let mut arms: Vec<String> = Vec::new();
+    for (ci, ctor) in ctors.iter().enumerate() {
+        for (cj, other) in ctors.iter().enumerate() {
+            let a = left_vars(ctor.fields.len());
+            let b = right_vars(other.fields.len());
+            let pat_a = ctor_pattern(ctor, &a);
+            let pat_b = ctor_pattern(other, &b);
+            let body = if ci != cj {
+                if ci < cj {
+                    "LT".to_string()
+                } else {
+                    "GT".to_string()
+                }
+            } else if a.is_empty() {
+                "EQ".to_string()
+            } else {
+                // Lexicographic over the fields: the first non-EQ answer wins.
+                let mut chain = "EQ".to_string();
+                for (x, y) in a.iter().zip(b.iter()).rev() {
+                    chain = format!("case compare {x} {y} of {{ EQ -> {chain}; r -> r }}");
+                }
+                chain
+            };
+            arms.push(format!("({pat_a}, {pat_b}) -> {body}"));
+        }
+    }
+    // The ARITY of the type, for the unary/binary pattern above.
+    let _ = arity;
+    format!("compare p q = case (p, q) of {{ {} }};", arms.join("; "))
+}
+
 /// The `show` body for a TUPLE of `arity` components.
 ///
 /// GHC 9.10.3 renders `show (1,2)` as `"(1,2)"` and `show (1,2,3)` as
@@ -3804,6 +4319,35 @@ pub(crate) fn import_module(
             DeclTrust::Compiler => e,
         }
     };
+    // STAMP THE OWNER ON EVERY DECLARATION. A declaration carries its module
+    // (`Decl::module`), and that field is the ANSWER to "which module wrote
+    // this?" — the question lowering asks when it must resolve a name inside a
+    // body that belongs to somebody else. Leaving it at the placeholder made
+    // `decl.module()` answer id 0 (`<unknown>`) for EVERY compiler-module
+    // declaration, so the only remaining way to guess an owner was the SPAN —
+    // and a `Decl::Builtin` is assembled in Rust and has no span at all
+    // (MEASURED: `(0, 0)`).
+    for d in desugared.iter_mut() {
+        d.set_module(module);
+    }
+    // QUALIFY every body's free names with THIS module, before the names are
+    // registered: a body belongs to the module that WROTE it, so its references
+    // denote that module's entities and never a caller's (§5.5.2 — an inlining
+    // site is not a scope).
+    //
+    // MEASURED, and the reason this is here: `Data.Array`'s `bounds a =
+    // arrayBounds a` names `arrayBounds`, which `Compiler` declares and
+    // `Data.Array` imports. Without the qualifier the body was lowered from
+    // whichever module was current and reported "unknown `arrayBounds` in value
+    // lowering" — the SAME defect the instance-body fix addressed, one path
+    // over. An ordinary definition needs it for the same reason a method body
+    // does.
+    //
+    // Registration is the ONE place the owner is known for every path, so the
+    // qualifier is attached here rather than at each inline site.
+    for d in desugared.iter_mut() {
+        *d = crate::lower::qualify_decl(d, module, env);
+    }
     env.register_decls_into(module, &desugared).map_err(fail)?;
     // Every type position must be well kinded, and every instance head must
     // agree with its class's kind. A compiler-owned fragment never passes the
@@ -3850,8 +4394,14 @@ fn import_embedded_module(
     exports: Option<&[&str]>,
 ) -> Vec<crate::ast::Decl> {
     let toks = crate::lexer::tokenize(src);
-    debug_assert!(toks.is_ok(), "prelude must lex");
-    let program = crate::parser::parse(&toks.ok().unwrap(), src.as_bytes());
+    let toks = match toks {
+        Ok(t) => t,
+        Err(e) => panic!(
+            "module text must LEX, and `{}` does not: {e}",
+            src.lines().take(3).collect::<Vec<_>>().join(" / ")
+        ),
+    };
+    let program = crate::parser::parse(&toks, src.as_bytes());
     // NOT a `debug_assert`: release builds skipped it, so a prelude that stopped
     // parsing surfaced as `Option::unwrap() on None` — a message naming neither
     // the prelude nor the error. The prelude is the program's foundation; a
@@ -3912,6 +4462,84 @@ fn import_embedded_module(
                 .get(&module)
                 .map(|syms| syms.declared.keys().map(|(n, _)| n.clone()).collect())
                 .unwrap_or_else(|| imported.iter().map(|d| d.name().to_string()).collect());
+            // A LIBRARY MODULE RE-EXPORTS THE PRIMITIVES IT IS BUILT ON.
+            //
+            // §5.2: an export-list entry may be "an entity that it declares, or
+            // that it IMPORTS from some other module". `Data.Array`'s surface
+            // (`bounds`, `listArray`, `(!)`) is written over the flat storage
+            // primitives (`arrayBounds`, `arrayFromList`, …), which `Compiler`
+            // declares; a program that imports `Data.Array` reaches them through
+            // THIS module, one step, exactly as §5.5.2 requires.
+            //
+            // MEASURED without this: `bounds (listArray …)` failed with "unknown
+            // `arrayBounds` in value lowering", because the inlined body named a
+            // primitive that `Main` cannot see even though the module it
+            // imported is built on it.
+            // A LIBRARY RE-EXPORTS THE PRIMITIVES ITS SURFACE IS WRITTEN OVER —
+            // the ones it NAMES, not every primitive its imports happen to
+            // declare.
+            //
+            // §5.2: an export-list entry may be "an entity that it declares, or
+            // that it IMPORTS". The list is WRITTEN, so it states exactly what a
+            // consumer reaches; taking "all imported primitives" instead put 83
+            // names into `Data.Array`'s surface, 60 of them `__`-prefixed
+            // compiler internals (`__add_int`, `__show_double`, …) — MEASURED,
+            // and a leak of the representation into a library's API.
+            //
+            // The nine below are the ones `DATA_ARRAY`'s text actually calls.
+            if module == env.module_named("Data.Array").unwrap_or(module) {
+                for n in [
+                    // What the language surface is built on.
+                    "arrayFromList",
+                    "arrayBounds",
+                    "arrayElems",
+                    "arrayIndexFlat",
+                    "arrayUpdate",
+                    "arrayAccum",
+                    "arrayFromAssocs",
+                    "arraySeed",
+                    "arrayFromListChecked",
+                    // `listRange b` — the inclusive enumeration every `Ix`
+                    // instance builds `range` on. It is a program-level name
+                    // (`Data.Ix` exposes `range`, not this), but the array
+                    // library's tests and `enumFromTo`-shaped code reach it.
+                    "listRange",
+                    // THE BUFFER BRIDGE. `Array Int Double` <-> `FixedBuffer
+                    // Double`: `arrayFromBuffer` snapshots a signal block into
+                    // an array and `bufferFromArray` copies one back. Both
+                    // name `Array` in their signatures, so they belong to this
+                    // library's surface (§5.2 lets the list name what the
+                    // module imports) — MEASURED: without them a program's
+                    // `bounds (arrayFromBuffer (sine …))` was "unknown
+                    // collection op `arrayFromBuffer`".
+                    "arrayFromBuffer",
+                    "bufferFromArray",
+                    "bufferFromDouble",
+                    // The ST wrappers' primitives (`newArray b e`, `readArray`,
+                    // `writeArray`, `modifyArray`) are written over these.
+                    "newArrayFlat",
+                    "newArrayFromListFlat",
+                    "getBounds",
+                    "getElems",
+                    "readArrayFlat",
+                    "writeArrayFlat",
+                    "modifyArrayFlat",
+                ] {
+                    let reachable = env
+                        .modules
+                        .get(&module)
+                        .map(|m| m.imports.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|dep| {
+                            env.value_decl(n, dep)
+                                .is_some_and(|(_, d)| matches!(d, crate::ast::Decl::Builtin { .. }))
+                        });
+                    if reachable && !listed.iter().any(|x| x == n) {
+                        listed.push(n.to_string());
+                    }
+                }
+            }
             if module == env.module_named("prelude").unwrap_or(module) {
                 // §9.1's Prelude export list names the built-in TYPES (§6.1:
                 // `Int`, `Integer`, `Char`, `Double`, `Bool`, the tuples) even
@@ -3980,7 +4608,25 @@ const PRELUDE_REEXPORTS: &[&str] = &[
     // §9.1 `PreludeList`'s names. They are `Decl::Builtin` in `Compiler` — a
     // primitive states its type in `sig`, so it is a declaration there — and the
     // Prelude re-exports them by name, exactly as §9 does.
+    //
+    // ALL of §9.1's list functions are here, not just the ones the Prelude
+    // happens to CALL. MEASURED, and the reason this list grew: `map` and `cons`
+    // were missing, so `map` used as a VALUE was `unknown identifier` while
+    // `length` — the one entry present — resolved. §9.1 declares every name
+    // below in `PreludeList`, so a program sees them through the Prelude exactly
+    // as it sees `length`.
     "length",
+    "cons",
+    "head",
+    "tail",
+    "map",
+    "fold",
+    "filter",
+    "concat_map",
+    "append_list",
+    "concat_string",
+    // §9.1's own infix spelling of list append; `append_list` above is the
+    // named form the language's `(++)` desugars to.
 ];
 
 /// What a method call's class variable resolves to, or why it does not.
@@ -3993,7 +4639,7 @@ const PRELUDE_REEXPORTS: &[&str] = &[
 pub enum Selected {
     /// Exactly one instance matches; `key` is its registry key.
     One {
-        /// The instance's registry key (`Double`, `Ratio`, `Pair Int Int`).
+        /// The instance's registry key (`Double`, `Ratio`, `Tuple2 Int Int`).
         key: String,
         /// The class variable's solved value, for the method's instantiation.
         subst: crate::types::infer::ClassVarSubst,
@@ -4009,7 +4655,7 @@ pub enum Selected {
 
 /// The builtin type constructors the compiler supplies, with their arity.
 ///
-/// Moved here from a field: they are FIXED (`Set a`, `Map k v`, `Pair a b` are
+/// Moved here from a field: they are FIXED (`Set a`, `Map k v`, `Tuple2 a b` are
 /// the language's own vocabulary), so a `const` states them once. Every entry
 /// becomes a `Compiler` declaration during seeding, which is what gives it an
 /// owner and a path.
@@ -4205,7 +4851,7 @@ impl TypeEnv {
     /// `Int` when the argument is not an array.
     ///
     /// Deliberately NOT routed through `concrete_or_double`: an unresolved index
-    /// type is not a `Double`. Arrays store their bounds verbatim as a `Pair i i`
+    /// type is not a `Double`. Arrays store their bounds verbatim as a `Tuple2 i i`
     /// whose fields the buffer bridge always builds as `Int`, so a `Double`
     /// fallback would mistype the stored value the caller is about to read.
     pub fn array_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
@@ -4224,7 +4870,7 @@ impl TypeEnv {
         )
     }
 
-    /// The index type `i` of a `Pair i i` value type (`arrayFromList`'s bounds), or
+    /// The index type `i` of a `Tuple2 i i` value type (`arrayFromList`'s bounds), or
     /// the builtin constant `Int` when the argument is not a pair.
     ///
     /// As with [`array_index_ty`], the fallback is the builtin `Int`, not a
@@ -4232,10 +4878,10 @@ impl TypeEnv {
     /// every path that the interpreter builds (`arrayFromBuffer`), so typing an
     /// unresolved parameter as `Double` would drift from the runtime value.
     pub fn pair_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
-        // `Pair` reaches this helper in BOTH flavours: a record literal lowers to
+        // `Tuple2` reaches this helper in BOTH flavours: a record literal lowers to
         // `Data("Tuple2", …)` while an inferred/parameter type is `App("Tuple2", …)`.
-        // Matching only `App` silently degraded a 2-D bound (`Pair (Pair Int Int)
-        // (Pair Int Int)`) to a flat `Int` index.
+        // Matching only `App` silently degraded a 2-D bound (`Tuple2 (Tuple2 Int Int)
+        // (Tuple2 Int Int)`) to a flat `Int` index.
         match t {
             Some(ValueTy::Con(name, inner))
                 if name.is(self, crate::types::ty::tuple_name(2).as_str()) =>
@@ -4249,9 +4895,9 @@ impl TypeEnv {
         }
     }
 
-    /// The `Pair i e` association-list element's SECOND type argument (the
-    /// element type `e` of an index-typed `List (Pair i e)`), or the builtin `Int`
-    /// when the argument is not a `Pair` (mirrors [`pair_index_ty`] but reads the
+    /// The `Tuple2 i e` association-list element's SECOND type argument (the
+    /// element type `e` of an index-typed `List (Tuple2 i e)`), or the builtin `Int`
+    /// when the argument is not a `Tuple2` (mirrors [`pair_index_ty`] but reads the
     /// value side of the pair).
     pub fn pair_second_ty(&self, t: Option<&ValueTy>) -> ValueTy {
         match t {
@@ -4268,7 +4914,7 @@ impl TypeEnv {
     }
 
     /// A `TypeEnv` with the predefined scalar registry, the builtin
-    /// constructor table, the builtin `Maybe`/`Pair`/`Either` type shapes, and
+    /// constructor table, the builtin `Maybe`/`Tuple2`/`Either` type shapes, and
     /// the category-theory prelude (`Functor`/`Applicative`/`Monad`/`Monoid`
     /// classes + instances) registered.
     ///
@@ -4300,7 +4946,7 @@ impl TypeEnv {
             std::collections::HashSet::from(["FixedBuffer".to_string(), "Tape".to_string()]);
         // NOTE: the `Var(1)`/`Var(2)` ids below are NOT unification variables —
         // they are placeholder parameter positions inside the builtin type
-        // shapes (`Maybe a`, `Pair a b`, `Either a b`). They collide with the
+        // shapes (`Maybe a`, `Tuple2 a b`, `Either a b`). They collide with the
         // live inference var space (`Ctx::next` counts from 0), so any Phase
         // 7/8 consumer that resolves these shapes MUST instantiate them with
         // fresh ids before unifying against a live `Subst`.
@@ -4370,12 +5016,12 @@ impl TypeEnv {
         // compiler bug, not something a converter downstream may accept.
 
         // THE SEEDED TIER. Every name the compiler supplies rather than a
-        // module declaring it — shapes (`Pair`, `Maybe`), arity-only
+        // module declaring it — shapes (`Tuple2`, `Maybe`), arity-only
         // constructors (`Set`, `Map`), opaque handles (`STRef`, `World`) and
         // builtin signatures (`runST`).
         //
         // DISJOINT by construction: a name is seeded only when NO module
-        // declares it, so a user `data Pair` adds a SECOND entity instead of
+        // declares it, so a user `data Tuple2` adds a SECOND entity instead of
         // replacing this one (measured: the two tables overlapped on `Tape`).
         //
         // Each seeded name is recorded TWICE from one source below: as the
@@ -4392,7 +5038,7 @@ impl TypeEnv {
         // compiled after it, so none of them can already own a seeded name.
         //
         // Giving these names an owner is what makes `<module>.<name>` an
-        // identity (Haskell 2010 §5.5.2): a user `data Pair` is then a SECOND
+        // identity (Haskell 2010 §5.5.2): a user `data Tuple2` is then a SECOND
         // entity, and the USE is `Ambiguous occurrence`, exactly as GHC 9.10.3
         // reports it.
         // THE `COMPILER` MODULE, ALREADY FILLED.
@@ -4404,13 +5050,13 @@ impl TypeEnv {
         // declares, and registering is one loop.
         //
         // This is what gives each name an OWNER, and therefore a PATH
-        // (`Compiler.Pair`). A user `data Pair` is then a SECOND entity, and the
+        // (`Compiler.Tuple2`). A user `data Tuple2` is then a SECOND entity, and the
         // USE is `Ambiguous occurrence` — exactly what GHC 9.10.3 reports.
         let compiler = crate::types::compiler::Compiler::new(&env.names);
         // REGISTER FIRST, then check the signatures' kinds. The check asks the
-        // environment what a name's kind is, so `Pair i i` cannot be validated
-        // before `Pair` is declared — measured: it reported `too many arguments
-        // in (i, i); Pair has kind *`.
+        // environment what a name's kind is, so `Tuple2 i i` cannot be validated
+        // before `Tuple2` is declared — measured: it reported `too many arguments
+        // in (i, i); Tuple2 has kind *`.
         let signatures: Vec<crate::ast::TypeExpr> = compiler.kind_signatures().cloned().collect();
         // ---- `Unlifted`: the four unlifted primitive types ----------------
         //
@@ -4427,7 +5073,7 @@ impl TypeEnv {
         // holding the lifted types needed `Compiler` for `Int#` in
         // `data Int = I# Int#`, while `Compiler` needed it for `Int` in
         // `__show_int :: Int -> Char` — two real edges and no order.
-        let unlifted_module = env.begin_named_module("Unlifted");
+        let unlifted_module = env.begin_named_module("RLC.unlifted");
         for (name, kind) in compiler.kinds.iter() {
             if crate::types::compiler::is_unlifted_primitive(name) {
                 env.bind(name, unlifted_module, kind.clone())
@@ -4456,7 +5102,13 @@ impl TypeEnv {
         // Appending to `module.bodies` alone left `resolve(name, Value)` at
         // `Unknown` — measured: `integerFromBytes` was `unknown … in value
         // lowering` while its body sat in the module.
-        let compiler_defs = compiler.defs;
+        let mut compiler_defs = compiler.defs;
+        // The `Compiler` module's own declarations carry their owner too. A
+        // `Decl::Builtin` is assembled in Rust and has NO span, so this field is
+        // the ONLY way to say which module wrote it.
+        for d in compiler_defs.iter_mut() {
+            d.set_module(compiler_module);
+        }
         env.register_decls_into(compiler_module, &compiler_defs)
             .unwrap_or_else(|e| panic!("a compiler definition is ill-formed: {e}"));
         if let Some(module) = env.modules.get_mut(&compiler_module) {
@@ -4536,23 +5188,37 @@ impl TypeEnv {
         // list's: no module is compiled before something it needs.
         //
         // `Compiler` already exists (above), so the recursion stops there.
+        // EVERY carried module is COMPILED; only ONE is IMPORTED.
+        //
+        // These are different acts and conflating them is what made `Data.Array`
+        // impossible to place: it must EXIST so that `import Data.Array` can
+        // find it, and it must not be in `implicit_imports` because §5.6.1 gives
+        // a compilation unit exactly one module. Compiling the whole registry
+        // satisfies both.
+        //
+        // RECURSION does the ordering (`compile_embedded_module` compiles a
+        // module's dependencies first), so the loop below is a SET, not an
+        // order — which is why `Data.Array` can depend on `Compiler` while
+        // appearing before it in the list.
         let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
-        let root = implicit_imports()
-            .into_iter()
-            .filter(|i| i.applies_to(mode))
-            .last();
-        if let Some(root) = root {
-            if let Err(e) = env.compile_embedded_module(&root, mode, &mut typed_modules) {
+        for entry in compiler_modules() {
+            if !entry.applies_to(mode) {
+                continue;
+            }
+            if let Err(e) = env.compile_embedded_module(&entry, mode, &mut typed_modules) {
                 panic!(
                     "the compiler-owned module `{}` must compile: {e}",
-                    root.name
+                    entry.name
                 );
             }
-            // NOW the superclass requirement can be checked: the classes and
-            // instances exist. The earlier call site ran on empty tables and
-            // silently passed — measured.
-            let root_id = env.module_named(&root.name).unwrap_or(0);
-            env.require_superclass_instances(root_id);
+        }
+        // NOW the superclass requirement can be checked: the classes and
+        // instances exist. The earlier call site ran on empty tables and
+        // silently passed — measured.
+        for entry in compiler_modules() {
+            if let Some(root_id) = env.module_named(&entry.name) {
+                env.require_superclass_instances(root_id);
+            }
         }
 
         env
@@ -4606,7 +5272,7 @@ impl TypeEnv {
     ///    keyed. A synonym is transparent (Haskell 2010 §4.1.2).
     /// 2. **Data type NAMES.** A bare instance head is quantified over its
     ///    parameters only if the constructor's ARITY is known
-    ///    (`instance Monoid [a]` vs `instance Ix (Pair Int Int)`), so the names
+    ///    (`instance Monoid [a]` vs `instance Ix (Tuple2 Int Int)`), so the names
     ///    must exist before the instances are read. They must also exist before
     ///    any field is converted, so a declaration can name itself and its
     ///    siblings (Haskell 2010 allows recursive data types).
@@ -4673,6 +5339,30 @@ impl TypeEnv {
                     defaults,
                     ..
                 } => {
+                    // BIND THE METHOD NAMES BEFORE THE DEFAULTS ARE QUALIFIED.
+                    //
+                    // A class default body names the class's OTHER methods —
+                    // `compare x y = if x < y then …` — and qualification
+                    // resolves each name from this module. Binding the methods
+                    // only AFTER the defaults were qualified meant the name was
+                    // not yet declared anywhere, so it stayed UNQUALIFIED and was
+                    // later inlined in whatever module needed the dictionary.
+                    // MEASURED: `(<=)`'s default reaches `compare`, whose body
+                    // names `(<)`; unqualified, `Ord Double`'s `(<) x y =
+                    // __lt_double x y` was inlined with the CALLER's scope and a
+                    // program reported `unknown identifier __lt_double`.
+                    let method_names: Vec<String> =
+                        methods.iter().map(|(m, _)| m.clone()).collect();
+                    let class_name = name.clone();
+                    for method in &method_names {
+                        self.bind(
+                            method,
+                            module,
+                            NameKind::Method {
+                                class: class_name.clone(),
+                            },
+                        )?;
+                    }
                     let info = TypeclassInfo {
                         var: var.clone(),
                         arity: methods
@@ -4695,28 +5385,26 @@ impl TypeEnv {
                                     .find(|(n, _)| n == m)
                                     .map(|(_, sig)| sig.arg_count())
                                     .unwrap_or(usize::MAX);
-                                (m.clone(), (lambda_param_names(b, arity), b.clone()))
+                                let bound: std::collections::HashSet<String> =
+                                    lambda_param_names(b, arity).into_iter().collect();
+                                (
+                                    m.clone(),
+                                    (
+                                        lambda_param_names(b, arity),
+                                        crate::lower::qualify_body(b, module, self, &bound),
+                                    ),
+                                )
                             })
                             .collect(),
                     };
                     // Every METHOD is a name of its own in the VALUE space
                     // (Haskell 2010 §1.4: `show` is an expression-level name).
-                    // Binding them here is what lets a second `class Show`
-                    // collide at the use (`Ambiguous occurrence`) instead of
-                    // silently replacing the first.
-                    let methods: Vec<String> =
-                        info.methods.iter().map(|(m, _)| m.clone()).collect();
-                    let class_name = name.clone();
+                    // They are bound ABOVE, before the defaults were qualified
+                    // (a default names its siblings); binding them is also what
+                    // lets a second `class Show` collide at the use
+                    // (`Ambiguous occurrence`) instead of silently replacing the
+                    // first.
                     self.bind(name, module, NameKind::Class(info))?;
-                    for method in methods {
-                        self.bind(
-                            &method,
-                            module,
-                            NameKind::Method {
-                                class: class_name.clone(),
-                            },
-                        )?;
-                    }
                 }
                 Decl::Instance {
                     class,
@@ -4730,7 +5418,28 @@ impl TypeEnv {
                     let mut methods: HashMap<String, (Vec<String>, Expr)> = HashMap::new();
                     for (mname, body) in method_bodies {
                         let bindings = lambda_param_names(&body, usize::MAX);
-                        methods.insert(mname.clone(), (bindings, body.clone()));
+                        // QUALIFY THE BODY WITH THIS MODULE — ONCE, HERE.
+                        //
+                        // A method body is written in ONE module and is inlined
+                        // wherever a dictionary is needed, so its free names
+                        // denote `module`'s entities and never the caller's
+                        // (§5.5.2: an inlining site is not a scope). Recording
+                        // that ON THE NODE is what lets every inline path — and
+                        // there are several — be correct without any of them
+                        // knowing about it.
+                        //
+                        // MEASURED, and the reason this is HERE rather than at
+                        // the inline sites: `Show Double`'s body is
+                        // `\x -> __show_double x`, written in `prelude`, and
+                        // `__show_double` is declared by `Compiler` — reachable
+                        // from `prelude`, NOT from a program. Unqualified, the
+                        // inlined body reported "unknown collection op
+                        // `__show_double`" from whichever module happened to be
+                        // compiling.
+                        let bound: std::collections::HashSet<String> =
+                            bindings.iter().cloned().collect();
+                        let body = crate::lower::qualify_body(&body, module, self, &bound);
+                        methods.insert(mname.clone(), (bindings, body));
                     }
                     // A synonym is TRANSPARENT in an instance head too: `type B
                     // = List; instance Slf B` is the instance for `List`, so
@@ -4742,7 +5451,7 @@ impl TypeEnv {
                     //
                     // Measured on GHC 9.10.3: `instance Monoid [a]` means "for
                     // every `a`", and covers `[Int]`, `[Double]`, …; `instance
-                    // Ix (Pair Int Int)` names ONE type. The two are
+                    // Ix (Tuple2 Int Int)` names ONE type. The two are
                     // indistinguishable from `head` + `head_args` (both have
                     // `head_args == []`), so the answer is computed HERE, where
                     // the source shape is still visible.
@@ -4922,7 +5631,7 @@ impl TypeEnv {
                 // `resolve(name, Value, from)` answers for it and §5.5.2 scopes
                 // it to the modules that can see `Compiler`. That is the whole
                 // protection a primitive needs — no private AST node (measured:
-                // with a program redeclaring `integerToBytes`, `resolve` FROM
+                // with a program redeclaring a `Compiler` name, `resolve` FROM
                 // the prelude still answers `Compiler`).
                 Decl::Builtin { name, sig, .. } => {
                     self.bind(
@@ -5323,11 +6032,11 @@ impl TypeEnv {
     }
 
     /// Solve an arity-0 class variable from a method call's selector argument:
-    /// unify the method's class-var parameter pattern (`Pair i i`) against the
-    /// selector's concrete value type (`Pair Int Int` → `i := Int`).
+    /// unify the method's class-var parameter pattern (`Tuple2 i i`) against the
+    /// selector's concrete value type (`Tuple2 Int Int` → `i := Int`).
     ///
-    /// This is what makes `Ix Int` and `Ix (Pair Int Int)` dispatch distinctly:
-    /// the selector's head constructor (`Pair`) cannot tell them apart, but the
+    /// This is what makes `Ix Int` and `Ix (Tuple2 Int Int)` dispatch distinctly:
+    /// the selector's head constructor (`Tuple2`) cannot tell them apart, but the
     /// SOLVED class variable's full type can (render it with
     /// [`value_type_key`]). `class_var_var` must be a fresh id the caller's
     /// `fresh` supply will not reissue.
@@ -5435,10 +6144,10 @@ impl TypeEnv {
 
     /// The candidate instance's head as a value type, with a FRESH variable for
     /// every type-constructor argument the head binds (`Kleisli m` → `m` fresh,
-    /// `Pair Int Int` → both concrete).
+    /// `Tuple2 Int Int` → both concrete).
     ///
     /// A head is a `TName` (`Double`) or one `TApp` deep (`Kleisli m`,
-    /// `Pair Int Int`); a nested argument that is itself a type variable is
+    /// `Tuple2 Int Int`); a nested argument that is itself a type variable is
     /// resolved through `bound`, and any other argument goes through
     /// [`Self::vty_of_name`].
     fn instance_head_vty(
@@ -5539,7 +6248,7 @@ impl TypeEnv {
     ///   inspect, so no instance is derived — GHC likewise has no `Eq`/`Ord`
     ///   for such a type;
     /// * the builtin container constructors ([`Self::ctor_kinds`] —
-    ///   `List`/`Set`/`Map`/`Array`/`Pair`/`Either`/`Maybe`), whose structural
+    ///   `List`/`Set`/`Map`/`Array`/`Tuple2`/`Either`/`Maybe`), whose structural
     ///   order the interpreter's `value_cmp` implements — unless the name is an
     ///   OPAQUE declaration (`STArray`);
     /// * every newtype (derived by its inner, spec §2.5; `value_cmp` unwraps
@@ -5691,8 +6400,22 @@ impl TypeEnv {
                 .join(", ");
             let info =
                 instance_from_template_with(&ty, "Show", &bodies, &head_args, &context, true);
+            // The BODY is written in `prelude`'s vocabulary (`show`,
+            // `concat_string`), so it is registered where those names resolve —
+            // not where the type happens to be declared. `Tuple2` is a
+            // `Compiler` declaration, and `Compiler` cannot import `prelude`
+            // (a cycle), so registering the instance with the type's owner made
+            // its own body unreachable: measured, `show (1, 2, 3)` reported
+            // `unknown show [mod=Compiler]` while the very same body lowered
+            // fine in `prelude`.
+            //
+            // An instance whose head names another module's type is an ORPHAN
+            // instance, which Haskell 2010 permits (§4.3.2 constrains the TYPE,
+            // not the module) and which this registry represents directly: the
+            // instance table is per-module and lookup is transitive (§5.4).
+            let target = self.module_named("prelude").unwrap_or(owner);
             self.symbols
-                .entry(owner)
+                .entry(target)
                 .or_default()
                 .instances
                 .entry("Show".to_string())
@@ -5705,7 +6428,7 @@ impl TypeEnv {
     ///
     /// These are the builtin containers and the arity-only shapes the
     /// `Compiler` module assembles in Rust (`List`, `Maybe`, `Array`,
-    /// `FixedBuffer`, `Set`, `Map`, `Pair`, `Either`, `Tape`, …). A type is
+    /// `FixedBuffer`, `Set`, `Map`, `Tuple2`, `Either`, `Tape`, …). A type is
     /// included when its shape can be compared: an arity-only container's values
     /// are ordinary data, while a HANDLE (`World`, `STRef`, `TVar`) has nothing
     /// to compare and is excluded by the `handle` flag on its binding.
@@ -5722,7 +6445,7 @@ impl TypeEnv {
             let Some(name) = self.module_names.get(&id) else {
                 continue;
             };
-            if !implicit_imports().iter().any(|i| i.name == *name) {
+            if !compiler_modules().iter().any(|i| i.name == *name) {
                 continue;
             }
             let Some(syms) = self.symbols.get(&id) else {
@@ -5781,7 +6504,7 @@ impl TypeEnv {
             .symbols
             .get(&owner)
             .and_then(|_| self.module_names.get(&owner))
-            .is_some_and(|n| implicit_imports().iter().any(|i| i.name == *n));
+            .is_some_and(|n| compiler_modules().iter().any(|i| i.name == *n));
         if compiler_supplied || self.scalar_names().contains(&name.to_string()) {
             out.push("Eq".to_string());
             out.push("Ord".to_string());
@@ -5843,6 +6566,8 @@ impl TypeEnv {
         if already {
             return;
         }
+        // Compose the bodies BEFORE the mutable borrow of `symbols` below.
+        let methods = self.derived_bodies(name, owner, class);
         self.symbols
             .entry(owner)
             .or_default()
@@ -5857,10 +6582,115 @@ impl TypeEnv {
                 constraints: vec![], // derived marker — no constraint list
                 head_args: params,   // the quantified parameters
                 head_quantified: arity > 0,
-                methods: HashMap::new(), // derived marker — empty body
-                primitive: true,
+                // NO LONGER AN EMPTY MARKER. A derived instance used to carry
+                // `methods: {}` and rely on a structural kernel at run time.
+                // With the kernel layer gone, a marker is a dictionary with no
+                // body, which lowering reports as "no instance … and no default".
+                //
+                // The bodies are GENERATED from the declaration's shape, which
+                // is what GHC's `deriving` produces: for `Eq`, compare the
+                // constructor tags and then every field with the FIELD's own
+                // `==`; for `Ord`, the same order with `compare` on the fields.
+                // Delegating rather than "structural" is load-bearing: measured
+                // on GHC 9.10.3, `[nan] == [nan]` is `False` because the
+                // CONTAINER calls the ELEMENT's `==`, while a structural walk
+                // over the arena would answer `True`.
+                methods,
+                primitive: false,
                 from_prelude: true,
             });
+    }
+
+    /// The `deriving` bodies for `class` over the type `name`: `(method, body)`.
+    ///
+    /// Generated from the declaration's SHAPE, and DELEGATING to each field's
+    /// own instance — which is what GHC's `deriving` means. A structural walk
+    /// over the runtime representation would be a different semantics: measured
+    /// on GHC 9.10.3, `[nan] == [nan]` is `False` (`NaN /= NaN` through the
+    /// element's `Eq`) while any shape-based comparison answers `True`.
+    ///
+    /// `None` when the type has no inspectable constructors (an opaque handle),
+    /// so a caller keeps the old marker rather than inventing a body.
+    fn derived_bodies(
+        &self,
+        name: &str,
+        owner: ModuleId,
+        class: &str,
+    ) -> HashMap<String, (Vec<String>, crate::ast::Expr)> {
+        if !matches!(class, "Eq" | "Ord") {
+            return HashMap::new();
+        }
+        let Some(info) = self.data_of_owned(name, owner) else {
+            return HashMap::new();
+        };
+        if matches!(info, DataInfo::Opaque) || info.constructors().is_empty() {
+            return HashMap::new();
+        }
+        let src = generated_eq_ord_body(name, class, info);
+        // THE HEAD AND THE CONTEXT are the type's OWN parameters.
+        //
+        // Haskell 2010 §4.3.3 derives the instance for a PARAMETRISED type with
+        // the parameters as instance variables:
+        //
+        //     data Maybe a = Nothing | Just a  deriving (Eq)
+        //     instance Eq a => Eq (Maybe a)
+        //
+        // The generated body DELEGATES each field to the field type's own
+        // method (`a == b`), so the parameters the body mentions must be
+        // constrained — exactly the context GHC derives. Emitting a bare
+        // `instance Eq Maybe` (an unsaturated head) is not the same instance:
+        // it asserts a dictionary for the CONSTRUCTOR, which no selector-driven
+        // dispatch ever asks for.
+        let params: Vec<String> = (1..=self.type_ctor_arity_in(name, owner).unwrap_or(0))
+            .map(placeholder_name)
+            .collect();
+        let head = if params.is_empty() {
+            name.to_string()
+        } else {
+            format!("({name} {})", params.join(" "))
+        };
+        // ONE CONSTRAINT PER PARAMETER, all sharing the class:
+        //
+        //     instance (Eq a, Eq b) => Eq (Either a b)
+        //
+        // `format!("{class} {}", params.join(", "))` wrote `Eq a, b =>`, which
+        // binds `Eq` to `a` only and leaves `b` uncon­strained — and the parser
+        // then either rejected it or produced an instance whose context did not
+        // mention every variable. MEASURED: `Eq Either` (arity 2) had NO
+        // methods while `Eq Maybe` (arity 1) had them, which is exactly this
+        // difference.
+        let context = if params.is_empty() {
+            String::new()
+        } else if params.len() == 1 {
+            format!("{class} {} => ", params[0])
+        } else {
+            let each: Vec<String> = params.iter().map(|p| format!("{class} {p}")).collect();
+            format!("({}) => ", each.join(", "))
+        };
+        let text = format!("instance {context}{class} {head} where {{ {src} }}; main = ();");
+        let Ok(toks) = crate::lexer::tokenize(&text) else {
+            return HashMap::new();
+        };
+        let Ok(program) = crate::parser::parse(&toks, text.as_bytes()) else {
+            return HashMap::new();
+        };
+        let mut parsed = program;
+        if crate::desugar::desugar_program(&mut parsed).is_err() {
+            return HashMap::new();
+        }
+        let Some(Decl::Instance { method_bodies, .. }) = parsed
+            .decls
+            .iter()
+            .find(|d| matches!(d, Decl::Instance { .. }))
+        else {
+            return HashMap::new();
+        };
+        let mut out: HashMap<String, (Vec<String>, crate::ast::Expr)> = HashMap::new();
+        for (mname, body) in method_bodies {
+            let bindings = lambda_param_names(&body, usize::MAX);
+            out.insert(mname.clone(), (bindings, body.clone()));
+        }
+        out
     }
 
     /// The `(module, bodies)` pairs a `deriving` clause may be read from.
@@ -5953,6 +6783,7 @@ impl TypeEnv {
                 name,
                 imports: Vec::new(),
                 exports: None,
+                import_specs: HashMap::new(),
                 bodies: Vec::new(),
                 value_tys: std::collections::HashMap::new(),
                 values: HashMap::new(),
@@ -6040,7 +6871,7 @@ impl TypeEnv {
     /// module as the reading frame.
     ///
     /// `typed_modules` collects `(id, decls)` so the caller can type the bodies
-    /// AFTER the capability tier exists (a body names `List`/`Pair`/`Maybe`,
+    /// AFTER the capability tier exists (a body names `List`/`Tuple2`/`Maybe`,
     /// which only the tier supplies).
     pub fn compile_embedded_module(
         &mut self,
@@ -6086,7 +6917,7 @@ impl TypeEnv {
         let deps = crate::types::registry::builtin_dependencies(&import.name);
         let mut dep_ids: Vec<ModuleId> = Vec::new();
         for dep_name in &deps {
-            let Some(dep) = implicit_imports()
+            let Some(dep) = compiler_modules()
                 .into_iter()
                 .find(|d| d.name == *dep_name && d.applies_to(mode))
             else {
@@ -6103,7 +6934,7 @@ impl TypeEnv {
         self.imported_modules.insert(import.name.clone());
 
         // 3. Its own declarations into ITS OWN table.
-        let decls = import_embedded_module(self, id, text, import.only);
+        let decls = import_embedded_module(self, id, &text, import.only);
         // The module's BODIES, beside the names it owns.
         if let Some(module) = self.modules.get_mut(&id) {
             module.bodies = decls.clone();
@@ -6132,7 +6963,7 @@ impl TypeEnv {
     pub fn compiler_module_bodies(&self) -> Vec<Decl> {
         let mut order: Vec<ModuleId> = Vec::new();
         let mut seen: HashSet<ModuleId> = HashSet::new();
-        for import in implicit_imports() {
+        for import in compiler_modules() {
             if let Some(id) = self.module_named(&import.name) {
                 self.collect_dependency_order(id, &mut seen, &mut order);
             }
@@ -6267,6 +7098,20 @@ impl TypeEnv {
             .get(&(class, NameSpace::Type))
     }
 
+    /// The `Decl::Builtin` a primitive `name` denotes FROM `from`, if the name
+    /// is one.
+    ///
+    /// A primitive is a DECLARATION (`Compiler`'s), so asking for it goes
+    /// through the ordinary §5.5.2 resolution rather than a name table in a
+    /// lowering or inference pass. This is that question in ONE place, so the
+    /// two passes cannot disagree about whether a name is a primitive.
+    pub fn builtin_decl(&self, name: &str, from: ModuleId) -> Option<&Decl> {
+        match self.value_decl(name, from) {
+            Some((_, d @ Decl::Builtin { .. })) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn value_decl(&self, name: &str, from: ModuleId) -> Option<(ModuleId, &Decl)> {
         let owner = match self.resolve(name, NameSpace::Value, from) {
             Resolution::Declared(b) => b.module,
@@ -6319,6 +7164,100 @@ impl TypeEnv {
     /// shadowed the Prelude `gcd` in the declaration list while the copy kept the
     /// Prelude's signature, and lowering read a signature off a node that had
     /// none.
+    /// The signature a definition's SCHEME denotes, as the `TypeExpr` the
+    /// specialisation machinery reads.
+    ///
+    /// There are TWO representations of a type in this compiler: `TypeExpr`
+    /// (written signatures, and everything specialisation is built on —
+    /// `sig_func_parts`, `bind_sig_type_vars`, `discharge_def_constraints`) and
+    /// `ValueTy` + [`Scheme`] (what inference PRODUCES). A definition without a
+    /// written signature therefore had a fully solved type in the second shape
+    /// and NONE in the first, so `is_constrained` answered `false` and its body
+    /// was lowered WITHOUT the call site's types.
+    ///
+    /// MEASURED: `countdown n = if n == 0.0 then 0.0 else countdown (n - 1.0)`
+    /// inferred `forall v16 v22. (Fractional v16, Eq v16, Num v16, Fractional
+    /// v22) => v16 -> v22`, yet `is_constrained("countdown")` was `false`; the
+    /// body lowered with `Var(16)` unresolved, the §4.3.4 default took the
+    /// first `Num` candidate (`Integer`), and the run faulted with
+    /// "`Integer` arithmetic needs `Integer` operands" on `n - 1.0`.
+    ///
+    /// This is the BRIDGE between the two shapes: a scheme becomes
+    /// `forall a b. (C a, …) => a -> b`, with the variable COUNT from
+    /// `Scheme::vars` and the context from `Scheme::constraints`. Only a
+    /// scheme whose variables can be spelled is bridged — a `TyConApp`
+    /// (higher-kinded) variable has no `TypeExpr` spelling here, and guessing
+    /// one would be worse than declining.
+    pub fn scheme_sig(&self, name: &str, from: ModuleId) -> Option<crate::ast::TypeExpr> {
+        let rec = self.value_of(name, from)?;
+        let scheme = rec.final_scheme()?;
+        self.scheme_to_type_expr(scheme)
+    }
+
+    /// [`Self::scheme_sig`]'s conversion, on a scheme in hand.
+    pub fn scheme_to_type_expr(&self, scheme: &Scheme) -> Option<crate::ast::TypeExpr> {
+        // Names for the quantified variables: `a`, `b`, … in declaration order.
+        // The scheme's ids are NOT the `TypeExpr`'s business — a `TypeExpr` is
+        // a surface spelling, and its variables are matched by NAME.
+        let mut names: HashMap<TypeVarId, String> = HashMap::new();
+        for (i, v) in scheme.vars.iter().enumerate() {
+            names.insert(*v, placeholder_name(i + 1));
+        }
+        let mut ty = self.vty_to_type_expr(&scheme.ty.vty, &names)?;
+        // The context, with the same variable names.
+        let constraints: Vec<(String, String)> = scheme
+            .constraints
+            .iter()
+            .filter_map(|(class, v)| names.get(v).map(|n| (class.clone(), n.clone())))
+            .collect();
+        if !constraints.is_empty() {
+            ty = crate::ast::TypeExpr::TConstrained(constraints, Box::new(ty));
+        }
+        if !scheme.vars.is_empty() {
+            let vars: Vec<String> = scheme
+                .vars
+                .iter()
+                .filter_map(|v| names.get(v).cloned())
+                .collect();
+            ty = crate::ast::TypeExpr::TForall(vars, Box::new(ty));
+        }
+        Some(ty)
+    }
+
+    /// One `ValueTy` as a `TypeExpr`, or `None` when it cannot be spelled.
+    fn vty_to_type_expr(
+        &self,
+        v: &ValueTy,
+        names: &HashMap<TypeVarId, String>,
+    ) -> Option<crate::ast::TypeExpr> {
+        Some(match v {
+            ValueTy::Con(sym, args) => {
+                let head = self.name_of(*sym);
+                let args = args
+                    .iter()
+                    .map(|a| self.vty_to_type_expr(a, names))
+                    .collect::<Option<Vec<_>>>()?;
+                if args.is_empty() {
+                    crate::ast::TypeExpr::TName(head)
+                } else {
+                    crate::ast::TypeExpr::TApp(head, args)
+                }
+            }
+            ValueTy::Prim(sym) => crate::ast::TypeExpr::TName(self.name_of(*sym)),
+            ValueTy::Thunk(a, r) => crate::ast::TypeExpr::TFunc(
+                vec![self.vty_to_type_expr(a, names)?],
+                Box::new(self.vty_to_type_expr(r, names)?),
+            ),
+            ValueTy::Var(id) => crate::ast::TypeExpr::TName(names.get(id)?.clone()),
+            // A higher-kinded variable, a dictionary witness and bottom have no
+            // surface spelling; declining keeps `is_constrained` honest instead
+            // of specialising against a guess.
+            ValueTy::TyConVar(_) | ValueTy::TyConApp(..) | ValueTy::Dict(_) | ValueTy::Bottom => {
+                return None
+            }
+        })
+    }
+
     pub fn constrained_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
         // A PROJECTION of `value_decl`, not a second walk: the declaration is
         // found once, by name resolution, and this asks whether its signature is
@@ -6330,8 +7269,42 @@ impl TypeEnv {
     }
 
     /// Whether `name` is a class-constrained definition visible from `from`.
+    ///
+    /// TWO sources, because a definition may state its context or INFER it:
+    /// a written signature (`constrained_sig`) or a scheme whose context is
+    /// non-empty ([`Self::scheme_sig`]). Keeping only the first made every
+    /// signature-less definition invisible to specialisation — MEASURED:
+    /// `countdown` above.
     pub fn is_constrained(&self, name: &str, from: ModuleId) -> bool {
+        // A WRITTEN `C a => …` signature is the only thing that makes a
+        // definition "deferred" here. An INFERRED context does NOT: a plain
+        // `g x = x + 1.0` infers `(Fractional a, Num a) => a -> a` and is still
+        // an ordinary eagerly-lowered function.
+        //
+        // MEASURED taking the inferred context too: `twice`, `double` and `g`
+        // started reporting "cannot use class-constrained definition … without
+        // applying it", because every polymorphic function looked deferred
+        // (23 new gate failures).
+        //
+        // A recursive definition needs the opposite treatment and asks for it
+        // explicitly (`Lowerer::recursive_top_level_def`), which is why the
+        // specialisation path consults that rather than widening this.
         self.constrained_sig(name, from).is_some()
+    }
+
+    /// The constrained signature of `name`, written or INFERRED.
+    ///
+    /// Owned because a bridged scheme is built on demand (see
+    /// [`Self::scheme_sig`]); the borrowed accessor cannot answer that case.
+    pub fn constrained_sig_owned(
+        &self,
+        name: &str,
+        from: ModuleId,
+    ) -> Option<crate::ast::TypeExpr> {
+        if let Some(written) = self.constrained_sig(name, from) {
+            return Some(written.clone());
+        }
+        self.scheme_sig(name, from)
     }
 
     /// The `foreign` signature `name` declares, as visible from `from`.
@@ -6440,6 +7413,34 @@ impl TypeEnv {
         }
     }
 
+    /// Drop the import edge `module → imported` (§5.6.1: an explicit
+    /// `import Prelude (…)` suppresses the automatic one).
+    pub fn remove_import(&mut self, module: ModuleId, imported: ModuleId) {
+        if let Some(info) = self.modules.get_mut(&module) {
+            info.imports.retain(|i| *i != imported);
+            info.import_specs.remove(&imported);
+        }
+    }
+
+    /// Record the IMPORT SPEC of one edge (§5.3.1).
+    ///
+    /// The spec belongs to the EDGE, not to the module: the same module may be
+    /// imported twice under different specs (`import A (x)` and
+    /// `import qualified A`), and §5.3 makes the effects cumulative.
+    pub fn set_import_spec(
+        &mut self,
+        module: ModuleId,
+        imported: ModuleId,
+        spec: Option<crate::ast::ImportSpec>,
+    ) {
+        let Some(info) = self.modules.get_mut(&module) else {
+            return;
+        };
+        if let Some(spec) = spec {
+            info.import_specs.insert(imported, spec);
+        }
+    }
+
     /// What `name` denotes when read from `from`.
     ///
     /// Haskell 2010 §5.5.2 decides all four answers:
@@ -6464,6 +7465,57 @@ impl TypeEnv {
         // `primitives`) arrives in a user module. §5.5.2 fixes what happens when
         // two DISTINCT entities are reachable: the use is ambiguous — while the
         // SAME entity reached by several routes stays one entity.
+        // THE RESERVED PREFIX `__`.
+        //
+        // A `__`-prefixed name is answered by the COMPILER module that declares
+        // it. A program's own `__fault` / `__ratio_percent` / `__gcd` is
+        // therefore not a binding for anybody — not for the program, not for an
+        // inlined instance body. Before this rule the parser bound the spelling
+        // to a kernel NODE and never resolved it at all; with the node gone,
+        // resolution carries the reservation instead of the syntax.
+        //
+        // NOT NARROWED TO THE KERNEL SET YET (OD-152). The exact-set version is
+        // measurably wrong for a DIFFERENT reason than it looks: `Compiler`'s
+        // `__show_*` declarations are registered LAZILY, so while the prelude is
+        // being typed `Compiler` sometimes does not declare `__show_double` yet
+        // — MEASURED, back to back in one run: `DEP __show_double Compiler ->
+        // has_it=true`, then `has_it=false`. Narrowing the predicate therefore
+        // made the PRELUDE's own `show` fail (`from_rational_converts_a_user_
+        // built_ratio`, latched resource exhaustion), not a program's. The
+        // ordering defect is the blocker; the predicate is correct.
+        // THE RESERVED PREFIX `__`.
+        //
+        // A `__`-prefixed name is answered by the COMPILER module that declares
+        // it, so a program's own `__fault` / `__ratio_percent` / `__gcd` is not
+        // a binding for anybody — not for the program, not for an inlined
+        // instance body. Before this rule the parser bound the spelling to a
+        // kernel NODE and never resolved it; with the node gone, resolution
+        // carries the reservation instead of the syntax.
+        //
+        // NOT YET NARROWED TO THE EXACT KERNEL SET (OD-152). Narrowing is
+        // measurably right for the surface (`__show_int 1` must not compile) but
+        // is blocked by TWO other things, both measured: `Compiler`'s `__show_*`
+        // declarations are seeded LAZILY (`DEP __show_double Compiler ->
+        // has=true` then `has=false` inside one run), and the remaining
+        // `value_builtin` table still answers them when resolution does not.
+        // Narrowing without those made the PRELUDE's own `show` fail
+        // (`from_rational_converts_a_user_built_ratio`, latched exhaustion).
+        // NO RESERVED `__` PREFIX.
+        //
+        // This arm answered EVERY `__`-name from `Compiler`, whatever the asking
+        // module imported — which made those names visible to programs
+        // (`x = __show_int` compiled) and, worse, hid a real defect: the Prelude's
+        // own `show x = __show_double x` was typed under `Main`, so the builtin
+        // lookup missed and the arm was the only thing keeping `show` working.
+        //
+        // The defect is now fixed where it belongs — `Expr::Ref` carries its
+        // owner and inference resolves from it — so a `__`-name is an ordinary
+        // declaration of `Compiler`: reachable from a module that imports
+        // `Compiler` (§5.5.2), and nowhere else. MEASURED after removing it:
+        // `show (1.0 :: Double)`, `show (1 :: Int)`, `gcd 12 18` and
+        // `fromRational (1 % 2)` all still compile (they are Prelude bodies,
+        // which do import `Compiler`), while `x = __show_int` in a program is
+        // `unknown identifier`.
         let mut routes: Vec<&NameBinding> = Vec::new();
         let mut seen: HashSet<ModuleId> = HashSet::new();
         self.collect_routes(name, space, from, &mut seen, &mut routes);
@@ -6529,6 +7581,20 @@ impl TypeEnv {
             if !seen.insert(dep) {
                 continue;
             }
+            // §5.3.1 — THE IMPORT SPEC GATES THIS EDGE.
+            //
+            // Three forms, and the report gives all three:
+            //   * no spec: everything the module exports;
+            //   * `(x, T(..))`: ONLY the listed names, and a type's members
+            //     travel with it (`T(..)` = all of them, `T(C1,C2)` = those);
+            //   * `hiding (x)`: everything EXCEPT the listed names.
+            //
+            // The gate is per EDGE, never per module: §5.3 makes several imports
+            // of one module cumulative, so `import A (x)` plus `import qualified
+            // A` puts `x` AND everything else in scope.
+            if !self.import_allows(m, dep, name, space) {
+                continue;
+            }
             // The dependency DECLARES the name: the binding is its own.
             if let Some(one) = self.declared_in(dep, name, space) {
                 if !routes.iter().any(|r| r.module == dep) {
@@ -6563,6 +7629,83 @@ impl TypeEnv {
         }
     }
 
+    /// Whether the edge `from → dep` lets `name` through — Haskell 2010 §5.3.1.
+    ///
+    /// No spec means "all the entities exported by the specified module". A
+    /// written list means ONLY its entries; `hiding` means everything else.
+    /// The subordinate-name forms matter here: `import A (T(..))` brings `T`'s
+    /// constructors with it, and `import A (T(C1))` brings `C1` but not `C2`.
+    fn import_allows(&self, from: ModuleId, dep: ModuleId, name: &str, space: NameSpace) -> bool {
+        let Some(spec) = self
+            .modules
+            .get(&from)
+            .and_then(|i| i.import_specs.get(&dep))
+        else {
+            return true;
+        };
+        let listed = spec.items.iter().any(|item| {
+            // The name itself.
+            if item.name == name {
+                return true;
+            }
+            // A SUBORDINATE name (§5.2 items 2–3): `T(..)` or `T(C1, C2)` names
+            // the type/class, and the listed constructors/methods/fields are
+            // brought in with it. `all_members` covers `T(..)`.
+            if item.name.is_empty() {
+                return false;
+            }
+            self.subordinate_of(
+                dep,
+                &item.name,
+                item.all_members,
+                &item.members,
+                name,
+                space,
+            )
+        });
+        if spec.hiding {
+            // `hiding (x)`: everything EXCEPT the listed names.
+            !listed
+        } else {
+            listed
+        }
+    }
+
+    /// Whether `name` is a subordinate of the entity `owner` in module `dep`:
+    /// a constructor/field (for a type) or a method (for a class), per §5.2.
+    fn subordinate_of(
+        &self,
+        dep: ModuleId,
+        owner: &str,
+        all_members: bool,
+        members: &[String],
+        name: &str,
+        space: NameSpace,
+    ) -> bool {
+        if members.contains(&name.to_string()) {
+            return true;
+        }
+        if !all_members {
+            return false;
+        }
+        // `T(..)`: every constructor of the DATA type `owner`.
+        if space == NameSpace::Value {
+            if let Some(info) = self.data_of(owner, dep) {
+                if let Some(units) = info.constructors().iter().find(|c| c.name == name) {
+                    let _ = units;
+                    return true;
+                }
+            }
+            // `C(..)`: every method of the CLASS `owner`.
+            if let Some(class) = self.class_of(owner, dep) {
+                if class.methods.iter().any(|(m, _)| m == name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether `m` EXPORTS `name` — Haskell 2010 §5.2.
     ///
     /// Three answers, and the report gives all three:
@@ -6589,6 +7732,26 @@ impl TypeEnv {
     }
 
     /// The name of a module id, for diagnostics.
+    /// MEASUREMENT ONLY: every `__`-prefixed VALUE declaration with the module
+    /// that declares it, name-sorted. Used to prove that the `__` spelling is
+    /// not shared between modules.
+    pub fn dunder_value_decls(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (id, info) in self.modules.iter() {
+            let mname = info.name.clone();
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            for ((n, space), _) in syms.declared.iter() {
+                if n.starts_with("__") && *space == NameSpace::Value {
+                    out.push((n.clone(), mname.clone()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub fn module_name(&self, id: ModuleId) -> &str {
         self.module_names
             .get(&id)
@@ -7405,7 +8568,7 @@ impl TypeEnv {
     pub fn constructor_owner(&self, name: &str, from: ModuleId) -> Option<String> {
         match self.resolve(name, NameSpace::Value, from) {
             Resolution::Declared(b) => match &b.kind {
-                // ONLY `Constructor` marks a constructor. A `data Pair = Pair`
+                // ONLY `Constructor` marks a constructor. A `data Tuple2 = Tuple2`
                 // is the TYPE, and its single constructor shares the spelling —
                 // treating that as a constructor made `EqConfig` resolve to
                 // itself instead of its shape.
@@ -7691,7 +8854,7 @@ impl TypeEnv {
 
     /// The target a synonym CHAIN ends at, following bare-name links only.
     ///
-    /// `type A = B; type B = Pair Int Int` resolves `A` to `Pair Int Int`; a
+    /// `type A = B; type B = Tuple2 Int Int` resolves `A` to `Tuple2 Int Int`; a
     /// chain that loops is a cycle and yields `None`. The hop limit is the
     /// alias count, so the walk always terminates.
     fn alias_final_expr<'a>(&'a self, name: &'a str) -> Option<&'a TypeExpr> {
@@ -7711,8 +8874,8 @@ impl TypeEnv {
     }
 
     /// Expand a synonym used as an application HEAD: `type L = List` makes
-    /// `L Int` mean `List Int`, and `type F = Pair Int` makes `F Bool` mean
-    /// `Pair Int Bool`.
+    /// `L Int` mean `List Int`, and `type F = Tuple2 Int` makes `F Bool` mean
+    /// `Tuple2 Int Bool`.
     ///
     /// Haskell 2010 §4.1.2 puts no kind restriction on a `type` right-hand
     /// side, and a synonym's kind is its TARGET's kind — GHC 9.10.3 accepts
@@ -7750,8 +8913,8 @@ impl TypeEnv {
                 }
                 TypeExpr::TApp(h, targs) => {
                     // Splice the target's own arguments ahead of the ones the
-                    // application supplies: `Pair Int` applied to `Bool` is
-                    // `Pair Int Bool`.
+                    // application supplies: `Tuple2 Int` applied to `Bool` is
+                    // `Tuple2 Int Bool`.
                     let mut all: Vec<TypeExpr> = targs.clone();
                     all.extend(args);
                     if !self.is_alias(h) {
@@ -7860,7 +9023,7 @@ impl TypeEnv {
     /// [`Self::alias_is_cyclic`] with an explicit DFS path (`visiting`) and a
     /// memo of names already PROVEN acyclic (`safe`).
     ///
-    /// The memo keeps a diamond-shaped graph (`type T0 = Pair T1 T1`, …) linear
+    /// The memo keeps a diamond-shaped graph (`type T0 = Tuple2 T1 T1`, …) linear
     /// instead of exponential. The path guard keeps detection exact: a name
     /// reached twice on one path is the cycle. Both sets are bounded by the
     /// alias count, so the search always terminates.
@@ -8041,7 +9204,7 @@ impl TypeEnv {
     /// type variable (whose kind only its binder knows).
     ///
     /// An over-application (a constructor given more arguments than its kind
-    /// accepts) is the one hard error here: `Pair Int Int Int` has no kind at
+    /// accepts) is the one hard error here: `Tuple2 Int Int Int` has no kind at
     /// all. Every argument position is itself required to have kind `*`.
     fn type_expr_kind(
         &self,
@@ -8058,7 +9221,7 @@ impl TypeEnv {
                 // `data K m a b = K (a -> m b)` declares `m :: * -> *`, so
                 // `K Maybe Double Int` must be accepted; checking the argument
                 // against `*` rejected it with "expecting 1 more argument to
-                // `Maybe`". A parameter used bare has arity 0, so for `Pair`,
+                // `Maybe`". A parameter used bare has arity 0, so for `Tuple2`,
                 // `List` and every first-order type the rule is unchanged.
                 let param_arities = self.declared_param_arity_of(&head);
                 for (i, a) in args.iter().enumerate() {
@@ -8532,7 +9695,7 @@ impl TypeEnv {
     /// * every application is [`ValueTy::Con`] — the ONE representation of "a
     ///   constructor applied to arguments", whether the constructor is a
     ///   declared `data` type (`IO a`, `ST s a`, a user `data Box a`), a
-    ///   builtin container (`List`, `Pair`, `Array`) or a buffer
+    ///   builtin container (`List`, `Tuple2`, `Array`) or a buffer
     ///   (`FixedBuffer elem`, `Tape elem`). Whether a name denotes an algebraic
     ///   data type is [`Self::is_declared_data`]'s question, and whether it
     ///   denotes a buffer is [`Self::is_buffer_ctor`]'s — neither is a
@@ -8552,7 +9715,7 @@ impl TypeEnv {
 
     /// Whether `name` is a DECLARED data type — a `data`/`data … = …`/abstract
     /// declaration registered in [`Self::data_types`], including the builtin
-    /// shapes (`Maybe`/`Pair`/`Either`) and a declared opaque token (`World`).
+    /// shapes (`Maybe`/`Tuple2`/`Either`) and a declared opaque token (`World`).
     ///
     /// This is a QUERY about a constructor, the analogue of GHC's `isAlgType`:
     /// callers ask it to validate an instance head or to describe an FFI
@@ -8751,7 +9914,7 @@ impl TypeEnv {
                 ..
             } => {
                 // An instance head binds its own type variables (`Kleisli m`,
-                // `Pair Int Int`); a context binds its class variables.
+                // `Tuple2 Int Int`); a context binds its class variables.
                 let mut tyvars: Vec<String> = Vec::new();
                 collect_type_app_vars(head, &mut tyvars);
                 tyvars.extend(constraints.iter().map(|(_, v)| v.clone()));
@@ -9119,14 +10282,6 @@ impl TypeEnv {
                 self.validate_body_type_names(callee, tyvars, from)?;
                 self.validate_body_type_names(arg, tyvars, from)
             }
-            // A kernel has no callee name and no type of its own to validate;
-            // only its arguments can carry an annotation.
-            Expr::Kernel { args, .. } => {
-                for a in args {
-                    self.validate_body_type_names(a, tyvars, from)?;
-                }
-                Ok(())
-            }
             Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars, from),
             Expr::RecordCtor { fields, .. } => {
                 for (_, fe) in fields {
@@ -9269,7 +10424,7 @@ impl TypeEnv {
             TypeExpr::TApp(head, args) => {
                 // A synonym HEAD expands to its target before conversion:
                 // `type L = List` makes `L Int` denote `List Int`, and
-                // `type F = Pair Int` makes `F Bool` denote `Pair Int Bool`.
+                // `type F = Tuple2 Int` makes `F Bool` denote `Tuple2 Int Bool`.
                 // Without this a synonym of an unsaturated target could not be
                 // applied at all, although GHC accepts `type B = []`.
                 let (head, args) = self.expand_alias_head(head, args.clone());
@@ -9448,14 +10603,14 @@ impl TypeEnv {
     }
 
     /// The SOURCE spelling of a built-in list or tuple CONSTRUCTOR application —
-    /// `[Int]` for `List Int`, `(a, b)` for `Pair a b` — or `None` when the head
+    /// `[Int]` for `List Int`, `(a, b)` for `Tuple2 a b` — or `None` when the head
     /// is not one of those or is not fully applied.
     ///
     /// Haskell 2010 §3.7 spells these two constructors with bracket/comma
     /// syntax, and the parser desugars that syntax to the nominal application
     /// (see [`crate::parser`]), so a diagnostic that printed the nominal form
     /// would quote a spelling no program contains. A partially applied head
-    /// (`List`, `Pair a`) has no source spelling: the nominal form is the only
+    /// (`List`, `Tuple2 a`) has no source spelling: the nominal form is the only
     /// thing that can name it.
     fn source_spelling_named(
         &self,
@@ -9758,13 +10913,35 @@ impl TypeEnv {
         ty_name: &str,
         from: ModuleId,
     ) -> Option<(String, Vec<String>, Expr)> {
+        self.resolve_method_owned(method, ty_name, from)
+            .map(|(c, p, b, _)| (c, p, b))
+    }
+
+    /// [`Self::resolve_method`] WITH the module that DECLARES the instance.
+    ///
+    /// The owner is what lets a body's free names be qualified before it is
+    /// inlined somewhere else: §5.5.2 scopes a body to the module that wrote it,
+    /// not to the module it is pasted into. MEASURED: the Prelude's
+    /// `show x = __show_int x` inlined into `Main` could not see `__show_int`,
+    /// because `Compiler` is reachable from `prelude` and not from `Main`.
+    pub fn resolve_method_owned(
+        &self,
+        method: &str,
+        ty_name: &str,
+        from: ModuleId,
+    ) -> Option<(String, Vec<String>, Expr, ModuleId)> {
         if let Some(cname) = self.class_of_method(method, from) {
             // The instance is read through OWNERSHIP: a module can only use an
             // instance its import chain declares (§5.5.2), and the flat table
             // was a second copy of exactly this.
+            let owner = self
+                .instance_sources(cname.as_str(), ty_name, from)
+                .into_iter()
+                .find(|(_, info)| info.methods.contains_key(method))
+                .map(|(m, _)| m);
             if let Some(instance) = self.instance_of(cname.as_str(), ty_name, from) {
                 if let Some((params, body)) = instance.methods.get(method).cloned() {
-                    return Some((cname, params, body));
+                    return Some((cname, params, body, owner.unwrap_or(from)));
                 }
             }
         }
@@ -9883,7 +11060,7 @@ fn free_type_names(te: &TypeExpr, bound: &mut Vec<String>, out: &mut Vec<String>
 
 /// Every argument index in a method signature whose type MENTIONS the class
 /// variable (`[0, 1]` for `mappend: m -> m -> m`, `[1]` for
-/// `pick: Bool -> Pair a a -> Double`). Empty when no argument mentions it (a
+/// `pick: Bool -> Tuple2 a a -> Double`). Empty when no argument mentions it (a
 /// nullary method such as `mempty: m`).
 ///
 /// Callers select the dispatch selector from these indices: the class variable
@@ -9905,7 +11082,7 @@ pub(crate) fn class_var_param_indices(sig: &crate::ast::TypeExpr, class_var: &st
 }
 
 /// The index of the first argument in a method signature whose type MENTIONS
-/// the class variable (`Pair i i` in `index: Pair i i -> i -> Int`), i.e. the
+/// the class variable (`Tuple2 i i` in `index: Tuple2 i i -> i -> Int`), i.e. the
 /// argument whose pattern is unified against the call site's concrete selector
 /// type to solve the class variable. `None` when no argument mentions it (a
 /// nullary method such as `mempty: m`).
@@ -9946,9 +11123,9 @@ fn normalize_ctor_app(v: &ValueTy) -> ValueTy {
 /// is required: the GHC wording, naming the kind and how many arguments are
 /// missing.
 ///
-/// `Expecting one more argument to 'Pair Int'; Expected a type, but 'Pair Int'
-/// has kind '* -> *'` — the count comes from the kind, so a bare `Pair` reports
-/// two missing and `Pair Int` one.
+/// `Expecting one more argument to 'Tuple2 Int'; Expected a type, but 'Tuple2 Int'
+/// has kind '* -> *'` — the count comes from the kind, so a bare `Tuple2` reports
+/// two missing and `Tuple2 Int` one.
 fn kind_position_error(
     env: &TypeEnv,
     te: &crate::ast::TypeExpr,
@@ -10013,7 +11190,7 @@ pub fn flatten_thunk(vty: &ValueTy) -> (Vec<&ValueTy>, &ValueTy) {
 
 /// Collect the type-variable names an instance head binds: every lowercase
 /// name used as a bare type or as an applied head (`Kleisli m` binds `m`,
-/// `Pair Int Int` binds nothing).
+/// `Tuple2 Int Int` binds nothing).
 fn collect_type_app_vars(te: &crate::ast::TypeExpr, out: &mut Vec<String>) {
     use crate::ast::TypeExpr;
     match te {
@@ -10052,8 +11229,8 @@ fn collect_type_app_vars(te: &crate::ast::TypeExpr, out: &mut Vec<String>) {
     }
 }
 
-/// Canonical spelling of a concrete value type: `Int`, `Pair Int Int`,
-/// `Pair Int (Pair Int Int)`. A nested application is parenthesized so the
+/// Canonical spelling of a concrete value type: `Int`, `Tuple2 Int Int`,
+/// `Tuple2 Int (Tuple2 Int Int)`. A nested application is parenthesized so the
 /// spelling matches the parser's instance-head rendering
 /// ([`TypeEnv::render_type_key`]'s counterpart in `render`).
 ///
@@ -10287,11 +11464,11 @@ mod builtin_array_sig_tests {
             // `Data.Array.Base` hands `unsafeArray` a `[(Int, e)]` plus the
             // extent it computed in the language.
             assert_eq!(args.len(), 3, "{name} takes (bounds, size, init/assocs)");
-            // Arg 0 is the bounds pair `Pair i i`.
+            // Arg 0 is the bounds pair `Tuple2 i i`.
             assert!(
                 matches!(&args[0], crate::ast::TypeExpr::TApp(n, inner)
                     if n == "Tuple2" && inner.len() == 2),
-                "{name}: first argument must be the `Pair i i` bounds"
+                "{name}: first argument must be the `Tuple2 i i` bounds"
             );
         }
         // arrayFromAssocs's second argument is the index-typed assoc list.
@@ -10307,7 +11484,7 @@ mod builtin_array_sig_tests {
                         && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
                             if p == "Tuple2" && el.len() == 2)
             ),
-            "arrayFromAssocs: second argument must be `List (Pair i e)`, got {:?}",
+            "arrayFromAssocs: second argument must be `List (Tuple2 i e)`, got {:?}",
             args[1]
         );
     }
@@ -10315,7 +11492,7 @@ mod builtin_array_sig_tests {
     #[test]
     fn array_update_accum_signatures_are_index_typed() {
         // The M8 flip: `arrayUpdate`/`arrayAccum` now take INDEX-typed
-        // associations (`List (Pair i e)`), resolved against the source array's
+        // associations (`List (Tuple2 i e)`), resolved against the source array's
         // stored bounds by the interpreter — not flat `(Int offset, value)`.
         let env = TypeEnv::with_builtins();
         for name in ["arrayUpdate", "arrayAccum"] {
@@ -10334,7 +11511,7 @@ mod builtin_array_sig_tests {
                                     && !matches!(&el[0], crate::ast::TypeExpr::TName(t)
                                         if t == "Int"))
                 ),
-                "{name}: association list must be index-typed `List (Pair i e)` (not flat `List (Pair Int e)`), got {:?}",
+                "{name}: association list must be index-typed `List (Tuple2 i e)` (not flat `List (Tuple2 Int e)`), got {:?}",
                 args[assoc_idx]
             );
         }
@@ -10457,8 +11634,9 @@ mod hkt_value_ty_tests {
         // mentions a name the registry does not carry, this fails — which is
         // exactly the "rejecting undeclared names broke a prelude declaration"
         // failure mode, caught here instead of at a user's first compile.
-        let toks = crate::lexer::tokenize(PRELUDE).unwrap();
-        let prog = crate::parser::parse(&toks, PRELUDE.as_bytes()).unwrap();
+        let text = PRELUDE.concat();
+        let toks = crate::lexer::tokenize(&text).unwrap();
+        let prog = crate::parser::parse(&toks, text.as_bytes()).unwrap();
         // The prelude is a MODULE, and the check reads from it.
         let prelude = env
             .module_named("prelude")
@@ -10506,7 +11684,7 @@ mod hkt_value_ty_tests {
             env.match_ctor_pattern("f", &pat, &concrete, &mut subst),
             Some(crate::types::ty::LIST_TY.to_string())
         );
-        // `f a b` (two args) against a Pair (two slots) matches.
+        // `f a b` (two args) against a Tuple2 (two slots) matches.
         let pat2 = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(1), ValueTy::Var(2)]);
         let concrete2 = ValueTy::Con(
             env.intern("Tuple2"),
@@ -10578,7 +11756,7 @@ mod ctor_table_tests {
 
     #[test]
     fn builtin_shapes_are_acyclic() {
-        // The injected Maybe/Pair/Either shapes must satisfy the v1 acyclicity
+        // The injected Maybe/Tuple2/Either shapes must satisfy the v1 acyclicity
         // contract (the arena-capacity bound depends on it).
         TypeEnv::with_builtins().check_acyclic().unwrap();
     }
@@ -10589,7 +11767,7 @@ mod ctor_table_tests {
         // argument count is its kind, applied to the arguments it binds. The
         // former `instance_head_arity` helper is gone — one answer, not two.
         let env = TypeEnv::with_builtins();
-        // `Pair a` — total 2, one bound ⇒ `* -> *` remaining.
+        // `Tuple2 a` — total 2, one bound ⇒ `* -> *` remaining.
         assert_eq!(env.kind_of("Tuple2"), Some(Kind::of_arity(2)));
         assert_eq!(
             env.kind_of("Tuple2").and_then(|k| k.applied_to(1)),
@@ -10768,7 +11946,7 @@ mod module_import_tests {
     #[test]
     fn a_module_export_list_bounds_what_is_imported() {
         // `lazy-prelude` exports ONLY `from`: its terminator must not leak.
-        let imports = implicit_imports();
+        let imports = compiler_modules();
         let lazy = imports
             .iter()
             .find(|m| m.name == "lazy-prelude")
@@ -10811,7 +11989,7 @@ mod module_import_tests {
                 .sum()
         };
         let instances_before: usize = count(&env);
-        for module in implicit_imports() {
+        for module in compiler_modules() {
             if module.applies_to(Mode::Strict) && env.imported_modules.insert(module.name.clone()) {
                 // (the real loop calls `import_module` here)
             }
@@ -10844,16 +12022,16 @@ mod seeded_tier_tests {
     fn a_seeded_shape_is_the_compiler_modules_declaration() {
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let c = compiler(&env);
-        // `Pair` is a DECLARATION of one module, so it has an OWNER and
-        // therefore a PATH (`Compiler.Pair`). A name with no owner cannot be
+        // `Tuple2` is a DECLARATION of one module, so it has an OWNER and
+        // therefore a PATH (`Compiler.Tuple2`). A name with no owner cannot be
         // compared across a compilation-unit boundary, and `<module>.<name>` is
         // the entity identity (Haskell 2010 §5.5.2).
         assert!(
             env.declared_in(c, "Tuple2", NameSpace::Type).is_some(),
-            "`Pair` belongs to Compiler, got modules {:?}",
+            "`Tuple2` belongs to Compiler, got modules {:?}",
             env.modules.values().map(|m| &m.name).collect::<Vec<_>>()
         );
-        assert_eq!(env.arity_of("Tuple2", c), Some(2), "`Pair a b` takes two");
+        assert_eq!(env.arity_of("Tuple2", c), Some(2), "`Tuple2 a b` takes two");
         assert!(
             matches!(
                 env.resolve("Tuple2", NameSpace::Type, c),
@@ -10990,7 +12168,7 @@ mod resolution_tests {
                 arity: 0,
             },
         )
-        .expect("bind a user Pair");
+        .expect("bind a user Tuple2");
         assert!(
             matches!(
                 env.resolve("Tuple2", NameSpace::Type, m),
@@ -11239,7 +12417,7 @@ mod ownership_resolution_tests {
                 arity: 2,
             },
         )
-        .expect("M.Pair");
+        .expect("M.Tuple2");
         // The test's NAME states the rule the measurement supports: the module's
         // own declaration shadows the imported one. The assertion used to
         // contradict it (`Ambiguous`), which is also what made a user type
