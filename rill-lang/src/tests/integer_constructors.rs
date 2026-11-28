@@ -147,15 +147,23 @@ fn the_three_constructors_take_the_primitive_payloads() {
         "8"
     );
 
-    // And a wrong payload is rejected, which is what makes the constructor a
-    // typed value rather than an untyped tag.
+    // The constructor is not NAMEABLE from a program, which is the first line of
+    // the guard: §9.1 exports `Integer` without constructors, so `IS` is out of
+    // scope and no expression can even spell its payload. GHC says
+    // `Data constructor not in scope: IS` (measured under `-XHaskell2010`).
+    //
+    // This asserted a levity MISMATCH instead, which was reachable only while
+    // `Integer`'s shape leaked out of `Compiler`. The payload rule is still
+    // pinned where a program can reach it — the tag cases above, which fit every
+    // literal into `IS`/`IP`/`IN` by VALUE.
     let err = check(
         "f :: Int -> Integer;\nf n = IS n;\nmain = do { write (Just \"ok\") stdout; return () };",
     )
     .unwrap_err();
     assert!(
-        err.contains("unify") || err.contains("unlifted"),
-        "a boxed Int must not satisfy `IS`'s payload: {err}"
+        err.contains("unknown identifier"),
+        "`IS` must be out of scope for a program (§9.1 exports `Integer` without \
+         constructors): {err}"
     );
 }
 

@@ -70,8 +70,10 @@ fn cons_prepends_new_head() {
     // leave the old head 1.0 first.
     let prog = run("probe = head (cons 9.0 (cons 1.0 []));");
     let v = prog.result().unwrap();
+    // `Just` is tag 1: §6.1.8 declares `data Maybe a = Nothing | Just a`, and
+    // the tag is the declaration index (§4.2.1).
     match prog.arena().get(v).unwrap() {
-        crate::arena::Value::Sum(0, payload) => {
+        crate::arena::Value::Sum(1, payload) => {
             assert_double(&prog, &prog.arena().get(payload[0]).unwrap(), 9.0);
         }
         other => panic!("expected Just 9.0, got {other:?}"),
@@ -98,8 +100,9 @@ fn colon_cons_chains_right_associatively() {
     // list)). Head must be the first element.
     let prog = run("probe = head (1.0 : 2.0 : 3.0 : []);");
     let v = prog.result().unwrap();
+    // `Just` is tag 1 (§6.1.8 declaration order).
     match prog.arena().get(v).unwrap() {
-        crate::arena::Value::Sum(0, payload) => {
+        crate::arena::Value::Sum(1, payload) => {
             assert_eq!(
                 un_double(&prog, prog.arena().get(payload[0]).unwrap()),
                 Some(1.0),

@@ -2206,6 +2206,31 @@ pub(crate) const PRELUDE_BOOL: &str = r#"
 --  `Data("Bool", [])` and a boolean value is `Sum(tag, [])`, exactly like
 --  `Maybe`/`Either`. `if`, `&&` and `||` all work through that representation.
 data Bool = False | True;
+
+--  --- Maybe and Either -----------------------------------------------------
+--
+--  §6.1.8 gives both declarations verbatim, WITH their `deriving` clauses:
+--
+--      data Maybe  a   = Nothing | Just a      deriving (Eq, Ord, Read, Show)
+--      data Either a b = Left a  | Right b     deriving (Eq, Ord, Read, Show)
+--
+--  They are written HERE, in the Prelude's own text, and not assembled in
+--  `Compiler::shapes`. Two things follow, and both are requirements:
+--
+--  * CONSTRUCTOR ORDER is the Report's. `Nothing` is tag 0 and `Just` tag 1 —
+--    the opposite of the order `shapes` used. The runtime reads a `Maybe` by
+--    TAG (`write`, `read`, `makeInputStream`), so the consumer of that order is
+--    the interpreter, not this text;
+--  * §9.1 exports `Maybe(Nothing, Just)` and `Either(Left, Right)` WITH their
+--    constructors. A declaration written here brings its constructors into the
+--    module's own export list (§5.2: no list means "all values … defined in the
+--    module"), which is what makes `Just`/`Nothing`/`Left`/`Right` visible to a
+--    program. Assembled in Rust they were declared by `Compiler` and reachable
+--    only through its shape, so `resolve("Just", Value)` answered `Unknown`
+--    while `data_of("Maybe")` still exposed the constructor — two mechanisms
+--    disagreeing about one name.
+data Maybe a = Nothing | Just a deriving (Eq, Ord);
+data Either a b = Left a | Right b deriving (Eq, Ord);
 "#;
 
 /// --  --- Ordering -------------------------------------------------------------
@@ -2727,6 +2752,25 @@ instance Show Double where { show x = __show_double x; }
 instance Show Bool where {
     show True = "True";
     show False = "False";
+}
+--  §6.1.8 derives `Show` for `Maybe` and `Either`, and GHC renders them the
+--  way the constructor is WRITTEN there:
+--
+--      show (Just 1.0)          ==  "Just 1.0"
+--      show (Nothing :: Maybe Double) ==  "Nothing"
+--      show (Left 1.0)          ==  "Left 1.0"
+--
+--  Written out rather than derived: `derived_bodies` generates `Eq`/`Ord` only,
+--  because those dispatch to a kernel and need no body-per-type, while `show`
+--  must call `show` on each payload. This is the same reason `Show Bool` above
+--  is written out.
+instance (Show a) => Show (Maybe a) where {
+    show (Just x) = concat_string "Just " (show x);
+    show Nothing = "Nothing";
+}
+instance (Show a, Show b) => Show (Either a b) where {
+    show (Left x) = concat_string "Left " (show x);
+    show (Right y) = concat_string "Right " (show y);
 }
 --  `data Ordering = LT | EQ | GT` (Haskell 2010 §6.3.3) — the same shape as
 --  `Show Bool`: a nullary sum's rendering is a `case` over the three spellings,
@@ -4559,10 +4603,24 @@ fn import_embedded_module(
                     }
                 }
                 // And the TUPLE family, whose arity varies.
+                //
+                // BOTH spellings, because they are two different names in two
+                // different spaces: `Tuple2` is the TYPE, `(,)` the
+                // CONSTRUCTOR. §3.8 makes `(a,b)` and `(,) a b` the same value,
+                // and a tuple literal lowers to the constructor — so exporting
+                // only the type left every program's `(a,b)` pattern and every
+                // desugared `do` binding naming an unexported `(,)`. MEASURED:
+                // `False == False` reported `unknown identifier (,)` once
+                // `Maybe`/`Either` stopped carrying the tuple names through
+                // their own re-export.
                 for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
-                    let n = crate::types::ty::tuple_name(arity);
-                    if !listed.iter().any(|x| x == &n) {
-                        listed.push(n);
+                    for n in [
+                        crate::types::ty::tuple_name(arity),
+                        crate::types::ty::tuple_ctor_name(arity),
+                    ] {
+                        if !listed.iter().any(|x| x == &n) {
+                            listed.push(n);
+                        }
                     }
                 }
             }
@@ -4583,22 +4641,44 @@ fn import_embedded_module(
 /// (`data Int = I# Int#`), and §5.2 lets an export list name an imported entity,
 /// so they are re-exported here by name.
 const PRELUDE_REEXPORTS: &[&str] = &[
-    // §9.1's own export list: the built-in types and classes whose
-    // REPRESENTATION lives in `Compiler` (§6.1).
-    "Bool",
+    // §9.1's own export list: the names this module DECLARES itself (its text
+    // holds `Bool`, `Maybe`, `Either`, `Ordering`, `IO`) or IMPORTS from
+    // `Compiler` (`Int`, `Integer`, `Double`, `Char`, and their operations).
+    //
+    // `Maybe` and `Either` are deliberately ABSENT: §6.1.8 declares them in this
+    // module's own text, so they — and their constructors — are already part of
+    // its export list by §5.2. Re-exporting a name the module itself declares is
+    // a duplicate, and the registration reported exactly that: measured,
+    // `Ambiguous occurrence `Maybe``. Their CONSTRUCTORS are the reason the
+    // declarations moved here: §9.1 exports `Maybe(Nothing, Just)` and
+    // `Either(Left, Right)`, and a name re-exported from another module cannot
+    // bring constructors with it.
     "Char",
     "Double",
-    "Either",
     "IO",
     "Int",
     "Integer",
-    "Maybe",
-    "Ordering",
     "Rational",
     "String",
-    // The list type: §9.1's syntax section gives `data [] a = [] | a : [a]`, and
-    // its constructors `[]` / `:` are what a list literal lowers to.
+    // The TUPLE family. §9.1's own comment says the built-in syntax types
+    // "cannot legally appear in an export list" but ARE exported in effect, and
+    // §3.8 fixes their constructors: `(a,b)` and `(,) a b` are the same value.
+    //
+    // They used to arrive through the `Maybe`/`Either` re-exports by accident —
+    // measured: once those moved into the Prelude's own text, `False == False`
+    // failed with `unknown identifier (,)`, because nothing else on this list
+    // named them.
+    "Tuple2",
+    // The list type AND its two constructors. §9.1's own comment says the list
+    // type "cannot legally appear in an export list" while §3.7 gives it
+    // constructors `[]` and `:`, and a list literal, a cons pattern and the
+    // desugared `do` all lower to them.
+    //
+    // Naming `[]` alone exported the TYPE and left `:` unreachable as a value —
+    // measured: `f = (:)` reported `unknown identifier :`, because the
+    // constructor is a separate name in the value space (§1.4).
     "[]",
+    ":",
     // The trivial type: §9.1 gives `data () = ()`, and §6.1 makes its single
     // value the empty tuple. An empty-bracket literal lowers to it.
     "()",
@@ -4741,14 +4821,17 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // or a signature spelling `ST s ()` reports `unknown type name '()'`.
     ("()", 0),
     (LIST_TY, 1), // `[] a` — the list type constructor
-    ("Maybe", 1), // a
+    // `Maybe`/`Either` are NOT here either: §6.1.8 declares them in the
+    // Prelude's own TEXT, and a declaration brings its own kind (§4.1.2). An
+    // entry here would be a SECOND registration of the same name — measured,
+    // `Ambiguous occurrence `Maybe`` at load.
+    //
     // `Map`/`Set` are NOT here: Haskell 2010 §6.3 gives no `Map` or `Set`, and
     // they were rill extensions whose operations carried the arity in their
     // SEMANTICS (`insert` meant "map insert" at 3 arguments and "set insert" at
     // 2). They return as ordinary modules declared in the language, with their
     // operations as CLASS METHODS, so that one name means one thing.
     ("Tuple2", 2),      // a b — the TUPLE family continues below
-    ("Either", 2),      // a b
     ("Array", 2),       // i e
     ("FixedBuffer", 1), // elem
 ];
@@ -5770,9 +5853,16 @@ impl TypeEnv {
                     // declarations using one constructor name collide
                     // (`Multiple declarations of 'Mk'`, measured on GHC).
                     for (index, c) in ctors.iter().enumerate() {
-                        if c.name == *name {
-                            continue;
-                        }
+                        // NO SKIP for a constructor spelled like its type. They
+                        // are two different spaces (Haskell 2010 §1.4: `data P =
+                        // P Double` declares the TYPE `P` and the CONSTRUCTOR
+                        // `P`), and the registry keys by both. `Compiler`'s own
+                        // builtin loop states the same rule; this one kept the
+                        // skip, so a user `data P = P Double` left `P` unusable
+                        // as a value — MEASURED: `f (P x) = x` reported
+                        // `unknown constructor `P`` the moment `resolve` became
+                        // the authority for constructor scope.
+                        //
                         // A constructor names its OWNER, not a copy of its shape:
                         // it is a value-space name, so giving it the type's
                         // `DataInfo` made it indistinguishable from the type.

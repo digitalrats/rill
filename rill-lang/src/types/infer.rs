@@ -1527,6 +1527,32 @@ fn applied_result(ctx: &mut Ctx, vty: &ValueTy, n: usize) -> Option<ValueTy> {
 /// because the scheme was built from the USER's zero-payload `Maybe` while the
 /// constructor came from the prelude's.
 fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<(String, crate::types::ty::ModuleId)> {
+    // A CONSTRUCTOR MUST BE IN SCOPE, not merely part of a visible type's shape.
+    //
+    // §5.2 separates the two: exporting `T` alone names the type and hides its
+    // constructors, and the Report's own example is exactly this module
+    //
+    //     module M (T) where  data T = A | B
+    //
+    // where `A` is `Data constructor not in scope` outside `M`. `prelude`
+    // exports `Integer` without a `(..)`, so `IS`/`IP`/`IN` are hidden.
+    //
+    // Reading the SHAPE instead let them through: `data_of("Integer")` answers
+    // the full `DataInfo` (a type's shape is its declaration), and this walk
+    // accepted any constructor found there. MEASURED: `x = IS` COMPILED, while
+    // `resolve("IS", Value)` said `Unknown` and `InferRefInner`'s last resort
+    // would have said `unknown identifier`.
+    //
+    // `resolve` is the ONE authority for "is this name in scope" (§5.5.2), so it
+    // decides here too. A constructor a module really does export still passes:
+    // `Just` resolves from any module that imports `Prelude`.
+    if !matches!(
+        ctx.env
+            .resolve(ctor, crate::types::ty::NameSpace::Value, ctx.module),
+        crate::types::ty::Resolution::Declared(_) | crate::types::ty::Resolution::Ambiguous(_)
+    ) {
+        return Vec::new();
+    }
     ctx.env
         .data_entries_from_module(ctx.module)
         .into_iter()

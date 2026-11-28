@@ -160,8 +160,9 @@ fn complete_lazy_cons_finite() {
 fn complete_from_head() {
     let src = "{-# MODE complete #-}\nfrom n = cons n (from (n + 1.0));\nprobe = head (from 10.0);";
     let (prog, v) = eval_complete(src);
+    // `Just` is tag 1 (§6.1.8 declaration order).
     match prog.arena().get(v).unwrap() {
-        crate::arena::Value::Sum(0, payload) => {
+        crate::arena::Value::Sum(1, payload) => {
             assert_eq!(
                 un_double(&prog, prog.arena().get(payload[0]).unwrap()),
                 Some(10.0)

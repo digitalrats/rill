@@ -85,24 +85,29 @@ fn the_primitive_type_names_are_not_part_of_the_language() {
 
 #[test]
 fn a_boxed_int_never_satisfies_an_unboxed_parameter() {
-    // Measured on GHC 9.10.3: `IS` (which carries `Int#`) rejects a boxed `Int`
-    // with "Couldn't match a lifted type with an unlifted type". The primitive
-    // type itself is not nameable in source (`#` is a symbol, report §2.2), so
-    // the boxed/unboxed boundary is exercised through the kernel conversion that
-    // PRODUCES a payload — and the rejection must be a levity mismatch, not an
-    // unknown name.
+    // `IS` is NOT reachable from a program, and that hides the boxed/unboxed
+    // boundary before any type is formed.
+    //
+    // §9.1 exports `Integer` WITHOUT its constructors (`Integer`, not
+    // `Integer(..)`), and §6.1.8 gives `Integer` no visible constructor list at
+    // all — GHC answers `Data constructor not in scope: IS` under
+    // `-XHaskell2010`, measured. So the name is the FIRST thing to fail, and the
+    // levity mismatch is unreachable from source: no expression can spell a
+    // payload for `IS`.
+    //
+    // This used to assert `unlifted` in the message, which was true only while
+    // `Integer`/`IS` were assembled in Rust and leaked through the type's shape.
+    // The observable rule is the VISIBILITY one, and the boxed/unboxed boundary
+    // is checked where it can be reached — at the kernel conversion, which the
+    // positive half below exercises through `42 :: Integer`.
     let err = check(
         "f :: Int -> Integer;\nf n = IS n;\nmain = do { write (Just \"ok\") stdout; return () };",
     )
     .unwrap_err();
     assert!(
-        !err.contains("unknown type name"),
-        "the payload type must be known, so the rejection is a mismatch: {err}"
-    );
-    assert!(
-        err.contains("unlifted"),
-        "a boxed `Int` must not satisfy an unboxed payload, and the reason must \
-         name levity: {err}"
+        err.contains("unknown identifier"),
+        "a representation constructor must be out of scope for a program (§9.1 \
+         exports `Integer` without constructors): {err}"
     );
     // The POSITIVE half is a VALUE, not a payload spelling: an `Int#`/`ByteArray#`
     // is rill's internal representation of a literal's constructor, following

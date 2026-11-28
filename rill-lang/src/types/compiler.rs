@@ -185,44 +185,12 @@ impl Compiler {
                     },
                 ]),
             ),
-            (
-                "Maybe".to_string(),
-                DataInfo::Data(vec![
-                    ConstructorInfo {
-                        name: "Just".to_string(),
-                        fields: vec![ConstructorField {
-                            name: None,
-                            ty: ValueTy::Var(1),
-                            strict: false,
-                        }],
-                    },
-                    ConstructorInfo {
-                        name: "Nothing".to_string(),
-                        fields: vec![],
-                    },
-                ]),
-            ),
-            (
-                "Either".to_string(),
-                DataInfo::Data(vec![
-                    ConstructorInfo {
-                        name: "Left".to_string(),
-                        fields: vec![ConstructorField {
-                            name: None,
-                            ty: ValueTy::Var(1),
-                            strict: false,
-                        }],
-                    },
-                    ConstructorInfo {
-                        name: "Right".to_string(),
-                        fields: vec![ConstructorField {
-                            name: None,
-                            ty: ValueTy::Var(2),
-                            strict: false,
-                        }],
-                    },
-                ]),
-            ),
+            // `Maybe` and `Either` are NOT here: §6.1.8 declares them in the
+            // Prelude's own text, so their constructors belong to `prelude`'s
+            // export list and reach a program by §5.2. Assembling them in Rust
+            // made `Compiler` their owner, and `Compiler` does not export
+            // constructors — `resolve("Just", Value)` said `Unknown` while
+            // `data_of("Maybe")` still handed out the shape.
         ]);
         // `Int` and `Double` — the boxed numeric types, each with ONE
         // constructor whose payload is the UNLIFTED word (GHC's own

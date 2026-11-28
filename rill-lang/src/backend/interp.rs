@@ -4805,11 +4805,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                             }
                         };
                         payload.push(ce);
-                        alloc_owned(ir, world, Value::Sum(0, payload))
+                        // `Just e` is tag 1: §6.1.8 declares
+                        // `data Maybe a = Nothing | Just a`, and the tag is the
+                        // declaration index (§4.2.1).
+                        alloc_owned(ir, world, Value::Sum(1, payload))
                     }
                     None => None,
                 },
-                None => alloc_owned(ir, world, Value::Sum(1, vec![])),
+                None => alloc_owned(ir, world, Value::Sum(0, vec![])),
             };
         }
         Map => {
@@ -7658,10 +7661,19 @@ fn exec_stream_write<T: Transcendental, const BUF: usize>(
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
     let mb = force(ir, world, *args.first()?, drops);
-    // `Maybe a`: constructor 0 is `Just`, constructor 1 is `Nothing`.
+    // `Maybe a` — DECLARATION ORDER, which is what fixes the tags (§4.2.1:
+    // "The declared order of the constructors … determines the ordering", and
+    // the tag IS that index). §6.1.8 declares
+    //
+    //      data Maybe a = Nothing | Just a
+    //
+    // so `Nothing` is tag 0 and `Just` tag 1. This read the OPPOSITE order,
+    // which was right only while the compiler assembled `Maybe` in Rust with
+    // `Just` first; once the Prelude's own text declares it, the tags follow
+    // the Report.
     let payload = match world.arena.get(mb) {
-        Some(Value::Sum(0, fields)) => Some(fields.first().copied()),
-        Some(Value::Sum(1, _)) => None,
+        Some(Value::Sum(1, fields)) => Some(fields.first().copied()),
+        Some(Value::Sum(0, _)) => None,
         _ => {
             latch_fault(ir, world, "`write` expects a Maybe");
             return None;
@@ -7699,8 +7711,9 @@ fn exec_stream_read<T: Transcendental, const BUF: usize>(
     let handle_ref = force(ir, world, *args.first()?, drops);
     let h = stream_handle_index(ir, world, handle_ref)?;
     match stream_read(ir, world, h, token, drops) {
-        ReadOutcome::Elem(r) => alloc_owned(ir, world, Value::Sum(0, vec![r])),
-        ReadOutcome::Eof => alloc_owned(ir, world, Value::Sum(1, vec![])),
+        // `Just r` is tag 1, `Nothing` tag 0 (§6.1.8's declaration order).
+        ReadOutcome::Elem(r) => alloc_owned(ir, world, Value::Sum(1, vec![r])),
+        ReadOutcome::Eof => alloc_owned(ir, world, Value::Sum(0, vec![])),
         ReadOutcome::Fault => None,
     }
 }
@@ -7965,16 +7978,16 @@ fn stream_read<T: Transcendental, const BUF: usize>(
                 return ReadOutcome::Fault;
             };
             let mb = force(ir, world, mb, drops);
-            // The action yields `IO (Maybe a)`: `Just` = Sum(0, [payload]),
-            // `Nothing` = Sum(1, []).
+            // The action yields `IO (Maybe a)`: `Nothing` = Sum(0, []),
+            // `Just payload` = Sum(1, [payload]) — §6.1.8's declaration order.
             enum Shape {
                 Just(Option<ArenaRef>),
                 Nothing,
                 Invalid,
             }
             let shape = match world.arena.get(mb) {
-                Some(Value::Sum(0, fields)) => Shape::Just(fields.first().copied()),
-                Some(Value::Sum(1, _)) => Shape::Nothing,
+                Some(Value::Sum(1, fields)) => Shape::Just(fields.first().copied()),
+                Some(Value::Sum(0, _)) => Shape::Nothing,
                 _ => Shape::Invalid,
             };
             match shape {
@@ -8078,10 +8091,11 @@ fn stream_write<T: Transcendental, const BUF: usize>(
                 }
                 return true;
             }
-            // The handler receives an owned `Maybe a` argument.
+            // The handler receives an owned `Maybe a` argument; the tags are
+            // §6.1.8's declaration order (`Nothing` = 0, `Just` = 1).
             let arg = match item {
-                Some(r) => alloc_owned(ir, world, Value::Sum(0, vec![r])),
-                None => alloc_owned(ir, world, Value::Sum(1, vec![])),
+                Some(r) => alloc_owned(ir, world, Value::Sum(1, vec![r])),
+                None => alloc_owned(ir, world, Value::Sum(0, vec![])),
             };
             let Some(arg) = arg else {
                 return false;

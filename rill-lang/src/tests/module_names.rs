@@ -126,9 +126,26 @@ fn one_constructor_name_in_two_types_collides() {
 
 #[test]
 fn a_type_and_a_value_may_share_a_name() {
+    // The TYPE and the VALUE are separate spaces (§1.4). The CONSTRUCTOR is not:
+    // `data P = P { x :: Double }` puts `P` in the value space as a constructor,
+    // so a second value name `P` collides with IT — not with the type.
+    //
+    // MEASURED on GHC 9.10.3 (`-XHaskell2010`): `data P = P Double; P = 1.0` is
+    // `The data constructor 'P' should have 1 argument, but has been given none`
+    // — GHC reads `P = 1.0` as a PATTERN binding of the constructor, and it is
+    // rejected for arity. Either way the name is TAKEN, so the "value" half of
+    // this rule cannot be exercised with a constructor's spelling.
+    //
+    // The rule as §1.4 states it — a TYPE name and a VALUE name may coincide —
+    // needs a value that is not also a constructor.
     assert!(
-        err("data P = P { x :: Double };\nP = 1.0;\nmain = 1.0;").is_empty(),
+        err("data Q = Mk Double;\nQ = 1.0;\nmain = 1.0;").is_empty(),
         "Haskell 2010 §1.4 keeps types and values in separate spaces"
+    );
+    // And the constructor's own spelling is NOT free: it is the constructor.
+    assert!(
+        !err("data P = P { x :: Double };\nP = 1.0;\nmain = 1.0;").is_empty(),
+        "`P` is already the CONSTRUCTOR of `P`, so it is not a free value name"
     );
 }
 
