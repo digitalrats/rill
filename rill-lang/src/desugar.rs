@@ -566,8 +566,20 @@ fn is_variable_pattern(p: &Pattern) -> bool {
     }
 }
 
-/// The parameter list of a variable-only argument list.
+/// The parameter list of a IRREFUTABLE argument list.
+///
+/// The caller's test is [`is_variable_pattern`], which accepts a WILDCARD as
+/// well as a variable — a `_` argument matches every value and binds nothing, so
+/// §4.4.3.1 has it bind nothing here either. A wildcard therefore gets a FRESH
+/// `$`-prefixed name, which no source identifier can spell: the body never
+/// refers to it (that is what `_` means), and a real name would let a later
+/// reader think the parameter was reachable.
+///
+/// MEASURED, and the reason this arm exists: `instance S Int where { f _ = "i" }`
+/// reported "an argument pattern must be a variable here", because the fast path
+/// accepted `_` and this function then demanded a `Var`.
 fn variable_params(patterns: &[Pattern], span: Span) -> Result<Vec<Param>, CompileError> {
+    let mut fresh = 0usize;
     patterns
         .iter()
         .map(|p| {
@@ -575,17 +587,23 @@ fn variable_params(patterns: &[Pattern], span: Span) -> Result<Vec<Param>, Compi
                 Pattern::Bang(inner) => (true, inner.as_ref()),
                 other => (false, other),
             };
-            let Pattern::Var(name) = inner else {
-                return Err(CompileError::Parse {
-                    msg: "an argument pattern must be a variable here".into(),
-                    span,
-                });
+            let name = match inner {
+                Pattern::Var(name) => name.clone(),
+                Pattern::Wild => {
+                    // The wildcard binds nothing, so the name is unreachable by
+                    // construction — `$` cannot occur in a source identifier.
+                    let n = format!("$wild{fresh}");
+                    fresh += 1;
+                    n
+                }
+                other => {
+                    return Err(CompileError::Parse {
+                        msg: format!("an argument pattern must be irrefutable here, got {other:?}"),
+                        span,
+                    });
+                }
             };
-            Ok(Param {
-                name: name.clone(),
-                span,
-                bang,
-            })
+            Ok(Param { name, span, bang })
         })
         .collect()
 }

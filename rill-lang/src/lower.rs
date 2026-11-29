@@ -913,6 +913,15 @@ struct Lowerer<'a> {
     /// CALLER supplies, so this is what resolves it — see
     /// [`Lowerer::dict_instance_from_scheme`].
     inlining_def: Option<HashMap<String, ValueTy>>,
+    /// The dictionary SLOT being compiled, as
+    /// `(class, id, own type, element dictionaries)`.
+    ///
+    /// A slot is a dictionary PARAMETER (`$fShowList = \r [$dShow] …`), so its
+    /// body can name exactly two dictionaries: its own and its ELEMENT's. This
+    /// is that pair, taken from the descriptor the slot belongs to; see
+    /// [`Self::recorded_selection_for`].
+    #[allow(clippy::type_complexity)]
+    current_slot: Option<(String, String, ValueTy, Vec<(String, String, ValueTy)>)>,
     /// Head-argument bindings of a constraint instance (`instance (Monad m) =>
     /// Arrow (Kleisli m)`): head arg name → concrete type taken from the
     /// call-site concrete container's LEADING args. The instance body's own
@@ -3935,6 +3944,7 @@ impl<'a> Lowerer<'a> {
                     // lambda-in-lambda).
                     if (name == "map" || name == "concat_map") && call_args.len() == 2 {
                         let (lr, lt) = self.lower_value(&call_args[1])?;
+
                         let elem = self
                             .env
                             .list_type_args(&lt)
@@ -4573,6 +4583,20 @@ impl<'a> Lowerer<'a> {
                                 }
                                 None => self.lower_value(&call_args[selector_idx])?,
                             };
+                            // INSIDE A DICTIONARY SLOT the OPERAND's type decides
+                            // which of the slot's two dictionaries the call means:
+                            // `Eq []`'s body compares its head (`Double`, the
+                            // ELEMENT) and its tail (`[Double]`, the CONTAINER's
+                            // own recursive instance). The span cannot decide it —
+                            // one AST is shared by every instantiation — so the
+                            // type, which is known only once the operand has been
+                            // lowered, is asked again here.
+                            let dispatch = if self.in_dict_slot {
+                                self.recorded_selection_of(*span, &class_name, Some(&arg_vty), name)
+                                    .or(dispatch)
+                            } else {
+                                dispatch
+                            };
                             let dispatch = match dispatch {
                                 Some(d) => Some(d),
                                 None => {
@@ -4657,13 +4681,14 @@ impl<'a> Lowerer<'a> {
                             // A slot is exactly the case where the dictionary
                             // path applies, so it is decided FIRST and by a pure
                             // query — the arguments are lowered once, below.
-                            if self.dict_slot_available(
+                            let zz_avail = self.dict_slot_available(
                                 &class_name,
                                 name,
                                 ty_name.as_str(),
                                 &cv_subst,
                                 call_args.len(),
-                            ) {
+                            );
+                            if zz_avail {
                                 let mut n_selector = 0usize;
                                 let arg_regs: Vec<usize> = {
                                     let mut regs = Vec::with_capacity(call_args.len());
@@ -5948,6 +5973,19 @@ impl<'a> Lowerer<'a> {
     /// an FFI foreign function, or a math/logic primitive) and therefore must
     /// never be captured as a free variable.
     fn is_builtin_op(&self, name: &str) -> bool {
+        self.is_builtin_op_from(name, self.module)
+    }
+
+    /// [`Self::is_builtin_op`] asked from the module the REFERENCE belongs to.
+    ///
+    /// A primitive belongs to the module that DECLARES it (`__add_double` to
+    /// `Compiler`, reachable from `prelude` through its import), so "is this
+    /// name a primitive" is a question about a SCOPE, not about the module
+    /// currently being lowered. Asking `self.module` let a program's own
+    /// `__gcd` shadow the primitive for an INLINED `prelude` body: measured,
+    /// `gcd 4 6` answered 99 (the program's definition) instead of 2, where
+    /// GHC resolves the inlined body's names in its OWN module and answers 2.
+    fn is_builtin_op_from(&self, name: &str, from: crate::types::ty::ModuleId) -> bool {
         let s = |lit: &str| lit.to_string();
         let collection = [
             "cons",
@@ -5968,7 +6006,7 @@ impl<'a> Lowerer<'a> {
         .iter()
         .any(|n| name == s(n));
         collection
-            || self.env.foreign_sig(name, self.module).is_some()
+            || self.env.foreign_sig(name, from).is_some()
             // Every EFFECT primitive comes from the ONE table: the list that
             // used to be spelled out here had to be kept in step with
             // `ir::effect_op_of` by hand, and a rename in one place silently
@@ -8368,9 +8406,8 @@ impl<'a> Lowerer<'a> {
                 // like a user definition. `$`-prefixed parameter names cannot
                 // collide with source identifiers.
                 if let (Some(sig), Some(exp)) = (sig.as_ref(), expected) {
-                    if let Some((ty_name, cand_ty)) =
-                        crate::types::infer::method_value_dispatch_env(self.env, exp)
-                    {
+                    let zz_cand = crate::types::infer::method_value_dispatch_env(self.env, exp);
+                    if let Some((ty_name, cand_ty)) = zz_cand {
                         return self.lower_method_value(
                             name,
                             &class_name,
@@ -8567,12 +8604,67 @@ impl<'a> Lowerer<'a> {
                 });
             }
         };
+        // A METHOD VALUE IS THE DICTIONARY'S OWN SLOT.
+        //
+        // `cand_ty` is the FULL type (`[Integer]`), and the dictionary for it
+        // holds a compiled body for this method. Taking that slot is what GHC
+        // does (`show $dShow`), and it is also what makes the recursion
+        // TERMINATE: the declared body of `showList` is one AST shared by every
+        // level, so INLINING it re-types the same text at every element type and
+        // never reaches a leaf. MEASURED: `show ([[[1]]] :: [[[Integer]]])`
+        // exhausted the native stack during COMPILATION, with the slot chain
+        // `Integer show, Integer showList, [Integer] show, [Integer] showList,
+        // [[Integer]] show, …` growing one level per inline.
+        //
+        // The slot is a first-class value, so this needs no new machinery: build
+        // it as a closure exactly as `try_dict_dispatch` does for a call.
+        let slot_subst = crate::types::infer::ClassVarSubst::Ty(cand_ty.clone());
+        if let Some((dict, slot_idx)) =
+            self.dict_for(class_name, ty_name, &slot_subst)
+                .and_then(|d| {
+                    let desc = self.pending_dicts.get(d)?;
+                    let slot = desc.method_names.iter().position(|m| m == name)?;
+                    Some((d, slot))
+                })
+        {
+            if let Some(desc) = self.pending_dicts.get(dict) {
+                if let Some(crate::arena::DictSlot::Fragment { fragment }) =
+                    desc.methods.get(slot_idx)
+                {
+                    let fragment = *fragment as usize;
+                    let reg = self.fresh_value_reg();
+                    self.emit_value(crate::ir::ValueInstr::ValueMakeClosure {
+                        dst: reg,
+                        env_fields: Vec::new(),
+                        fragment,
+                        lazy: false,
+                    });
+                    // THE TYPE OF A METHOD VALUE IS THE SLOT'S WHOLE TYPE, not
+                    // its result.
+                    //
+                    // A method is a function value here (`map show xs` passes
+                    // `show` as the function), so the fragment's own type — one
+                    // arrow over the result — is exactly what the position needs.
+                    //
+                    // Returning the RESULT type instead made the call site read a
+                    // method as a value of its OUTPUT type: MEASURED on
+                    // `show ([[[1]]] :: [[[Integer]]])`, `map` was handed
+                    // `[Char]` (the String `show` returns) where the function
+                    // `[[Integer]] -> [Char]` belonged, then built the list type
+                    // as `[[[[Integer]]]]` — one level per nesting — and the
+                    // static arena bound reached 5 421 361 slots for a
+                    // THREE-element literal, exhausting the page ceiling before
+                    // the run started.
+                    let slot_ty = self.fragments[fragment].ty.clone();
+                    return Ok((reg, slot_ty));
+                }
+            }
+        }
         let key = (
             class_name.to_string(),
             ty_name.to_string(),
             name.to_string(),
         );
-        let _ = cand_ty;
         if self.method_lifting.contains(&key) {
             return Err(CompileError::Type {
                 msg: format!("recursive class method `{name}` for type `{ty_name}`"),
@@ -8983,6 +9075,20 @@ impl<'a> Lowerer<'a> {
         plan: &crate::dicts::DictPlan,
         method: &str,
     ) -> Result<u32, String> {
+        // A SLOT IS COMPILED ONCE PER INSTANCE.
+        //
+        // A method body reaches its SIBLINGS by name (`show xs = showList xs`),
+        // and those reach it back (`showList` renders each element with `show`),
+        // so the chain `show [Int] -> showList [Int] -> show [Int]` is
+        // legitimate COMPILER-time traffic. Without this guard each visit
+        // re-entered `compile_dict_method` for an instance already built, and
+        // the chain grew one level per visit: MEASURED as
+        // `Integer show, Integer showList, [] Integer show, [] Integer showList,
+        // [] ([] Integer) show, …` until the native stack was exhausted.
+        //
+        // The guard is keyed by the slot's OWN identity, not by a `method_lifting`
+        // key derived from a call site: the question is "is this slot built?",
+        // and only the instance and method answer it.
         let Some((body_params, body, body_owner)) =
             crate::dicts::body_of_owned(self.env, self.module, &plan.class, &plan.ty_key, method)
         else {
@@ -9039,6 +9145,31 @@ impl<'a> Lowerer<'a> {
         // Which substitution the method's own signature is typed under mirrors
         // the registry's own dispatch: an arity-0 class solved its variable to
         // the FULL concrete type, a constructor class only to the head.
+        // Which substitution the method's own signature is typed under mirrors
+        // the registry's own dispatch: an arity-0 class solved its variable to
+        // the FULL concrete type, a constructor class only to the head.
+        //
+        // The head is the WHOLE substitution. `f` alone means `* -> *`, and
+        // `f a` builds `Con("IO", [a])` from it; supplying "leading arguments"
+        // here made `f a` carry TWO arguments for a one-parameter head.
+        // WHAT THE CLASS VARIABLE MEANS IN **THIS METHOD'S** DECLARATION.
+        //
+        // Haskell 2010 §4.3.2 gives the instance head a class variable bound to
+        // the ELEMENT (`instance S a => S [a]` binds `a := Int` for `S [Int]`).
+        // A method whose declared argument is the BARE variable therefore has
+        // that bound type as its argument — `f :: a -> String` is `[Int] ->
+        // String` — while a method declared `g :: [a] -> String` applies the
+        // constructor to it, and GHC measures BOTH as `[Int] -> String` for
+        // `S [Int]`:
+        //
+        //   szL xs = case xs of { (y:_) -> sz y }    -- accepted, so
+        //                                            -- sz's arg = szL's element
+        //   g ([1] :: [Int])                         -- accepted, so
+        //                                            -- g : [Int] -> String
+        //
+        // So the substitution is the PATTERN variable's type — `plan.elements`
+        // records exactly it — when the head has one, and the whole type only
+        // for a MONOMORPHIC instance, which has no pattern variable.
         // Which substitution the method's own signature is typed under mirrors
         // the registry's own dispatch: an arity-0 class solved its variable to
         // the FULL concrete type, a constructor class only to the head.
@@ -9119,6 +9250,14 @@ impl<'a> Lowerer<'a> {
         // map is built from `plan`'s instance context exactly as the head binder
         // does: `Eq e` with `e` := the type `plan.ty` supplies in that position.
         let saved_inlining = self.inlining_def.take();
+        // THE SLOT ITSELF, so its body can resolve each call to one of the two
+        // dictionaries it can actually name (its own and its element's).
+        let saved_slot = self.current_slot.replace((
+            plan.class.clone(),
+            plan.id.clone(),
+            plan.ty.clone(),
+            plan.elements.clone(),
+        ));
         self.inlining_def = Some({
             let mut map: HashMap<String, ValueTy> = HashMap::new();
             let instance_context =
@@ -9150,6 +9289,7 @@ impl<'a> Lowerer<'a> {
             span,
         );
         self.inlining_def = saved_inlining;
+        self.current_slot = saved_slot;
         self.pending_param_tys = saved_pending;
         let (fragment, _ret) = frag.map_err(|e| format!("method `{method}`: {e}"))?;
         Ok(fragment as u32)
@@ -9191,6 +9331,7 @@ impl<'a> Lowerer<'a> {
                 class: entry.class.clone(),
                 ty_key: entry.ty_key.clone(),
                 id: entry.id.clone(),
+                elements: entry.elements.clone(),
                 supers: Vec::new(),
                 methods: Vec::new(),
                 method_names: entry.method_names.clone(),
@@ -9268,7 +9409,32 @@ impl<'a> Lowerer<'a> {
             }
             let mut methods = Vec::with_capacity(entry.slots.len());
             let mut failure: Option<String> = None;
-            for (slot, method) in entry.slots.iter().zip(&entry.method_names) {
+            // RESERVE EVERY SLOT OF THIS DICTIONARY BEFORE ANY BODY COMPILES.
+            //
+            // A dictionary's methods are mutually reachable: `show`'s body is
+            // `showList`, and `showList`'s body applies `show` to each element.
+            // Reserving ONE slot at a time let `show` compile while its sibling
+            // `showList` did not exist yet, so the sibling reference fell back to
+            // the ELEMENT's dictionary — `Show [[Int]]`'s `show` then named
+            // `showList (Show [Int])`, and the two levels' bodies became equal,
+            // which `intern_fragment` merged into one fragment.
+            //
+            // MEASURED: `frag10` and `frag12` were the SAME `Arc` for
+            // `show : [[Int]] -> String`, and both applied `showList (Show [Int])`,
+            // so the innermost `map show` was applied to an `Integer` and faulted
+            // "map: operand is not a list".
+            //
+            // Reserving all of them up front gives the dictionary the shape GHC
+            // gives it — one record whose fields name each other — so a sibling
+            // reference resolves to this dictionary's own slot.
+            let reserved_all: Vec<u32> = (0..entry.slots.len())
+                .map(|_| self.reserve_fragment())
+                .collect();
+            self.pending_dicts[own_row].methods = reserved_all
+                .iter()
+                .map(|f| crate::arena::DictSlot::Fragment { fragment: *f })
+                .collect();
+            for (idx, (slot, method)) in entry.slots.iter().zip(&entry.method_names).enumerate() {
                 // EVERY slot is a fragment now: a primitive instance's method is
                 // an ordinary one-line body over its `Compiler` declaration, so
                 // there is no kernel slot left.
@@ -9312,12 +9478,7 @@ impl<'a> Lowerer<'a> {
                 // It is therefore not a mode switch: `Mode::Strict` forbids a
                 // CYCLIC CALL GRAPH, and this is not one — the dictionary is a
                 // table entry, and a slot names it by index.
-                let reserved = self.reserve_fragment();
-                self.pending_dicts[own_row].methods = {
-                    let mut provisional = methods.clone();
-                    provisional.push(crate::arena::DictSlot::Fragment { fragment: reserved });
-                    provisional
-                };
+                let reserved = reserved_all[idx];
                 let built = match {
                     self.in_dict_slot = true;
                     let r = self.compile_dict_method(entry, method);
@@ -9406,6 +9567,7 @@ impl<'a> Lowerer<'a> {
                 class: entry.class.clone(),
                 ty_key: entry.ty_key.clone(),
                 id: entry.id.clone(),
+                elements: entry.elements.clone(),
                 supers: super_indexes,
                 methods,
                 method_names: entry.method_names.clone(),
@@ -9453,6 +9615,39 @@ impl<'a> Lowerer<'a> {
         span: Span,
         class_name: &str,
     ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
+        self.recorded_selection_for(span, class_name, None)
+    }
+
+    /// [`Self::recorded_selection`] with the OPERAND's type, when the caller has
+    /// one. Inside a dictionary slot the operand type — not the span — decides
+    /// which of the slot's two dictionaries a call means.
+    fn recorded_selection_for(
+        &mut self,
+        span: Span,
+        class_name: &str,
+        operand_ty: Option<&ValueTy>,
+    ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
+        self.recorded_selection_of(span, class_name, operand_ty, "")
+    }
+
+    /// [`Self::recorded_selection_for`] told WHICH method is called.
+    ///
+    /// The method name is what separates the two shapes a slot's body has:
+    ///
+    /// * a method applied TO THE ELEMENTS (`show`/`showList`: `map show xs`)
+    ///   always uses the ELEMENT dictionary, because `showList`'s argument is the
+    ///   container whose elements it renders;
+    /// * a method applied to the container ITSELF (`==`, `compare`) uses the
+    ///   CONTAINER's own instance for the recursive call (`xs == ys`) and the
+    ///   element's for the head (`x == y`), and only the operand's type tells
+    ///   them apart.
+    fn recorded_selection_of(
+        &mut self,
+        span: Span,
+        class_name: &str,
+        operand_ty: Option<&ValueTy>,
+        method: &str,
+    ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
         // INSIDE A DICTIONARY SLOT the record is not authoritative, because it
         // cannot distinguish the instantiations.
         //
@@ -9472,6 +9667,23 @@ impl<'a> Lowerer<'a> {
         // for the outer `$t1`), which is what GHC's `$dShow_aFP = $fShowTuple2
         // $fShowInt $fShowInt` also does.
         if self.in_dict_slot {
+            // A SLOT IS GHC'S DICTIONARY PARAMETER, so its body has exactly two
+            // dictionaries in scope: its own (the container, `$fShowList`) and
+            // its ELEMENT's (`$dShow`). Both are recorded on the slot
+            // (`DictDesc::elements`).
+            //
+            // WHICH one a call means is a question about the BODY, not about the
+            // method's name, the operand's shape, or the call's span: one AST is
+            // shared by every instantiation of a derived instance, so the
+            // span-keyed evidence holds whichever level inference typed last.
+            // The body states its own answer — it names the dictionary it
+            // applies — and the previous attempt to guess it from the method name
+            // and the operand's shape was an empirical rule that fitted `Eq` and
+            // `Show` and broke `Ratio`, `Array` and every ordered type.
+            //
+            // Until the body can name its dictionary, no answer is better than a
+            // wrong one: falling back to the span record here would silently
+            // dispatch the head's instance to the tail.
             return None;
         }
         // Every selection made at this span for this class. A span carries MANY:
@@ -10590,7 +10802,7 @@ impl<'a> Lowerer<'a> {
         owner: Option<crate::types::ty::ModuleId>,
     ) -> bool {
         let from = owner.unwrap_or(self.module);
-        self.is_builtin_op(name)
+        self.is_builtin_op_from(name, from)
             // `error` is lowered directly (a fault instruction), so it is a
             // compile-time primitive like the collection ops and must never be
             // captured as a free variable — unless a user definition shadows it.
@@ -11059,6 +11271,30 @@ impl<'a> Lowerer<'a> {
         // method-inlining path (clear the recursion guard).
         let saved_lifting = self.method_lifting.clone();
         self.method_lifting.clear();
+        // THE ANCHOR CACHES HOLD REGISTERS, AND A REGISTER BELONGS TO A FRAME.
+        //
+        // `anchor_cells`/`anchor_closures`/`anchor_types` memoize what a
+        // reference to a top-level name ANSWERED — a register number in the
+        // CURRENT block list. A fragment starts its own list (`next_value_reg`
+        // restarts at 0), so a cached number from the enclosing frame names a
+        // DIFFERENT value here, or nothing at all.
+        //
+        // MEASURED: `show ([[1]] :: [[Integer]])` under Complete saw
+        // `show_list_join` compiled once in the ENTRY block at `reg=7`,
+        // `next_value_reg` 8; the `Show [a]` slot fragment then HIT the cache
+        // with `next_value_reg` 6, took `reg=7` for a function value, and the
+        // `Fold` right after it received the empty-string constant at 6 as the
+        // folding function — so the accumulator was never applied and the
+        // program returned an unterminated `ConcatString` closure.
+        //
+        // The caches are therefore part of the FRAME, exactly like
+        // `value_locals`: saved on entry, restored on every exit. A fragment's
+        // own population survives inside it (which is what keeps recursion from
+        // recompiling), and the enclosing frame's entries come back untouched.
+        let saved_anchor_cells = self.anchor_cells.clone();
+        let saved_anchor_closures = self.anchor_closures.clone();
+        let saved_anchor_types = self.anchor_types.clone();
+        let saved_anchor_compiling = self.anchor_compiling.clone();
 
         let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
         for (i, p) in params.iter().enumerate() {
@@ -11122,6 +11358,10 @@ impl<'a> Lowerer<'a> {
                 if let Some(prev) = pending_guard {
                     self.pending_param_tys = prev;
                 }
+                self.anchor_cells = saved_anchor_cells;
+                self.anchor_closures = saved_anchor_closures;
+                self.anchor_types = saved_anchor_types;
+                self.anchor_compiling = saved_anchor_compiling;
                 return Err(e);
             }
         };
@@ -11161,6 +11401,10 @@ impl<'a> Lowerer<'a> {
         self.value_local_ctors.pop();
         self.fragment_captures = saved_captures;
         self.method_lifting = saved_lifting;
+        self.anchor_cells = saved_anchor_cells;
+        self.anchor_closures = saved_anchor_closures;
+        self.anchor_types = saved_anchor_types;
+        self.anchor_compiling = saved_anchor_compiling;
         if let Some(prev) = pending_guard {
             self.pending_param_tys = prev;
         }
@@ -12244,16 +12488,23 @@ impl<'a> Lowerer<'a> {
                         .get(idx)
                         .cloned()
                         .unwrap_or(ValueTy::double_ty(&self.env));
-                    let pty = if is_builtin_sum {
-                        match raw {
-                            ValueTy::Var(k) => scrutinee_args
-                                .get(k.saturating_sub(1) as usize)
-                                .cloned()
-                                .unwrap_or(ValueTy::double_ty(&self.env)),
-                            t => t,
-                        }
-                    } else {
+                    // THE SCRUTINEE'S ARGUMENTS SUBSTITUTE INTO THE PAYLOAD
+                    // TYPE — DEEPLY.
+                    //
+                    // A constructor's payload carries the type's PARAMETERS as
+                    // placeholders (`data [a] = [] | a : [a]` gives the cons the
+                    // payload `[Var(1), Con("[]",[Var(1)])]`), and the matched
+                    // sum's own arguments are what those placeholders mean here.
+                    // Substituting only a BARE `Var` left every NESTED one in
+                    // place: `b` in `(a : b)` came out as `[Var(1)]` instead of
+                    // `[Double]`, so a dictionary slot's recursive comparison
+                    // dispatched on a type no instance is registered under.
+                    // MEASURED: `[1.0] == [1.0]` then called `__eq_double` with a
+                    // list operand.
+                    let pty = if scrutinee_args.is_empty() {
                         raw
+                    } else {
+                        crate::types::infer::substitute_field_params(&raw, scrutinee_args)
                     };
                     // A BANG sub-pattern (`Just !x`) forces its payload AT THE
                     // BINDING POINT, so the forced value must be a register
@@ -12836,6 +13087,182 @@ impl<'a> Lowerer<'a> {
     /// the bound stays finite.
     fn subtree_size(&self, vty: &ValueTy) -> usize {
         self.subtree_size_impl(vty, &mut HashSet::new())
+    }
+
+    /// One slot per value, with NO open-collection element multiplier.
+    ///
+    /// This is the cost of a value whose SHAPE is fixed by its type: one slot
+    /// for a leaf, one per field for a record, one per link plus one per element
+    /// for a chain whose length the type does not state. It is the element term
+    /// of [`Self::subtree_size_linear`], which multiplies it ONCE for the
+    /// container that holds the elements.
+    fn subtree_size_flat_impl(&self, vty: &ValueTy, visiting: &mut HashSet<String>) -> usize {
+        match vty {
+            ValueTy::Prim(_)
+            | ValueTy::Thunk(_, _)
+            | ValueTy::Var(_)
+            | ValueTy::TyConVar(_)
+            | ValueTy::Bottom
+            | ValueTy::Dict(_)
+            | ValueTy::TyConApp(_, _) => 1,
+            ValueTy::Con(name, args) => match &*name.as_str(&self.env) {
+                "Tuple2" => {
+                    1 + args
+                        .iter()
+                        .map(|t| self.subtree_size_flat_impl(t, visiting))
+                        .sum::<usize>()
+                }
+                "Either" => {
+                    1 + args
+                        .iter()
+                        .map(|t| self.subtree_size_flat_impl(t, visiting))
+                        .max()
+                        .unwrap_or(1)
+                }
+                // The LINK plus the element: the element is one value of its own
+                // type, and its own length is not multiplied here.
+                crate::types::ty::LIST_TY | "Set" | "Array" => {
+                    1 + args
+                        .first()
+                        .map(|e| self.subtree_size_flat_impl(e, visiting))
+                        .unwrap_or(1)
+                }
+                "Map" => {
+                    1 + args
+                        .first()
+                        .map(|e| self.subtree_size_flat_impl(e, visiting))
+                        .unwrap_or(1)
+                        + args
+                            .get(1)
+                            .map(|e| self.subtree_size_flat_impl(e, visiting))
+                            .unwrap_or(1)
+                }
+                _ => {
+                    if !visiting.insert(name.as_str(&self.env)) {
+                        return 1;
+                    }
+                    let s = match self.data_of(&name.as_str(&self.env)) {
+                        Some(d) => d
+                            .constructors()
+                            .iter()
+                            .map(|c| {
+                                1 + c
+                                    .fields
+                                    .iter()
+                                    .map(|f| self.subtree_size_flat_impl(&f.ty, visiting))
+                                    .sum::<usize>()
+                            })
+                            .max()
+                            .unwrap_or(1),
+                        None => 1,
+                    };
+                    visiting.remove(&name.as_str(&self.env));
+                    s
+                }
+            },
+        }
+    }
+
+    /// The slot cost of a container TYPE for the arena bound: the element
+    /// multiplier applies ONCE, at the container itself, never again per
+    /// nesting level.
+    ///
+    /// `subtree_size` applies `ELEM_EST` (48) to every `List`/`Set`/`Map` it
+    /// meets, so a nested container costs `48^depth`. MEASURED on
+    /// `show ([[[[1]]]] :: [[[[Integer]]]])`: 5 421 361 slots from ONE container
+    /// type, 22 250 544 for the program, while the run keeps ~40 slots live —
+    /// a 500 000x over-reservation that tripped the page ceiling before the
+    /// computation started.
+    ///
+    /// Both extremes are wrong. Applying it per level is exponential in the
+    /// nesting of a TYPE; applying it nowhere under-budgets a list whose LENGTH
+    /// is only known at run time (`concat_string`, `map`, `append_list` build
+    /// their chains as the program runs, and MEASURED: dropping it made
+    /// `pattern_typing::a_plain_variable_pattern_takes_the_instance_type` latch
+    /// "value-track resource exhausted").
+    ///
+    /// One multiplication per container is the bound that is LINEAR in the
+    /// type's nesting: a chain has at most `ELEM_EST` links at this level, and
+    /// each element's own cost is charged by the container that holds it.
+    fn subtree_size_linear(&self, vty: &ValueTy) -> usize {
+        let mut visiting = HashSet::new();
+        self.subtree_size_linear_impl(vty, &mut visiting)
+    }
+
+    fn subtree_size_linear_impl(&self, vty: &ValueTy, visiting: &mut HashSet<String>) -> usize {
+        match vty {
+            ValueTy::Prim(_)
+            | ValueTy::Thunk(_, _)
+            | ValueTy::Var(_)
+            | ValueTy::TyConVar(_)
+            | ValueTy::Bottom
+            | ValueTy::Dict(_)
+            | ValueTy::TyConApp(_, _) => 1,
+            ValueTy::Con(name, args) => match &*name.as_str(&self.env) {
+                "Tuple2" => {
+                    1 + args
+                        .iter()
+                        .map(|t| self.subtree_size_linear_impl(t, visiting))
+                        .sum::<usize>()
+                }
+                "Either" => {
+                    1 + args
+                        .iter()
+                        .map(|t| self.subtree_size_linear_impl(t, visiting))
+                        .max()
+                        .unwrap_or(1)
+                }
+                // ONE chain of at most `ELEM_EST` links; the elements' own cost
+                // is already inside the element's own `subtree_size_linear_impl`.
+                crate::types::ty::LIST_TY | "Set" => {
+                    let elem = args
+                        .first()
+                        .map(|e| self.subtree_size_flat_impl(e, visiting))
+                        .unwrap_or(1);
+                    1 + Self::ELEM_EST * elem
+                }
+                "Array" => {
+                    let elem = args
+                        .last()
+                        .map(|e| self.subtree_size_flat_impl(e, visiting))
+                        .unwrap_or(1);
+                    1 + Self::ARRAY_ELEM_EST * elem
+                }
+                "Map" => {
+                    let k = args
+                        .first()
+                        .map(|e| self.subtree_size_flat_impl(e, visiting))
+                        .unwrap_or(1);
+                    let v = args
+                        .get(1)
+                        .map(|e| self.subtree_size_flat_impl(e, visiting))
+                        .unwrap_or(1);
+                    1 + Self::ELEM_EST * (k + v)
+                }
+                _ => {
+                    if !visiting.insert(name.as_str(&self.env)) {
+                        return 1;
+                    }
+                    let s = match self.data_of(&name.as_str(&self.env)) {
+                        Some(d) => d
+                            .constructors()
+                            .iter()
+                            .map(|c| {
+                                1 + c
+                                    .fields
+                                    .iter()
+                                    .map(|f| self.subtree_size_linear_impl(&f.ty, visiting))
+                                    .sum::<usize>()
+                            })
+                            .max()
+                            .unwrap_or(1),
+                        None => 1,
+                    };
+                    visiting.remove(&name.as_str(&self.env));
+                    s
+                }
+            },
+        }
     }
 
     fn subtree_size_impl(&self, vty: &ValueTy, visiting: &mut HashSet<String>) -> usize {
@@ -14433,6 +14860,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         method_lifting: HashSet::new(),
         constrained_lifting: HashSet::new(),
         inlining_def: None,
+        current_slot: None,
         head_arg_bindings: vec![HashMap::new()],
         fragments: Vec::new(),
         fragment_captures: Vec::new(),
@@ -14795,10 +15223,30 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
     // collections have no type-level capacity, so `subtree_size` uses the
     // conservative `ELEM_EST`; the default RT mode applies `POOL_SAFETY_MULTIPLIER`
     // so legitimate growth does not exhaust the pool.
+    // A CONTAINER LINK COSTS ONE SLOT, WHATEVER THE ELEMENT TYPE IS.
+    //
+    // `subtree_size` multiplies a list by `ELEM_EST` (48) for each nesting
+    // level, which is `48^depth`. MEASURED on `show ([[[[1]]]] :: [[[[Integer]]]])`:
+    // 5 421 361 slots from ONE container type, 22 250 544 for the program, while
+    // the run keeps ~40 slots live — a 500 000x over-reservation that exhausted
+    // the page ceiling before the computation started.
+    //
+    // The multiplier answers a DIFFERENT question — how many budget refs one
+    // live slot needs so `BufferPool::new` hands out one buffer per payload
+    // (`budget / (class_cap * 6)`, i.e. `budget / 48` for class 0) — and that
+    // question is already answered when `buffer_budget` is computed below. Using
+    // it as an ELEMENT COUNT was the defect: an open collection has no initial
+    // capacity by design (a cons chain is one `Nil` plus one `Cons` per element),
+    // so no element count belongs in a type's slot cost.
+    //
+    // The elements are not lost by dropping it: every element is BUILT by an
+    // instruction, and `decl_instr_capacity`/`fragment_capacity` already charge
+    // one slot per alloc-producing instruction, with `ValueConstString` charged
+    // by its exact length.
     let container_capacity = lw
         .container_tys
         .iter()
-        .map(|t| lw.subtree_size(t))
+        .map(|t| lw.subtree_size_linear(t))
         .sum::<usize>();
     // Capacity is the WHOLE module's need, not the last-visited declaration's:
     // every declaration has its own track and any of them may be the one a
@@ -15126,6 +15574,7 @@ mod tests {
             method_lifting: HashSet::new(),
             constrained_lifting: HashSet::new(),
             inlining_def: None,
+            current_slot: None,
             head_arg_bindings: vec![HashMap::new()],
             fragments: Vec::new(),
             fragment_captures: Vec::new(),

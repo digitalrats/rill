@@ -154,6 +154,7 @@ mod match_patterns;
 mod module_names;
 #[path = "module_surface.rs"]
 mod module_surface;
+mod nested_instances_complete;
 #[path = "numeric_kernels.rs"]
 mod numeric_kernels;
 #[path = "numeric_tracks.rs"]
@@ -172,6 +173,7 @@ mod one_result_one_arity;
 mod operator_syntax;
 #[path = "param_seed.rs"]
 mod param_seed;
+mod pattern_typing;
 #[path = "prelude_shadowing.rs"]
 mod prelude_shadowing;
 #[path = "product_pattern.rs"]

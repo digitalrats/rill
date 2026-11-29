@@ -380,6 +380,53 @@ Rules of thumb:
 - Both are **models to reason from**, not features to implement: do not add
   coercions or an STG machine to rill unless a task explicitly calls for it.
 
+### `Mode::Strict` is a HARD REAL-TIME requirement, not a test mode
+
+`Mode` is **not** a knob for the test suite and **not** a "fast path for
+tests". The two policies are deployment contracts:
+
+| Mode | Contract |
+|---|---|
+| **`Strict`** | **HARD REAL-TIME SAFETY.** Evaluation is eager, recursion is rejected, and run-time allocation is reduced to the minimum. This is the mode a program must be written in to run inside an I/O callback. |
+| **`Complete`** | Lazy (call-by-need) evaluation and Haskell-style recursion, for programs that are not on a deadline. |
+
+Consequences that are easy to get wrong:
+
+- **`Strict` forbidding recursion is a FEATURE.** It is what bounds the call
+  graph, the stack, and the arena so a tick cannot allocate or recurse without
+  limit. "The language allows it in Complete" is not an argument for allowing it
+  in Strict.
+- **`Buffer` IS the hard-RT representation, and it is why Strict is cheap.**
+  `Buffer` is not an abstraction invented for this language: the representation
+  is `rill_core::buffer::FixedBuffer<T, SIZE>` — a `[T; SIZE]` block that is
+  **mutated in place**. Whole-block operations run through `rill-core`'s
+  `ScalarVector4` vector eDSL, so one tick processes a block with contiguous,
+  auto-vectorised loads and stores. A Haskell-style **cons chain** has the
+  opposite shape: one arena cell and one payload per element, a pointer chase per
+  element, and no vectorisable contiguous access. In the `Strict` contract the
+  block is therefore the "thousands of times cheaper" form, and a cons chain is
+  the expensive one — not the other way round.
+- **Hard-RT safety is NOT an argument for a cons-chain kernel.** That a Strict
+  program cannot express a spine-recursive definition such as
+  `cat xs ys = case xs of { [] -> ys; (c:cs) -> cons c (cat cs ys) }` (rejected
+  with `recursive function call` — measured) says only that *this* formulation is
+  unavailable. It does **not** justify adding a kernel that walks cons chains:
+  such a kernel is itself built from per-element arena traffic and cannot claim
+  the RT contract. Where a Strict program needs bulk data, the answer is the
+  `Buffer` (whole-block, in place), never a cons spine dressed as an operation.
+  A concrete instance of this mistake: `concat_string` converts both operands
+  chain-to-text, formats a Rust `String`, then rebuilds a cons chain — two spine
+  walks, a heap `String` and a fresh spine per call. It is neither RT-safe nor
+  competitive with a block operation, so "Strict cannot recurse" must never be
+  recited as its justification.
+- **Both modes must be measured.** A behaviour that works only in `Strict` is
+  unproven: the lazy policy keeps the dictionary chain, thunks and captures as
+  real run-time structure, so it exercises paths the eager run never reaches.
+  The same applies in reverse. A test that fixes a policy must say WHICH, and a
+  claim about behaviour normally needs both.
+- **Never call `Strict` "the test mode"**, and never treat a `Strict`-only result
+  as evidence that a defect is absent.
+
 ### System FC is mandatory for operator desugaring
 
 While the typeclass layer is being built, the System FC shape is **not optional**

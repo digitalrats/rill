@@ -74,6 +74,28 @@ pub(crate) struct DictPlan {
     /// descriptor index is already known when this one is materialised.
     pub(crate) supers: Vec<(String, String)>,
     pub(crate) class_var: String,
+    /// The ELEMENT dictionaries this slot's body may use, as `(class, id)`
+    /// pairs — the instance's declared context applied to the type arguments.
+    ///
+    /// A slot is a dictionary PARAMETER in the GHC sense
+    /// (`$fShowList = \r [$dShow] … $dShow …`), so its body has exactly two
+    /// dictionaries in scope: the ELEMENT's (this list) and its own
+    /// ([`Self::class`] at [`Self::id`]). MEASURED, and the reason it must be
+    /// recorded rather than re-derived: `instance Show a => Show [a]`'s default
+    /// `showList` body is ONE AST shared by every instantiation, so its
+    /// span-keyed evidence holds whichever level inference typed last
+    /// (`[[Int]]` at all three levels of `show ([[[1]]])`), and the body then
+    /// rendered an `Integer` as if it were a `[Int]`.
+    ///
+    /// `Show [] ([] Integer)` yields `("Show", "[] Integer")`: the body renders
+    /// elements of type `[Integer]`, so `Show [Integer]` is the dictionary it
+    /// needs. Empty for a monomorphic instance (`Show Integer`), whose body has
+    /// no element dictionary at all.
+    ///
+    /// The TYPE travels with the key because a polymorphic instance is
+    /// registered under its head alone (`[]`), and `dict_for` needs the full
+    /// type to pick the right INSTANTIATION of it.
+    pub(crate) elements: Vec<(String, String, ValueTy)>,
     /// Method names in the class's declaration order, parallel to
     /// [`Self::slots`].
     pub(crate) method_names: Vec<String>,
@@ -220,6 +242,29 @@ pub(crate) fn plan(
             .iter()
             .map(|m| slot_kind(class, m, &info))
             .collect();
+        // THE ELEMENT DICTIONARIES, resolved from the instance's own context.
+        //
+        // `instance Show a => Show [a]` declares `(Show, "a")`, and `ty` supplies
+        // the value of `a` positionally (`[] ([] Integer)` → `a := [Integer]`), so
+        // the body's element dictionary is `Show [] Integer`. A context variable
+        // the type does not bind (a monomorphic instance) contributes nothing.
+        let elements: Vec<(String, String, ValueTy)> = {
+            let head_args = info.head_args.clone();
+            let args = type_arguments(&ty);
+            let bound: HashMap<&str, &ValueTy> = head_args
+                .iter()
+                .map(|s| s.as_str())
+                .zip(args.iter())
+                .collect();
+            info.constraints
+                .iter()
+                .filter_map(|(cclass, cvar)| {
+                    let t = bound.get(cvar.as_str())?;
+                    let key = instance_key(env, from, cclass, t)?;
+                    Some((cclass.clone(), key, (*t).clone()))
+                })
+                .collect()
+        };
         index.insert((class.clone(), id.clone()), plan.dicts.len());
         plan.dicts.push(DictPlan {
             class: class.clone(),
@@ -227,6 +272,7 @@ pub(crate) fn plan(
             ty_key,
             id,
             supers,
+            elements,
             class_var: class_info.var.clone(),
             class_arity: class_info.arity,
             method_names,

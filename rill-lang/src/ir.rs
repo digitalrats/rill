@@ -1970,6 +1970,15 @@ pub struct DictDesc {
     /// instantiations of one derived instance are two dictionaries under one
     /// `ty_key`, and only this tells them apart in a report.
     pub id: String,
+    /// The ELEMENT dictionaries a slot's body may use, as `(class, id)` pairs —
+    /// the instance's declared context applied to the type arguments.
+    ///
+    /// A slot IS a dictionary parameter (`$fShowList = \r [$dShow] … $dShow …`),
+    /// so its body has exactly two dictionaries in scope: the ELEMENT's (this
+    /// list) and its own ([`Self::class`] at [`Self::id`]). Both are reachable
+    /// from here; the span-keyed evidence is not usable, because one AST is
+    /// shared by every instantiation of a derived instance.
+    pub elements: Vec<(String, String, crate::types::ty::ValueTy)>,
     /// Indices into [`Ir::dicts`] of this class's DIRECT superclass
     /// dictionaries, in the order the class declares them. A superclass's
     /// descriptor always precedes this one, so seat can build in a single
