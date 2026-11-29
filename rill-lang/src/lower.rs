@@ -10600,10 +10600,31 @@ impl<'a> Lowerer<'a> {
         // that capture re-entered the constructor arm, which rebuilt the same
         // lambda, which captured `R` again (measured: 82 levels of recursion,
         // then a stack overflow).
+        // ASKED OF THE REGISTRY, not of `self.decls` alone: that map holds
+        // LEXICAL bindings only (`let`/`where`), and starting empty it can never
+        // answer for a MODULE-LEVEL name. MEASURED, and the whole reason
+        // `[1.0] == [1.0]` faulted: `Eq []`'s body mentions `&&`, whose
+        // declaration lives in `prelude`, so `self.decls.get("&&")` was `None`,
+        // `is_value_decl` answered `false`, and the `else if` below captured it
+        // as a free variable. `resolves_at_lowering_from` is a list of
+        // COMPILE-TIME primitives (builtin ops, types, constructors, class
+        // methods, signatures, constrained definitions) and does not name an
+        // ordinary top-level declaration either — so `&&` fell through both
+        // tests and landed in the env snapshot. A dictionary slot is applied
+        // with an EMPTY env, so the slot then read a capture that was never
+        // bound: `match is non-exhaustive at runtime`.
         let is_value_decl = self
             .decls
             .get(name)
-            .is_some_and(|d| !d.is_type_declaration());
+            .is_some_and(|d| !d.is_type_declaration())
+            // `env.value_decl` reads the OWNING module's body through §5.5.2,
+            // which is the same answer `lookup` gives — it is asked here so a
+            // module-level definition is recognised even when this `Lowerer`
+            // holds no lexical binding for it.
+            || self
+                .env
+                .value_decl(name, owner.unwrap_or(self.module))
+                .is_some_and(|(_, d)| !d.is_type_declaration());
         // A `Decl::Builtin` is NOT captured: it has no body to close over, so
         // there is no cell to share and nothing to copy into an env. It is
         // RESOLVED wherever it is used, because its implementation is a Rust
