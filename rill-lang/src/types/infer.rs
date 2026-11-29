@@ -7851,17 +7851,27 @@ fn bind_pattern(
             // `Ix (Tuple2 V7 V8)` — no witness matches, the SAME instance is
             // re-selected, and the process dies of a stack overflow.
             for (arg, pt) in args.iter().zip(payload.iter()) {
-                // Builtin payloads carry placeholder type params; resolve them
-                // against the scrutinee args (a fresh var when the scrutinee has
-                // none — e.g. `Just x` matched against `Nothing`).
+                // BUILTIN PAYLOADS CARRY PLACEHOLDER TYPE PARAMS, and they must
+                // be substituted DEEPLY.
+                //
+                // A `data` shape's fields spell their parameters as `Var(k)`
+                // placeholders in the same numeric space as live inference
+                // variables (`data [a] = [] | a : [a]` gives the `:` payload
+                // `[Var(1), Con(List, [Var(1)])]`). Substituting only the field's
+                // OUTER form left the NESTED occurrence untouched: the tail of a
+                // `(a1:a2)` pattern kept `Con(List, [Var(1)])` instead of the
+                // scrutinee's element, so the recursive `a2 == q2` inside
+                // `Eq []`'s body compared `[Var(1)]` — a type nothing had
+                // constrained — and `record_selection` recorded `Eq [()]` once
+                // that stray variable defaulted. MEASURED: that phantom
+                // dictionary sorted ahead of the real `Eq [Double]` in the plan
+                // and `[1.0] == [1.0]` took it, matching nothing at run time.
+                //
+                // `substitute_field_params` is the deep version, and the same
+                // one the constructor-scheme path uses, so a field's type is read
+                // one way everywhere.
                 let raw_pt = if is_builtin {
-                    match pt {
-                        ValueTy::Var(k) => scrutinee_args
-                            .get(k.saturating_sub(1) as usize)
-                            .cloned()
-                            .unwrap_or_else(|| ctx.fresh_vty()),
-                        t => t.clone(),
-                    }
+                    substitute_field_params(pt, &scrutinee_args)
                 } else {
                     pt.clone()
                 };
