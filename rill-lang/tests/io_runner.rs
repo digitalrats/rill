@@ -32,7 +32,7 @@ fn memory_stream_roundtrip() {
 main = do {
     xs <- fromList [1.0, 2.0, 3.0];
     ys <- toList xs;
-    write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return ()
 };
 "#,

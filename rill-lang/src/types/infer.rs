@@ -585,6 +585,46 @@ impl Ctx {
         v
     }
 
+    /// Roll a PROBE back, keeping every variable id the probe's RESULT still
+    /// mentions from being handed out again.
+    ///
+    /// A probe types an operand to learn its static type, then throws the
+    /// typing away (`ctx.subst`, `ctx.residual`). Restoring the id COUNTER alone
+    /// is wrong: the probe's result — `at`, `vty` — is KEPT and used as
+    /// evidence, so the ids inside it are LIVE. Restoring the counter made the
+    /// next `fresh_id()` re-issue one of them, and two different types then
+    /// shared a variable.
+    ///
+    /// MEASURED, and it is the whole `f x = x < (1, 2)` failure: the probe typed
+    /// the tuple literal, giving its components ids that `ctx.next` was then
+    /// rewound past; `class_var_solved_ty` next allocated the class variable as
+    /// `Var(1)` — the SAME id the tuple's first component had just been given —
+    /// so the pattern `a` and the selector `Tuple2 a b` literally shared a
+    /// variable, and the occurs-check reported `recursive function type: type
+    /// variable 1 cannot unify with Con(Tuple2, [Var(1), Var(2)])` while GHC
+    /// 9.10.3 answers `True` for the same program.
+    ///
+    /// Advancing past the live ids is the honest repair: those ids really are
+    /// taken, and a fresh variable must mean a NEW variable (Haskell 2010
+    /// §4.3.4's instantiation rule).
+    fn rollback_probe(
+        &mut self,
+        subst: Subst,
+        next: TypeVarId,
+        residual: usize,
+        kept: &[&ValueTy],
+    ) {
+        self.subst = subst;
+        self.residual.truncate(residual);
+        let mut floor = next;
+        for t in kept {
+            for v in value_free_vars(t, &self.subst) {
+                floor = floor.max(v + 1);
+            }
+        }
+        self.next.set(floor);
+    }
+
     fn fresh_vty(&mut self) -> ValueTy {
         ValueTy::Var(self.fresh_id())
     }
@@ -724,12 +764,31 @@ impl GivenVar {
             return unify_value(env, &self.ty, t, &mut probe, Span::new(0, 0)).is_ok();
         }
         match self.id {
-            // Every class variable is witnessed by its ID occurring in the type,
-            // whatever the class's arity. `m a` is `TyConApp(m, [a])` and `a` is
-            // `Var(a)`, so one rule covers `Monad m`, `Functor f` and `Ix i` alike
-            // (Haskell 2010 §4.1.2 does not distinguish a kind-`*` variable from a
-            // kind-`* -> *` one).
-            Some(id) => vty_mentions_tyvar(t, id),
+            // The class variable is witnessed by a type it IS — never by a type
+            // it merely OCCURS INSIDE.
+            //
+            // `Ord a` licenses `a`'s comparison, not `(a, b)`'s: the tuple needs
+            // `Ord a` AND `Ord b`, and answering otherwise selected `Ord`'s
+            // `(<)` DEFAULT for the whole tuple at a call site where only a
+            // component was witnessed. The default then inlined `compare x y`
+            // with `x := Tuple2 a b` while the context still said `Ord a`, and
+            // unification reported `recursive function type: type variable 7
+            // cannot unify with Con(Tuple2, [Var(7), Var(8)])`.
+            //
+            // MEASURED before this rule: `(1.0, 2.0) < (1.0, 3.0)` was refused
+            // that way while GHC 9.10.3 answers `True`, and so was every
+            // `Eq (Array i e)` (the Report compares `assocs`, a list of PAIRS).
+            //
+            // A CONSTRUCTOR variable (`Monad m`, `Functor f`) is the one shape
+            // whose occurrence is at a type's HEAD: `f a` is `TyConApp(f, [a])`,
+            // and the given really does describe that application's head. The
+            // kind decides which reading applies, and `TyConApp`'s first field
+            // is exactly where a higher-kinded variable lands.
+            Some(id) => match t {
+                ValueTy::Var(v) | ValueTy::TyConVar(v) => *v == id,
+                ValueTy::TyConApp(f, _) => *f == id,
+                _ => false,
+            },
             // A variable the signature never recorded has no id to match, so
             // fall back to the NAME the signature spells.
             None => matches!(
@@ -870,9 +929,10 @@ fn given_for_method_call(
         Ok(t) => Some(ctx.subst.resolve_value(&t)),
         Err(_) => None,
     };
-    ctx.subst = subst_mark;
-    ctx.next.set(next_mark);
-    ctx.residual.truncate(residual_mark);
+    match &at {
+        Some(t) => ctx.rollback_probe(subst_mark, next_mark, residual_mark, &[t]),
+        None => ctx.rollback_probe(subst_mark, next_mark, residual_mark, &[]),
+    }
     let Some(at) = at else {
         // No verdict from the probe: the ordinary dispatch decides, and it is
         // the one that can report a real failure.
@@ -10605,8 +10665,10 @@ fn probe_first_arg_solves_class_var(ctx: &mut Ctx, name: &str, first: &Expr) -> 
     let probed = infer_expr(ctx, first)
         .ok()
         .map(|t| ctx.subst.resolve_value(&t.vty));
-    ctx.subst = saved_subst;
-    ctx.next.set(saved_next);
+    match &probed {
+        Some(t) => ctx.rollback_probe(saved_subst, saved_next, ctx.residual.len(), &[t]),
+        None => ctx.rollback_probe(saved_subst, saved_next, ctx.residual.len(), &[]),
+    }
     match probed {
         Some(ty) => {
             given_routes_to_method(ctx, name, &ty)
@@ -11366,9 +11428,12 @@ fn infer_apply_impl_scoped(
                             Ok(t) => Some(ctx.subst.resolve_value(&t)),
                             Err(_) => None,
                         };
-                        ctx.subst = subst_mark;
-                        ctx.next.set(next_mark);
-                        ctx.residual.truncate(residual_mark);
+                        match &at {
+                            Some(t) => {
+                                ctx.rollback_probe(subst_mark, next_mark, residual_mark, &[t])
+                            }
+                            None => ctx.rollback_probe(subst_mark, next_mark, residual_mark, &[]),
+                        }
                         // The evidence is the SOLVED CLASS VARIABLE, not the
                         // argument's type. `pair : (i, i) -> Int` says the
                         // instance must exist for `i`; the argument is only the
@@ -11898,9 +11963,7 @@ fn infer_apply_impl_scoped(
                         let next_mark = ctx.next.get();
                         let residual_mark = ctx.residual.len();
                         let vty = infer_method_value_vty(ctx, arg, "argument")?;
-                        ctx.subst = subst_mark;
-                        ctx.next.set(next_mark);
-                        ctx.residual.truncate(residual_mark);
+                        ctx.rollback_probe(subst_mark, next_mark, residual_mark, &[&vty]);
                         // Resolve through the substitution: the operand may
                         // already be bound (`a + b` where `a` was pinned by a
                         // previous argument or by defaulting), and an unresolved
@@ -11940,9 +12003,7 @@ fn infer_apply_impl_scoped(
                     let next_mark = ctx.next.get();
                     let residual_mark = ctx.residual.len();
                     let t = infer_method_value_vty(ctx, &args[selector_idx], "argument")?;
-                    ctx.subst = subst_mark;
-                    ctx.next.set(next_mark);
-                    ctx.residual.truncate(residual_mark);
+                    ctx.rollback_probe(subst_mark, next_mark, residual_mark, &[&t]);
                     ctx.subst.resolve_value(&t)
                 };
                 let selector_dispatch = try_dispatch(ctx, &args[selector_idx])?;
@@ -13483,13 +13544,13 @@ fn infer_collection_call(
                 vec![ret_ty],
             ))
         }
-        "fold" => {
+        "foldl" => {
             if args.len() != 3 {
                 return Err(arity_err("3", args.len()));
             }
             // The accumulator type and the source element type are known
             // BEFORE the closure, so the closure can be typed against
-            // `fold : (b -> a -> b) -> b -> List a -> b`. That expected
+            // `foldl : (b -> a -> b) -> b -> List a -> b`. That expected
             // signature is what lets a method used as a value dispatch to its
             // instance (`fold mappend "" xs` → `Monoid String`) and what
             // rejects a mismatched closure (`fold (++) [] [1.0,2.0]`,

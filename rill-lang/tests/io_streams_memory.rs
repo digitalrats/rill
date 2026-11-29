@@ -68,7 +68,7 @@ fn render(src_body: &str) -> Vec<String> {
 main = do {{
     xs <- {src_body};
     ys <- toList xs;
-    write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return ()
 }};
 "#
@@ -99,7 +99,7 @@ main = do {
     unread 2.0 xs;
     unread 3.0 xs;
     ys <- toList xs;
-    write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return ()
 };
 "#;

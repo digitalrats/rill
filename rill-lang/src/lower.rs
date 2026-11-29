@@ -566,7 +566,7 @@ fn is_collection_op(name: &str) -> bool {
             | "head"
             | "tail"
             | "map"
-            | "fold"
+            | "foldl"
             | "filter"
             | "concat_map"
             | "append_list"
@@ -3979,7 +3979,7 @@ impl<'a> Lowerer<'a> {
                         arg_regs.push(lr);
                         arg_tys.push(ft);
                         arg_tys.push(lt);
-                    } else if name == "fold"
+                    } else if name == "foldl"
                         && call_args.len() == 3
                         && matches!(&call_args[0],
                             Expr::Ref(n, _, _) if self.env.class_of_method(n, self.module).is_some())
@@ -5952,7 +5952,7 @@ impl<'a> Lowerer<'a> {
             "head",
             "tail",
             "map",
-            "fold",
+            "foldl",
             "filter",
             "concat_map",
             "append_list",
@@ -6047,7 +6047,7 @@ impl<'a> Lowerer<'a> {
             ("head", _) => Head,
             ("tail", _) => Tail,
             ("map", _) => Map,
-            ("fold", _) => Fold,
+            ("foldl", _) => Fold,
             ("filter", _) => Filter,
             ("concat_map", 2) => ConcatMap,
             ("append_list", 2) => AppendList,
@@ -6356,8 +6356,8 @@ impl<'a> Lowerer<'a> {
                     vec![elem],
                 ))
             }
-            // fold's result is the accumulator/seed type (mirrors inference).
-            "fold" => Ok(args
+            // foldl's result is the accumulator/seed type (mirrors inference).
+            "foldl" => Ok(args
                 .get(1)
                 .cloned()
                 .unwrap_or(ValueTy::double_ty(&self.env))),
@@ -9231,20 +9231,79 @@ impl<'a> Lowerer<'a> {
                 // an ordinary one-line body over its `Compiler` declaration, so
                 // there is no kernel slot left.
                 let _ = slot;
+                // RESERVE THIS SLOT'S FRAGMENT ID BEFORE ITS BODY COMPILES.
+                //
+                // A method body may reach ITS OWN method — `instance Eq a =>
+                // Eq [a]` compares the tails with `==`, and GHC compiles that as
+                // one binding `$fEqList` whose body applies `$fEqList` to the
+                // tails. Publishing the slot only after its body compiled left
+                // the recursive call undispatched, so lowering pasted the body
+                // in again and the recursion guard refused it as "recursive
+                // class method `==` for type `[]`" — while GHC 9.10.3 accepts
+                // the same program and the recursion terminates on the DATA
+                // (each call is on a strict subterm).
+                //
+                // The id is the identity the slot will HAVE, not a second
+                // fragment: on success the compiled body is written into it, so
+                // the recursive reference and the dictionary slot name one
+                // binding.
+                //
+                // THE GUARD PROTECTS AGAINST PASTING, NOT AGAINST RECURSION.
+                //
+                // Two shapes look alike to the recursion guard and are not alike:
+                //
+                //   `instance S Int where sh f = sh f`  — recursion on the SAME
+                //   argument, consuming nothing. Pasting the body into itself
+                //   unfolds for ever and takes the COMPILER down with it.
+                //
+                //   `instance Eq a => Eq [a] where (a:b) == (c:d) = a == c && b
+                //   == d` — recursion on a SUBTERM (`b`/`d` are the tails), which
+                //   consumes the data and terminates.
+                //
+                // Reserving the id removes the PASTE for both: the recursive
+                // reference names this binding instead of re-inlining the body,
+                // exactly as GHC compiles `$fEqList` — one binding whose body
+                // applies `$fEqList` to the tails. The first shape then COMPILES
+                // (GHC 9.10.3 measures rc=0 for it) and diverges at RUN TIME,
+                // where the value track latches a fault; the second runs.
+                //
+                // It is therefore not a mode switch: `Mode::Strict` forbids a
+                // CYCLIC CALL GRAPH, and this is not one — the dictionary is a
+                // table entry, and a slot names it by index.
+                let reserved = self.reserve_fragment();
+                self.pending_dicts[own_row].methods = {
+                    let mut provisional = methods.clone();
+                    provisional.push(crate::arena::DictSlot::Fragment { fragment: reserved });
+                    provisional
+                };
                 let built = match {
                     self.in_dict_slot = true;
                     let r = self.compile_dict_method(entry, method);
                     self.in_dict_slot = false;
                     r
                 } {
-                    Ok(fragment) => Some(crate::arena::DictSlot::Fragment { fragment }),
+                    Ok(fragment) => Some(fragment),
                     Err(reason) => {
                         failure = Some(reason);
                         None
                     }
                 };
-                let Some(built) = built else { break };
-                methods.push(built);
+                let Some(fragment) = built else {
+                    // Revoke the reservation's SLOT: the row is withdrawn
+                    // below, and a provisional slot left behind would let a
+                    // later body dispatch to a placeholder body.
+                    self.pending_dicts[own_row].methods = methods.clone();
+                    break;
+                };
+                // The reserved id BECOMES the compiled body, so every recursive
+                // reference emitted while compiling it names this binding.
+                let slot_fragment = {
+                    self.adopt_reserved_fragment(reserved, fragment);
+                    reserved
+                };
+                methods.push(crate::arena::DictSlot::Fragment {
+                    fragment: slot_fragment,
+                });
                 // PUBLISH AS WE GO. The row is visible to its own bodies, and a
                 // slot that is not in it yet is a slot a nested call cannot use
                 // — which is the whole reason the row is visible early. Writing
@@ -10766,12 +10825,52 @@ impl<'a> Lowerer<'a> {
             }
         }
         let id = self.fragments.len() as u32;
-        {
-            let d = format!("{:?}", frag.ty);
-        }
         self.fragments.push(std::sync::Arc::new(frag));
         self.fragment_intern.entry(key).or_default().push(id);
         id
+    }
+
+    /// Reserve a fragment id whose body is not known yet, returning it.
+    ///
+    /// The table is indexed by id, so a reservation must occupy its position
+    /// IMMEDIATELY: [`Self::adopt_reserved_fragment`] writes the real body into
+    /// exactly this index. Until then the slot holds a body that cannot be
+    /// dispatched harmlessly — a fragment whose entry faults — so a provisional
+    /// reference that somehow outlives its reservation fails loudly instead of
+    /// running whatever body later landed at that index.
+    ///
+    /// WHY a dictionary slot needs this at all: a method body may reach its OWN
+    /// method (`instance Eq a => Eq [a]` compares the tails with `==`). GHC
+    /// gives that one binding — `$fEqList = … $fEqList …` — and the recursion
+    /// terminates on the DATA, because each call is on a strict subterm. Without
+    /// the reservation the recursive call found no published slot, fell back to
+    /// pasting the body in, and the paste recursion guard refused the program.
+    fn reserve_fragment(&mut self) -> u32 {
+        let id = self.fragments.len() as u32;
+        let mut block = ValueBlock::default();
+        block.instrs.push(ValueInstr::ValueArrayHoleFault);
+        self.fragments.push(std::sync::Arc::new(FragmentIr::blocks(
+            vec![block],
+            crate::types::ty::ValueTy::Bottom,
+            1,
+            0,
+        )));
+        id
+    }
+
+    /// Give a reserved fragment id its real body: `reserved` keeps its INDEX
+    /// (every reference already emitted names it) and takes `body`'s content.
+    fn adopt_reserved_fragment(&mut self, reserved: u32, body: u32) {
+        if reserved == body {
+            return;
+        }
+        let real = self.fragments[body as usize].clone();
+        self.fragments[reserved as usize] = real;
+        // The intern table must agree: the adopted id now holds a body that is
+        // reachable through BOTH indices, so the duplicate is recorded under
+        // the same fingerprint and the reservation is not handed out again.
+        let key = fragment_fingerprint(&self.fragments[reserved as usize]);
+        self.fragment_intern.entry(key).or_default().push(reserved);
     }
 
     fn lower_fragment(

@@ -9,7 +9,7 @@
 //! Two properties are pinned here and must not regress:
 //!
 //! * **Operators and class methods are ordinary first-class values**
-//!   (`(+) 1.0 2.0`, `fold (+) 0 xs`, sections `(+ e)` / `(e +)` / `(++ e)`,
+//!   (`(+) 1.0 2.0`, `foldl (+) 0 xs`, sections `(+ e)` / `(e +)` / `(++ e)`,
 //!   `fold mappend`). Haskell 2010 §3.5 and the Prelude.
 //! * **No list operation answers silently.** A bulk list op whose operand is
 //!   absent, bottom, or not a list must fault (or be rejected at compile
@@ -124,7 +124,7 @@ mod operator_values {
         // Bound to a name and applied later, and passed to a higher-order
         // function — the same binding must serve both spellings.
         assert_eq!(float_of("plus = (+);", "plus 1.0 2.0"), 3.0);
-        assert_eq!(float_of("", "fold (+) 0.0 [1.0,2.0]"), 3.0);
+        assert_eq!(float_of("", "foldl (+) 0.0 [1.0,2.0]"), 3.0);
     }
 
     #[test]
@@ -135,7 +135,7 @@ mod operator_values {
     }
 }
 
-/// `fold (+)` — the operator value reaches a higher-order consumer.
+/// `foldl (+)` — the operator value reaches a higher-order consumer.
 mod fold_takes_an_operator {
     use super::*;
 
@@ -144,9 +144,9 @@ mod fold_takes_an_operator {
         // Left fold over [1,2,3,4]: 0+1+2+3+4 = 10. A zero-answer bug would
         // report 0; an empty-fold bug would report 0 too, so the seed is 0 and
         // the elements are non-zero.
-        assert_eq!(float_of("", "fold (+) 0.0 [1.0,2.0,3.0,4.0]"), 10.0);
+        assert_eq!(float_of("", "foldl (+) 0.0 [1.0,2.0,3.0,4.0]"), 10.0);
         // Multiplication distinguishes a sum fallback from the real operator.
-        assert_eq!(float_of("", "fold (*) 1.0 [2.0,3.0,4.0]"), 24.0);
+        assert_eq!(float_of("", "foldl (*) 1.0 [2.0,3.0,4.0]"), 24.0);
     }
 
     #[test]
@@ -157,7 +157,7 @@ mod fold_takes_an_operator {
         // exactly that — the Core is `foldl … (+ $dNum) (IS 0#) …`, an `Integer`.
         // The assertion therefore reads the value integrally instead of pinning
         // the `Int` track.
-        let world = eval_importing(&["Data.Array"], "", "fold (+) 0 (listRange ((0, 3)))")
+        let world = eval_importing(&["Data.Array"], "", "foldl (+) 0 (listRange ((0, 3)))")
             .expect("the source must compile and run");
         assert_eq!(integral(&world, &out_value(&world)), 6);
     }
@@ -166,7 +166,7 @@ mod fold_takes_an_operator {
     fn fold_with_operator_preserves_the_fold_direction() {
         // `fold` is a LEFT fold here. With a non-associative operator the two
         // directions differ: left = (3-1)-1 = 1, right = 3-(1-1) = 3.
-        assert_eq!(float_of("", "fold (-) 3.0 [1.0,1.0]"), 1.0);
+        assert_eq!(float_of("", "foldl (-) 3.0 [1.0,1.0]"), 1.0);
     }
 }
 
@@ -247,18 +247,18 @@ mod method_values {
 
     #[test]
     fn fold_with_a_method_value() {
-        // `fold mappend "" ["a","b"]` = "ab". The seed and elements are chosen
+        // `foldl mappend "" ["a","b"]` = "ab". The seed and elements are chosen
         // so an empty-string fallback is indistinguishable from a real fold of
         // empty input — hence the non-empty elements.
-        assert_eq!(string_of("", "fold mappend \"\" [\"a\",\"b\"]"), "ab");
+        assert_eq!(string_of("", "foldl mappend \"\" [\"a\",\"b\"]"), "ab");
         // Double dispatch through the same method value.
         assert_eq!(
-            float_of("", "fold mappend (0.0 :: Double) [1.0,2.0,3.0]"),
+            float_of("", "foldl mappend (0.0 :: Double) [1.0,2.0,3.0]"),
             6.0
         );
         // List dispatch: `mappend` on lists delegates to `++` (Prelude).
         assert_eq!(
-            list_of("", "fold mappend [] [[1.0],[2.0],[3.0]]"),
+            list_of("", "foldl mappend [] [[1.0],[2.0],[3.0]]"),
             vec![1.0, 2.0, 3.0]
         );
     }
@@ -287,12 +287,12 @@ mod append_is_monomorphic_to_lists {
     #[test]
     fn conformant_fold_append_works() {
         assert_eq!(
-            list_of("", "fold (++) [] [[1.0],[2.0],[3.0]]"),
+            list_of("", "foldl (++) [] [[1.0],[2.0],[3.0]]"),
             vec![1.0, 2.0, 3.0]
         );
-        assert_eq!(list_of("", "fold (++) [] [[1.0],[2.0]]"), vec![1.0, 2.0]);
+        assert_eq!(list_of("", "foldl (++) [] [[1.0],[2.0]]"), vec![1.0, 2.0]);
         // An empty input list is the seed, unchanged.
-        assert_eq!(list_of("", "fold (++) [] []"), Vec::<f64>::new());
+        assert_eq!(list_of("", "foldl (++) [] []"), Vec::<f64>::new());
     }
 
     #[test]
@@ -302,10 +302,10 @@ mod append_is_monomorphic_to_lists {
         // to `list` (a list of List). Both modes must be LOUD — the old
         // behaviour was a silent `0` once the absent result reached `length`.
         for mode in [Mode::Strict, Mode::Complete] {
-            let msg = loud(mode, "", "fold (++) [] [1.0,2.0]");
+            let msg = loud(mode, "", "foldl (++) [] [1.0,2.0]");
             assert!(
                 !msg.is_empty(),
-                "{mode:?}: `fold (++) [] [1.0,2.0]` must be a loud type error, \
+                "{mode:?}: `foldl (++) [] [1.0,2.0]` must be a loud type error, \
                  not a silent result"
             );
         }
@@ -422,7 +422,7 @@ mod no_silent_list_answers {
                 "{mode:?}: `filter` over a Double must not answer"
             );
             assert!(
-                !loud(mode, "", "fold (+) 0.0 1.0").is_empty(),
+                !loud(mode, "", "foldl (+) 0.0 1.0").is_empty(),
                 "{mode:?}: `fold` over a Double must not answer"
             );
         }
@@ -460,10 +460,10 @@ mod io_executable_path {
 
     #[test]
     fn a_failed_list_operation_never_prints_zero() {
-        // `fold (++) list [1.0,2.0]` is ill-typed in Haskell 2010; the program
+        // `foldl (++) list [1.0,2.0]` is ill-typed in Haskell 2010; the program
         // must be REJECTED at compile time rather than print "0".
         let err = crate::compile(
-            "main = write (Just (show ((length (fold (++) [] [1.0,2.0])) :: Int))) stdout;",
+            "main = write (Just (show ((length (foldl (++) [] [1.0,2.0])) :: Int))) stdout;",
             crate::mode::Mode::Complete,
         )
         .err()
@@ -489,7 +489,7 @@ mod io_executable_path {
         assert_eq!(
             stdout_of(
                 "{-# MODE complete #-}\n\
-                 main = do { write (Just (show (((fold (\\a -> \\x -> a + x) 0.0 \
+                 main = do { write (Just (show (((foldl (\\a -> \\x -> a + x) 0.0 \
                  (cons 1.0 (cons 2.0 []))) * 2.0) :: Double))) stdout; return () };"
             ),
             ["6.0"],
@@ -501,7 +501,7 @@ mod io_executable_path {
         // defects), so the assertion is on the printed VALUE, not the count.
         let strict_out = stdout_of(
             "{-# MODE strict #-}\n\
-             main = do { write (Just (show (((fold (\\a -> \\x -> a + x) 0.0 \
+             main = do { write (Just (show (((foldl (\\a -> \\x -> a + x) 0.0 \
              (cons 1.0 (cons 2.0 []))) * 2.0) :: Double))) stdout; return () };",
         );
         assert!(
@@ -519,7 +519,7 @@ mod io_executable_path {
         // `0.0`; and it is not wrapped in `length`, whose guard would hide that.
         let mut runner = crate::ProgramRunner::<f32, 256>::from_source(
             "{-# MODE complete #-}\n\
-             main = do { write (Just (show (fold (\\a -> \\x -> a + x) 0.0 \
+             main = do { write (Just (show (foldl (\\a -> \\x -> a + x) 0.0 \
              (fibs)))) stdout; return () };\n\
              fibs = cons 1.0 fibs;",
             crate::WorldConfig {

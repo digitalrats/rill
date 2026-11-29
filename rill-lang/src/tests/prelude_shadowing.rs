@@ -90,7 +90,7 @@ from n = cons (n + 100.0) (from (n + 1.0));
 first_two xs = cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (cons (case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) []);
 main = do { xs <- fromList (first_two (from 10.0));
     ys <- toList xs;
-    write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return () };
 "#;
     let mut r = crate::ProgramRunner::<f32, 256>::from_source(
@@ -152,7 +152,7 @@ fn capacity_bound_does_not_count_prelude_definition_bodies() {
     fn capacity(n: usize) -> (usize, usize) {
         let src = format!(
             r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) (take (k - 1.0) (tail xs));
-main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Just (show ((fold (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
+main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
         );
         let ir = crate::compile_eval::<f32, 256>(&src, "main", crate::mode::Mode::Complete)
             .expect("program must compile");
@@ -233,7 +233,7 @@ fn benchmark_size_take_64_runs_within_the_arena_budget() {
     // pins that `n = 64` stays inside it (the measured wall is n = 84).
     let src = r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));
 main = do { xs <- fromList (take 64.0 (from 1.0)); ys <- toList xs;
-    write (Just (show ((fold (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout;
+    write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout;
     return () };
 "#;
     let mut r = crate::ProgramRunner::<f32, 256>::from_source(

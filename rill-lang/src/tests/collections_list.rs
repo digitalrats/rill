@@ -1,4 +1,4 @@
-//! End-to-end list-collection tests: literals, cons/head/tail/length/map/fold/filter.
+//! End-to-end list-collection tests: literals, cons/head/tail/length/map/foldl/filter.
 #[path = "../tests/common/mod.rs"]
 mod common;
 
@@ -37,7 +37,7 @@ fn cons_builds_list_and_head_is_maybe() {
 
 #[test]
 fn map_fold_filter_over_list() {
-    let prog = run(r"probe = fold (\a -> \b -> a + b) 0.0 (map (\x -> x * 2.0) [1.0, 2.0, 3.0]);");
+    let prog = run(r"probe = foldl (\a -> \b -> a + b) 0.0 (map (\x -> x * 2.0) [1.0, 2.0, 3.0]);");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_double(&prog, &value, 12.0);
@@ -56,8 +56,8 @@ fn list_grows_past_literal_capacity() {
 #[test]
 fn cons_list_fold_sum() {
     // End-to-end: `list` gives an empty List; cons builds
-    // 9 : 1 : [] and `fold (+)` reduces it to 10.0.
-    let prog = run(r"probe = fold (\a -> \b -> a + b) 0.0 (cons 9.0 (cons 1.0 []));");
+    // 9 : 1 : [] and `foldl (+)` reduces it to 10.0.
+    let prog = run(r"probe = foldl (\a -> \b -> a + b) 0.0 (cons 9.0 (cons 1.0 []));");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_double(&prog, &value, 10.0);
@@ -144,11 +144,11 @@ fn colon_seq_still_composes_buffers() {
 
 #[test]
 fn fold_rejects_wrong_arity_closure_at_compile_time() {
-    // `fold` calls its closure with (acc, elem), so a unary closure is a type
+    // `foldl` calls its closure with (acc, elem), so a unary closure is a type
     // error. It used to compile and then panic the runtime path with an
     // index-out-of-bounds in `call_closure_args`.
     let err = match compile_eval::<f32, 256>(
-        r"probe = fold (\a -> a) 0.0 [1.0, 2.0, 3.0];",
+        r"probe = foldl (\a -> a) 0.0 [1.0, 2.0, 3.0];",
         "probe",
         Mode::Strict,
     ) {

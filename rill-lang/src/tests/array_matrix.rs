@@ -288,7 +288,7 @@ fn three_by_three_assocs_pair_every_cell_with_its_value() {
 #[test]
 fn three_by_three_element_sum_folds_the_element_list() {
     // `elems` is the storage list, so folding it sums the matrix: 1 + … + 9.
-    let src = format!("main = fold (\\ a -> \\ b -> a + b) 0.0 (elems {});", m3());
+    let src = format!("main = foldl (\\ a -> \\ b -> a + b) 0.0 (elems {});", m3());
     assert_eq!(run_float(&src), 45.0);
 }
 

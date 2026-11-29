@@ -334,7 +334,7 @@ fn two_dimensional_list_array_pads_or_truncates_to_the_range_size() {
     );
     // The padded tail is a hole: a fold over `arrayElems` forces every element.
     let msg = fault(&format!(
-        "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (listArray {} [0.0, 1.0, 2.0]));",
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems (listArray {} [0.0, 1.0, 2.0]));",
         b2(0, 0, 1, 1)
     ));
     assert!(
@@ -549,7 +549,7 @@ fn array_builds_a_matrix_with_undefined_holes_for_unlisted_cells() {
     // Forcing an unlisted position faults cleanly (a fold over `arrayElems`
     // forces every element; the unlisted holes latch on the first push).
     let msg = fault(&format!(
-        "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
     ));
     assert!(
         msg.contains("array: undefined array element"),

@@ -18,7 +18,7 @@ fn haskell2010_syntax_end_to_end() {
             ws <- toList xs
             ys <- fromList (map offset (map gain ws))
             zs <- toList ys
-            write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" zs)) stdout
+            write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" zs)) stdout
             return ()
     "#;
     let mut runner = rill_lang::ProgramRunner::<f32, 256>::from_source(

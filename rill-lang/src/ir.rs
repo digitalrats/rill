@@ -422,7 +422,16 @@ impl ValueBuiltinOp {
             "head" => Head,
             "tail" => Tail,
             "map" => Map,
-            "fold" => Fold,
+            // THE REPORT'S NAME. §9.1 `PreludeList` spells the left fold
+            // `foldl :: (a -> b -> a) -> a -> [b] -> a`, and this op IS that
+            // fold: the accumulator is the closure's FIRST parameter and the
+            // element the second (measured — `foldl f z [x,y]` is
+            // `f (f z x) y`, and the interpreter's `Fold` arm seeds with `z`
+            // and calls `f (acc, elem)`). The spelling `fold` was this
+            // language's own and collides with `Foldable`'s
+            // `fold :: Monoid m => t m -> m` in GHC, which is a DIFFERENT
+            // function; it is gone.
+            "foldl" => Fold,
             "filter" => Filter,
             "concat_map" => ConcatMap,
             "append_list" => AppendList,

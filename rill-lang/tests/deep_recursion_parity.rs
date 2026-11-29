@@ -11,7 +11,7 @@ take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; J
 from n = cons n (from (n + 1.0));
 main = do { xs <- fromList (take 3.0 (from 10.0));
     ys <- toList xs;
-    write (Just (fold (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return () };
 "#;
     let mut r = rill_lang::ProgramRunner::<f32, 256>::from_source(

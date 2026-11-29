@@ -88,7 +88,7 @@ fn to_list_drains_stdin() {
 show_mb m = case m of { Nothing -> "eof"; Just x -> x };
 main = do {
     ys <- toList stdin;
-    write (Just (fold (\acc -> \x -> concat_string acc x) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> concat_string acc x) "" ys)) stdout;
     z <- read stdin;
     write (Just (show_mb z)) stdout;
     return ()

@@ -1215,7 +1215,7 @@ impl Compiler {
         //
         // Each of these was previously a NAME in a hand-written table, and its
         // TYPE lived somewhere else entirely:
-        //   * `length`/`head`/`tail`/`map`/`fold`/`filter`/`cons`/`concat_*` had
+        //   * `length`/`head`/`tail`/`map`/`foldl`/`filter`/`cons`/`concat_*` had
         //     NO signature at all — their types were the 444-line
         //     `infer_collection_call` plus `ValueBuiltinOp::arity()`;
         //   * the array primitives had a `NameKind::Signature` entry AND were
@@ -1259,10 +1259,11 @@ impl Compiler {
         // every other primitive. The shapes are GHC's (§9.1 `PreludeList`),
         // which is the report's, so nothing here is invented.
         //
-        // `fold` is NOT the report's `foldl`: it is this language's fold, with
-        // an accumulator FUNCTION rather than a starting value, so no §9.1
-        // signature covers it and its type is stated here as the shape the
-        // interpreter takes — `(a -> a -> a) -> a -> List a -> a`.
+        // `foldl` IS the report's `foldl` (measured: the accumulator is the
+        // closure's first parameter and the starting value the second argument,
+        // so `foldl f z [x,y]` is `f (f z x) y`). Its §9.1 signature is
+        // `(a -> b -> a) -> a -> [b] -> a`, which is what the entry below
+        // states.
         //
         // `cons` IS the list constructor `(:)` (§4.1.3), so its signature is
         // `a -> List a -> List a`; `append_list`/`concat_string` are the two
@@ -1307,10 +1308,11 @@ impl Compiler {
                     Box::new(list(a())),
                 ),
             ),
-            // `fold : (b -> a -> b) -> b -> List a -> b` — the accumulator is
-            // the FIRST parameter of the closure and the SECOND argument.
+            // `foldl : (b -> a -> b) -> b -> List a -> b` — §9.1's signature
+            // verbatim, with the accumulator as the closure's FIRST parameter
+            // and the starting value as the SECOND argument.
             (
-                "fold",
+                "foldl",
                 crate::ast::TypeExpr::TFunc(
                     vec![
                         crate::ast::TypeExpr::TFunc(vec![b(), a()], Box::new(b())),

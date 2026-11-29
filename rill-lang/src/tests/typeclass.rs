@@ -116,47 +116,55 @@ fn typeclass_selects_instance_by_argument_type() {
 }
 
 #[test]
-fn recursive_typeclass_method_is_compile_error() {
-    // A method body that inlines itself must be a compile error, not a stack
-    // overflow / SIGABRT of the compiler.
+fn a_self_recursive_method_compiles_without_pasting_its_body() {
+    // `sh f = sh f` recurses on the SAME argument and consumes nothing, so
+    // PASTING the body into itself unfolds for ever and takes the compiler down.
+    // The guard that prevents that must NOT be a rejection: GHC 9.10.3 measures
+    // this program as rc=0 (it compiles; the run diverges and terminates on the
+    // REPL's timeout).
+    //
+    // So the guarantee this test pins is the COMPILER's liveness, not a
+    // diagnostic. The old assertion demanded `recursive class method` and a
+    // compile error, which is a rill-specific behaviour the Report does not
+    // have — and it was what made `instance Eq a => Eq [a]` impossible, since
+    // that comparison is recursion on the TAILS (a strict subterm, which
+    // terminates) and the same guard fired on it.
+    //
+    // Lowering compiles the body ONCE, into the dictionary slot's binding; the
+    // recursive reference names that binding rather than re-inlining, exactly as
+    // GHC compiles `$fSInt`. MEASURED: this returns `Ok` and terminates.
     let src = r#"
-        class Show a where { show :: a; }
-        instance Show Double where { show f = show f; }
-        probe = show 1.0;
+        class S a where { sh :: a -> a; }
+        instance S Double where { sh f = sh f; }
+        probe = sh (1.0 :: Double);
     "#;
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
-    assert!(res.is_err(), "expected a compile error, got success");
-    match res.expect_err("compile failed") {
-        crate::CompileError::Type { msg, .. } => {
-            assert!(
-                msg.contains("recursive class method"),
-                "expected recursive-method message, got: {msg}",
-            );
-        }
-        other => panic!("expected a Type error, got {other:?}"),
-    }
+    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Strict)
+        .expect("the body must compile to ONE slot binding, not a rejection");
+    assert!(
+        ir.dict_gaps.is_empty(),
+        "the slot must be expressible: {:?}",
+        ir.dict_gaps
+    );
 }
 
 #[test]
-fn transitive_recursive_typeclass_methods_are_compile_error() {
-    // `a` inlines `b` which inlines `a` — the recursion guard must catch the
-    // cycle through the chain, not just a method inlining itself.
+fn mutually_recursive_methods_compile_without_pasting_their_bodies() {
+    // `a` reaches `b` and `b` reaches `a`. Same judgement as the self-recursive
+    // case one level out: the two bodies are two bindings that name each other,
+    // so nothing is pasted and the compiler terminates. GHC 9.10.3 measures
+    // rc=0 for this program.
     let src = r#"
-        class C a where { a :: a; b :: a; }
+        class C a where { a :: a -> a; b :: a -> a; }
         instance C Double where { a f = b f; b f = a f; }
         probe = a (1.0 :: Double);
     "#;
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
-    assert!(res.is_err(), "expected a compile error, got success");
-    match res.expect_err("compile failed") {
-        crate::CompileError::Type { msg, .. } => {
-            assert!(
-                msg.contains("recursive class method"),
-                "expected recursive-method message, got: {msg}",
-            );
-        }
-        other => panic!("expected a Type error, got {other:?}"),
-    }
+    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Strict)
+        .expect("two mutually recursive slots must compile as two bindings");
+    assert!(
+        ir.dict_gaps.is_empty(),
+        "both slots must be expressible: {:?}",
+        ir.dict_gaps
+    );
 }
 
 #[test]

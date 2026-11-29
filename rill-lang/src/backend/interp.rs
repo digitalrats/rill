@@ -4836,9 +4836,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             return alloc_cons_chain(ir, world, out);
         }
         Fold => {
-            // fold f z xs: seed the accumulator with a copy of z, then for each
+            // foldl f z xs: seed the accumulator with a copy of z, then for each
             // element call f with (acc, elem); the result becomes the new acc.
-            let Some(src) = pooled_elems_of(ir, world, args[2], "fold") else {
+            let Some(src) = pooled_elems_of(ir, world, args[2], "foldl") else {
                 return None;
             };
             let Some(accr) = Some(args[1]) else {

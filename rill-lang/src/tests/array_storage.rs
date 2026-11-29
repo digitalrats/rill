@@ -256,7 +256,7 @@ fn array_from_assocs_unlisted_positions_are_faulting_holes() {
     // hole. A fold forces every element, so hitting an unlisted position
     // latches the clean "undefined array element" fault (GHC's `undefined`).
     let src =
-        "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 3)) [(0, 1.5), (2, 3.5)]));";
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 3)) [(0, 1.5), (2, 3.5)]));";
     let msg = fault(src);
     assert!(
         msg.contains("array: undefined array element"),
@@ -277,7 +277,7 @@ fn array_from_assocs_length_does_not_force_holes() {
 fn array_from_assocs_last_association_for_a_cell_wins() {
     // The assocs are overlaid in order; a repeated index leaves the LAST value
     // (like `arrayUpdate`'s duplicate-offset rule, but index-typed).
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 1)) [(0, 1.0), (0, 7.0), (1, 5.0)]));";
+    let src = "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 1)) [(0, 1.0), (0, 7.0), (1, 5.0)]));";
     let prog = run(src);
     assert_out_double(src, 12.0);
     let _ = prog;
@@ -288,7 +288,7 @@ fn array_from_assocs_resolves_2d_cells_against_the_stored_bounds() {
     // Bounds `((1,2),(2,3))`: a 2x2 grid (rows 1-2, cols 2-3), row-major.
     // Cells resolve to offsets (1,2)->0, (1,3)->1, (2,2)->2, (2,3)->3; the
     // fold of all four listed values is 5.0+11.0+13.0+9.0 = 38.0.
-    let src = "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems (array (((1, 2), (2, 3))) [((1, 2), 5.0), ((1, 3), 11.0), ((2, 2), 13.0), ((2, 3), 9.0)]));";
+    let src = "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems (array (((1, 2), (2, 3))) [((1, 2), 5.0), ((1, 3), 11.0), ((2, 2), 13.0), ((2, 3), 9.0)]));";
     assert_out_double(src, 38.0);
 }
 

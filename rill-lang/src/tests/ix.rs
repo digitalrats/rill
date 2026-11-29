@@ -460,7 +460,7 @@ fn list_array_pads_a_short_list_with_faulting_holes() {
     // Forcing the padded tail faults cleanly (a fold over `arrayElems` forces
     // every element; position 2 is the hole).
     let msg = fault(&format!(
-        "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
     ));
     assert!(
         msg.contains("array: undefined array element"),
@@ -501,7 +501,7 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
     // Forcing an unlisted position faults cleanly (a fold over `arrayElems`
     // forces every element; position 1 and 3 are holes).
     let msg = fault(&format!(
-        "main = fold (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
     ));
     assert!(
         msg.contains("array: undefined array element"),
@@ -812,7 +812,7 @@ fn st_new_list_array_pads_a_short_list_with_faulting_holes() {
     assert_double(&prog, &c1, 2.0);
 
     let msg = fault(&format!(
-        "{{-# MODE complete #-}}\nmain = fold (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "{{-# MODE complete #-}}\nmain = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
     ));
     assert!(
         msg.contains("array: undefined array element"),
