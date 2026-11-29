@@ -6753,6 +6753,32 @@ impl TypeEnv {
         }
         // Compose the bodies BEFORE the mutable borrow of `symbols` below.
         let methods = self.derived_bodies(name, owner, class);
+        // §4.3.3: a DERIVED instance carries one constraint per type parameter.
+        //
+        //     data Maybe a = Nothing | Just a    deriving (Eq)
+        //     instance Eq a => Eq (Maybe a)
+        //
+        // The generated body delegates each field to the field type's own method
+        // (`a == b`), so the parameters it mentions MUST be constrained — it is
+        // what GHC derives, and what `derived_bodies` already writes into its
+        // template text. `derived_context` is the same list in registry form.
+        //
+        // This used to be `vec![]` with the comment "derived marker — no
+        // constraint list", which described a KERNEL-backed derivation (no
+        // evidence needed) and became false when every derived body turned into
+        // real source. MEASURED, and the reason no dictionary existed for an
+        // inner list: `Eq []` was registered with an EMPTY context, so the
+        // dictionary planner could not derive `Eq [Double]` from
+        // `Eq [[Double]]` — GHC's own `$fEqList ($fEqList $fEqInteger)` is
+        // exactly that step — and `[[1,2]] == [[9,9]]` compared inner lists as
+        // bare element values.
+        //
+        // The tuple family is excluded: it registers through
+        // `insert_tuple_instance`, which builds its template WITH a context.
+        let derived_context: Vec<(String, String)> = params
+            .iter()
+            .map(|p| (class.to_string(), p.clone()))
+            .collect();
         self.symbols
             .entry(owner)
             .or_default()
@@ -6764,8 +6790,8 @@ impl TypeEnv {
                 class: class.to_string(),
                 head,
                 ty: key,
-                constraints: vec![], // derived marker — no constraint list
-                head_args: params,   // the quantified parameters
+                constraints: derived_context,
+                head_args: params, // the quantified parameters
                 head_quantified: arity > 0,
                 // NO LONGER AN EMPTY MARKER. A derived instance used to carry
                 // `methods: {}` and rely on a structural kernel at run time.
