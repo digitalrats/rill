@@ -45,6 +45,8 @@ fn compile_ir(src: &str) -> Ir {
     let mut typed = crate::types::infer::infer_module(&program, Mode::Strict).expect("infer");
     typed.ast = crate::reduce::reduce_with_cafs_mode(
         &typed.ast,
+        &typed.type_env,
+        typed.module,
         &|n: &str| typed.type_env.is_caf(n, typed.module),
         typed.mode,
     );

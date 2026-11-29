@@ -117,6 +117,8 @@ fn the_source_body_survives_reduction() {
         .collect();
     typed.ast = crate::reduce::reduce_with_cafs_mode(
         &typed.ast,
+        &typed.type_env,
+        typed.module,
         &|n: &str| typed.type_env.is_caf(n, typed.module),
         typed.mode,
     );

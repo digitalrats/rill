@@ -3818,6 +3818,15 @@ impl Import {
 /// MEASURED consequence of the confusion: `map` used as a VALUE was `unknown
 /// identifier`, because `Compiler` declared it and `prelude` did not re-export
 /// it.
+/// The name of the COMPILER's own module, which no program may import.
+///
+/// It owns the primitives the Prelude is written over (`__gcd`,
+/// `__integer_magnitude_bytes`, the arithmetic kernels) and the seeded shapes.
+/// Those are the compiler's vocabulary, not a library: a user module cannot name
+/// them, because a module names only what it imported and the Prelude
+/// re-exports nothing `__`-prefixed (Haskell 2010 §5.2).
+pub const COMPILER_MODULE: &str = "Compiler";
+
 pub fn compiler_modules() -> Vec<Import> {
     vec![
         // THE COMPILER MODULE IS FIRST AND IMPLICIT. It owns every seeded name

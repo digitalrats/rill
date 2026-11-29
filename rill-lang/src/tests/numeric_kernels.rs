@@ -194,17 +194,29 @@ fn compare_agrees_with_the_ordering_predicates() {
         run("main = do { write (Just (show ((case compare 2.0 2.0 of { EQ -> True; _ -> False }) == (2.0 == 2.0)))) stdout; return () };"),
         "True"
     );
-    // A NaN key is a genuine total order: NaN is equal to itself for `Ord`,
-    // while `==` follows IEEE and says False — GHC 9.10.3 measures the same
-    // pair (`compare nan nan` is `GT`, `nan == nan` is `False`).
+    // A NaN key is a genuine total order: `compare` reports `GT` for NaN
+    // against itself, while `==` follows IEEE and says False. The two do NOT
+    // agree, and that is what Haskell 2010 §6.4.4 pins: `compare` is the
+    // `Ord Double` method (which GHC defines as a total order), `==` is the
+    // `Eq Double` method (IEEE).
+    //
+    // MEASURED on GHC 9.10.3 (-XHaskell2010): `compare nan nan` is `GT`,
+    // `case compare nan nan of { EQ -> True; _ -> False }` is `False`, and
+    // `nan == nan` is `False`. rill answers all three identically in Strict and
+    // Complete; this test previously expected `"True"`, which contradicted both
+    // GHC and the sentence above it.
     let nan = "(0.0 / 0.0)";
     assert_eq!(
         run(&shows(
             "show",
             &format!("case compare {nan} {nan} of {{ EQ -> True; _ -> False }}")
         )),
-        "True"
+        "False"
     );
+    // The same NaN pair read back as the `Ordering` itself: `GT`, not `EQ`.
+    assert_eq!(run(&shows("show", &format!("compare {nan} {nan}"))), "GT");
+    // And `==` on the same operands, which must stay `False` (IEEE).
+    assert_eq!(run(&shows("show", &format!("{nan} == {nan}"))), "False");
 }
 
 // ---------------------------------------------------------------------------

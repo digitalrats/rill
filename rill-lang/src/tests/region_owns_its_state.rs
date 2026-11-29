@@ -133,7 +133,7 @@ fn ids_advance_monotonically() {
     let toks = crate::lexer::tokenize(src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
-    let reduced = crate::reduce::reduce(&typed.ast);
+    let reduced = crate::reduce::reduce(&typed.ast, &typed.type_env, typed.module);
     let mut t2 = typed;
     t2.ast = reduced;
     let ir = crate::lower::lower_with_cafs(&t2).unwrap();

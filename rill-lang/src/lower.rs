@@ -3011,6 +3011,7 @@ impl<'a> Lowerer<'a> {
                     Vec<Expr>,
                     Option<crate::types::ty::ModuleId>,
                 ) = match uncurry_apply_chain_owned(e) {
+                    #[allow(unreachable_patterns)]
                     Some((name, all_args, owner)) => (name, all_args, owner),
                     None => match callee_expr.as_ref().callee_ref_name() {
                         Some(name) => (
@@ -3118,8 +3119,8 @@ impl<'a> Lowerer<'a> {
                 // instance selects, and two uses at different containers
                 // (`Maybe`, `List`) each get their own instance. That is the
                 // same per-call-site specialization constrained definitions use.
-                if let Some(out) =
-                    self.lower_applied_method_binding_site(name, call_args, expected, *span)
+                if let Some(out) = self
+                    .lower_applied_method_binding_site(name, call_owner, call_args, expected, *span)
                 {
                     return out;
                 }
@@ -3130,7 +3131,7 @@ impl<'a> Lowerer<'a> {
                 // (non-constrained) case — the typeclass-default expansion
                 // below is deep enough to be stack-sensitive.
                 if let Some(out) =
-                    self.lower_constrained_apply_site(name, call_args, expected, *span)
+                    self.lower_constrained_apply_site(name, call_owner, call_args, expected, *span)
                 {
                     return out;
                 }
@@ -3144,8 +3145,8 @@ impl<'a> Lowerer<'a> {
                 // parameters to the argument registers' CONCRETE static types
                 // lets those method calls select their instances. See
                 // [`Self::lower_signature_less_apply_site`].
-                if let Some(out) =
-                    self.lower_signature_less_apply_site(name, call_args, expected, *span)
+                if let Some(out) = self
+                    .lower_signature_less_apply_site(name, call_owner, call_args, expected, *span)
                 {
                     return out;
                 }
@@ -3885,6 +3886,7 @@ impl<'a> Lowerer<'a> {
                         Decl::Builtin { op, .. } => Some(*op),
                         _ => None,
                     })
+                    .inspect(|op| {})
                     .filter(|_| {
                         self.value_builtin_from(name, call_args.len(), resolve_from)
                             .is_none()
@@ -6072,81 +6074,47 @@ impl<'a> Lowerer<'a> {
     /// [`Self::value_builtin`] asked FROM a given module: the owner of the body
     /// the reference came from, or this module for source-written code. This is
     /// the ordinary resolution parameter (§5.5.2), not a bypass.
+    ///
+    /// THERE IS NO SPELLING TABLE. A name is a primitive exactly when the module
+    /// it is asked from DECLARES it as a `Decl::Builtin`, which is the same rule
+    /// §5.5.2 applies to every other name: `Compiler` declares the kernels and
+    /// the collection operations, `prelude` imports `Compiler`, and a program
+    /// sees only what its own import chain exports.
+    ///
+    /// A `(name, arity) -> op` table here was a SECOND authority keyed by
+    /// SPELLING. It answered before resolution, so a program's own binding of
+    /// `length`, `map` or `concat_string` — a definition §5.5.2 makes visible —
+    /// was overruled by a Rust match arm that no `import` could shadow. It also
+    /// kept the operation list in two places: a declaration in `Compiler` (the
+    /// type) and an arm here (the op), so the two could disagree.
+    ///
+    /// MEASURED before removing it: `__gcd a b = (99 :: Integer)` reached
+    /// `gcd 4 6` and answered 99 instead of 2, because the arm matched the
+    /// spelling without ever asking whose binding it was.
+    ///
+    /// An operation whose op is chosen by ARITY (`arrayFromAssocs`,
+    /// `arrayFromListChecked`) still needs its `uses_array_hole` flag set, so
+    /// that is decided from the op the declaration supplied.
     fn value_builtin_from(
         &mut self,
         name: &str,
-        nargs: usize,
+        _nargs: usize,
         from: crate::types::ty::ModuleId,
     ) -> Option<ValueBuiltinOp> {
-        use ValueBuiltinOp::*;
-        Some(match (name, nargs) {
-            // In complete mode `cons` is the LAZY constructor (the tail is not
-            // forced), which is what makes infinite sequences productive.
-            ("cons", _) => LazyCons,
-            // In complete mode `list`/`[]` is the empty lazy list (Nil).
-            ("head", _) => Head,
-            ("tail", _) => Tail,
-            ("map", _) => Map,
-            ("foldl", _) => Fold,
-            ("filter", _) => Filter,
-            ("concat_map", 2) => ConcatMap,
-            ("append_list", 2) => AppendList,
-            ("concat_string", 2) => ConcatString,
-            // Immutable array storage (flat, type-agnostic). The arity is part
-            // of the key: `arrayUpdate`'s assoc list is a distinct operand from
-            // `arrayAccum`'s accumulator closure, so each name has exactly one
-            // shape.
-            ("arrayFromList", 2) => ArrayFromList,
-            ("arrayBounds", 1) => ArrayBounds,
-            ("arrayElems", 1) => ArrayElems,
-            ("arrayIndexFlat", 2) => ArrayIndexFlat,
-            ("arrayUpdate", 2) => ArrayUpdate,
-            ("arrayAccum", 3) => ArrayAccum,
-            ("arrayFromBuffer", 1) => ArrayFromBuffer,
-            ("bufferFromArray", 1) => BufferFromArray,
-            ("bufferFromDouble", 1) => BufferFromDouble,
-            ("arrayFromAssocs", 3) => {
-                // (bounds, size, flat assocs): the OFFSETS are computed in the
-                // language (`Data.Array.Base`'s `array`), so the primitive needs
-                // no shape inference — only the size for the hole fill and the
-                // bounds to store. Mark lowering so the assembly step appends
-                // the synthetic hole fragment (one shared callable per array,
-                // pointing at a single faulting body).
-                self.uses_array_hole = true;
-                ArrayFromAssocs
-            }
-            ("arraySeed", 3) => ArraySeed,
-            // `listRange (l, u)` — the inclusive Int range (the only
-            // list-GENERATING primitive; `Ix.range` is built on it).
-            ("listRange", 1) => ListRange,
-            // `listArray`'s lenient constructor: (bounds, rangeSize, elems) —
-            // the interpreter pads a short list with the shared hole fragment,
-            // so lowering must emit it (the same flag as `arrayFromAssocs`).
-            ("arrayFromListChecked", 3) => {
-                self.uses_array_hole = true;
-                ArrayFromListChecked
-            }
-            // Everything else a `Decl::Builtin` declares answers its own op —
-            // `__add_int`, `__eq_double`, `__show_int`, `__fault`, … . The
-            // DECLARATION is the authority (design §7 / Task 8): a name is a
-            // primitive because `Compiler` declares it, not because a table in
-            // lowering happens to list it. This arm therefore asks the module
-            // chain, which is also what makes a program's shadowing of the same
-            // spelling harmless (§5.5.2).
-            _ => {
-                // A DECLARED PRIMITIVE is a `Decl::Builtin` in the module that
-                // DECLARES it, and `__`-names are declared by `Compiler`
-                // (MEASURED: 60 of 61, the 61st being a sentinel). Asking the
-                // CALLER's module reaches it through the import chain, but an
-                // INLINED body's `Ref` must carry its owner so the question is
-                // asked from the module that wrote the text — `value_builtin_from`
-                // receives exactly that.
-                if let Some(Decl::Builtin { op, .. }) = self.lookup(name, Some(from)) {
-                    return Some(*op);
-                }
-                return None;
-            }
-        })
+        let op = match self.lookup(name, Some(from)) {
+            Some(Decl::Builtin { op, .. }) => *op,
+            _ => return None,
+        };
+        // The two operations that build an array through a SHARED faulting hole
+        // fragment: the interpreter pads a short list with it, so lowering must
+        // emit the fragment. Read off the OPERATION, never off the spelling.
+        if matches!(
+            op,
+            ValueBuiltinOp::ArrayFromAssocs | ValueBuiltinOp::ArrayFromListChecked
+        ) {
+            self.uses_array_hole = true;
+        }
+        Some(op)
     }
 
     /// Result static type of a collection op applied to the given argument
@@ -6735,6 +6703,7 @@ impl<'a> Lowerer<'a> {
     fn lower_applied_method_binding_site(
         &mut self,
         name: &str,
+        owner: Option<crate::types::ty::ModuleId>,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
@@ -6749,7 +6718,7 @@ impl<'a> Lowerer<'a> {
         {
             return None;
         }
-        let (under, missing) = self.under_applied_method_body(name)?;
+        let (under, missing) = self.under_applied_method_body(name, owner)?;
         // The definition's own scheme says how many arguments it still wants;
         // applying at least that many reaches a FULL method call, which the
         // ordinary paths lower. Fewer is still a value.
@@ -6769,8 +6738,12 @@ impl<'a> Lowerer<'a> {
     /// rewrite cannot duplicate or drop any other work. A binding that computes
     /// something around a partial method (`h = f . fmap g`) is an ordinary
     /// closure and keeps the runtime path.
-    fn under_applied_method_body(&self, name: &str) -> Option<(Vec<Expr>, usize)> {
-        let decl @ Decl::Eval { .. } = self.lookup(name, None)? else {
+    fn under_applied_method_body(
+        &self,
+        name: &str,
+        owner: Option<crate::types::ty::ModuleId>,
+    ) -> Option<(Vec<Expr>, usize)> {
+        let decl @ Decl::Eval { .. } = self.lookup(name, owner)? else {
             return None;
         };
         // Arity 0 only: a binding with parameters (`h x = …`) is a function
@@ -7141,6 +7114,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply_site(
         &mut self,
         name: &str,
+        owner: Option<crate::types::ty::ModuleId>,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
@@ -7151,7 +7125,7 @@ impl<'a> Lowerer<'a> {
         if !env.is_constrained(name, self.module) {
             return None;
         }
-        let decl = self.lookup(name, None).cloned()?;
+        let decl = self.lookup(name, owner).cloned()?;
         // A value binding named like the definition shadows it: a λ-parameter
         // or a fragment capture (`\ listArray -> listArray 1.0`).
         if self.value_locals.iter().any(|s| s.contains_key(name))
@@ -7178,7 +7152,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        Some(self.lower_constrained_apply(name, &decl, call_args, expected, span))
+        Some(self.lower_constrained_apply(name, owner, &decl, call_args, expected, span))
     }
 
     /// Whether `name` is shadowed by a DEFINITION at this call site, i.e. the
@@ -7282,6 +7256,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply(
         &mut self,
         name: &str,
+        owner: Option<crate::types::ty::ModuleId>,
         decl: &crate::ast::Decl,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
@@ -7301,7 +7276,22 @@ impl<'a> Lowerer<'a> {
         // The parameters are the body's leading λ-nest; `Decl::Eval` carries no
         // second list. Borrowed, because the nest IS the parameter list.
         let decl_params = crate::types::infer::decl_head_params(decl);
-        let unpeeled_body = crate::types::infer::decl_head_body(decl);
+        // THE BODY IS READ IN THE MODULE THAT WROTE IT (§5.5.2). The point-free
+        // call below splices it into the caller, so its references need an owner
+        // here too — see the fuller note in `lower_constrained_apply_inner`.
+        let writer = self
+            .env
+            .value_decl(name, owner.unwrap_or(self.module))
+            .map(|(m, _)| m)
+            .unwrap_or(self.module);
+        let body_bound: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
+        let unpeeled_body_owned = qualify_refs(
+            crate::types::infer::decl_head_body(decl),
+            writer,
+            self.env,
+            &body_bound,
+        );
+        let unpeeled_body = &unpeeled_body_owned;
         // A definition that binds FEWER λs than its signature has arguments is a
         // POINT-FREE definition (Haskell 2010 §4.4.3.1: `n = negate` at
         // `n :: Num a => a -> a`), so its body IS the remaining function and the
@@ -7342,7 +7332,7 @@ impl<'a> Lowerer<'a> {
         // the BODY is lowered (see [`Self::lower_constrained_body`]), not here:
         // the call's arguments are ordinary expressions and may legitimately
         // contain another use of the same definition.
-        self.lower_constrained_apply_inner(name, decl, call_args, expected, span)
+        self.lower_constrained_apply_inner(name, owner, decl, call_args, expected, span)
     }
 
     /// Lower a constrained definition's body under the recursion guard.
@@ -7378,12 +7368,14 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply_inner(
         &mut self,
         name: &str,
+        owner: Option<crate::types::ty::ModuleId>,
         decl: &crate::ast::Decl,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
         let env = self.env;
+        let _ = env;
         // The signature comes from the REGISTRY (keyed by name), because a user
         // definition may SHADOW the Prelude's constrained one and carries no
         // signature of its own: `gcd a b = (99 :: Integer)` is legal (H2010
@@ -7396,7 +7388,30 @@ impl<'a> Lowerer<'a> {
         // The definition's parameters ARE its body's leading λ-nest (there is no
         // stored copy — the DECLARATION carries it), so both views are borrowed.
         let decl_params = crate::types::infer::decl_head_params(decl);
-        let unpeeled_body = crate::types::infer::decl_head_body(decl);
+        // THE BODY IS READ IN THE MODULE THAT WROTE IT (§5.5.2).
+        //
+        // A constrained definition is INLINED here rather than compiled as a
+        // closure, so this is the only place its references get an owner. Left
+        // unqualified, the Prelude's `gcd a b = __gcd a b` was spliced into the
+        // program with `Ref("__gcd")` UNOWNED; lowering then asked the PROGRAM,
+        // and a program-level `__gcd a b = 99` answered `gcd 4 6` with 99
+        // instead of 2 — MEASURED.
+        //
+        // A λ parameter is BOUND by the body, so it must not be qualified; the
+        // writer is the module that DECLARES the name, asked in the scope the
+        // call came from.
+        let writer = env
+            .value_decl(name, owner.unwrap_or(self.module))
+            .map(|(m, _)| m)
+            .unwrap_or(self.module);
+        let body_bound: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
+        let unpeeled_body_owned = qualify_refs(
+            crate::types::infer::decl_head_body(decl),
+            writer,
+            env,
+            &body_bound,
+        );
+        let unpeeled_body = &unpeeled_body_owned;
         // Pass 1: lower the arguments and solve the signature's type variables
         // from their static types.
         //
@@ -7625,7 +7640,23 @@ impl<'a> Lowerer<'a> {
                     _ => break,
                 }
             }
-            let remaining: Expr = remaining_body.clone();
+            // THE BODY IS READ IN THE MODULE THAT WROTE IT (§5.5.2).
+            //
+            // A constrained definition is inlined HERE rather than compiled as a
+            // closure, so this is the only place its references get an owner.
+            // Without it the Prelude's `gcd a b = __gcd a b` was spliced into the
+            // program carrying `Ref("__gcd")` unowned, and lowering asked the
+            // PROGRAM: MEASURED, a program-level `__gcd a b = 99` answered
+            // `gcd 4 6` with 99 instead of 2.
+            let writer = self
+                .env
+                .value_decl(name, owner.unwrap_or(self.module))
+                .map(|(m, _)| m)
+                .unwrap_or(self.module);
+            let remaining: Expr = {
+                let bound: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
+                qualify_refs(remaining_body, writer, self.env, &bound)
+            };
             let saved_pending = self.pending_param_tys.take();
             self.pending_param_tys = Some(remaining_tys);
             let res =
@@ -7640,12 +7671,29 @@ impl<'a> Lowerer<'a> {
         // (inference pinned the signature result to it).
         let sig_ret = ret;
         let body_expected = expected.cloned().unwrap_or_else(|| sig_ret.clone());
+        // THE BODY IS READ IN THE MODULE THAT WROTE IT (§5.5.2).
+        //
+        // A constrained definition is mostly INLINED rather than compiled as a
+        // closure, so this is where its references get an owner. Without it the
+        // Prelude's `gcd a b = __gcd a b` reached lowering with `Ref("__gcd")`
+        // unowned, lowering asked the PROGRAM, and a program-level
+        // `__gcd a b = 99` answered `gcd 4 6` with 99 instead of 2 — MEASURED.
+        //
+        // The writer is the module that DECLARES the name, asked in the scope
+        // the call came from; a λ parameter is bound here, so it must not be
+        // qualified.
+        let writer = env
+            .value_decl(name, owner.unwrap_or(self.module))
+            .map(|(m, _)| m)
+            .unwrap_or(self.module);
+        let bound: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
+        let qualified_body = qualify_refs(unpeeled_body, writer, env, &bound);
         self.value_locals.push(scope);
         self.value_local_ctors.push(ctor_scope);
         let res = self.lower_constrained_body(
             name,
             decl.where_decls(),
-            &unpeeled_body,
+            &qualified_body,
             Some(&body_expected),
             span,
         );
@@ -7697,18 +7745,23 @@ impl<'a> Lowerer<'a> {
     fn lower_signature_less_apply_site(
         &mut self,
         name: &str,
+        owner: Option<crate::types::ty::ModuleId>,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
     ) -> Option<Result<(usize, ValueTy), CompileError>> {
         let env = self.env;
+        // The scope of every question here: the module the TEXT belongs to, or
+        // this one for source-written code (§5.5.2). Asking `self.module` for an
+        // inlined Prelude body made its `__gcd` resolve against the PROGRAM.
+        let from = owner.unwrap_or(self.module);
         // Class-constrained decls are specialized by the constrained site (which
         // runs first in the `Apply` arm); a decl sharing a name with a method or
         // runtime primitive there must never reach this site twice.
-        if env.is_constrained(name, self.module) {
+        if env.is_constrained(name, from) {
             return None;
         }
-        let decl = self.lookup(name, None).cloned()?;
+        let decl = self.lookup(name, owner).cloned()?;
         let Decl::Eval {
             body,
             where_decls: _,
@@ -8230,7 +8283,7 @@ impl<'a> Lowerer<'a> {
                             .find(|t| !matches!(t, ValueTy::Dict(_)));
                         let exp = inferred.as_ref().or(expected);
                         let (r, ty) =
-                            self.lower_constrained_apply_inner(name, &decl, &[], exp, span)?;
+                            self.lower_constrained_apply_inner(name, None, &decl, &[], exp, span)?;
                         return Ok((r, ty));
                     }
                 }
@@ -10557,6 +10610,33 @@ impl<'a> Lowerer<'a> {
                 let frag_body: &Expr = match decl.body() {
                     Expr::Lambda { body, .. } => body,
                     other => other,
+                };
+                // THE BODY IS READ IN THE MODULE THAT WROTE IT (§5.5.2).
+                //
+                // A definition that comes from another module names ITS module's
+                // entities; an inlining site is not a scope. Without this, the
+                // Prelude's `integerMagnitudeBytes n = __integer_magnitude_bytes
+                // n` was lowered as if the program's module had written it, and
+                // the primitive — declared by `Compiler`, reachable from
+                // `prelude` — came back "unknown in value lowering".
+                //
+                // `scheme_pinned_params`/`decl_head_params` above already ask
+                // their questions from the OWNER when the reference carries one
+                // (`decl_head_body(&decl)` is the OWNED declaration); this is the
+                // same rule applied to the body actually emitted.
+                let qualified;
+                let frag_body: &Expr = {
+                    let params: HashSet<String> =
+                        decl_params.iter().map(|p| p.name.clone()).collect();
+                    // The module that DECLARES the name, asked in the scope the
+                    // reference came from — the same resolution `lookup` used.
+                    let owner = self
+                        .env
+                        .value_decl(name, owner.unwrap_or(self.module))
+                        .map(|(m, _)| m)
+                        .unwrap_or(self.module);
+                    qualified = qualify_refs(frag_body, owner, self.env, &params);
+                    &qualified
                 };
                 let (fragment_id, ret_ty) = self.lower_fragment(
                     std::slice::from_ref(decl_params[0]),
@@ -15488,7 +15568,7 @@ mod tests {
     fn ir_with_cafs(src: &str) -> Ir {
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+        let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
         });
         let tp = crate::types::infer::TypedModule {
@@ -15847,7 +15927,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         let src = r"x = param 1.0; osc = x; entry = lowpass osc 0.7 (sine 440.0 1.0 0.0);";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+        let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
         });
         let tp = crate::types::infer::TypedModule {
@@ -15875,7 +15955,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         )
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+        let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
         });
         let tp = crate::types::infer::TypedModule {
@@ -15908,7 +15988,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         )
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+        let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
         });
         let tp = crate::types::infer::TypedModule {
@@ -15948,7 +16028,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         )
         .unwrap();
         let typed = infer_module(&p, p.mode).unwrap();
-        let reduced = reduce_with_cafs(&typed.ast, &|n: &str| {
+        let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
         });
         let tp = crate::types::infer::TypedModule {
@@ -16405,7 +16485,7 @@ mod gap_od64_double_is_a_constructor {
         let tokens = crate::lexer::tokenize(src).unwrap();
         let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
         let mut typed = crate::types::infer::infer_module(&program, Mode::Complete).unwrap();
-        typed.ast = crate::reduce::reduce(&typed.ast);
+        typed.ast = crate::reduce::reduce(&typed.ast, &typed.type_env, typed.module);
         lower_with_cafs(&typed).unwrap()
     }
 

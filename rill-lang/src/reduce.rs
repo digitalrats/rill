@@ -72,9 +72,19 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
             // happened to be spelled in, and that branch was itself a place for
             // the two shapes to disagree.
             let new_callee = match callee.as_ref() {
-                Expr::Ref(name, _, _) => match subst.get(name) {
+                // THE REFERENCE KEEPS ITS OWNER (§5.5.2).
+                //
+                // A `Ref` written in another module carries that module, and the
+                // ownership is what makes its names resolve in the scope they
+                // were WRITTEN in rather than at the inlining site. Rebuilding
+                // the node with `None` threw it away: MEASURED, the Prelude's
+                // `integerTag n = __integer_tag n` — whose body is registered
+                // with `Ref("__integer_tag", Some(Compiler))` — was substituted
+                // into a program as `Ref("__integer_tag", None)`, and lowering
+                // asked `Main`, which cannot reach `Compiler` at all.
+                Expr::Ref(name, owner, _) => match subst.get(name) {
                     Some(replacement) => replacement.clone(),
-                    None => Expr::Ref(name.clone(), None, *span),
+                    None => Expr::Ref(name.clone(), *owner, *span),
                 },
                 other => substitute(other, subst),
             };
@@ -353,13 +363,13 @@ fn is_integer_literal(e: &Expr) -> bool {
 /// `double x = …` parses to — Haskell 2010 §4.4.3.1) is NOT one of these: its
 /// application is an ordinary β-reduct and [`reduce_expr`] reduces it through
 /// the λ, exactly like a λ literal application.
-fn is_closure_def(ctx: &HashMap<String, Decl>, name: &str, seen: &mut HashSet<String>) -> bool {
+fn is_closure_def(resolve: Resolve<'_>, name: &str, seen: &mut HashSet<String>) -> bool {
     if !seen.insert(name.to_string()) {
         return false;
     }
-    match ctx.get(name) {
+    match resolve(name, None) {
         Some(Decl::Eval { body, .. }) => match body {
-            Expr::Ref(next, _, _) => is_closure_def(ctx, next, seen),
+            Expr::Ref(next, _, _) => is_closure_def(resolve, next.as_str(), seen),
             Expr::Apply { .. } => true,
             _ => false,
         },
@@ -901,21 +911,99 @@ fn group_mentions(decl: &Decl, group: &HashSet<&str>) -> bool {
 /// module that declares the name.
 pub type IsCaf<'a> = &'a dyn Fn(&str) -> bool;
 
+/// A name resolved the way §5.5.2 resolves it: in the SCOPE the question is
+/// asked from, never in a flat map keyed by bare spelling.
+///
+/// A `Ref` carries its OWNER (`Expr::Ref(name, Some(module), _)`): the module
+/// whose text the name was written in. A body copied out of the Prelude into a
+/// program therefore still asks in the Prelude's scope, which is what keeps
+/// `gcd a b = __gcd a b` referring to `Compiler.__gcd` rather than to a
+/// program's own `__gcd`.
+///
+/// A flat `HashMap<String, Decl>` cannot express that: it answers ONE spelling
+/// with ONE body, whichever module asks. MEASURED with one:
+/// `__gcd a b = (99 :: Integer)` followed by `gcd 4 6` answered 99, because the
+/// Prelude's copied body reached `ctx.get("__gcd")` and the map held the
+/// program's declaration.
+///
+/// A LOCAL binding (`where`/`let`) is not a module declaration, so it is looked
+/// up FIRST, in the scope the reducer is currently carrying. That is the one
+/// thing a module alone cannot answer, and it is why the resolver carries a
+/// local frame.
+pub type Resolve<'a> = &'a dyn Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl>;
+
+/// The module a name is declared by, asked in a scope. Separate from
+/// [`Resolve`] because qualification needs the MODULE, not the body.
+pub type OwnerOf<'a> =
+    &'a dyn Fn(&str, Option<crate::types::ty::ModuleId>) -> crate::types::ty::ModuleId;
+
+/// A resolver with a set of BOUND names removed.
+///
+/// A λ parameter and a pattern variable are BOUND, not DECLARED: there is no
+/// `Decl` to answer with, and the correct answer is "stop looking". That is what
+/// this frame says, and it is why the set is separate from the `where`/`let`
+/// frame — those names DO have declarations.
+///
+/// The distinction is LEXICAL and only the pass holding the binder can make it.
+/// `Expr::Ref(name, None, _)` means "written here", which covers BOTH a bound
+/// variable and a declaration of the current module, so the module resolver
+/// cannot tell them apart. MEASURED before this frame existed:
+/// `x = 1.0 * 0.5; main = \x -> x` reduced the PARAMETER to the module's body.
+fn with_shadow<'a>(
+    outer: Resolve<'a>,
+    bound: &'a std::collections::HashSet<String>,
+) -> impl Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl> + 'a {
+    move |name: &str, owner: Option<crate::types::ty::ModuleId>| {
+        if bound.contains(name) {
+            return None;
+        }
+        outer(name, owner)
+    }
+}
+
+/// A resolver that answers from a LOCAL frame first (`where`/`let` bindings,
+/// which are not module declarations) and from `outer` otherwise.
+pub fn with_locals<'a>(
+    outer: Resolve<'a>,
+    locals: &'a HashMap<String, Decl>,
+) -> impl Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl> + 'a {
+    move |name: &str, owner: Option<crate::types::ty::ModuleId>| {
+        locals.get(name).cloned().or_else(|| outer(name, owner))
+    }
+}
+
+/// A module-aware resolver over `env`, with no local frame.
+pub fn module_resolver<'a>(
+    env: &'a crate::types::ty::TypeEnv,
+    fallback: crate::types::ty::ModuleId,
+) -> impl Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl> + 'a {
+    move |name: &str, owner: Option<crate::types::ty::ModuleId>| {
+        env.value_decl(name, owner.unwrap_or(fallback))
+            .map(|(_, d)| d.clone())
+    }
+}
+
 fn unary_reduct<'a>(
     callee: &'a Expr,
-    ctx: &'a HashMap<String, Decl>,
+    resolve: Resolve<'a>,
     cafs: IsCaf<'_>,
-) -> Option<(Option<&'a str>, &'a str, &'a Expr)> {
+) -> Option<(Option<&'a str>, String, Expr)> {
     match callee {
-        Expr::Lambda { param, body, .. } if !param.bang => {
-            Some((None, param.name.as_str(), body.as_ref()))
-        }
-        Expr::Ref(name, _, _) if !cafs(name) => {
-            let decl = ctx.get(name.as_str())?;
-            if !decl.is_type_declaration() && !is_constrained_decl(decl) {
+        Expr::Lambda { param, body, .. } if !param.bang => Some((
+            None,
+            param.name.clone().as_str().to_string(),
+            (**body).clone(),
+        )),
+        Expr::Ref(name, owner, _) if !cafs(name) => {
+            let decl = resolve(name.as_str(), *owner)?;
+            if !decl.is_type_declaration() && !is_constrained_decl(&decl) {
                 if let Expr::Lambda { param, body, .. } = decl.body() {
                     if !param.bang {
-                        return Some((Some(name.as_str()), param.name.as_str(), body.as_ref()));
+                        return Some((
+                            Some(name.as_str()),
+                            param.name.to_string(),
+                            (**body).clone(),
+                        ));
                     }
                 }
             }
@@ -927,7 +1015,8 @@ fn unary_reduct<'a>(
 
 fn reduce_decl(
     decl: &Decl,
-    ctx: &HashMap<String, Decl>,
+    resolve: Resolve<'_>,
+    owner_of: OwnerOf<'_>,
     cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
     cycle: &HashSet<String>,
@@ -938,11 +1027,11 @@ fn reduce_decl(
     }
     let name = decl.name().to_string();
     let in_reducing = !reducing.insert(name.clone());
-    let reduced_body = reduce_expr(decl.body(), ctx, cafs, reducing, cycle, mode);
+    let reduced_body = reduce_expr(decl.body(), resolve, owner_of, cafs, reducing, cycle, mode);
     let reduced_where: Vec<Decl> = decl
         .where_decls()
         .iter()
-        .map(|d| reduce_decl(d, ctx, cafs, reducing, cycle, mode))
+        .map(|d| reduce_decl(d, resolve, owner_of, cafs, reducing, cycle, mode))
         .collect();
     let result = match decl {
         Decl::Eval {
@@ -982,14 +1071,15 @@ fn reduce_decl(
 
 fn reduce_expr(
     e: &Expr,
-    ctx: &HashMap<String, Decl>,
+    resolve: Resolve<'_>,
+    owner_of: OwnerOf<'_>,
     cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
     cycle: &HashSet<String>,
     mode: Mode,
 ) -> Expr {
     match e {
-        Expr::Ref(name, _, _) => {
+        Expr::Ref(name, owner, _) => {
             // A name in the same recursion cycle is left as a reference:
             // inlining it here would put one body inside another while both also
             // exist on their own (measured: `odd2` unfolded into `even2`, 1941
@@ -1001,11 +1091,11 @@ fn reduce_expr(
                 // Closed top-level definition (CAF): keep the shared reference so
                 // lowering can lift it once instead of duplicating state here.
                 e.clone()
-            } else if let Some(decl) = ctx.get(name) {
+            } else if let Some(decl) = resolve(name, *owner) {
                 if !decl.is_type_declaration()
                     && !decl.is_bang()
-                    && !is_constrained_decl(decl)
-                    && !has_bang_param(decl)
+                    && !is_constrained_decl(&decl)
+                    && !has_bang_param(&decl)
                     && crate::types::infer::leading_lambda_count(decl.body()) == 0
                 {
                     // Local binding with arity 0 (its body builds no λ) — inline
@@ -1029,7 +1119,8 @@ fn reduce_expr(
                     if !reducing.insert(name.clone()) {
                         return e.clone();
                     }
-                    let out = reduce_expr(decl.body(), ctx, cafs, reducing, cycle, mode);
+                    let out =
+                        reduce_expr(decl.body(), resolve, owner_of, cafs, reducing, cycle, mode);
                     reducing.remove(name);
                     out
                 } else {
@@ -1042,7 +1133,9 @@ fn reduce_expr(
             }
         }
         Expr::Apply { callee, arg, span } => {
-            let reduced_args: Vec<Expr> = vec![reduce_expr(arg, ctx, cafs, reducing, cycle, mode)];
+            let reduced_args: Vec<Expr> = vec![reduce_expr(
+                arg, resolve, owner_of, cafs, reducing, cycle, mode,
+            )];
             // ONE application node, so ONE inlining decision. Only a NAMED
             // callee can be a definition; anything else (a projection, a
             // lambda, a call result) is an opaque closure application that
@@ -1057,11 +1150,17 @@ fn reduce_expr(
             // parameter list is empty and its body is a lambda. A NON-name
             // callee has no definition to peel, so it never gets here.
             if reduced_args.len() == 1 {
-                if let Some((decl_name, param, body)) = unary_reduct(callee, ctx, cafs) {
+                let callee_owner = match callee.as_ref() {
+                    Expr::Ref(_, owner, _) => *owner,
+                    _ => None,
+                };
+                if let Some((decl_name, param, body)) = unary_reduct(callee, resolve, cafs) {
                     // Never inline ACROSS the cycle boundary — see the `Ref` arm.
                     if decl_name.is_some_and(|n| cycle.contains(n)) {
                         return Expr::Apply {
-                            callee: Box::new(reduce_expr(callee, ctx, cafs, reducing, cycle, mode)),
+                            callee: Box::new(reduce_expr(
+                                callee, resolve, owner_of, cafs, reducing, cycle, mode,
+                            )),
                             arg: Box::new(reduced_args[0].clone()),
                             span: *span,
                         };
@@ -1076,16 +1175,17 @@ fn reduce_expr(
                     // between steps the expansion restarts instead of ending
                     // (OD-72 — measured: `rep g x = cons x (rep g x)` expanded
                     // forever while `reducing` stayed `{__rill_eval}`).
-                    let self_recursive =
-                        decl_name.is_some_and(|n| ctx.get(n).is_some_and(is_self_recursive));
+                    let self_recursive = decl_name
+                        .is_some_and(|n| resolve(n, None).is_some_and(|d| is_self_recursive(&d)));
                     // The SAME inlining guards the named arm applies. This arm
                     // used to omit `has_bang_param` and `needs_caller_type`, so a
                     // bang parameter lost its entry force and a field-bound
                     // `let` lost the caller's expected type — the two arms
                     // disagreeing about one decision.
-                    let decl = decl_name.and_then(|n| ctx.get(n));
+                    let decl = decl_name.and_then(|n| resolve(n, None));
+                    let decl = decl.as_ref();
                     let too_big =
-                        decl.is_some_and(|d| !d.is_type_declaration() && !is_inlinable(d));
+                        decl.is_some_and(|d| !d.is_type_declaration() && !is_inlinable(&d));
                     let bang_param = decl.is_some_and(has_bang_param);
                     let needs_type = decl.is_some_and(needs_caller_type);
                     if param != "_"
@@ -1112,8 +1212,9 @@ fn reduce_expr(
                         let was_present =
                             owner.as_ref().is_some_and(|n| !reducing.insert(n.clone()));
                         let inlined = reduce_expr(
-                            &substitute(body, &subst),
-                            ctx,
+                            &substitute(&body, &subst),
+                            resolve,
+                            owner_of,
                             cafs,
                             reducing,
                             cycle,
@@ -1134,7 +1235,7 @@ fn reduce_expr(
             // runtime dispatches, so it is left in place.
             let Expr::Ref(name, _, _) = callee.as_ref() else {
                 return Expr::apply_to(
-                    reduce_expr(callee, ctx, cafs, reducing, cycle, mode),
+                    reduce_expr(callee, resolve, owner_of, cafs, reducing, cycle, mode),
                     reduced_args,
                     *span,
                 );
@@ -1142,14 +1243,14 @@ fn reduce_expr(
             // A class-constrained definition keeps its call: the class variable
             // is solved at this call site during lowering, which β-substitutes
             // the body with the parameter bindings in scope.
-            if ctx.get(name).is_some_and(is_constrained_decl) {
+            if resolve(name, None).is_some_and(|d| is_constrained_decl(&d)) {
                 return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
             // Closure-valued applications (`add2 = adder 2.0`) are runtime
             // dispatches on closure values: leave the Apply in place so
             // lowering emits a `ValueCallFunc`. β-reducing a closure body would
             // drop the applied arguments.
-            if is_closure_def(ctx, name, &mut HashSet::new()) {
+            if is_closure_def(resolve, name, &mut HashSet::new()) {
                 return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
             // Complete mode is lazy by default (no bang patterns): EVERY call
@@ -1160,13 +1261,12 @@ fn reduce_expr(
             // behave exactly like a call from any other function). Leave the
             // Apply for lowering to build the closure + `ValueCallLazy`.
             if mode == Mode::Complete
-                && ctx
-                    .get(name)
-                    .is_some_and(|d| !d.is_type_declaration() && d.arity() > 0)
+                && resolve(name, None).is_some_and(|d| !d.is_type_declaration() && d.arity() > 0)
             {
                 return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
-            if let Some(decl) = ctx.get(name) {
+            if let Some(decl) = resolve(name, None) {
+                let decl = &decl;
                 if decl.is_type_declaration() {
                     // Type declarations aren't signal definitions — keep the
                     // application as-is rather than inlining a sentinel body.
@@ -1278,7 +1378,8 @@ fn reduce_expr(
                     // calls). Guard `name` so a recursive reference inside the
                     // inlined body is left for lowering instead of re-inlined.
                     let in_reducing_here = !reducing.insert(name.clone());
-                    let reduced_inlined = reduce_expr(&wrapped, ctx, cafs, reducing, cycle, mode);
+                    let reduced_inlined =
+                        reduce_expr(&wrapped, resolve, owner_of, cafs, reducing, cycle, mode);
                     if !in_reducing_here {
                         reducing.remove(name);
                     }
@@ -1293,7 +1394,7 @@ fn reduce_expr(
             // Reduce let decls, build context, reduce body
             let reduced_decls: Vec<Decl> = decls
                 .iter()
-                .map(|d| reduce_decl(d, ctx, cafs, reducing, cycle, mode))
+                .map(|d| reduce_decl(d, resolve, owner_of, cafs, reducing, cycle, mode))
                 .collect();
             // A binding read MORE THAN ONCE is a shared COMPUTATION, not a
             // substitution. MEASURED on GHC 9.10.3, `let v = 2 + 3 in v + v`
@@ -1332,8 +1433,13 @@ fn reduce_expr(
                 .filter(|n| reducing.insert((*n).clone()))
                 .cloned()
                 .collect();
-            let let_ctx = merge_contexts(ctx, &defs_map(&reduced_decls));
-            let reduced_body = reduce_expr(body, &let_ctx, cafs, reducing, cycle, mode);
+            // A `let`/`where` group binds LOCALLY — those names are not module
+            // declarations, so they are layered ABOVE the module resolver and
+            // answer first (§3.17: an inner binding shadows an outer one).
+            let locals = defs_map(&reduced_decls);
+            let let_resolve = with_locals(resolve, &locals);
+            let reduced_body =
+                reduce_expr(body, &let_resolve, owner_of, cafs, reducing, cycle, mode);
             for n in &held {
                 reducing.remove(n);
             }
@@ -1379,7 +1485,9 @@ fn reduce_expr(
             }
         }
         Expr::Neg(inner, span) => Expr::Neg(
-            Box::new(reduce_expr(inner, ctx, cafs, reducing, cycle, mode)),
+            Box::new(reduce_expr(
+                inner, resolve, owner_of, cafs, reducing, cycle, mode,
+            )),
             *span,
         ),
         // An annotation is transparent to β-reduction: the node stays (it is
@@ -1387,7 +1495,9 @@ fn reduce_expr(
         // expression must be reduced exactly as if the annotation were absent,
         // so a call under `:: T` inlines like any other.
         Expr::Annot { expr, ty, span } => Expr::Annot {
-            expr: Box::new(reduce_expr(expr, ctx, cafs, reducing, cycle, mode)),
+            expr: Box::new(reduce_expr(
+                expr, resolve, owner_of, cafs, reducing, cycle, mode,
+            )),
             ty: ty.clone(),
             span: *span,
         },
@@ -1407,12 +1517,32 @@ fn reduce_expr(
             // unwind through the recursion, so the chain is collected level by
             // level and rebuilt once at the end.
             let mut levels: Vec<(crate::ast::Param, crate::error::Span)> = Vec::new();
-            let mut cur_ctx = ctx.clone();
+            // The λ-levels SHADOW their parameters, so those names must not reach
+            // the module resolver while their level's body is reduced. A
+            // parameter is not a declaration and not a local `where` binding, so
+            // the exclusion has to be explicit — MEASURED: with the resolver
+            // carried unchanged, `x = 1.0 * 0.5; main = \x -> x` reduced the
+            // parameter to the MODULE's `x` body, because the inner `Ref` carries
+            // no owner and the resolver happily answered the spelling.
+            // EVERY level's parameter is bound in the innermost body, so the
+            // set is collected over the WHOLE chain before any reduction runs.
+            let mut bound: HashSet<String> = HashSet::new();
+            bound.insert(param.name.clone());
+            {
+                let mut probe: &Expr = body;
+                while let Expr::Lambda {
+                    param: p, body: b, ..
+                } = probe
+                {
+                    bound.insert(p.name.clone());
+                    probe = b;
+                }
+            }
+            let resolve = with_shadow(resolve, &bound);
             let mut cur_body: &Expr = body;
             let mut cur_param = (**param).clone();
             let mut cur_span = *span;
             loop {
-                cur_ctx.remove(&cur_param.name);
                 levels.push((cur_param, cur_span));
                 // Only a PURE lambda chain continues the loop: the body of the
                 // last level is reduced normally.
@@ -1429,7 +1559,8 @@ fn reduce_expr(
                     _ => break,
                 }
             }
-            let mut reduced = reduce_expr(cur_body, &cur_ctx, cafs, reducing, cycle, mode);
+            let mut reduced =
+                reduce_expr(cur_body, &resolve, owner_of, cafs, reducing, cycle, mode);
             for (level_param, level_span) in levels.into_iter().rev() {
                 reduced = Expr::Lambda {
                     param: Box::new(level_param),
@@ -1449,15 +1580,13 @@ fn reduce_expr(
             // body. Reducing the scrutinee β-reduces decl calls inside it (a
             // `match (apply ...) of` scrutinee inlines `apply`), so lowering
             // never sees a λ-decl call whose params it cannot bind.
-            let inner_ctx: HashMap<String, Decl> = arms
-                .iter()
-                .flat_map(|arm| pattern_vars(&arm.pattern))
-                .fold(ctx.clone(), |mut c, v| {
-                    c.remove(&v);
-                    c
-                });
             Expr::Match {
-                scrutinee: Box::new(reduce_expr(scrutinee, ctx, cafs, reducing, cycle, mode)),
+                // A pattern variable is NOT a declaration, so neither the module
+                // nor a local frame answers it and the resolver is unchanged —
+                // the previous removal was a no-op for module lookups.
+                scrutinee: Box::new(reduce_expr(
+                    scrutinee, resolve, owner_of, cafs, reducing, cycle, mode,
+                )),
                 arms: arms
                     .iter()
                     .map(|arm| MatchArm {
@@ -1468,9 +1597,11 @@ fn reduce_expr(
                             .map(|(g, b)| {
                                 (
                                     g.as_ref().map(|g| {
-                                        reduce_expr(g, &inner_ctx, cafs, reducing, cycle, mode)
+                                        reduce_expr(
+                                            g, resolve, owner_of, cafs, reducing, cycle, mode,
+                                        )
                                     }),
-                                    reduce_expr(b, &inner_ctx, cafs, reducing, cycle, mode),
+                                    reduce_expr(b, resolve, owner_of, cafs, reducing, cycle, mode),
                                 )
                             })
                             .collect(),
@@ -1503,14 +1634,25 @@ fn merge_contexts(
 /// would fork the stateful process. They are left as `Expr::Ref`s so lowering
 /// can lift them once and route multiple consumers to the single instance.
 /// Open blocks (macros) are still inlined as before.
-pub fn reduce_with_cafs(program: &Module, cafs: IsCaf<'_>) -> Module {
-    reduce_with_cafs_mode(program, cafs, program.mode)
+pub fn reduce_with_cafs(
+    program: &Module,
+    env: &crate::types::ty::TypeEnv,
+    module: crate::types::ty::ModuleId,
+    cafs: IsCaf<'_>,
+) -> Module {
+    reduce_with_cafs_mode(program, env, module, cafs, program.mode)
 }
 
 /// Like [`reduce_with_cafs`], carrying the evaluation mode. The mode is
 /// preserved on the returned program; a later task uses it for mode-aware
 /// reduction (recursion-aware CAF extraction in `complete` mode).
-pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> Module {
+pub fn reduce_with_cafs_mode(
+    program: &Module,
+    env: &crate::types::ty::TypeEnv,
+    module: crate::types::ty::ModuleId,
+    cafs: IsCaf<'_>,
+    mode: Mode,
+) -> Module {
     let mut reducing: HashSet<String> = HashSet::new();
     let top_ctx: HashMap<String, Decl> = program
         .decls
@@ -1553,23 +1695,36 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> M
     // other — a mutual-recursion program faulted on an absent operand.
     let cycles = recursive_names(&top_ctx);
 
+    // THE SCOPE OF EVERY QUESTION IS THE MODULE THAT WROTE THE TEXT, never a map
+    // keyed by bare spelling. `program.decls` holds only THIS module's
+    // declarations, so a map built from it answered the Prelude's copied body
+    // (`gcd a b = __gcd a b`) with the PROGRAM's `__gcd` — MEASURED: 99 for
+    // `gcd 4 6`. Resolution through the module graph is what §5.5.2 already
+    // means everywhere else.
+    //
+    // A `where`/`let` group is layered above it per declaration (`with_locals`),
+    // because those names are not module declarations.
+    let module_resolve = module_resolver(env, module);
+    let qualify_at = |body: &Expr, owner, bound: &HashSet<String>| {
+        crate::lower::qualify_body(body, owner, env, bound)
+    };
+    let owner_of: OwnerOf<'_> = &|name: &str, owner: Option<crate::types::ty::ModuleId>| {
+        env.value_decl(name, owner.unwrap_or(module))
+            .map(|(m, _)| m)
+            .unwrap_or(module)
+    };
+
     let mut reduced_decls: Vec<Decl> = Vec::new();
     for decl in &eta_reduced {
         let empty: HashSet<String> = HashSet::new();
         let cycle = cycles.get(decl.name()).unwrap_or(&empty);
-        // Build context for this decl: top-level decls + this decl's where_decls
-        let mut ctx = top_ctx.clone();
-        for wd in decl.where_decls() {
-            ctx.insert(wd.name().to_string(), wd.clone());
-        }
-        let d = reduce_decl(decl, &ctx, cafs, &mut reducing, cycle, mode);
+        let locals = defs_map(decl.where_decls());
+        let resolve = with_locals(&module_resolve, &locals);
+        let d = reduce_decl(decl, &resolve, owner_of, cafs, &mut reducing, cycle, mode);
         reduced_decls.push(d);
     }
-    // Re-reduce with the reduced decls to handle references between top-level decls
-    let final_ctx: HashMap<String, Decl> = reduced_decls
-        .iter()
-        .map(|d| (d.name().to_string(), d.clone()))
-        .collect();
+    // A second pass, so a reference to a definition the first pass rewrote sees
+    // the rewritten body. The scope question is the same one, asked again.
     let mut result = Module {
         // The reducer rewrites DECLARATIONS; the module's identity travels with
         // them, so a reduced program is still the module that was parsed —
@@ -1586,15 +1741,19 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> M
         mode_explicit: program.mode_explicit,
     };
     for decl in &reduced_decls {
-        let mut ctx = final_ctx.clone();
-        for wd in decl.where_decls() {
-            ctx.insert(wd.name().to_string(), wd.clone());
-        }
+        let locals = defs_map(decl.where_decls());
+        let resolve = with_locals(&module_resolve, &locals);
         let empty: HashSet<String> = HashSet::new();
         let cycle = cycles.get(decl.name()).unwrap_or(&empty);
-        result
-            .decls
-            .push(reduce_decl(decl, &ctx, cafs, &mut reducing, cycle, mode));
+        result.decls.push(reduce_decl(
+            decl,
+            &resolve,
+            owner_of,
+            cafs,
+            &mut reducing,
+            cycle,
+            mode,
+        ));
     }
     result
 }
@@ -1605,8 +1764,12 @@ pub fn reduce_with_cafs_mode(program: &Module, cafs: IsCaf<'_>, mode: Mode) -> M
 /// `let` blocks with all decls inlined collapse to their reduced body.
 /// With no CAF set, every closed top-level local is inlined (back-compat
 /// for callers that do not distinguish CAFs).
-pub fn reduce(program: &Module) -> Module {
-    reduce_with_cafs(program, &|_: &str| false)
+pub fn reduce(
+    program: &Module,
+    env: &crate::types::ty::TypeEnv,
+    module: crate::types::ty::ModuleId,
+) -> Module {
+    reduce_with_cafs(program, env, module, &|_: &str| false)
 }
 
 #[cfg(test)]
@@ -1617,9 +1780,15 @@ mod tests {
     use crate::types::infer::infer_module;
 
     fn reduced_body(src: &str) -> Expr {
-        let tokens = tokenize(src).unwrap();
+        // A headerless file IS `module Main` (Haskell 2010 §5.1), whose scalar
+        // `main` owes `IO t` — the ENTRY contract trips before the rewriting
+        // these tests exist to exercise. Declaring a LIBRARY module sidesteps it
+        // for the same reason `caf_names` does.
+        let src = format!("module Test where\n{src}");
+        let tokens = tokenize(&src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
-        let reduced = reduce(&program);
+        let typed = infer_module(&program, program.mode).unwrap();
+        let reduced = reduce(&program, &typed.type_env, typed.module);
         let main = reduced.decl_named("main").unwrap();
         main.body().clone()
     }
@@ -1647,10 +1816,16 @@ mod tests {
     }
 
     fn reduced_with_cafs(src: &str) -> Module {
-        let tokens = tokenize(src).unwrap();
+        // Same LIBRARY module as `caf_names` — the CAF set and the program must
+        // be typed in the SAME module, or every name in the set is unknown.
+        let src = format!("module Test where\n{src}");
+        let tokens = tokenize(&src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
-        let cafs = caf_names(src);
-        reduce_with_cafs(&program, &|n: &str| cafs.contains(n))
+        let typed = infer_module(&program, program.mode).unwrap();
+        let cafs = caf_names(src.strip_prefix("module Test where\n").unwrap_or(&src));
+        reduce_with_cafs(&program, &typed.type_env, typed.module, &|n: &str| {
+            cafs.contains(n)
+        })
     }
 
     fn contains_name(e: &Expr, name: &str) -> bool {
@@ -1766,13 +1941,14 @@ mod tests {
     fn decl_ref_does_not_panic() {
         // A bare reference to a type declaration must not be inlined as a
         // signal body (declarations have no body to inline) — it stays a Ref.
-        let tokens = tokenize("data Point = Point { x :: Double }; main = Point").unwrap();
-        let program = parser::parse(
-            &tokens,
-            "data Point = Point { x :: Double }; main = Point".as_bytes(),
-        )
-        .unwrap();
-        let reduced = reduce(&program);
+        // A LIBRARY module: a headerless file is `Main`, whose `main` owes `IO t`
+        // (Haskell 2010 §5.1), and the ENTRY contract would fire before the
+        // reference this test pins is ever reduced.
+        let src = "module Test where\ndata Point = Point { x :: Double }\nmain = Point";
+        let tokens = tokenize(src).unwrap();
+        let program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        let typed = infer_module(&program, program.mode).unwrap();
+        let reduced = reduce(&program, &typed.type_env, typed.module);
         assert!(matches!(
             reduced.decl_named("main").unwrap().body(),
             Expr::Ref(name, _, _) if name == "Point"
@@ -1789,10 +1965,11 @@ mod tests {
     fn eta_reduces_only_a_total_redex() {
         // `g = \x -> abs x` — `abs` is a Prelude name, which this pass cannot
         // prove total, so it must NOT reduce. A locally total `g` must.
-        let src = "total = 1.0;\nf = \\x -> total;\nmain = f;";
+        let src = "module Test where\ntotal = 1.0\nf = \\x -> total\nmain = f";
         let tokens = tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
-        let reduced = reduce(&program);
+        let typed = infer_module(&program, program.mode).unwrap();
+        let reduced = reduce(&program, &typed.type_env, typed.module);
         // `\x -> total` is NOT a redex: `total` does not APPLY `x`.
         let f = reduced.decl_named("f").expect("f");
         assert!(
@@ -1837,6 +2014,9 @@ mod tests {
     fn lambda_param_shadows_local_def() {
         // x = 1.0 * 0.5; main = fn x -> x  →  the outer `x` must NOT be inlined
         // into the lambda body (the param shadows it).
+        // The OUTER `x` must not be inlined into the lambda body. Declared in a
+        // LIBRARY module the name IS a module declaration, so the local frame is
+        // what tells the two apart — which is exactly the shadowing this pins.
         let body = reduced_body(r"x = 1.0 * 0.5; main = \x -> x");
         match &body {
             Expr::Lambda {

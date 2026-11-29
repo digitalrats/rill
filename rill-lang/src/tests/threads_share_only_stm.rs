@@ -45,7 +45,7 @@ fn compile(src: &str) -> Ir {
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
     prog.mode = crate::mode::Mode::Strict;
     let mut typed = crate::types::infer::infer_module(&prog, prog.mode).expect("infer");
-    typed.ast = crate::reduce::reduce(&typed.ast);
+    typed.ast = crate::reduce::reduce(&typed.ast, &typed.type_env, typed.module);
     crate::lower::lower_with_cafs(&typed).expect("lower")
 }
 

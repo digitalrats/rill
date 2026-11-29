@@ -70,7 +70,7 @@ fn partial_application_keeps_scalars_folded() {
     let mut typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     // The compile pipeline reduces before lowering: `fp` is inlined at its use
     // site, so `main = fp (…)` is an ordinary buffer application.
-    typed.ast = crate::reduce::reduce(&typed.ast);
+    typed.ast = crate::reduce::reduce(&typed.ast, &typed.type_env, typed.module);
     let ir = lower_with_cafs(&typed).unwrap();
     let bi = ir
         .builtins

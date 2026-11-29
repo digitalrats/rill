@@ -4883,6 +4883,36 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
                 span: decl.span,
             });
         };
+        // `Compiler` IS INTERNAL: a user module cannot import it.
+        //
+        // It owns every primitive the Prelude is written over (`__gcd`,
+        // `__integer_magnitude_bytes`, the arithmetic kernels) and the seeded
+        // shapes. Those are not a library — they are the compiler's own
+        // vocabulary, and §5.2 keeps them out of reach precisely because a
+        // module can only name what it IMPORTED and the Prelude re-exports
+        // nothing `__`-prefixed.
+        //
+        // An import edge defeats that: measured, `import Compiler` COMPILED and
+        // every kernel became a name a program could call. The export list is
+        // not the answer either — `Compiler` declares them as ordinary
+        // top-level bindings, so hiding them from the list would also hide them
+        // from `prelude`, which is written over the same names.
+        //
+        // The rule is therefore about WHO MAY IMPORT, not about what is
+        // exported: the compiler's own modules (`prelude`, `primitives`,
+        // `foreign-catalog`, `Data.*`) reach it through
+        // `builtin_dependencies`/`compiler_modules`, and a user module cannot
+        // ask for it at all.
+        const COMPILER_MODULE: &str = crate::types::ty::COMPILER_MODULE;
+        if decl.module == COMPILER_MODULE {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "`Compiler` is an internal module and cannot be imported; its \
+                     primitives are reachable only from the Prelude"
+                ),
+                span: decl.span,
+            });
+        }
         if decl.module == "prelude" || decl.module == "lazy-prelude" {
             explicit_prelude = true;
         }

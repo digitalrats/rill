@@ -358,6 +358,8 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
     let module_for_cafs = typed.module;
     typed.ast = reduce::reduce_with_cafs_mode(
         &typed.ast,
+        &typed.type_env,
+        module_for_cafs,
         &|name: &str| typed.type_env.is_caf(name, module_for_cafs),
         typed.mode,
     );
@@ -486,7 +488,7 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         let tokens = lexer::tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
         let mut typed = types::infer::infer_module(&program, program.mode).unwrap();
-        typed.ast = reduce::reduce(&typed.ast);
+        typed.ast = reduce::reduce(&typed.ast, &typed.type_env, typed.module);
         let ir = lower::lower_with(&typed).unwrap();
         // The entry lowers to the `IO t` ACTION it denotes; `result_reg` names
         // that action's register, and the runner DISCARDS the action's payload
