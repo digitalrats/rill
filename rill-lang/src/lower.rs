@@ -864,7 +864,6 @@ struct Lowerer<'a> {
     /// First-class function values referenced by [`ValueInstr::ValueMakeClosure`].
     /// A bare reference to a user definition in value position allocates an
     /// eager [`Value::Callable`] referencing the entry's index.
-    value_funcs: Vec<crate::ir::ValueFunc>,
     /// Scope stack of value locals: name → (where it lives, value type).
     ///
     /// A NAME does not own its value. `Local` says where the value IS, and
@@ -14343,7 +14342,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         value_regs_out: Vec::new(),
         value_out_tys: Vec::new(),
         container_tys: Vec::new(),
-        value_funcs: Vec::new(),
         value_locals: Vec::new(),
         value_local_ctors: Vec::new(),
         env: &tp.type_env,
@@ -14913,7 +14911,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         builtins: lw.builtins,
         params: lw.params,
         num_value_regs: widest_track,
-        value_funcs: lw.value_funcs,
         fragments: lw.fragments,
         array_hole_frag: lw.array_hole_frag,
         max_call_regs,
@@ -15039,7 +15036,6 @@ mod tests {
             value_regs_out: Vec::new(),
             value_out_tys: Vec::new(),
             container_tys: Vec::new(),
-            value_funcs: Vec::new(),
             value_locals: Vec::new(),
             value_local_ctors: Vec::new(),
             env,

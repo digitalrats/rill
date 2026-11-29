@@ -1904,18 +1904,6 @@ pub struct FragmentIr {
     pub num_capture_cells: usize,
 }
 
-/// A named function value: reference to a lowering-time definition.
-///
-/// An arity is NOT recorded here at all: a dispatch applies ONE argument, and a
-/// caller's argument list is the only count. This struct carried an `arity`
-/// field that nothing read — measured, every construction site of
-/// `Ir::value_funcs` is `Vec::new()` and there is no `.push` anywhere.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ValueFunc {
-    /// Definition name.
-    pub name: String,
-}
-
 /// Layout describing pre-allocated persistent storage.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StateLayout {
@@ -2144,8 +2132,6 @@ pub struct Ir {
     /// store for the wrong body, so `main` declared after a five-slot `sum`
     /// received five slots of its own and wrote the rest into the call scratch.
     pub num_value_regs: usize,
-    /// Named function values referenced by [`ValueInstr::ValueApply`].
-    pub value_funcs: Vec<ValueFunc>,
     /// Compiled function bodies, indexed by [`ValueInstr::ValueMakeClosure`]'s
     /// `fragment` field and dispatched by [`ValueInstr::ValueApply`].
     /// Function bodies: fragments of the value track, dispatched by

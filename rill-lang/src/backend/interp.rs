@@ -9252,7 +9252,6 @@ mod closure_dispatch_tests {
             decls: __decls,
             exports: vec!["main".to_string()],
             num_value_regs: 3,
-            value_funcs: Vec::new(),
             max_call_regs: 2,
             value_state: ValueLayout {
                 capacity: 16,
@@ -9328,7 +9327,6 @@ mod closure_dispatch_tests {
             .0,
             exports: vec!["main".to_string()],
             num_value_regs: 4,
-            value_funcs: Vec::new(),
             max_call_regs: 2,
             value_state: ValueLayout {
                 capacity: 16,
@@ -9419,7 +9417,6 @@ mod value_track_tests {
             builtins: Vec::new(),
             params: Vec::new(),
             num_value_regs,
-            value_funcs: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,
             max_call_regs: 0,
@@ -10263,7 +10260,6 @@ mod lazy_track_tests {
             builtins: Vec::new(),
             params: Vec::new(),
             num_value_regs,
-            value_funcs: Vec::new(),
             fragments,
             array_hole_frag: None,
             max_call_regs: 8,
