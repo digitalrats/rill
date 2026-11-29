@@ -241,11 +241,29 @@ pub(crate) fn plan(
 /// `Tuple2 Int Int` yields `[Int, Int]`, which is what an instance's
 /// `head_args` names positionally. A type that applies no constructor (a bare
 /// `Int`) yields nothing.
-fn type_arguments(ty: &ValueTy) -> Vec<ValueTy> {
+pub(crate) fn type_arguments(ty: &ValueTy) -> Vec<ValueTy> {
     match ty {
         ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => args.clone(),
         _ => Vec::new(),
     }
+}
+
+/// The `(class, variable)` context an instance DECLARES, read through ownership
+/// (§5.5.2): `instance (Ix i, Eq e) => Eq (Array i e)` yields `[("Ix","i"),
+/// ("Eq","e")]`.
+///
+/// A slot compiles a body in ITS OWN instance's context, so this is what tells
+/// lowering which given constraints that body may discharge — and, together with
+/// the dictionary's concrete type, what each variable became.
+pub(crate) fn instance_context_of(
+    env: &TypeEnv,
+    from: ModuleId,
+    class: &str,
+    ty_key: &str,
+) -> Vec<(String, String)> {
+    env.instance_of(class, ty_key, from)
+        .map(|i| i.constraints.clone())
+        .unwrap_or_default()
 }
 
 /// The state of the depth-first walk over the dictionary closure.

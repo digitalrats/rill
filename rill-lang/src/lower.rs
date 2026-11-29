@@ -9098,6 +9098,45 @@ impl<'a> Lowerer<'a> {
         let free: Vec<String> = Vec::new();
         let saved_pending = self.pending_param_tys.take();
         self.pending_param_tys = Some(param_tys.clone());
+        // THE SLOT'S OWN CONTEXT witnesses its instance constraints.
+        //
+        // `instance (Ix i, Eq e) => Eq (Array i e)`'s body calls `==` on the
+        // element lists, which inference records as an ABSTRACT `Dict(Eq)` — the
+        // given its context declares. Resolving that given is what
+        // [`Self::dict_instance_from_scheme`] does, and it reads
+        // `inlining_def`, the map of `class -> type` for the body being lowered.
+        //
+        // A slot never set that map, so the given stayed abstract and
+        // `recorded_selection` had nothing to offer. MEASURED: the plan for
+        // `(listArray (0,1) [1.0,2.0]) == …` contained NO concrete `Eq Double`
+        // reachable from the array's body, and lowering refused the program with
+        // ``recursive class method `==` for type `[]` `` while GHC accepts it.
+        //
+        // The context's parameter is bound by THIS dictionary's own type, so the
+        // map is built from `plan`'s instance context exactly as the head binder
+        // does: `Eq e` with `e` := the type `plan.ty` supplies in that position.
+        let saved_inlining = self.inlining_def.take();
+        self.inlining_def = Some({
+            let mut map: HashMap<String, ValueTy> = HashMap::new();
+            let instance_context =
+                crate::dicts::instance_context_of(self.env, self.module, &plan.class, &plan.ty_key);
+            let head_args = self
+                .env
+                .instance_of(&plan.class, &plan.ty_key, self.module)
+                .map(|i| i.head_args.clone())
+                .unwrap_or_default();
+            let bound: HashMap<&str, ValueTy> = head_args
+                .iter()
+                .zip(crate::dicts::type_arguments(&plan.ty))
+                .map(|(n, t)| (n.as_str(), t))
+                .collect();
+            for (cclass, cvar) in instance_context {
+                if let Some(t) = bound.get(cvar.as_str()) {
+                    map.insert(cclass, t.clone());
+                }
+            }
+            map
+        });
         let frag = self.lower_fragment(
             &params,
             &body,
@@ -9107,6 +9146,7 @@ impl<'a> Lowerer<'a> {
             result_ty.as_ref(),
             span,
         );
+        self.inlining_def = saved_inlining;
         self.pending_param_tys = saved_pending;
         let (fragment, _ret) = frag.map_err(|e| format!("method `{method}`: {e}"))?;
         Ok(fragment as u32)
