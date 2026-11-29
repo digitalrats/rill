@@ -307,8 +307,8 @@ fn type_err(src: &str) -> String {
 fn selection_for(t: &crate::types::infer::TypedModule, class: &str) -> Option<ValueTy> {
     t.dict_selections
         .iter()
-        .find(|((_, c), _)| c == class)
-        .map(|(_, e)| e.clone())
+        .find(|s| s.class == class)
+        .map(|s| s.evidence.clone())
 }
 
 #[test]
@@ -367,8 +367,8 @@ fn a_superclass_method_resolves_in_a_body() {
     // abstract witness is recorded, which no concrete dispatch can produce.
     assert!(
         !t.dict_selections
-            .values()
-            .any(|e| t.type_env.is_double_ty(e) || t.type_env.is_int_ty(e)),
+            .iter()
+            .any(|s| t.type_env.is_double_ty(&s.evidence) || t.type_env.is_int_ty(&s.evidence)),
         "a superclass call in a body must not dispatch to a scalar default; \
          selections: {:?}",
         t.dict_selections
@@ -529,7 +529,7 @@ fn both_selections_at_one_span_are_recorded() {
     let t = typed("module Test where\nf x :: Integer -> Bool = 0 == (x + 0);\nmain = 0.0;");
     // The outer comparison and the inner addition share an operator span; both
     // must be recorded, with the right class each.
-    let classes: Vec<String> = t.dict_selections.keys().map(|(_, c)| c.clone()).collect();
+    let classes: Vec<String> = t.dict_selections.iter().map(|s| s.class.clone()).collect();
     assert!(
         classes.iter().any(|c| c == "Eq"),
         "Eq selection lost: {classes:?}"

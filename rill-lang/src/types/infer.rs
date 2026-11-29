@@ -23,6 +23,23 @@ use crate::reduce::pattern_vars;
 /// and inference types exactly one of them — `infer_module` takes a `Module` and
 /// answers with this. A PROGRAM is a module plus a runner; the entry contract
 /// (`main : IO t`) belongs to [`crate::ProgramRunner`], not here.
+/// ONE dictionary selection the type checker made, with where it was made.
+///
+/// A RECORD, not a map entry: see
+/// [`TypedModule::dict_selections`] for why the span cannot be the identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DictSelection {
+    /// The call's span. `position`-like, NOT an identity: one span can carry
+    /// several selections of several classes, and several instantiations of the
+    /// same one.
+    pub span: Span,
+    /// The class whose method is called at that span.
+    pub class: String,
+    /// The dictionary inference selected: a concrete type at a call site, or
+    /// `ValueTy::Dict(g)` under a given constraint.
+    pub evidence: ValueTy,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypedModule {
     /// The AST this was inferred from, desugared (foreign-fn combinator operands
@@ -100,14 +117,25 @@ pub struct TypedModule {
     /// prelude text, so their selections are deliberately NOT merged here — a
     /// span from that text would not name a position in the user's source.
     ///
-    /// The key is the call's span **together with the class whose method is
-    /// called**. A span alone is not unique: in `0 == (x + 0)` the outer `==`
-    /// and the inner `+` are the same desugared operator token, so the two
-    /// selections share a span. Keying on span alone let the inner insert
-    /// overwrite the outer one, and lowering then fell back to its own coarse
-    /// static type for the literal selector — a silent wrong `Bool`. Keying on
-    /// both keeps every enclosing selection.
-    pub dict_selections: HashMap<(Span, String), ValueTy>,
+    /// ONE RECORD PER SELECTION, in the order inference made them. The SPAN is
+    /// part of the VALUE, never the identity: the same span can carry several
+    /// selections and several instantiations of one selection.
+    ///
+    /// * One span, two SELECTIONS: in `0 == (x + 0)` the outer `==` and the
+    ///   inner `+` are the same desugared operator token. Keyed by span alone,
+    ///   the inner one overwrote the outer and lowering fell back to its own
+    ///   coarse static type for the literal selector — a silent wrong `Bool`.
+    /// * One span, two INSTANTIATIONS: a generated instance body
+    ///   (`instance Eq a => Eq [a]`) is ONE AST shared by every instantiation,
+    ///   so its recursive `==` is typed once per element type — `Eq [Double]`,
+    ///   `Eq [[Double]]`, … — all at the SAME span. Any map keyed by the span
+    ///   can keep only the last of them, and the dictionary plan then lacks one
+    ///   of the levels GHC builds with `$fEqList ($fEqList $fEqInteger)`.
+    ///
+    /// A list of records makes both cases unrepresentable: nothing can collide,
+    /// and a reader selects by whatever it actually knows (`span`, `class`, and
+    /// — where it has one — the type).
+    pub dict_selections: Vec<DictSelection>,
     /// The value type inference gave each LITERAL, keyed by its source span
     /// (`start`, `end`).
     ///
@@ -260,7 +288,7 @@ pub(crate) struct Ctx {
     /// The dictionary the type checker selected at each method call position,
     /// keyed by the call's span and the class whose method is called (see
     /// [`TypedModule::dict_selections`]).
-    dict_selections: HashMap<(Span, String), ValueTy>,
+    dict_selections: Vec<DictSelection>,
     /// The class constraints inference has not discharged yet — **stage 2's
     /// backlog**, spent when the enclosing binding group closes.
     ///
@@ -493,7 +521,7 @@ impl Ctx {
             given: Vec::new(),
             in_instance_body: false,
             in_signed_body: false,
-            dict_selections: HashMap::new(),
+            dict_selections: Vec::new(),
             residual: Vec::new(),
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),
@@ -1480,8 +1508,11 @@ fn record_selection(ctx: &mut Ctx, span: Span, class: &str, evidence: &ValueTy) 
     ) {
         return;
     }
-    ctx.dict_selections
-        .insert((span, class.to_string()), evidence.clone());
+    ctx.dict_selections.push(DictSelection {
+        span,
+        class: class.to_string(),
+        evidence: evidence.clone(),
+    });
 }
 
 ///
@@ -5110,10 +5141,14 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // record at once, instead of teaching each reader to resolve what it finds.
     // A record that still mentions a variable after this genuinely has no
     // solution — that is a different defect, and leaving it visible is right.
-    let dict_selections: HashMap<(Span, String), ValueTy> = ctx
+    let dict_selections: Vec<DictSelection> = ctx
         .dict_selections
         .iter()
-        .map(|(k, t)| (k.clone(), ctx.subst.resolve_value(t)))
+        .map(|s| DictSelection {
+            span: s.span,
+            class: s.class.clone(),
+            evidence: ctx.subst.resolve_value(&s.evidence),
+        })
         .collect();
     Ok(TypedModule {
         ast: m.clone(),
@@ -6891,8 +6926,11 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                 // Stage 3 already applies this exemption (`defaulted_any`); the
                 // two stages must agree on it.
                 if !r.literal {
-                    ctx.dict_selections
-                        .insert((r.span, r.class.clone()), concrete);
+                    ctx.dict_selections.push(DictSelection {
+                        span: r.span,
+                        class: r.class.clone(),
+                        evidence: concrete,
+                    });
                 }
             }
         }
@@ -7180,8 +7218,11 @@ fn default_residuals(
             if *literal {
                 continue;
             }
-            ctx.dict_selections
-                .insert((*span, class.clone()), ty.clone());
+            ctx.dict_selections.push(DictSelection {
+                span: *span,
+                class: class.clone(),
+                evidence: ty.clone(),
+            });
         }
     }
     Ok(defaulted_any)
@@ -13429,7 +13470,7 @@ mod tests {
             given: Vec::new(),
             in_instance_body: false,
             in_signed_body: false,
-            dict_selections: HashMap::new(),
+            dict_selections: Vec::new(),
             residual: Vec::new(),
             literal_vars: HashMap::new(),
             literal_instances: HashMap::new(),

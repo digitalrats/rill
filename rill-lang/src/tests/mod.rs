@@ -93,6 +93,7 @@ mod data_sums;
 mod defaulting_requires_numeric;
 #[path = "deferred_dispatch.rs"]
 mod deferred_dispatch;
+mod derived_list_eq;
 #[path = "dictionaries.rs"]
 mod dictionaries;
 #[path = "ffi.rs"]

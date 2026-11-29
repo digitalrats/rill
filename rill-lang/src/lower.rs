@@ -824,7 +824,10 @@ struct Lowerer<'a> {
     /// here, `Double` there). The recorded selection is the AUTHORITATIVE
     /// answer: a method call that finds one uses it instead of re-deriving the
     /// instance from the coarser type.
-    dict_selections: HashMap<(Span, String), ValueTy>,
+    /// Every dictionary selection inference made, with its span as DATA rather
+    /// than as an identity (see
+    /// [`TypedModule::dict_selections`](crate::types::infer::TypedModule::dict_selections)).
+    dict_selections: Vec<crate::types::infer::DictSelection>,
     dict_index: HashMap<(String, String), usize>,
     pending_dicts: Vec<crate::ir::DictDesc>,
     in_dict_slot: bool,
@@ -8125,7 +8128,7 @@ impl<'a> Lowerer<'a> {
         // A QUALIFIED reference resolves in ITS owner's scope; an unqualified
         // one in the module being lowered.
         let resolve_from = owner.unwrap_or(self.module);
-        let recorded = self.dict_selections.iter().any(|((sp, _), _)| *sp == span);
+        let recorded = self.dict_selections.iter().any(|s| s.span == span);
         let position_solves = recorded
             || expected.is_some_and(|e| {
                 let e = match e {
@@ -8184,8 +8187,8 @@ impl<'a> Lowerer<'a> {
                         let inferred = self
                             .dict_selections
                             .iter()
-                            .filter(|((sp, _), _)| *sp == span)
-                            .map(|(_, ty)| ty.clone())
+                            .filter(|s| s.span == span)
+                            .map(|s| s.evidence.clone())
                             .find(|t| !matches!(t, ValueTy::Dict(_)));
                         let exp = inferred.as_ref().or(expected);
                         let (r, ty) =
@@ -9471,10 +9474,28 @@ impl<'a> Lowerer<'a> {
         if self.in_dict_slot {
             return None;
         }
-        let evidence = self
+        // Every selection made at this span for this class. A span carries MANY:
+        // a deferred dispatch is retried as its operands resolve, and a generated
+        // body is retyped per instantiation. Only a CONCRETE type can name an
+        // instance, so the concrete ones win; a `Dict` witness is the last
+        // resort, and a still-`Var` record names nothing at all.
+        //
+        // MEASURED, and the reason this ranks instead of taking the first:
+        // `mappend mempty [1.0, 2.0]` records fifteen `Monoid [Var]` entries
+        // before the two `Monoid [Double]` ones, so "first non-Dict" answered
+        // `[Var]` — a type no instance is registered under.
+        let mut candidates: Vec<&ValueTy> = self
             .dict_selections
-            .get(&(span, class_name.to_string()))?
-            .clone();
+            .iter()
+            .filter(|s| s.span == span && s.class == class_name)
+            .map(|s| &s.evidence)
+            .collect();
+        candidates.sort_by_key(|t| match t {
+            ValueTy::Dict(_) => 2u8,
+            t if is_concrete_ty(t) => 0,
+            _ => 1,
+        });
+        let evidence = candidates.first().map(|t| (*t).clone())?;
         // A GIVEN witness (`Dict("Ord")`) is NOT "no instance": it says the
         // dictionary comes from the ENCLOSING definition's context, so the
         // instance is decided by what that definition was instantiated at.
@@ -14456,7 +14477,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
     let mentioned: Vec<(String, ValueTy)> = tp
         .dict_selections
         .iter()
-        .map(|((_, c), ty)| (c.clone(), ty.clone()))
+        .map(|s| (s.class.clone(), s.evidence.clone()))
         .collect();
     let dict_plan = crate::dicts::plan(&tp.type_env, tp.module, &mentioned)?;
     let (dicts, dict_gaps) = lw.build_dict_descriptors(&dict_plan);
@@ -15088,7 +15109,7 @@ mod tests {
             value_entry: 0,
             next_value_reg: 0,
             next_tyvar: 0,
-            dict_selections: HashMap::new(),
+            dict_selections: Vec::new(),
             dict_index: HashMap::new(),
             pending_dicts: Vec::new(),
             in_dict_slot: false,
