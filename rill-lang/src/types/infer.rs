@@ -7787,7 +7787,27 @@ fn bind_pattern(
                 {
                     n.as_str(&ctx.env)
                 }
-                _ => fallback_sum.to_string(),
+                // AN OPEN SCRUTINEE IS PINNED BY ITS CONSTRUCTOR.
+                //
+                // A nested pattern arrives here with an unresolved component
+                // (`case v of { (Just (x, y)) -> x }` leaves `Just`'s payload a
+                // variable), and §3.17's next match is what DECIDES that
+                // component's type: the constructor names the sum. Falling back
+                // to the ENCLOSING sum asked `Maybe` for `(,)` and reported
+                // ``unknown constructor `(,)` for `Maybe` `` — MEASURED, and the
+                // same defect refused `case (xs, ys) of { ([], []) -> … }` with
+                // ``unknown constructor `[]` for `Tuple2` ``.
+                //
+                // The fallback is therefore consulted ONLY when the constructor
+                // itself names no visible sum (an abstract or misspelled one),
+                // so its diagnostic still points at the level the user wrote.
+                _ => {
+                    let found = sum_types_with_ctor(ctx, name);
+                    match found.first() {
+                        Some((n, _)) => n.clone(),
+                        None => fallback_sum.to_string(),
+                    }
+                }
             };
             let is_builtin = ctx.m().type_ctor_arity(&sum_name).is_some();
             let scrutinee_args: Vec<ValueTy> = match &resolved {
@@ -7834,7 +7854,7 @@ fn bind_pattern(
                 // Builtin payloads carry placeholder type params; resolve them
                 // against the scrutinee args (a fresh var when the scrutinee has
                 // none — e.g. `Just x` matched against `Nothing`).
-                let resolved_pt = if is_builtin {
+                let raw_pt = if is_builtin {
                     match pt {
                         ValueTy::Var(k) => scrutinee_args
                             .get(k.saturating_sub(1) as usize)
@@ -7845,7 +7865,39 @@ fn bind_pattern(
                 } else {
                     pt.clone()
                 };
-                bind_pattern(ctx, arg, &resolved_pt, &sum_name, arm_span)?;
+                let resolved_pt = ctx.subst.resolve_value(&raw_pt);
+                // THE COMPONENT'S OWN TYPE IS THE FALLBACK, not this level's sum.
+                //
+                // A nested pattern is a match against the COMPONENT
+                // (Haskell 2010 §3.17 desugars `C (p1, p2)` into a match on `C`'s
+                // payload, then a match on that payload's pattern), so the inner
+                // constructor must be looked up in the COMPONENT's sum. Passing
+                // this level's `sum_name` made `case v of { (Just (x, y)) -> x }`
+                // report ``unknown constructor `(,)` for `Maybe` `` and
+                // `case (xs, ys) of { ([], []) -> … }` report
+                // ``unknown constructor `[]` for `Tuple2` `` — MEASURED, and the
+                // two are one defect.
+                //
+                // `bind_pattern` ALREADY prefers a resolved `Con` scrutinee over
+                // its fallback, so the fallback only matters when the component's
+                // type is still open; naming the component (or nothing) is then
+                // the honest answer, and the nested level resolves it once the
+                // unification above has settled it.
+                let inner_fallback = match &resolved_pt {
+                    ValueTy::Con(n, _) => n.as_str(&ctx.env),
+                    // AN OPEN COMPONENT IS NOT THIS LEVEL'S SUM. `case v of
+                    // { (Just (x, y)) -> x }` leaves `Just`'s payload open
+                    // (`Var(3)`), and the inner `(,)` PINS it — that is what a
+                    // nested pattern does (§3.17 matches the component next, and
+                    // the component's type is whatever the inner pattern says).
+                    // Naming the outer sum here made the inner constructor be
+                    // looked up in `Maybe`, which reported
+                    // ``unknown constructor `(,)` for `Maybe` ``; an empty
+                    // fallback lets `bind_pattern`'s own `Con`-from-constructor
+                    // resolution do that pinning.
+                    _ => String::new(),
+                };
+                bind_pattern(ctx, arg, &resolved_pt, &inner_fallback, arm_span)?;
             }
             Ok(())
         }
