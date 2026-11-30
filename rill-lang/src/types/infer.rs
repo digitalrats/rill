@@ -1530,6 +1530,27 @@ fn require_context_witness(
     })
 }
 
+/// Resolve every demand this context is holding, in ITS CURRENT substitution.
+///
+/// Called where a group closes: that is the moment the group's variables are
+/// solved, so a demand recorded while they were open becomes a selection. A
+/// demand whose components still mention a variable after that names no
+/// instance and is dropped — the same "no concrete type, no selection" rule
+/// every dispatch arm follows.
+fn resolve_deferred_demands(ctx: &mut Ctx) {
+    let demands = std::mem::take(&mut ctx.deferred_demands);
+    for (span, class, bound) in demands {
+        let resolved = ctx.subst.resolve_value(&bound);
+        if contains_unresolved(&resolved, &ctx.subst) {
+            // NOT DISCARDED YET: a LATER group may still solve it, and the
+            // demand was made by the module being compiled.
+            ctx.deferred_demands.push((span, class, resolved));
+            continue;
+        }
+        record_selection(ctx, span, &class, &resolved);
+    }
+}
+
 fn record_selection(ctx: &mut Ctx, span: Span, class: &str, evidence: &ValueTy) {
     // UNRESOLVED evidence records nothing. A DEFERRED dispatch (see
     // `infer_ref_expected`) legitimately runs before any stage has fixed the
@@ -3775,7 +3796,23 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         params.len(),
         "the equation's parameters ARE its body's leading λ-nest"
     );
+    // A DEMAND MADE INSIDE THE BODY BELONGS TO THE BODY, NOT TO THE CALLER.
+    //
+    // An instance's body is typed here, in the CALLER's context, and its own
+    // constraints (`Ix a`, `Ix b`) are abstract BY CONSTRUCTION: their
+    // components are the instance head's parameters, which only a call site can
+    // bind. Letting those demands escape mixed them with the caller's and buried
+    // it — measured on a program whose `!` sits inside a `do` block: the 64
+    // demands the compiler modules' bodies contributed arrived last and displaced
+    // the program's own four, so `plan` built nothing for its `Ix`.
+    //
+    // The body's substitutions are restored below, so its demands could not be
+    // resolved at the end of the pass anyway: the variables are gone with the
+    // frame. Taking them here is therefore not a choice but the only honest
+    // scope — a demand that outlives its frame names nothing.
+    let saved_demands = std::mem::take(&mut ctx.deferred_demands);
     let result = infer_method_value_vty_expected(ctx, inner, "body", body_expected);
+    ctx.deferred_demands = saved_demands;
     ctx.in_instance_body = saved_in_instance;
     // 6. Restore.
     ctx.given = saved_given;
@@ -5275,13 +5312,7 @@ fn infer_module_in(
     // no longer be total.
     // The deferred demands, resolved NOW: the substitution is final, so a
     // component the literals' defaulting solved is part of the record.
-    for (span, class, bound) in std::mem::take(&mut ctx.deferred_demands) {
-        let resolved = ctx.subst.resolve_value(&bound);
-        if contains_unresolved(&resolved, &ctx.subst) {
-            continue;
-        }
-        record_selection(&mut ctx, span, &class, &resolved);
-    }
+    resolve_deferred_demands(&mut ctx);
     let mut env = std::rc::Rc::try_unwrap(ctx.env).unwrap_or_else(|rc| (*rc).clone());
     let own_schemes: Vec<(String, Scheme)> = ctx
         .decls
@@ -6385,6 +6416,16 @@ pub(crate) fn infer_module_into(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), Com
     for group in declaration_groups(decls) {
         let group_decls: Vec<Decl> = group.iter().map(|&i| decls[i].clone()).collect();
         infer_decl_group(ctx, &group_decls)?;
+        // A DEMAND IS RESOLVED WHILE ITS FRAME IS ALIVE.
+        //
+        // The group's variables are solved exactly here — unification filled
+        // them while the group was typed, and §4.3.4's defaulting runs at the
+        // close. Waiting for the whole module meant a demand stayed a variable
+        // through every LATER group's typing, and a compiler module's body typed
+        // in between contributed its own abstract demands to the same list
+        // (measured: 64 of them displaced the program's four). A demand that
+        // outlives its frame names nothing, so this is its natural scope.
+        resolve_deferred_demands(ctx);
     }
     let top_names: HashSet<String> = decls
         .iter()
