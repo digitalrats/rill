@@ -3828,7 +3828,24 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
                             key,
                             unify_value(&ctx.env, &a, &pt, &mut ctx.subst, span)
                         );
-                        a
+                        // THE PARAMETER IS THE AUTHORITY, not the argument.
+                        //
+                        // The comment above states the rule and this line broke
+                        // it: after unifying the two, the argument was handed
+                        // back, and the argument is the COARSER of the pair
+                        // whenever the signature solved something it did not.
+                        // Measured inside `Ix (Tuple2 a b)`'s `rangeSize`: the
+                        // parameter had been restored to `Tuple2 Idx Idx` from
+                        // the instance head, while the call-site argument was
+                        // `Tuple2 Var(310) Var(310)` — so `b` was bound to the
+                        // variables, `case b of` saw `Tuple2 Var Var`, and the
+                        // body's own `rangeSize ((lo1, hi1))` was dispatched at
+                        // an index type nobody could name.
+                        //
+                        // Unification has already made them equal where it
+                        // could; where it could not, the signature's answer is
+                        // the one the instance was SELECTED for.
+                        pt
                     }
                     (Some(a), None) => a,
                     (None, Some(pt)) => pt,
