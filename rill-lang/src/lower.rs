@@ -8659,7 +8659,8 @@ impl<'a> Lowerer<'a> {
             .iter()
             .map(|a| {
                 let span = a.span();
-                self.value_ty_at((span.start, span.end))
+                let r = self.value_ty_at((span.start, span.end));
+                r
             })
             .collect();
         // The policy IS the mode's projection, and typing needs the mode. Asked

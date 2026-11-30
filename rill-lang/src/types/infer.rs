@@ -3529,7 +3529,18 @@ pub(crate) fn dispatch_by_typing_body(
     // `Ctx::for_module` shares the environment (`Rc`), so this costs a count
     // bump rather than a copy of six symbol tables — which is what makes a
     // per-body request affordable at all.
-    let mut ctx = Ctx::for_module(std::rc::Rc::new(env.clone()), from, mode, &[], 0);
+    //
+    // THE CONTEXT IS THE CALL SITE'S, not the body's.
+    //
+    // The body's free NAMES are its writer's (§5.5.2, which `from` carries into
+    // every name query). The RECORD it produces is not a name: `value_tys` is
+    // what LOWERING reads, and lowering lowers the CALL — the body was spliced
+    // into the caller's expression, so its spans must be answerable from the
+    // caller's module. Typing it in the writer's context put the entries in a
+    // throwaway `Ctx` (one per request) and dropped them: measured, `Ix`'s
+    // `rangeSize` body recorded `4536`/`4537`/`4542` and the program's module
+    // still answered `None` for them, so lowering fell back to `Double`.
+    let mut ctx = Ctx::for_module(std::rc::Rc::new(env.clone()), call_site, mode, &[], 0);
     ctx.in_instance_body = true;
     // THE INSTANCE IS ALREADY CHOSEN, so the SCOPES it was chosen in are what
     // its context is asked of: the body's own module and the CALL SITE's. Both
