@@ -18,7 +18,10 @@ fn a_context_variable_absent_from_the_type_is_ambiguous() {
     // "the module did not compile" is satisfied by a typo, and was — this
     // assertion passed while `Ix i => Int` compiled, because the filler
     // `main = 0.0` was itself invalid (`main :: IO t`).
-    let e = err("module Test where\nf :: Ix i => Int = 1;");
+    // `Ix` lives in `Data.Ix` (chapter 14) and the Prelude does not re-export
+    // it, so the module names it only after importing that module — otherwise
+    // the rejection would be about an unknown class, not about ambiguity.
+    let e = err("module Test where\nimport Data.Ix\nf :: Ix i => Int = 1;");
     assert!(
         e.contains("ambigu"),
         "GHC rejects `f :: Ix i => Int` as ambiguous; got: {e:?}"

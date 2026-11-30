@@ -14026,12 +14026,30 @@ mod tests {
             wrote_params: false,
             span: Span::new(0, 0),
         };
+        // A MODULE IS THE UNIT OF SCOPE (§5.5.2), so the probe gets its own and
+        // IMPORTS `Data.Ix` the way a source module would: `Ix` is chapter 14's
+        // and the Prelude does not re-export it, so a declaration naming it in a
+        // context is written in a module that imported that module.
         let mut env = TypeEnv::with_builtins();
-        env.register_decls(std::slice::from_ref(&decl))
+        let probe_module = env.begin_named_module("<probe>");
+        let ix = env
+            .module_named("Data.Ix")
+            .expect("the compiler registry carries `Data.Ix`");
+        env.add_import(probe_module, ix);
+        // The declaration carries its owner (§5.5.2), and the builder above has
+        // no module to name — `register_decls`/`import_module` stamp it, so a
+        // direct `register_decls_into` call must state it too.
+        let mut decl = decl;
+        decl.set_module(probe_module);
+        env.register_decls_into(probe_module, std::slice::from_ref(&decl))
             .expect("the probe declaration must register");
-        let probe_module = env
-            .module_named("<registered>")
-            .expect("the probe module was registered");
+        // The module's BODIES, beside the names it owns: a signature lives on
+        // the DECLARATION, and `value_decl` (which `constrained_sig` projects)
+        // reads it from here. `register_decls` does this for its own module;
+        // a caller that names the module does it itself.
+        if let Some(info) = env.modules.get_mut(&probe_module) {
+            info.bodies = vec![decl.clone()];
+        }
         let sig = env
             .constrained_sig("mk", probe_module)
             .expect("a forall-wrapped class context must register as constrained");

@@ -12450,7 +12450,21 @@ mod module_import_tests {
             .exports
             .clone()
             .expect("a header states the surface");
-        assert_eq!(exports, vec!["from".to_string()], "only `from` is exported");
+        // The SURFACE comes from the module's own header (§5.2):
+        // `module RLC.lazy (from, take, drop, reverse) where`. The four are the
+        // §9.1 functions that RECURSE and therefore cannot exist under Strict
+        // (`from` produces an infinite list; `take`/`drop`/`reverse` walk one),
+        // which is exactly what this module is for.
+        assert_eq!(
+            exports,
+            vec![
+                "from".to_string(),
+                "take".to_string(),
+                "drop".to_string(),
+                "reverse".to_string(),
+            ],
+            "the header states the surface, and it is these four"
+        );
         let _ = lazy;
     }
 
