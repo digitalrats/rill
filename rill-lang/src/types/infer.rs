@@ -3483,7 +3483,7 @@ pub(crate) fn dispatch_by_typing_body(
     from: ModuleId,
     mode: Mode,
     call: BodyTyping<'_>,
-) -> Result<ValueTy, CompileError> {
+) -> Result<(ValueTy, Vec<((usize, usize), ValueTy)>), CompileError> {
     let BodyTyping {
         class_name,
         ty_name,
@@ -3548,7 +3548,7 @@ pub(crate) fn dispatch_by_typing_body(
     // inherits them (§4.3.2 — selection is global, the caller's types may be
     // declared anywhere).
     ctx.ctx_scopes = vec![call_site, ctx.module];
-    inline_instance_body(
+    let outcome = inline_instance_body(
         &mut ctx,
         InlineCall {
             class_name,
@@ -3565,7 +3565,28 @@ pub(crate) fn dispatch_by_typing_body(
             body_expected: expected,
             span: body.span(),
         },
-    )
+    );
+    // THE RECORD IS THE POINT OF THIS REQUEST.
+    //
+    // Typing the body is how its nested calls get resolved, and the ANSWER the
+    // caller needs is the span-keyed types it produced — lowering reads them to
+    // answer "what type is this subexpression" for the body it spliced in. The
+    // context above is the CALL SITE's for exactly this reason, but a `Ctx` is
+    // per-request and `env` is read-only here, so the record is RETURNED and the
+    // caller keeps it: measured, without this the index of a user `Ix` instance
+    // fell back to `concrete_or_double` and became `Double`.
+    //
+    // Only fully-resolved entries travel — a variable that was never solved
+    // names nothing to the caller.
+    let record: Vec<((usize, usize), ValueTy)> = ctx
+        .value_tys
+        .iter()
+        .filter_map(|(span, ty)| {
+            let resolved = ctx.subst.resolve_value(ty);
+            (!contains_unresolved(&resolved, &ctx.subst)).then_some((*span, resolved))
+        })
+        .collect();
+    outcome.map(|ty| (ty, record))
 }
 
 /// What a caller already knows when it asks for a method body to be typed.

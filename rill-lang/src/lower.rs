@@ -826,6 +826,15 @@ struct Lowerer<'a> {
     /// than as an identity (see
     /// [`TypedModule::dict_selections`](crate::types::infer::TypedModule::dict_selections)).
     dict_selections: Vec<crate::types::infer::DictSelection>,
+    /// Span-keyed types produced by typing an INLINED BODY during lowering.
+    ///
+    /// The body of an instance method is pasted in without having been typed in
+    /// its own right, so its subexpressions have no entry in the module's
+    /// `value_tys`. Lowering asks the body for them (`dispatch_from_body_typing`)
+    /// and the answer is recorded HERE — the record belongs to this lowering
+    /// pass, which is the only reader. A `Lowerer` never outlives its
+    /// compilation, so nothing stale can be observed later.
+    body_value_tys: HashMap<(usize, usize), ValueTy>,
     dict_index: HashMap<(String, String), usize>,
     pending_dicts: Vec<crate::ir::DictDesc>,
     in_dict_slot: bool,
@@ -1697,7 +1706,15 @@ impl<'a> Lowerer<'a> {
         // `TypeEnv::value_ty_at` walks the OWNERSHIP chain instead: the module
         // that owns the span first, then its imports. That is the same rule every
         // other name query uses, and it cannot collide.
-        self.env.value_ty_at(span, self.module).cloned()
+        // A BODY TYPED DURING THIS PASS WINS. `value_tys` on a module is written
+        // by INFERENCE, which never sees a body that only lowering asks for; the
+        // record below is that answer. Both are "the type of this span" from the
+        // same judgement, so there is no ambiguity to resolve — only a source
+        // that exists and one that does not.
+        self.body_value_tys
+            .get(&span)
+            .cloned()
+            .or_else(|| self.env.value_ty_at(span, self.module).cloned())
     }
 
     /// The declaration `name` denotes, read from the module that OWNS `span`.
@@ -4588,6 +4605,23 @@ impl<'a> Lowerer<'a> {
                                     self.lower_value_expected(&call_args[selector_idx], Some(exp))?
                                 }
                                 None => self.lower_value(&call_args[selector_idx])?,
+                            };
+                            // THE RECORDED TYPE IS THE AUTHORITY on what this
+                            // span's type IS; lowering's own answer for it is a
+                            // reconstruction from the operands it happened to
+                            // lower. They disagree exactly where the operands
+                            // were typed as variables: the body of
+                            // `Ix (Tuple2 a b)` indexes with `(lo1, hi1)`, whose
+                            // operands are pattern bindings, so lowering rebuilt
+                            // `Tuple2 Double Double` while the record — made by
+                            // TYPING that body for this very call — says
+                            // `Tuple2 Idx Idx`. The record wins.
+                            let arg_vty = {
+                                let sp = call_args[selector_idx].span();
+                                self.body_value_tys
+                                    .get(&(sp.start, sp.end))
+                                    .cloned()
+                                    .unwrap_or(arg_vty)
                             };
                             // INSIDE A DICTIONARY SLOT the OPERAND's type decides
                             // which of the slot's two dictionaries the call means:
@@ -8643,8 +8677,18 @@ impl<'a> Lowerer<'a> {
         use crate::types::infer::ClassVarSubst;
         // The instance this body belongs to is the one its OWN module selected
         // for the call — asked exactly as every other site asks it.
+        //
+        // The VISIBILITY scope is the same one the reasoning above needs: a body
+        // pasted into this call must see the instances THIS call can see
+        // (§4.3.2 — selection is global; §5.5.2 scopes names, not instances).
+        // Asking only `from` made a nested `rangeSize` of `Ix (Tuple2 a b)` fall
+        // back to `Double` while its own container was `Tuple2 Idx Idx`.
         let inst_key = self.env.type_name_of_vty(arg_vty)?;
-        if self.env.instance_of(class_name, &inst_key, from).is_none() {
+        let visible = |class: &str, key: &str| {
+            self.env.instance_of(class, key, from).is_some()
+                || self.env.instance_of(class, key, self.module).is_some()
+        };
+        if !visible(class_name, &inst_key) {
             return None;
         }
         // The arguments' types, read from the record typing already made. A
@@ -8699,10 +8743,7 @@ impl<'a> Lowerer<'a> {
         // `Tuple2 (Tuple2 i i) (Tuple2 i i)`. Binding `a`/`b` from THAT made the
         // body ask for `Ix (Tuple2 i i)` where the instance it is written for
         // needs `Ix Idx`.
-        if self
-            .bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span)
-            .is_err()
-        {
+        if let Err(e) = self.bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span) {
             return None;
         }
         let r = crate::types::infer::dispatch_by_typing_body(
@@ -8721,9 +8762,13 @@ impl<'a> Lowerer<'a> {
                 call_site: self.module,
             },
         );
-        if let Err(e) = &r {}
-        r.ok()?;
-        let _ = (class_var, sig, span);
+        let (body_ty, record) = r.ok()?;
+        // KEEP THE RECORD for the rest of this lowering pass: the body has been
+        // spliced in, so its subexpressions will be asked for a type.
+        for (span, ty) in record {
+            self.body_value_tys.insert(span, ty);
+        }
+        let _ = (class_var, sig, span, body_ty);
         Some((inst_key, ClassVarSubst::Ty(arg_vty.clone())))
     }
 
@@ -15122,6 +15167,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         next_value_reg: 0,
         next_tyvar: 0,
         dict_selections: tp.dict_selections.clone(),
+        body_value_tys: HashMap::new(),
         dict_index: HashMap::new(),
         pending_dicts: Vec::new(),
         in_dict_slot: false,
@@ -15831,6 +15877,7 @@ mod tests {
         let no_schemes: &'a HashMap<String, Scheme> = Box::leak(Box::new(no_schemes));
         Lowerer {
             module: 0,
+            body_value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
             decls: HashMap::new(),
             decl_schemes: &no_schemes,
