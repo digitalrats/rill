@@ -8947,6 +8947,27 @@ fn infer_expr_expected(
                 .drain(..)
                 .map(|t| ctx.subst.resolve_value(&t))
                 .collect();
+            // THE CONSTRUCTION IS AN EXPRESSION WITH A TYPE, so it is RECORDED
+            // like every other one.
+            //
+            // This arm used to `return` before the shared record at the end of
+            // `infer_expr_expected`, so a construction — including every tuple
+            // literal, which IS a construction — had no entry. Measured inside
+            // `Ix (Tuple2 a b)`'s body: the call was recorded (`4525..4545`) but
+            // its parenthesised argument `(lo1, hi1)` (`4536..4545`) was not, so
+            // lowering rebuilt the index as `Tuple2 Double Double` from pattern
+            // bindings whose type it had to guess, while the answer was
+            // `Tuple2 Idx Idx`.
+            //
+            // The shared record cannot be reached from here (the arm returns),
+            // so it is taken here with the same rule: only a finished value
+            // (arity 0→1) whose type is fully solved.
+            let ctor_ty = ValueTy::Con(ctx.env.intern(&ty_name), resolved.clone());
+            let resolved_ctor_ty = ctx.subst.resolve_value(&ctor_ty);
+            if !contains_unresolved(&resolved_ctor_ty, &ctx.subst) {
+                ctx.value_tys
+                    .insert((span.start, span.end), resolved_ctor_ty.clone());
+            }
             // The result is the TYPE the constructor belongs to (`Mk { x: 7 }`
             // is an `R`), not the constructor's own spelling.
             Ok(ArrowTy::value_channel(ValueTy::Con(
