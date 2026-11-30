@@ -32,8 +32,11 @@ use crate::error::{CompileError, Span};
 /// Rewrite every equation-surface construct in `program` into the core AST.
 ///
 /// Runs after parsing and before inference.
-pub fn desugar_program(program: &mut Module) -> Result<(), CompileError> {
-    program.decls = desugar_decls(std::mem::take(&mut program.decls))?;
+pub fn desugar_program(
+    program: &mut Module,
+    owner: crate::types::ty::ModuleId,
+) -> Result<(), CompileError> {
+    program.decls = desugar_decls(std::mem::take(&mut program.decls), owner)?;
     // Every desugaring above BUILDS applications of its own: `do` becomes
     // `bind action (\x -> …)`, guarded equations become matches, operator
     // sections become lambdas. Those nodes are created after the parser's
@@ -54,7 +57,10 @@ pub fn desugar_program(program: &mut Module) -> Result<(), CompileError> {
 /// Standalone signatures are gathered first and attached to the binding of the
 /// same name, so a signature's position never matters to the rest of the
 /// pipeline.
-fn desugar_decls(decls: Vec<Decl>) -> Result<Vec<Decl>, CompileError> {
+fn desugar_decls(
+    decls: Vec<Decl>,
+    owner: crate::types::ty::ModuleId,
+) -> Result<Vec<Decl>, CompileError> {
     let signatures = collect_signatures(&decls);
     let mut out = Vec::with_capacity(decls.len());
     for decl in decls {
@@ -89,11 +95,11 @@ fn desugar_decls(decls: Vec<Decl>) -> Result<Vec<Decl>, CompileError> {
                 // block as an `Expr::Let` inside its body, so it resolves in the
                 // enclosing λ-environment (Haskell 2010 §4.4.3.3).
                 let constrained = sig.as_ref().is_some_and(|s| s.is_constrained());
-                let body = desugar_expr(body)?;
+                let body = desugar_expr(body, owner)?;
                 let (body, where_decls) = if constrained {
-                    (body, desugar_decls(where_decls)?)
+                    (body, desugar_decls(where_decls, owner)?)
                 } else {
-                    (attach_where(body, &where_decls)?, Vec::new())
+                    (attach_where(body, &where_decls, owner)?, Vec::new())
                 };
                 out.push(Decl::Eval {
                     module,
@@ -106,7 +112,7 @@ fn desugar_decls(decls: Vec<Decl>) -> Result<Vec<Decl>, CompileError> {
                     span,
                 });
             }
-            other => out.push(desugar_decl(other)?),
+            other => out.push(desugar_decl(other, owner)?),
         }
     }
     Ok(out)
@@ -126,7 +132,7 @@ fn collect_signatures(decls: &[Decl]) -> HashMap<String, TypeExpr> {
 /// Desugar the bodies of a declaration that carries expressions
 /// (`typeclass` defaults, `instance` method bodies). Every other declaration
 /// passes through untouched.
-fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
+fn desugar_decl(decl: Decl, owner: crate::types::ty::ModuleId) -> Result<Decl, CompileError> {
     Ok(match decl {
         Decl::Typeclass {
             module,
@@ -139,7 +145,7 @@ fn desugar_decl(decl: Decl) -> Result<Decl, CompileError> {
         } => {
             let mut out = Vec::with_capacity(defaults.len());
             for (mname, body) in defaults {
-                out.push((mname, desugar_expr(body)?));
+                out.push((mname, desugar_expr(body, owner)?));
             }
             Decl::Typeclass {
                 module,
@@ -243,7 +249,7 @@ fn desugar_equations(
     if let [only] = equations {
         if all_variable_patterns(&only.patterns) {
             let params = variable_params(&only.patterns, span)?;
-            let body = equation_leaf(only, &params)?;
+            let body = equation_leaf(only, &params, module)?;
             return Ok(curried_eval_def(name, params, body, sig, span, module));
         }
     }
@@ -253,7 +259,7 @@ fn desugar_equations(
     // `$`-prefixed name, which no source identifier can spell, and the arm's
     // own pattern binds whatever the user wrote.
     let params = variable_params_or_fresh(&equations[0].patterns, arity, span)?;
-    let body = equation_chain(equations, &params, 0)?;
+    let body = equation_chain(equations, &params, 0, module)?;
     Ok(curried_eval_def(name, params, body, sig, span, module))
 }
 
@@ -280,13 +286,14 @@ fn equation_chain(
     equations: &[Equation],
     params: &[Param],
     idx: usize,
+    owner: crate::types::ty::ModuleId,
 ) -> Result<Expr, CompileError> {
     if idx == params.len() {
         // Every argument of this equation matched: its guard alternatives.
-        return equation_leaf(&equations[0], params);
+        return equation_leaf(&equations[0], params, owner);
     }
     let span = equations[0].span;
-    let scrutinee = Expr::Ref(params[idx].name.clone(), None, span);
+    let scrutinee = Expr::Ref(params[idx].name.clone(), owner, span);
     // The equations a branch still admits, in source order: those matching its
     // pattern at this position, and every variable-pattern equation.
     let branch_of = |pattern: &Pattern, with_variables: bool| -> Vec<Equation> {
@@ -314,7 +321,7 @@ fn equation_chain(
             continue;
         }
         seen.push(pattern);
-        let body = equation_chain(&branch_of(pattern, true), params, idx + 1)?;
+        let body = equation_chain(&branch_of(pattern, true), params, idx + 1, owner)?;
         arms.push(MatchArm {
             pattern: pattern.clone(),
             guards: vec![(None, body)],
@@ -330,13 +337,13 @@ fn equation_chain(
             // not do — and that is exactly what makes `False && loop 1.0`
             // short-circuit (`(&&) False _ = False` never looks at its second
             // argument). Skip the match and continue at the next position.
-            let body = equation_chain(&branch_of(&Pattern::Wild, true), params, idx + 1)?;
+            let body = equation_chain(&branch_of(&Pattern::Wild, true), params, idx + 1, owner)?;
             return Ok(body);
         }
         // Every equation whose pattern here is a variable survives the test
         // unchanged, so they all continue in ONE wildcard arm — in source order,
         // which keeps a more specific second position ahead of a general one.
-        let body = equation_chain(&branch_of(&Pattern::Wild, true), params, idx + 1)?;
+        let body = equation_chain(&branch_of(&Pattern::Wild, true), params, idx + 1, owner)?;
         arms.push(MatchArm {
             pattern: Pattern::Wild,
             guards: vec![(None, body)],
@@ -355,11 +362,19 @@ fn equation_chain(
 /// An unconditional equation is its own body. A guarded one becomes the match
 /// shape `case () of { _ | g1 -> e1 | g2 -> e2 }`, so the existing guard and
 /// totality rules decide whether it is exhaustive.
-fn equation_leaf(equation: &Equation, params: &[Param]) -> Result<Expr, CompileError> {
+fn equation_leaf(
+    equation: &Equation,
+    params: &[Param],
+    owner: crate::types::ty::ModuleId,
+) -> Result<Expr, CompileError> {
     let body = if is_unconditional(equation) {
-        wrap_equation_where(equation, desugar_expr(equation.guards[0].1.clone())?)?
+        wrap_equation_where(
+            equation,
+            desugar_expr(equation.guards[0].1.clone(), owner)?,
+            owner,
+        )?
     } else {
-        let arm = equation_arm(equation)?;
+        let arm = equation_arm(equation, owner)?;
         Expr::Match {
             scrutinee: Box::new(Expr::Void(equation.span)),
             arms: vec![MatchArm {
@@ -393,9 +408,12 @@ fn equation_leaf(equation: &Equation, params: &[Param]) -> Result<Expr, CompileE
         let span = equation.span;
         body = Expr::Let {
             decls: vec![Decl::Eval {
+                // A `let` binding desugaring CREATES belongs to the same module
+                // as the text around it; the caller's adoption pass records
+                // that, so there is no module id to invent here.
                 module: crate::types::ty::ModuleId::default(),
                 name: name.clone(),
-                body: Expr::Ref(param.name.clone(), None, span),
+                body: Expr::Ref(param.name.clone(), owner, span),
                 where_decls: Vec::new(),
                 sig: None,
                 bang,
@@ -411,14 +429,17 @@ fn equation_leaf(equation: &Equation, params: &[Param]) -> Result<Expr, CompileE
 
 /// The alternatives of one equation, each wrapped in that equation's own
 /// `where` block.
-fn equation_arm(equation: &Equation) -> Result<MatchArm, CompileError> {
+fn equation_arm(
+    equation: &Equation,
+    owner: crate::types::ty::ModuleId,
+) -> Result<MatchArm, CompileError> {
     let mut guards = Vec::with_capacity(equation.guards.len());
     for (guard, body) in &equation.guards {
         // The `where` clause scopes over the WHOLE equation (Haskell 2010
         // §4.4.3.3), i.e. over every one of its guard alternatives.
-        let body = wrap_equation_where(equation, desugar_expr(body.clone())?)?;
+        let body = wrap_equation_where(equation, desugar_expr(body.clone(), owner)?, owner)?;
         let guard = match guard {
-            Some(g) => Some(desugar_expr(g.clone())?),
+            Some(g) => Some(desugar_expr(g.clone(), owner)?),
             None => None,
         };
         guards.push((guard, body));
@@ -431,13 +452,17 @@ fn equation_arm(equation: &Equation) -> Result<MatchArm, CompileError> {
 }
 
 /// Wrap `body` in the equation's `where` bindings, if it has any.
-fn wrap_equation_where(equation: &Equation, body: Expr) -> Result<Expr, CompileError> {
+fn wrap_equation_where(
+    equation: &Equation,
+    body: Expr,
+    owner: crate::types::ty::ModuleId,
+) -> Result<Expr, CompileError> {
     if equation.where_decls.is_empty() {
         return Ok(body);
     }
     let span = body.span();
     Ok(Expr::Let {
-        decls: desugar_decls(equation.where_decls.clone())?,
+        decls: desugar_decls(equation.where_decls.clone(), owner)?,
         body: Box::new(body),
         span,
     })
@@ -456,11 +481,15 @@ fn wrap_equation_where(equation: &Equation, body: Expr) -> Result<Expr, CompileE
 /// the right-hand side: an explicit `\x -> …` gets the span of the whole
 /// lambda. A `where` clause around such a λ therefore does NOT capture `x` —
 /// exactly Haskell's scoping.
-fn attach_where(body: Expr, where_decls: &[Decl]) -> Result<Expr, CompileError> {
+fn attach_where(
+    body: Expr,
+    where_decls: &[Decl],
+    owner: crate::types::ty::ModuleId,
+) -> Result<Expr, CompileError> {
     if where_decls.is_empty() {
         return Ok(body);
     }
-    let decls = desugar_decls(where_decls.to_vec())?;
+    let decls = desugar_decls(where_decls.to_vec(), owner)?;
     // Peel the parser's curried λ-nest. `curry_decls_in` rewrites every
     // multi-parameter definition into a λ-chain and gives each λ the SPAN OF THE
     // PARAMETER it binds; a λ the user wrote in the right-hand side carries the
@@ -653,7 +682,7 @@ fn is_unconditional(equation: &Equation) -> bool {
 
 /// Recursively desugar an expression: nested `let` blocks carry their own
 /// equation surfaces.
-fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
+fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, CompileError> {
     Ok(match e {
         // `do` is eliminated HERE and only here: the block becomes the `bind`
         // chain the rest of the pipeline understands. This is the pass that owns
@@ -668,7 +697,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             result,
             span,
         } => {
-            let mut tail = desugar_expr(*result)?;
+            let mut tail = desugar_expr(*result, owner)?;
             // Rebuild right-to-left: the LAST statement's continuation is the
             // block's result, so iterating in reverse assembles the chain without
             // recursion.
@@ -686,7 +715,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                 // every `do` block in the language.
                 let action = match stmt {
                     DoStmt::Bind(name, e) => {
-                        let action = desugar_expr(*e)?;
+                        let action = desugar_expr(*e, owner)?;
                         let lam = Expr::Lambda {
                             param: Box::new(Param {
                                 name,
@@ -696,7 +725,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                             body: Box::new(tail),
                             span,
                         };
-                        tail = Expr::apply_chain(">>=", vec![action, lam], span);
+                        tail = Expr::apply_chain(">>=", vec![action, lam], owner, span);
                         continue;
                     }
                     DoStmt::Stmt(e) => {
@@ -704,19 +733,17 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                         // application is the two-argument `(>>)` — still
                         // CURRIED, matching how the parser emits every other
                         // application.
-                        let action = desugar_expr(*e)?;
-                        tail = Expr::apply_chain(">>", vec![action, tail], span);
+                        let action = desugar_expr(*e, owner)?;
+                        tail = Expr::apply_chain(">>", vec![action, tail], owner, span);
                         continue;
                     }
                     DoStmt::Let(name, e) => {
                         // `let x = e` scopes over the REST of the block: wrap it.
                         tail = Expr::Let {
                             decls: vec![Decl::Eval {
-                                // A `do`-let binds inside the same module that
-                                // contains the `do`, so there is no second id.
                                 module: crate::types::ty::ModuleId::default(),
                                 name,
-                                body: desugar_expr(*e)?,
+                                body: desugar_expr(*e, owner)?,
                                 where_decls: vec![],
                                 sig: None,
                                 bang: false,
@@ -733,21 +760,21 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             tail
         }
         Expr::Let { decls, body, span } => Expr::Let {
-            decls: desugar_decls(decls)?,
-            body: Box::new(desugar_expr(*body)?),
+            decls: desugar_decls(decls, owner)?,
+            body: Box::new(desugar_expr(*body, owner)?),
             span,
         },
         Expr::Apply { callee, arg, span } => Expr::Apply {
-            callee: Box::new(desugar_expr(*callee)?),
-            arg: Box::new(desugar_expr(*arg)?),
+            callee: Box::new(desugar_expr(*callee, owner)?),
+            arg: Box::new(desugar_expr(*arg, owner)?),
             span,
         },
-        Expr::Neg(inner, span) => Expr::Neg(Box::new(desugar_expr(*inner)?), span),
+        Expr::Neg(inner, span) => Expr::Neg(Box::new(desugar_expr(*inner, owner)?), span),
         Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
             ctor,
             fields: fields
                 .into_iter()
-                .map(|(n, v)| Ok((n, desugar_expr(v)?)))
+                .map(|(n, v)| Ok((n, desugar_expr(v, owner)?)))
                 .collect::<Result<Vec<_>, CompileError>>()?,
             span,
         },
@@ -758,7 +785,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
         } => Expr::ActorParam {
             name,
             default: match default {
-                Some(d) => Some(Box::new(desugar_expr(*d)?)),
+                Some(d) => Some(Box::new(desugar_expr(*d, owner)?)),
                 None => None,
             },
             span,
@@ -768,7 +795,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             field,
             span,
         } => Expr::FieldProject {
-            record: Box::new(desugar_expr(*record)?),
+            record: Box::new(desugar_expr(*record, owner)?),
             field,
             span,
         },
@@ -778,9 +805,9 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             value,
             span,
         } => Expr::FieldUpdate {
-            record: Box::new(desugar_expr(*record)?),
+            record: Box::new(desugar_expr(*record, owner)?),
             field,
-            value: Box::new(desugar_expr(*value)?),
+            value: Box::new(desugar_expr(*value, owner)?),
             span,
         },
         Expr::Match {
@@ -788,7 +815,7 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
             arms,
             span,
         } => Expr::Match {
-            scrutinee: Box::new(desugar_expr(*scrutinee)?),
+            scrutinee: Box::new(desugar_expr(*scrutinee, owner)?),
             arms: arms
                 .into_iter()
                 .map(|arm| {
@@ -797,7 +824,13 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
                         guards: arm
                             .guards
                             .into_iter()
-                            .map(|(g, b)| Ok((g.map(desugar_expr).transpose()?, desugar_expr(b)?)))
+                            .map(|(g, b)| {
+                                let g = match g {
+                                    Some(g) => Some(desugar_expr(g, owner)?),
+                                    None => None,
+                                };
+                                Ok((g, desugar_expr(b, owner)?))
+                            })
                             .collect::<Result<Vec<_>, CompileError>>()?,
                         span: arm.span,
                     })
@@ -819,11 +852,11 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
         //
         Expr::Lambda { param, body, span } => Expr::Lambda {
             param,
-            body: Box::new(desugar_expr(*body)?),
+            body: Box::new(desugar_expr(*body, owner)?),
             span,
         },
         Expr::Annot { expr, ty, span } => Expr::Annot {
-            expr: Box::new(desugar_expr(*expr)?),
+            expr: Box::new(desugar_expr(*expr, owner)?),
             ty,
             span,
         },
@@ -836,8 +869,11 @@ fn desugar_expr(e: Expr) -> Result<Expr, CompileError> {
     })
 }
 
-fn desugar_exprs(exprs: Vec<Expr>) -> Result<Vec<Expr>, CompileError> {
-    exprs.into_iter().map(desugar_expr).collect()
+fn desugar_exprs(
+    exprs: Vec<Expr>,
+    owner: crate::types::ty::ModuleId,
+) -> Result<Vec<Expr>, CompileError> {
+    exprs.into_iter().map(|e| desugar_expr(e, owner)).collect()
 }
 
 #[cfg(test)]
@@ -850,7 +886,7 @@ mod tests {
     /// Desugar `src` and return the resulting definitions.
     fn desugared(src: &str) -> Vec<Decl> {
         let mut program = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        desugar_program(&mut program).unwrap();
+        desugar_program(&mut program, crate::types::ty::ModuleId::default()).unwrap();
         program.decls
     }
 
@@ -968,6 +1004,7 @@ mod tests {
                 "f 0.0 = 1.0; f x y = x;".as_bytes(),
             )
             .unwrap(),
+            crate::types::ty::ModuleId::default(),
         )
         .expect_err("equations must agree on arity");
         assert!(

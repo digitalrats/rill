@@ -597,9 +597,7 @@ fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
 /// it here made every name-dispatched arm resolve the callee from the CALLER's
 /// module instead of the body's — the defect the `__`-prefix reservation was
 /// covering.
-fn uncurry_apply_chain_owned(
-    e: &Expr,
-) -> Option<(String, Vec<Expr>, Option<crate::types::ty::ModuleId>)> {
+fn uncurry_apply_chain_owned(e: &Expr) -> Option<(String, Vec<Expr>, crate::types::ty::ModuleId)> {
     match e {
         Expr::Ref(name, owner, _) => Some((name.clone(), Vec::new(), *owner)),
         Expr::Apply { callee, arg, .. } => match callee.as_ref() {
@@ -1600,7 +1598,7 @@ impl<'a> Lowerer<'a> {
     /// module-graph record (a hand-seeded unit fixture); every production path
     /// has the record, so the fallback is the exception, not the rule.
     fn scheme_of(&self, name: &str) -> Option<&crate::types::ty::Scheme> {
-        self.scheme_of_from(name, None)
+        self.scheme_of_from(name, self.module)
     }
 
     /// [`Self::scheme_of`] with a QUALIFIER: an inlined body's definition is
@@ -1608,9 +1606,9 @@ impl<'a> Lowerer<'a> {
     fn scheme_of_from(
         &self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
     ) -> Option<&crate::types::ty::Scheme> {
-        let from = owner.unwrap_or(self.module);
+        let from = owner;
         if let Some(rec) = self.env.value_of(name, from) {
             if let Some(s) = rec.final_scheme() {
                 return Some(s);
@@ -1726,11 +1724,11 @@ impl<'a> Lowerer<'a> {
     /// its own idea of "which module", and only one of them could express a
     /// qualifier. That is why removing the `__`-prefix reservation broke 616
     /// tests: the qualifier reached one door out of nine.
-    fn lookup(&self, name: &str, owner: Option<crate::types::ty::ModuleId>) -> Option<&Decl> {
+    fn lookup(&self, name: &str, owner: crate::types::ty::ModuleId) -> Option<&Decl> {
         if let Some(d) = self.decls.get(name) {
             return Some(d);
         }
-        let from = owner.unwrap_or(self.module);
+        let from = owner;
         self.env.value_decl(name, from).map(|(_, d)| d)
     }
 
@@ -3006,33 +3004,30 @@ impl<'a> Lowerer<'a> {
                 // out of another module carries `Some(owner)`, and every
                 // name-dispatched arm below resolves the callee in THAT module's
                 // scope — not the caller's (§5.5.2).
-                let (name, call_args, call_owner): (
-                    String,
-                    Vec<Expr>,
-                    Option<crate::types::ty::ModuleId>,
-                ) = match uncurry_apply_chain_owned(e) {
-                    #[allow(unreachable_patterns)]
-                    Some((name, all_args, owner)) => (name, all_args, owner),
-                    None => match callee_expr.as_ref().callee_ref_name() {
-                        Some(name) => (
-                            name.to_string(),
-                            e.flatten_apply().1.into_iter().cloned().collect(),
-                            None,
-                        ),
-                        None => {
-                            return self.lower_apply_value(
-                                callee_expr,
-                                std::slice::from_ref(arg),
-                                expected,
-                                *span,
-                            );
-                        }
-                    },
-                };
+                let (name, call_args, call_owner): (String, Vec<Expr>, crate::types::ty::ModuleId) =
+                    match uncurry_apply_chain_owned(e) {
+                        #[allow(unreachable_patterns)]
+                        Some((name, all_args, owner)) => (name, all_args, owner),
+                        None => match callee_expr.as_ref().callee_ref_name() {
+                            Some(name) => (
+                                name.to_string(),
+                                e.flatten_apply().1.into_iter().cloned().collect(),
+                                self.module,
+                            ),
+                            None => {
+                                return self.lower_apply_value(
+                                    callee_expr,
+                                    std::slice::from_ref(arg),
+                                    expected,
+                                    *span,
+                                );
+                            }
+                        },
+                    };
                 // THE SCOPE this callee resolves in: its OWNER when the
                 // reference was copied out of another module (§5.5.2), else the
                 // module being lowered.
-                let resolve_from = call_owner.unwrap_or(self.module);
+                let resolve_from = call_owner;
                 // A RECORD FIELD SELECTOR applied to its argument is a
                 // PROJECTION: `x p` is `p.x`, exactly as the field access is.
                 // Lowering it directly (rather than building a λ and relying on
@@ -3040,7 +3035,7 @@ impl<'a> Lowerer<'a> {
                 // field of a parameterised record resolves through the ordinary
                 // projection path.
                 if call_args.len() == 1
-                    && !self.lookup(&name, None).is_some()
+                    && !self.lookup(&name, self.module).is_some()
                     && !self.env.is_newtype(&name)
                     && self.data_of(&name).is_none()
                     && !self.env.field_is_ambiguous(&name, resolve_from)
@@ -3094,8 +3089,12 @@ impl<'a> Lowerer<'a> {
                 });
                 if let Some(arity) = method_arity {
                     if call_args.len() > arity && arity > 0 {
-                        let head =
-                            Expr::apply_chain(name.clone(), call_args[..arity].to_vec(), *span);
+                        let head = Expr::apply_chain(
+                            name.clone(),
+                            call_args[..arity].to_vec(),
+                            call_owner,
+                            *span,
+                        );
                         let (mut reg, ty) = self.lower_value_expected(&head, expected)?;
                         for extra in &call_args[arity..] {
                             let ar = self.lower_lazy_arg(extra)?;
@@ -3850,7 +3849,7 @@ impl<'a> Lowerer<'a> {
                 // form below would answer the body with "`error` expects a
                 // String message, got Double" (a valid H2010 program rejected).
                 if name == "error"
-                    && !self.lookup(name, None).is_some()
+                    && !self.lookup(name, self.module).is_some()
                     && !self.value_locals.iter().any(|s| s.contains_key(name))
                     && !self.fragment_captures.iter().any(|(n, _)| n == name)
                 {
@@ -4510,9 +4509,14 @@ impl<'a> Lowerer<'a> {
                                     // append the remaining params in order
                                     let mut args = call_args.to_vec();
                                     for l in &lambdas {
-                                        args.push(Expr::Ref(l.clone(), None, *span));
+                                        args.push(Expr::Ref(l.clone(), self.module, *span));
                                     }
-                                    let mut expr = Expr::apply_chain(name.to_string(), args, *span);
+                                    let mut expr = Expr::apply_chain(
+                                        name.to_string(),
+                                        args,
+                                        self.module,
+                                        *span,
+                                    );
                                     for l in lambdas.iter().rev() {
                                         expr = Expr::Lambda {
                                             param: Box::new(Param {
@@ -4624,10 +4628,15 @@ impl<'a> Lowerer<'a> {
                                             .into_iter()
                                             .filter_map(|n| self.env.vty_of_name(n))
                                             .find(|t| {
+                                                // The instance is asked WHERE THE TEXT
+                                                // WAS WRITTEN (§5.5.2): an inlined
+                                                // `Data.Array` body resolves `Ix`
+                                                // in that module, not in the
+                                                // program's.
                                                 self.env.instance_exists(
                                                     &class_name,
                                                     t,
-                                                    self.module,
+                                                    resolve_from,
                                                 )
                                             })
                                             .unwrap_or(ValueTy::double_ty(&self.env))
@@ -4636,9 +4645,15 @@ impl<'a> Lowerer<'a> {
                                     };
                                     let cv_var = self.next_tyvar;
                                     self.next_tyvar += 1;
+                                    // THE SCOPE IS THE TEXT'S, not the module being
+                                    // lowered: an inlined `Data.Array`/`Data.Ix`
+                                    // body asks where it was WRITTEN (§5.5.2).
+                                    // Asking `self.module` made `inRange` of `Ix`
+                                    // unresolvable from a program that imported
+                                    // only `Data.Array`.
                                     crate::types::infer::method_dispatch_key(
                                         self.env,
-                                        self.module,
+                                        resolve_from,
                                         &class_name,
                                         &class_var,
                                         sig,
@@ -4649,6 +4664,42 @@ impl<'a> Lowerer<'a> {
                                             self.next_tyvar += 1;
                                             ValueTy::Var(v)
                                         },
+                                    )
+                                }
+                            };
+                            let dispatch = match dispatch {
+                                Some(d) => Some(d),
+                                None => {
+                                    // THE BODY ANSWERS FOR ITSELF.
+                                    //
+                                    // This reference is a call INSIDE an
+                                    // inlined method body — a body written in
+                                    // another module, which lowering pastes in
+                                    // without ever typing it. Its free calls
+                                    // therefore have no recorded selection, and
+                                    // the operand's static type is all this
+                                    // site knows (`x == y` inside `Eq [a]` may
+                                    // arrive with `a` still abstract).
+                                    //
+                                    // Typing the body under ITS OWN instance
+                                    // resolves exactly those calls: the head
+                                    // binding and the instance's context are
+                                    // what make `inRange` of `Ix (Tuple2 a b)`
+                                    // resolvable at `a := Int`. Nothing here
+                                    // re-decides the call — the class, the
+                                    // instance and the substitution travel
+                                    // from the reference's owner, which is where
+                                    // the body was written (§5.5.2).
+                                    self.dispatch_from_body_typing(
+                                        name,
+                                        &class_name,
+                                        &class_var,
+                                        sig,
+                                        resolve_from,
+                                        *span,
+                                        call_args,
+                                        &arg_vty,
+                                        expected,
                                     )
                                 }
                             };
@@ -5951,7 +6002,7 @@ impl<'a> Lowerer<'a> {
                 span,
             } => {
                 let ordered = self.record_fields_in_decl_order(ctor, written, *span)?;
-                let mut cur = Expr::Ref(ctor.clone(), None, *span);
+                let mut cur = Expr::Ref(ctor.clone(), self.module, *span);
                 for field in ordered {
                     cur = Expr::Apply {
                         callee: Box::new(cur),
@@ -6052,7 +6103,7 @@ impl<'a> Lowerer<'a> {
             // lexer rule): the definition-site arms in the `Apply` lowering
             // place it first, so it is unconditional here too (see
             // `ir::VALUE_FAULT_PRIMITIVE`).
-            || (name == "error" && !self.lookup(name, None).is_some())
+            || (name == "error" && !self.lookup(name, self.module).is_some())
         // NO RESERVED SPELLINGS. A `__`-name is an ordinary declaration of
         // the module that declares it, so `Compiler.__fault` and
         // `Main.__fault` are two entities (§5.5.2) and each module's own
@@ -6101,7 +6152,7 @@ impl<'a> Lowerer<'a> {
         _nargs: usize,
         from: crate::types::ty::ModuleId,
     ) -> Option<ValueBuiltinOp> {
-        let op = match self.lookup(name, Some(from)) {
+        let op = match self.lookup(name, from) {
             Some(Decl::Builtin { op, .. }) => *op,
             _ => return None,
         };
@@ -6128,9 +6179,15 @@ impl<'a> Lowerer<'a> {
     fn record_fields_in_decl_order(
         &self,
         ctor: &str,
-        written: &[(String, Expr)],
+        written: &[(Option<String>, Expr)],
         span: Span,
     ) -> Result<Vec<Expr>, CompileError> {
+        // A POSITIONAL construction (`P 1 2`, `(1, 2)`) is already in the
+        // declaration's order: Haskell 2010 §4.2.1 gives an n-ary constructor
+        // its arguments by position, so there is no name to sort by.
+        if written.iter().all(|(n, _)| n.is_none()) {
+            return Ok(written.iter().map(|(_, e)| e.clone()).collect());
+        }
         let ty_name = self
             .env
             .type_of_ctor(ctor, self.module)
@@ -6155,6 +6212,10 @@ impl<'a> Lowerer<'a> {
             }
         }
         for (name, e) in written {
+            // Only a NAMED field can fail this check: a positional one has no
+            // name to look up, and its arity is checked against the declared
+            // field count above.
+            let Some(name) = name else { continue };
             if !declared.contains(name) {
                 return Err(CompileError::Type {
                     msg: format!("no field `{name}` in `{ctor}`"),
@@ -6171,7 +6232,7 @@ impl<'a> Lowerer<'a> {
             .filter_map(|fname| {
                 written
                     .iter()
-                    .find(|(n, _)| n == fname)
+                    .find(|(n, _)| n.as_deref() == Some(fname.as_str()))
                     .map(|(_, e)| e.clone())
             })
             .collect())
@@ -6241,7 +6302,7 @@ impl<'a> Lowerer<'a> {
         // `__` spelling has exactly one declaring module, so a call's own module
         // contributes nothing to the question.
         if let Some(Decl::Builtin { sig, .. }) = self
-            .lookup(name, Some(from))
+            .lookup(name, from)
             // The LEGACY collection table's names are answered below, with
             // their own shape rules; every other declared primitive is answered
             // here from its signature.
@@ -6660,8 +6721,12 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(usize, ValueTy), CompileError> {
         let names: Vec<String> = (call_args.len()..arity).map(|i| format!("$p{i}")).collect();
         let mut args = call_args.to_vec();
-        args.extend(names.iter().map(|p| Expr::Ref(p.clone(), None, span)));
-        let mut lam = Expr::apply_chain(name.to_string(), args, span);
+        args.extend(
+            names
+                .iter()
+                .map(|p| Expr::Ref(p.clone(), self.module, span)),
+        );
+        let mut lam = Expr::apply_chain(name.to_string(), args, self.module, span);
         for p in names.into_iter().rev() {
             lam = Expr::Lambda {
                 param: Box::new(Param {
@@ -6703,7 +6768,7 @@ impl<'a> Lowerer<'a> {
     fn lower_applied_method_binding_site(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
@@ -6727,7 +6792,12 @@ impl<'a> Lowerer<'a> {
         }
         let mut args = under;
         args.extend(call_args.iter().cloned());
-        let inlined = Expr::apply_chain(self.under_applied_method_name(name)?, args, span);
+        let inlined = Expr::apply_chain(
+            self.under_applied_method_name(name)?,
+            args,
+            self.module,
+            span,
+        );
         Some(self.lower_value_expected(&inlined, expected))
     }
 
@@ -6741,7 +6811,7 @@ impl<'a> Lowerer<'a> {
     fn under_applied_method_body(
         &self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
     ) -> Option<(Vec<Expr>, usize)> {
         let decl @ Decl::Eval { .. } = self.lookup(name, owner)? else {
             return None;
@@ -6782,7 +6852,7 @@ impl<'a> Lowerer<'a> {
     /// The method name [`Self::under_applied_method_body`] found, when the
     /// binding qualifies.
     fn under_applied_method_name(&self, name: &str) -> Option<String> {
-        let Decl::Eval { body, .. } = self.lookup(name, None)? else {
+        let Decl::Eval { body, .. } = self.lookup(name, self.module)? else {
             return None;
         };
         match body {
@@ -7114,7 +7184,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply_site(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
@@ -7173,7 +7243,7 @@ impl<'a> Lowerer<'a> {
             return true;
         }
         let constrained = self.env.is_constrained(name, self.module);
-        if !constrained && !self.lookup(name, None).is_some() {
+        if !constrained && !self.lookup(name, self.module).is_some() {
             return false;
         }
         if constrained && self.env.class_of_method(name, self.module).is_some() {
@@ -7256,7 +7326,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         decl: &crate::ast::Decl,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
@@ -7281,7 +7351,7 @@ impl<'a> Lowerer<'a> {
         // here too — see the fuller note in `lower_constrained_apply_inner`.
         let writer = self
             .env
-            .value_decl(name, owner.unwrap_or(self.module))
+            .value_decl(name, owner)
             .map(|(m, _)| m)
             .unwrap_or(self.module);
         let body_bound: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
@@ -7368,7 +7438,7 @@ impl<'a> Lowerer<'a> {
     fn lower_constrained_apply_inner(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         decl: &crate::ast::Decl,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
@@ -7401,7 +7471,7 @@ impl<'a> Lowerer<'a> {
         // writer is the module that DECLARES the name, asked in the scope the
         // call came from.
         let writer = env
-            .value_decl(name, owner.unwrap_or(self.module))
+            .value_decl(name, owner)
             .map(|(m, _)| m)
             .unwrap_or(self.module);
         let body_bound: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
@@ -7650,7 +7720,7 @@ impl<'a> Lowerer<'a> {
             // `gcd 4 6` with 99 instead of 2.
             let writer = self
                 .env
-                .value_decl(name, owner.unwrap_or(self.module))
+                .value_decl(name, owner)
                 .map(|(m, _)| m)
                 .unwrap_or(self.module);
             let remaining: Expr = {
@@ -7683,7 +7753,7 @@ impl<'a> Lowerer<'a> {
         // the call came from; a λ parameter is bound here, so it must not be
         // qualified.
         let writer = env
-            .value_decl(name, owner.unwrap_or(self.module))
+            .value_decl(name, owner)
             .map(|(m, _)| m)
             .unwrap_or(self.module);
         let bound: HashSet<String> = decl_params.iter().map(|p| p.name.clone()).collect();
@@ -7745,7 +7815,7 @@ impl<'a> Lowerer<'a> {
     fn lower_signature_less_apply_site(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         call_args: &[Expr],
         expected: Option<&ValueTy>,
         span: Span,
@@ -7754,7 +7824,7 @@ impl<'a> Lowerer<'a> {
         // The scope of every question here: the module the TEXT belongs to, or
         // this one for source-written code (§5.5.2). Asking `self.module` for an
         // inlined Prelude body made its `__gcd` resolve against the PROGRAM.
-        let from = owner.unwrap_or(self.module);
+        let from = owner;
         // Class-constrained decls are specialized by the constrained site (which
         // runs first in the `Apply` arm); a decl sharing a name with a method or
         // runtime primitive there must never reach this site twice.
@@ -8043,14 +8113,14 @@ impl<'a> Lowerer<'a> {
         if self.env.is_constrained(name, self.module) {
             return false;
         }
-        let Some(Decl::Eval { body, sig, .. }) = self.lookup(name, None) else {
+        let Some(Decl::Eval { body, sig, .. }) = self.lookup(name, self.module) else {
             return false;
         };
         if sig.is_some() || !matches!(body, Expr::Lambda { .. }) {
             return false;
         }
         // The arity comes from the SAME declaration the body did.
-        if self.lookup(name, None).is_none_or(|d| d.arity() < 2) {
+        if self.lookup(name, self.module).is_none_or(|d| d.arity() < 2) {
             return false;
         }
         let Some(param_tys) = self.fn_param_tys(name) else {
@@ -8181,7 +8251,7 @@ impl<'a> Lowerer<'a> {
         span: Span,
         expected: Option<&ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
-        self.lower_value_ref_qualified(name, None, span, expected)
+        self.lower_value_ref_qualified(name, self.module, span, expected)
     }
 
     /// [`Self::lower_value_ref_expected`] with the reference's QUALIFIER.
@@ -8192,7 +8262,7 @@ impl<'a> Lowerer<'a> {
     fn lower_value_ref_qualified(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         span: Span,
         expected: Option<&ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
@@ -8218,7 +8288,7 @@ impl<'a> Lowerer<'a> {
         // same fact (an annotated reference).
         // A QUALIFIED reference resolves in ITS owner's scope; an unqualified
         // one in the module being lowered.
-        let resolve_from = owner.unwrap_or(self.module);
+        let resolve_from = owner;
         let recorded = self.dict_selections.iter().any(|s| s.span == span);
         let position_solves = recorded
             || expected.is_some_and(|e| {
@@ -8282,8 +8352,14 @@ impl<'a> Lowerer<'a> {
                             .map(|s| s.evidence.clone())
                             .find(|t| !matches!(t, ValueTy::Dict(_)));
                         let exp = inferred.as_ref().or(expected);
-                        let (r, ty) =
-                            self.lower_constrained_apply_inner(name, None, &decl, &[], exp, span)?;
+                        let (r, ty) = self.lower_constrained_apply_inner(
+                            name,
+                            self.module,
+                            &decl,
+                            &[],
+                            exp,
+                            span,
+                        )?;
                         return Ok((r, ty));
                     }
                 }
@@ -8319,7 +8395,7 @@ impl<'a> Lowerer<'a> {
         // `\ arr -> …` that names its handle `arr` must not resolve to the
         // `Arrow` class's `arr`).
         let captured = self.fragment_captures.iter().any(|(n, _)| n == name);
-        if !self.lookup(name, None).is_some()
+        if !self.lookup(name, self.module).is_some()
             && !captured
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
@@ -8540,6 +8616,76 @@ impl<'a> Lowerer<'a> {
     /// beside the body because a definition and a method keep them in the same
     /// place — the body's leading λ-nest (§4.4.3.1) — and `lambda_params` reads
     /// them from there.
+    /// Ask TYPING for a selection lowering could not derive on its own.
+    ///
+    /// A call inside an inlined method body has no recorded selection: the body
+    /// was written in another module, and lowering pastes it in without typing
+    /// it. The operand's static type is then the only thing this site knows, and
+    /// inside an instance it is legitimately abstract (`a` in `Eq [a]`).
+    ///
+    /// Typing THAT body under ITS OWN instance is the answer: the head binding
+    /// and the given context are what make its nested calls resolvable (`inRange
+    /// of Ix (Tuple2 a b)` at `a := Int`). Everything this call needs travels
+    /// from the reference's owner — nothing is re-decided here.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_from_body_typing(
+        &mut self,
+        name: &str,
+        class_name: &str,
+        class_var: &str,
+        sig: &crate::ast::TypeExpr,
+        from: crate::types::ty::ModuleId,
+        span: Span,
+        call_args: &[Expr],
+        arg_vty: &ValueTy,
+        expected: Option<&ValueTy>,
+    ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
+        use crate::types::infer::ClassVarSubst;
+        // The instance this body belongs to is the one its OWN module selected
+        // for the call — asked exactly as every other site asks it.
+        let inst_key = self.env.type_name_of_vty(arg_vty)?;
+        if self.env.instance_of(class_name, &inst_key, from).is_none() {
+            return None;
+        }
+        // The arguments' types as this site knows them. A site that cannot name
+        // one leaves it a variable, which is exactly what typing is for: the
+        // body's context may still solve it.
+        let arg_tys: Vec<ValueTy> = {
+            let mut v = Vec::with_capacity(call_args.len());
+            for a in call_args {
+                let span = a.span();
+                v.push(
+                    self.value_ty_at((span.start, span.end))
+                        .unwrap_or_else(|| ValueTy::Var(0)),
+                );
+            }
+            v
+        };
+        // The policy IS the mode's projection, and typing needs the mode. Asked
+        // from the one place that owns that mapping rather than re-decided.
+        let mode = if self.policy.allow_cycles {
+            crate::mode::Mode::Complete
+        } else {
+            crate::mode::Mode::Strict
+        };
+        let r = crate::types::infer::dispatch_by_typing_body(
+            self.env,
+            from,
+            mode,
+            crate::types::infer::BodyTyping {
+                class_name,
+                ty_name: &inst_key,
+                method: name,
+                cv_subst: ClassVarSubst::Ty(arg_vty.clone()),
+                arg_vtys: &arg_tys,
+                expected: expected.cloned(),
+            },
+        );
+        r.ok()?;
+        let _ = (class_var, sig, span);
+        Some((inst_key, ClassVarSubst::Ty(arg_vty.clone())))
+    }
+
     fn method_body_fresh(
         &mut self,
         class_name: &str,
@@ -8625,10 +8771,10 @@ impl<'a> Lowerer<'a> {
         if self.is_primitive_instance(class_name, ty_name) {
             let a = "$prim_a".to_string();
             let b = "$prim_b".to_string();
-            let lhs = Expr::Ref(a.clone(), None, span);
-            let rhs = Expr::Ref(b.clone(), None, span);
+            let lhs = Expr::Ref(a.clone(), self.module, span);
+            let rhs = Expr::Ref(b.clone(), self.module, span);
             // Rebuild the operator call the kernel understands.
-            let call = Expr::apply_chain(name.to_string(), vec![lhs, rhs], span);
+            let call = Expr::apply_chain(name.to_string(), vec![lhs, rhs], self.module, span);
             let lam = Expr::Lambda {
                 param: Box::new(Param {
                     name: a,
@@ -9113,7 +9259,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn bound_or_global(&self, name: &str) -> bool {
-        self.lookup(name, None).is_some()
+        self.lookup(name, self.module).is_some()
             || self.resolves_at_lowering(name)
             || self.env.value_decl(name, self.module).is_some()
             || !matches!(
@@ -9985,9 +10131,9 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(usize, ValueTy), CompileError> {
         let a = "$op_a".to_string();
         let b = "$op_b".to_string();
-        let lhs = Expr::Ref(a.clone(), None, span);
-        let rhs = Expr::Ref(b.clone(), None, span);
-        let arith = Expr::apply_chain(op.to_string(), vec![lhs, rhs], span);
+        let lhs = Expr::Ref(a.clone(), self.module, span);
+        let rhs = Expr::Ref(b.clone(), self.module, span);
+        let arith = Expr::apply_chain(op.to_string(), vec![lhs, rhs], self.module, span);
         let inner = Expr::Lambda {
             param: Box::new(Param {
                 name: b,
@@ -10057,7 +10203,7 @@ impl<'a> Lowerer<'a> {
     fn lower_value_ref_inner(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         span: Span,
     ) -> Result<(usize, ValueTy), CompileError> {
         self.lower_value_ref_typed(name, owner, span, None)
@@ -10072,7 +10218,7 @@ impl<'a> Lowerer<'a> {
     fn lower_value_ref_typed(
         &mut self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         span: Span,
         expected: Option<&ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
@@ -10097,7 +10243,7 @@ impl<'a> Lowerer<'a> {
         // already implemented). A USER definition of the same name wins: it is a
         // real binding, so it is handled below. (`%` is not here: it was removed
         // in `218a981` — Haskell 2010 has no `(%)` in the Prelude.)
-        if matches!(name, "+" | "-" | "*" | "/") && !self.lookup(name, None).is_some() {
+        if matches!(name, "+" | "-" | "*" | "/") && !self.lookup(name, self.module).is_some() {
             return self.lower_operator_value(name, span);
         }
         // A bare zero-argument collection constructor: `list` in value position
@@ -10272,8 +10418,9 @@ impl<'a> Lowerer<'a> {
                 name.to_string(),
                 names
                     .iter()
-                    .map(|p| Expr::Ref(p.clone(), None, span))
+                    .map(|p| Expr::Ref(p.clone(), self.module, span))
                     .collect(),
+                self.module,
                 span,
             );
             let mut lam = construct;
@@ -10298,7 +10445,7 @@ impl<'a> Lowerer<'a> {
         //
         // Only reached when no local, no definition and no builtin owns the
         // name, so an ordinary binding still shadows it.
-        if !self.lookup(name, None).is_some()
+        if !self.lookup(name, self.module).is_some()
             && !self.env.is_newtype(name)
             && !self.data_of(name).is_some()
             && !self.env.field_is_ambiguous(name, self.module)
@@ -10336,7 +10483,7 @@ impl<'a> Lowerer<'a> {
                         bang: false,
                     }),
                     body: Box::new(Expr::FieldProject {
-                        record: Box::new(Expr::Ref(param, None, span)),
+                        record: Box::new(Expr::Ref(param, self.module, span)),
                         field: name.to_string(),
                         span,
                     }),
@@ -10360,13 +10507,15 @@ impl<'a> Lowerer<'a> {
         // `Ref("arrayBounds", Some(Compiler))`, and dropping the qualifier here
         // reported "unknown `arrayBounds` in value lowering" for a name that
         // `value_decl(name, Compiler)` answers.
-        let decl = self
-            .lookup(name, owner)
-            .cloned()
-            .ok_or_else(|| CompileError::Type {
-                msg: format!("unknown `{name}` in value lowering"),
-                span,
-            })?;
+        let decl = match self.lookup(name, owner).cloned() {
+            Some(d) => d,
+            None => {
+                return Err(CompileError::Type {
+                    msg: format!("unknown `{name}` in value lowering"),
+                    span,
+                });
+            }
+        };
         match decl {
             // A LANGUAGE PRIMITIVE used as a VALUE (a bare reference, or a
             // partial application whose arguments the `Apply` arm supplies): a
@@ -10397,15 +10546,18 @@ impl<'a> Lowerer<'a> {
             // program GHC rejects (`Ambiguous type variable 'i0'`), and it
             // COMPILED once the constrained body became reachable through this
             // arm.
-            Decl::Eval { .. } if self.env.is_constrained(name, self.module) => {
-                Err(CompileError::Type {
-                    msg: format!(
-                        "cannot use class-constrained definition `{name}` without applying it: \
+            // THE SCOPE IS THE TEXT'S (§5.5.2): a body inlined from `RLC.lazy`
+            // asks ITS module whether the definition is class-constrained.
+            // Asking `self.module` made the lazy Prelude's plain `take` look
+            // constrained to a program and report "cannot use
+            // class-constrained definition `take` without applying it".
+            Decl::Eval { .. } if self.env.is_constrained(name, owner) => Err(CompileError::Type {
+                msg: format!(
+                    "cannot use class-constrained definition `{name}` without applying it: \
                          its class variable is solved per call site"
-                    ),
-                    span,
-                })
-            }
+                ),
+                span,
+            }),
             Decl::Eval { body, bang, .. } if decl.arity() == 0 => {
                 // Complete mode: a RECURSIVE local definition (`fibs = cons …
                 // fibs …`) is a self-referential THUNK in a shared cell (the
@@ -10480,7 +10632,7 @@ impl<'a> Lowerer<'a> {
                 // = probeSize p; f = mk; main = f …` COMPILED — a program GHC
                 // rejects with `Ambiguous type variable 'i0'` — because the
                 // convenience inline path never asked.
-                if self.env.is_constrained(name, self.module) {
+                if self.env.is_constrained(name, owner) {
                     self.value_inline.remove(name);
                     return Err(CompileError::Type {
                         msg: format!(
@@ -10632,7 +10784,7 @@ impl<'a> Lowerer<'a> {
                     // reference came from — the same resolution `lookup` used.
                     let owner = self
                         .env
-                        .value_decl(name, owner.unwrap_or(self.module))
+                        .value_decl(name, owner)
                         .map(|(m, _)| m)
                         .unwrap_or(self.module);
                     qualified = qualify_refs(frag_body, owner, self.env, &params);
@@ -10787,7 +10939,7 @@ impl<'a> Lowerer<'a> {
     /// a bare `x = 2` (whose inferred type is a default) stays on the `Int`
     /// track, exactly as before.
     fn declared_binding_ty(&self, name: &str) -> Option<ValueTy> {
-        let sig = self.lookup(name, None)?.sig()?;
+        let sig = self.lookup(name, self.module)?.sig()?;
         if !crate::types::infer::sig_func_parts(sig).0.is_empty() {
             return None;
         }
@@ -10811,7 +10963,7 @@ impl<'a> Lowerer<'a> {
     /// Only the written `::` counts — a defaulted result type is not a
     /// declaration.
     fn declared_result_leaf(&self, name: &str) -> Option<ValueTy> {
-        let sig = self.lookup(name, None)?.sig()?;
+        let sig = self.lookup(name, self.module)?.sig()?;
         let (_, ret) = crate::types::infer::sig_func_parts(sig);
         numeric_leaf_of(ret, self.env)
     }
@@ -10862,7 +11014,7 @@ impl<'a> Lowerer<'a> {
     /// builtin-signature function. Such a name is a compile-time primitive,
     /// never a captured runtime value.
     fn resolves_at_lowering(&self, name: &str) -> bool {
-        self.resolves_at_lowering_from(name, None)
+        self.resolves_at_lowering_from(name, self.module)
     }
 
     /// [`Self::resolves_at_lowering`] asked from the module a REFERENCE belongs
@@ -10876,12 +11028,8 @@ impl<'a> Lowerer<'a> {
     /// `Main`, so the primitive `__add_double` — an ordinary `Decl::Builtin`
     /// that `prelude` imports from `Compiler` — looked unresolvable, and the
     /// dictionary was withdrawn as a gap.
-    fn resolves_at_lowering_from(
-        &self,
-        name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
-    ) -> bool {
-        let from = owner.unwrap_or(self.module);
+    fn resolves_at_lowering_from(&self, name: &str, owner: crate::types::ty::ModuleId) -> bool {
+        let from = owner;
         self.is_builtin_op_from(name, from)
             // `error` is lowered directly (a fault instruction), so it is a
             // compile-time primitive like the collection ops and must never be
@@ -10919,7 +11067,7 @@ impl<'a> Lowerer<'a> {
     fn note_callee_name(
         &self,
         name: &str,
-        owner: Option<crate::types::ty::ModuleId>,
+        owner: crate::types::ty::ModuleId,
         bound: &HashSet<String>,
         out: &mut Vec<String>,
         seen: &mut HashSet<String>,
@@ -10940,7 +11088,7 @@ impl<'a> Lowerer<'a> {
         // lowering: it has no standalone value, so it is never a capture —
         // not even in complete mode (where ordinary decls are captured as
         // shared self-cells for recursion).
-        if self.env.is_constrained(name, owner.unwrap_or(self.module)) {
+        if self.env.is_constrained(name, owner) {
             return;
         }
         // A DECLARATION that carries no expression body (`data`, `newtype`,
@@ -10976,7 +11124,7 @@ impl<'a> Lowerer<'a> {
             // holds no lexical binding for it.
             || self
                 .env
-                .value_decl(name, owner.unwrap_or(self.module))
+                .value_decl(name, owner)
                 .is_some_and(|(_, d)| !d.is_type_declaration());
         // A `Decl::Builtin` is NOT captured: it has no body to close over, so
         // there is no cell to share and nothing to copy into an env. It is
@@ -11585,7 +11733,7 @@ impl<'a> Lowerer<'a> {
     /// standalone-track pass, and it is fixed THERE (`materialize` skips a
     /// declaration whose scheme is not concrete).
     fn is_shared_cell_def(&self, name: &str) -> bool {
-        match self.lookup(name, None).cloned() {
+        match self.lookup(name, self.module).cloned() {
             Some(decl @ Decl::Eval { .. }) => {
                 decl.arity() > 0 || self.recursive_locals.contains(name)
             }
@@ -11742,7 +11890,7 @@ impl<'a> Lowerer<'a> {
             return Ok(self.anchor_cells.get(name).cloned().unwrap());
         }
         let decl = self
-            .lookup(name, None)
+            .lookup(name, self.module)
             .cloned()
             .ok_or_else(|| CompileError::Type {
                 msg: format!("unknown `{name}` in value lowering"),
@@ -12226,7 +12374,7 @@ impl<'a> Lowerer<'a> {
                 {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.lookup(name, None).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.lookup(name, self.module).cloned() {
                     visited.insert(name.clone());
                     let r = self.static_scrutinee_ctor_impl(&body, visited);
                     visited.remove(name);
@@ -12314,7 +12462,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(name) {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.lookup(name, None).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.lookup(name, self.module).cloned() {
                     visited.insert(name.clone());
                     let r = self.static_list_nonempty(&body, visited);
                     visited.remove(name);
@@ -12349,7 +12497,7 @@ impl<'a> Lowerer<'a> {
                 if !seen.insert(name.clone()) {
                     return vec![];
                 }
-                if let Some(Decl::Eval { body, .. }) = self.lookup(name, None).cloned() {
+                if let Some(Decl::Eval { body, .. }) = self.lookup(name, self.module).cloned() {
                     let r = self.builtin_sum_scrutinee_args_impl(&body, seen);
                     seen.remove(name);
                     return r;
@@ -13559,7 +13707,7 @@ impl<'a> Lowerer<'a> {
                 if !visited.insert(ref_name.clone()) {
                     return None;
                 }
-                let found = match self.lookup(ref_name, None).cloned() {
+                let found = match self.lookup(ref_name, self.module).cloned() {
                     Some(Decl::Eval { body, .. }) => {
                         self.resolve_record_arg(rec_ty, &body, visited)
                     }
@@ -13608,7 +13756,7 @@ impl<'a> Lowerer<'a> {
         for field in &schema.fields {
             let Some(field_expr) = fields
                 .iter()
-                .find(|(n, _)| n.as_str() == field.name.as_str())
+                .find(|(n, _)| n.as_deref() == Some(field.name.as_str()))
                 .map(|(_, e)| e)
             else {
                 // An omitted field takes the declaration's default, if it has
@@ -13717,7 +13865,7 @@ impl<'a> Lowerer<'a> {
                 if visited.contains(ref_name) {
                     return None;
                 }
-                if let Some(Decl::Eval { body, .. }) = self.lookup(ref_name, None) {
+                if let Some(Decl::Eval { body, .. }) = self.lookup(ref_name, self.module) {
                     visited.insert(ref_name.clone());
                     let v = self.caf_const_impl(body, visited);
                     visited.remove(ref_name);
@@ -13867,9 +14015,20 @@ fn qualify_refs(
 ) -> Expr {
     match e {
         Expr::Ref(name, already, span) => {
-            // A reference that is ALREADY qualified keeps its owner: the body
-            // may itself contain an inlined fragment from a third module.
-            if already.is_some() || bound.contains(name.as_str()) {
+            // A BOUND name is LEXICAL: it denotes a parameter, and its owner is
+            // whichever module wrote the binding, not whichever module DECLARES
+            // a top-level entity of that spelling.
+            if bound.contains(name.as_str()) {
+                return e.clone();
+            }
+            // A top-level reference belongs to the module being qualified —
+            // that is the premise of this function (§5.5.2: a body is written
+            // in ONE module). The parser stamps every reference with the id of
+            // the module it was parsing, exactly once, and there is no later
+            // step that re-stamps them, so the owner on the node is the owner
+            // `owner` here. A node carrying a DIFFERENT owner can only have been
+            // written by another module, which this pass must not touch.
+            if *already != owner {
                 return e.clone();
             }
             // A reference is qualified with the module that DECLARES it, as
@@ -13889,10 +14048,10 @@ fn qualify_refs(
             // "unknown identifier `__lt_double`".
             match env.resolve(name, crate::types::ty::NameSpace::Value, owner) {
                 crate::types::ty::Resolution::Declared(b) => {
-                    Expr::Ref(name.clone(), Some(b.module), *span)
+                    Expr::Ref(name.clone(), b.module, *span)
                 }
                 crate::types::ty::Resolution::Ambiguous(routes) => match routes.first() {
-                    Some(b) => Expr::Ref(name.clone(), Some(b.module), *span),
+                    Some(b) => Expr::Ref(name.clone(), b.module, *span),
                     None => e.clone(),
                 },
                 _ => e.clone(),
@@ -14208,7 +14367,7 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             span: *span,
         },
         Expr::Ref(name, owner, span) => match renames.get(name) {
-            Some(fresh) => Expr::Ref(fresh.clone(), None, *span),
+            Some(fresh) => Expr::Ref(fresh.clone(), *owner, *span),
             // A RENAME MAP is about PARAMETER names, and a parameter is a
             // lexical binding. Every other reference keeps its qualifier: it is
             // the module the reference belongs to (§5.5.2), and dropping it here
@@ -14223,7 +14382,7 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             // same node family now, so one arm covers them.
             let new_callee = match callee.as_ref() {
                 Expr::Ref(name, owner, sp) => match renames.get(name) {
-                    Some(fresh) => Expr::Ref(fresh.clone(), None, *sp),
+                    Some(fresh) => Expr::Ref(fresh.clone(), *owner, *sp),
                     None => Expr::Ref(name.clone(), *owner, *sp),
                 },
                 other => rename_bound(other, renames),

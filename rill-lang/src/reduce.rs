@@ -363,13 +363,18 @@ fn is_integer_literal(e: &Expr) -> bool {
 /// `double x = …` parses to — Haskell 2010 §4.4.3.1) is NOT one of these: its
 /// application is an ordinary β-reduct and [`reduce_expr`] reduces it through
 /// the λ, exactly like a λ literal application.
-fn is_closure_def(resolve: Resolve<'_>, name: &str, seen: &mut HashSet<String>) -> bool {
+fn is_closure_def(
+    resolve: Resolve<'_>,
+    module: crate::types::ty::ModuleId,
+    name: &str,
+    seen: &mut HashSet<String>,
+) -> bool {
     if !seen.insert(name.to_string()) {
         return false;
     }
-    match resolve(name, None) {
+    match resolve(name, module) {
         Some(Decl::Eval { body, .. }) => match body {
-            Expr::Ref(next, _, _) => is_closure_def(resolve, next.as_str(), seen),
+            Expr::Ref(next, _, _) => is_closure_def(resolve, module, next.as_str(), seen),
             Expr::Apply { .. } => true,
             _ => false,
         },
@@ -930,7 +935,7 @@ pub type IsCaf<'a> = &'a dyn Fn(&str) -> bool;
 /// up FIRST, in the scope the reducer is currently carrying. That is the one
 /// thing a module alone cannot answer, and it is why the resolver carries a
 /// local frame.
-pub type Resolve<'a> = &'a dyn Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl>;
+pub type Resolve<'a> = &'a dyn Fn(&str, crate::types::ty::ModuleId) -> Option<Decl>;
 
 /// The module a name is declared by, asked in a scope. Separate from
 /// [`Resolve`] because qualification needs the MODULE, not the body.
@@ -952,8 +957,8 @@ pub type OwnerOf<'a> =
 fn with_shadow<'a>(
     outer: Resolve<'a>,
     bound: &'a std::collections::HashSet<String>,
-) -> impl Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl> + 'a {
-    move |name: &str, owner: Option<crate::types::ty::ModuleId>| {
+) -> impl Fn(&str, crate::types::ty::ModuleId) -> Option<Decl> + 'a {
+    move |name: &str, owner: crate::types::ty::ModuleId| {
         if bound.contains(name) {
             return None;
         }
@@ -966,8 +971,8 @@ fn with_shadow<'a>(
 pub fn with_locals<'a>(
     outer: Resolve<'a>,
     locals: &'a HashMap<String, Decl>,
-) -> impl Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl> + 'a {
-    move |name: &str, owner: Option<crate::types::ty::ModuleId>| {
+) -> impl Fn(&str, crate::types::ty::ModuleId) -> Option<Decl> + 'a {
+    move |name: &str, owner: crate::types::ty::ModuleId| {
         locals.get(name).cloned().or_else(|| outer(name, owner))
     }
 }
@@ -975,11 +980,9 @@ pub fn with_locals<'a>(
 /// A module-aware resolver over `env`, with no local frame.
 pub fn module_resolver<'a>(
     env: &'a crate::types::ty::TypeEnv,
-    fallback: crate::types::ty::ModuleId,
-) -> impl Fn(&str, Option<crate::types::ty::ModuleId>) -> Option<Decl> + 'a {
-    move |name: &str, owner: Option<crate::types::ty::ModuleId>| {
-        env.value_decl(name, owner.unwrap_or(fallback))
-            .map(|(_, d)| d.clone())
+) -> impl Fn(&str, crate::types::ty::ModuleId) -> Option<Decl> + 'a {
+    move |name: &str, owner: crate::types::ty::ModuleId| {
+        env.value_decl(name, owner).map(|(_, d)| d.clone())
     }
 }
 
@@ -1017,6 +1020,7 @@ fn reduce_decl(
     decl: &Decl,
     resolve: Resolve<'_>,
     owner_of: OwnerOf<'_>,
+    module: crate::types::ty::ModuleId,
     cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
     cycle: &HashSet<String>,
@@ -1027,11 +1031,20 @@ fn reduce_decl(
     }
     let name = decl.name().to_string();
     let in_reducing = !reducing.insert(name.clone());
-    let reduced_body = reduce_expr(decl.body(), resolve, owner_of, cafs, reducing, cycle, mode);
+    let reduced_body = reduce_expr(
+        decl.body(),
+        resolve,
+        owner_of,
+        module,
+        cafs,
+        reducing,
+        cycle,
+        mode,
+    );
     let reduced_where: Vec<Decl> = decl
         .where_decls()
         .iter()
-        .map(|d| reduce_decl(d, resolve, owner_of, cafs, reducing, cycle, mode))
+        .map(|d| reduce_decl(d, resolve, owner_of, module, cafs, reducing, cycle, mode))
         .collect();
     let result = match decl {
         Decl::Eval {
@@ -1073,6 +1086,7 @@ fn reduce_expr(
     e: &Expr,
     resolve: Resolve<'_>,
     owner_of: OwnerOf<'_>,
+    module: crate::types::ty::ModuleId,
     cafs: IsCaf<'_>,
     reducing: &mut HashSet<String>,
     cycle: &HashSet<String>,
@@ -1119,8 +1133,16 @@ fn reduce_expr(
                     if !reducing.insert(name.clone()) {
                         return e.clone();
                     }
-                    let out =
-                        reduce_expr(decl.body(), resolve, owner_of, cafs, reducing, cycle, mode);
+                    let out = reduce_expr(
+                        decl.body(),
+                        resolve,
+                        owner_of,
+                        module,
+                        cafs,
+                        reducing,
+                        cycle,
+                        mode,
+                    );
                     reducing.remove(name);
                     out
                 } else {
@@ -1134,7 +1156,7 @@ fn reduce_expr(
         }
         Expr::Apply { callee, arg, span } => {
             let reduced_args: Vec<Expr> = vec![reduce_expr(
-                arg, resolve, owner_of, cafs, reducing, cycle, mode,
+                arg, resolve, owner_of, module, cafs, reducing, cycle, mode,
             )];
             // ONE application node, so ONE inlining decision. Only a NAMED
             // callee can be a definition; anything else (a projection, a
@@ -1152,14 +1174,14 @@ fn reduce_expr(
             if reduced_args.len() == 1 {
                 let callee_owner = match callee.as_ref() {
                     Expr::Ref(_, owner, _) => *owner,
-                    _ => None,
+                    _ => module,
                 };
                 if let Some((decl_name, param, body)) = unary_reduct(callee, resolve, cafs) {
                     // Never inline ACROSS the cycle boundary — see the `Ref` arm.
                     if decl_name.is_some_and(|n| cycle.contains(n)) {
                         return Expr::Apply {
                             callee: Box::new(reduce_expr(
-                                callee, resolve, owner_of, cafs, reducing, cycle, mode,
+                                callee, resolve, owner_of, module, cafs, reducing, cycle, mode,
                             )),
                             arg: Box::new(reduced_args[0].clone()),
                             span: *span,
@@ -1176,13 +1198,13 @@ fn reduce_expr(
                     // (OD-72 — measured: `rep g x = cons x (rep g x)` expanded
                     // forever while `reducing` stayed `{__rill_eval}`).
                     let self_recursive = decl_name
-                        .is_some_and(|n| resolve(n, None).is_some_and(|d| is_self_recursive(&d)));
+                        .is_some_and(|n| resolve(n, module).is_some_and(|d| is_self_recursive(&d)));
                     // The SAME inlining guards the named arm applies. This arm
                     // used to omit `has_bang_param` and `needs_caller_type`, so a
                     // bang parameter lost its entry force and a field-bound
                     // `let` lost the caller's expected type — the two arms
                     // disagreeing about one decision.
-                    let decl = decl_name.and_then(|n| resolve(n, None));
+                    let decl = decl_name.and_then(|n| resolve(n, module));
                     let decl = decl.as_ref();
                     let too_big =
                         decl.is_some_and(|d| !d.is_type_declaration() && !is_inlinable(&d));
@@ -1215,6 +1237,7 @@ fn reduce_expr(
                             &substitute(&body, &subst),
                             resolve,
                             owner_of,
+                            module,
                             cafs,
                             reducing,
                             cycle,
@@ -1235,7 +1258,9 @@ fn reduce_expr(
             // runtime dispatches, so it is left in place.
             let Expr::Ref(name, _, _) = callee.as_ref() else {
                 return Expr::apply_to(
-                    reduce_expr(callee, resolve, owner_of, cafs, reducing, cycle, mode),
+                    reduce_expr(
+                        callee, resolve, owner_of, module, cafs, reducing, cycle, mode,
+                    ),
                     reduced_args,
                     *span,
                 );
@@ -1243,14 +1268,14 @@ fn reduce_expr(
             // A class-constrained definition keeps its call: the class variable
             // is solved at this call site during lowering, which β-substitutes
             // the body with the parameter bindings in scope.
-            if resolve(name, None).is_some_and(|d| is_constrained_decl(&d)) {
+            if resolve(name, module).is_some_and(|d| is_constrained_decl(&d)) {
                 return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
             // Closure-valued applications (`add2 = adder 2.0`) are runtime
             // dispatches on closure values: leave the Apply in place so
             // lowering emits a `ValueCallFunc`. β-reducing a closure body would
             // drop the applied arguments.
-            if is_closure_def(resolve, name, &mut HashSet::new()) {
+            if is_closure_def(resolve, module, name, &mut HashSet::new()) {
                 return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
             // Complete mode is lazy by default (no bang patterns): EVERY call
@@ -1261,11 +1286,11 @@ fn reduce_expr(
             // behave exactly like a call from any other function). Leave the
             // Apply for lowering to build the closure + `ValueCallLazy`.
             if mode == Mode::Complete
-                && resolve(name, None).is_some_and(|d| !d.is_type_declaration() && d.arity() > 0)
+                && resolve(name, module).is_some_and(|d| !d.is_type_declaration() && d.arity() > 0)
             {
                 return Expr::apply_to(callee.as_ref().clone(), reduced_args, *span);
             }
-            if let Some(decl) = resolve(name, None) {
+            if let Some(decl) = resolve(name, module) {
                 let decl = &decl;
                 if decl.is_type_declaration() {
                     // Type declarations aren't signal definitions — keep the
@@ -1361,9 +1386,11 @@ fn reduce_expr(
                     let wrapped = if reduced_args.len() > np {
                         let leftover = reduced_args[np..].to_vec();
                         match inlined {
-                            Expr::Ref(inner_name, _, _) => {
-                                Expr::apply_to(Expr::Ref(inner_name, None, *span), leftover, *span)
-                            }
+                            Expr::Ref(inner_name, _, _) => Expr::apply_to(
+                                Expr::Ref(inner_name, module, *span),
+                                leftover,
+                                *span,
+                            ),
                             // A nullary func-value decl whose body is not a `Ref`
                             // (a field projection, a lambda, an application
                             // chain): re-apply the leftover arguments to the
@@ -1378,8 +1405,9 @@ fn reduce_expr(
                     // calls). Guard `name` so a recursive reference inside the
                     // inlined body is left for lowering instead of re-inlined.
                     let in_reducing_here = !reducing.insert(name.clone());
-                    let reduced_inlined =
-                        reduce_expr(&wrapped, resolve, owner_of, cafs, reducing, cycle, mode);
+                    let reduced_inlined = reduce_expr(
+                        &wrapped, resolve, owner_of, module, cafs, reducing, cycle, mode,
+                    );
                     if !in_reducing_here {
                         reducing.remove(name);
                     }
@@ -1394,7 +1422,7 @@ fn reduce_expr(
             // Reduce let decls, build context, reduce body
             let reduced_decls: Vec<Decl> = decls
                 .iter()
-                .map(|d| reduce_decl(d, resolve, owner_of, cafs, reducing, cycle, mode))
+                .map(|d| reduce_decl(d, resolve, owner_of, module, cafs, reducing, cycle, mode))
                 .collect();
             // A binding read MORE THAN ONCE is a shared COMPUTATION, not a
             // substitution. MEASURED on GHC 9.10.3, `let v = 2 + 3 in v + v`
@@ -1438,8 +1466,16 @@ fn reduce_expr(
             // answer first (§3.17: an inner binding shadows an outer one).
             let locals = defs_map(&reduced_decls);
             let let_resolve = with_locals(resolve, &locals);
-            let reduced_body =
-                reduce_expr(body, &let_resolve, owner_of, cafs, reducing, cycle, mode);
+            let reduced_body = reduce_expr(
+                body,
+                &let_resolve,
+                owner_of,
+                module,
+                cafs,
+                reducing,
+                cycle,
+                mode,
+            );
             for n in &held {
                 reducing.remove(n);
             }
@@ -1486,7 +1522,7 @@ fn reduce_expr(
         }
         Expr::Neg(inner, span) => Expr::Neg(
             Box::new(reduce_expr(
-                inner, resolve, owner_of, cafs, reducing, cycle, mode,
+                inner, resolve, owner_of, module, cafs, reducing, cycle, mode,
             )),
             *span,
         ),
@@ -1496,7 +1532,7 @@ fn reduce_expr(
         // so a call under `:: T` inlines like any other.
         Expr::Annot { expr, ty, span } => Expr::Annot {
             expr: Box::new(reduce_expr(
-                expr, resolve, owner_of, cafs, reducing, cycle, mode,
+                expr, resolve, owner_of, module, cafs, reducing, cycle, mode,
             )),
             ty: ty.clone(),
             span: *span,
@@ -1559,8 +1595,9 @@ fn reduce_expr(
                     _ => break,
                 }
             }
-            let mut reduced =
-                reduce_expr(cur_body, &resolve, owner_of, cafs, reducing, cycle, mode);
+            let mut reduced = reduce_expr(
+                cur_body, &resolve, owner_of, module, cafs, reducing, cycle, mode,
+            );
             for (level_param, level_span) in levels.into_iter().rev() {
                 reduced = Expr::Lambda {
                     param: Box::new(level_param),
@@ -1585,7 +1622,7 @@ fn reduce_expr(
                 // nor a local frame answers it and the resolver is unchanged —
                 // the previous removal was a no-op for module lookups.
                 scrutinee: Box::new(reduce_expr(
-                    scrutinee, resolve, owner_of, cafs, reducing, cycle, mode,
+                    scrutinee, resolve, owner_of, module, cafs, reducing, cycle, mode,
                 )),
                 arms: arms
                     .iter()
@@ -1598,10 +1635,13 @@ fn reduce_expr(
                                 (
                                     g.as_ref().map(|g| {
                                         reduce_expr(
-                                            g, resolve, owner_of, cafs, reducing, cycle, mode,
+                                            g, resolve, owner_of, module, cafs, reducing, cycle,
+                                            mode,
                                         )
                                     }),
-                                    reduce_expr(b, resolve, owner_of, cafs, reducing, cycle, mode),
+                                    reduce_expr(
+                                        b, resolve, owner_of, module, cafs, reducing, cycle, mode,
+                                    ),
                                 )
                             })
                             .collect(),
@@ -1704,7 +1744,7 @@ pub fn reduce_with_cafs_mode(
     //
     // A `where`/`let` group is layered above it per declaration (`with_locals`),
     // because those names are not module declarations.
-    let module_resolve = module_resolver(env, module);
+    let module_resolve = module_resolver(env);
     let qualify_at = |body: &Expr, owner, bound: &HashSet<String>| {
         crate::lower::qualify_body(body, owner, env, bound)
     };
@@ -1720,7 +1760,16 @@ pub fn reduce_with_cafs_mode(
         let cycle = cycles.get(decl.name()).unwrap_or(&empty);
         let locals = defs_map(decl.where_decls());
         let resolve = with_locals(&module_resolve, &locals);
-        let d = reduce_decl(decl, &resolve, owner_of, cafs, &mut reducing, cycle, mode);
+        let d = reduce_decl(
+            decl,
+            &resolve,
+            owner_of,
+            module,
+            cafs,
+            &mut reducing,
+            cycle,
+            mode,
+        );
         reduced_decls.push(d);
     }
     // A second pass, so a reference to a definition the first pass rewrote sees
@@ -1749,6 +1798,7 @@ pub fn reduce_with_cafs_mode(
             decl,
             &resolve,
             owner_of,
+            module,
             cafs,
             &mut reducing,
             cycle,
