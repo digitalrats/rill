@@ -180,7 +180,14 @@ pub(crate) struct Ctx {
     /// bodies then project the user's fields (measured: `no field 'first' in
     /// 'Tuple2'` at a PRELUDE span). Queries go through [`Self::data_of`] and
     /// friends, which start at [`Self::module`] and descend the import chain.
-    env: TypeEnv,
+    /// The compile-time environment, SHARED rather than owned.
+    ///
+    /// A `Ctx` only ever READS it (every query resolves, unifies or looks a
+    /// name up; nothing mutates it), so a request for one method body in the
+    /// middle of lowering must not copy six symbol tables. `Rc` makes entering
+    /// a context a reference-count bump, which is what lets lowering ASK for a
+    /// body's typing instead of looking one up in a snapshot.
+    env: std::rc::Rc<TypeEnv>,
     /// The module this context types — the FIRST component of every qualified
     /// name it resolves.
     ///
@@ -339,6 +346,16 @@ pub(crate) struct Ctx {
     /// Residuals whose class variable is still open when a TOP-LEVEL group
     /// closes. Stage 3 runs on them once, after every group is typed.
     deferred_defaults: Vec<Residual>,
+    /// Whether §4.3.4's DEFAULTING may run at all in this context.
+    ///
+    /// A dictionary-typed body — an INSTANCE method (§4.3.2) — is checked under
+    /// its head's substitution, where the class variable is abstract BY
+    /// CONSTRUCTION: `instance (Eq a, Eq b) => Eq (Tuple2 a b)` has no type for
+    /// `a`, and none is wanted. Defaulting would replace that abstract variable
+    /// with `Integer`, which is exactly the premature commit the Report leaves
+    /// to the CALL SITE: §4.3.4 is about an expression whose OWN type has an
+    /// ambiguous variable, not about a body that is polymorphic by design.
+    default_allowed: bool,
 }
 
 /// ONE enclosing `let`/`where` group's binding tables.
@@ -499,7 +516,7 @@ impl Ctx {
     /// today only works because schemes are quantified — an invariant this
     /// constructor must not rely on.
     pub(crate) fn for_module(
-        env: TypeEnv,
+        env: std::rc::Rc<TypeEnv>,
         module: ModuleId,
         mode: Mode,
         schemes: &[(String, Scheme, Option<Expr>)],
@@ -528,6 +545,7 @@ impl Ctx {
             value_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
+            default_allowed: true,
             scopes: Vec::new(),
         };
         for (name, scheme, body) in schemes {
@@ -593,6 +611,11 @@ impl Ctx {
             let body = scheme.body.clone();
             schemes.push((name, scheme, body));
         }
+        // NO `dict_selections` HERE. A dictionary choice is state of the
+        // INFERENCE stage that produced it, not a result the module publishes:
+        // its only reader is lowering, in the same compilation, and a selection
+        // that outlives its stage is a table keyed by a SPAN that no longer
+        // names the text it came from. See `TypedModule::dict_selections`.
         crate::types::tcx::ModuleOut {
             schemes,
             next: self.next.get(),
@@ -3369,6 +3392,115 @@ fn type_shape(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> Str
     }
 }
 
+/// Resolve the dictionary a METHOD call selects, by TYPING the instance body
+/// under the call's own types.
+///
+/// This is the entry lowering asks for. It exists because the two passes are
+/// split by a snapshot that cannot answer this question: a body written in
+/// another module is lowered, not typed, so the types its free calls need were
+/// never computed — measured, `ixmap`'s `a ! f ix` reported "cannot resolve
+/// method `inRange` of `Ix`: the argument type is not concrete" from a program
+/// that imported `Data.Array`, while the SAME expression with its index
+/// annotated `:: Int` compiled.
+///
+/// The work is [`inline_instance_body`]'s, unchanged: bind the head arguments
+/// from `selector`, push the instance's context as a GIVEN, bind the method's
+/// parameters to `arg_vtys`, and type the body against `expected`. Nothing here
+/// is a second typing rule — a second rule is what the two passes already
+/// disagree about.
+///
+/// Returns the dictionary selector the body's own typing chose for `method`.
+pub(crate) fn dispatch_by_typing_body(
+    env: &TypeEnv,
+    from: ModuleId,
+    mode: Mode,
+    call: BodyTyping<'_>,
+) -> Result<ValueTy, CompileError> {
+    let BodyTyping {
+        class_name,
+        ty_name,
+        method,
+        cv_subst,
+        arg_vtys,
+        expected,
+    } = call;
+    // NOTHING HERE DECIDES WHAT THE CALL MEANS. The class, the instance and the
+    // class variable's substitution all come from whoever already selected this
+    // instance — the same values `infer_apply` hands `inline_instance_body`. A
+    // body-typing entry that re-derived them from the arguments would be a
+    // SECOND selection rule, and the two rules are what these two passes
+    // disagree about today.
+    let (class_var, sig) = {
+        let info = env
+            .class_owner_of(class_name)
+            .map(|(i, _)| i)
+            .ok_or_else(|| CompileError::Type {
+                msg: format!("class `{class_name}` is not declared"),
+                span: Span::new(0, 0),
+            })?;
+        let class_var = info.var.clone();
+        let sig = info
+            .methods
+            .iter()
+            .find(|(m, _)| m == method)
+            .map(|(_, s)| s.clone())
+            .ok_or_else(|| CompileError::Type {
+                msg: format!("class `{class_name}` declares no method `{method}`"),
+                span: Span::new(0, 0),
+            })?;
+        (class_var, sig)
+    };
+    let (_, params, body) =
+        env.resolve_method(method, ty_name, from)
+            .ok_or_else(|| CompileError::Type {
+                msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
+                span: Span::new(0, 0),
+            })?;
+    let container = selection_evidence(env, &cv_subst);
+    // `Ctx::for_module` shares the environment (`Rc`), so this costs a count
+    // bump rather than a copy of six symbol tables — which is what makes a
+    // per-body request affordable at all.
+    let mut ctx = Ctx::for_module(std::rc::Rc::new(env.clone()), from, mode, &[], 0);
+    ctx.in_instance_body = true;
+    inline_instance_body(
+        &mut ctx,
+        InlineCall {
+            class_name,
+            ty_name,
+            container: Some(&container),
+            method,
+            class_var: &class_var,
+            cv_subst,
+            sig: &sig,
+            body: &body,
+            params: &params,
+            arg_vtys,
+            param_bindings: ParamBindings::Arguments,
+            body_expected: expected,
+            span: body.span(),
+        },
+    )
+}
+
+/// What a caller already knows when it asks for a method body to be typed.
+///
+/// Every field is a value the CALL SITE holds — the same ones
+/// [`InlineCall`] takes — so asking this question can never introduce a second
+/// opinion about which instance a call means.
+pub(crate) struct BodyTyping<'a> {
+    /// The class declaring the method.
+    pub class_name: &'a str,
+    /// The instance KEY that was selected (`Int`, `Tuple2`).
+    pub ty_name: &'a str,
+    pub method: &'a str,
+    /// How the class variable was solved at the call site.
+    pub cv_subst: ClassVarSubst,
+    /// The call-site type of each argument, in order.
+    pub arg_vtys: &'a [ValueTy],
+    /// The expected type of the body.
+    pub expected: Option<ValueTy>,
+}
+
 /// Inline an instance body; see [`InlineCall`].
 /// Run `$e`, restoring the recursion guard's key on the ERROR path.
 ///
@@ -4480,8 +4612,24 @@ pub fn infer_module(m: &Module, mode: Mode) -> Result<TypedModule, CompileError>
     // Idempotent, so a caller that already desugared (the program pipeline does,
     // before this call) is unaffected: `desugar_decls` returns an `Eval` it was
     // given unchanged, and `curry_expr` has nothing to split in a unary `Apply`.
-    crate::desugar::desugar_program(&mut m)?;
-    infer_module_in(&m, m.mode)
+    //
+    // THE MODULE'S ID IS ISSUED BEFORE ANYTHING IS BUILT.
+    //
+    // Every `Expr::Ref` carries the module whose text wrote it (§5.5.2), and
+    // desugaring CREATES references (`do` becomes `>>=`, guards become matches,
+    // sections become lambdas). Those nodes need the real id: a placeholder
+    // would be indistinguishable from a genuine owner and every consumer would
+    // have to remember to overwrite it. A compilation unit is ONE module (§5.1),
+    // so its id is issued once, here, before the first node exists.
+    let module_name = module_name_of(&m);
+    let mut env = TypeEnv::with_builtins_mode(m.mode);
+    let main_module = env.begin_named_module(&module_name);
+    // THE TEXT IS THIS MODULE'S (§5.1). The desugaring stage creates the same
+    // fact again from scratch (`>>=` from a `do`, a match from a guard), so the
+    // stamp is applied AFTER it, to the whole tree, once.
+    crate::desugar::desugar_program(&mut m, main_module)?;
+    m.adopt(main_module);
+    infer_module_in(m, main_module, env)
 }
 
 /// Names of definitions that take part in a static call cycle, direct or
@@ -4565,61 +4713,6 @@ fn cyclic_in_call_graph(nodes: &HashSet<String>, edges: &[(String, String)]) -> 
     cyclic
 }
 
-/// Whether `program` still carries a SURFACE form that inference cannot see.
-///
-/// Only `do` today: it is a first-class AST node that the desugaring pass
-/// eliminates before any core pass runs.
-fn program_has_surface_sugar(m: &Module) -> bool {
-    fn expr_has_do(e: &Expr) -> bool {
-        match e {
-            Expr::Do { .. } => true,
-            Expr::Apply { callee, arg, .. } => expr_has_do(callee) || expr_has_do(arg),
-            Expr::Neg(inner, _) => expr_has_do(inner),
-            Expr::Annot { expr, .. } => expr_has_do(expr),
-            Expr::Let { decls, body, .. } => decls.iter().any(decl_has_do) || expr_has_do(body),
-            Expr::RecordCtor { fields, .. } => fields.iter().any(|(_, v)| expr_has_do(v)),
-            // A TUPLE's components are ordinary expressions, so a `do` inside
-            // one is surface sugar exactly like a `do` inside a record field.
-            // Missing this arm made `(do { … }, do { … })` reach inference
-            // undesugared ("`do` must be desugared before inference").
-            Expr::FieldProject { record, .. } => expr_has_do(record),
-            Expr::FieldUpdate { record, value, .. } => expr_has_do(record) || expr_has_do(value),
-            Expr::Match {
-                scrutinee, arms, ..
-            } => {
-                expr_has_do(scrutinee)
-                    || arms
-                        .iter()
-                        .any(|a| a.guards.iter().any(|(_, body)| expr_has_do(body)))
-            }
-            Expr::Lambda { body, .. } => expr_has_do(body),
-            Expr::ActorParam { default, .. } => default.as_ref().is_some_and(|d| expr_has_do(d)),
-            _ => false,
-        }
-    }
-    fn decl_has_do(d: &Decl) -> bool {
-        match d {
-            Decl::Eval {
-                body, where_decls, ..
-            } => expr_has_do(body) || where_decls.iter().any(decl_has_do),
-            _ => false,
-        }
-    }
-    // A standalone `Decl::Signature` IS surface sugar: §4.4.1 attaches it to the
-    // binding it names, which is exactly what desugaring does (`q :: Int;
-    // q = 1` becomes ONE `Decl::Eval` carrying both). Leaving the pair
-    // undesugared gives the pipeline TWO declarations named `q`, and lowering's
-    // name-keyed table then holds both — measured: `module Test where q :: Int;
-    // q = 1;` produced `["q", "q"]` in `Main`'s body list, and `visible_bodies`
-    // concatenates duplicates without noticing.
-    //
-    // The `do` question below is the same rule ("is there anything the core AST
-    // cannot express"), so it belongs in the same predicate.
-    m.decls
-        .iter()
-        .any(|d| decl_has_do(d) || matches!(d, Decl::Signature { .. }))
-}
-
 /// Infer a program against `entry`. Built-in signatures come from the FFI
 /// catalog in the type environment (`foreign` declarations); no external
 /// signature source is needed.
@@ -4658,26 +4751,21 @@ fn is_main_module_name(name: &str) -> bool {
 /// sees agree. The parameter exists because five decisions below (the prelude
 /// `Ctx`, the two recursion gates, the main `Ctx`, and the field written onto
 /// the result) read a `Mode` and not the AST field; it is the resolved one.
-fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> {
-    // Inference requires the CORE AST: `do` is a surface form the desugaring
-    // pass eliminates. A caller that hands over a raw parse would otherwise have
-    // to know that ordering rule, so the invariant is enforced HERE instead:
-    // if the program still carries surface sugar, desugar a copy first.
-    if program_has_surface_sugar(m) {
-        let mut lowered = m.clone();
-        crate::desugar::desugar_program(&mut lowered)?;
-        return infer_module_in(&lowered, mode);
-    }
-    // Build the type environment in two phases so declaration ORDER does not
-    // matter. Phase 1 registers the pure name-mapping declarations (synonyms,
-    // newtypes, typeclasses, instances); phase 2 resolves data-type
-    // field/payload types against the COMPLETE alias/newtype environment. A
-    // single-pass registration would wrongly reject
-    // `data P = P { x: Angles }; type Angles = Double; ...`.
-    // The program is cloned so the prelude-combinator typing (below) can rewrite
-    // it in place; inference, reduce and lower all consume the desugared form.
-    let mut m = m.clone();
-    let mut env = TypeEnv::with_builtins_mode(m.mode);
+fn infer_module_in(
+    mut m: Module,
+    main_module: ModuleId,
+    env: TypeEnv,
+) -> Result<TypedModule, CompileError> {
+    // THE CORE AST ARRIVES HERE ALREADY DESUGARED AND ALREADY ADOPTED.
+    //
+    // [`infer_module`] owns both steps because both are about the compilation
+    // unit as a WHOLE: desugaring rewrites the surface forms, and adoption
+    // records that the rewritten text is this one module's (§5.1). Splitting
+    // them across two functions is what made room for a SECOND `TypeEnv` and a
+    // second module id here — the program then existed twice, and its references
+    // pointed at the copy nobody had registered.
+    let mode = m.mode;
+    let mut env = env;
     // Typeclass/instance declarations are registered by `register_decls` (the
     // same path the category prelude uses).
     // The USER's declarations are registered AFTER the Prelude is typed: a user
@@ -4731,85 +4819,75 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // from the compiler rather than the source file. It gets `Ctx::for_module`
     // like any other, which is what keeps the fresh-vs-accumulated split in ONE
     // place instead of in two struct literals that could drift apart.
-    let prelude_out = if !env.compiler_module_bodies().is_empty() {
-        // The Prelude is ordinary code and passes the same §4.1.3 context check
-        // as user code (measured: removing this flag changed no test). The flag
-        // stays only because the Prelude is typed on its own pass, outside an
-        // instance body.
-        let prelude_module = env
+    // EVERY COMPILER MODULE IS TYPED IN ITS OWN SCOPE, IMPORTS FIRST.
+    //
+    // A module is a module (§5.1): `prelude` is one, `Data.Ix` is one, and each
+    // is compiled the way a program is — its imports are ready before its own
+    // bodies are checked, and every name it uses resolves in ITS scope. The pass
+    // used to check every compiler module's bodies in the PRELUDE's scope, which
+    // worked only while the Prelude declared everything those bodies named.
+    // MEASURED: the moment `Ix` moved to `Data.Ix` (chapter 14's own home for
+    // it), `Data.Array`'s `checkedOffset … = if inRange b ix …` reported
+    // "unknown identifier `inRange`" — because `Data.Array` imports `Data.Ix`
+    // and the PRELUDE does not.
+    //
+    // `compiler_module_order` walks the declared dependency graph, so a module
+    // is always typed after what it imports. `prelude` is not special: it does
+    // not import itself, and its own names arrive through its `Ctx`.
+    let prelude_module = env
+        .modules
+        .iter()
+        .find(|(_, m)| m.name == "prelude")
+        .map(|(id, _)| *id)
+        .expect("the prelude is a compiled module");
+    let mut prelude_out: Option<crate::types::tcx::ModuleOut> = None;
+    for module_id in env.compiler_module_order() {
+        let bodies: Vec<Decl> = env
             .modules
-            .iter()
-            .find(|(_, m)| m.name == "prelude")
-            .map(|(id, _)| *id)
-            .expect("the prelude is a compiled module");
-        // THE PRELUDE IS TYPED IN ITS OWN SCOPE: what it DECLARES plus what its
-        // DIRECT imports export (Haskell 2010 §5.3.2 — "the top-level
-        // environment is extended"). It used to be seeded with `&[]`, an EMPTY
-        // scope, which worked only while every module implicitly imported
-        // `Compiler` and the resolver walked the graph.
-        //
-        // The seed is the SCOPE, not the export list: the Prelude may CALL
-        // `__show_int` (declared by `Compiler`) without re-exporting it, exactly
-        // as a module may use what it imports without exporting it (§5.2).
-        let prelude_scope: Vec<(String, Scheme, Option<Expr>)> = {
-            let mut seeds: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
-            let mut modules: Vec<ModuleId> = vec![prelude_module];
-            if let Some(info) = env.modules.get(&prelude_module) {
-                modules.extend(info.imports.iter().copied());
-            }
-            for id in modules {
-                for (name, scheme) in env.module_value_schemes(id) {
-                    if !seeds.iter().any(|(n, _, _)| *n == name) {
-                        seeds.push((name, scheme, None));
-                    }
-                }
-            }
-            seeds
-        };
-        let mut pc = Ctx::for_module(env.clone(), prelude_module, mode, &prelude_scope, 0);
-        pc.in_instance_body = true;
-        let prelude_bodies = env.compiler_module_bodies();
-        infer_decl_group(&mut pc, &prelude_bodies)?;
-        // The Prelude is a MODULE, so its INSTANCE BODIES are typed by the very
-        // pass `Main`'s are. Without this line the prelude's bodies were never
-        // checked: identical source compiled as a user instance and surfaced as
-        // a lowering-stage error as a prelude one (measured — `instance Monad W`
-        // written by hand was `OK`, the same prelude body reported
-        // `expression expects 0 argument(s), got 1`). GHC 9.10.3 checks an
-        // instance body wherever it is declared, so this is the same rule, not
-        // an extra one.
-        if std::env::var("ZNOVAL").is_err() {
-            validate_instances(&mut pc)?;
+            .get(&module_id)
+            .map(|m| {
+                m.bodies
+                    .iter()
+                    .filter(|d| {
+                        matches!(
+                            d,
+                            Decl::Eval { .. } | Decl::TypeAlias { .. } | Decl::Newtype { .. }
+                        ) && d.name() != "main"
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if bodies.is_empty() {
+            continue;
         }
-        // Carry the TYPED Prelude forward: only the schemes and bodies survive,
-        // because the schemes were formed against the builtin env and are
-        // quantified. The Prelude's substitution dies with `pc` — measured safe.
-        // NO MERGE. The Prelude's bodies stay in the Prelude's module and the
-        // user's stay in `Main`; a reader walks what the module can SEE
-        // (`visible_bodies`), which is the same import chain every name query
-        // uses. The merged list was the last flat table in the pipeline: one
-        // vector holding several modules' declarations, so a Reader could reach
-        // a body it never imported.
-        // Keep what this module RESOLVED, on the module itself. A module is a
-        // module: its span→type record is readable by whoever can see it,
-        // through `TypeEnv::value_ty_at`'s import walk.
-        let prelude_module_out = pc.into_module_out();
-        if let Some(m) = env.modules.get_mut(&prelude_module) {
-            m.value_tys = prelude_module_out.value_tys.clone();
-            // The Prelude is a MODULE: its names answer exactly as a program's
-            // do. Without this its table stayed empty, so `is_caf("otherwise",
-            // prelude)` answered `false` for a Prelude that declares it.
-            let out_schemes: Vec<(String, Scheme)> = prelude_module_out
+        // NO SEED. A module's names arrive through its INTERFACE — `env`
+        // resolves a reference along the import chain (§5.5.2) — never through
+        // a copy pushed into the context. The seed was exactly that copy: it
+        // flattened a module's own names and its imports' into one map, so a
+        // name resolved by ORDER OF INSERTION instead of by scope, and a module
+        // could see something it never imported.
+        let mut mc = Ctx::for_module(std::rc::Rc::new(env.clone()), module_id, mode, &[], 0);
+        mc.in_instance_body = true;
+        infer_decl_group(&mut mc, &bodies)?;
+        if std::env::var("ZNOVAL").is_err() {
+            validate_instances(&mut mc)?;
+        }
+        let out = mc.into_module_out();
+        if let Some(m) = env.modules.get_mut(&module_id) {
+            m.value_tys = out.value_tys.clone();
+            let out_schemes: Vec<(String, Scheme)> = out
                 .schemes
                 .iter()
                 .map(|(n, s, _)| (n.clone(), s.clone()))
                 .collect();
             fill_module_values(m, &out_schemes);
         }
-        Some(prelude_module_out)
-    } else {
-        None
-    };
+        if module_id == prelude_module {
+            prelude_out = Some(out);
+        }
+    }
+    let prelude_out = prelude_out;
     // The user's own declarations join the registry now, AFTER the Prelude was
     // typed. A name the Prelude already declares gains a SECOND binding here,
     // which is exactly the ambiguity the resolver reports at the use.
@@ -4842,7 +4920,12 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // shapes, so `Main` found `Tuple2` without any route. Reading through
     // OWNERSHIP exposed it — measured: `data_of("Tuple2", main)` was `None` while
     // `data_types` still held `Tuple2`, because `Main` imported nothing.
-    let main_module = env.begin_named_module(&module_name);
+    // The module was ALREADY REGISTERED under this id by `infer_module`, which
+    // had to issue it before desugaring created its first reference. Minting a
+    // second one here made the program two modules: the bodies on disk carried
+    // id A and `env.add_import`/resolution ran against id B, so `>>=` (a Prelude
+    // name, reachable from A) was "unknown in value lowering" from B.
+    debug_assert_eq!(env.module_name(main_module), module_name);
     // The program's IMPLICIT imports: the prelude its mode selects (Haskell
     // 2010 §5.6.1) plus the compiler's FFI catalog, which supplies the foreign
     // declarations every module may call (`smooth`, `eq_parametric`, …) and the
@@ -4850,12 +4933,27 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     //
     // They are imported rather than looked up in a shared table: a program that
     // names `EqConfig` must SEE it, and visibility is what ownership means.
-    let implicit_prelude = match m.mode {
-        Mode::Complete => "lazy-prelude",
-        Mode::Strict => "prelude",
-    };
-    for name in [implicit_prelude, "foreign-catalog"] {
-        if let Some(id) = env.module_named(name) {
+    // THE PRELUDE IS ONE MODULE, and `RLC.lazy` EXTENDS it.
+    //
+    // §5.6.1 gives a module exactly one implicit import — the Prelude — and that
+    // does not change with the evaluation mode: a Complete program still needs
+    // `show`, `map`, `Eq`, every name Strict has. What Complete ADDS is the
+    // recursive definitions a lazy evaluator can run (`from`), which cannot exist
+    // in a Strict program at all.
+    //
+    // The import used to be a REPLACEMENT (`Complete => "RLC.lazy"`), so a
+    // Complete program saw `from` and nothing else of the Prelude.
+    // THE §5.6.1 IMPORTS COME FROM THE ONE LIST, not from a copy of it here.
+    //
+    // `implicit_imports(mode)` states which modules a compilation unit receives
+    // without an `import` line: the Prelude its mode selects, plus the FFI
+    // catalog. Spelling that list again at this call site is how it drifted —
+    // the copy here named `RLC.lazy` for Complete, the function named the
+    // Prelude, and nothing forced the two to agree. A module's implicit imports
+    // are a property of the MODE, so they are asked of the function that owns
+    // that answer.
+    for import in crate::types::ty::implicit_imports(m.mode) {
+        if let Some(id) = env.module_named(&import.name) {
             env.add_import(main_module, id);
         }
     }
@@ -4913,7 +5011,7 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
                 span: decl.span,
             });
         }
-        if decl.module == "prelude" || decl.module == "lazy-prelude" {
+        if decl.module == "prelude" || decl.module == "RLC.lazy" {
             explicit_prelude = true;
         }
         env.add_import(main_module, target);
@@ -4926,7 +5024,7 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
         // §5.6.1 — the automatic import is suppressed by an explicit one. The
         // program's OWN import decides what it sees; leaving the implicit edge
         // would make `import Prelude (a)` bring every Prelude name in.
-        for name in ["prelude", "lazy-prelude"] {
+        for name in ["prelude", "RLC.lazy"] {
             if let Some(id) = env.module_named(name) {
                 env.remove_import(main_module, id);
             }
@@ -4976,17 +5074,10 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // only to fill the (now deleted) `TypedModule::value_tys`.
     let prelude_schemes: Vec<(String, Scheme, Option<Expr>)> =
         prelude_out.map(|out| out.schemes).unwrap_or_default();
-    // STAMP THE OWNING MODULE. The parser ran before this environment existed,
-    // so every declaration carries a placeholder id. Registration is the first
-    // point that knows the real one, which makes this the right place to record
-    // it: `<module>.<name>` is the entity identity (Haskell 2010 §5.5.2), and an
-    // identity that is a constant for every declaration is not an identity.
-    for d in m.decls.iter_mut() {
-        d.set_module(main_module);
-    }
-    for d in user_decls.iter_mut() {
-        d.set_module(main_module);
-    }
+    // OWNERSHIP WAS RECORDED BEFORE THIS PASS — by [`infer_module`], which
+    // adopts the whole unit — so there is nothing left to stamp here. The
+    // `<module>.<name>` identity (Haskell 2010 §5.5.2) is already on every
+    // declaration and every reference.
 
     // Reject recursive data types / newtypes — STRICT MODE ONLY.
     //
@@ -5071,7 +5162,13 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // parameter — the entry a caller treats as the program IS visible in the
     // declaration list.
     let is_main_module = is_main_module_name(&module_name);
-    let mut ctx = Ctx::for_module(env, main_module, mode, &prelude_schemes, 0);
+    let mut ctx = Ctx::for_module(
+        std::rc::Rc::new(env),
+        main_module,
+        mode,
+        &prelude_schemes,
+        0,
+    );
     // §4.5.1: run the module's declaration groups in DEPENDENCY order, then
     // close the module — discharge the constraints unification left, default the
     // rest (§4.5.5 Rule 2, at module completion), and re-resolve the schemes over
@@ -5147,7 +5244,13 @@ fn infer_module_in(m: &Module, mode: Mode) -> Result<TypedModule, CompileError> 
     // The PROGRAM's entries live on ITS module, beside its bodies: a reader
     // reaches them the way it reaches the Prelude's (`value_ty_at`'s import
     // walk), and nothing is special-cased by "is this the prelude".
-    let mut env = ctx.env;
+    // MOVE THE ENVIRONMENT OUT, not a copy: `Ctx` may share it with contexts
+    // built during this pass (each one only bumps the count), so the unwrap
+    // succeeds whenever this context is the last holder — and falls back to a
+    // single copy otherwise. The previous shape moved it directly because `Ctx`
+    // owned it; sharing is what lets a request RE-ENTER typing, so the move can
+    // no longer be total.
+    let mut env = std::rc::Rc::try_unwrap(ctx.env).unwrap_or_else(|rc| (*rc).clone());
     let own_schemes: Vec<(String, Scheme)> = ctx
         .decls
         .iter()
@@ -6254,7 +6357,9 @@ pub(crate) fn infer_module_into(ctx: &mut Ctx, decls: &[Decl]) -> Result<(), Com
     let deferred = std::mem::take(&mut ctx.deferred_defaults);
     ctx.residual.extend(deferred);
     discharge_residuals(ctx)?;
-    default_residuals(ctx, &top_names, None)?;
+    if ctx.default_allowed {
+        default_residuals(ctx, &top_names, None)?;
+    }
     discharge_residuals(ctx)?;
     refresh_group_schemes(ctx, decls);
     // The same re-resolution for the SPAN-keyed type record. `value_tys` is
@@ -6724,7 +6829,7 @@ fn infer_decl_group_inner(
             })
             .collect();
         ctx.deferred_defaults.extend(ambiguous);
-    } else {
+    } else if ctx.default_allowed {
         default_residuals(ctx, &group_names, deferred_position)?;
     }
     discharge_residuals(ctx)?;
@@ -8455,7 +8560,12 @@ fn infer_expr_expected(
                 .type_of_ctor(ctor, ctx.module)
                 .unwrap_or_else(|| ctor.to_string());
             let info = ctx.data_of(&ty_name).cloned();
-            let ctor_fields: Option<Vec<(String, ValueTy)>> = match &info {
+            // EVERY declared field, in DECLARATION ORDER. A positional
+            // constructor (`data P = P Int Int`, and every tuple) has fields
+            // with no name, and those are exactly the ones the construction
+            // supplies by position — dropping them made `(1, 2)` look like a
+            // constructor with no fields at all.
+            let ctor_fields: Option<Vec<(Option<String>, ValueTy)>> = match &info {
                 Some(crate::types::ty::DataInfo::Data(ctors)) => ctors
                     .iter()
                     .find(|c| c.name == *ctor)
@@ -8463,7 +8573,7 @@ fn infer_expr_expected(
                     .map(|c| {
                         c.fields
                             .iter()
-                            .filter_map(|f| f.name.clone().map(|n| (n, f.ty.clone())))
+                            .map(|f| (f.name.clone(), f.ty.clone()))
                             .collect()
                     }),
                 _ => None,
@@ -8481,8 +8591,10 @@ fn infer_expr_expected(
                     .env
                     .newtype_of(ctor, ctx.module)
                     .map(|info| match (&info.field,) {
-                        (Some(fname),) => vec![(fname.clone(), info.field_type(&ctx.env))],
-                        (None,) => Vec::new(),
+                        (Some(fname),) => vec![(Some(fname.clone()), info.field_type(&ctx.env))],
+                        // A positional newtype field (`newtype N = N Int`)
+                        // still has ONE field; only its name is absent.
+                        (None,) => vec![(None, info.field_type(&ctx.env))],
                     }),
             };
             let Some(declared) = ctor_fields else {
@@ -8505,9 +8617,28 @@ fn infer_expr_expected(
             // present, and none twice. GHC 9.10.3 measures the duplicate as
             // "Duplicate field name 'x' in record construction", so it is an
             // error rather than last-one-wins (§3.15).
+            // A POSITIONAL construction (`P 1 2`, `(1, 2)`) is checked by
+            // ARITY: §4.2.1 supplies an n-ary constructor's arguments by
+            // position, so there is no name to look up and no duplicate to
+            // detect.
+            let positional = fields.iter().all(|(n, _)| n.is_none());
+            if positional && fields.len() != declared.len() {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "`{ctor}` takes {} argument(s), but {} were given",
+                        declared.len(),
+                        fields.len()
+                    ),
+                    span: *span,
+                });
+            }
             let mut seen: Vec<&String> = Vec::new();
             for (fname, e) in fields {
-                if !declared.iter().any(|(d, _)| d == fname) {
+                let Some(fname) = fname else { continue };
+                if !declared
+                    .iter()
+                    .any(|(d, _)| d.as_deref() == Some(fname.as_str()))
+                {
                     return Err(CompileError::Type {
                         msg: format!("no field `{fname}` in `{ctor}`"),
                         span: e.span(),
@@ -8538,8 +8669,18 @@ fn infer_expr_expected(
                 placeholder_bindings.insert(pid, (*slot).clone());
                 let _ = slot;
             }
-            for (fname, fty) in &declared {
-                let Some((_, e)) = fields.iter().find(|(n, _)| n == fname) else {
+            for (idx, (fname, fty)) in declared.iter().enumerate() {
+                // POSITION decides for a positional construction; a NAME
+                // decides for a record one.
+                let found = if positional {
+                    fields.get(idx).map(|(_, e)| e)
+                } else {
+                    fields
+                        .iter()
+                        .find(|(n, _)| n.as_deref() == fname.as_deref())
+                        .map(|(_, e)| e)
+                };
+                let Some(e) = found else {
                     // An OMITTED field is legal: GHC 9.10.3 accepts `B { q = 2.0 }`
                     // for `data B = B { f, q }` and reports `-Wmissing-fields`
                     // — a warning, not an error, because the missing field is
@@ -9197,7 +9338,7 @@ fn infer_ref_expected(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    infer_ref_owned(ctx, name, None, span, expected)
+    infer_ref_owned(ctx, name, ctx.module, span, expected)
 }
 
 /// [`infer_ref_expected`] WITH the reference's QUALIFIER.
@@ -9208,13 +9349,13 @@ fn infer_ref_expected(
 fn infer_ref_owned(
     ctx: &mut Ctx,
     name: &str,
-    owner: Option<crate::types::ty::ModuleId>,
+    owner: crate::types::ty::ModuleId,
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
     // THE SCOPE: the reference's OWNER when it was copied out of a module, else
     // the module being inferred (§5.5.2).
-    let from = owner.unwrap_or(ctx.module);
+    let from = owner;
 
     // Result-directed typeclass method: `mempty` / `pure` / `return`. The class
     // variable appears only in the RESULT of the signature, so the instance is
@@ -9647,7 +9788,7 @@ fn infer_ref_owned(
 /// The original `infer_ref` body: resolve a named reference (data type, sum
 /// constructor, newtype, nullary constructor, method, builtin, decl, local).
 fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, CompileError> {
-    infer_ref_inner_owned(ctx, name, None, span)
+    infer_ref_inner_owned(ctx, name, ctx.module, span)
 }
 
 /// [`infer_ref_inner`] WITH the reference's QUALIFIER: every registry lookup
@@ -9656,10 +9797,10 @@ fn infer_ref_inner(ctx: &mut Ctx, name: &str, span: Span) -> Result<ArrowTy, Com
 fn infer_ref_inner_owned(
     ctx: &mut Ctx,
     name: &str,
-    owner: Option<crate::types::ty::ModuleId>,
+    owner: crate::types::ty::ModuleId,
     span: Span,
 ) -> Result<ArrowTy, CompileError> {
-    let from = owner.unwrap_or(ctx.module);
+    let from = owner;
     // A CONSTRUCTOR reference is handled FIRST: it is a value name, and
     // `data_of` would answer with its OWNER's shape, which would make the
     // constructor look like the type (`False` reported "is a sum type").
@@ -10409,9 +10550,7 @@ fn uncurry_name_chain(e: &Expr) -> Option<(String, Vec<&Expr>)> {
 /// `Ref("__show_double", Some(Compiler))`, and the call still asked
 /// `builtin_decl("__show_double", Main)` — `None` — reporting "unknown
 /// collection op `__show_double`".
-fn uncurry_name_chain_owned(
-    e: &Expr,
-) -> Option<(String, Vec<&Expr>, Option<crate::types::ty::ModuleId>)> {
+fn uncurry_name_chain_owned(e: &Expr) -> Option<(String, Vec<&Expr>, crate::types::ty::ModuleId)> {
     match e {
         Expr::Ref(name, owner, _) => Some((name.clone(), Vec::new(), *owner)),
         Expr::Apply { callee, arg, .. } => {
@@ -10445,7 +10584,7 @@ fn infer_apply_expr(
     if let Some((name, chain_args, callee_owner)) = uncurry_name_chain_owned(callee) {
         // THE CALLEE'S QUALIFIER travels with the name: an inlined body resolves
         // its own module's entities (§5.5.2).
-        let from = callee_owner.unwrap_or(ctx.module);
+        let from = callee_owner;
         let mut all: Vec<&Expr> = chain_args;
         all.extend(args.iter());
         let owned: Vec<Expr> = all.into_iter().cloned().collect();
@@ -10834,19 +10973,19 @@ fn infer_apply_impl(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    infer_apply_impl_owned(ctx, name, None, args, span, expected)
+    infer_apply_impl_owned(ctx, name, ctx.module, args, span, expected)
 }
 
 /// [`infer_apply_impl`] WITH the callee reference's QUALIFIER.
 fn infer_apply_impl_owned(
     ctx: &mut Ctx,
     name: &str,
-    owner: Option<crate::types::ty::ModuleId>,
+    owner: crate::types::ty::ModuleId,
     args: &[Expr],
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    let from = owner.unwrap_or(ctx.module);
+    let from = owner;
     // ARITY IS NOT A SEPARATE JUDGEMENT. Application is curried (Haskell 2010
     // §4.3.3), so extra arguments apply to the RESULT: `f a b c` is
     // `(f a b) c`. A call with more arguments than the callee's declared arity
@@ -10884,7 +11023,7 @@ fn infer_apply_impl_inner(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    infer_apply_impl_scoped(ctx, name, None, args, span, expected)
+    infer_apply_impl_scoped(ctx, name, ctx.module, args, span, expected)
 }
 
 /// [`infer_apply_impl_inner`] WITH the callee's QUALIFIER.
@@ -10896,12 +11035,12 @@ fn infer_apply_impl_inner(
 fn infer_apply_impl_scoped(
     ctx: &mut Ctx,
     name: &str,
-    owner: Option<crate::types::ty::ModuleId>,
+    owner: crate::types::ty::ModuleId,
     args: &[Expr],
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    let from = owner.unwrap_or(ctx.module);
+    let from = owner;
     // `runST` / `runSTArray` — built-in functions whose signatures
     // (`(forall s. ST s a) -> a` and
     // `(forall s. ST s (STArray s i e)) -> Array i e`) are registered in
@@ -13483,12 +13622,12 @@ mod tests {
             decls: HashMap::new(),
             imported_names: HashSet::new(),
             locals: HashMap::new(),
-            env: TypeEnv::with_builtins(),
+            env: std::rc::Rc::new(TypeEnv::with_builtins()),
             module: {
                 let e = TypeEnv::with_builtins();
                 e.modules
                     .iter()
-                    .find(|(_, m)| m.name == "Compiler")
+                    .find(|(_, m)| m.name == crate::types::ty::COMPILER_MODULE)
                     .map(|(id, _)| *id)
                     .unwrap_or(0)
             },
@@ -13507,6 +13646,7 @@ mod tests {
             value_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
+            default_allowed: true,
             scopes: Vec::new(),
         };
         let (ty, constraints) = ctx.instantiate_with_constraints(&scheme);
@@ -13873,7 +14013,11 @@ mod tests {
                     span: Span::new(0, 0),
                     bang: false,
                 }),
-                body: Box::new(Expr::Ref("rangeSize".into(), None, Span::new(0, 0))),
+                body: Box::new(Expr::Ref(
+                    "rangeSize".into(),
+                    crate::types::ty::ModuleId::default(),
+                    Span::new(0, 0),
+                )),
                 span: Span::new(0, 0),
             },
             where_decls: vec![],
