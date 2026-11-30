@@ -8791,12 +8791,15 @@ impl<'a> Lowerer<'a> {
                 call_site: self.module,
             },
         );
-        let (body_ty, record) = r.ok()?;
+        let (body_ty, record, selections) = r.ok()?;
         // KEEP THE RECORD for the rest of this lowering pass: the body has been
-        // spliced in, so its subexpressions will be asked for a type.
+        // spliced in, so its subexpressions will be asked for a type — and for
+        // the INSTANCE their calls mean. The selections come first in that
+        // question, exactly as they do for the program's own.
         for (span, ty) in record {
             self.body_value_tys.insert(span, ty);
         }
+        self.dict_selections.extend(selections);
         let _ = (class_var, sig, span, body_ty);
         Some((inst_key, ClassVarSubst::Ty(arg_vty.clone())))
     }

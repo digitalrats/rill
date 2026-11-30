@@ -3483,7 +3483,14 @@ pub(crate) fn dispatch_by_typing_body(
     from: ModuleId,
     mode: Mode,
     call: BodyTyping<'_>,
-) -> Result<(ValueTy, Vec<((usize, usize), ValueTy)>), CompileError> {
+) -> Result<
+    (
+        ValueTy,
+        Vec<((usize, usize), ValueTy)>,
+        Vec<crate::types::infer::DictSelection>,
+    ),
+    CompileError,
+> {
     let BodyTyping {
         class_name,
         ty_name,
@@ -3585,7 +3592,24 @@ pub(crate) fn dispatch_by_typing_body(
             (!contains_unresolved(&resolved, &ctx.subst)).then_some((*span, resolved))
         })
         .collect();
-    outcome.map(|ty| (ty, record))
+    // THE DICTIONARY SELECTIONS GO WITH THEM, and they are what LOWERING asks
+    // FIRST.
+    //
+    // `value_tys` is lowering's fallback ("what type is this span"); the
+    // decision of WHICH INSTANCE a call inside the body means is
+    // `dict_selections`, keyed by the same span, and lowering reads it before it
+    // ever consults a type (`recorded_selection` → `Self::value_ty_at`). Typing
+    // the body makes those decisions — `Ix` at `a := Idx`, `Ix` at `a := Idx`
+    // again for the nested `rangeSize` — and they were dropped with the context.
+    // Measured: the program's own selections (`234`, `243`) are recorded, the
+    // body's (`4536`) are not, so lowering re-derived the nested call from a
+    // type it had to guess.
+    //
+    // This is the mechanism rill already has: an instance is chosen where its
+    // type is concrete, and the CHOICE travels as data. Nothing here invents a
+    // second one.
+    let selections: Vec<crate::types::infer::DictSelection> = ctx.dict_selections.clone();
+    outcome.map(|ty| (ty, record, selections))
 }
 
 /// What a caller already knows when it asks for a method body to be typed.
