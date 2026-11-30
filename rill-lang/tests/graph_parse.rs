@@ -49,8 +49,18 @@ fn parses_main_simple() {
 }
 
 #[test]
-fn empty_program_is_rejected() {
-    assert!(parse_str("").is_err());
+fn an_empty_module_is_legal() {
+    // Haskell 2010 §5.1: `body → { impdecls }` and `decls → { }` both admit
+    // ZERO entries, so a module with no declarations is a module. This used to
+    // be rejected, which is why the Prelude's text carried a dummy
+    // `__prelude_end = ()` terminator to satisfy the parser.
+    //
+    // Refusing an empty PROGRAM is a different question, and it lives with the
+    // entry contract: `ProgramRunner` reports "`main` is not defined in this
+    // module", measured — an empty source and a `module M where` with no
+    // bindings both compile-and-run as modules and are refused as programs.
+    assert!(parse_str("").is_ok());
+    assert!(parse_str("module M where").is_ok());
 }
 
 #[test]
