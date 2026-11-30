@@ -234,24 +234,29 @@ pub enum Expr {
     /// [`Expr::Apply`] therefore always carries at least one argument; an
     /// `Apply` with an empty `args` is not a "reference", it is the malformed
     /// state this node exists to prevent.
-    /// A REFERENCE to a name, optionally QUALIFIED by the module that owns it.
+    /// A REFERENCE to a name, OWNED by the module whose text wrote it.
     ///
-    /// `owner: None` means "resolve from the module the code is being lowered
-    /// in" — the ordinary case for a name the source wrote.
+    /// THE OWNER IS ALWAYS KNOWN. A name resolves in the scope it was WRITTEN
+    /// in (§5.5.2 — an inlining site is not a scope), and that scope is a
+    /// property of the text, not of whatever module happens to be compiling it.
+    /// A body inlined from another module therefore keeps resolving its free
+    /// names in ITS own scope: the Prelude's `show x = __show_int x` reaches
+    /// `Compiler.__show_int` whether it is typed for `prelude` or inlined into
+    /// `Main`.
     ///
-    /// `owner: Some(m)` is a QUALIFIED reference, and it exists for exactly one
-    /// job: a body INLINED from another module must resolve its free names in
-    /// ITS OWN scope, not in the caller's. MEASURED: the Prelude's
-    /// `show x = __show_int x` is inlined into `Main`, and `__show_int` is
-    /// declared by `Compiler` — reachable from `prelude`, NOT from `Main`
-    /// (§5.5.2: a module never exports what it merely imports). Without
-    /// qualification the body failed with "unknown `__show_int`", and the
-    /// workaround was a RESERVED `__`-prefix arm in `resolve` that made the name
-    /// visible to every program too.
+    /// This is GHC's `Name` with its `NameSort` and `Module` attached: an
+    /// `OccName` alone cannot say which module's binding it denotes.
     ///
-    /// This is GHC's `Name` with its `NameSort`/`Module` attached: an `OccName`
-    /// alone cannot say which module's binding it denotes.
-    Ref(String, Option<crate::types::ty::ModuleId>, Span),
+    /// The field used to be `Option<ModuleId>`, where `None` meant "resolve from
+    /// the module being compiled". That spelling made the answer depend on the
+    /// READER instead of the text, and every consumer had to remember the
+    /// substitution — `owner.unwrap_or(ctx.module)`. MEASURED, seven separate
+    /// defects came from a site that forgot it (`unknown identifier __show_int`,
+    /// `unknown inRange`, `unknown rangeSize`, `unknown !`), each looking like a
+    /// different bug because none of them named the real one. A `None` that only
+    /// ever means "the current module" carries no information, so it is not a
+    /// state — it is a chore.
+    Ref(String, crate::types::ty::ModuleId, Span),
     /// Application `e a1 a2 …` — `App` in GHC Core. `args` is NEVER empty (see
     /// [`Expr::Ref`]): a bare name is a reference, not an application.
     ///
@@ -313,7 +318,17 @@ pub enum Expr {
         /// The constructor's name (`P`, `NT`, `ST`).
         ctor: String,
         /// The fields as written: name → value, in source order.
-        fields: Vec<(String, Expr)>,
+        /// The fields as written, in SOURCE order.
+        ///
+        /// A field is `Some(name)` for a record construction (`P { x = 1 }`)
+        /// and `None` for a POSITIONAL one (`P 1 2`, `(1, 2)`). The distinction
+        /// belongs to the construction, not to the field: an n-ary constructor
+        /// takes its arguments by position (Haskell 2010 §4.2.1 — `con atype₁ …
+        /// atypeₖ`), and a tuple is exactly such a constructor, so `(1, 2)` is
+        /// ONE construction of `(,)` with two positional fields — never the
+        /// curried application `((,) 1) 2`, which would make the outer node
+        /// belong to the second component.
+        fields: Vec<(Option<String>, Expr)>,
         /// Full span.
         span: Span,
     },
@@ -459,6 +474,82 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Stamp `id` on EVERY reference in this tree — see [`Decl::adopt`].
+    ///
+    /// A freshly parsed compilation unit is exactly one module (§5.1), so every
+    /// reference in it was written by that module. This walks the tree once and
+    /// records the fact, instead of leaving a placeholder that each consumer
+    /// would have to interpret.
+    pub fn adopt(&mut self, id: ModuleId) {
+        match self {
+            // A reference that ALREADY has a real owner keeps it: adoption states
+            // whose text the tree is, and a subtree generated elsewhere (a derived
+            // instance body, an inlined fragment) carries that module's stamp.
+            // Overwriting it would silently move the subtree into this module's
+            // scope — measured: a derived `Eq [a]` body's `==` was re-stamped with
+            // the program's id and became "unknown `==` in value lowering".
+            Expr::Ref(_, owner, _) => {
+                if *owner == ModuleId::default() {
+                    *owner = id;
+                }
+            }
+            Expr::Apply { callee, arg, .. } => {
+                callee.adopt(id);
+                arg.adopt(id);
+            }
+            Expr::Neg(inner, _) => inner.adopt(id),
+            Expr::Let { decls, body, .. } => {
+                for d in decls.iter_mut() {
+                    d.adopt(id);
+                }
+                body.adopt(id);
+            }
+            Expr::RecordCtor { fields, .. } => {
+                for (_, e) in fields.iter_mut() {
+                    e.adopt(id);
+                }
+            }
+            Expr::ActorParam { default, .. } => {
+                if let Some(e) = default {
+                    e.adopt(id);
+                }
+            }
+            Expr::FieldProject { record, .. } => record.adopt(id),
+            Expr::FieldUpdate { record, value, .. } => {
+                record.adopt(id);
+                value.adopt(id);
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                scrutinee.adopt(id);
+                for arm in arms.iter_mut() {
+                    for (guard, body) in arm.guards.iter_mut() {
+                        if let Some(g) = guard {
+                            g.adopt(id);
+                        }
+                        body.adopt(id);
+                    }
+                }
+            }
+            Expr::Lambda { body, .. } => body.adopt(id),
+            Expr::Annot { expr, .. } => expr.adopt(id),
+            Expr::Do { stmts, result, .. } => {
+                for stmt in stmts.iter_mut() {
+                    match stmt {
+                        DoStmt::Bind(_, e) | DoStmt::Let(_, e) | DoStmt::Stmt(e) => e.adopt(id),
+                    }
+                }
+                result.adopt(id);
+            }
+            Expr::IntegerLit(..)
+            | Expr::FractionalLit(..)
+            | Expr::Void(_)
+            | Expr::Str(..)
+            | Expr::Ch(..) => {}
+        }
+    }
+
     /// A named application of ONE argument: `Apply { callee: Ref(name), arg }`.
     ///
     /// The ONE constructor for a named call, so no caller can build an
@@ -467,9 +558,14 @@ impl Expr {
     /// A source form with several arguments is a CHAIN, not one node (Haskell
     /// 2010 §4.3.3) — use [`Self::apply_chain`], which is the only place a
     /// multi-argument spelling becomes nodes.
-    pub fn apply(name: impl Into<String>, arg: Expr, span: Span) -> Expr {
+    pub fn apply(
+        name: impl Into<String>,
+        arg: Expr,
+        owner: crate::types::ty::ModuleId,
+        span: Span,
+    ) -> Expr {
         Expr::Apply {
-            callee: Box::new(Expr::Ref(name.into(), None, span)),
+            callee: Box::new(Expr::Ref(name.into(), owner, span)),
             arg: Box::new(arg),
             span,
         }
@@ -481,13 +577,18 @@ impl Expr {
     /// Produces one [`Expr::Apply`] per argument. An EMPTY list is a bare
     /// reference (Haskell 2010 has no zero-argument application), which is why
     /// the result is an `Expr` and not an `Apply` field.
-    pub fn apply_chain(name: impl Into<String>, args: Vec<Expr>, span: Span) -> Expr {
+    pub fn apply_chain(
+        name: impl Into<String>,
+        args: Vec<Expr>,
+        owner: crate::types::ty::ModuleId,
+        span: Span,
+    ) -> Expr {
         let name: String = name.into();
         let mut it = args.into_iter();
         let Some(first) = it.next() else {
-            return Expr::Ref(name, None, span);
+            return Expr::Ref(name, owner, span);
         };
-        let mut chain = Expr::apply(name, first, span);
+        let mut chain = Expr::apply(name, first, owner, span);
         for a in it {
             // THE SPAN OF A LINK IS ITS OWN ARGUMENT'S, not the whole
             // expression's. Inference records what a POSITION is by the span it
@@ -702,6 +803,24 @@ pub struct Equation {
     pub where_decls: Vec<Decl>,
     /// Span of the whole equation.
     pub span: Span,
+}
+
+impl Equation {
+    /// Stamp `id` on this equation's guards and bodies — see [`Decl::adopt`].
+    ///
+    /// PATTERNS ARE NOT TOUCHED: a pattern binds names, it never references an
+    /// entity, so there is no owner to record in one.
+    pub fn adopt(&mut self, id: ModuleId) {
+        for (guard, body) in self.guards.iter_mut() {
+            if let Some(g) = guard {
+                g.adopt(id);
+            }
+            body.adopt(id);
+        }
+        for d in self.where_decls.iter_mut() {
+            d.adopt(id);
+        }
+    }
 }
 
 /// One constructor of a `data` declaration.
@@ -1110,6 +1229,62 @@ impl Decl {
         }
     }
 
+    /// Stamp `id` on this declaration AND on every reference it contains.
+    ///
+    /// A freshly parsed compilation unit is EXACTLY ONE module (Haskell 2010
+    /// §5.1), so every reference its text holds was written by that module —
+    /// there is nothing to infer and nothing to leave for a later pass. Stamping
+    /// the whole tree once, at registration, is what makes `Expr::Ref`'s owner a
+    /// fact rather than a value some consumer must remember to fill in.
+    ///
+    /// Bound occurrences get the same treatment: the owner is provenance ("whose
+    /// text is this?"), not a resolution hint, and a λ-parameter is as much this
+    /// module's text as the body around it.
+    pub fn adopt(&mut self, id: ModuleId) {
+        self.set_module(id);
+        match self {
+            Decl::Eval {
+                body, where_decls, ..
+            } => {
+                body.adopt(id);
+                for d in where_decls.iter_mut() {
+                    d.adopt(id);
+                }
+            }
+            Decl::Equations { equations, .. } => {
+                for eq in equations.iter_mut() {
+                    eq.adopt(id);
+                }
+            }
+            Decl::Typeclass { defaults, .. } => {
+                for (_, body) in defaults.iter_mut() {
+                    body.adopt(id);
+                }
+            }
+            Decl::Instance {
+                method_equations,
+                method_bodies,
+                ..
+            } => {
+                for (_, eqs) in method_equations.iter_mut() {
+                    for eq in eqs.iter_mut() {
+                        eq.adopt(id);
+                    }
+                }
+                for (_, body) in method_bodies.iter_mut() {
+                    body.adopt(id);
+                }
+            }
+            Decl::Signature { .. }
+            | Decl::Data { .. }
+            | Decl::Abstract { .. }
+            | Decl::TypeAlias { .. }
+            | Decl::Newtype { .. }
+            | Decl::Foreign { .. }
+            | Decl::Builtin { .. } => {}
+        }
+    }
+
     pub fn module(&self) -> ModuleId {
         match self {
             Decl::Eval { module, .. }
@@ -1363,6 +1538,19 @@ pub struct ImportItem {
 }
 
 impl Module {
+    /// Declare that every reference in this module's text was written by module
+    /// `id`.
+    ///
+    /// This is the ONE place the fact is recorded. A compilation unit is exactly
+    /// one module (Haskell 2010 §5.1) — the parser knows that before it reads a
+    /// single declaration — so ownership is not something to be inferred later
+    /// from a placeholder or from a span.
+    pub fn adopt(&mut self, id: ModuleId) {
+        for d in self.decls.iter_mut() {
+            d.adopt(id);
+        }
+    }
+
     /// The top-level declaration `name` denotes, if this module declares one.
     ///
     /// ONE lookup for every caller. It used to be `main_decl()`, which named

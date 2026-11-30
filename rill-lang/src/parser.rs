@@ -313,7 +313,7 @@ fn infix_op_from_name(name: &str) -> Option<InfixOp> {
 ///
 /// Shared by the Pratt loop and by operator sections (Haskell 2010 §3.5), so a
 /// section's body is byte-identical to the parenthesized infix spelling.
-fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr) -> Expr {
+fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr, owner: crate::types::ty::ModuleId) -> Expr {
     let span = lhs.span().merge(rhs.span());
     // Every remaining operand-taking operator is a NAME applied to both
     // operands — `a + b` IS `(+) a b` (System FC: there is no operator node in
@@ -326,7 +326,7 @@ fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr) -> Expr {
     let name = op
         .method_name()
         .expect("every remaining infix operator is a named application");
-    Expr::apply_chain(name.to_string(), vec![lhs, rhs], span)
+    Expr::apply_chain(name.to_string(), vec![lhs, rhs], owner, span)
 }
 
 /// The parameter name a section lambda binds.
@@ -1117,6 +1117,47 @@ impl<'a> Parser<'a> {
                 let mut listed: Vec<String> = Vec::new();
                 if self.peek().tok != Tok::RParen {
                     loop {
+                        // A PARENTHESISED OPERATOR is a name: `(!)` is the
+                        // array accessor, spelled with brackets because an
+                        // operator cannot start an identifier (§4.4.2). §5.2's
+                        // list names entities, and an operator is one.
+                        if self.peek().tok == Tok::LParen {
+                            self.bump();
+                            let op = if let Some(spelled) = bare_operator_name(&self.peek().tok) {
+                                self.bump();
+                                spelled.to_string()
+                            } else {
+                                self.expect_ident()?.0
+                            };
+                            self.eat(&Tok::RParen)?;
+                            listed.push(op);
+                            if self.peek().tok == Tok::Comma {
+                                self.bump();
+                                continue;
+                            }
+                            break;
+                        }
+                        // §5.2 form 3: `module M` re-exports EVERY entity `M`
+                        // exports. The entry is recorded with the marker
+                        // `exports_name` recognises, so one list holds both
+                        // declared names and re-exports.
+                        if self.peek().tok == Tok::KwModule {
+                            self.bump();
+                            let (mname, _) = self.expect_ident()?;
+                            let mut full = mname;
+                            while self.peek().tok == Tok::Dot {
+                                self.bump();
+                                let (part, _) = self.expect_ident()?;
+                                full.push('.');
+                                full.push_str(&part);
+                            }
+                            listed.push(crate::types::ty::reexport_entry(&full));
+                            if self.peek().tok == Tok::Comma {
+                                self.bump();
+                                continue;
+                            }
+                            break;
+                        }
                         let (name, _) = self.expect_ident()?;
                         // A dotted qualifier (`M.x`) or a trailing `(..)`: the
                         // list is a selection of NAMES this module declares, so
@@ -1187,12 +1228,12 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if decls.is_empty() {
-            return Err(CompileError::Parse {
-                msg: "empty program (expected at least one definition)".into(),
-                span: self.peek().span,
-            });
-        }
+        // AN EMPTY MODULE IS LEGAL (Haskell 2010 §5.1: a module declares what it
+        // declares, and declaring nothing is not an error). This check used to
+        // reject it, and the compiler's own modules worked around the rejection
+        // by ending their text with a dummy binding (`__prelude_end = ()`) whose
+        // only purpose was to make the list non-empty. A requirement that exists
+        // only to satisfy the parser is not a requirement of the language.
         Ok(Module {
             module,
             exports,
@@ -2935,7 +2976,7 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::Backtick)?;
                 let rhs = self.parse_expr(r_bp, no_comma)?;
                 let span = lhs.span().merge(rhs.span());
-                lhs = Expr::apply_chain(name, vec![lhs, rhs], span);
+                lhs = Expr::apply_chain(name, vec![lhs, rhs], self.module_id, span);
                 continue;
             }
             let rhs = self.parse_expr(r_bp, no_comma)?;
@@ -2963,7 +3004,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            lhs = desugar_infix_op(op, lhs, rhs);
+            lhs = desugar_infix_op(op, lhs, rhs, self.module_id);
         }
         // `e :: T` — an expression type annotation (Haskell 2010 §3.12:
         // `exp → infixexp :: [context =>] type`). The annotated side is an
@@ -3192,7 +3233,8 @@ impl<'a> Parser<'a> {
                         // The scrutinee name is `$`-prefixed so no source
                         // identifier can capture it.
                         Some(pat) => {
-                            let scrutinee = Expr::Ref(param.name.clone(), None, level_span);
+                            let scrutinee =
+                                Expr::Ref(param.name.clone(), self.module_id, level_span);
                             Expr::Lambda {
                                 param: Box::new(param.clone()),
                                 body: Box::new(Expr::Match {
@@ -3247,7 +3289,7 @@ impl<'a> Parser<'a> {
                     return Ok(ctor);
                 }
                 if self.peek().tok == Tok::Dot {
-                    let proj = self.parse_field(Expr::Ref(name, None, t.span), start)?;
+                    let proj = self.parse_field(Expr::Ref(name, self.module_id, t.span), start)?;
                     if is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                         // `k.unKleisli p.first` — apply a field projection as
                         // the callee (field access binds tighter than
@@ -3276,9 +3318,9 @@ impl<'a> Parser<'a> {
                     // instead of leaving it to the reader.
                     debug_assert!(!args.is_empty(), "Apply requires at least one argument");
                     let span = t.span.merge(args.last().unwrap().span());
-                    Ok(Expr::apply_chain(name, args, span))
+                    Ok(Expr::apply_chain(name, args, self.module_id, span))
                 } else {
-                    Ok(Expr::Ref(name, None, t.span))
+                    Ok(Expr::Ref(name, self.module_id, t.span))
                 }
             }
             _ => self.parse_atom(false),
@@ -3443,7 +3485,10 @@ impl<'a> Parser<'a> {
     /// detached form to return.
     fn parse_ctor_fields(&mut self, ctor: String, start: usize) -> Result<Expr, CompileError> {
         self.eat(&Tok::LBrace)?;
-        let mut fields: Vec<(String, Expr)> = Vec::new();
+        // A RECORD construction: every field is NAMED. Positional
+        // constructions are built as `CtorApp`-shaped `RecordCtor`s with
+        // `None` names (see the tuple and constructor paths).
+        let mut fields: Vec<(Option<String>, Expr)> = Vec::new();
         if self.peek().tok == Tok::RBrace {
             self.bump();
             return Ok(Expr::RecordCtor {
@@ -3462,7 +3507,7 @@ impl<'a> Parser<'a> {
             self.brace_value_ok = true;
             let val = self.parse_expr(0, true);
             self.brace_value_ok = was;
-            fields.push((key, val?));
+            fields.push((Some(key), val?));
             if self.peek().tok == Tok::Comma {
                 self.bump();
                 if self.peek().tok == Tok::RBrace {
@@ -3517,7 +3562,7 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 })
             }
-            Tok::Plus => Ok(Expr::Ref("+".into(), None, t.span)),
+            Tok::Plus => Ok(Expr::Ref("+".into(), self.module_id, t.span)),
             Tok::Minus => {
                 // A `-` directly attached to a number is a negative literal
                 // (applying unary minus to the literal); a separated `-` is the
@@ -3527,7 +3572,7 @@ impl<'a> Parser<'a> {
                 // next token. A number directly attached (no whitespace) is a
                 // negative literal.
                 let Some(next) = self.toks.get(self.pos) else {
-                    return Ok(Expr::Ref("-".into(), None, t.span));
+                    return Ok(Expr::Ref("-".into(), self.module_id, t.span));
                 };
                 if matches!(next.tok, Tok::Int(_) | Tok::FractionalLit(..))
                     && next.span.start == t.span.end
@@ -3546,25 +3591,26 @@ impl<'a> Parser<'a> {
                             Box::new(Expr::IntegerLit(v.clone(), next.span)),
                             t.span,
                         )),
-                        _ => Ok(Expr::Ref("-".into(), None, t.span)),
+                        _ => Ok(Expr::Ref("-".into(), self.module_id, t.span)),
                     }
                 } else {
-                    Ok(Expr::Ref("-".into(), None, t.span))
+                    Ok(Expr::Ref("-".into(), self.module_id, t.span))
                 }
             }
-            Tok::Star => Ok(Expr::Ref("*".into(), None, t.span)),
-            Tok::Slash => Ok(Expr::Ref("/".into(), None, t.span)),
-            Tok::Percent => Ok(Expr::Ref("%".into(), None, t.span)),
-            Tok::Hash => Ok(Expr::Ref("#".into(), None, t.span)),
+            Tok::Star => Ok(Expr::Ref("*".into(), self.module_id, t.span)),
+            Tok::Slash => Ok(Expr::Ref("/".into(), self.module_id, t.span)),
+            Tok::Percent => Ok(Expr::Ref("%".into(), self.module_id, t.span)),
+            Tok::Hash => Ok(Expr::Ref("#".into(), self.module_id, t.span)),
             Tok::Ident(name) => {
                 // `true` / `false` resolve to the constructors `True` /
                 // `False` they name (the Report's spelling is canonical).
                 let name = ctor_alias(&name).to_string();
                 if self.peek().tok == Tok::Dot {
-                    let proj = self.parse_field(Expr::Ref(name, None, t.span), t.span.start)?;
+                    let proj =
+                        self.parse_field(Expr::Ref(name, self.module_id, t.span), t.span.start)?;
                     Ok(proj)
                 } else {
-                    Ok(Expr::Ref(name, None, t.span))
+                    Ok(Expr::Ref(name, self.module_id, t.span))
                 }
             }
             Tok::LParen => {
@@ -3592,7 +3638,7 @@ impl<'a> Parser<'a> {
                     }
                     self.eat(&Tok::RParen)?;
                     let ctor = crate::types::ty::tuple_ctor_name(commas + 1);
-                    let callee = Expr::Ref(ctor, None, self.span_from(start));
+                    let callee = Expr::Ref(ctor, self.module_id, self.span_from(start));
                     // `(,) 1.0 2.0` applies the constructor, exactly like any
                     // other named constructor in value position.
                     if !arg_list
@@ -3615,7 +3661,8 @@ impl<'a> Parser<'a> {
                     let start = t.span.start;
                     self.bump(); // the operator token
                     self.bump(); // the `)`
-                    let callee = Expr::Ref(op_name.to_string(), None, self.span_from(start));
+                    let callee =
+                        Expr::Ref(op_name.to_string(), self.module_id, self.span_from(start));
                     // `(++) xs ys` applies the operator value, exactly like
                     // `(+) 1.0 2.0`. As an argument (`f (++)`), the callee is
                     // the whole atom.
@@ -3659,14 +3706,19 @@ impl<'a> Parser<'a> {
                         let param = implicit_section_param();
                         let op = infix_op_from_name(op_name)
                             .expect("a bare operator name always maps to an InfixOp");
-                        let body =
-                            desugar_infix_op(op, Expr::Ref(param.clone(), None, t.span), operand);
+                        let body = desugar_infix_op(
+                            op,
+                            Expr::Ref(param.clone(), self.module_id, t.span),
+                            operand,
+                            self.module_id,
+                        );
                         return self.finish_section(start, param, body, arg_list);
                     }
                     // `(op e1 e2 …)`: the operator is a first-class function and
                     // the group is an ordinary application of it. `(% 1 2)` is
                     // `((% 1) 2)`, exactly the curried form GHC measures.
-                    let callee = Expr::Ref(op_name.to_string(), None, self.span_from(start));
+                    let callee =
+                        Expr::Ref(op_name.to_string(), self.module_id, self.span_from(start));
                     let mut args = vec![operand];
                     while is_juxtaposition_arg_start(self.toks, self.pos, self.group_depth > 0) {
                         args.push(self.parse_atom(true)?);
@@ -3692,7 +3744,12 @@ impl<'a> Parser<'a> {
                     let param = implicit_section_param();
                     let op = infix_op_from_name(op_name)
                         .expect("a bare operator name always maps to an InfixOp");
-                    let body = desugar_infix_op(op, inner, Expr::Ref(param.clone(), None, t.span));
+                    let body = desugar_infix_op(
+                        op,
+                        inner,
+                        Expr::Ref(param.clone(), self.module_id, t.span),
+                        self.module_id,
+                    );
                     return self.finish_section(start, param, body, arg_list);
                 }
                 let inner = self.parse_expr(0, false)?;
@@ -3729,8 +3786,11 @@ impl<'a> Parser<'a> {
                     // literal is an application of one.
                     {
                         let span = self.span_from(start);
-                        let callee =
-                            Expr::Ref(crate::types::ty::tuple_ctor_name(items.len()), None, span);
+                        let callee = Expr::Ref(
+                            crate::types::ty::tuple_ctor_name(items.len()),
+                            self.module_id,
+                            span,
+                        );
                         Expr::apply_to(callee, items, span)
                     }
                 } else {
@@ -3779,7 +3839,11 @@ impl<'a> Parser<'a> {
                 let span = self.span_from(start);
                 if self.peek().tok == Tok::RBracket {
                     self.bump();
-                    return Ok(Expr::Ref(crate::types::ty::LIST_TY.to_string(), None, span));
+                    return Ok(Expr::Ref(
+                        crate::types::ty::LIST_TY.to_string(),
+                        self.module_id,
+                        span,
+                    ));
                 }
                 let mut elems = Vec::new();
                 loop {
@@ -3807,9 +3871,10 @@ impl<'a> Parser<'a> {
                 // wraps it in `cons`. The span of a link is its own ARGUMENT's
                 // (`apply_chain` documents why), so each element keeps the
                 // position inference recorded it at.
-                let mut acc = Expr::Ref(crate::types::ty::LIST_TY.to_string(), None, span);
+                let mut acc =
+                    Expr::Ref(crate::types::ty::LIST_TY.to_string(), self.module_id, span);
                 for elem in elems.into_iter().rev() {
-                    acc = Expr::apply_chain("cons", vec![elem, acc], span);
+                    acc = Expr::apply_chain("cons", vec![elem, acc], self.module_id, span);
                 }
                 Ok(acc)
             }
@@ -3856,6 +3921,10 @@ pub fn parse_with_module(
     parser.module_id = module;
     let mut program = parser.parse_program()?;
     desugar_program(&mut program);
+    // A COMPILATION UNIT IS ONE MODULE: the caller issued `module` for this
+    // text, so every reference in it is that module's. Recorded once, here,
+    // where the parser is the only thing that knows the text as a whole.
+    program.adopt(module);
     Ok(program)
 }
 
@@ -4571,9 +4640,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_program() {
-        // Decl-less input is still rejected (the empty-program rule stays).
-        assert!(parse(&tokenize("").unwrap(), "".as_bytes()).is_err());
+    fn an_empty_module_is_legal_but_a_stray_expression_is_not() {
+        // Haskell 2010 §5.1: a module's declaration list may be EMPTY —
+        // `body → { impdecls }` and `decls → { }` both admit zero entries, so
+        // `module M where` with nothing after it is a module. This used to be
+        // rejected, which is why the Prelude's text carried a dummy
+        // `__prelude_end = ()` "syntax terminator": the rule created work for
+        // every module that genuinely has no top-level bindings.
+        assert!(parse(&tokenize("").unwrap(), "".as_bytes()).is_ok());
+        assert!(parse(
+            &tokenize("module M where").unwrap(),
+            "module M where".as_bytes()
+        )
+        .is_ok());
+        // An expression is not a declaration: `_ * 0.5` has no `=`, so it is a
+        // parse error whatever the module holds.
         assert!(parse(&tokenize("_ * 0.5").unwrap(), "_ * 0.5".as_bytes()).is_err());
     }
 
@@ -4737,7 +4818,7 @@ mod tests {
             Expr::RecordCtor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 1);
-                assert_eq!(fields[0].0, "channels");
+                assert_eq!(fields[0].0.as_deref(), Some("channels"));
                 assert!(matches!(&fields[0].1, Expr::IntegerLit(v, _) if *v == 3.into()));
             }
             other => panic!("expected RecordCtor, got {other:?}"),
@@ -4759,12 +4840,12 @@ mod tests {
         match body("main = mixer { ch = Inner { vol = 0.8 } }") {
             Expr::RecordCtor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
-                assert_eq!(fields[0].0, "ch");
+                assert_eq!(fields[0].0.as_deref(), Some("ch"));
                 match &fields[0].1 {
                     Expr::RecordCtor { ctor, fields, .. } => {
                         assert_eq!(ctor, "Inner");
                         assert_eq!(fields.len(), 1);
-                        assert_eq!(fields[0].0, "vol");
+                        assert_eq!(fields[0].0.as_deref(), Some("vol"));
                     }
                     other => panic!("expected nested RecordCtor, got {other:?}"),
                 }
@@ -4790,8 +4871,8 @@ mod tests {
             Expr::RecordCtor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 2);
-                assert_eq!(fields[0].0, "channels");
-                assert_eq!(fields[1].0, "gain");
+                assert_eq!(fields[0].0.as_deref(), Some("channels"));
+                assert_eq!(fields[1].0.as_deref(), Some("gain"));
             }
             other => panic!("expected RecordCtor, got {other:?}"),
         }

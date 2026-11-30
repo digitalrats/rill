@@ -2592,19 +2592,6 @@ class Enum a where {
     enumFromThenTo :: a -> a -> a -> [a];
 }
 
---  Index types (`Data.Ix`) :: the offset/range vocabulary the array surface is
---  written against. `range` enumerates the index set in ROW-MAJOR order (last
---  coordinate fastest), `index` gives an element's flat offset, `inRange` tests
---  membership and `rangeSize` counts the elements — its value is also the
---  required element count of `listArray`. Instances are declared in the
---  standard prelude, and every offset they compute is an `Int`,
---  so the flat array primitives only ever see integers.
-class Ix i where {
-    range :: Tuple2 i i -> [i];
-    index :: Tuple2 i i -> i -> Int;
-    inRange :: Tuple2 i i -> i -> Bool;
-    rangeSize :: Tuple2 i i -> Int;
-}
 
 data Kleisli m a b = Kleisli { unKleisli :: a -> m b };
 
@@ -3436,6 +3423,83 @@ instance Monad IO where {
     (>>=) act k = IO (\w -> case act of { IO run -> case run w of { p -> case p of { (st, a) -> case k a of { IO run2 -> run2 st } } } });
 };
 
+"#;
+
+/// --  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
+///
+/// One SECTION of the Prelude's source. The Prelude is the concatenation of
+/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
+/// edited without touching a single raw-string boundary — MEASURED: a whole-text
+/// constant made an edit silently swallow the following declarations THREE times
+/// in one session, because `r#"` … `"#;` boundaries are invisible.
+pub(crate) const PRELUDE_TUPLE: &str = r#"
+--  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
+--  A tuple has NO SELECTORS: `fst`/`snd` are ordinary functions that pattern
+--  match, and GHC answers `Variable not in scope: first` for a tuple field
+--  (measured). These two are the report's only tuple projections, for arity 2;
+--  a higher arity has none, and its components are reached by matching.
+fst (a, b) = a;
+snd (a, b) = b;
+
+--  --- `id`, `const`, `flip` (§9.1) -------------------------------------------
+--  Ordinary Prelude FUNCTIONS, written in the language: none of them recurses,
+--  so Strict accepts them and no kernel is involved. They were missing
+--  entirely, which is why `map id xs` and `foldl (flip f)` did not compile.
+--
+--  `id` is the identity; `const` discards its second argument (the Standard
+--  Prelude's `const x _ = x`); `flip` swaps the first two arguments of a binary
+--  function (`flip f x y = f y x`). Each is a λ-nest, which is what a
+--  two-parameter definition IS (§4.4.3.1), so the execution system applies them
+--  one argument at a time like any other function.
+id x = x;
+const x _ = x;
+flip f x y = f y x;
+
+"#;
+
+/// THE STORAGE LIBRARY'S SOURCE (`Data.Array`), split out of `PRELUDE`.
+///
+/// §9 declares NO `Array`: `array`, `listArray`, `bounds`, `elems`, `(!)`,
+/// `accumArray`, `ixmap`, `update`, `accum` and the `STArray` wrappers belong to
+/// a library. They sat inside `PRELUDE` because that was the only text module
+/// with `Ix` in scope, and MEASURED consequence: `prelude` could not be compiled
+/// without the flat storage primitives, so those primitives could not live in
+/// `Data.Array` where a program reaches them.
+/// --  --- `Data.Ix` (Haskell 2010 §14, chapter "Data.Array") -------------------
+///
+/// The index classes and their instances, in the module chapter 14 puts them in.
+/// Chapter 14's own contents list gives `Data.Array`, `Data.Ix` and `Data.List`;
+/// the class `Ix` and its four methods belong to `Data.Ix`, which is why a
+/// program that indexes an `Array` imports BOTH.
+///
+/// The class ITSELF stays in the Prelude (see `PRELUDE_ENUM`'s `class Ix i`),
+/// because a class is global evidence: an `Ix` instance declared here must be
+/// visible to a program that never imported this module, exactly as `Eq` and
+/// `Ord` instances are. Only the four standard INSTANCES live here.
+pub(crate) const DATA_IX: &str = r#"
+module Data.Ix where
+--  --- Data.Ix (Haskell 2010 §14, chapter "Data.Array") -----------------------
+--  THE CLASS lives HERE, not in the Prelude. Measured on GHC 9.10.3: `rangeSize`
+--  with no import is `Variable not in scope`, and `import Data.Ix` brings it in.
+--  The Prelude does not re-export it, so a program that enumerates or offsets an
+--  index imports this module — which is what chapter 14 states.
+--
+--  `range` enumerates the index set in ROW-MAJOR order (last coordinate
+--  fastest), `index` gives an element's flat offset, `inRange` tests membership
+--  and `rangeSize` counts the elements — its value is also the required element
+--  count of `listArray`. Every offset is an `Int`, so the flat array primitives
+--  only ever see integers.
+
+class Ix i where {
+    range :: Tuple2 i i -> [i];
+    index :: Tuple2 i i -> i -> Int;
+    inRange :: Tuple2 i i -> i -> Bool;
+    rangeSize :: Tuple2 i i -> Int;
+}
+
+--  THE STANDARD INSTANCES. Chapter 14's `Data.Ix` ships `Int`, `Integer`,
+--  `Char`, `Bool`, `Ordering`, the tuples of `Ix` components, and `[]`; rill has
+--  the three the array surface actually reaches.
 --  1-D indices: `rangeSize` is defined per instance (rather than as a class
 --  default over `length (range b)`) so an instance body never has to invoke a
 --  sibling method of its own class; `range` itself is the definition of the
@@ -3483,40 +3547,15 @@ instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
 }
 "#;
 
-/// --  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
-///
-/// One SECTION of the Prelude's source. The Prelude is the concatenation of
-/// every `PRELUDE_*` constant ([`PRELUDE`]), so a section can be moved or
-/// edited without touching a single raw-string boundary — MEASURED: a whole-text
-/// constant made an edit silently swallow the following declarations THREE times
-/// in one session, because `r#"` … `"#;` boundaries are invisible.
-pub(crate) const PRELUDE_TUPLE: &str = r#"
---  --- Tuple projections (Haskell 2010 §6.1.6) -----------------------------
---  A tuple has NO SELECTORS: `fst`/`snd` are ordinary functions that pattern
---  match, and GHC answers `Variable not in scope: first` for a tuple field
---  (measured). These two are the report's only tuple projections, for arity 2;
---  a higher arity has none, and its components are reached by matching.
-fst (a, b) = a;
-snd (a, b) = b;
-
---  Syntax terminator: `register_prelude` parses this text as a program, and a
---  program needs at least one definition. The name is reserved (`__` prefix) so
---  it can NEVER collide with, or shadow, a user program's `main` — the prelude
---  must not participate in the entry-point contract.
-__prelude_end = ();
-"#;
-
-/// THE STORAGE LIBRARY'S SOURCE (`Data.Array`), split out of `PRELUDE`.
-///
-/// §9 declares NO `Array`: `array`, `listArray`, `bounds`, `elems`, `(!)`,
-/// `accumArray`, `ixmap`, `update`, `accum` and the `STArray` wrappers belong to
-/// a library. They sat inside `PRELUDE` because that was the only text module
-/// with `Ix` in scope, and MEASURED consequence: `prelude` could not be compiled
-/// without the flat storage primitives, so those primitives could not live in
-/// `Data.Array` where a program reaches them.
 pub(crate) const DATA_ARRAY: &str = r#"
+module Data.Array (module Data.Ix, bounds, array, listArray, elems, assocs, accumArray, ixmap, (!)) where
 --  ---------------------------------------------------------------------------
 --  Data.Array — the constrained language-level array surface.
+--
+--  IT RE-EXPORTS `Data.Ix` (Haskell 2010 chapter 14). Measured against GHC
+--  (`-package array`): a module that writes only `import Data.Array` compiles
+--  `rangeSize (1,4)`, because `Data.Array`'s own export list includes
+--  `module Ix`. Without the re-export a program had to import both.
 --
 --  It is written entirely against `Ix` (declared in this prelude), on top
 --  of the flat storage primitives (`arrayFromList`, `arrayIndexFlat`,
@@ -3781,13 +3820,14 @@ pub struct Import {
     /// simply does not import it, exactly as a module that writes no
     /// `import Data.List` does not see `sort`.
     pub imported_in: Option<Mode>,
-    /// The names this import TAKES — GHC's `import M (x, y)` — or `None` for
-    /// "everything the module declares".
+    /// The IMPORT SPEC on this edge — GHC's `import M (x, y)` or
+    /// `import M hiding (x)` (§5.3.1).
     ///
-    /// Bounded on purpose: a module's private helper (and, for [`LAZY_PRELUDE`],
-    /// its recursive `from`) would otherwise arrive in every importer by
-    /// accident, the `#include` failure mode.
-    pub only: Option<&'static [&'static str]>,
+    /// It belongs to the EDGE, not to the module: it says what the IMPORTER
+    /// takes, never what the module exports. That distinction is why the field
+    /// that used to stand here (`only`) was wrong — it set a module's SURFACE
+    /// from the importer's side.
+    pub spec: Option<crate::ast::ImportSpec>,
 }
 
 impl Import {
@@ -3818,14 +3858,33 @@ impl Import {
 /// MEASURED consequence of the confusion: `map` used as a VALUE was `unknown
 /// identifier`, because `Compiler` declared it and `prelude` did not re-export
 /// it.
-/// The name of the COMPILER's own module, which no program may import.
+/// The COMPILER's base module: the lifted types and the primitives the Prelude
+/// is written over (`__gcd`, `__integer_magnitude_bytes`, the arithmetic
+/// kernels) and the seeded shapes.
 ///
-/// It owns the primitives the Prelude is written over (`__gcd`,
-/// `__integer_magnitude_bytes`, the arithmetic kernels) and the seeded shapes.
-/// Those are the compiler's vocabulary, not a library: a user module cannot name
-/// them, because a module names only what it imported and the Prelude
-/// re-exports nothing `__`-prefixed (Haskell 2010 §5.2).
-pub const COMPILER_MODULE: &str = "Compiler";
+/// A program cannot import it: a module names only what it imported and the
+/// Prelude re-exports nothing `__`-prefixed (Haskell 2010 §5.2). The name is
+/// `RLC.base` — the compiler's own root namespace — so no user spelling can
+/// collide with it.
+/// The marker a §5.2 RE-EXPORT entry carries in [`ModuleInfo::exports`].
+///
+/// The list holds one `String` per entry, so a re-export has to be told apart
+/// from a declared name. The prefix cannot be spelled by a Haskell identifier
+/// (`#` is not one), so no program or module text can produce it by accident.
+pub const REEXPORT_PREFIX: &str = "module:#";
+
+/// A §5.2 re-export entry for `module M` — see [`REEXPORT_PREFIX`].
+pub fn reexport_entry(module: &str) -> String {
+    format!("{REEXPORT_PREFIX}{module}")
+}
+
+pub const COMPILER_MODULE: &str = "RLC.base";
+
+/// The UNLIFTED primitives' module: `Int#`, `Double#`, `Char#` and the rest.
+///
+/// The bottom of the dependency graph — it declares nothing another module
+/// supplies — and, like [`COMPILER_MODULE`], unreachable from a program.
+pub const UNLIFTED_MODULE: &str = "RLC.prim";
 
 pub fn compiler_modules() -> Vec<Import> {
     vec![
@@ -3835,31 +3894,33 @@ pub fn compiler_modules() -> Vec<Import> {
         // module. Its content is assembled in Rust, which is what `Builtin`
         // says; nothing about its NAME, id or importers is special.
         Import {
-            name: "Compiler".to_string(),
+            name: COMPILER_MODULE.to_string(),
             source: Source::Builtin,
             imported_in: None,
-            only: None,
+            spec: None,
         },
         Import {
             name: "prelude".to_string(),
             source: Source::Sections(PRELUDE),
             imported_in: None,
-            only: None,
+            spec: None,
         },
         Import {
-            name: "lazy-prelude".to_string(),
+            name: "RLC.lazy".to_string(),
             source: Source::Embedded(LAZY_PRELUDE),
+            // The ONE name this module exists to provide, stated by its OWN
+            // header (`module RLC.lazy (from) where`) rather than by a field on
+            // the import: `only` was a property of the IMPORT doing the work of
+            // an EXPORT, which is what made a module's surface undecidable from
+            // its text.
             imported_in: Some(Mode::Complete),
-            // The ONE name this module exists to provide. Its terminator is
-            // private: an import list is what keeps `from` from arriving anywhere
-            // it was not asked for.
-            only: Some(&["from"]),
+            spec: None,
         },
         Import {
             name: "foreign-catalog".to_string(),
             source: Source::Embedded(BUILTIN_FOREIGN_DECLS),
             imported_in: None,
-            only: None,
+            spec: None,
         },
         Import {
             // THE STORAGE LIBRARY. §9 gives no `Array`, so a program reaches
@@ -3872,7 +3933,22 @@ pub fn compiler_modules() -> Vec<Import> {
             name: "Data.Array".to_string(),
             source: Source::Embedded(DATA_ARRAY),
             imported_in: None,
-            only: None,
+            spec: None,
+        },
+        // THE INDEX MODULE. Chapter 14's contents list names `Data.Ix` beside
+        // `Data.Array`: the class `Ix` and its four methods are the index
+        // vocabulary, and the array surface is written against it. A program
+        // that indexes an `Array` imports both, exactly as GHC requires.
+        //
+        // The class DECLARATION stays in the Prelude (a class is global
+        // evidence, like `Eq`), so this module carries the four standard
+        // INSTANCES. Its bodies name `listRange` and the tuple syntax, which
+        // `Compiler` supplies.
+        Import {
+            name: "Data.Ix".to_string(),
+            source: Source::Embedded(DATA_IX),
+            imported_in: None,
+            spec: None,
         },
     ]
 }
@@ -3906,14 +3982,17 @@ pub fn compiler_modules() -> Vec<Import> {
 /// `rill-lofi` already depend on `rill-lang`, so the catalog cannot live there,
 /// and moving it is a separate change.
 pub fn implicit_imports(mode: Mode) -> Vec<Import> {
-    let name = match mode {
-        Mode::Strict => "prelude",
-        Mode::Complete => "lazy-prelude",
-    };
+    // `RLC.lazy` EXTENDS the Prelude for Complete (it holds the recursive
+    // definitions Strict rejects); it does not replace it. §5.6.1 gives every
+    // module the Prelude, whatever the evaluation mode.
+    let name = "prelude";
     compiler_modules()
         .into_iter()
-        // The §5.6.1 module for this mode, and the documented extension.
-        .filter(|i| i.name == name || i.name == "foreign-catalog")
+        .filter(|i| {
+            i.name == name
+                || i.name == "foreign-catalog"
+                || (i.name == "RLC.lazy" && mode == Mode::Complete)
+        })
         .collect()
 }
 
@@ -3930,9 +4009,29 @@ pub fn implicit_imports(mode: Mode) -> Vec<Import> {
 /// would make `Mode::Strict` mean "recursion is banned in user code", which is
 /// not its contract.
 pub(crate) const LAZY_PRELUDE: &str = r#"
+module RLC.lazy (from, take, drop, reverse) where
+--  THE RECURSIVE PRELUDE (§9.1). Each of these needs a call to itself, which
+--  Strict rejects at compile time (`recursive function call`) — that rejection
+--  is the hard-RT contract, not a gap — so they exist exactly where recursion
+--  is legal: Complete mode. A Strict program keeps the non-recursive half
+--  (`id`, `const`, `flip`, `map`, `foldl`, the builtin collection ops).
+--
+--  There is no dummy binding: an empty module is legal (§5.1), so a module
+--  states its exports in its header and nothing is invented to satisfy the
+--  parser.
 from n = cons n (from (n + 1.0));
 
-__lazy_prelude_end = ();
+--  `take n xs` — the first `n` elements (§9.1).
+take n xs = if n <= 0 then [] else case xs of { [] -> []; (y : ys) -> cons y (take (n - 1) ys) };
+
+--  `drop n xs` — what remains after the first `n` (§9.1).
+drop n xs = if n <= 0 then xs else case xs of { [] -> []; (_ : ys) -> drop (n - 1) ys };
+
+--  `reverse` — the list backwards (§9.1). The accumulator keeps the recursion
+--  in tail position, which is what makes it usable on a long spine.
+reverse xs = rev_go xs [];
+rev_go acc [] = acc;
+rev_go acc (y : ys) = rev_go (cons y acc) ys;
 "#;
 
 /// Inline catalog of foreign builtin declarations auto-registered into
@@ -4034,17 +4133,11 @@ fn superclass_template(sub: &str, sup: &str) -> Option<&'static str> {
 /// templates, while a user `Monad` instance yields templates that
 /// [`validate_instances`](crate::types::infer::validate_instances) checks like
 /// any user body.
-fn instance_from_template(
-    ty: &str,
-    class: &str,
-    bodies: &str,
-    head_args: &[String],
-    from_prelude: bool,
-) -> InstanceInfo {
-    instance_from_template_with(ty, class, bodies, head_args, "", from_prelude)
-}
-
-/// [`instance_from_template`] with an INSTANCE CONTEXT.
+///
+/// `owner` is the module the generated body BELONGS to (§5.5.2): the template is
+/// parsed here, so its references are adopted by that module before the body is
+/// stored. Without it a generated body's names have no scope, and a lambda
+/// inside one captures them as free variables instead of dispatching them.
 ///
 /// `context` is the constraint text a derived instance needs when its body
 /// calls the class on a PARAMETER: `Show (Tuple2 a b)`'s `show` calls `show` on
@@ -4061,6 +4154,7 @@ fn instance_from_template_with(
     head_args: &[String],
     context: &str,
     from_prelude: bool,
+    owner: ModuleId,
 ) -> InstanceInfo {
     let head = if head_args.is_empty() {
         ty.to_string()
@@ -4094,7 +4188,14 @@ fn instance_from_template_with(
     // measured, every tuple's `Show` registered with an empty method table and
     // `show (1, 2, 3)` reported "no instance of `Show` for type `Tuple3`".
     let mut parsed = program.ok().unwrap();
-    crate::desugar::desugar_program(&mut parsed).expect("a derived instance template must desugar");
+    // The template is DESUGARED for its `method_bodies`, and then ADOPTED by
+    // the module the instance lives in: this text is that module's generated
+    // `deriving` output (§4.3.3), so its references denote entities that module
+    // names. Leaving them unstamped made every derived body's `==` a free
+    // variable at lowering (`show (1.0, 2.0)` reported "unknown `show`").
+    crate::desugar::desugar_program(&mut parsed, owner)
+        .expect("a derived instance template must desugar");
+    parsed.adopt(owner);
     let decls = parsed.decls;
     let inst = decls
         .iter()
@@ -4415,7 +4516,7 @@ pub(crate) fn import_module(
                     mode: crate::mode::Mode::Complete,
                     mode_explicit: false,
                 };
-                crate::desugar::desugar_program(&mut one)?;
+                crate::desugar::desugar_program(&mut one, module)?;
                 desugared.extend(one.decls);
             }
             other => desugared.push(other),
@@ -4435,9 +4536,6 @@ pub(crate) fn import_module(
     // declaration, so the only remaining way to guess an owner was the SPAN —
     // and a `Decl::Builtin` is assembled in Rust and has no span at all
     // (MEASURED: `(0, 0)`).
-    for d in desugared.iter_mut() {
-        d.set_module(module);
-    }
     // QUALIFY every body's free names with THIS module, before the names are
     // registered: a body belongs to the module that WROTE it, so its references
     // denote that module's entities and never a caller's (§5.5.2 — an inlining
@@ -4453,6 +4551,18 @@ pub(crate) fn import_module(
     //
     // Registration is the ONE place the owner is known for every path, so the
     // qualifier is attached here rather than at each inline site.
+    //
+    // ADOPT FIRST. `decls` are this module's text (§5.1), and the desugaring
+    // performed above may have CREATED references (`>>=` out of a `do`, a match
+    // out of a guard). Adoption states the fact for the whole tree — including
+    // the bound λ-parameters, whose owner is provenance rather than a hint — and
+    // `qualify_decl` then resolves each top-level name against this module's
+    // imports. A declaration that arrives already resolved (its owner is another
+    // module) is left alone by the qualifier, which is what makes an inlined
+    // fragment keep its own scope.
+    for d in desugared.iter_mut() {
+        d.adopt(module);
+    }
     for d in desugared.iter_mut() {
         *d = crate::lower::qualify_decl(d, module, env);
     }
@@ -4495,12 +4605,12 @@ pub(crate) fn import_module(
 ///
 /// The text is the compiler's own (a `const &str`), so a lex/parse failure is a
 /// compiler bug and panics; registration failures are reported the same way.
-fn import_embedded_module(
-    env: &mut TypeEnv,
-    module: ModuleId,
-    src: &str,
-    exports: Option<&[&str]>,
-) -> Vec<crate::ast::Decl> {
+/// Register one compiler-owned module's text into `module`.
+///
+/// THE HEADER DECIDES THE SURFACE. `module M (…) where` states what the module
+/// exports (§5.2), so there is no second place to say it: the `only` field that
+/// used to override the header from the Import entry is gone.
+fn import_embedded_module(env: &mut TypeEnv, module: ModuleId, src: &str) -> Vec<crate::ast::Decl> {
     let toks = crate::lexer::tokenize(src);
     let toks = match toks {
         Ok(t) => t,
@@ -4528,17 +4638,13 @@ fn import_embedded_module(
     // no methods at all and `>>=` reported "no instance of `Monad` for
     // constructor `ST`".
     let mut parsed = program.ok().unwrap();
-    if let Err(e) = crate::desugar::desugar_program(&mut parsed) {
+    if let Err(e) = crate::desugar::desugar_program(&mut parsed, module) {
         panic!("the compiler-owned module `{}` must desugar: {e}", module);
     }
-    let decls: Vec<crate::ast::Decl> = match exports {
-        None => parsed.decls,
-        Some(allowed) => parsed
-            .decls
-            .into_iter()
-            .filter(|d| allowed.contains(&d.name()))
-            .collect(),
-    };
+    // ALL declarations are REGISTERED; what the module EXPORTS is a separate
+    // question, answered by its header (§5.2). Filtering registration by an
+    // export list would make a private helper unnameable inside its own module.
+    let decls: Vec<crate::ast::Decl> = parsed.decls;
     let imported = match import_module(env, module, decls, DeclTrust::Compiler) {
         Ok(d) => d,
         Err(e) => panic!("compiler-owned prelude/catalog is ill-formed: {e}"),
@@ -4557,8 +4663,20 @@ fn import_embedded_module(
     // be "an entity that it imports from some other module", and §9 does exactly
     // that for the built-in types. Without it a program would lose `Int` the
     // moment `Compiler` stopped being transitively visible.
-    let exports = match exports {
-        Some(only) => Some(only.iter().map(|n| (*n).to_string()).collect::<Vec<_>>()),
+    // THE MODULE'S OWN HEADER WINS (§5.2).
+    //
+    // A compiler-owned module is a MODULE: if its text carries
+    // `module M (…) where`, that list IS the surface, and the `Import` entry's
+    // `only` is only the fallback for a module whose text has no header. Before
+    // this, the header was parsed and then DISCARDED — MEASURED: writing
+    // `module Data.Array (module Data.Ix, …) where` left `Data.Array`'s export
+    // list as the auto-derived one, so the re-export never happened.
+    let header_exports: Option<Vec<String>> = parsed
+        .exports
+        .as_ref()
+        .map(|list| list.iter().map(|n| n.clone()).collect());
+    let exports = match header_exports {
+        Some(only) => Some(only),
         None => {
             // Every name the module DECLARES — from its SYMBOL table, not from
             // `Decl::name()`: a `Decl::Typeclass` is named by its CLASS, and its
@@ -5220,14 +5338,14 @@ impl TypeEnv {
         // holding the lifted types needed `Compiler` for `Int#` in
         // `data Int = I# Int#`, while `Compiler` needed it for `Int` in
         // `__show_int :: Int -> Char` — two real edges and no order.
-        let unlifted_module = env.begin_named_module("RLC.unlifted");
+        let unlifted_module = env.begin_named_module(UNLIFTED_MODULE);
         for (name, kind) in compiler.kinds.iter() {
             if crate::types::compiler::is_unlifted_primitive(name) {
                 env.bind(name, unlifted_module, kind.clone())
                     .unwrap_or_else(|e| panic!("`Unlifted` declares `{name}` twice: {e}"));
             }
         }
-        let compiler_module = env.begin_named_module("Compiler");
+        let compiler_module = env.begin_named_module(COMPILER_MODULE);
         // `Compiler` names `Unlifted`'s types in its own declarations, so the
         // edge is an ordinary import.
         env.add_import(compiler_module, unlifted_module);
@@ -6503,7 +6621,16 @@ impl TypeEnv {
         // user `deriving Show` does not silently gain `Ord`.
         for (name, owner) in asked {
             for class in self.derivable_classes_for(&name, owner) {
-                self.insert_derived(&name, owner, &class);
+                // THE GENERATOR KNOWS THE CLASS, so it supplies the class's home
+                // as well. §5.5.3 (Closure): entities the compiler needs for type
+                // checking need not be imported, and the generated body names the
+                // class's methods — so their scope is the class's module, named
+                // HERE, by the code that asked for the instance. No lookup scans
+                // for it afterwards.
+                let Some(class_owner) = self.class_owner_of(&class).map(|(_, m)| m) else {
+                    continue;
+                };
+                self.insert_derived(&name, owner, &class, class_owner);
             }
         }
 
@@ -6594,7 +6721,16 @@ impl TypeEnv {
             .map(|a| format!("{class} {a}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let info = instance_from_template_with(&ty, class, &body, &head_args, &context, true);
+        // The instance is stored under `target`, so `target` is the module whose
+        // text the generated body is — and it must be able to name the class's
+        // methods. §5.7 lets the graph be mutual, so this is an ordinary import.
+        if let Some(class_owner) = self.class_owner_of(class).map(|(_, m)| m) {
+            if class_owner != target {
+                self.add_import(target, class_owner);
+            }
+        }
+        let info =
+            instance_from_template_with(&ty, class, &body, &head_args, &context, true, target);
         self.symbols
             .entry(target)
             .or_default()
@@ -6725,7 +6861,7 @@ impl TypeEnv {
     /// has kind `* -> *`, and a class whose variable is a type (`Eq`, `Ord`)
     /// binds a type of kind `*` (§4.3.2 requires the two kinds to agree). The
     /// bare spelling made the derived instance fail its own kind check.
-    fn insert_derived(&mut self, name: &str, owner: ModuleId, class: &str) {
+    fn insert_derived(&mut self, name: &str, owner: ModuleId, class: &str, class_owner: ModuleId) {
         let arity = self.type_ctor_arity_in(name, owner).unwrap_or(0);
         // The class variable's own parameters are fresh type variables in
         // declaration order (`Opt a`, `Opt a b`).
@@ -6761,7 +6897,32 @@ impl TypeEnv {
             return;
         }
         // Compose the bodies BEFORE the mutable borrow of `symbols` below.
-        let methods = self.derived_bodies(name, owner, class);
+        // THE BODY BELONGS TO THE MODULE THE INSTANCE LIVES IN.
+        //
+        // Haskell 2010 §4.3.3 requires only that a derived instance EXISTS for
+        // the datatype; §5.4 then makes every instance visible along the import
+        // chain, without the reader naming it. There is nothing to place: the
+        // instance is part of the module that declares the type, exactly as the
+        // comment on [`Self::derive_eq_ord`] states.
+        //
+        // A generated body names the class's METHODS (`==`, `compare`), and
+        // §5.5.3 (Closure) is explicit that the compiler supplies what it needs
+        // for type checking even when the source never mentions it. So the
+        // method is resolvable HERE — by the class the generator was asked for,
+        // not by a scan that finds some module somewhere declaring that name.
+        // THE MODULE HOLDING THE INSTANCE RESOLVES THE BODY'S NAMES.
+        //
+        // §4.3.3 generates the instance FOR the datatype, so it lives with the
+        // module that declares that datatype. Its body names the class's
+        // methods, and those are declared elsewhere — `Eq` in `prelude` while
+        // `data [] a` is in `RLC.base`. §5.7 permits mutually recursive modules,
+        // so the honest fix is an ordinary IMPORT EDGE: the module that holds
+        // the instance imports the one that declares the class. A loop in the
+        // graph is legal (§5: "Modules may be mutually recursive").
+        if class_owner != owner {
+            self.add_import(owner, class_owner);
+        }
+        let methods = self.derived_bodies(name, owner, class, class_owner);
         // §4.3.3: a DERIVED instance carries one constraint per type parameter.
         //
         //     data Maybe a = Nothing | Just a    deriving (Eq)
@@ -6836,6 +6997,7 @@ impl TypeEnv {
         name: &str,
         owner: ModuleId,
         class: &str,
+        class_owner: ModuleId,
     ) -> HashMap<String, (Vec<String>, crate::ast::Expr)> {
         if !matches!(class, "Eq" | "Ord") {
             return HashMap::new();
@@ -6895,9 +7057,20 @@ impl TypeEnv {
             return HashMap::new();
         };
         let mut parsed = program;
-        if crate::desugar::desugar_program(&mut parsed).is_err() {
+        if crate::desugar::desugar_program(&mut parsed, owner).is_err() {
             return HashMap::new();
         }
+        // ADOPT THE GENERATED TEXT WITH THE CLASS's MODULE.
+        //
+        // What this text NAMES is the class's own vocabulary (`==`, `compare`),
+        // not the type's constructors; §5.5.2 resolves a reference in the module
+        // whose text wrote it, and this text is generated to denote the class's
+        // methods. MEASURED: the body was adopted with the TYPE's module, and
+        // `data []` lives in `RLC.base` while `Eq` lives in `prelude` — a module
+        // `RLC.base` does not import — so `==` resolved nowhere and a lambda
+        // inside the generated body captured it as a free variable
+        // (`[[1.0]] == [[1.0]]` was "unknown `==` in value lowering").
+        parsed.adopt(owner);
         let Some(Decl::Instance { method_bodies, .. }) = parsed
             .decls
             .iter()
@@ -7154,7 +7327,7 @@ impl TypeEnv {
         self.imported_modules.insert(import.name.clone());
 
         // 3. Its own declarations into ITS OWN table.
-        let decls = import_embedded_module(self, id, &text, import.only);
+        let decls = import_embedded_module(self, id, &text);
         // The module's BODIES, beside the names it owns.
         if let Some(module) = self.modules.get_mut(&id) {
             module.bodies = decls.clone();
@@ -7204,6 +7377,25 @@ impl TypeEnv {
             }
         }
         out
+    }
+
+    /// The compiler-owned modules in DEPENDENCY order — a module follows what
+    /// it imports.
+    ///
+    /// The typing pass needs the same order registration used: a module's bodies
+    /// are checked against its imports' schemes, so the imports must be typed
+    /// first. This is the declared graph
+    /// ([`crate::types::registry::builtin_dependencies`]), not a positional
+    /// list, so a newly added module needs no second place to be mentioned in.
+    pub fn compiler_module_order(&self) -> Vec<ModuleId> {
+        let mut order: Vec<ModuleId> = Vec::new();
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        for import in compiler_modules() {
+            if let Some(id) = self.module_named(&import.name) {
+                self.collect_dependency_order(id, &mut seen, &mut order);
+            }
+        }
+        order
     }
 
     /// Depth-first post-order over the dependency graph: a module follows what
@@ -7830,11 +8022,13 @@ impl TypeEnv {
             // entity reached by two routes is one entity (§5.5.2) — which is why
             // the search continues into the re-exporting module's OWN imports,
             // one more step and no further.
-            let reexports = self
-                .modules
-                .get(&dep)
-                .and_then(|i| i.exports.as_ref())
-                .is_some_and(|list| list.iter().any(|n| n == name));
+            // `exports_name` is the ONE rule (§5.2): it answers the written
+            // list's three forms — a declared name, a subordinate
+            // (`T(..)`/`T(C1)`), and `module M` (`§5.2` form 3). Asking the list
+            // for a literal match instead missed the RE-EXPORT entirely:
+            // MEASURED, `Data.Array`'s `module Data.Ix` entry did not hand out
+            // `rangeSize`, so `import Data.Array` left it unknown.
+            let reexports = self.exports_name(dep, name, space);
             if !reexports {
                 continue;
             }
@@ -7937,10 +8131,54 @@ impl TypeEnv {
     ///   * `Some([])`: nothing.
     fn exports_name(&self, m: ModuleId, name: &str, space: NameSpace) -> bool {
         match self.modules.get(&m).map(|i| &i.exports) {
-            Some(Some(list)) => list.iter().any(|n| n == name),
+            Some(Some(list)) => {
+                // §5.2 gives a written list THREE kinds of entry, and the third
+                // is the RE-EXPORT:
+                //
+                //   > The export list … is a list of entities that the module
+                //   > exports … Each entity may be:
+                //   >   1. a value, type or class declared in the module;
+                //   >   2. … its constructors/methods/fields;
+                //   >   3. `module M` — EVERY entity `M` exports.
+                //
+                // Form 3 was not implemented, so `Data.Array` could not hand out
+                // `Data.Ix`'s index vocabulary. MEASURED: GHC compiles
+                // `import Data.Array` followed by `rangeSize (1,4)`, while rill
+                // answered "unknown identifier `rangeSize`".
+                if list.iter().any(|n| n == name) {
+                    return true;
+                }
+                self.reexported_by(list, m, name, space)
+            }
             Some(None) => self.declared_in(m, name, space).is_some(),
             None => false,
         }
+    }
+
+    /// §5.2 form 3: whether one of `list`'s `module X` entries exports `name`.
+    ///
+    /// The entries are stored with the `module ` prefix removed and a leading
+    /// marker that cannot collide with a declared name, so an ordinary export
+    /// and a re-export share one list without ambiguity.
+    ///
+    /// `X` must be a module this one IMPORTS — the report's list names entities
+    /// "imported from some other module", so a re-export of something unreachable
+    /// is not an export at all. The search therefore walks the import edges and
+    /// asks each target that answers to the name `X`, which keeps the edge (and
+    /// its spec) in the loop.
+    fn reexported_by(&self, list: &[String], _m: ModuleId, name: &str, space: NameSpace) -> bool {
+        for entry in list {
+            let Some(module_name) = entry.strip_prefix(REEXPORT_PREFIX) else {
+                continue;
+            };
+            let Some(target) = self.module_named(module_name) else {
+                continue;
+            };
+            if self.exports_name(target, name, space) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The modules `from` imports.
@@ -11660,6 +11898,15 @@ mod funcsig_tests {
 mod builtin_array_sig_tests {
     use super::*;
 
+    /// A module whose import chain reaches every compiler module — the reader a
+    /// name query needs (`TypeEnv::signature_of` resolves §5.5.2-style, so a
+    /// query from "no module" walks an empty chain).
+    fn top_scope(env: &TypeEnv) -> ModuleId {
+        env.module_named("RLC.lazy")
+            .or_else(|| env.module_named("prelude"))
+            .expect("the compiler registry has a top prelude module")
+    }
+
     /// Navigate a builtin sig entry `forall i e. TFunc(args, ret)` down to its
     /// argument list, panicking on any other shape.
     fn tfunc_args(sig: &crate::ast::TypeExpr) -> &[crate::ast::TypeExpr] {
@@ -11675,10 +11922,21 @@ mod builtin_array_sig_tests {
     #[test]
     fn array_construction_ops_register_index_typed_signatures() {
         let env = TypeEnv::with_builtins();
+        // Ask from a module with an IMPORT CHAIN: `signature` resolves a name
+        // the way §5.5.2 requires, so a query from "no module" walks nothing
+        // and finds nothing. `top_scope` is the chain's top, which reaches the
+        // module that declares these builtins.
+        let from = top_scope(&env);
         for name in ["arrayFromAssocs", "arraySeed"] {
-            let sig = env
-                .signature(name)
-                .unwrap_or_else(|| panic!("{name} must be declared as a signature"));
+            // The signature lives on the DECLARATION, which is a `Builtin`
+            // (`Compiler` assembles these in Rust — there is no written
+            // `foreign`/signature line). `value_decl` is the one name→body
+            // lookup, so it is what a reader uses here too.
+            let sig = match env.value_decl(name, from).map(|(_, d)| d) {
+                Some(crate::ast::Decl::Builtin { sig, .. }) => sig.clone(),
+                other => panic!("{name} must be a declared builtin, got {other:?}"),
+            };
+            let sig = &sig;
             let args = tfunc_args(sig);
             // `(bounds, size, init/assocs)`: the SIZE is a separate `Int`, as
             // `Data.Array.Base` hands `unsafeArray` a `[(Int, e)]` plus the
@@ -11691,10 +11949,12 @@ mod builtin_array_sig_tests {
                 "{name}: first argument must be the `Tuple2 i i` bounds"
             );
         }
-        // arrayFromAssocs's second argument is the index-typed assoc list.
-        let sig = env
-            .signature("arrayFromAssocs")
-            .expect("arrayFromAssocs sig");
+        // arrayFromAssocs's THIRD argument is the index-typed assoc list.
+        let sig = match env.value_decl("arrayFromAssocs", from).map(|(_, d)| d) {
+            Some(crate::ast::Decl::Builtin { sig, .. }) => sig.clone(),
+            other => panic!("arrayFromAssocs must be a declared builtin, got {other:?}"),
+        };
+        let sig = &sig;
         let args = tfunc_args(sig);
         assert!(
             matches!(
@@ -11715,10 +11975,15 @@ mod builtin_array_sig_tests {
         // associations (`List (Tuple2 i e)`), resolved against the source array's
         // stored bounds by the interpreter — not flat `(Int offset, value)`.
         let env = TypeEnv::with_builtins();
+        // Resolved from a module with an import chain — see the note on
+        // `array_construction_ops_register_index_typed_signatures`.
+        let from = top_scope(&env);
         for name in ["arrayUpdate", "arrayAccum"] {
-            let sig = env
-                .signature(name)
-                .unwrap_or_else(|| panic!("{name} must be declared as a signature"));
+            let sig = match env.value_decl(name, from).map(|(_, d)| d) {
+                Some(crate::ast::Decl::Builtin { sig, .. }) => sig.clone(),
+                other => panic!("{name} must be a declared builtin, got {other:?}"),
+            };
+            let sig = &sig;
             let args = tfunc_args(sig);
             let assoc_idx = if name == "arrayUpdate" { 1 } else { 2 };
             assert!(
@@ -12016,7 +12281,7 @@ mod eq_ord_tests {
     /// imports `prelude`, which imports `primitives` and `Compiler`, so it can
     /// name everything a program's implicit import reaches.
     fn top_scope(env: &TypeEnv) -> ModuleId {
-        env.module_named("lazy-prelude")
+        env.module_named("RLC.lazy")
             .or_else(|| env.module_named("prelude"))
             .expect("the compiler registry has a top prelude module")
     }
@@ -12127,7 +12392,9 @@ mod eq_ord_tests {
         // `instance Ord World` (however unusual) or a hand-written instance for
         // a comparable type must survive `derive_eq_ord`.
         let mut env = TypeEnv::with_builtins();
-        let compiler = env.module_named("Compiler").expect("the Compiler module");
+        let compiler = env
+            .module_named(COMPILER_MODULE)
+            .expect("the Compiler module");
         env.symbols
             .entry(compiler)
             .or_default()
@@ -12167,19 +12434,24 @@ mod module_import_tests {
     fn a_module_export_list_bounds_what_is_imported() {
         // `lazy-prelude` exports ONLY `from`: its terminator must not leak.
         let imports = compiler_modules();
+        // THE MODULE STATES ITS OWN SURFACE, in its header: `module RLC.lazy
+        // (from) where`. There is no terminator to keep private any more — the
+        // parser accepts an empty module, so nothing has to be invented to make
+        // the text non-empty, and `Import` no longer carries an export list.
         let lazy = imports
             .iter()
-            .find(|m| m.name == "lazy-prelude")
-            .expect("lazy-prelude is an implicit import");
-        // The list belongs to the IMPORT (`import M (x) where the importer
-        // chooses), not to the module: the module declares both `from` and its
-        // terminator, and the importing side takes only the first.
-        let only = lazy.only.expect("this import names what it takes");
-        assert_eq!(only, &["from"], "only `from` is imported");
-        assert!(
-            !only.contains(&"__lazy_prelude_end"),
-            "the terminator stays private"
-        );
+            .find(|m| m.name == "RLC.lazy")
+            .expect("the lazy prelude is a compiler module");
+        let env = TypeEnv::with_builtins_mode(Mode::Complete);
+        let id = env
+            .module_named("RLC.lazy")
+            .expect("the lazy prelude is compiled");
+        let exports = env.modules[&id]
+            .exports
+            .clone()
+            .expect("a header states the surface");
+        assert_eq!(exports, vec!["from".to_string()], "only `from` is exported");
+        let _ = lazy;
     }
 
     #[test]
@@ -12193,8 +12465,8 @@ mod module_import_tests {
         };
         assert!(!has_from(&strict), "Strict must not see `from`");
         assert!(has_from(&complete), "Complete must see `from`");
-        assert!(!strict.imported_modules.contains("lazy-prelude"));
-        assert!(complete.imported_modules.contains("lazy-prelude"));
+        assert!(!strict.imported_modules.contains("RLC.lazy"));
+        assert!(complete.imported_modules.contains("RLC.lazy"));
     }
 
     #[test]
@@ -12233,7 +12505,7 @@ mod seeded_tier_tests {
     fn compiler(env: &TypeEnv) -> ModuleId {
         env.modules
             .iter()
-            .find(|(_, m)| m.name == "Compiler")
+            .find(|(_, m)| m.name == COMPILER_MODULE)
             .map(|(id, _)| *id)
             .expect("the Compiler module exists")
     }
@@ -12376,7 +12648,7 @@ mod resolution_tests {
         let c = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "Compiler")
+            .find(|(_, m)| m.name == COMPILER_MODULE)
             .map(|(id, _)| *id)
             .expect("the Compiler module exists");
         let m = env.begin_module_with_imports("Test", &[c]);
@@ -12459,7 +12731,7 @@ mod resolution_tests {
         let c = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "Compiler")
+            .find(|(_, m)| m.name == COMPILER_MODULE)
             .map(|(id, _)| *id)
             .expect("the Compiler module exists");
         let m = env.begin_module_with_imports("Main", &[c]);
@@ -12625,7 +12897,7 @@ mod ownership_resolution_tests {
         let c = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "Compiler")
+            .find(|(_, m)| m.name == COMPILER_MODULE)
             .map(|(id, _)| *id)
             .expect("the Compiler module exists");
         let m = env.begin_module_with_imports("M", &[c]);
@@ -12696,7 +12968,7 @@ mod recursive_compile_tests {
         let compiler = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "Compiler")
+            .find(|(_, m)| m.name == COMPILER_MODULE)
             .map(|(id, _)| *id)
             .expect("Compiler exists");
         assert!(

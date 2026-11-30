@@ -149,29 +149,31 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // The primitive tokens. `Integer` lives here, and its bodies name
         // primitive types only.
         // The UNLIFTED types are the bottom: they declare nothing.
-        "RLC.unlifted" => Vec::new(),
+        "RLC.prim" => Vec::new(),
         // The lifted types and the operations over them: `data Int = I# Int#`
         // names `Unlifted`'s `Int#`.
-        "Compiler" => vec!["RLC.unlifted".to_string()],
-        "primitives" => vec!["Compiler".to_string(), "RLC.unlifted".to_string()],
+        "RLC.base" => vec!["RLC.prim".to_string()],
         // The prelude names `Integer` (from `primitives`) and the seeded
         // classes; it depends on both.
-        "prelude" => vec!["Compiler".to_string(), "primitives".to_string()],
+        // The Prelude does NOT import `Data.Ix`: measured on GHC 9.10.3,
+        // `rangeSize` with no import is `Variable not in scope`, and only
+        // `import Data.Ix` brings the class in. The Prelude re-exports nothing
+        // of it, so a program that enumerates or offsets an index imports that
+        // module — chapter 14's own arrangement.
+        "prelude" => vec!["RLC.base".to_string()],
         // The lazy prelude extends the prelude's `from`.
-        "lazy-prelude" => vec![
-            "Compiler".to_string(),
-            "primitives".to_string(),
-            "prelude".to_string(),
-        ],
+        "RLC.lazy" => vec!["RLC.base".to_string(), "prelude".to_string()],
         // The FFI catalog names prelude types.
         // The storage library: its signatures name `Array`, `Tuple2`, `Int`,
-        // which `Compiler` declares.
-        "Data.Array" => vec!["Compiler".to_string()],
+        // which `RLC.base` declares.
+        "Data.Array" => vec!["RLC.base".to_string(), "Data.Ix".to_string()],
+        // The index instances name `listRange` (`RLC.base`) and the tuple
+        // constructors (`RLC.base`'s seeded shapes).
+        "Data.Ix" => vec!["RLC.base".to_string()],
         "foreign-catalog" => vec![
-            "Compiler".to_string(),
-            "primitives".to_string(),
+            "RLC.base".to_string(),
             "prelude".to_string(),
-            "lazy-prelude".to_string(),
+            "RLC.lazy".to_string(),
         ],
         _ => Vec::new(),
     }

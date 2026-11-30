@@ -120,11 +120,12 @@ impl TyCtxt {
         // the names it declares — so `Maybe`/`Just` (a `Compiler` declaration)
         // read as unknown from here. That was invisible while readers consulted
         // a shared `data_types` table, which held every module's shapes.
-        let implicit_prelude = match mode {
-            crate::mode::Mode::Complete => "lazy-prelude",
-            crate::mode::Mode::Strict => "prelude",
-        };
-        for name in [implicit_prelude, "foreign-catalog"] {
+        // §5.6.1: ONE implicit Prelude, whatever the mode; `RLC.lazy` EXTENDS
+        // it for Complete. See the fuller note in `types::infer`.
+        for name in ["prelude", "foreign-catalog", "RLC.lazy"] {
+            if name == "RLC.lazy" && mode != crate::mode::Mode::Complete {
+                continue;
+            }
             if let Some(id) = self.env.module_named(name) {
                 self.env.add_import(module, id);
             }
@@ -132,7 +133,7 @@ impl TyCtxt {
         self.env.register_decls_into(module, decls)?;
         self.env.derive_eq_ord();
         let mut ctxt = crate::types::infer::Ctx::for_module(
-            self.env.clone(),
+            std::rc::Rc::new(self.env.clone()),
             module,
             mode,
             &prev.schemes,
@@ -190,7 +191,8 @@ mod incremental_tests {
     fn decls_of(src: &str) -> Vec<crate::ast::Decl> {
         let toks = crate::lexer::tokenize(src).expect("lex");
         let mut program = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-        crate::desugar::desugar_program(&mut program).expect("desugar");
+        crate::desugar::desugar_program(&mut program, crate::types::ty::ModuleId::default())
+            .expect("desugar");
         program.decls
     }
 
