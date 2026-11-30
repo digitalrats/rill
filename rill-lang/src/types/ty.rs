@@ -3550,7 +3550,13 @@ module Data.Ix where
 --  count of `listArray`. Every offset is an `Int`, so the flat array primitives
 --  only ever see integers.
 
-class Ix i where {
+--  Haskell 2010 §19.1: `class Ord a => Ix a`. The SUPERCLASS is not
+--  decoration — the derived tuple instance's body compares components
+--  (`inRange (l,u) i && inRange (l',u') i'` and, for `index`, arithmetic over
+--  `rangeSize`), and §19.2's definition relies on `Ord` being entailed by `Ix`.
+--  Without it a body written under `Ix a` had to find `Ord` on its own, which
+--  is a lookup rather than the dictionary the context supplies.
+class Ord i => Ix i where {
     range :: Tuple2 i i -> [i];
     index :: Tuple2 i i -> i -> Int;
     inRange :: Tuple2 i i -> i -> Bool;

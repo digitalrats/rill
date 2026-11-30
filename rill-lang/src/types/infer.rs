@@ -40,6 +40,26 @@ pub struct DictSelection {
     pub evidence: ValueTy,
 }
 
+/// A constraint a definition DEMANDS but does not carry in a signature.
+///
+/// `(!) :: Ix i => Array i e -> i -> e` states its context, so a call site knows
+/// it must supply `Ix`. Lowering needs the same fact to build the dictionary,
+/// and this is where it travels: a `residual` is the demand recorded while the
+/// use was typed, with the type variable resolved.
+///
+/// MEASURED, and the reason it must leave inference at all: `plan` builds
+/// dictionaries from what is MENTIONED, and a class-constrained definition's
+/// demand lives here rather than in [`TypedModule::dict_selections`]. Without
+/// it `(listArray …) ! (1, 0)` mentioned nothing, no `Ix` dictionary was built,
+/// and the body of `inRange` — which needs one — could not be typed.
+#[derive(Debug, Clone)]
+pub struct ResidualDemand {
+    /// The class whose dictionary the constraint demands.
+    pub class: String,
+    /// The variable's type after the final substitution.
+    pub evidence: ValueTy,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypedModule {
     /// The AST this was inferred from, desugared (foreign-fn combinator operands
@@ -136,6 +156,9 @@ pub struct TypedModule {
     /// and a reader selects by whatever it actually knows (`span`, `class`, and
     /// — where it has one — the type).
     pub dict_selections: Vec<DictSelection>,
+    /// The constraints definitions in this module DEMAND without stating them in
+    /// a signature — see [`ResidualDemand`].
+    pub residuals: Vec<ResidualDemand>,
     /// The value type inference gave each LITERAL, keyed by its source span
     /// (`start`, `end`).
     ///
@@ -5295,6 +5318,21 @@ fn infer_module_in(
             evidence: ctx.subst.resolve_value(&s.evidence),
         })
         .collect();
+    // The DEMANDS a definition makes but does not write: `(!)` states
+    // `Ix i => …`, so a call site must supply that dictionary and nothing else
+    // records it. A demand whose variable never resolved names no instance and
+    // is dropped — it is the same "no concrete type, no selection" rule every
+    // dispatch arm follows.
+    let residuals: Vec<ResidualDemand> = ctx
+        .residual
+        .iter()
+        .filter(|r| !r.literal)
+        .map(|r| ResidualDemand {
+            class: r.class.clone(),
+            evidence: ctx.subst.resolve_value(&ValueTy::Var(r.var)),
+        })
+        .filter(|d| !matches!(d.evidence, ValueTy::Var(_) | ValueTy::TyConVar(_)))
+        .collect();
     Ok(TypedModule {
         ast: m.clone(),
         module: ctx.module,
@@ -5303,6 +5341,16 @@ fn infer_module_in(
         type_env: env,
         mode,
         dict_selections,
+        // THE PROGRAM's demands only. A compiler module's `residual` names ITS
+        // own body's variables, and those are not mentions by the program:
+        // passing them on made `plan` try to build dictionaries for `Var(15)`
+        // (measured: every gap read "no instance of `Ix` is registered for
+        // `Var(15)`"). A demand is a property of the module that MAKES it.
+        residuals: if is_main_module_name(&module_name) {
+            residuals
+        } else {
+            Vec::new()
+        },
         literal_tys,
         literal_instances: ctx.literal_instances.clone(),
     })
@@ -10867,6 +10915,32 @@ fn infer_constrained_apply(
         .map(|(k, v)| (k.clone(), ctx.subst.resolve_value(v)))
         .collect();
     discharge_def_constraints(&ctx.env, ctx.module, name, sig, &bindings, span)?;
+    // RECORD WHAT WAS JUST DISCHARGED.
+    //
+    // A class-constrained DEFINITION states its context (`(!) :: Ix i => …`)
+    // instead of dispatching a method, so its choice never reached
+    // `dict_selections` — and `dicts::plan`, which builds dictionaries from
+    // what is MENTIONED, therefore saw no `Ix` at all. Measured:
+    // `(listArray …) ! (1, 0)` planned `Monad IO` and `Show Double` and nothing
+    // else, so lowering had no `Ix` dictionary to hand the body of `inRange`,
+    // and the body could not be typed.
+    //
+    // The instance is already proved here — `discharge_def_constraints` REFUSES
+    // the program when it finds none — so this records a decision rather than
+    // making one. A variable the call site did not solve names no instance and
+    // records nothing, exactly as every dispatch arm does.
+    for (class, var) in sig_constraints(sig) {
+        let Some(bound) = bindings.get(var).map(|b| ctx.subst.resolve_value(b)) else {
+            continue;
+        };
+        if matches!(
+            bound,
+            ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
+        ) {
+            continue;
+        }
+        record_selection(ctx, span, class, &bound);
+    }
     // A class variable the call site did NOT solve is a constraint of THIS use
     // site, carried as a residual for the same stages that answer a method
     // call's class variable (Haskell 2010 §4.3.4). Without this the demand was
