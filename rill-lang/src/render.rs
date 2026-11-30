@@ -652,6 +652,18 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
         Expr::RecordCtor { ctor, fields, .. } => {
             // The constructor is part of the node, so it must be printed: a
             // bare `{ … }` does not re-parse (Haskell 2010 §3.15).
+            //
+            // A POSITIONAL construction prints positionally — `P 1 2`, not
+            // `P { 1, 2 }` — because that is the form it was written in and the
+            // form the parser reads back.
+            if fields.iter().all(|(n, _)| n.is_none()) {
+                write!(buf, "{ctor}").ok();
+                for (_, val) in fields.iter() {
+                    write!(buf, " ").ok();
+                    render_expr(val, buf, 1)?;
+                }
+                return Ok(());
+            }
             write!(buf, "{ctor} {{ ").ok();
             for (i, (name, val)) in fields.iter().enumerate() {
                 if i > 0 {
@@ -659,7 +671,9 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
                 }
                 // Haskell 2010 §3.15: a record CONSTRUCTION binds a value with
                 // `=`. Printing `:` produced a program that did not re-parse.
-                write!(buf, "{name} = ").ok();
+                if let Some(name) = name {
+                    write!(buf, "{name} = ").ok();
+                }
                 render_expr(val, buf, 0)?;
             }
             write!(buf, " }}").ok();
@@ -913,7 +927,12 @@ mod tests {
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),
                 name: "main".into(),
-                body: Expr::apply_chain("sine", vec![fl("440.0"), fl("0.5")], span()),
+                body: Expr::apply_chain(
+                    "sine",
+                    vec![fl("440.0"), fl("0.5")],
+                    crate::types::ty::ModuleId::default(),
+                    span(),
+                ),
                 span: span(),
                 where_decls: vec![],
                 sig: None,
@@ -936,7 +955,12 @@ mod tests {
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),
                 name: "main".into(),
-                body: Expr::apply_chain("lowpass", vec![fl("1000.0"), fl("0.7")], span()),
+                body: Expr::apply_chain(
+                    "lowpass",
+                    vec![fl("1000.0"), fl("0.7")],
+                    crate::types::ty::ModuleId::default(),
+                    span(),
+                ),
                 span: span(),
                 where_decls: vec![],
                 sig: None,
@@ -970,7 +994,11 @@ mod tests {
                     }),
                     body: Box::new(Expr::apply_chain(
                         "*",
-                        vec![fl("2.0"), Expr::Ref("gain".into(), None, span())],
+                        vec![
+                            fl("2.0"),
+                            Expr::Ref("gain".into(), crate::types::ty::ModuleId::default(), span()),
+                        ],
+                        crate::types::ty::ModuleId::default(),
                         span(),
                     )),
                     span: span(),
@@ -1005,7 +1033,11 @@ mod tests {
                     }),
                     body: Box::new(Expr::apply_chain(
                         "*",
-                        vec![Expr::Ref("x".into(), None, span()), fl("2.0")],
+                        vec![
+                            Expr::Ref("x".into(), crate::types::ty::ModuleId::default(), span()),
+                            fl("2.0"),
+                        ],
+                        crate::types::ty::ModuleId::default(),
                         span(),
                     )),
                     span: span(),

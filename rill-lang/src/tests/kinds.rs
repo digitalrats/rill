@@ -418,9 +418,17 @@ fn the_prelude_loads_with_every_head_kind_checked() {
         "the prelude declares no instances at all — the scan is not looking at it"
     );
 
-    // The classes the prelude is REQUIRED to instantiate, named explicitly so a
-    // prelude that silently lost one cannot pass by scanning nothing.
-    for class in ["Functor", "Monad", "Monoid", "Num", "Buffer", "Ix", "Arrow"] {
+    // The classes the COMPILER's own modules are REQUIRED to instantiate,
+    // named explicitly so a module that silently lost one cannot pass by
+    // scanning nothing.
+    //
+    // `Ix` is NOT among them: it belongs to `Data.Ix` (Haskell 2010 chapter 14),
+    // which the Prelude does not re-export — measured on GHC 9.10.3, where
+    // `rangeSize` with no import is `Variable not in scope`. The scan above
+    // covers every compiler module, so `Data.Ix`'s instances are still counted;
+    // asserting them under `prelude` would demand they live somewhere they
+    // must not.
+    for class in ["Functor", "Monad", "Monoid", "Num", "Buffer", "Arrow"] {
         assert!(
             env.instance_classes(from).contains(&class.to_string()),
             "the prelude must declare at least one `{class}` instance"

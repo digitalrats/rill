@@ -168,7 +168,7 @@ fn char_is_a_registered_declared_type() {
     // Its constructor is `C#`, and it is NOT a record (no field labels) —
     // exactly GHC's `data Char = C# Char#`.
     let from = env
-        .module_named("Compiler")
+        .module_named(crate::types::ty::COMPILER_MODULE)
         .expect("`Char` is declared by the compiler module");
     assert!(
         env.data_of("Char", from).is_some(),

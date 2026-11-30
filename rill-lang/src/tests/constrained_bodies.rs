@@ -51,7 +51,10 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
 fn a_constrained_scheme_carries_its_constraint() {
     // `mk :: Ix i => Tuple2 i i -> Int` is a class-constrained definition: its
     // scheme must carry the class context as `(class, type variable)`.
-    let src = "mk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nunused = 0.0;";
+    // `Ix` and `rangeSize` live in `Data.Ix` (Haskell 2010 chapter 14) and
+    // are NOT re-exported by the Prelude, so the module that names them
+    // imports that module — measured on GHC 9.10.3.
+    let src = "import Data.Ix\nmk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nunused = 0.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
     let typed = infer_module(&prog, Mode::Strict).expect("a constrained signature must typecheck");
@@ -92,7 +95,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     // order, each paired with its OWN variable (two constraints must not
     // collapse onto one variable id).
     let multi =
-        "module Test where\ntwo p q :: (Ix i, Ix j) => Tuple2 i i -> Tuple2 j j -> Int = rangeSize p;\nmain = 0.0;";
+        "module Test where\nimport Data.Ix\ntwo p q :: (Ix i, Ix j) => Tuple2 i i -> Tuple2 j j -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(multi).unwrap();
     let prog = parse(&toks, multi.as_bytes()).unwrap();
     let typed =
@@ -122,7 +125,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     // The `forall`-wrapped spelling (`forall i. Ix i => …`, Haskell 2010)
     // carries the same constraint — the context sits under the binder.
     let foralled =
-        "module Test where\nmk2 p :: forall i. Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = 0.0;";
+        "module Test where\nimport Data.Ix\nmk2 p :: forall i. Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(foralled).unwrap();
     let prog = parse(&toks, foralled.as_bytes()).unwrap();
     let typed = infer_module(&prog, Mode::Strict).expect("a forall-wrapped context must typecheck");
@@ -317,7 +320,7 @@ fn a_constrained_body_is_type_checked() {
     // Before Task 3 the body was skipped entirely (`infer_def_body` returned the
     // signature's result), so this program compiled.
     let msg = type_err(
-        "module Test where\nmk p :: Ix i => Tuple2 i i -> Int = \"not an Int\";\nmain = 0.0;",
+        "module Test where\nimport Data.Ix\nmk p :: Ix i => Tuple2 i i -> Int = \"not an Int\";\nmain = 0.0;",
     );
     // `String` IS `[Char]` now, so the diagnostic names the list it denotes.
     assert!(
@@ -328,7 +331,7 @@ fn a_constrained_body_is_type_checked() {
     // A body naming an unknown function is rejected too — the body is really
     // walked, not merely result-checked.
     let msg = type_err(
-        "module Test where\nmk p :: Ix i => Tuple2 i i -> Int = missing_helper p;\nmain = 0.0;",
+        "module Test where\nimport Data.Ix\nmk p :: Ix i => Tuple2 i i -> Int = missing_helper p;\nmain = 0.0;",
     );
     assert!(
         msg.contains("missing_helper"),
@@ -338,7 +341,7 @@ fn a_constrained_body_is_type_checked() {
     // The NEGATIVE control: the same shape, well typed, is accepted — so the
     // rejections above come from the body's content, not from constrained
     // bodies being untypeable in general.
-    typed("module Test where\nmk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = 0.0;");
+    typed("module Test where\nimport Data.Ix\nmk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = 0.0;");
 }
 
 #[test]
@@ -440,7 +443,7 @@ fn no_instance_is_still_a_compile_error() {
     // The body is typed once, so the constraint is discharged at each CALL SITE.
     // A concrete index type with no instance cannot supply the dictionary and
     // must fail at compile time — never fall back to a runtime lookup.
-    let src = "mk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nprobe = mk ((true, false));";
+    let src = "import Data.Ix\nmk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nprobe = mk ((true, false));";
     let msg = type_err(src);
     assert!(
         msg.contains("no instance of `Ix` for type `Bool`"),
@@ -449,14 +452,17 @@ fn no_instance_is_still_a_compile_error() {
 
     // The same definition applied at a type that DOES have an instance
     // typechecks, so the error above is the missing instance and nothing else.
-    typed("mk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = mk ((0, 9));");
+    typed("import Data.Ix\nmk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = mk ((0, 9));");
 }
 
 #[test]
 fn an_ix_body_still_compiles() {
     // The prelude's array surface is written as constrained definitions; every
     // one of them must still typecheck now that its body is actually inferred.
-    let body = "x = (listArray ((0, 2)) [1.0, 2.0, 3.0]) ! 1;";
+    // The array surface is `Data.Array`'s, reached by importing it (§14); the
+    // `Ix` vocabulary it is written over comes with that module's own
+    // re-export of `Data.Ix`.
+    let body = "import Data.Array\nx = (listArray ((0, 2)) [1.0, 2.0, 3.0]) ! 1;";
     let toks = tokenize(body).unwrap();
     let prog = parse(&toks, body.as_bytes()).unwrap();
     infer_module(&prog, Mode::Strict)

@@ -106,7 +106,7 @@ fn the_source_body_survives_reduction() {
     let src = "module M where\nf a b = a;\ng = f 1.0 2.0;";
     let toks = crate::lexer::tokenize(src).unwrap();
     let mut p = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-    crate::desugar::desugar_program(&mut p).unwrap();
+    crate::desugar::desugar_program(&mut p, crate::types::ty::ModuleId::default()).unwrap();
     let mut typed = crate::types::infer::infer_module(&p, Mode::Strict).unwrap();
 
     let before: Vec<String> = typed

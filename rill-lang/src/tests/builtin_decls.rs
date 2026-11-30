@@ -33,7 +33,7 @@ fn a_builtin_answers_its_declared_signature() {
         .expect("the probe program must infer");
     let compiler = typed
         .type_env
-        .module_named("Compiler")
+        .module_named(crate::types::ty::COMPILER_MODULE)
         .expect("the Compiler module");
 
     // A builtin is a VALUE declaration the Compiler module OWNS.
@@ -43,7 +43,8 @@ fn a_builtin_answers_its_declared_signature() {
         .value_decl("__show_int", compiler)
         .expect("`__show_int` is a declaration of `Compiler`");
     assert_eq!(
-        typed.type_env.modules[&owner].name, "Compiler",
+        typed.type_env.modules[&owner].name,
+        crate::types::ty::COMPILER_MODULE,
         "a builtin must be owned by `Compiler`, not by the prelude"
     );
     assert!(

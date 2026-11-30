@@ -99,7 +99,8 @@ fn a_monomorphic_signature_stays_monomorphic() {
 fn scheme_of(src: &str) -> crate::types::infer::TypedModule {
     let toks = crate::lexer::tokenize(src).expect("the source must lex");
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("the source must parse");
-    crate::desugar::desugar_program(&mut prog).expect("the source must desugar");
+    crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+        .expect("the source must desugar");
     crate::types::infer::infer_module(&prog, prog.mode).expect("the source must infer")
 }
 

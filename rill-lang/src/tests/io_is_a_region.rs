@@ -173,7 +173,11 @@ fn only_the_returned_result_crosses_the_region_boundary() {
 
     for src in [
         r#"main = do { write (Just "a") stdout; return (42.5 :: Double) };"#,
-        r#"main = do { write (Just "a") stdout; return (listArray ((0, 2)) [1.0,2.0,3.0]) };"#,
+        // `listArray` is `Data.Array`'s (§14), so the probe imports it. The
+        // MEASUREMENT is about region occupancy, not about reachability, so
+        // naming the module must not change what is counted.
+        r#"import Data.Array
+           main = do { write (Just "a") stdout; return (listArray ((0, 2)) [1.0,2.0,3.0]) };"#,
         r#"main = do { write (Just "a") stdout; return [1.0,2.0,3.0] };"#,
         r#"main = do { write (Just "a") stdout; return (concat_map (\x -> cons x []) [1.0,2.0]) };"#,
     ] {

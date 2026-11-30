@@ -146,7 +146,7 @@ fn a_fractional_pattern_carries_the_same_exact_value() {
     // Argument-pattern equations are desugared into a `Match` over the
     // parameters, so the pattern is observed AFTER the desugar pass.
     let mut program = program_of("f 0.5 = 1.0; f x = x; main = f 0.5");
-    rill_lang::desugar::desugar_program(&mut program).unwrap();
+    rill_lang::desugar::desugar_program(&mut program, Default::default()).unwrap();
     // A parameter-pattern equation becomes a λ over ONE argument whose body is
     // the match over the equation set (Haskell 2010 §4.4.3.1: `f p = e` IS
     // `f = \x -> case x of p -> e`), so the match is one layer in.

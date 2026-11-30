@@ -205,7 +205,9 @@ fn render_accessor_def_is_idempotent() {
     // accessor def alone is a fixed point across render → parse → render.
     // A LIBRARY module: `main = <scalar>` below is a probe binding, not the
     // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
+    // `(!)` and `listArray` are `Data.Array`'s (§14), so the module imports it.
     let src = "module Test where\n\
+               import Data.Array\n\
                at a i = a ! i;\n\
                main = at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1;";
     let toks = crate::lexer::tokenize(src).unwrap();

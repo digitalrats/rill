@@ -364,7 +364,8 @@ fn infer_x(src: &str) -> ValueTy {
 fn infer_typed(src: &str) -> crate::types::infer::TypedModule {
     let toks = crate::lexer::tokenize(src).expect("lex");
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-    crate::desugar::desugar_program(&mut prog).expect("desugar");
+    crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+        .expect("desugar");
     crate::types::infer::infer_module(&prog, Mode::Complete)
         .unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"))
 }
@@ -373,7 +374,8 @@ fn infer_typed(src: &str) -> crate::types::infer::TypedModule {
 fn infer_err(src: &str) -> Option<crate::CompileError> {
     let toks = crate::lexer::tokenize(src).expect("lex");
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-    crate::desugar::desugar_program(&mut prog).expect("desugar");
+    crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+        .expect("desugar");
     crate::types::infer::infer_module(&prog, Mode::Complete).err()
 }
 
@@ -583,7 +585,8 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
     let infer = |src: &str| {
         let toks = crate::lexer::tokenize(src).expect("lex");
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-        crate::desugar::desugar_program(&mut prog).expect("desugar");
+        crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+            .expect("desugar");
         crate::types::infer::infer_module(&prog, Mode::Strict)
     };
     let run = |src: &str| {
@@ -658,7 +661,8 @@ fn from_integral_is_from_integer_of_to_integer() {
     let infer = |src: &str| {
         let toks = crate::lexer::tokenize(src).expect("lex");
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-        crate::desugar::desugar_program(&mut prog).expect("desugar");
+        crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+            .expect("desugar");
         crate::types::infer::infer_module(&prog, Mode::Strict)
     };
     let run = |src: &str| {
@@ -752,7 +756,8 @@ fn integral_division_satisfies_the_report_sign_laws() {
     let infer = |src: &str| {
         let toks = crate::lexer::tokenize(src).expect("lex");
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-        crate::desugar::desugar_program(&mut prog).expect("desugar");
+        crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+            .expect("desugar");
         crate::types::infer::infer_module(&prog, Mode::Strict)
     };
     assert!(
@@ -824,7 +829,8 @@ fn a_signature_context_restricts_its_body() {
     let infer = |src: &str| {
         let toks = crate::lexer::tokenize(src).expect("lex");
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-        crate::desugar::desugar_program(&mut prog).expect("desugar");
+        crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+            .expect("desugar");
         crate::types::infer::infer_module(&prog, Mode::Strict)
     };
     // REJECTED: `(<)` needs `Ord`, which no context supplies.
@@ -1119,7 +1125,8 @@ fn a_point_free_definition_is_its_remaining_function() {
     let infer = |src: &str| {
         let toks = crate::lexer::tokenize(src).expect("lex");
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-        crate::desugar::desugar_program(&mut prog).expect("desugar");
+        crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
+            .expect("desugar");
         crate::types::infer::infer_module(&prog, Mode::Strict)
     };
     let run_out = |src: &str| {
