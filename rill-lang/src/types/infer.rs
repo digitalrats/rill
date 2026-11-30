@@ -369,6 +369,16 @@ pub(crate) struct Ctx {
     /// Residuals whose class variable is still open when a TOP-LEVEL group
     /// closes. Stage 3 runs on them once, after every group is typed.
     deferred_defaults: Vec<Residual>,
+    /// Demands whose class variable is still open when the body is typed.
+    ///
+    /// `(!) :: Ix i => …` binds `i` to the call's shape immediately, but the
+    /// SHAPE's components are solved later (by unification with the arguments,
+    /// then §4.3.4's defaulting). Recording the demand at the use would freeze
+    /// `Ix (Tuple2 Var Var)` — a type no instance can be keyed by — and
+    /// discarding it would lose the demand; measured, the second left the
+    /// program with no `Ix` dictionary at all. So the demand is kept and
+    /// resolved where the substitution is FINAL.
+    deferred_demands: Vec<(Span, String, ValueTy)>,
     /// Whether §4.3.4's DEFAULTING may run at all in this context.
     ///
     /// A dictionary-typed body — an INSTANCE method (§4.3.2) — is checked under
@@ -568,6 +578,7 @@ impl Ctx {
             value_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
+            deferred_demands: Vec::new(),
             default_allowed: true,
             scopes: Vec::new(),
         };
@@ -5285,6 +5296,15 @@ fn infer_module_in(
     // single copy otherwise. The previous shape moved it directly because `Ctx`
     // owned it; sharing is what lets a request RE-ENTER typing, so the move can
     // no longer be total.
+    // The deferred demands, resolved NOW: the substitution is final, so a
+    // component the literals' defaulting solved is part of the record.
+    for (span, class, bound) in std::mem::take(&mut ctx.deferred_demands) {
+        let resolved = ctx.subst.resolve_value(&bound);
+        if contains_unresolved(&resolved, &ctx.subst) {
+            continue;
+        }
+        record_selection(&mut ctx, span, &class, &resolved);
+    }
     let mut env = std::rc::Rc::try_unwrap(ctx.env).unwrap_or_else(|rc| (*rc).clone());
     let own_schemes: Vec<(String, Scheme)> = ctx
         .decls
@@ -10933,13 +10953,18 @@ fn infer_constrained_apply(
         let Some(bound) = bindings.get(var).map(|b| ctx.subst.resolve_value(b)) else {
             continue;
         };
-        if matches!(
-            bound,
-            ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
-        ) {
-            continue;
-        }
-        record_selection(ctx, span, class, &bound);
+        // DEFERRED, NOT JUDGED.
+        //
+        // At this point the class variable is bound to the call's shape but its
+        // COMPONENTS are still open (`Ix (Tuple2 Var Var)`): the literals get
+        // their type later, when the group closes and §4.3.4's defaulting runs.
+        // Judging concreteness HERE discarded the record entirely — measured,
+        // `(listArray …) ! (1, 0)` then planned no `Ix` at all.
+        //
+        // The variable ids are stable, so the DEMAND is kept by reference and
+        // re-resolved where the substitution is final (see
+        // [`Self::deferred_demands`]).
+        ctx.deferred_demands.push((span, class.to_string(), bound));
     }
     // A class variable the call site did NOT solve is a constraint of THIS use
     // site, carried as a residual for the same stages that answer a method
@@ -13739,6 +13764,7 @@ mod tests {
             value_tys: HashMap::new(),
             final_pass: false,
             deferred_defaults: Vec::new(),
+            deferred_demands: Vec::new(),
             default_allowed: true,
             scopes: Vec::new(),
         };
