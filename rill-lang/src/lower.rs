@@ -8683,7 +8683,9 @@ impl<'a> Lowerer<'a> {
         // (§4.3.2 — selection is global; §5.5.2 scopes names, not instances).
         // Asking only `from` made a nested `rangeSize` of `Ix (Tuple2 a b)` fall
         // back to `Double` while its own container was `Tuple2 Idx Idx`.
-        let inst_key = self.env.type_name_of_vty(arg_vty)?;
+        let Some(inst_key) = self.env.type_name_of_vty(arg_vty) else {
+            return None;
+        };
         let visible = |class: &str, key: &str| {
             self.env.instance_of(class, key, from).is_some()
                 || self.env.instance_of(class, key, self.module).is_some()
@@ -8746,6 +8748,30 @@ impl<'a> Lowerer<'a> {
         if let Err(e) = self.bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span) {
             return None;
         }
+        // THE CLASS VARIABLE IS SOLVED FROM THE SIGNATURE, not taken to be the
+        // argument.
+        //
+        // For an arity-0 class the variable IS a type (`Ix i`), and a method's
+        // selector parameter CONTAINS it: `rangeSize :: Tuple2 i i -> Int`, so
+        // the argument `Tuple2 Idx Idx` says `i := Idx`. Passing the argument as
+        // the substitution made `i` the whole pair, and the body's
+        // `rangeSize ((lo1, hi1))` then read as `rangeSize :: Tuple2 (Tuple2 Idx
+        // Idx) (Tuple2 Idx Idx) -> Int` — measured as
+        // "cannot unify value type Idx with (Idx, Idx)".
+        //
+        // Inference solves it exactly this way (`class_var_solved_ty`); asking
+        // the same helper here keeps one rule instead of two.
+        let solved = {
+            let cv_var = self.next_tyvar;
+            self.next_tyvar += 1;
+            self.env
+                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                })
+                .unwrap_or_else(|| arg_vty.clone())
+        };
         let r = crate::types::infer::dispatch_by_typing_body(
             self.env,
             from,
@@ -8754,7 +8780,10 @@ impl<'a> Lowerer<'a> {
                 class_name,
                 ty_name: &inst_key,
                 method: name,
-                cv_subst: ClassVarSubst::Ty(arg_vty.clone()),
+                cv_subst: ClassVarSubst::Ty(solved),
+                // The APPLIED type the head is bound from — the selector
+                // argument itself, not the solved class variable.
+                container: arg_vty.clone(),
                 arg_vtys: arg_tys,
                 expected: expected.cloned(),
                 // The module the CALL was written in — the scope an instance's

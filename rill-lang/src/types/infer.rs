@@ -3491,6 +3491,7 @@ pub(crate) fn dispatch_by_typing_body(
         cv_subst,
         arg_vtys,
         expected,
+        container,
         call_site,
     } = call;
     // NOTHING HERE DECIDES WHAT THE CALL MEANS. The class, the instance and the
@@ -3525,22 +3526,20 @@ pub(crate) fn dispatch_by_typing_body(
                 msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
                 span: Span::new(0, 0),
             })?;
-    let container = selection_evidence(env, &cv_subst);
+    let _ = selection_evidence(env, &cv_subst);
     // `Ctx::for_module` shares the environment (`Rc`), so this costs a count
     // bump rather than a copy of six symbol tables — which is what makes a
     // per-body request affordable at all.
     //
-    // THE CONTEXT IS THE CALL SITE'S, not the body's.
+    // THE CONTEXT IS THE TEXT'S. The body's free NAMES resolve in the module
+    // that WROTE it (§5.5.2) — `Tuple2`'s constructor `(,)` must be found in
+    // `Data.Ix`'s scope, not in whatever module happens to call it. Making the
+    // context the call site's broke exactly that: measured as
+    // ``unknown constructor `(,)` for `Idx` ``.
     //
-    // The body's free NAMES are its writer's (§5.5.2, which `from` carries into
-    // every name query). The RECORD it produces is not a name: `value_tys` is
-    // what LOWERING reads, and lowering lowers the CALL — the body was spliced
-    // into the caller's expression, so its spans must be answerable from the
-    // caller's module. Typing it in the writer's context put the entries in a
-    // throwaway `Ctx` (one per request) and dropped them: measured, `Ix`'s
-    // `rangeSize` body recorded `4536`/`4537`/`4542` and the program's module
-    // still answered `None` for them, so lowering fell back to `Double`.
-    let mut ctx = Ctx::for_module(std::rc::Rc::new(env.clone()), call_site, mode, &[], 0);
+    // The RECORD it produces still belongs to the CALLER, and that is handled by
+    // RETURNING it (see below) rather than by typing in the caller's scope.
+    let mut ctx = Ctx::for_module(std::rc::Rc::new(env.clone()), from, mode, &[], 0);
     ctx.in_instance_body = true;
     // THE INSTANCE IS ALREADY CHOSEN, so the SCOPES it was chosen in are what
     // its context is asked of: the body's own module and the CALL SITE's. Both
@@ -3606,6 +3605,15 @@ pub(crate) struct BodyTyping<'a> {
     pub arg_vtys: &'a [ValueTy],
     /// The expected type of the body.
     pub expected: Option<ValueTy>,
+    /// The type the CALL selects the instance with (its selector argument).
+    ///
+    /// NOT the same as `cv_subst`: for an arity-0 class the substitution solves
+    /// the class VARIABLE (`i := Idx`), while the instance head is bound from the
+    /// applied type the argument actually has (`Tuple2 Idx Idx` → `a := Idx,
+    /// b := Idx`). Passing the solved variable here made `bind_constraint_instance`
+    /// look for head argument `a` in a type that has none — measured as
+    /// "head argument `a` of `Tuple2` is not concrete at the call site".
+    pub container: ValueTy,
     /// The module the CALL was written in.
     ///
     /// The instance's CONTEXT is discharged against this scope as well as the
@@ -6611,6 +6619,20 @@ fn refresh_value_tys(ctx: &mut Ctx) {
     for k in keys {
         if let Some(v) = ctx.value_tys.get(&k).cloned() {
             let resolved = subst.resolve_value(&v);
+            // A SPAN WHOSE TYPE STILL MENTIONS A VARIABLE HAS NO ANSWER.
+            //
+            // The record is the ONE channel from inference to lowering for "the
+            // type of the expression at this span", so an entry is a claim. A
+            // claim containing a variable is not one: nothing outside this pass
+            // can solve it, and a consumer that reads it substitutes its own
+            // guess — measured, `concrete_or_double` then turned `rangeSize b`
+            // (recorded `Tuple2 Var(310) Var(310)` from the body of `listArray`,
+            // typed with an ABSTRACT head) into `Ix Double`.
+            //
+            // Dropping it is the honest answer and the ACTIVE one: lowering
+            // then asks the body to type itself at the real call site, where the
+            // variable IS solved (`dispatch_from_body_typing`). A stale
+            // variable is worse than an absent entry.
             ctx.value_tys.insert(k, resolved);
         }
     }
