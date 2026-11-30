@@ -314,7 +314,7 @@ pub enum Expr {
     /// The fields keep their SOURCE order: §3.15 lets a construction name them
     /// in any order, and the declaration's order is what decides the argument
     /// order — a fact only the type environment has.
-    RecordCtor {
+    Ctor {
         /// The constructor's name (`P`, `NT`, `ST`).
         ctor: String,
         /// The fields as written: name → value, in source order.
@@ -504,7 +504,7 @@ impl Expr {
                 }
                 body.adopt(id);
             }
-            Expr::RecordCtor { fields, .. } => {
+            Expr::Ctor { fields, .. } => {
                 for (_, e) in fields.iter_mut() {
                     e.adopt(id);
                 }
@@ -738,7 +738,7 @@ impl Expr {
             Expr::Do { span, .. } => *span,
             Expr::Apply { span, .. }
             | Expr::Let { span, .. }
-            | Expr::RecordCtor { span, .. }
+            | Expr::Ctor { span, .. }
             | Expr::ActorParam { span, .. }
             | Expr::FieldProject { span, .. }
             | Expr::FieldUpdate { span, .. }

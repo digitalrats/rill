@@ -649,7 +649,7 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             render_expr(body, buf, 0)?;
             Ok(())
         }
-        Expr::RecordCtor { ctor, fields, .. } => {
+        Expr::Ctor { ctor, fields, .. } => {
             // The constructor is part of the node, so it must be printed: a
             // bare `{ … }` does not re-parse (Haskell 2010 §3.15).
             //

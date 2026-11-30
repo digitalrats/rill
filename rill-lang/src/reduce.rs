@@ -163,7 +163,7 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                 span: *span,
             }
         }
-        Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
+        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
             ctor: ctor.clone(),
             fields: fields
                 .iter()
@@ -442,7 +442,7 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
             }
             f(body);
         }
-        Expr::RecordCtor { fields, .. } => {
+        Expr::Ctor { fields, .. } => {
             for (_, v) in fields {
                 f(v);
             }
@@ -495,9 +495,7 @@ pub(crate) fn expr_nodes(e: &Expr) -> usize {
                     .map(|d| expr_nodes(d.body()))
                     .sum::<usize>()
         }
-        Expr::RecordCtor { fields, .. } => {
-            1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>()
-        }
+        Expr::Ctor { fields, .. } => 1 + fields.iter().map(|(_, v)| expr_nodes(v)).sum::<usize>(),
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -655,7 +653,7 @@ fn is_free_in(e: &Expr, name: &str) -> bool {
                     })
                 })
         }
-        Expr::RecordCtor { fields, .. } => fields.iter().any(|(_, v)| is_free_in(v, name)),
+        Expr::Ctor { fields, .. } => fields.iter().any(|(_, v)| is_free_in(v, name)),
         Expr::FieldUpdate { record, value, .. } => {
             is_free_in(record, name) || is_free_in(value, name)
         }

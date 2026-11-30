@@ -770,7 +770,7 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
             span,
         },
         Expr::Neg(inner, span) => Expr::Neg(Box::new(desugar_expr(*inner, owner)?), span),
-        Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
+        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
             ctor,
             fields: fields
                 .into_iter()

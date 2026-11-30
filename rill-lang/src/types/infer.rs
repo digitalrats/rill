@@ -2005,7 +2005,7 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
             collect_let_decls(record, out);
             collect_let_decls(value, out);
         }
-        Expr::RecordCtor { fields, .. } => {
+        Expr::Ctor { fields, .. } => {
             for (_, f) in fields {
                 collect_let_decls(f, out);
             }
@@ -2108,7 +2108,7 @@ fn collect_static_calls(
             }
             collect_static_calls(body, src, &inner, nodes, out);
         }
-        Expr::RecordCtor { fields, .. } => {
+        Expr::Ctor { fields, .. } => {
             for (_, fe) in fields {
                 collect_static_calls(fe, src, bound, nodes, out);
             }
@@ -6327,7 +6327,7 @@ fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
                 }
             }
         }
-        Expr::RecordCtor { fields, .. } => {
+        Expr::Ctor { fields, .. } => {
             for (_, v) in fields {
                 collect_ref_names(v, out);
             }
@@ -8548,34 +8548,41 @@ fn infer_expr_expected(
         // without help from the position — the node carries what the old
         // detached `Record` had to guess at, and the `Double` fallback below
         // existed only because it could not.
-        Expr::RecordCtor { ctor, fields, span } => {
+        Expr::Ctor { ctor, fields, span } => {
             // The DECLARED fields of this constructor, with the type parameters
             // freshened so a parameterized record (`Tuple2 a b`,
             // `data Kleisli m a b`) unifies against the values instead of
             // pinning to the declaration's placeholder ids.
             // The registry is keyed by the TYPE, so a constructor whose name
             // differs from it (`data R = Mk { x }`) must be resolved first.
-            let ty_name = ctx
+            // Resolve the TYPE from the module that DECLARES the constructor,
+            // not from the reader's scope: a user `data Tuple2` shadows the type
+            // NAME, but `(,)` still belongs to the builtin `Tuple2`.
+            let (ty_name, ty_owner) = ctx
                 .env
-                .type_of_ctor(ctor, ctx.module)
-                .unwrap_or_else(|| ctor.to_string());
-            let info = ctx.data_of(&ty_name).cloned();
+                .type_owner_of_ctor(ctor, ctx.module)
+                .unwrap_or_else(|| (ctor.to_string(), ctx.module));
+            let info = ctx.env.data_of(&ty_name, ty_owner).cloned();
             // EVERY declared field, in DECLARATION ORDER. A positional
             // constructor (`data P = P Int Int`, and every tuple) has fields
             // with no name, and those are exactly the ones the construction
             // supplies by position — dropping them made `(1, 2)` look like a
             // constructor with no fields at all.
+            // THE CONSTRUCTOR MUST BE FOUND BY NAME. Falling back to the type's
+            // FIRST constructor made a user `data Tuple2 = T Double` answer for
+            // `(1, 0)`: the tuple's constructor is `(,)`, which that type does
+            // not declare, so the fallback described ONE field and the arity
+            // check refused a legal tuple. A construction names a constructor;
+            // if the name is not one of the type's, it is not a construction.
             let ctor_fields: Option<Vec<(Option<String>, ValueTy)>> = match &info {
-                Some(crate::types::ty::DataInfo::Data(ctors)) => ctors
-                    .iter()
-                    .find(|c| c.name == *ctor)
-                    .or_else(|| ctors.first())
-                    .map(|c| {
+                Some(crate::types::ty::DataInfo::Data(ctors)) => {
+                    ctors.iter().find(|c| c.name == *ctor).map(|c| {
                         c.fields
                             .iter()
                             .map(|f| (f.name.clone(), f.ty.clone()))
                             .collect()
-                    }),
+                    })
+                }
                 _ => None,
             };
             // A newtype is a data type with one constructor and one field

@@ -4087,7 +4087,7 @@ impl<'a> Lowerer<'a> {
                 // declaration exactly as for a positional `data` constructor.
                 //
                 // A record CONSTRUCTION (`P { … }`) never reaches here: it is
-                // `Expr::RecordCtor`, desugared into this same application by
+                // `Expr::Ctor`, desugared into this same application by
                 // `record_fields_in_decl_order`.
                 if self
                     .env
@@ -5992,11 +5992,11 @@ impl<'a> Lowerer<'a> {
             // `P { x = 1.0, y = 2.0 }` as the SAME Core — `P (D# 1.0##) (D#
             // 2.0##)` — and `P 1.0` as a PARTIAL application, so a record
             // construction is ordinary application with the fields put in the
-            // order the declaration gives. `RecordCtor` exists only because
+            // order the declaration gives. `Ctor` exists only because
             // `{ x = … }` names its fields; the names carry no runtime meaning,
             // so the node becomes the application and the ordinary constructor
             // path lowers it — one implementation, not a record-specific one.
-            Expr::RecordCtor {
+            Expr::Ctor {
                 ctor,
                 fields: written,
                 span,
@@ -11271,7 +11271,7 @@ impl<'a> Lowerer<'a> {
                 }
                 self.free_vars_impl(body, &inner, out, seen);
             }
-            Expr::RecordCtor { fields, .. } => {
+            Expr::Ctor { fields, .. } => {
                 for (_, fe) in fields {
                     self.free_vars_impl(fe, bound, out, seen);
                 }
@@ -13701,7 +13701,7 @@ impl<'a> Lowerer<'a> {
             // `P { … }` — a record construction naming the constructor. Only the
             // NAMED constructor of this record type counts; a different one is a
             // different record.
-            rec @ Expr::RecordCtor { ctor, .. } if ctor.as_str() == rec_ty => Some(rec.clone()),
+            rec @ Expr::Ctor { ctor, .. } if ctor.as_str() == rec_ty => Some(rec.clone()),
             // A DEFINITION standing for the record (`m = P { … }`).
             Expr::Ref(ref_name, _, _) => {
                 if !visited.insert(ref_name.clone()) {
@@ -13745,8 +13745,8 @@ impl<'a> Lowerer<'a> {
                 ),
                 span: arg.span(),
             })?;
-        let Expr::RecordCtor { fields, .. } = &resolved else {
-            unreachable!("resolve_record_arg returns only a RecordCtor")
+        let Expr::Ctor { fields, .. } = &resolved else {
+            unreachable!("resolve_record_arg returns only a Ctor")
         };
         let schema = crate::types::ffi::ffi_record_schema(self.env, rec_ty, self.module)
             .ok_or_else(|| CompileError::Type {
@@ -14158,7 +14158,7 @@ fn qualify_refs(
         // `P { x = 1 }` — the CONSTRUCTOR is a name (resolved by the type
         // environment through the expected type, so it is not `Ref`), but the
         // field VALUES are ordinary expressions.
-        Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
+        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
             ctor: ctor.clone(),
             fields: fields
                 .iter()
@@ -14410,7 +14410,7 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
-        Expr::RecordCtor { ctor, fields, span } => Expr::RecordCtor {
+        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
             ctor: ctor.clone(),
             fields: fields
                 .iter()
@@ -14585,7 +14585,7 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
                 }
             }
         }
-        Expr::RecordCtor { fields, .. } => {
+        Expr::Ctor { fields, .. } => {
             for (_, f) in fields {
                 collect_decl_ref_names(f, out);
             }
@@ -14657,7 +14657,7 @@ fn body_carries_class_demand(
         Expr::Neg(inner, _) => kids.push(inner),
         Expr::Annot { expr, .. } => kids.push(expr),
         Expr::Lambda { body, .. } => kids.push(body),
-        Expr::RecordCtor { fields, .. } => kids.extend(fields.iter().map(|(_, f)| f)),
+        Expr::Ctor { fields, .. } => kids.extend(fields.iter().map(|(_, f)| f)),
         Expr::FieldProject { record, .. } => kids.push(record),
         Expr::FieldUpdate { record, value, .. } => {
             kids.push(record);

@@ -37,7 +37,7 @@ fn walk(e: &Expr, bad: &mut Vec<String>) {
             }
             walk(body, bad);
         }
-        Expr::RecordCtor { fields: fs, .. } => {
+        Expr::Ctor { fields: fs, .. } => {
             for (_, x) in fs {
                 walk(x, bad);
             }

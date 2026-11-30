@@ -1603,6 +1603,35 @@ impl TypeEnv {
         }
     }
 
+    /// [`Self::type_of_ctor`] WITH the module that DECLARES the constructor.
+    ///
+    /// The bare name is not enough: a user `data Tuple2 = T Double` gives the
+    /// VALUE name `Tuple2` a declaration in the user's module, so resolving the
+    /// TYPE `Tuple2` from a reader's scope answers the USER's type while the
+    /// constructor being built (`(,)`) belongs to the BUILTIN one. Measured:
+    /// `(1, 0)` reported "`(,)` is not a constructor" beside a user
+    /// `data Tuple2` — the type name was resolved in the wrong module, and the
+    /// answer is exactly the owner that resolution already found and dropped.
+    pub fn type_owner_of_ctor(&self, ctor: &str, from: ModuleId) -> Option<(String, ModuleId)> {
+        match self.resolve(ctor, NameSpace::Value, from) {
+            Resolution::Declared(b) => match &b.kind {
+                NameKind::Constructor { of, .. } => Some((of.clone(), b.module)),
+                _ => None,
+            },
+            _ => match self.resolve(ctor, NameSpace::Type, from) {
+                Resolution::Declared(b) => match &b.kind {
+                    NameKind::Sum { data, .. }
+                        if data.constructors().iter().any(|c| c.name == ctor) =>
+                    {
+                        Some((ctor.to_string(), b.module))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+        }
+    }
+
     /// Whether a declared type is a RECORD: its single constructor names its
     /// fields (`data R = Mk { x: Int }`), as opposed to a positional payload
     /// (`data R = Mk Int`) or a sum.
@@ -10741,7 +10770,7 @@ impl TypeEnv {
                 self.validate_body_type_names(arg, tyvars, from)
             }
             Expr::Neg(inner, _) => self.validate_body_type_names(inner, tyvars, from),
-            Expr::RecordCtor { fields, .. } => {
+            Expr::Ctor { fields, .. } => {
                 for (_, fe) in fields {
                     self.validate_body_type_names(fe, tyvars, from)?;
                 }

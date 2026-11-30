@@ -3261,7 +3261,7 @@ impl<'a> Parser<'a> {
                 let name = ctor_alias(&name).to_string();
                 self.bump();
                 // `P { x = 1.0, y = 2.0 }` — a record CONSTRUCTION, which is
-                // ONE node naming its constructor (`Expr::RecordCtor`), not an
+                // ONE node naming its constructor (`Expr::Ctor`), not an
                 // application of `P` to a field bundle.
                 //
                 // This is the only place a brace may follow a name, and the name
@@ -3486,12 +3486,12 @@ impl<'a> Parser<'a> {
     fn parse_ctor_fields(&mut self, ctor: String, start: usize) -> Result<Expr, CompileError> {
         self.eat(&Tok::LBrace)?;
         // A RECORD construction: every field is NAMED. Positional
-        // constructions are built as `CtorApp`-shaped `RecordCtor`s with
+        // constructions are built as `CtorApp`-shaped `Ctor`s with
         // `None` names (see the tuple and constructor paths).
         let mut fields: Vec<(Option<String>, Expr)> = Vec::new();
         if self.peek().tok == Tok::RBrace {
             self.bump();
-            return Ok(Expr::RecordCtor {
+            return Ok(Expr::Ctor {
                 ctor,
                 fields,
                 span: self.span_from(start),
@@ -3520,7 +3520,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.eat(&Tok::RBrace)?;
-        Ok(Expr::RecordCtor {
+        Ok(Expr::Ctor {
             ctor,
             fields,
             span: self.span_from(start),
@@ -3778,20 +3778,27 @@ impl<'a> Parser<'a> {
                             span: self.span_from(start),
                         });
                     }
-                    // Haskell 2010 §3.8: `(a, b)` IS `(,) a b`, i.e. the tuple
-                    // CONSTRUCTOR applied to its components. The desugaring
-                    // produces that application here, so there is no `Tuple` node
-                    // and no second representation: `Tuple2`…`Tuple64` are
-                    // ordinary data types with one constructor each, and a tuple
-                    // literal is an application of one.
-                    {
-                        let span = self.span_from(start);
-                        let callee = Expr::Ref(
-                            crate::types::ty::tuple_ctor_name(items.len()),
-                            self.module_id,
-                            span,
-                        );
-                        Expr::apply_to(callee, items, span)
+                    // A TUPLE LITERAL IS A CONSTRUCTION, not an application.
+                    //
+                    // §3.8 says `(a, b)` denotes the same value as `(,) a b`,
+                    // and that is a statement about MEANING. Representing it as
+                    // an application is a different claim, and a wrong one:
+                    // `Apply` is unary, so `(,) a b` is a CHAIN, and a chain's
+                    // outer node belongs to the last argument (`apply_to`
+                    // documents why — a call's last argument is where an `Ix`
+                    // selection is keyed). Measured: `x = (1, 0)` gave the outer
+                    // `Apply` the span of `0`, so the type recorded for the whole
+                    // tuple overwrote the literal's own — `literal_tys[(8,9)]`
+                    // `Integer`, `value_tys[(8,9)]` `Tuple2 Integer Integer`.
+                    //
+                    // §4.2.1 makes a constructor n-ary: `con atype₁ … atypeₖ`
+                    // supplies its arguments BY POSITION. That is what a
+                    // construction node states, and the tuple is exactly such a
+                    // constructor — one node, one span, fields in source order.
+                    Expr::Ctor {
+                        ctor: crate::types::ty::tuple_ctor_name(items.len()),
+                        fields: items.into_iter().map(|e| (None, e)).collect(),
+                        span: self.span_from(start),
                     }
                 } else {
                     inner
@@ -4006,7 +4013,7 @@ fn curry_expr(e: &mut Expr) {
             curry_decls_in(decls);
             curry_expr(body);
         }
-        Expr::RecordCtor { fields, .. } => {
+        Expr::Ctor { fields, .. } => {
             for (_, f) in fields.iter_mut() {
                 curry_expr(f);
             }
@@ -4530,44 +4537,40 @@ mod tests {
         assert_eq!(tuple_args(&e, 3).len(), 3);
     }
 
-    /// The constructor name a tuple application spells, or `None` when the
+    /// The constructor name a tuple literal spells, or `None` when the
     /// expression is not one.
+    ///
+    /// A tuple literal is a CONSTRUCTION (§4.2.1: an n-ary constructor takes its
+    /// arguments by position), not an application chain — the chain's outer node
+    /// would belong to the last component's span.
     fn tuple_ctor_of(e: &Expr) -> Option<String> {
-        let mut args = 0usize;
-        let mut head = e;
-        while let Expr::Apply { callee, .. } = head {
-            args += 1;
-            head = callee;
-        }
-        match head {
-            Expr::Ref(n, _, _) if n.starts_with('(') && n.ends_with(')') => Some(n.clone()),
+        match e {
+            Expr::Ctor { ctor, .. } if ctor.starts_with('(') && ctor.ends_with(')') => {
+                Some(ctor.clone())
+            }
             _ => None,
         }
-        .filter(|_| args > 0)
     }
 
-    /// The components of a tuple application of the given arity, asserting the
-    /// constructor spelling and the argument count.
+    /// The components of a tuple construction of the given arity, asserting the
+    /// constructor spelling and the field count.
     fn tuple_args(e: &Expr, arity: usize) -> Vec<Expr> {
-        let mut args = Vec::new();
-        let mut head = e;
-        while let Expr::Apply { callee, arg, .. } = head {
-            args.push((**arg).clone());
-            head = callee;
-        }
-        args.reverse();
-        match head {
-            Expr::Ref(n, _, _) => {
-                assert_eq!(
-                    n,
-                    &crate::types::ty::tuple_ctor_name(arity),
-                    "constructor spelling"
-                );
-            }
-            other => panic!("expected a tuple constructor application, got {other:?}"),
-        }
-        assert_eq!(args.len(), arity, "component count");
-        args
+        let Expr::Ctor { ctor, fields, .. } = e else {
+            panic!("expected a tuple construction, got {e:?}");
+        };
+        assert_eq!(
+            ctor,
+            &crate::types::ty::tuple_ctor_name(arity),
+            "constructor spelling"
+        );
+        assert_eq!(fields.len(), arity, "component count");
+        fields
+            .iter()
+            .map(|(n, f)| {
+                assert!(n.is_none(), "a tuple literal's fields are positional");
+                f.clone()
+            })
+            .collect()
     }
 
     #[test]
@@ -4813,15 +4816,15 @@ mod tests {
     #[test]
     fn parse_simple_record() {
         // A record construction is ONE node naming its constructor — not an
-        // application of the name to a field bundle (see `Expr::RecordCtor`).
+        // application of the name to a field bundle (see `Expr::Ctor`).
         match body("main = mixer { channels = 3 }") {
-            Expr::RecordCtor { ctor, fields, .. } => {
+            Expr::Ctor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 1);
                 assert_eq!(fields[0].0.as_deref(), Some("channels"));
                 assert!(matches!(&fields[0].1, Expr::IntegerLit(v, _) if *v == 3.into()));
             }
-            other => panic!("expected RecordCtor, got {other:?}"),
+            other => panic!("expected Ctor, got {other:?}"),
         }
     }
 
@@ -4836,55 +4839,55 @@ mod tests {
                 .is_err(),
             "a nested brace literal without a constructor must not parse"
         );
-        // The named form parses, and the nested node is a `RecordCtor` of its own.
+        // The named form parses, and the nested node is a `Ctor` of its own.
         match body("main = mixer { ch = Inner { vol = 0.8 } }") {
-            Expr::RecordCtor { ctor, fields, .. } => {
+            Expr::Ctor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields[0].0.as_deref(), Some("ch"));
                 match &fields[0].1 {
-                    Expr::RecordCtor { ctor, fields, .. } => {
+                    Expr::Ctor { ctor, fields, .. } => {
                         assert_eq!(ctor, "Inner");
                         assert_eq!(fields.len(), 1);
                         assert_eq!(fields[0].0.as_deref(), Some("vol"));
                     }
-                    other => panic!("expected nested RecordCtor, got {other:?}"),
+                    other => panic!("expected nested Ctor, got {other:?}"),
                 }
             }
-            other => panic!("expected RecordCtor, got {other:?}"),
+            other => panic!("expected Ctor, got {other:?}"),
         }
     }
 
     #[test]
     fn parse_empty_record() {
         match body("main = mixer { }") {
-            Expr::RecordCtor { ctor, fields, .. } => {
+            Expr::Ctor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 0);
             }
-            other => panic!("expected RecordCtor, got {other:?}"),
+            other => panic!("expected Ctor, got {other:?}"),
         }
     }
 
     #[test]
     fn parse_multi_field_record() {
         match body("main = mixer { channels = 3, gain = 0.8 }") {
-            Expr::RecordCtor { ctor, fields, .. } => {
+            Expr::Ctor { ctor, fields, .. } => {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 2);
                 assert_eq!(fields[0].0.as_deref(), Some("channels"));
                 assert_eq!(fields[1].0.as_deref(), Some("gain"));
             }
-            other => panic!("expected RecordCtor, got {other:?}"),
+            other => panic!("expected Ctor, got {other:?}"),
         }
     }
 
     #[test]
     fn parse_record_with_trailing_comma() {
         match body("main = mixer { channels = 3, }") {
-            Expr::RecordCtor { fields, .. } => {
+            Expr::Ctor { fields, .. } => {
                 assert_eq!(fields.len(), 1);
             }
-            other => panic!("expected RecordCtor, got {other:?}"),
+            other => panic!("expected Ctor, got {other:?}"),
         }
     }
 
