@@ -3951,12 +3951,22 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // demands the compiler modules' bodies contributed arrived last and displaced
     // the program's own four, so `plan` built nothing for its `Ix`.
     //
-    // The body's substitutions are restored below, so its demands could not be
-    // resolved at the end of the pass anyway: the variables are gone with the
-    // frame. Taking them here is therefore not a choice but the only honest
-    // scope — a demand that outlives its frame names nothing.
+    // The body's demands are RESOLVED HERE, in the frame that made them.
+    //
+    // Taking them was the right SCOPE and the wrong ENDING: they were taken and
+    // then thrown away, on the theory that "the variables are gone with the
+    // frame". They are not — the frame is still alive at this point, and the
+    // head bindings that make a component nameable are exactly the ones this
+    // frame holds. Throwing them away is why a body's nested `rangeSize` had no
+    // recorded selection while the program's own calls did (measured: `Ix`'s
+    // body recorded nothing, so lowering re-derived the instance from a guess).
+    //
+    // So: take them (they must not travel to the caller), resolve them NOW, and
+    // put the caller's list back. A demand that resolves becomes a selection —
+    // the same data the program's own calls produce.
     let saved_demands = std::mem::take(&mut ctx.deferred_demands);
     let result = infer_method_value_vty_expected(ctx, inner, "body", body_expected);
+    resolve_deferred_demands(ctx);
     ctx.deferred_demands = saved_demands;
     ctx.in_instance_body = saved_in_instance;
     ctx.ctx_scopes = saved_scopes;
