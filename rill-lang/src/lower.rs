@@ -8678,6 +8678,32 @@ impl<'a> Lowerer<'a> {
             Some(t) => t,
             None => &fallback,
         };
+        // HEAD ARGS AND CONTEXT, from the container that selected this instance.
+        //
+        // The body of `Ix (Tuple2 a b)` is written under `(Ix a, Ix b)`, and
+        // those are the instance's own context — nothing in the body says what
+        // `a` is. Binding them is what makes the body resolvable at a call site:
+        // measured on a user `Ix Idx`, `rangeSize (Idx 0.0 0.0, Idx 0.0 0.0)`
+        // typed the body with `a` still open and reported
+        // "no instance of `Ix` for type `Idx`" — the user instance EXISTS and
+        // was in scope; the body simply never learned that `a` IS `Idx`.
+        //
+        // The manual path (`inline_instance_body`) does this through
+        // `bind_constraint_instance`; a body-typing request must do the same,
+        // because typing a body is what RESOLVES its nested calls.
+        //
+        // The CONTAINER is the type that selected the instance (`arg_vty`), NOT
+        // the evidence inside `cv_subst` — the evidence is the call site's own
+        // argument type, and for a 2-D accessor that is the wider
+        // `Tuple2 (Tuple2 i i) (Tuple2 i i)`. Binding `a`/`b` from THAT made the
+        // body ask for `Ix (Tuple2 i i)` where the instance it is written for
+        // needs `Ix Idx`.
+        if self
+            .bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span)
+            .is_err()
+        {
+            return None;
+        }
         let r = crate::types::infer::dispatch_by_typing_body(
             self.env,
             from,
@@ -8689,8 +8715,12 @@ impl<'a> Lowerer<'a> {
                 cv_subst: ClassVarSubst::Ty(arg_vty.clone()),
                 arg_vtys: arg_tys,
                 expected: expected.cloned(),
+                // The module the CALL was written in — the scope an instance's
+                // CONTEXT is discharged in alongside the body's own (§4.3.2).
+                call_site: self.module,
             },
         );
+        if let Err(e) = &r {}
         r.ok()?;
         let _ = (class_var, sig, span);
         Some((inst_key, ClassVarSubst::Ty(arg_vty.clone())))

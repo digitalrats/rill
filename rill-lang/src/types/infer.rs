@@ -287,6 +287,26 @@ pub(crate) struct Ctx {
     /// (`TypeEnv::register_prelude`), and an instance's bodies are typed under
     /// the instance's context.
     in_instance_body: bool,
+    /// The SCOPES an instance's CONTEXT is discharged in, innermost last.
+    ///
+    /// Haskell 2010 §4.3.2 makes instance selection GLOBAL: a call uses the one
+    /// instance that matches its type, and the module that DECLARES it need not
+    /// be importable from where the BODY was written. The body's free NAMES are
+    /// scoped to its writer (§5.5.2) — that rule is a name lookup and is
+    /// untouched — but its context is not a name: `Ix (Tuple2 a b)` is written
+    /// in `Data.Ix` under `(Ix a, Ix b)`, and once a call site binds `a := Idx`
+    /// the constraint is `Ix Idx`, about the CALLER's type, declared in the
+    /// caller's module. Measured: such a body reported
+    /// "no instance of `Ix` for type `Idx`" while the instance was declared in
+    /// the program and perfectly visible there.
+    ///
+    /// So the context is asked of a SCOPE rather than of one module's import
+    /// graph. Empty means "the module being typed", which is every ordinary
+    /// call site and is what keeps §5.5.2's visibility rule intact. Typing a body
+    /// the checker already SELECTED pushes that selection's scopes — the
+    /// body's own module and the call site's — and a nested request inherits
+    /// them, which is what makes a recursive instance body resolvable.
+    ctx_scopes: Vec<ModuleId>,
     /// True while inferring the body of a definition that DECLARES a `::`
     /// signature. Only such a body has a context the §4.1.3 check can violate;
     /// an unsigned binding's context is INFERRED (GHC: `f (Just x) | x > 2.0 =
@@ -547,6 +567,7 @@ impl Ctx {
             nested_group_depth: 0,
             given: Vec::new(),
             in_instance_body: false,
+            ctx_scopes: Vec::new(),
             in_signed_body: false,
             dict_selections: Vec::new(),
             residual: Vec::new(),
@@ -2447,13 +2468,28 @@ fn bind_constraint_instance(
         let full = crate::types::ty::value_type_key(&ctx.env, &resolved);
         let head = ctx.env.type_name_of_vty(&resolved);
         if let Some(shown) = full.clone().or_else(|| head.clone()) {
-            let registered = (arity == 0
-                && full
-                    .as_deref()
-                    .is_some_and(|f| ctx.env.instance_of(cclass, f, ctx.module).is_some()))
-                || head
-                    .as_deref()
-                    .is_some_and(|h| ctx.env.instance_of(cclass, h, ctx.module).is_some());
+            // WHERE THE CONTEXT IS ASKED (§4.3.2 vs §5.5.2).
+            //
+            // §5.5.2 scopes a body's NAMES to the module that wrote it, and the
+            // name lookups above obey it. Its CONTEXT is a different question:
+            // §4.3.2 makes instance selection GLOBAL. `Ix (Tuple2 a b)` is
+            // written in `Data.Ix` under `(Ix a, Ix b)`; once the call site
+            // binds `a := Idx`, the constraint `Ix Idx` is about the CALLER's
+            // type, declared in the caller's module — and `Data.Ix` neither
+            // imports it nor should have to. Measured: a user `Ix Idx` was
+            // reported as missing while it was declared in the program.
+            //
+            // So a body the type checker already SELECTED discharges its
+            // context against the whole registry (one table per compilation,
+            // `symbols`). Every other site keeps the import-graph rule, which
+            // is what stops a module from using an instance it never imported.
+            let visible = |class: &str, key: &str| {
+                std::iter::once(ctx.module)
+                    .chain(ctx.ctx_scopes.iter().copied())
+                    .any(|m| ctx.env.instance_of(class, key, m).is_some())
+            };
+            let registered = (arity == 0 && full.as_deref().is_some_and(|f| visible(cclass, f)))
+                || head.as_deref().is_some_and(|h| visible(cclass, h));
             if !registered && (arity == 0 || head.is_some()) {
                 return Err(CompileError::Type {
                     msg: format!(
@@ -3455,6 +3491,7 @@ pub(crate) fn dispatch_by_typing_body(
         cv_subst,
         arg_vtys,
         expected,
+        call_site,
     } = call;
     // NOTHING HERE DECIDES WHAT THE CALL MEANS. The class, the instance and the
     // class variable's substitution all come from whoever already selected this
@@ -3494,6 +3531,12 @@ pub(crate) fn dispatch_by_typing_body(
     // per-body request affordable at all.
     let mut ctx = Ctx::for_module(std::rc::Rc::new(env.clone()), from, mode, &[], 0);
     ctx.in_instance_body = true;
+    // THE INSTANCE IS ALREADY CHOSEN, so the SCOPES it was chosen in are what
+    // its context is asked of: the body's own module and the CALL SITE's. Both
+    // are explicit; nothing is inferred from a boolean, and a nested request
+    // inherits them (§4.3.2 — selection is global, the caller's types may be
+    // declared anywhere).
+    ctx.ctx_scopes = vec![call_site, ctx.module];
     inline_instance_body(
         &mut ctx,
         InlineCall {
@@ -3531,6 +3574,14 @@ pub(crate) struct BodyTyping<'a> {
     pub arg_vtys: &'a [ValueTy],
     /// The expected type of the body.
     pub expected: Option<ValueTy>,
+    /// The module the CALL was written in.
+    ///
+    /// The instance's CONTEXT is discharged against this scope as well as the
+    /// body's own (§4.3.2: selection is global, so the caller's types may be
+    /// declared anywhere). Without it a body written in `Data.Ix` could not see
+    /// an `Ix` instance the PROGRAM declares — measured, and it is the only
+    /// reason this is not simply the body's module.
+    pub call_site: ModuleId,
 }
 
 /// Inline an instance body; see [`InlineCall`].
@@ -3576,7 +3627,8 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // there is nothing to bind (and `bind_constraint_instance` would reject the
     // absent head).
     if let Some(container) = container {
-        bind_constraint_instance(ctx, class_name, ty_name, container, span)?;
+        let br = bind_constraint_instance(ctx, class_name, ty_name, container, span);
+        br?;
         // `instance (Ix a, Ix b) => Ix (Tuple2 a b)` discharges its context by
         // asking the BODY's nested `Ix a` / `Ix b` calls. The head binding is
         // only useful if `a` and `b` are DISTINCT, so they must be the instance
@@ -3772,8 +3824,20 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         }
     }
     // 4. The instance's own context, as a GIVEN (Haskell 2010 §4.3.2).
+    //
+    // THE INSTANCE IS SELECTED, by definition — this function exists to type a
+    // body the caller already chose. The SCOPES that selection happened in are
+    // therefore what its context is asked of, and they are inherited so a
+    // NESTED request keeps them: `Ix (Tuple2 a b)`'s `rangeSize` recurses into
+    // `rangeSize ((lo1, hi1))`, whose context is again `Ix`, now at the caller's
+    // component types. Discharging that against the import graph of the module
+    // that wrote the TEXT cannot work — that module need not see an instance the
+    // program declared (§4.3.2 makes selection global).
+    let saved_scopes = ctx.ctx_scopes.clone();
+    if !saved_scopes.contains(&ctx.module) {
+        ctx.ctx_scopes.push(ctx.module);
+    }
     let saved_given = set_instance_given(ctx, class_name, ty_name);
-
     // 5. Type the body. This IS an instance body (its context comes from the
     // instance head, not a definition signature), so the §4.1.3 signature
     // check does not apply here.
@@ -3814,6 +3878,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     let result = infer_method_value_vty_expected(ctx, inner, "body", body_expected);
     ctx.deferred_demands = saved_demands;
     ctx.in_instance_body = saved_in_instance;
+    ctx.ctx_scopes = saved_scopes;
     // 6. Restore.
     ctx.given = saved_given;
     ctx.locals = saved_locals;
@@ -13797,6 +13862,7 @@ mod tests {
             nested_group_depth: 0,
             given: Vec::new(),
             in_instance_body: false,
+            ctx_scopes: Vec::new(),
             in_signed_body: false,
             dict_selections: Vec::new(),
             residual: Vec::new(),

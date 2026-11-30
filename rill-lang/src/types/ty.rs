@@ -8858,6 +8858,28 @@ impl TypeEnv {
         out
     }
 
+    /// Whether ANY module of this compilation declares `(class, ty_key)`.
+    ///
+    /// The INSTANCE registry is GLOBAL (Haskell 2010 §4.3.2): `symbols` is one
+    /// table for the whole compilation, and an instance is a fact about a TYPE,
+    /// not a name a module exports. [`Self::instance_of`] answers a different
+    /// question on purpose — which instances the module `from` may USE (§5.5.2
+    /// visibility) — and that is the right question for a call site.
+    ///
+    /// This one is for a body the type checker already SELECTED: its context is
+    /// about the CALLER's types, and the module that WROTE the body neither
+    /// imports them nor should have to. Measured: `Ix (Tuple2 a b)`'s body at
+    /// `a := Idx` demanded `Ix Idx`, declared in the program, and the body was
+    /// written in `Data.Ix` — no import edge exists in either direction.
+    pub fn any_instance_of(&self, class: &str, ty_key: &str) -> bool {
+        self.symbols.values().any(|syms| {
+            syms.instances
+                .get(class)
+                .and_then(|by_ty| by_ty.get(ty_key))
+                .is_some()
+        })
+    }
+
     fn collect_instance_sources<'a>(
         &'a self,
         class: &str,
