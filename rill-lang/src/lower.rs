@@ -8772,6 +8772,53 @@ impl<'a> Lowerer<'a> {
                 })
                 .unwrap_or_else(|| arg_vty.clone())
         };
+        // THE INSTANCE'S OWN CONTEXT IS A SET OF DICTIONARY PARAMETERS.
+        //
+        // `instance (Ix a, Ix b) => Ix (Tuple2 a b)` receives `Ix a` and `Ix b`
+        // as GHC receives them — `$fIxTuple2 = \@a \@b ($dIx_a) ($dIx_b) -> …` —
+        // and its body's nested `rangeSize (lo1,hi1)` is an application to ONE
+        // of those, not a fresh selection. That is why GHC never has to know the
+        // component's type here.
+        //
+        // `current_slot` is exactly this data already: the instance's identity
+        // plus its ELEMENT dictionaries (`elements`), which `plan` builds from
+        // the same context. Recording it before typing the body lets
+        // `recorded_selection_for` resolve the nested call against a parameter
+        // instead of re-deriving an instance from a guessed type. MEASURED
+        // without it: `inlining_def` said `Ix = Idx` (the OUTER class variable)
+        // while the nested call asks about a COMPONENT, and `current_slot` was
+        // `None`.
+        let slot_elements: Vec<(String, String, ValueTy)> = {
+            let head_args = self
+                .env
+                .instance_of(class_name, &inst_key, from)
+                .map(|i| i.head_args.clone())
+                .unwrap_or_default();
+            let args = crate::dicts::type_arguments(&arg_vty);
+            let bound: HashMap<&str, &ValueTy> = head_args
+                .iter()
+                .zip(args.iter())
+                .map(|(n, t)| (n.as_str(), t))
+                .collect();
+            crate::dicts::instance_context_of(self.env, from, class_name, &inst_key)
+                .into_iter()
+                .filter_map(|(cclass, cvar)| {
+                    let t = bound.get(cvar.as_str())?;
+                    // The ELEMENT instance is looked up in the CALLER's scope,
+                    // not the body's: §4.3.2 makes selection global, and the
+                    // instance that satisfies `Ix a` at `a := Idx` is the one the
+                    // PROGRAM declared — `Data.Ix` neither imports it nor should.
+                    let key = crate::dicts::instance_key(self.env, self.module, &cclass, t)?;
+                    Some((cclass, key, (*t).clone()))
+                })
+                .collect()
+        };
+        let saved_slot = self.current_slot.replace((
+            class_name.to_string(),
+            inst_key.clone(),
+            arg_vty.clone(),
+            slot_elements,
+        ));
         let r = crate::types::infer::dispatch_by_typing_body(
             self.env,
             from,
@@ -8791,6 +8838,7 @@ impl<'a> Lowerer<'a> {
                 call_site: self.module,
             },
         );
+        self.current_slot = saved_slot;
         let (body_ty, record, selections) = r.ok()?;
         // KEEP THE RECORD for the rest of this lowering pass: the body has been
         // spliced in, so its subexpressions will be asked for a type — and for
