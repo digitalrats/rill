@@ -15161,11 +15161,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         .dict_selections
         .iter()
         .map(|s| (s.class.clone(), s.evidence.clone()))
-        .chain(
-            tp.residuals
-                .iter()
-                .map(|r| (r.class.clone(), r.evidence.clone())),
-        )
         .collect();
     let dict_plan = crate::dicts::plan(&tp.type_env, tp.module, &mentioned)?;
     let (dicts, dict_gaps) = lw.build_dict_descriptors(&dict_plan);
@@ -15764,7 +15759,6 @@ mod tests {
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
-            residuals: typed.residuals.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
         lower_with_cafs(&tp).unwrap()
@@ -16120,7 +16114,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
-            residuals: typed.residuals.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
         let res = lower_with_cafs(&tp);
@@ -16149,7 +16142,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
-            residuals: typed.residuals.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
         let res = lower_with_cafs(&tp);
@@ -16183,7 +16175,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
-            residuals: typed.residuals.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
         let res = lower_with_cafs(&tp);
@@ -16224,7 +16215,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             type_env: typed.type_env.clone(),
             mode: typed.mode,
             dict_selections: typed.dict_selections.clone(),
-            residuals: typed.residuals.clone(),
             literal_tys: typed.literal_tys.clone(),
         };
         let res = lower_with_cafs(&tp);
