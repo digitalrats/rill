@@ -7582,8 +7582,8 @@ impl<'a> Lowerer<'a> {
                 Some(exp) => self.lower_value_expected(a, Some(exp))?,
                 None => self.lower_value(a)?,
             };
-            if let Some(pat) = arg_tes.get(i) {
-                crate::types::infer::bind_sig_type_vars(env, pat, &t, &mut bindings);
+            if let (Some(pat), Some(ty)) = (arg_tes.get(i), self.peek_value_ty(a)) {
+                crate::types::infer::bind_sig_type_vars(env, pat, &ty, &mut bindings);
             }
             lowered.push((r, t));
         }

@@ -4163,24 +4163,67 @@ fn tyvar_weight(v: &ValueTy) -> usize {
     }
 }
 
-/// Record `pat := actual`, preferring the MORE CONCRETE of two answers.
+/// How much STRUCTURE a value type carries — the tie-break [`bind_refining`]
+/// uses when two candidates contain the same number of type variables.
+///
+/// The variable count alone cannot separate a bare constructor head from a
+/// fully applied one: `Tuple2` and `Tuple2 Integer Integer` both contain ZERO
+/// variables, so `bind_refining` treated them as equally informative and kept
+/// whichever arrived first. Measured on `ixmap`'s `(i -> j)` / `Array j e`: the
+/// lambda's result was the partial head `Tuple2` and the `Array` position named
+/// `Tuple2 Integer Integer`; the head won, `j := Tuple2`, and the index of the
+/// inner accessor became the ELEMENT type — `Ix Double` — which has no instance.
+///
+/// A type that applies its constructor to arguments says strictly more than the
+/// bare head, so this counts the nodes a type builds.
+fn ty_structure_weight(v: &ValueTy) -> usize {
+    match v {
+        ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
+        ValueTy::TyConApp(_, args) => 1 + args.iter().map(ty_structure_weight).sum::<usize>(),
+        ValueTy::Con(_, args) => 1 + args.iter().map(ty_structure_weight).sum::<usize>(),
+        ValueTy::Thunk(a, r) => 1 + ty_structure_weight(a) + ty_structure_weight(r),
+        ValueTy::Dict(_) => 1,
+        _ => 1,
+    }
+}
+
+/// Record `pat := actual`, preferring the MORE INFORMATIVE of two answers.
 ///
 /// A signature variable can be reached through several parameters whose
 /// positions are not equally informative (`ixmap`'s lambda result is a bare
 /// `Var`, its `Array` index is concrete). Taking whichever came first made the
-/// inferred answer depend on parameter ORDER; taking the one with fewer type
-/// variables left makes it order-independent, which is the property the
-/// language has. Equal weight means neither is more informative, so the first
-/// stands (inference already rejected an inconsistent call).
+/// inferred answer depend on parameter ORDER; choosing the more informative one
+/// makes it order-independent, which is the property the language has.
+///
+/// "More informative" is decided in two steps, and the second is not optional:
+///
+/// 1. FEWER type variables wins (`Var` vs `Tuple2 Integer Integer`);
+/// 2. on a tie, MORE STRUCTURE wins — a bare constructor head (`Tuple2`) and its
+///    full application (`Tuple2 Integer Integer`) contain the same zero
+///    variables, but only the second says what the components are. Comparing
+///    the variable count alone kept the head and turned `ixmap`'s index into
+///    the ELEMENT type (`Ix Double`, which has no instance). See
+///    [`ty_structure_weight`].
+///
+/// Two candidates of equal weight and equal structure are left alone: inference
+/// already rejected an inconsistent call, and guessing between them here would
+/// be worse than keeping the first.
 fn bind_refining(pat: &str, actual: &ValueTy, out: &mut HashMap<String, ValueTy>) {
-    match out.get(pat) {
-        Some(prev) if tyvar_weight(actual) < tyvar_weight(prev) => {
-            out.insert(pat.to_string(), actual.clone());
+    let more_informative = match out.get(pat) {
+        Some(prev) => {
+            let (new_vars, prev_vars) = (tyvar_weight(actual), tyvar_weight(prev));
+            // FEWER variables wins; on a tie, MORE structure wins. The two
+            // directions are opposite, which is why this is not one tuple
+            // comparison: `(vars, structure) <` would prefer the BARE head on a
+            // tie, and that is exactly the defect being fixed here.
+            new_vars < prev_vars
+                || (new_vars == prev_vars
+                    && ty_structure_weight(actual) > ty_structure_weight(prev))
         }
-        Some(_) => {}
-        None => {
-            out.insert(pat.to_string(), actual.clone());
-        }
+        None => true,
+    };
+    if more_informative {
+        out.insert(pat.to_string(), actual.clone());
     }
 }
 
