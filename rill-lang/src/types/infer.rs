@@ -4858,7 +4858,19 @@ fn infer_module_in(
                     .collect()
             })
             .unwrap_or_default();
-        if bodies.is_empty() {
+        // A MODULE OF CLASSES AND INSTANCES IS STILL A MODULE.
+        //
+        // `Data.Ix` declares a class and three instances and no ordinary
+        // binding, so this list is empty — and the module used to be SKIPPED,
+        // which left it with no `value_tys` at all. Its method bodies then had
+        // no recorded types, and lowering — which pastes them in without typing
+        // them — could not resolve a nested call inside one (`inRange` of
+        // `Ix (Tuple2 a b)` reported "the argument type is not concrete").
+        //
+        // Typing the module means typing ITS instances too, and that is what
+        // `validate_instances` does. A module with no bodies must therefore
+        // still enter the pass, with an empty group.
+        if bodies.is_empty() && env.modules.get(&module_id).is_none() {
             continue;
         }
         // NO SEED. A module's names arrive through its INTERFACE — `env`

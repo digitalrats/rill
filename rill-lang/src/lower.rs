@@ -8647,26 +8647,36 @@ impl<'a> Lowerer<'a> {
         if self.env.instance_of(class_name, &inst_key, from).is_none() {
             return None;
         }
-        // The arguments' types as this site knows them. A site that cannot name
-        // one leaves it a variable, which is exactly what typing is for: the
-        // body's context may still solve it.
-        let arg_tys: Vec<ValueTy> = {
-            let mut v = Vec::with_capacity(call_args.len());
-            for a in call_args {
+        // The arguments' types, read from the record typing already made. A
+        // `Var(0)` placeholder is NOT the answer: id 0 is a perfectly valid
+        // type variable, so inventing one makes typing believe it knows
+        // something when it does not — and the body then reports "no instance
+        // of `Ix` for type `Double`" about a type nobody stated.
+        //
+        // An argument this site cannot name keeps its type UNKNOWN, and the
+        // caller's own `arg_vty` is what the body is typed against instead.
+        let arg_tys: Option<Vec<ValueTy>> = call_args
+            .iter()
+            .map(|a| {
                 let span = a.span();
-                v.push(
-                    self.value_ty_at((span.start, span.end))
-                        .unwrap_or_else(|| ValueTy::Var(0)),
-                );
-            }
-            v
-        };
+                self.value_ty_at((span.start, span.end))
+            })
+            .collect();
         // The policy IS the mode's projection, and typing needs the mode. Asked
         // from the one place that owns that mapping rather than re-decided.
         let mode = if self.policy.allow_cycles {
             crate::mode::Mode::Complete
         } else {
             crate::mode::Mode::Strict
+        };
+        // Only a FULLY known argument list can be handed over: a body typed
+        // against a partial one would be typed against a guess. When the site
+        // cannot name them, the object under investigation is the SELECTOR's
+        // own type — which is what selects the instance in the first place.
+        let fallback = [arg_vty.clone()];
+        let arg_tys: &[ValueTy] = match arg_tys.as_deref() {
+            Some(t) => t,
+            None => &fallback,
         };
         let r = crate::types::infer::dispatch_by_typing_body(
             self.env,
@@ -8677,7 +8687,7 @@ impl<'a> Lowerer<'a> {
                 ty_name: &inst_key,
                 method: name,
                 cv_subst: ClassVarSubst::Ty(arg_vty.clone()),
-                arg_vtys: &arg_tys,
+                arg_vtys: arg_tys,
                 expected: expected.cloned(),
             },
         );
