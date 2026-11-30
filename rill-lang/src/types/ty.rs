@@ -70,6 +70,37 @@ pub enum ValueTy {
     /// a builtin. Whether a name denotes an algebraic data type is a question
     /// asked of the [`TypeEnv::is_declared_data`] query, never of a second type
     /// shape.
+    ///
+    /// KNOWN DEFECT: THE OWNER IS NOT PART OF THE TYPE.
+    ///
+    /// Every other name-carrying node records the module its text came from —
+    /// [`crate::ast::Expr::Ref`] carries a `ModuleId` precisely because
+    /// `owner.unwrap_or(current)` was forgotten at seven measured sites. This
+    /// one carries a bare [`Symbol`], and `intern("Tuple2")` is ONE symbol for
+    /// `RLC.base`'s builtin tuple and for a user's `data Tuple2`. Measured with
+    /// `data Tuple2 = MyPair Double` in scope:
+    ///
+    /// * `data_of` answers by SYMBOL, so the prelude's own `Monad IO` body
+    ///   (`case p of { (st, a) -> … }`, written in `prelude`) matches a pair
+    ///   against the USER's one-field type and reports
+    ///   ``cannot unify Tuple2 with (World, a)``;
+    /// * an instance HEAD resolves through visibility, so `instance Show Tuple2`
+    ///   is ``Ambiguous occurrence `Tuple2` `` while `instance Show P` on a
+    ///   type of the user's own name is fine;
+    /// * INSTANCE REGISTRATION keys by [`value_type_key`]'s string, so
+    ///   `instance Ix Tuple2` collides with the builtin
+    ///   `instance Ix (Tuple2 a b)` and is refused as
+    ///   ``Duplicate instance declarations``.
+    ///
+    /// SELECTION is not affected: an instance describes a type's SHAPE, so a
+    /// polymorphic `Ix (Tuple2 a b)` answers any two-field tuple whatever module
+    /// declared it, and `value_type_key` never needs the owner to spell a key.
+    /// The three failures above are resolution, ambiguity and REGISTRATION.
+    ///
+    /// The repair is the one `Expr::Ref` already took — carry the owner — but it
+    /// reaches `PartialEq`, `unify` and the registration key, and it constructs
+    /// at 167 sites. Until then the divergence is pinned by
+    /// `od_syntax_and_dispatch::a_user_data_pair_coexists_with_do_blocks`.
     Con(Symbol, Vec<ValueTy>),
     // A `newtype` is NOT a second shape here. GHC 9.10.3 measures it as a
     // SPECIAL CASE OF `data`, not an entity of its own: the Core of
