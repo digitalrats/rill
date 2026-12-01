@@ -6792,8 +6792,7 @@ impl TypeEnv {
     /// `show (1,2)` as `"(1,2)"`, with NO space after the comma (measured).
     ///
     /// A `Show` body must CALL `show` on each component, so the instance needs a
-    /// real body: a marker with `methods: {}` would dispatch to nothing now that
-    /// [`SlotKind`](crate::dicts::SlotKind) has one variant, `Body`.
+    /// real body: a marker with `methods: {}` would dispatch to nothing.
     ///
     /// The body is GENERATED, one per arity, and registered through the same
     /// `instance_from_template` a derived template uses. Generating it rather

@@ -4,8 +4,8 @@
 //! Lowering collects the pairs the program mentions
 //! ([`TypedModule::dict_selections`](crate::types::infer::TypedModule::dict_selections)),
 //! and this module turns them into an ordered plan. Lowering then compiles the
-//! one code fragment each [`SlotKind::Body`] slot needs and emits the IR's
-//! descriptor list ([`DictDesc`](crate::ir::DictDesc)), which
+//! one code fragment each method slot needs and emits the IR's descriptor list
+//! ([`DictDesc`](crate::ir::DictDesc)), which
 //! [`WorldState::seat`](crate::program::WorldState::seat) materialises into
 //! method bodies, compiled once.
 //!
@@ -34,14 +34,6 @@ use std::collections::HashMap;
 use crate::error::{CompileError, Span};
 use crate::ir::DictGap;
 use crate::types::ty::{InstanceInfo, ModuleId, TypeEnv, ValueTy};
-
-/// How one method slot of a planned dictionary is provided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotKind {
-    /// A source body: the instance's equation, or the class default when the
-    /// instance omits the method. Lowering compiles it into one fragment.
-    Body,
-}
 
 /// One dictionary to build, with every slot already classified.
 #[derive(Debug, Clone)]
@@ -96,11 +88,14 @@ pub(crate) struct DictPlan {
     /// registered under its head alone (`[]`), and `dict_for` needs the full
     /// type to pick the right INSTANTIATION of it.
     pub(crate) elements: Vec<(String, String, ValueTy)>,
-    /// Method names in the class's declaration order, parallel to
-    /// [`Self::slots`].
+    /// Method names in the class's declaration order.
+    ///
+    /// The slot list IS this list: a dictionary has one slot per method, in this
+    /// order, and every slot is a compiled body (see `FragmentIr::body` for what
+    /// a body may be). There was a `slots: Vec<SlotKind>` beside it, with ONE
+    /// variant, compared against itself and then discarded at the single place
+    /// that read it — a leftover from distinguishing kernels from source bodies.
     pub(crate) method_names: Vec<String>,
-    /// How each method is provided, parallel to [`Self::method_names`].
-    pub(crate) slots: Vec<SlotKind>,
 }
 
 /// The planning result: the ordered plan and the pairs that could not be
@@ -238,10 +233,6 @@ pub(crate) fn plan(
             continue;
         }
         let method_names: Vec<String> = class_info.methods.iter().map(|(m, _)| m.clone()).collect();
-        let slots: Vec<SlotKind> = method_names
-            .iter()
-            .map(|m| slot_kind(class, m, &info))
-            .collect();
         // THE ELEMENT DICTIONARIES, resolved from the instance's own context.
         //
         // `instance Show a => Show [a]` declares `(Show, "a")`, and `ty` supplies
@@ -276,7 +267,6 @@ pub(crate) fn plan(
             class_var: class_info.var.clone(),
             class_arity: class_info.arity,
             method_names,
-            slots,
         });
     }
     Ok(plan)
@@ -494,10 +484,7 @@ fn unbuildable_reason(
         .map(|c| {
             c.methods
                 .iter()
-                .filter(|(method, _)| {
-                    slot_kind(class, method, info) == SlotKind::Body
-                        && body_of(env, from, class, ty_key, method).is_none()
-                })
+                .filter(|(method, _)| body_of(env, from, class, ty_key, method).is_none())
                 .map(|(method, _)| method.clone())
                 .collect()
         })
@@ -516,16 +503,6 @@ fn unbuildable_reason(
 /// A primitive instance's methods are compiler kernels — but only where
 /// [`kernels::kernel_for_method`] names one. `Ord`'s `min`/`max` are ordinary
 /// default bodies even on a primitive instance, so they fall through to
-/// [`SlotKind::Body`] and are compiled like any other equation. This is the same
-/// decision lowering's primitive-call path makes, from the same table.
-fn slot_kind(_class: &str, _method: &str, _info: &InstanceInfo) -> SlotKind {
-    // EVERY method is a source body now. The primitive instances (`Eq`/`Ord`/
-    // `Num`/`Integral`/`Enum` at each type) carry one-line equations over their
-    // `Compiler` primitives, so there is no kernel to select, and `Ord`'s
-    // `min`/`max`/`compare` defaults are ordinary bodies like everything else.
-    SlotKind::Body
-}
-
 /// The source body that provides `method` for the pair, if any: the instance's
 /// own equation first, then the class default (the same precedence
 /// `instantiate_method` applies).

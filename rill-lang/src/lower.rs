@@ -9915,7 +9915,7 @@ impl<'a> Lowerer<'a> {
                 });
                 continue;
             }
-            let mut methods = Vec::with_capacity(entry.slots.len());
+            let mut methods = Vec::with_capacity(entry.method_names.len());
             let mut failure: Option<String> = None;
             // RESERVE EVERY SLOT OF THIS DICTIONARY BEFORE ANY BODY COMPILES.
             //
@@ -9935,18 +9935,14 @@ impl<'a> Lowerer<'a> {
             // Reserving all of them up front gives the dictionary the shape GHC
             // gives it — one record whose fields name each other — so a sibling
             // reference resolves to this dictionary's own slot.
-            let reserved_all: Vec<u32> = (0..entry.slots.len())
+            let reserved_all: Vec<u32> = (0..entry.method_names.len())
                 .map(|_| self.reserve_fragment())
                 .collect();
             self.pending_dicts[own_row].methods = reserved_all
                 .iter()
                 .map(|f| crate::arena::DictSlot::Fragment { fragment: *f })
                 .collect();
-            for (idx, (slot, method)) in entry.slots.iter().zip(&entry.method_names).enumerate() {
-                // EVERY slot is a fragment now: a primitive instance's method is
-                // an ordinary one-line body over its `Compiler` declaration, so
-                // there is no kernel slot left.
-                let _ = slot;
+            for (idx, method) in entry.method_names.iter().enumerate() {
                 // RESERVE THIS SLOT'S FRAGMENT ID BEFORE ITS BODY COMPILES.
                 //
                 // A method body may reach ITS OWN method — `instance Eq a =>
