@@ -14965,22 +14965,28 @@ mod tests {
     }
 
     #[test]
-    fn collect_ref_names_walks_a_kernel_arguments() {
+    fn collect_ref_names_walks_a_builtin_arguments() {
         // `collect_ref_names` feeds the complete-mode value-`rerate` of the
-        // top-level decls a body REFERENCES. A kernel node has no callee name —
-        // there is nothing to collect for the node itself — but its ARGUMENTS
-        // are ordinary expressions that can name a decl. An arm that stops at
-        // the node leaves that decl on its signal-rate placeholder.
+        // top-level decls a body REFERENCES. A reserved primitive has no callee
+        // to resolve, but its ARGUMENTS are ordinary expressions that can name a
+        // decl: an arm that stopped at the node left a mutual-recursion partner
+        // on its signal-rate placeholder, so a value-demanding site inside the
+        // argument failed.
         //
         // MEASURED: no program in the suite discriminates this at the public
-        // surface (a partner reachable only through a kernel argument compiles
-        // and runs identically with and without the arm, because the retry only
+        // surface (a partner reachable only through the argument compiles and
+        // runs identically with and without the arm, because the retry only
         // re-rates schemes a later instantiation would have freshened anyway).
         // The walk is pinned here instead of pretending a golden value covers it.
-        // The body must contain a real `Expr::Kernel`: the PRELUDE's `gcd` is
-        // an ordinary definition over `__gcd`, so a program-level `gcd` call is
-        // still a name-based application. `__gcd` is the reserved spelling the
-        // parser binds to the node.
+        //
+        // `__gcd` USED TO BE the witness, back when the parser bound its
+        // spelling to an `Expr::Kernel` node that never passed through name
+        // resolution. It is now an ordinary `Decl::Builtin` in `Compiler`
+        // (§5.2), so inside the AST it is `Expr::Ref("__gcd")` and collecting it
+        // is CORRECT — it really is a name there. The old assertion demanded the
+        // opposite and so pinned a mechanism that no longer exists. What still
+        // needs proving is the ERROR PATH (below); the walk itself is proved by
+        // `h`, which appears ONLY as an argument.
         let src = r"f = __gcd (h 1) (h 2); h x = x; foo = f";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
         let body = p.decl_named("f").unwrap().body();
@@ -14988,11 +14994,28 @@ mod tests {
         collect_ref_names(body, &mut refs);
         assert!(
             refs.contains("h"),
-            "a name used only inside a kernel argument must be collected: {refs:?}"
+            "a name used only inside a primitive's argument must be collected: {refs:?}"
+        );
+    }
+
+    #[test]
+    fn a_reserved_primitive_is_not_reachable_from_a_program() {
+        // The §5.2 half of the same story, on the level where it is actually
+        // enforced: `Compiler`'s `__`-prefixed declarations are reachable from
+        // `prelude` (whose bodies call them) but NOT from a program, which never
+        // imports `Compiler`.
+        //
+        // MEASURED on GHC 9.10.3 with `-XHaskell2010`: `__gcd 4 6` is `Variable
+        // not in scope` unless `GHC.Exts` + `-XMagicHash` are used. The public
+        // `gcd` is the program's spelling and it works.
+        let err = ty_of("foo = __gcd 4 6;").expect_err("`__gcd` must not be reachable");
+        assert!(
+            err.to_string().contains("unknown identifier `__gcd`"),
+            "unexpected error: {err}"
         );
         assert!(
-            !refs.contains(&crate::ir::GCD_PRIMITIVE.to_string()),
-            "the kernel itself is not a name and must not be collected: {refs:?}"
+            ty_of("foo = gcd 4 6;").is_ok(),
+            "the PUBLIC `gcd` must stay reachable"
         );
     }
 }
