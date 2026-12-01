@@ -8745,6 +8745,9 @@ impl<'a> Lowerer<'a> {
         // `Tuple2 (Tuple2 i i) (Tuple2 i i)`. Binding `a`/`b` from THAT made the
         // body ask for `Ix (Tuple2 i i)` where the instance it is written for
         // needs `Ix Idx`.
+        // The APPLIED type that selected this instance: for an arity-0 class it
+        // IS the class variable's value (`Ix (Tuple2 a b)` → `i = Tuple2 Idx Idx`).
+        let container = arg_vty.clone();
         if let Err(e) = self.bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span) {
             return None;
         }
@@ -8762,15 +8765,43 @@ impl<'a> Lowerer<'a> {
         // Inference solves it exactly this way (`class_var_solved_ty`); asking
         // the same helper here keeps one rule instead of two.
         let solved = {
-            let cv_var = self.next_tyvar;
-            self.next_tyvar += 1;
-            self.env
-                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
-                    let v = self.next_tyvar;
-                    self.next_tyvar += 1;
-                    ValueTy::Var(v)
-                })
-                .unwrap_or_else(|| arg_vty.clone())
+            // FOR AN ARITY-0 CLASS THE CLASS VARIABLE **IS** THE INSTANCE TYPE.
+            //
+            // `class Ix i where rangeSize :: (i, i) -> Int` — `i` is whatever
+            // the instance is written for, and `instance (Ix a, Ix b) => Ix
+            // (Tuple2 a b)` makes it `(a,b)`. Measured on GHC 9.10.3, the
+            // library's own body proves it:
+            //
+            //   $fIxTuple2_$crangeSize :: (Ix a, Ix b) => ((a, b), (a, b)) -> Int
+            //
+            // Solving `i` from the operand instead (`class_var_solved_ty`
+            // matches the pattern `Tuple2 i i` against `Tuple2 Idx Idx`) answers
+            // `i := Idx` — the COMPONENT, one level toodeep. That is what made
+            // the body's `case bnd of { ((lo1, lo2), (hi1, hi2)) -> … }` split
+            // `(Idx,Idx)` instead of `((Idx,Idx),(Idx,Idx))`, so `lo1` became a
+            // placeholder and the nested `rangeSize (lo1, hi1)` had no index
+            // type to name.
+            //
+            // The instance type is already known here: `container` is the
+            // applied type the instance was selected with.
+            let arity = self
+                .env
+                .class_of(class_name, from)
+                .map(|c| c.arity)
+                .unwrap_or(0);
+            if arity == 0 {
+                container.clone()
+            } else {
+                let cv_var = self.next_tyvar;
+                self.next_tyvar += 1;
+                self.env
+                    .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                        let v = self.next_tyvar;
+                        self.next_tyvar += 1;
+                        ValueTy::Var(v)
+                    })
+                    .unwrap_or_else(|| arg_vty.clone())
+            }
         };
         // THE INSTANCE'S OWN CONTEXT IS A SET OF DICTIONARY PARAMETERS.
         //
