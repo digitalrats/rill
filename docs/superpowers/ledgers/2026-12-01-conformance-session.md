@@ -5,14 +5,14 @@ Gate: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --no-fa
 
 ## Result
 
-| | session start | after OD-154 | final |
-|---|---|---|---|
-| failing tests | 21 | 20 | **17** |
-| regressions | — | **0** | **0** |
-| completeness (`Running` == `test result:`) | 56/56 | 56/56 | 56/56 |
-| tree | — | clean | clean |
+| | session start | after OD-154 | after buffers | final |
+|---|---|---|---|---|
+| failing tests | 21 | 20 | 17 | **14** |
+| regressions | — | **0** | **0** | **0** |
+| completeness | 56/56 | 56/56 | 56/56 | 56/56 |
+| tree | — | clean | clean | clean |
 
-Fixed tests (4):
+Fixed tests (7):
 
 * `array_immutable::q1_user_ix_instances_drive_both_reads_and_construction`
   — the OD-154 cascade below;
@@ -171,3 +171,92 @@ failing in the earliest saved baseline.
 
 **Next target:** the `Array` group — 3 tests, one cause, and the same shape as the
 cascade just fixed.
+
+## Second half of the session — literals, constructors, defaulting
+
+Four more defects closed, all measured against GHC 9.10.3 first.
+
+### `Ord`'s anchors are the Report's, and `(<)` is not one
+
+§6.3.2 names two legal anchors: a type-specific `compare`, or `==` and `<=`.
+`(<)` is neither. Measured: an instance supplying ONLY `(<)` makes GHC generate
+`$ccompare = … case $ccompare of …` — `compare` calling itself — and the program
+LOOPS (exit 124). The defaults now follow the Report verbatim, `Ord Double` is a
+total order (`compare nan nan` = `GT`, as GHC), and `Ord (Array i e)` anchors on
+`compare`.
+
+### Nothing emits an unlifted value except its own literal, in pair with its constructor
+
+`length :: [a] -> Int` returned the bare `Int#` word; a control parameter
+(`?gain`) stored a bare `Double#` and was then multiplied by `4.0` through a
+tolerant operand reader. Both now build `I#` / `D#`, and every conversion arm
+(`fromInteger` → `Int`/`Double`, `__integer_tag`, `__integer_magnitude_bytes`,
+`Rational` → `Double`) does the same. The tests that PINNED the bare spelling
+were rewritten to assert the VALUE through helpers that read either form —
+they now say nothing about the representation, which is the property they are
+about.
+
+### A literal specialises only on a PROVEN type
+
+`lower_integer_literal` branched on `expected.unwrap_or(Integer)`, so an ABSENT
+target became the value `Integer` and took the `Integer` arm — returning the `IS`
+payload as the RESULT and skipping the conversion. Measured: every literal of
+`listArray ((0,0),(2,2)) [1.0]` arrived with `expected = None` (34 of 34, all
+`branch=IS-direct target=Integer`). Now only `Int` and `Double` specialise, and
+both require a PROVEN type; everything else — `Integer` included — is the `Num`
+path, which is exactly where GHC specialises.
+
+### Defaulting is the APPLICATION's decision
+
+An absent expectation at a result-directed method was an error in TWO places for
+a program GHC accepts (`show (fromInteger 5 + fromInteger 6)` prints `11` via
+`$fNumInteger`). §4.3.4 applies where the constraint is AMBIGUOUS — a property of
+the use, not of the fact that the type was typed — so inference now leaves the
+variable open and lowering takes the first default candidate.
+
+A TEST WAS WRONG and is corrected: `stage_3_fires_only_where_the_variable_is_ambiguous`
+asserted that `print ((k + 0) :: Int)` for a user class `K` must be REJECTED. GHC
+answers `1` — the annotation FIXES `a := Int`, so there is no ambiguity. The test
+confused "a user class cannot DEFAULT" with "a user class cannot be USED"; it now
+pins both halves, measured.
+
+## What the `Array` group actually is
+
+Measured in `build_dict_descriptors`:
+
+```
+Eq Array  plan_methods = ["==", "/="]
+          (==) compiles                  -> Fragment{64}
+          (/=)  FAILS: cannot resolve `==` of `Eq`
+          -> methods = [Fragment{64}], method_names = ["==", "/="]
+```
+
+ONE slot for TWO methods. `(/=)` is `class Eq`'s DEFAULT, and its `x == y` asks
+for `Eq (Array i e)` — the dictionary being built. That is the "slots are built
+before bodies, which is a cycle" note, with a concrete victim. Its consequence is
+measured too: the truncated descriptor makes `assocs a == assocs b` run
+`__eq_integer` on a TWO-FIELD `Tuple2`.
+
+The TYPE is right, the planner's keys are right, only the slot list is short. The
+fix is §3.7 stages 4–5 (the dictionary as a value built where it is demanded), not
+a local edit.
+
+### Same root, measured separately
+
+`at a i = a ! i; g = at` reports `` Ambiguous type variable: `a` `` where GHC
+names the INDEX (`Ambiguous type variable 'i0' arising from a use of 'at'`). Both
+this and the truncated `Eq Array` choose a CONTAINER where a component or a
+structure is meant.
+
+## The 14 remaining failures
+
+| group | tests | measured cause |
+|---|---|---|
+| `Array` structural comparison | 2 | `Eq Array` carries one slot for two methods, above |
+| `instance_selection` | 1 | `Array head-keyed Eq` verdict |
+| `defaulting_requires_numeric` | 1 | names the container, not the index |
+| `Arrow`/`Ratio` | 2 | value-track fault; a class-method demand in a kernel argument |
+| assorted | 8 | user `data Tuple2` vs builtin constructors (2), β-reduction not taken, nested region reaching an outer cell, `Multiple declarations of probe`, three run-time value-track faults |
+
+No regression occurred at any point in this session: each gate run was compared by
+the failing-name SET against the previous baseline (`comm -13`).
