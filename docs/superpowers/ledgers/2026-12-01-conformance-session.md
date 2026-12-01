@@ -5,14 +5,21 @@ Gate: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --no-fa
 
 ## Result
 
-| | before | after |
-|---|---|---|
-| failing tests | 21 | **20** |
-| regressions | — | **0** |
-| completeness (`Running` == `test result:`) | 56/56 | 56/56 |
-| tree | — | clean |
+| | session start | after OD-154 | final |
+|---|---|---|---|
+| failing tests | 21 | 20 | **17** |
+| regressions | — | **0** | **0** |
+| completeness (`Running` == `test result:`) | 56/56 | 56/56 | 56/56 |
+| tree | — | clean | clean |
 
-The one fixed test: `array_immutable::q1_user_ix_instances_drive_both_reads_and_construction`.
+Fixed tests (4):
+
+* `array_immutable::q1_user_ix_instances_drive_both_reads_and_construction`
+  — the OD-154 cascade below;
+* `lower::tests::gain_lowers_to_const_and_mul`,
+  `types::infer::tests::gain_is_1_to_1`,
+  `types::infer::tests::scalar_param_broadcasts_to_buffer`
+  — the buffer scalar-operand defect below.
 
 Regressions are judged by the failing-name SET (`comm -13` against a saved
 baseline), never by counts. The final state was re-run a second time and was
@@ -26,6 +33,7 @@ The gate started this session at 25 failing and ended at 20.
 8b2a6ff feat(rill-lang): FragmentBody::Builtin — a body can be a compiler primitive
 90d7527 fix(rill-lang): the class variable is solved from the SIGNATURE at every arity
 4bdb92c fix(rill-lang): an inlined constrained definition supplies the dictionary contract
+9ad5240 fix(rill-lang): a scalar operand of `bufferMul` is the buffer's ELEMENT, not the buffer
 ```
 
 Plus the measurement commits that record WHY each rejected approach fails, so no
@@ -114,6 +122,32 @@ because NO module declares such an instance (the registry holds
 `Ix (Tuple2 a b)` under the HEAD `Tuple2`). An earlier attempt to look that
 spelling up was searching for something that does not exist.
 
+## The second defect closed: a buffer is not a number
+
+`bufferMul :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double`
+accepts a SCALAR second operand — lowering's `buffer_operand` fills the block with
+it. The checker typed that literal against the BUFFER instead of its element, so
+it acquired a `Fractional (FixedBuffer Double)` demand:
+
+```
+bufferMul (sine …) 0.5        -> no instance of `Fractional` for `FixedBuffer Double`
+bufferMul (sine …) (sine …)   -> OK
+```
+
+No such instance exists and none must. A buffer is not a `Num`: `(+) :: a -> a ->
+a` promises a FRESH value, while whole-block arithmetic writes in place — which is
+exactly why the operations have names (`bufferAdd`/`bufferSub`/`bufferMul`/
+`bufferDiv`). `class Buffer b` survives only as a MARKER over `FixedBuffer a` and
+`Tape a`, for the FFI boundary's "is this a block of samples" question.
+
+Fixed by typing a literal at a `BufferConstant` position as the parameter's
+ELEMENT when the parameter is a buffer.
+
+Three TESTS were rewritten, not weakened: they used `sine … * 0.5`, the operator
+form that only existed while buffers had a `Num` instance. They now spell the same
+scalar broadcast the new way, `bufferMul (sine …) 0.5`; the assertions are
+unchanged.
+
 ## Still open in this area — NOT OD-154
 
 **Slots are built ahead of every body, which is a cycle.** A slot is how a method
@@ -122,3 +156,18 @@ GHC never does this: `$fIxTuple2 = \@a @b $dC_a $dC1 -> …` is a FUNCTION of it
 element dictionaries, computed where it is demanded. rill materialises the whole
 table first. In practice this is survivable while the cascade above is fixed, but
 it remains the structural divergence and is the next thing to look at.
+
+## The 17 remaining failures, grouped
+
+| group | tests | measured cause |
+|---|---|---|
+| `Array` structural comparison | 3 | `recursive class method `<` for type `Array``; the derived `Eq`/`Ord` body compares `assocs` and re-enters itself. Same SHAPE as OD-154, different class. |
+| `Arrow` / `Ratio` | 2 | value-track fault at run time; for `Ratio`, a class-method demand inside a kernel argument |
+| `collect_ref_names` | 1 | `the kernel itself is not a name: {"h", "__gcd"}` — `__gcd` is collected as a free name |
+| assorted | 11 | user `data Tuple2` vs builtin constructors (2), `fromInteger` at an unknown expectation, β-reduction not taken, nested region reaching an outer cell, `Multiple declarations of `probe`` (the TEST itself is malformed), `unknown identifier g`, and three run-time value-track faults |
+
+None of these is a regression from this session: every one of the 17 was already
+failing in the earliest saved baseline.
+
+**Next target:** the `Array` group — 3 tests, one cause, and the same shape as the
+cascade just fixed.
