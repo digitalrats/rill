@@ -10181,7 +10181,59 @@ impl<'a> Lowerer<'a> {
             // Until the body can name its dictionary, no answer is better than a
             // wrong one: falling back to the span record here would silently
             // dispatch the head's instance to the tail.
+            //
+            // BUT A CONCRETE OPERAND NAMES ITS OWN INSTANCE, and then there is
+            // nothing to guess. The span record is what is unreliable (one AST,
+            // many instantiations); the operand's TYPE is not — inside a slot it
+            // is already concrete, because the slot is compiled under `plan.ty`.
+            //
+            // MEASURED: `class Eq`'s default `(/=) = \x -> \y -> if x == y then
+            // False else True`, compiled as `Eq Idx`'s `/=` slot, reached `x ==
+            // y` with `arg_vty = Idx` and `current_slot = Eq:Idx` — and was
+            // refused as "the argument type is not concrete" because the span
+            // record was empty here by rule. That single refusal failed `Eq:Idx`,
+            // which made `Ord:Idx` skip as "superclass would dangle", which made
+            // `Ix:Idx` skip in turn — the whole OD-154 cascade.
+            //
+            // A slot body's OWN dictionary is in scope (`current_slot`), and the
+            // operand says whether the call means it.
+            if let Some(ty) = operand_ty.filter(|t| is_concrete_ty(t)) {
+                let key = crate::types::ty::value_type_key(self.env, ty)
+                    .or_else(|| self.env.type_name_of_vty(ty))?;
+                if self
+                    .env
+                    .instance_of(class_name, key.as_str(), self.module)
+                    .is_some()
+                {
+                    return Some((key, crate::types::infer::ClassVarSubst::Ty(ty.clone())));
+                }
+            }
             return None;
+        }
+        // THE ENCLOSING DEFINITION'S CONTEXT IS THE ANSWER when the site has
+        // nothing of its own.
+        //
+        // `checkedOffset b ix :: Ix i => Tuple2 i i -> i -> Int` is a
+        // CONSTRAINED DEFINITION that lowering INLINES, and its body calls
+        // `inRange b ix` / `index b ix`. There is no slot, no span record and no
+        // operand type at that site — MEASURED: `inslot=false`, `current_slot=None`,
+        // `operand=None`, `sel_count=0` — but `inlining_def` already says
+        // `{"Ix": Idx}`, because the definition was instantiated at the call
+        // that inlined it. That map is the SAME fact a slot gets from `plan.ty`,
+        // and it is what the given witness resolves through.
+        //
+        // MEASURED without it: `inRange` was refused as "the argument type is
+        // not concrete" while `Ix -> Idx` sat in `inlining_def`, and that refusal
+        // is what kept `Eq:Idx`/`Ord:Idx`/`Ix:Idx` from ever compiling.
+        if operand_ty.is_none()
+            && !self
+                .dict_selections
+                .iter()
+                .any(|s| s.span == span && s.class == class_name)
+        {
+            if let Some(found) = self.dict_instance_from_scheme(class_name, span) {
+                return Some(found);
+            }
         }
         // Every selection made at this span for this class. A span carries MANY:
         // a deferred dispatch is retried as its operands resolve, and a generated
