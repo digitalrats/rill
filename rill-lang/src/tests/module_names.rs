@@ -47,17 +47,17 @@ fn every_declaration_kind_reaches_the_one_table() {
          type Al = Double;\nclass C a where { m :: a; };",
     );
     // Each declaration kind has exactly one binding IN ITS OWN SPACE. `A`/`B`
-    // are constructors, so they are VALUE-space names (Haskell 2010 §1.4) —
+    // are data constructors, which §1.4 gives a space of their own (`conid`) —
     // asking about them in the type space would answer 0 for a correct program.
     for (name, space) in [
-        ("R", NameSpace::Type),
-        ("S", NameSpace::Type),
-        ("O", NameSpace::Type),
-        ("N", NameSpace::Type),
-        ("Al", NameSpace::Type),
-        ("C", NameSpace::Type),
-        ("A", NameSpace::Value),
-        ("B", NameSpace::Value),
+        ("R", NameSpace::TyCon),
+        ("S", NameSpace::TyCon),
+        ("O", NameSpace::TyCon),
+        ("N", NameSpace::TyCon),
+        ("Al", NameSpace::TyCon),
+        ("C", NameSpace::TyCon),
+        ("A", NameSpace::Con),
+        ("B", NameSpace::Con),
     ] {
         assert_eq!(
             env.binding_count(name, space),
@@ -180,7 +180,7 @@ fn a_prelude_name_surviving_a_user_declaration_is_still_visible() {
     // declaration at all.
     let env = env_of("data Ratio a = R a;");
     assert_eq!(
-        env.binding_count("Ratio", NameSpace::Type),
+        env.binding_count("Ratio", NameSpace::TyCon),
         2,
         "the Prelude's `Ratio` and the user's must BOTH be registered"
     );

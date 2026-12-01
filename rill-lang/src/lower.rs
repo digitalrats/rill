@@ -9430,7 +9430,7 @@ impl<'a> Lowerer<'a> {
             || self.env.value_decl(name, self.module).is_some()
             || !matches!(
                 self.env
-                    .resolve(name, crate::types::ty::NameSpace::Value, self.module),
+                    .resolve(name, crate::types::ty::NameSpace::Var, self.module),
                 crate::types::ty::Resolution::Unknown
             )
     }
@@ -14212,7 +14212,7 @@ fn qualify_refs(
             // were inlined with `from = Main`, and the primitive they reach
             // (`__lt_double`, written in `prelude`) reported
             // "unknown identifier `__lt_double`".
-            match env.resolve(name, crate::types::ty::NameSpace::Value, owner) {
+            match env.resolve(name, crate::types::ty::NameSpace::Var, owner) {
                 crate::types::ty::Resolution::Declared(b) => {
                     Expr::Ref(name.clone(), b.module, *span)
                 }

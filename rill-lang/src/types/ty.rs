@@ -608,16 +608,48 @@ impl TypeEntry {
 /// diagnostics and tests print ids, and "module 0" is a question that comes up.
 pub type ModuleId = u32;
 
-/// The two name spaces Haskell keeps apart (Haskell 2010 §1.4).
+/// The name spaces Haskell keeps apart (Haskell 2010 §1.4).
 ///
-/// A type and a constructor share one space (`data P = P` declares both `P`s as
-/// types); values are the other, so `data P = P` plus a binding `P` is legal.
+/// §1.4 lists six: `varid`, `conid`, `varsym`, `consym`, `tycon`, `tyvar`. The
+/// two SYMBOL forms are the same two things as the two identifier forms —
+/// `(:)` is a `consym` and `Just` is a `conid`, and both are data constructors —
+/// so the classes that matter to resolution are FOUR:
+///
+/// * [`TyCon`](Self::TyCon) — types, synonyms, classes (`tycon`);
+/// * [`Con`](Self::Con) — data constructors (`conid`/`consym`);
+/// * [`Var`](Self::Var) — values, definitions, class methods
+///   (`varid`/`varsym`);
+/// * [`TyVar`](Self::TyVar) — type variables (`tyvar`).
+///
+/// Measured on GHC 9.10.3, each pair is genuinely separate:
+///
+/// | probe | GHC |
+/// |---|---|
+/// | `data P = P` then `P :: Int; P = 5` | rejected: "Invalid data constructor `P` in type signature" |
+/// | `data C = K` then `data D = K` | `Multiple declarations of K` |
+/// | `data a = MkA` beside `f :: a -> a` | "Malformed head of type or class declaration" |
+///
+/// The first two say `Con` is its own space — a constructor does not share a
+/// name with a value or with another constructor, and a lowercase binder is not
+/// a way out. The third says `TyCon` and `TyVar` are separate: a type
+/// CONSTRUCTOR may not be spelled like a type VARIABLE.
+///
+/// `Var` and `Con` used to be one space here. That is what made
+/// `instance Show Tuple2` report `Ambiguous occurrence`, and it is why a
+/// user `data Tuple2` could collide with the builtin pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NameSpace {
-    /// A type, synonym, class, or data constructor.
-    Type,
+    /// A type, synonym, or class (`tycon`).
+    TyCon,
+    /// A data constructor (`conid` / `consym`).
+    Con,
     /// A bound value: a definition, an FFI name, a class method.
-    Value,
+    Var,
+    /// A type variable (`tyvar`).
+    ///
+    /// A space of its own so a type constructor can never be mistaken for a
+    /// variable: `data a = MkA` is a declaration error, not a shadowing.
+    TyVar,
 }
 
 /// What a name was declared AS.
@@ -758,21 +790,22 @@ impl NameKind {
         match self {
             // A method is a VALUE: `show` is an expression-level name, not a
             // type.
-            NameKind::Method { .. } => NameSpace::Value,
+            NameKind::Method { .. } => NameSpace::Var,
             // So is an ordinary binding: `f`, `q`, `sine`. §1.4 puts values in
-            // one space and types in the other, and a `Decl::Eval` is a value
-            // declaration whatever its body looks like.
-            NameKind::Value { .. } => NameSpace::Value,
-            // A DATA CONSTRUCTOR is a VALUE (Haskell 2010 §1.4): it is a
-            // function from its fields to its type, and a nullary one is a
-            // constant. `Just` has type `a -> Maybe a`; `[]` and `(,)` are
-            // values like any other.
+            // their own space, and a `Decl::Eval` is a value declaration
+            // whatever its body looks like.
+            NameKind::Value { .. } => NameSpace::Var,
+            // A DATA CONSTRUCTOR has its OWN space (§1.4 `conid`). Measured on
+            // GHC 9.10.3: `data C = K` beside `data D = K` is
+            // `Multiple declarations of K`, so a constructor never shares a name
+            // with another constructor — and it does not share one with a value
+            // either (`data P = P` beside `P = 5` is an error, not a shadow).
             //
-            // The space is what makes `data [] a = [] | a : [a]` expressible:
-            // the TYPE `[]` and the CONSTRUCTOR `[]` are one spelling in two
-            // spaces, and the registry keys declarations by both.
-            NameKind::Constructor { .. } => NameSpace::Value,
-            _ => NameSpace::Type,
+            // A constructor is still APPLIED like a value (`Just 1`), which is
+            // why resolution has to know both spaces; what it must not do is
+            // treat the two as interchangeable.
+            NameKind::Constructor { .. } => NameSpace::Con,
+            _ => NameSpace::TyCon,
         }
     }
 
@@ -1611,16 +1644,16 @@ impl TypeEnv {
     /// Returns `None` when no declared constructor has that name, and also when
     /// the name is AMBIGUOUS (declared by two modules).
     pub fn type_of_ctor(&self, ctor: &str, from: ModuleId) -> Option<String> {
-        // A constructor is a VALUE-space name (Haskell 2010 §1.4), so this is
-        // where it is resolved. The `Sum` arm stays because a type whose single
-        // constructor shares its spelling (`data R = R { … }`) is ALSO reached
-        // through the type name, and that name is its own type.
-        match self.resolve(ctor, NameSpace::Value, from) {
+        // A constructor has its OWN space (Haskell 2010 §1.4 `conid`). The
+        // `Sum` arm stays because a DECLARATION whose single constructor shares
+        // its spelling (`data R = R { … }`) is also reachable through the type
+        // name, which lives in `TyCon`.
+        match self.resolve(ctor, NameSpace::Con, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Constructor { of, .. } => Some(of.clone()),
                 _ => None,
             },
-            _ => match self.resolve(ctor, NameSpace::Type, from) {
+            _ => match self.resolve(ctor, NameSpace::TyCon, from) {
                 Resolution::Declared(b) => match &b.kind {
                     NameKind::Sum { data, .. }
                         if data.constructors().iter().any(|c| c.name == ctor) =>
@@ -1644,12 +1677,12 @@ impl TypeEnv {
     /// `data Tuple2` — the type name was resolved in the wrong module, and the
     /// answer is exactly the owner that resolution already found and dropped.
     pub fn type_owner_of_ctor(&self, ctor: &str, from: ModuleId) -> Option<(String, ModuleId)> {
-        match self.resolve(ctor, NameSpace::Value, from) {
+        match self.resolve(ctor, NameSpace::Con, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Constructor { of, .. } => Some((of.clone(), b.module)),
                 _ => None,
             },
-            _ => match self.resolve(ctor, NameSpace::Type, from) {
+            _ => match self.resolve(ctor, NameSpace::TyCon, from) {
                 Resolution::Declared(b) => match &b.kind {
                     NameKind::Sum { data, .. }
                         if data.constructors().iter().any(|c| c.name == ctor) =>
@@ -5919,7 +5952,7 @@ impl TypeEnv {
                     // Prelude's) — different classes, not a duplicate. For
                     // `instance Monad IO` both are module 2 — the same class, a
                     // real duplicate, exactly as GHC reports it.
-                    let class_owner = match self.resolve(&class, NameSpace::Type, module) {
+                    let class_owner = match self.resolve(&class, NameSpace::TyCon, module) {
                         Resolution::Declared(b) => Some(b.module),
                         _ => None,
                     };
@@ -6194,7 +6227,7 @@ impl TypeEnv {
         if let Some(binding) = self.symbols.get_mut(&module).and_then(|syms| {
             // A placeholder is always a TYPE-space entry (it stands for a
             // definition's declared type), so that is the space to replace.
-            syms.declared.get_mut(&(name.to_string(), NameSpace::Type))
+            syms.declared.get_mut(&(name.to_string(), NameSpace::TyCon))
         }) {
             binding.kind = kind;
         }
@@ -7484,7 +7517,7 @@ impl TypeEnv {
     /// The DECLARATION a value name denotes, read from the module that OWNS it.
     ///
     /// The ONE name→body lookup. A value name is resolved through
-    /// [`Self::resolve`] in [`NameSpace::Value`] — the same call types use, so
+    /// [`Self::resolve`] in [`NameSpace::Var`] — the same call types use, so
     /// §5.5.2's own-then-imports order and `Ambiguous occurrence` are decided in
     /// one place — and the declaration itself is then read out of `bodies` of
     /// the module that won.
@@ -7547,7 +7580,7 @@ impl TypeEnv {
         // class introduced. §1.4 keeps the spaces apart for RESOLUTION, which
         // `resolve` already does per space; a record lookup that named one space
         // would answer `None` for half the names a module declares.
-        for space in [NameSpace::Value, NameSpace::Type] {
+        for space in [NameSpace::Var, NameSpace::TyCon] {
             if let Resolution::Declared(b) = self.resolve(name, space, from) {
                 if let Some(rec) = self
                     .modules
@@ -7566,14 +7599,14 @@ impl TypeEnv {
         // that introduced it — which is exactly "a name is how another body
         // refers to one declaration".
         let class = self.class_of_method(name, from)?;
-        let owner = match self.resolve(&class, NameSpace::Type, from) {
+        let owner = match self.resolve(&class, NameSpace::TyCon, from) {
             Resolution::Declared(b) => b.module,
             _ => return None,
         };
         self.modules
             .get(&owner)?
             .values
-            .get(&(class, NameSpace::Type))
+            .get(&(class, NameSpace::TyCon))
     }
 
     /// The `Decl::Builtin` a primitive `name` denotes FROM `from`, if the name
@@ -7591,7 +7624,7 @@ impl TypeEnv {
     }
 
     pub fn value_decl(&self, name: &str, from: ModuleId) -> Option<(ModuleId, &Decl)> {
-        let owner = match self.resolve(name, NameSpace::Value, from) {
+        let owner = match self.resolve(name, NameSpace::Var, from) {
             Resolution::Declared(b) => b.module,
             _ => return None,
         };
@@ -8169,7 +8202,7 @@ impl TypeEnv {
             return false;
         }
         // `T(..)`: every constructor of the DATA type `owner`.
-        if space == NameSpace::Value {
+        if space == NameSpace::Var {
             if let Some(info) = self.data_of(owner, dep) {
                 if let Some(units) = info.constructors().iter().find(|c| c.name == name) {
                     let _ = units;
@@ -8267,7 +8300,7 @@ impl TypeEnv {
                 continue;
             };
             for ((n, space), _) in syms.declared.iter() {
-                if n.starts_with("__") && *space == NameSpace::Value {
+                if n.starts_with("__") && *space == NameSpace::Var {
                     out.push((n.clone(), mname.clone()));
                 }
             }
@@ -8294,7 +8327,7 @@ impl TypeEnv {
         };
         let mut out: Vec<(String, Scheme)> = Vec::new();
         for ((name, space), decl) in &info.values {
-            if !matches!(space, NameSpace::Value) {
+            if !matches!(space, NameSpace::Var) {
                 continue;
             }
             if let SchemeState::Final { scheme, .. } = &decl.scheme {
@@ -8383,7 +8416,7 @@ impl TypeEnv {
     /// `None` for a capability with no shape (`Set`, `Map`) — a name can be a
     /// type constructor with nothing for `DataInfo` to hold.
     pub fn data_of(&self, name: &str, from: ModuleId) -> Option<&DataInfo> {
-        let binding = match self.resolve(name, NameSpace::Type, from) {
+        let binding = match self.resolve(name, NameSpace::TyCon, from) {
             Resolution::Declared(b) => b,
             _ => return None,
         };
@@ -8403,7 +8436,7 @@ impl TypeEnv {
             NameKind::Constructor { of, .. } => self
                 .symbols
                 .get(&binding.module)
-                .and_then(|syms| syms.declared.get(&(of.clone(), NameSpace::Type)))
+                .and_then(|syms| syms.declared.get(&(of.clone(), NameSpace::TyCon)))
                 .and_then(|b| match &b.kind {
                     NameKind::Sum { data: d, .. } => Some(d),
                     _ => None,
@@ -8422,7 +8455,7 @@ impl TypeEnv {
             .symbols
             .get(&module)?
             .declared
-            .get(&(name.to_string(), NameSpace::Type))?
+            .get(&(name.to_string(), NameSpace::TyCon))?
             .kind
         {
             NameKind::Sum { data: d, .. } => Some(d),
@@ -8443,7 +8476,7 @@ impl TypeEnv {
         for id in ids {
             if let Some(b) = self.symbols[&id]
                 .declared
-                .get(&(name.to_string(), NameSpace::Type))
+                .get(&(name.to_string(), NameSpace::TyCon))
             {
                 if found.is_some() {
                     return None;
@@ -8456,7 +8489,7 @@ impl TypeEnv {
 
     /// The declared NEWTYPE `name` denotes when read from `from`.
     pub fn newtype_of(&self, name: &str, from: ModuleId) -> Option<&NewtypeInfo> {
-        match self.resolve(name, NameSpace::Type, from) {
+        match self.resolve(name, NameSpace::TyCon, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Newtype(n) => Some(n),
                 _ => None,
@@ -8497,7 +8530,7 @@ impl TypeEnv {
         for id in ids {
             if let Some(NameKind::Class(info)) = self.symbols[&id]
                 .declared
-                .get(&(name.to_string(), NameSpace::Type))
+                .get(&(name.to_string(), NameSpace::TyCon))
                 .map(|b| &b.kind)
             {
                 return Some((info, id));
@@ -8508,7 +8541,7 @@ impl TypeEnv {
 
     /// The declared CLASS `name` denotes when read from `from`.
     pub fn class_of(&self, name: &str, from: ModuleId) -> Option<&TypeclassInfo> {
-        match self.resolve(name, NameSpace::Type, from) {
+        match self.resolve(name, NameSpace::TyCon, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Class(c) => Some(c),
                 _ => None,
@@ -8523,7 +8556,7 @@ impl TypeEnv {
     /// four tables (`ctor_kinds` ?? `data_arities` ?? `newtypes` ?? `data_types`),
     /// which had already drifted: `Tape` and `STArray` were in TWO of them.
     pub fn arity_of(&self, name: &str, from: ModuleId) -> Option<usize> {
-        match self.resolve(name, NameSpace::Type, from) {
+        match self.resolve(name, NameSpace::TyCon, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Handle { arity } | NameKind::Container { arity } => Some(*arity),
                 NameKind::Newtype(n) => Some(n.arity()),
@@ -8540,7 +8573,7 @@ impl TypeEnv {
     /// other seeded name, so it is found by the same chain a user declaration
     /// is — not by a second table.
     pub fn signature_of(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
-        match self.resolve(name, NameSpace::Type, from) {
+        match self.resolve(name, NameSpace::TyCon, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Signature(sig) => Some(sig),
                 _ => None,
@@ -8579,7 +8612,7 @@ impl TypeEnv {
             .iter()
             .filter(|(_, syms)| {
                 syms.declared
-                    .contains_key(&(name.to_string(), NameSpace::Type))
+                    .contains_key(&(name.to_string(), NameSpace::TyCon))
             })
             .map(|(id, _)| *id)
             .collect();
@@ -8588,7 +8621,7 @@ impl TypeEnv {
             self.symbols
                 .get(&id)?
                 .declared
-                .get(&(name.to_string(), NameSpace::Type))
+                .get(&(name.to_string(), NameSpace::TyCon))
         })
     }
 
@@ -8621,7 +8654,7 @@ impl TypeEnv {
         if !seen.insert(m) {
             return;
         }
-        if let Some(b) = self.declared_in(m, name, NameSpace::Type) {
+        if let Some(b) = self.declared_in(m, name, NameSpace::TyCon) {
             out.push(b);
             return;
         }
@@ -8637,7 +8670,7 @@ impl TypeEnv {
     /// registration path.
     pub fn type_is_ambiguous(&self, name: &str) -> bool {
         self.type_bindings(name)
-            .filter(|b| b.space == NameSpace::Type)
+            .filter(|b| b.space == NameSpace::TyCon)
             .count()
             > 1
     }
@@ -8648,7 +8681,7 @@ impl TypeEnv {
         name: &'a str,
     ) -> impl Iterator<Item = &'a NameBinding> + 'a {
         self.declarations_of(name)
-            .filter(|b| b.space == NameSpace::Type)
+            .filter(|b| b.space == NameSpace::TyCon)
     }
 
     /// The kind a type name resolves to, or `None` when the name is unknown or
@@ -8663,14 +8696,14 @@ impl TypeEnv {
     pub fn resolve_type_in<'a>(&'a self, name: &'a str, from: ModuleId) -> Option<&'a NameKind> {
         self.declarations_of_graph(name, from)
             .into_iter()
-            .find(|b| b.space == NameSpace::Type)
+            .find(|b| b.space == NameSpace::TyCon)
             .map(|b| &b.kind)
     }
 
     pub fn resolve_type<'a>(&'a self, name: &'a str) -> Option<&'a NameKind> {
         let mut type_entries = self
             .declarations_of(name)
-            .filter(|b| b.space == NameSpace::Type);
+            .filter(|b| b.space == NameSpace::TyCon);
         let first = type_entries.next()?;
         if type_entries.next().is_some() {
             return None;
@@ -8710,7 +8743,7 @@ impl TypeEnv {
     pub fn type_is_ambiguous_in(&self, name: &str, from: ModuleId) -> bool {
         self.declarations_of_graph(name, from)
             .into_iter()
-            .filter(|b| b.space == NameSpace::Type)
+            .filter(|b| b.space == NameSpace::TyCon)
             .count()
             > 1
     }
@@ -9101,7 +9134,7 @@ impl TypeEnv {
 
     /// The TYPE a constructor builds, and the module that declares it.
     pub fn constructor_owner_of(&self, name: &str, from: ModuleId) -> Option<(String, ModuleId)> {
-        match self.resolve(name, NameSpace::Value, from) {
+        match self.resolve(name, NameSpace::Con, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Constructor { of, .. } => Some((of.clone(), b.module)),
                 _ => None,
@@ -9112,7 +9145,7 @@ impl TypeEnv {
 
     /// The TYPE a constructor builds, as visible from `from`.
     pub fn constructor_owner(&self, name: &str, from: ModuleId) -> Option<String> {
-        match self.resolve(name, NameSpace::Value, from) {
+        match self.resolve(name, NameSpace::Con, from) {
             Resolution::Declared(b) => match &b.kind {
                 // ONLY `Constructor` marks a constructor. A `data Tuple2 = Tuple2`
                 // is the TYPE, and its single constructor shares the spelling —
@@ -9135,7 +9168,7 @@ impl TypeEnv {
     /// `Array`/`FixedBuffer` no derived instances.
     pub fn is_handle(&self, name: &str, from: ModuleId) -> bool {
         matches!(
-            self.resolve(name, NameSpace::Type, from),
+            self.resolve(name, NameSpace::TyCon, from),
             Resolution::Declared(b) if matches!(b.kind, NameKind::Handle { .. })
         )
     }
@@ -9143,7 +9176,7 @@ impl TypeEnv {
     /// Whether `name` is a declared CONSTRUCTOR, as visible from `from`.
     pub fn is_constructor(&self, name: &str, from: ModuleId) -> bool {
         matches!(
-            self.resolve(name, NameSpace::Value, from),
+            self.resolve(name, NameSpace::Con, from),
             Resolution::Declared(b) if matches!(b.kind, NameKind::Constructor { .. })
         )
     }
@@ -9154,7 +9187,7 @@ impl TypeEnv {
     /// OWNER's shape, so a caller asking this question must look at the
     /// declaration's kind, not at the shape it resolves to.
     pub fn is_declared_type(&self, name: &str, from: ModuleId) -> bool {
-        match self.resolve(name, NameSpace::Type, from) {
+        match self.resolve(name, NameSpace::TyCon, from) {
             Resolution::Declared(b) => matches!(
                 b.kind,
                 NameKind::Sum { .. }
@@ -10269,7 +10302,7 @@ impl TypeEnv {
     /// application is the one [`ValueTy::Con`] shape.
     pub fn is_declared_data(&self, name: &str, from: ModuleId) -> bool {
         matches!(
-            self.resolve(name, NameSpace::Type, from),
+            self.resolve(name, NameSpace::TyCon, from),
             Resolution::Declared(b)
                 if matches!(
                     b.kind,
@@ -11050,7 +11083,7 @@ impl TypeEnv {
             for name in spelled {
                 if let Some(NameKind::Alias(target)) = syms
                     .declared
-                    .get(&(name.to_string(), NameSpace::Type))
+                    .get(&(name.to_string(), NameSpace::TyCon))
                     .map(|b| &b.kind)
                 {
                     // The TARGET is a `TypeExpr`, and `vty_of_expr_at` is the one
@@ -11228,7 +11261,7 @@ impl TypeEnv {
         // [`Self::method_is_ambiguous`] — GHC's `Ambiguous occurrence` belongs to
         // the USE, while "which class does this method belong to" has an answer
         // for every candidate here.
-        match self.resolve(method, NameSpace::Value, from) {
+        match self.resolve(method, NameSpace::Var, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Method { class } => Some(class.clone()),
                 _ => None,
@@ -11249,7 +11282,7 @@ impl TypeEnv {
     /// "ambiguous" from "absent".
     pub fn method_is_ambiguous(&self, method: &str, from: ModuleId) -> bool {
         matches!(
-            self.resolve(method, NameSpace::Value, from),
+            self.resolve(method, NameSpace::Var, from),
             Resolution::Ambiguous(_)
         )
     }
@@ -12621,14 +12654,14 @@ mod seeded_tier_tests {
         // compared across a compilation-unit boundary, and `<module>.<name>` is
         // the entity identity (Haskell 2010 §5.5.2).
         assert!(
-            env.declared_in(c, "Tuple2", NameSpace::Type).is_some(),
+            env.declared_in(c, "Tuple2", NameSpace::TyCon).is_some(),
             "`Tuple2` belongs to Compiler, got modules {:?}",
             env.modules.values().map(|m| &m.name).collect::<Vec<_>>()
         );
         assert_eq!(env.arity_of("Tuple2", c), Some(2), "`Tuple2 a b` takes two");
         assert!(
             matches!(
-                env.resolve("Tuple2", NameSpace::Type, c),
+                env.resolve("Tuple2", NameSpace::TyCon, c),
                 Resolution::Declared(_)
             ),
             "and it RESOLVES as a declaration, not as an ownerless tier"
@@ -12671,11 +12704,12 @@ mod seeded_tier_tests {
             "STRef is an opaque handle of arity 2, declared by the prelude"
         );
         assert!(
-            env.declared_in(c, "STRef", NameSpace::Type).is_none(),
+            env.declared_in(c, "STRef", NameSpace::TyCon).is_none(),
             "STRef belongs to the prelude, not to the seeded tier — the seeded              tier holds only what NO module declares"
         );
         assert!(
-            env.declared_in(prelude, "STRef", NameSpace::Type).is_some(),
+            env.declared_in(prelude, "STRef", NameSpace::TyCon)
+                .is_some(),
             "the prelude owns STRef"
         );
     }
@@ -12765,7 +12799,7 @@ mod resolution_tests {
         .expect("bind a user Tuple2");
         assert!(
             matches!(
-                env.resolve("Tuple2", NameSpace::Type, m),
+                env.resolve("Tuple2", NameSpace::TyCon, m),
                 Resolution::Declared(b) if b.module == m
             ),
             "the module's own `Tuple2` shadows the imported one"
@@ -12788,7 +12822,7 @@ mod resolution_tests {
         env.add_import(main, lib);
         assert!(
             matches!(
-                env.resolve("OnlyHere", NameSpace::Type, main),
+                env.resolve("OnlyHere", NameSpace::TyCon, main),
                 Resolution::Declared(_)
             ),
             "one entity behind one import route is not ambiguous"
@@ -12809,7 +12843,7 @@ mod resolution_tests {
         env.add_import(m, b);
         assert!(
             matches!(
-                env.resolve("X", NameSpace::Type, m),
+                env.resolve("X", NameSpace::TyCon, m),
                 Resolution::Ambiguous(_)
             ),
             "two DISTINCT entities are ambiguous at the use"
@@ -12845,7 +12879,7 @@ mod resolution_tests {
         // unusable.
         assert!(
             matches!(
-                env.resolve("Maybe", NameSpace::Type, m),
+                env.resolve("Maybe", NameSpace::TyCon, m),
                 Resolution::Declared(_)
             ),
             "a local declaration shadows its imports (§5.5.2)"
@@ -12907,15 +12941,17 @@ mod seeding_shape_tests {
     #[test]
     fn a_constructor_binding_carries_only_itself() {
         let env = TypeEnv::with_builtins();
-        // A constructor is a VALUE-space name, so it is asked for there.
+        // A constructor has its OWN space (§1.4 `conid`), so it is asked for
+        // there. Measured on GHC 9.10.3: `data P = P` beside `P = 5` is an
+        // error, not a shadow, so `Con` is not `Var`.
         let binding = env
             .symbols
             .values()
-            .find_map(|syms| syms.declared.get(&("False".to_string(), NameSpace::Value)))
-            .expect("False is bound in the value space");
-        // A constructor NAMES ITS OWNER since the shape moved to the type: it is
-        // a value-space name with no shape of its own, so "carries only itself"
-        // is now stated by the binding kind.
+            .find_map(|syms| syms.declared.get(&("False".to_string(), NameSpace::Con)))
+            .expect("`False` is bound in the CONSTRUCTOR space");
+        // A constructor NAMES ITS OWNER since the shape moved to the type: its
+        // binding carries no shape of its own, so "carries only itself" is
+        // stated by the binding kind.
         let (of, index) = match &binding.kind {
             NameKind::Constructor { of, index } => (of.clone(), *index),
             other => panic!("expected a constructor binding, got {other:?}"),
@@ -12939,12 +12975,12 @@ mod module_symbols_tests {
         env.bind("X", b, NameKind::Handle { arity: 1 })
             .expect("B.X");
         assert!(
-            env.declared_in(a, "X", NameSpace::Type).is_some(),
+            env.declared_in(a, "X", NameSpace::TyCon).is_some(),
             "module A declares X and must keep its own entry"
         );
-        assert!(env.declared_in(b, "X", NameSpace::Type).is_some());
+        assert!(env.declared_in(b, "X", NameSpace::TyCon).is_some());
         assert_eq!(
-            env.declared_in(a, "X", NameSpace::Type).map(|x| x.module),
+            env.declared_in(a, "X", NameSpace::TyCon).map(|x| x.module),
             Some(a),
             "A's entry must belong to A, not to the last module that bound X"
         );
@@ -12965,7 +13001,7 @@ mod ownership_resolution_tests {
         env.add_import(m, d);
         assert!(
             matches!(
-                env.resolve("d", NameSpace::Type, m),
+                env.resolve("d", NameSpace::TyCon, m),
                 Resolution::Declared(_)
             ),
             "Haskell 2010 §5.5.2: the same entity by two routes is ONE entity"
@@ -12986,7 +13022,7 @@ mod ownership_resolution_tests {
         env.add_import(a, c);
         assert!(
             matches!(
-                env.resolve("x", NameSpace::Type, a),
+                env.resolve("x", NameSpace::TyCon, a),
                 Resolution::Ambiguous(_)
             ),
             "two distinct entities are ambiguous at the use"
@@ -13018,7 +13054,7 @@ mod ownership_resolution_tests {
         // sharing a compiler-supplied name unusable.
         assert!(
             matches!(
-                env.resolve("Tuple2", NameSpace::Type, m),
+                env.resolve("Tuple2", NameSpace::TyCon, m),
                 Resolution::Declared(b) if b.module == m
             ),
             "M's own `Tuple2` shadows the Compiler one; only two IMPORTS are ambiguous"
@@ -13054,7 +13090,7 @@ mod recursive_compile_tests {
             .map(|(id, _)| *id)
             .expect("the prelude compiled");
         let ratio = env
-            .declared_in(prelude_id, "Ratio", NameSpace::Type)
+            .declared_in(prelude_id, "Ratio", NameSpace::TyCon)
             .expect("Ratio is the prelude's own declaration");
         assert_eq!(
             ratio.module, prelude_id,
@@ -13078,7 +13114,7 @@ mod recursive_compile_tests {
             "the prelude reaches the compiler's vocabulary through an import route"
         );
         assert!(
-            env.declared_in(compiler, "Integer", NameSpace::Type)
+            env.declared_in(compiler, "Integer", NameSpace::TyCon)
                 .is_some(),
             "`Integer` is the compiler's own declaration"
         );

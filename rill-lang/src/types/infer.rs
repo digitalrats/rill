@@ -1715,7 +1715,7 @@ fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<(String, crate::types::ty::
     // `Just` resolves from any module that imports `Prelude`.
     if !matches!(
         ctx.env
-            .resolve(ctor, crate::types::ty::NameSpace::Value, ctx.module),
+            .resolve(ctor, crate::types::ty::NameSpace::Con, ctx.module),
         crate::types::ty::Resolution::Declared(_) | crate::types::ty::Resolution::Ambiguous(_)
     ) {
         return Vec::new();
@@ -3233,6 +3233,15 @@ pub(crate) fn prepend_instance_head_args(
 ///
 /// The caller restores `ctx.given` to the returned value afterwards.
 fn set_instance_given(ctx: &mut Ctx, class: &str, ctor: &str) -> Vec<GivenVar> {
+    if std::env::var("ZZ_RN").is_ok() && class == "Ix" {
+        let ids: Vec<String> = ctx
+            .subst
+            .rigid_name
+            .iter()
+            .map(|(k, (d, l))| format!("{k}={d}.{l}"))
+            .collect();
+        eprintln!("ZZ_RN before Ix.{ctor} rigid={ids:?}");
+    }
     let saved = ctx.given.clone();
     let constraints = instance_constraints(&ctx.env, ctx.module, class, ctor);
     for (cclass, cvar) in constraints {
@@ -3919,6 +3928,27 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         ctx.ctx_scopes.push(ctx.module);
     }
     let saved_given = set_instance_given(ctx, class_name, ty_name);
+    if std::env::var("ZZ_RN").is_ok() && class_name == "Ix" {
+        let ids: Vec<String> = ctx
+            .subst
+            .rigid_name
+            .iter()
+            .map(|(k, (d, l))| format!("{k}={d}.{l}"))
+            .collect();
+        let hb: Vec<String> = ctx
+            .type_var_bindings
+            .iter()
+            .flat_map(|f| {
+                f.iter().map(|(k, v)| {
+                    format!(
+                        "{k}={}",
+                        format!("{v:?}").chars().take(18).collect::<String>()
+                    )
+                })
+            })
+            .collect();
+        eprintln!("ZZ_RN after-set {class_name}.{ty_name} rigid={ids:?} head={hb:?}");
+    }
     // 5. Type the body. This IS an instance body (its context comes from the
     // instance head, not a definition signature), so the §4.1.3 signature
     // check does not apply here.
@@ -5662,7 +5692,7 @@ pub(crate) fn fill_module_values_builtin(
     schemes: &[(String, Scheme)],
 ) {
     for (name, scheme) in schemes {
-        let key = (name.clone(), crate::types::ty::NameSpace::Value);
+        let key = (name.clone(), crate::types::ty::NameSpace::Var);
         if module.values.contains_key(&key) {
             continue;
         }
@@ -5706,10 +5736,7 @@ fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(Str
     };
     // An ordinary binding: its declaration is its own `Eval`/`Foreign`/…
     for (name, scheme) in schemes {
-        if module
-            .values
-            .contains_key(&(name.clone(), NameSpace::Value))
-        {
+        if module.values.contains_key(&(name.clone(), NameSpace::Var)) {
             continue;
         }
         let Some(idx) = bodies.iter().position(|d| d.name() == name) else {
@@ -5717,7 +5744,7 @@ fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(Str
         };
         let explicit = bodies.get(idx).map(|d| d.sig().is_some()).unwrap_or(false);
         module.values.insert(
-            (name.clone(), NameSpace::Value),
+            (name.clone(), NameSpace::Var),
             ValueDecl::new(
                 idx,
                 SchemeState::Final {
@@ -5739,7 +5766,7 @@ fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(Str
             _ => continue,
         };
         module.values.insert(
-            (name.clone(), NameSpace::Type),
+            (name.clone(), NameSpace::TyCon),
             ValueDecl::new(i, SchemeState::Kind(Kind::of_arity(arity))),
         );
     }
@@ -5755,7 +5782,7 @@ fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(Str
                 continue;
             };
             module.values.insert(
-                (cname.to_string(), NameSpace::Value),
+                (cname.to_string(), NameSpace::Var),
                 ValueDecl::new(
                     i,
                     SchemeState::Final {
@@ -6783,6 +6810,30 @@ fn infer_decl_group_inner(
         if declared_here {
             return Err(CompileError::Type {
                 msg: format!("duplicate definition `{}`", decl.name()),
+                span: decl.body().span(),
+            });
+        }
+        // A DATA CONSTRUCTOR occupies its own space (§1.4 `conid`), so a
+        // definition of the same spelling is not a SHADOW — it is a clash with
+        // a constructor, and Haskell 2010 does not allow one.
+        //
+        // Measured on GHC 9.10.3: `data P = P` beside `P :: Int; P = 5` is
+        // "Invalid data constructor `P` in type signature", and `data P = P`
+        // beside `P = 1.0` is read as a PATTERN binding of the constructor and
+        // rejected for its arity. Either way the name is taken.
+        //
+        // Before the spaces were split a constructor lived in the VALUE space,
+        // so `ctx.decls` caught this by accident. With `Con` separate, the
+        // question has to be asked of the constructor space explicitly.
+        if ctx
+            .env
+            .declared_in(ctx.module, name.as_str(), crate::types::ty::NameSpace::Con)
+            .is_some()
+        {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "`{name}` is a data constructor, so it cannot also be defined as a value"
+                ),
                 span: decl.body().span(),
             });
         }
@@ -10364,7 +10415,7 @@ fn infer_ref_inner_owned(
     let scheme = own.or_else(|| {
         let owner = match ctx
             .env
-            .resolve(name, crate::types::ty::NameSpace::Value, from)
+            .resolve(name, crate::types::ty::NameSpace::Var, from)
         {
             crate::types::ty::Resolution::Declared(b) => b.module,
             _ => return None,
@@ -10373,7 +10424,7 @@ fn infer_ref_inner_owned(
             .modules
             .get(&owner)?
             .values
-            .get(&(name.to_string(), crate::types::ty::NameSpace::Value))?
+            .get(&(name.to_string(), crate::types::ty::NameSpace::Var))?
             .final_scheme()
             .cloned()
     });

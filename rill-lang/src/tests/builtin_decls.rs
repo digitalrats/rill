@@ -59,7 +59,7 @@ fn a_builtin_answers_its_declared_signature() {
 
     // And the name is a VALUE name for resolution purposes.
     assert_eq!(
-        typed.type_env.binding_count("__show_int", NameSpace::Value),
+        typed.type_env.binding_count("__show_int", NameSpace::Var),
         1,
         "`__show_int` is declared exactly once, in `Compiler`"
     );
