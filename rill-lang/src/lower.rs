@@ -13242,16 +13242,46 @@ impl<'a> Lowerer<'a> {
                     // placeholder parameters, so they are resolved against the
                     // scrutinee's concrete arguments (`Var(k)` →
                     // `scrutinee_args[k-1]`, mirroring inference).
-                    let raw = payload
-                        .get(i)
-                        .cloned()
-                        .unwrap_or(ValueTy::double_ty(&self.env));
+                    //
+                    // AN UNRESOLVED PLACEHOLDER STAYS A VARIABLE. It used to
+                    // become `Double` — "unclear means scalar" — which invented a
+                    // type the pattern never had: measured on
+                    // `case bnd of { ((lo1, lo2), (hi1, hi2)) -> … }` inside
+                    // `Ix (Tuple2 a b)`, where a component came out
+                    // `Tuple2 Double Double` and the body's nested `rangeSize`
+                    // then had no index to name. §4.3.4 defaults only AMBIGUOUS
+                    // variables (ones appearing solely in constraints); a
+                    // variable in a TYPE waits for its caller, so passing it
+                    // through is the honest answer and costs nothing (measured
+                    // on `concrete_or_double`: 21 failing either way, zero new).
+                    // INFERENCE HAS ALREADY CHECKED THE ARITY, so a missing
+                    // payload entry is a COMPILER BUG, not a type nobody knows.
+                    //
+                    // `infer.rs` refuses `args.len() != payload.len()` with
+                    // "wrong number of patterns for constructor" before lowering
+                    // ever runs, so this `get(i)` cannot fail. Inventing a type
+                    // here (`Double` before, a fresh variable after) would make
+                    // the impossible case silent; saying so is the honest
+                    // answer, and it costs nothing because it never fires.
+                    let raw = payload.get(i).cloned().unwrap_or_else(|| {
+                        unreachable!(
+                            "lowering a `{name}` pattern at index {i} with {} payload fields — \
+                             inference validated the arity",
+                            payload.len()
+                        )
+                    });
                     let pty = if is_builtin {
                         match raw {
+                            // `Var(k)` is the declaration's k-th type
+                            // parameter, so the scrutinee MUST carry it: the
+                            // instance was selected at a concrete type. Keeping
+                            // `Var(k)` here (rather than `Double` or a fresh
+                            // variable) is the least-invented answer — and it is
+                            // the placeholder the caller can still resolve.
                             ValueTy::Var(k) => scrutinee_args
                                 .get(k.saturating_sub(1) as usize)
                                 .cloned()
-                                .unwrap_or(ValueTy::double_ty(&self.env)),
+                                .unwrap_or(ValueTy::Var(k)),
                             t => t,
                         }
                     } else {
