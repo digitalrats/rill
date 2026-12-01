@@ -434,6 +434,20 @@ fn static_bool_ctor(e: &Expr) -> Option<bool> {
 /// This is the one-directional, non-failing cousin of the unifier: it exists so
 /// an inlined method body sees the concrete types its earlier arguments
 /// revealed (`bind m f`: `f`'s parameter is `m`'s payload).
+/// Whether a value type still mentions a type VARIABLE anywhere.
+///
+/// Lowering has no substitution, so "unresolved" here means literally "contains a
+/// `Var`/`TyConVar`/`TyConApp`". A record carrying one is the answer of a phase
+/// that has not been specialised to this call (see `dispatch_from_body_typing`).
+fn contains_unresolved_vty(t: &ValueTy) -> bool {
+    match t {
+        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
+        ValueTy::Con(_, args) => args.iter().any(contains_unresolved_vty),
+        ValueTy::Thunk(a, r) => contains_unresolved_vty(a) || contains_unresolved_vty(r),
+        ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => false,
+    }
+}
+
 fn bind_pattern_vars(
     pat: &ValueTy,
     actual: &ValueTy,
@@ -8738,31 +8752,12 @@ impl<'a> Lowerer<'a> {
         // something when it does not — and the body then reports "no instance
         // of `Ix` for type `Double`" about a type nobody stated.
         //
-        // An argument this site cannot name keeps its type UNKNOWN, and the
-        // caller's own `arg_vty` is what the body is typed against instead.
-        let arg_tys: Option<Vec<ValueTy>> = call_args
-            .iter()
-            .map(|a| {
-                let span = a.span();
-                let r = self.value_ty_at((span.start, span.end));
-                r
-            })
-            .collect();
         // The policy IS the mode's projection, and typing needs the mode. Asked
         // from the one place that owns that mapping rather than re-decided.
         let mode = if self.policy.allow_cycles {
             crate::mode::Mode::Complete
         } else {
             crate::mode::Mode::Strict
-        };
-        // Only a FULLY known argument list can be handed over: a body typed
-        // against a partial one would be typed against a guess. When the site
-        // cannot name them, the object under investigation is the SELECTOR's
-        // own type — which is what selects the instance in the first place.
-        let fallback = [arg_vty.clone()];
-        let arg_tys: &[ValueTy] = match arg_tys.as_deref() {
-            Some(t) => t,
-            None => &fallback,
         };
         // HEAD ARGS AND CONTEXT, from the container that selected this instance.
         //
@@ -8867,6 +8862,59 @@ impl<'a> Lowerer<'a> {
                     .unwrap_or_else(|| arg_vty.clone())
             }
         };
+        // An argument this site cannot name keeps its type UNKNOWN, and the
+        // caller's own `arg_vty` is what the body is typed against instead.
+        //
+        // AN ARGUMENT WHOSE RECORDED TYPE STILL CONTAINS A VARIABLE IS NOT AN
+        // ANSWER, and it must not be handed to the body as one.
+        //
+        // `value_tys` is written by typing a body in ITS OWN module, where a
+        // library function's parameter is legitimately abstract (`rangeSize b`
+        // inside `Data.Array`'s `listArray` records `Tuple2 Var(304)
+        // Var(304)`). At a CALL the same parameter is the caller's concrete
+        // type, and the signature says which: `rangeSize :: Tuple2 i i -> Int`
+        // with `i := Idx` means the argument IS `(Idx, Idx)`.
+        //
+        // Measured: taking the record verbatim handed the body
+        // `Tuple2 Var(304) Var(304)` while `param_tys` already held
+        // `(Idx, Idx)` — the two phases disagreed and the body reported
+        // "cannot unify Idx with (Idx, Idx)".
+        //
+        // So a stale record falls back to the SIGNATURE's parameter type at the
+        // same position, which is the value the class variable was solved with.
+        let sig_params = crate::types::infer::signature_param_tys_conv(
+            self.env,
+            class_var,
+            &crate::types::infer::ClassVarSubst::Ty(solved.clone()),
+            sig,
+            || {
+                let v = self.next_tyvar;
+                self.next_tyvar += 1;
+                ValueTy::Var(v)
+            },
+        );
+        let arg_tys: Option<Vec<ValueTy>> = call_args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let span = a.span();
+                let recorded = self.value_ty_at((span.start, span.end));
+                match recorded {
+                    Some(t) if !contains_unresolved_vty(&t) => Some(t),
+                    // Stale or absent: the signature's parameter type is the
+                    // caller's answer, because `i` is already solved here.
+                    _ => sig_params.get(i).cloned(),
+                }
+            })
+            .collect();
+        // A SITE THAT COULD NOT NAME AN ARGUMENT at all keeps the selector's
+        // type: the body is then typed against the one type this call is ABOUT.
+        let fallback = [arg_vty.clone()];
+        let arg_tys: &[ValueTy] = match arg_tys.as_deref() {
+            Some(t) => t,
+            None => &fallback,
+        };
+
         // THE INSTANCE'S OWN CONTEXT IS A SET OF DICTIONARY PARAMETERS.
         //
         // `instance (Ix a, Ix b) => Ix (Tuple2 a b)` receives `Ix a` and `Ix b`
