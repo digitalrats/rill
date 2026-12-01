@@ -1123,19 +1123,40 @@ impl<'a> Lowerer<'a> {
         v: &BigInt,
         expected: Option<ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
-        let target = expected.unwrap_or(ValueTy::Con(self.env.intern("Integer"), vec![]));
-        // A FIXED `Int` target is `I# 7#` — the constructor over the payload, with
-        // no `Integer` and no conversion. Measured on GHC 9.10.3 (`-ddump-ds`):
-        // `b :: Int; b = 7` is `I# 7#`, while only a POLYMORPHIC or `Integer`
-        // target goes through `IS`. Building `IS` and then converting (the old
-        // path) made the literal an `Integer` that merely LOOKED like an `Int`,
-        // and it is the shape OD-64 names: a lifted value with no constructor.
+        // WHICH LITERAL PATH APPLIES.
         //
-        // The payload is `Value::Int` — the SAME word GHC stores: `I#` has no
-        // runtime cost (measured: a register move, no allocation), so the
-        // constructor exists for the TYPE, and `Value::IntHash(7)` is at once `7#`
-        // and `I# 7#`.
-        if self.env.is_int_ty(&target) {
+        // Two paths are SPECIALISATIONS, and a specialisation needs a PROVEN
+        // type — not a default standing in for one:
+        //
+        //   `Int`    -> `I# 7#`      (GHC 9.10.3: `b :: Int; b = 7` is `I# 7#`)
+        //   `Double` -> `D# 7.0##`   (GHC 9.10.3: `c :: Double; c = 7` is `D# 7.0##`)
+        //
+        // Everything else — INCLUDING an `Integer` target, and including a
+        // position whose type is not known here at all — is the `Num` path: the
+        // exact `Integer` payload (`IS 7#`) becomes `fromInteger`'s ARGUMENT and
+        // the target travels separately on the instruction. For an `Integer`
+        // target the conversion is the identity (exactly as it already is for
+        // `Ratio`), so both spellings agree on the VALUE while only this one
+        // states what it means.
+        //
+        // MEASURED, and this is why the split matters: every literal of
+        // `listArray ((0,0),(2,2)) [1.0]` reached this function with
+        // `expected = None` — 34 of 34, all taking `branch=IS-direct
+        // target=Integer`. The old `unwrap_or(Integer)` turned "the type is not
+        // known here" into "the type IS Integer", returned the `IS` payload as
+        // the RESULT and skipped the conversion, so the type claimed `Integer`
+        // while the value's own path never performed one. An absent target is not
+        // a decision; `fromInteger` is the form that carries an absent target.
+        //
+        // GHC draws the same line: a PROVEN type folds to the constructor over
+        // the unboxed payload (`I#`, `D#`), while a polymorphic position keeps
+        // `fromInteger $dNum (IS 1#)`.
+        if expected.as_ref().is_some_and(|t| self.env.is_int_ty(t)) {
+            // `I# 7#`: the constructor over the payload, with no `Integer` and
+            // no conversion. The payload is `Value::Int` — the SAME word GHC
+            // stores: `I#` costs a register move and no allocation, so the
+            // constructor exists for the TYPE, and `Value::IntHash(7)` is at once
+            // `7#` and `I# 7#`.
             let payload = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueConstInt {
                 dst: payload,
@@ -1147,28 +1168,16 @@ impl<'a> Lowerer<'a> {
                 ctor: 0,
                 payload: vec![payload],
             });
-            return Ok((dst, target));
+            return Ok((dst, expected.expect("the branch tested it")));
         }
-        // A `Double` target FOLDS to `D# 42.0##`, the way GHC does.
-        //
-        // Both spellings are LEGAL for the same value — measured on GHC 9.10.3
-        // (compiled and run): `a :: Double; a = 42` and
-        // `b :: Double; b = fromInteger (42 :: Integer)` both print `42.0` and
-        // compare equal. So the choice is a COMPILER decision, not a
-        // conformance one, and GHC takes the folded form:
-        //
-        //     a :: Double; a = 42                        → D# 1.2345678901234568e29##
-        //     b :: Double; b = fromInteger (42 :: Integer) → fromInteger (IP 42)
-        //
-        // The conversion is the correctly-rounded one (`literal_to_f64` parses
-        // the DECIMAL TEXT, so an out-of-`f64`-range magnitude saturates to
-        // infinity exactly as GHC's does) — not a mantissa truncation. It is the
-        // same boundary `literal_to_i64` keeps for `Int`, applied to the other
-        // target.
-        //
-        // This also removes a runtime `fromInteger` from every integral literal
-        // in a `Double` position, which is the common case in a signal program.
-        if self.env.is_double_ty(&target) {
+        if expected.as_ref().is_some_and(|t| self.env.is_double_ty(t)) {
+            // A provably-`Double` literal FOLDS to `D# 42.0##`, the way GHC
+            // does. Both spellings are legal for the same value (measured:
+            // `a :: Double; a = 42` and `b :: Double; b = fromInteger (42 ::
+            // Integer)` both print `42.0`), so the choice is the compiler's, and
+            // folding keeps a runtime `fromInteger` out of the common case in a
+            // signal program. `literal_to_f64` parses the DECIMAL text, so an
+            // out-of-range magnitude saturates exactly as GHC's does.
             let payload = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueConstDouble {
                 dst: payload,
@@ -1180,14 +1189,13 @@ impl<'a> Lowerer<'a> {
                 ctor: 0,
                 payload: vec![payload],
             });
-            return Ok((dst, target));
+            return Ok((dst, expected.expect("the branch tested it")));
         }
-        // `fromInteger (IS 42#)`: the argument is an `Integer` — a constructor
-        // application — and the RESULT is whatever the target type is.
+        // The `Num` path: `fromInteger (IS 42#)`. The argument is an `Integer` —
+        // a constructor application — and the target is whatever the position
+        // names, or `Integer` when nothing pinned it (§4.3.4's first default).
         let exact = self.emit_integer_constructor(v);
-        if self.env.is_integer_ty(&target) {
-            return Ok((exact, target));
-        }
+        let target = expected.unwrap_or_else(|| ValueTy::Con(self.env.intern("Integer"), vec![]));
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueFromInteger {
             dst,
