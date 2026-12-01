@@ -4618,10 +4618,8 @@ impl<'a> Lowerer<'a> {
                             // `Tuple2 Idx Idx`. The record wins.
                             let arg_vty = {
                                 let sp = call_args[selector_idx].span();
-                                self.body_value_tys
-                                    .get(&(sp.start, sp.end))
-                                    .cloned()
-                                    .unwrap_or(arg_vty)
+                                let rec = self.body_value_tys.get(&(sp.start, sp.end)).cloned();
+                                rec.unwrap_or(arg_vty)
                             };
                             // INSIDE A DICTIONARY SLOT the OPERAND's type decides
                             // which of the slot's two dictionaries the call means:
@@ -8786,9 +8784,34 @@ impl<'a> Lowerer<'a> {
         // `Tuple2 (Tuple2 i i) (Tuple2 i i)`. Binding `a`/`b` from THAT made the
         // body ask for `Ix (Tuple2 i i)` where the instance it is written for
         // needs `Ix Idx`.
-        // The APPLIED type that selected this instance: for an arity-0 class it
-        // IS the class variable's value (`Ix (Tuple2 a b)` → `i = Tuple2 Idx Idx`).
-        let container = arg_vty.clone();
+        // THE CONTAINER IS THE INSTANCE TYPE, which is NOT the argument's type
+        // for a class whose selector CONTAINS the variable.
+        //
+        // `rangeSize :: Tuple2 i i -> Int` — the argument `Tuple2 Idx Idx` says
+        // `i := Idx`, and the instance selected is the USER's `Ix Idx`. Taking
+        // the argument as the container made `i` the argument (`Tuple2 Idx Idx`)
+        // and demanded `((Idx,Idx),(Idx,Idx))` of a `(Idx,Idx)` operand —
+        // measured as "cannot unify value type Idx with (Idx, Idx)".
+        //
+        // GHC settles the shape: `$fIxTuple2_$crangeSize :: (Ix a, Ix b) =>
+        // ((a, b), (a, b)) -> Int`, and the nested call inside the tuple body is
+        // `rangeSize (lo1, hi1)` at `Ix a` with `a := Idx` — the USER instance,
+        // folded to `I# 1#`.
+        //
+        // `class_var_solved_ty` is the rule that reads `i` out of the pattern;
+        // `arg_vty` is only the fallback for a class whose variable does not
+        // appear in the selector at all.
+        let container = {
+            let cv_var = self.next_tyvar;
+            self.next_tyvar += 1;
+            self.env
+                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                })
+                .unwrap_or_else(|| arg_vty.clone())
+        };
         if let Err(e) = self.bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span) {
             return None;
         }
