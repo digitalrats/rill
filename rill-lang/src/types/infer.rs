@@ -3233,15 +3233,6 @@ pub(crate) fn prepend_instance_head_args(
 ///
 /// The caller restores `ctx.given` to the returned value afterwards.
 fn set_instance_given(ctx: &mut Ctx, class: &str, ctor: &str) -> Vec<GivenVar> {
-    if std::env::var("ZZ_RN").is_ok() && class == "Ix" {
-        let ids: Vec<String> = ctx
-            .subst
-            .rigid_name
-            .iter()
-            .map(|(k, (d, l))| format!("{k}={d}.{l}"))
-            .collect();
-        eprintln!("ZZ_RN before Ix.{ctor} rigid={ids:?}");
-    }
     let saved = ctx.given.clone();
     let constraints = instance_constraints(&ctx.env, ctx.module, class, ctor);
     for (cclass, cvar) in constraints {
@@ -3928,27 +3919,6 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
         ctx.ctx_scopes.push(ctx.module);
     }
     let saved_given = set_instance_given(ctx, class_name, ty_name);
-    if std::env::var("ZZ_RN").is_ok() && class_name == "Ix" {
-        let ids: Vec<String> = ctx
-            .subst
-            .rigid_name
-            .iter()
-            .map(|(k, (d, l))| format!("{k}={d}.{l}"))
-            .collect();
-        let hb: Vec<String> = ctx
-            .type_var_bindings
-            .iter()
-            .flat_map(|f| {
-                f.iter().map(|(k, v)| {
-                    format!(
-                        "{k}={}",
-                        format!("{v:?}").chars().take(18).collect::<String>()
-                    )
-                })
-            })
-            .collect();
-        eprintln!("ZZ_RN after-set {class_name}.{ty_name} rigid={ids:?} head={hb:?}");
-    }
     // 5. Type the body. This IS an instance body (its context comes from the
     // instance head, not a definition signature), so the §4.1.3 signature
     // check does not apply here.
