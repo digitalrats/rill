@@ -9357,17 +9357,39 @@ fn infer_expr_expected(
             } else {
                 None
             };
-            let pre_expected: Option<ValueTy> = pre_newtype.or_else(|| {
-                pre_sum.as_ref().and_then(|n| {
-                    ctx.m().type_ctor_arity(n).map(|arity| {
-                        let mut args: Vec<ValueTy> = Vec::new();
-                        while args.len() < arity {
-                            args.push(ctx.fresh_vty());
-                        }
-                        ValueTy::Con(ctx.env.intern(n), args)
+            let pre_expected: Option<ValueTy> = {
+                // A SCRUTINEE WHOSE TYPE IS ALREADY KNOWN pins the match; it is
+                // not re-guessed from fresh variables.
+                //
+                // `case b of { ((lo1, lo2), (hi1, hi2)) -> … }` inside
+                // `Ix (Tuple2 a b)`'s body: `b` is `Tuple2 Idx Idx`, and that
+                // type says every component. Building an expectation from
+                // `ctx.fresh_vty()` instead TYPED `b` AGAINST `Tuple2 Var(0)
+                // Var(1)`, so the pattern bound `lo1 : Var(0)` — measured
+                // exactly that — and the body's own `rangeSize ((lo1, hi1))`
+                // was then dispatched at an index type nobody could name.
+                //
+                // A LOCAL's type is the authority when it exists. The fresh
+                // construction stays for the case it was written for: a
+                // scrutinee whose type is not known yet, where the arm's
+                // constructors are the only clue (`case v of { H -> … }` for an
+                // unsigned `f v = …`).
+                let known = match scrutinee.as_ref() {
+                    Expr::Ref(name, _, _) => ctx.locals.get(name).map(|a| a.vty.clone()),
+                    _ => None,
+                };
+                known.or(pre_newtype).or_else(|| {
+                    pre_sum.as_ref().and_then(|n| {
+                        ctx.m().type_ctor_arity(n).map(|arity| {
+                            let mut args: Vec<ValueTy> = Vec::new();
+                            while args.len() < arity {
+                                args.push(ctx.fresh_vty());
+                            }
+                            ValueTy::Con(ctx.env.intern(n), args)
+                        })
                     })
                 })
-            });
+            };
             let st = match scrutinee.as_ref() {
                 Expr::IntegerLit(_, _) => ArrowTy::value_channel(ValueTy::int_ty(&ctx.env)),
                 Expr::FractionalLit(_, _, _) => {
