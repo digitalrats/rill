@@ -760,8 +760,13 @@ fn q1_user_ix_instances_drive_both_reads_and_construction() {
     // The read is forced through those bodies: `listArray` takes its size from
     // `rangeSize` (1) and `!` takes its offset from `index` (0) through
     // `checkedOffset`.
+    // `deriving (Eq, Ord)` is REQUIRED, not decoration: Haskell 2010 §19.1
+    // declares `class Ord i => Ix i`, so `instance Ix Idx` needs `instance Ord
+    // Idx`. GHC 9.10.3 measures the same program WITHOUT it as
+    // "No instance for 'Ord Idx' arising from the superclasses of an instance
+    // declaration" — and rill now refuses it at the declaration too.
     let ix = r#"
-        data Idx = Idx Double Double;
+        data Idx = Idx Double Double deriving (Eq, Ord);
         instance Ix Idx where {
             range b = [fst b];
             index b i = 0;

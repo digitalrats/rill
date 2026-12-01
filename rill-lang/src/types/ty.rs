@@ -6247,6 +6247,26 @@ impl TypeEnv {
     /// covered by its declaration alone.
     /// The USER half of [`Self::require_superclass_instances`]: the same rule,
     /// reported as a normal compile error instead of a compiler-bug panic.
+    /// Whether an instance KEY (`Idx`, `Tuple2 Int Int`, `List a`) names a type
+    /// with a VARIABLE in it — a polymorphic head, whose superclass tower comes
+    /// from its context rather than from an instance of the whole type.
+    ///
+    /// The key is a rendered spelling, so the test is on that spelling's words:
+    /// a bare lowercase name (`a`, `m`) or a nested one (`List a`) is open.
+    fn head_has_type_variables(key: &str, env: &TypeEnv, _from: ModuleId) -> bool {
+        key.split_whitespace()
+            .flat_map(|w| {
+                w.trim_matches(|c: char| c == '(' || c == ')' || c == ',')
+                    .split(',')
+            })
+            .any(|w| {
+                let w = w.trim_matches(|c: char| c == '(' || c == ')');
+                !w.is_empty()
+                    && w.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    && !env.is_type_name(w)
+            })
+    }
+
     pub(crate) fn require_user_superclass_instances(
         &self,
         decls: &[Decl],
@@ -6263,10 +6283,18 @@ impl TypeEnv {
                 continue;
             };
             for (sup, _) in &info.superclasses {
-                if !matches!(sup.as_str(), "Functor" | "Applicative") {
+                if self.instance_of(sup.as_str(), ty.as_str(), from).is_some() {
                     continue;
                 }
-                if self.instance_of(sup.as_str(), ty.as_str(), from).is_some() {
+                // A POLYMORPHIC head's tower is supplied by its own CONTEXT, not
+                // by an instance of the whole type: `instance (Ix a, Ix b) =>
+                // Ix (Tuple2 a b)` gets `Ord (Tuple2 a b)` from §4.3.2's
+                // context rule once `a` and `b` are `Ord`, so demanding
+                // `instance Ord (Tuple2 a b)` here would be wrong. Measured on
+                // GHC 9.10.3: `data Idx = Idx Double Double; instance Ix Idx` is
+                // refused ("No instance for 'Ord Idx' arising from the
+                // superclasses"), while the tuple instance is NOT.
+                if Self::head_has_type_variables(&ty, self, from) {
                     continue;
                 }
                 return Err(CompileError::Type {
