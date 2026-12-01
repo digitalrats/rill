@@ -8683,9 +8683,50 @@ impl<'a> Lowerer<'a> {
         // (§4.3.2 — selection is global; §5.5.2 scopes names, not instances).
         // Asking only `from` made a nested `rangeSize` of `Ix (Tuple2 a b)` fall
         // back to `Double` while its own container was `Tuple2 Idx Idx`.
-        let Some(inst_key) = self.env.type_name_of_vty(arg_vty) else {
-            return None;
+        // THE INSTANCE KEY, sharpest source first.
+        //
+        // An ARITY-0 class (`Ix i`) keys its instances by the FULL applied type
+        // — `instance Ix (Tuple2 a b)` answers `Ix (Tuple2 Idx Idx)`, and the
+        // USER's `Ix Idx` answers `Ix (Idx, Idx)`'s COMPONENTS. The registry
+        // tries both spellings (`value_type_key` then the head), exactly as
+        // `method_dispatch_key` and `discharge_def_constraints` do. Asking only
+        // the HEAD made `rangeSize (lo1, hi1)` inside `Ix (Tuple2 a b)`'s body
+        // select the TUPLE instance for an operand that is a pair of INDICES —
+        // measured as "cannot unify value type Idx with (Idx, Idx)".
+        //
+        // A constructor class (`Monad m`) keys by the head, which is what
+        // `type_name_of_vty` already answers.
+        let class_arity = self
+            .env
+            .class_of(class_name, from)
+            .map(|c| c.arity)
+            .unwrap_or(0);
+        let inst_key = if class_arity == 0 {
+            crate::types::ty::value_type_key(self.env, arg_vty)
+                .or_else(|| self.env.type_name_of_vty(arg_vty))?
+        } else {
+            self.env.type_name_of_vty(arg_vty)?
         };
+        // What the registry ACTUALLY holds: `Ix (Tuple2 Idx Idx)` is registered
+        // under `Tuple2` (a polymorphic head), while `Ix Idx` is under `Idx`.
+        let registered_key = {
+            let direct = self.env.instance_of(class_name, &inst_key, from).is_some()
+                || self
+                    .env
+                    .instance_of(class_name, &inst_key, self.module)
+                    .is_some();
+            if direct {
+                Some(inst_key.clone())
+            } else if class_arity == 0 {
+                self.env.type_name_of_vty(arg_vty).filter(|h| {
+                    self.env.instance_of(class_name, h, from).is_some()
+                        || self.env.instance_of(class_name, h, self.module).is_some()
+                })
+            } else {
+                None
+            }
+        };
+        let inst_key = registered_key?;
         let visible = |class: &str, key: &str| {
             self.env.instance_of(class, key, from).is_some()
                 || self.env.instance_of(class, key, self.module).is_some()
