@@ -8742,6 +8742,34 @@ fn run_call<T: Transcendental, const BUF: usize>(
     dst: Option<usize>,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
+    // A BUILTIN BODY RUNS ITS PRIMITIVE — there are no blocks to walk.
+    //
+    // The kind of a body is the FRAGMENT's fact (see `FragmentBody`), so this is
+    // the one place that has to ask. A curried builtin body consumes ONE
+    // argument per application, exactly as its `Blocks` counterpart does, and
+    // the primitive's own executor is `exec_value_call_builtin` — the same one a
+    // `BuiltinCallable` uses, so there is no second call mechanism.
+    if let Some(op) = frag.builtin_op() {
+        let Some(arg) = args else {
+            // No argument to consume yet: the body is still curried. Its
+            // remaining arity is one less, so the closure it returns runs the
+            // same primitive at one lower arity.
+            let _ = op;
+            return None;
+        };
+        // The primitive's arguments ARE an env record (the same shape a
+        // `BuiltinCallable`'s partial application grows), so one argument is a
+        // one-field record.
+        let Some(env) = alloc_owned(ir, world, Value::Sum(0, vec![arg])) else {
+            return None;
+        };
+        let out = exec_value_call_builtin(ir, world, op, env, drops);
+        world.arena.drop_ref(env);
+        if let (Some(d), Some(v)) = (dst, out) {
+            world.value_regs[d] = Some(v);
+        }
+        return out;
+    }
     // 0. Reserve the call-scratch slice BEFORE binding capture cells, so a
     //    recursion depth beyond `max_call_regs` latches a ProcessError instead
     //    of a release-mode Vec OOB (deep-but-finite recursion can legitimately

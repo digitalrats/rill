@@ -798,6 +798,28 @@ pub enum FragmentBody {
         /// Entry block of the fragment's value track.
         entry: usize,
     },
+    /// A body implemented by the compiler: one Rust primitive, applied the same
+    /// way a `Blocks` body is.
+    ///
+    /// The distinction belongs HERE and not beside the dictionary slot: what a
+    /// body IS changes how it RUNS, which is the fragment's business, while the
+    /// plan only needs to know that a slot has a fragment. Measured: the
+    /// one-variant `SlotKind` that used to carry this was compared against
+    /// itself and then discarded at its only reader.
+    ///
+    /// The map to Rust is `PrimOp::Value(op)` — the same operand a curried
+    /// builtin callable runs — so a `Builtin` body needs no second call
+    /// mechanism: `exec_value_call_builtin` is the one executor.
+    Builtin {
+        /// The primitive this body runs.
+        op: crate::ir::ValueBuiltinOp,
+        /// The body's ARITY: how many arguments it consumes before it runs.
+        ///
+        /// A fragment's shape is its TYPE (`Thunk(a, r)` is an arrow), and a
+        /// builtin body states the same fact here because its blocks do not
+        /// exist to carry it.
+        arity: usize,
+    },
 }
 
 /// A straight-line run of value instructions ending in a terminator.
@@ -2237,17 +2259,35 @@ impl FragmentIr {
         }
     }
 
-    /// The block graph, if this body is written in the language.
+    /// The block graph, when this body is written in the language.
+    ///
+    /// EMPTY for a `Builtin` body: it has no blocks to walk, and returning an
+    /// empty slice lets a caller's `run_blocks` produce "no result" rather than
+    /// panicking on a body that is not meant to be walked. A caller that must
+    /// distinguish them asks [`Self::builtin_op`].
     pub fn blocks_ref(&self) -> &[ValueBlock] {
         match &self.body {
             FragmentBody::Blocks { value_blocks, .. } => value_blocks,
+            FragmentBody::Builtin { .. } => &[],
         }
     }
 
-    /// The entry block index, if this body is written in the language.
+    /// The entry block index, when this body is written in the language.
     pub fn entry(&self) -> usize {
         match &self.body {
             FragmentBody::Blocks { entry, .. } => *entry,
+            FragmentBody::Builtin { .. } => 0,
+        }
+    }
+
+    /// The Rust primitive this body runs, when it is a `Builtin`.
+    ///
+    /// The ONE query that tells the two kinds apart at run time, so the
+    /// executor asks this instead of matching on the enum in several places.
+    pub fn builtin_op(&self) -> Option<crate::ir::ValueBuiltinOp> {
+        match &self.body {
+            FragmentBody::Builtin { op, .. } => Some(*op),
+            FragmentBody::Blocks { .. } => None,
         }
     }
 }
