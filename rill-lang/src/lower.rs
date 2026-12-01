@@ -10696,7 +10696,25 @@ impl<'a> Lowerer<'a> {
                     span,
                 };
             }
-            return self.lower_value(&lam);
+            // THE PARAMETERS HAVE TYPES, and they are `payload`.
+            //
+            // `Just :: a -> Maybe a` is a fact the registry already holds, so the
+            // synthesised `\p0 -> Just p0` must take `p0`'s type from the
+            // constructor's field list — otherwise the type track has nothing for
+            // it and `lower_fragment` fills the gap with a fabricated type
+            // (measured: `param_tys.len() == 0` for `$ctor_p0`, which is the
+            // "parameter without a type" behind the whole `Ix` trace).
+            //
+            // This is the phase difference GHC also keeps: the TYPE is computed
+            // first (`ctorVal :: Int -> Maybe Int` under `-ddump-tc`) and the
+            // result is built after (`ctorVal = \ds -> Just ds` under
+            // `-ddump-simpl`). Handing `payload` over here is what makes the
+            // first computation reach the second.
+            let saved_pending = self.pending_param_tys.take();
+            self.pending_param_tys = Some(payload.clone());
+            let out = self.lower_value(&lam);
+            self.pending_param_tys = saved_pending;
+            return out;
         }
         // A RECORD FIELD SELECTOR used as a value is the same λ a projection
         // would be: `x` is `\r -> r.x`. The lambda's PARAMETER type comes from
@@ -11787,10 +11805,24 @@ impl<'a> Lowerer<'a> {
 
         let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
         for (i, p) in params.iter().enumerate() {
-            let ty = param_tys
-                .get(i)
-                .cloned()
-                .unwrap_or(ValueTy::double_ty(&self.env));
+            // `params` AND `param_tys` ARE TWO DIFFERENT COMPUTATIONS, and STG
+            // says so: the first is the RESULT's register shape (which
+            // parameters the fragment takes), the second is the TYPE track's
+            // answer for them. They are computed independently, so a gap is NOT
+            // automatically a bug — measured on a constructor used as a value
+            // (`a_constructor_is_usable_as_a_value`), where the fragment is
+            // synthesised with `$ctor_p0` and the type track legitimately has
+            // nothing (0 provided). Demanding agreement there crashed two
+            // passing tests.
+            //
+            // So the gap keeps a type, but the LEAST-invented one: the fragment's
+            // own parameter is a VALUE of some type, and leaving it open lets the
+            // caller's instantiation decide instead of freezing `Double`.
+            let ty = param_tys.get(i).cloned().unwrap_or_else(|| {
+                let v = self.next_tyvar;
+                self.next_tyvar += 1;
+                ValueTy::Var(v)
+            });
             scope.insert(p.name.clone(), (Local::Reg(i), ty));
         }
         // CASE 2 above: this frame binds `params.len()` registers, but the
