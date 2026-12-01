@@ -8823,44 +8823,29 @@ impl<'a> Lowerer<'a> {
         //
         // Inference solves it exactly this way (`class_var_solved_ty`); asking
         // the same helper here keeps one rule instead of two.
+        // THE CLASS VARIABLE IS SOLVED FROM THE SIGNATURE, for every arity.
+        //
+        // `rangeSize :: Tuple2 i i -> Int` with the operand `Tuple2 Idx Idx`
+        // says `i := Idx`, whatever the INSTANCE was written for. Solving it as
+        // the instance type instead (`instance Ix (Tuple2 a b)` → `i = Tuple2
+        // Idx Idx`) made this call site ask the dictionary table for
+        // `Ix (Tuple2 Idx Idx)` — measured, and there is no such entry, because
+        // the program never calls `rangeSize` at that type. The available
+        // dictionary is `Ix Idx`, which is exactly what `i = Idx` names.
+        //
+        // GHC's `.hi` is consistent with this reading: `$fIxTuple2_$crangeSize
+        // :: (Ix a, Ix b) => ((a, b), (a, b)) -> Int` takes the pair AS ITS
+        // PARAMETER, so the variable is solved from that parameter's type.
         let solved = {
-            // FOR AN ARITY-0 CLASS THE CLASS VARIABLE **IS** THE INSTANCE TYPE.
-            //
-            // `class Ix i where rangeSize :: (i, i) -> Int` — `i` is whatever
-            // the instance is written for, and `instance (Ix a, Ix b) => Ix
-            // (Tuple2 a b)` makes it `(a,b)`. Measured on GHC 9.10.3, the
-            // library's own body proves it:
-            //
-            //   $fIxTuple2_$crangeSize :: (Ix a, Ix b) => ((a, b), (a, b)) -> Int
-            //
-            // Solving `i` from the operand instead (`class_var_solved_ty`
-            // matches the pattern `Tuple2 i i` against `Tuple2 Idx Idx`) answers
-            // `i := Idx` — the COMPONENT, one level toodeep. That is what made
-            // the body's `case bnd of { ((lo1, lo2), (hi1, hi2)) -> … }` split
-            // `(Idx,Idx)` instead of `((Idx,Idx),(Idx,Idx))`, so `lo1` became a
-            // placeholder and the nested `rangeSize (lo1, hi1)` had no index
-            // type to name.
-            //
-            // The instance type is already known here: `container` is the
-            // applied type the instance was selected with.
-            let arity = self
-                .env
-                .class_of(class_name, from)
-                .map(|c| c.arity)
-                .unwrap_or(0);
-            if arity == 0 {
-                container.clone()
-            } else {
-                let cv_var = self.next_tyvar;
-                self.next_tyvar += 1;
-                self.env
-                    .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
-                        let v = self.next_tyvar;
-                        self.next_tyvar += 1;
-                        ValueTy::Var(v)
-                    })
-                    .unwrap_or_else(|| arg_vty.clone())
-            }
+            let cv_var = self.next_tyvar;
+            self.next_tyvar += 1;
+            self.env
+                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                })
+                .unwrap_or_else(|| arg_vty.clone())
         };
         // An argument this site cannot name keeps its type UNKNOWN, and the
         // caller's own `arg_vty` is what the body is typed against instead.
@@ -9344,12 +9329,10 @@ impl<'a> Lowerer<'a> {
     ) -> Option<usize> {
         if let crate::types::infer::ClassVarSubst::Ty(t) = cv_subst {
             let id = crate::dicts::type_id(self.env, t);
-
             if let Some(&dict) = self.dict_index.get(&(class_name.to_string(), id)) {
                 return Some(dict);
             }
         }
-
         self.dict_index
             .get(&(class_name.to_string(), ty_name.to_string()))
             .copied()
