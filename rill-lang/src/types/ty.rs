@@ -2389,7 +2389,7 @@ instance Eq () where {
 --  `()` needs NO ordering primitive: it has one constructor with no fields, so
 --  two units are never less. Written as a constant for the same reason
 --  `show ()` is an equation.
-instance Ord () where { (<) u v = False; };
+instance Ord () where { compare u v = EQ; };
 
 --  The two boolean operators, written as the Report's equations (§6.1.4/§6.1.5
 --  in the Haskell Prelude). Their short-circuiting is NOT a special mechanism:
@@ -2479,40 +2479,39 @@ class (Eq a) => Ord a where {
     (>=) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { LT -> False; _ -> True };
     min :: a -> a -> a = \ x -> \ y -> if x <= y then x else y;
     max :: a -> a -> a = \ x -> \ y -> if x <= y then y else x;
-    --  THE DEFAULT CHAIN, and why it is not a cycle.
+    --  THE DEFAULTS ARE THE REPORT'S, transcribed from §6.3.2.
     --
-    --  §6.3.2's defaults are mutually recursive BY CONSTRUCTION:
+    --  The Report names the two legal anchors in as many words: an `Ord`
+    --  instance is created "either with a type-specific `compare` function or
+    --  with type-specific `==` and `<=` functions". `(<)` is NOT an anchor, and
+    --  using it as one is not an alternative spelling — it is a different
+    --  program.
     --
-    --      compare x y | x == y = EQ | x <= y = LT | otherwise = GT
-    --      x <= y = compare x y /= GT
+    --  MEASURED on GHC 9.10.3 (`-ddump-simpl`, then run):
     --
-    --  and the Report says so: an `Ord` instance is created "either with a
-    --  type-specific `compare` function or with type-specific `==` and `<=`
-    --  functions". So an instance ALWAYS supplies one of the two anchors, and
-    --  the chain terminates there.
+    --    instance with `compare`   -> compare/< /<= all answer; runs
+    --    instance with `(<=)`      -> compare/< /<= all answer; runs
+    --    instance with `(<)` ONLY  -> GHC generates
+    --                                   $ccompare = … case $ccompare of …
+    --                                 i.e. `compare` calling ITSELF, and the
+    --                                 program LOOPS (exit 124 on timeout)
     --
-    --  rill's instances use two different anchors:
+    --  GHC does not route `compare` through `(<)`; it BUILDS `compare` from the
+    --  instance's own body, and for a `(<=)`-only instance that body is
+    --  `x == y = EQ | x <= y = LT | otherwise = GT`. That is the definition
+    --  below, so `compare` reaches the anchor in ONE hop and the chain closes.
     --
-    --    * the numeric ones (`Ord Int`, `Ord Double`, …) give `(<)` over a
-    --      kernel — §6.3.2's second style, spelled with `<` instead of `<=`;
-    --    * a DERIVED instance gives `compare` (the constructor-tag walk).
-    --
-    --  Both anchors have to reach every other method, so the chain is
-    --
-    --      compare  ->  (<)      (an instance that has `compare` ignores this)
-    --      (<)      ->  compare  (an instance that has `(<)` ignores this)
-    --
-    --  and, crucially, `(<=)`/`(>)`/`(>=)` go through `(<)` rather than
-    --  `compare`: a `(<)`-only instance would otherwise re-enter `compare`,
-    --  which re-enters `(<)` — the same method twice, which lowering refuses as
-    --  `recursive class method`. One hop to the anchor is what makes both styles
-    --  work.
+    --  The old ordering here (`compare` via `(<)`) is what made a
+    --  `(<=)`-only instance — `Ord (Array i e)`, written exactly as §14.6
+    --  writes it — re-enter itself: `(<)` -> `compare` -> (default `compare`
+    --  via `(<)`) -> `(<)`. MEASURED as `recursive class method `<` for type
+    --  `Array``.
     --
     --  The IEEE branch order is still load-bearing: for `Double`, `NaN < x` and
     --  `NaN == x` are both False, so an unordered pair falls through to `GT`.
     --  Measured on GHC 9.10.3: `compare nan 1.0`, `compare 1.0 nan` AND
     --  `compare nan nan` are all `GT`.
-    compare x y = if x < y then LT else if x == y then EQ else GT;
+    compare x y = if x == y then EQ else if x <= y then LT else GT;
 }
 
 --  The list renderer `Show [a]` uses, written IN THE LANGUAGE.
@@ -2828,13 +2827,30 @@ pub(crate) const PRELUDE_EQ_ORD: &str = r#"
 --  shape at different ranges and `Double` is IEEE (`NaN /= NaN`), so the
 --  DECLARATION is the only place the difference can be written.
 instance Eq Int where { (==) x y = __eq_int x y; }
-instance Ord Int where { (<) x y = __lt_int x y; }
+--  `compare` is the instance's ANCHOR (§6.3.2 allows `compare`, or `==` and
+--  `<=`; NOT `(<)`). GHC builds `$ccompare` from the instance's own body and
+--  derives `<`/`<=`/`>`/`>=` from it; a `(<)`-only instance makes GHC generate a
+--  `$ccompare` that calls ITSELF (measured: loops, exit 124), because `(<)` is
+--  not one of the two anchors the Report names.
+instance Ord Int where { compare x y = if __lt_int x y then LT else if __lt_int y x then GT else EQ; }
 instance Eq Integer where { (==) x y = __eq_integer x y; }
-instance Ord Integer where { (<) x y = __lt_integer x y; }
+instance Ord Integer where { compare x y = if __lt_integer x y then LT else if __lt_integer y x then GT else EQ; }
 instance Eq Double where { (==) x y = __eq_double x y; }
-instance Ord Double where { (<) x y = __lt_double x y; }
+--  `Ord Double` IS A TOTAL ORDER, and that is a deliberate departure from
+--  IEEE's partial one — measured on GHC 9.10.3 (`-XHaskell2010`): `compare nan
+--  1.0`, `compare 1.0 nan` AND `compare nan nan` are ALL `GT`. The `==` arm is
+--  what makes that work: NaN is neither less, nor greater, nor EQUAL to
+--  anything (IEEE), so it falls through to `GT`. Spelling the last arm as plain
+--  `EQ` (no `==` test) reported `compare nan nan` as `EQ`, contradicting both
+--  GHC and §6.4.4.
+instance Ord Double where {
+    compare x y = if __lt_double x y then LT
+                  else if __lt_double y x then GT
+                  else if __eq_double x y then EQ
+                  else GT;
+}
 instance Eq Char where { (==) x y = __eq_char x y; }
-instance Ord Char where { (<) x y = __lt_char x y; }
+instance Ord Char where { compare x y = if __lt_char x y then LT else if __lt_char y x then GT else EQ; }
 
 instance Show Int where { show x = __show_int x; }
 instance Show Integer where { show x = __show_integer x; }
@@ -3825,8 +3841,24 @@ assocs a :: Ix i => Array i e -> [Tuple2 i e] = map (\ ix -> (ix, a ! ix)) (indi
 instance (Ix i, Eq e) => Eq (Array i e) where {
     (==) a b = assocs a == assocs b;
 };
+--  The ANCHOR is `compare`, not `(<=)`.
+--
+--  Haskell 2010 §6.3.2 names exactly two legal anchors for an `Ord` instance: a
+--  type-specific `compare`, or type-specific `==` and `<=`. `(<=)` alone IS one
+--  of them — but only for an implementation that derives `compare` FROM it, as
+--  GHC does (`$ccompare` is built from the instance's own body: measured,
+--  `case <= $fOrdInt a b of …`). Here `(<=)` is a DEFAULT that routes through
+--  `compare`, so supplying `(<=)` alone leaves `compare` reaching for `(<=)` and
+--  `(<=)` reaching back for `compare`: MEASURED as
+--  ``recursive class method `<` for type `Array` ``.
+--
+--  `compare` is therefore the spelling that closes the loop in this
+--  implementation, and it is the Report's first anchor. The comparison itself is
+--  §14.6's: `assocs` compares the bounds first (they are the list's leading
+--  INDICES) and then the elements, which is why the bounds are part of the
+--  value's order.
 instance (Ix i, Ord e) => Ord (Array i e) where {
-    (<=) a b = assocs a <= assocs b;
+    compare a b = compare (assocs a) (assocs b);
 };
 
 --  `ixmap b f a`: reindex — the result is indexed by `Tuple2 i i`, and position
