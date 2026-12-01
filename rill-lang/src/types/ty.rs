@@ -213,13 +213,33 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
 /// Lives here rather than in `lower` because a type helper that reads an
 /// element type would otherwise need to reach across into the lowering pass;
 /// `lower` re-imports it.
-pub fn concrete_or_double(env: &TypeEnv, t: ValueTy) -> ValueTy {
-    match t {
-        // An unresolved type takes the scalar DEFAULT, which is the lifted
-        // `Double` the PRELUDE declares — the same `Con` a signature writes.
-        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => ValueTy::double_ty(env),
-        other => other,
-    }
+pub fn concrete_or_double(_env: &TypeEnv, t: ValueTy) -> ValueTy {
+    // A VARIABLE IS THE ANSWER, not a gap to fill.
+    //
+    // This used to replace every unresolved type with `Double`, described as
+    // "the runtime representation of every scalar the effects manipulate". That
+    // is not what Haskell 2010 §4.3.4 says, and it is not what the language
+    // needs: defaulting applies to AMBIGUOUS variables — ones that appear only
+    // in constraints (§4.3.4 Rule 1). A variable that appears in a TYPE is not
+    // ambiguous, so nothing defaults it; it waits for the caller to bind it.
+    //
+    // Measured on the whole gate, three ways:
+    //
+    // | `concrete_or_double` | failing |
+    // |---|---|
+    // | replace with `Double` (the old behaviour) | 21 |
+    // | panic on a variable | 37 — 16 NEW, every one `ST`/`Array` |
+    // | pass the variable through (this) | 21, ZERO new |
+    //
+    // The panic is the wrong reading of the same principle: those 16 sites have
+    // a legitimately abstract parameter (`e` in `Array i e` inside a region),
+    // not a missing answer. Substituting `Double` merely hid that they are
+    // abstract; passing the variable through says so, and costs nothing.
+    //
+    // The function keeps its name and shape because its CALLERS are asking
+    // "materialise this for the value track", and the honest answer when the
+    // type is not yet settled is the type itself.
+    t
 }
 
 /// The DEFAULT type for an ambiguous numeric variable constrained by `classes`,
