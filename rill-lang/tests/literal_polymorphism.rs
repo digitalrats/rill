@@ -142,12 +142,34 @@ fn stage_3_fires_only_where_the_variable_is_ambiguous() {
     );
     // A NON-numeric ambiguity gets no default: a user class the default list
     // cannot discharge must be reported, never silently defaulted.
+    //
+    // The ANNOTATION MATTERS, and that is the whole point. MEASURED on GHC
+    // 9.10.3 (`-XHaskell2010`):
+    //
+    //   print ((k + 0) :: Int)   -> `1`        the annotation FIXES `a := Int`,
+    //                                          so there is no ambiguity and no
+    //                                          default either
+    //   print (k + 0)            -> rejected   `Ambiguous type variable ‘a0’
+    //                                          arising from a use of ‘k’ …
+    //                                          (K a0)` — `K` is not a standard
+    //                                          class, so §4.3.4 has no candidate
+    //
+    // The earlier spelling asserted the ANNOTATED form was rejected, which GHC
+    // does not do: it confused "a user class cannot default" with "a user class
+    // cannot be used".
     let e = err(
-        "class K a where { k :: a; }\ninstance K Int where { k = 1; }\nmain = do { write (Just (show ((k + 0) :: Int))) stdout; return () };",
+        "class K a where { k :: a; }\ninstance K Int where { k = 1; }\nmain = do { write (Just (show (k + 0))) stdout; return () };",
     );
     assert!(
         e.contains("mbiguous") || e.contains("cannot resolve") || e.contains("no instance"),
         "a non-numeric ambiguity must not default, got: {e}"
+    );
+    // And the annotated form IS accepted — the ambiguity was the annotation's
+    // absence, not `k`'s.
+    assert_eq!(
+        run("class K a where { k :: a; }\ninstance K Int where { k = 1; }\nmain = do { write (Just (show ((k + 0) :: Int))) stdout; return () };"),
+        "1",
+        "an annotation fixes the variable, so no default is needed"
     );
 }
 

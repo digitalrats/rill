@@ -9799,14 +9799,23 @@ fn infer_ref_owned(
                 return Ok(scheme);
             }
             if result_directed {
-                let Some(exp) = expected else {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "cannot resolve method `{name}` of `{class_name}`: expected type unknown \
-                             (use it where its result type is fixed, e.g. `mappend xs mempty`)"
-                        ),
-                        span,
-                    });
+                // AN ABSENT EXPECTATION IS NOT AN ERROR: the variable is left
+                // OPEN, and the DECISION belongs to the APPLICATION.
+                //
+                // §4.3.4's default is not inference's to take: it applies where
+                // the constraint is AMBIGUOUS — an ambiguity is a property of
+                // the position being APPLIED, not of the fact that the type was
+                // typed. Inference therefore hands on a live variable (the same
+                // shape the `deferred` arm below already builds) and lets the
+                // lowering decide, which is where GHC's `default` runs too.
+                //
+                // MEASURED on GHC 9.10.3 (`-XHaskell2010`):
+                //
+                //     show (fromInteger 5 + fromInteger 6)  -> `11`, via $fNumInteger
+                //     y = fromInteger 5; main = print y     -> `5`,  via $fNumInteger
+                let exp = match expected {
+                    Some(e) => e,
+                    None => ctx.fresh_vty(),
                 };
                 let sig = sig.as_ref().expect("result-directed sig");
                 let cv_var = ctx.fresh_id();

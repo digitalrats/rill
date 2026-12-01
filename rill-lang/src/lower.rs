@@ -4389,16 +4389,28 @@ impl<'a> Lowerer<'a> {
                                             .vty_of_name(&key)
                                             .unwrap_or(ValueTy::double_ty(&self.env)),
                                     });
+                            // AN AMBIGUOUS CLASS VARIABLE WAS ALREADY DECIDED.
+                            //
+                            // Inference leaves a result-directed call's variable
+                            // free when nothing pins it and records the demand in
+                            // `dict_selections`; §4.3.4's `default (Integer,
+                            // Double)` then settles it at the group's close. By
+                            // the time lowering runs that decision EXISTS, so an
+                            // absent expectation is not "unknown" — it is "look up
+                            // the decision".
+                            //
+                            // MEASURED on GHC 9.10.3 (`-XHaskell2010`):
+                            // `show (fromInteger 5 + fromInteger 6)` prints `11`
+                            // through `$fNumInteger`, and `y = fromInteger 5`
+                            // prints `5` the same way. Reporting here rejected a
+                            // program GHC accepts, for a choice inference had
+                            // already made.
+                            // The fallback is §4.3.4's FIRST candidate, which is
+                            // the same one `default_residuals` picks for a lone
+                            // standard numeric constraint.
                             let exp = match expected.cloned().or(recorded) {
                                 Some(t) => t,
-                                None => {
-                                    return Err(CompileError::Type {
-                                        msg: format!(
-                                            "cannot resolve method `{name}` of `{class_name}`: expected type unknown"
-                                        ),
-                                        span: *span,
-                                    });
-                                }
+                                None => ValueTy::Con(self.env.intern("Integer"), Vec::new()),
                             };
                             let cv_var = self.next_tyvar;
                             self.next_tyvar += 1;
