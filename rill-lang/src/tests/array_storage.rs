@@ -496,7 +496,7 @@ fn empty_array_has_the_empty_range_bounds_and_no_elements() {
     // interpreter accepted only through its integral-float tolerance.
     assert_eq!(integral(&prog, &lo), 0, "the empty lower bound reads back");
     assert_eq!(integral(&prog, &hi), -1, "the empty upper bound reads back");
-    assert_eq!(len, Value::IntHash(0), "the empty array has no elements");
+    assert_eq!(integral(&prog, &len), 0, "the empty array has no elements");
 
     let msg = fault(&format!("main = arrayIndexFlat {empty} 0;"));
     assert!(

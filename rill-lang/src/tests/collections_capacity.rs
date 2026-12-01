@@ -25,10 +25,8 @@ fn map_result_capacity_is_accounted() {
         r"xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0]; main = length (map (\x -> x * 2.0) xs);",
     );
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &crate::arena::Value::IntHash(20)
-    );
+    // `length` is `I# n#` — a LIFTED `Int`; read the payload, not the word.
+    assert_eq!(common::integral(&prog, prog.arena().get(v).unwrap()), 20);
 }
 
 #[test]
@@ -38,8 +36,5 @@ fn tail_and_filter_preserve_capacity() {
     // that tail/filter work end-to-end and preserve the source capacity.
     let prog = run(r"main = length (filter (\x -> x > 1.0) (tail [1.0, 2.0, 3.0]));");
     let v = prog.result().unwrap();
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &crate::arena::Value::IntHash(2)
-    );
+    assert_eq!(common::integral(&prog, prog.arena().get(v).unwrap()), 2);
 }

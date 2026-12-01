@@ -4780,7 +4780,15 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     return None;
                 }
             };
-            return alloc_owned(ir, world, Value::IntHash(n));
+            // LIFTED: `length :: [a] -> Int` (§9.1), and `Int` is
+            // `data Int = I# Int#` — one constructor over the unboxed word.
+            // GHC 9.10.3 measures `length [1.0,2.0] + 1` as
+            // `(+ $fNumInt (length …) (I# 1#))`, i.e. the length is a LIFTED
+            // `Int` and `(+)` consumes lifted operands. Returning the bare word
+            // put an UNLIFTED payload in a lifted position, which is the shape
+            // "nothing exists without a constructor" forbids — measured as
+            // "`Int` arithmetic needs `Int` operands" at the next operation.
+            return alloc_int(ir, world, n);
         }
         Head => {
             let first = {

@@ -6035,8 +6035,16 @@ impl<'a> Lowerer<'a> {
                     f64::INFINITY,
                     *span,
                 )?;
+                // LIFTED: `data Double = D# Double#`, so a parameter VALUE is
+                // `D# v##`. A bare `v##` unifies with nothing but itself.
+                let payload = self.fresh_value_reg();
+                self.emit_value(ValueInstr::ValueReadParam { dst: payload, idx });
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueReadParam { dst, idx });
+                self.emit_value(ValueInstr::ValueConstructSum {
+                    dst,
+                    ctor: 0,
+                    payload: vec![payload],
+                });
                 Ok((dst, ValueTy::double_ty(&self.env)))
             }
             // A record CONSTRUCTION, desugared into an APPLY CHAIN over the
@@ -10701,8 +10709,14 @@ impl<'a> Lowerer<'a> {
             }
         }
         if let Some(&idx) = self.param_names.get(name) {
+            let payload = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueReadParam { dst: payload, idx });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueReadParam { dst, idx });
+            self.emit_value(ValueInstr::ValueConstructSum {
+                dst,
+                ctor: 0,
+                payload: vec![payload],
+            });
             return Ok((dst, ValueTy::double_ty(&self.env)));
         }
         // A CONSTRUCTOR that shares its type's name (`data R = R { … }`) is a

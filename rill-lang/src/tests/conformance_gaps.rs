@@ -39,6 +39,17 @@ fn complete(decls: &str, expr: &str) -> Result<Value, CompileError> {
         .map(|world| out_value(&world))
 }
 
+/// `length`'s numeric answer, read through the value rather than its spelling.
+///
+/// `length :: [a] -> Int` (§9.1) and `data Int = I# Int#`, so the result is
+/// `Sum(0, [Int#])` — the payload is one projection down.
+fn length_of(decls: &str, expr: &str) -> i64 {
+    let world = eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Complete)
+        .unwrap_or_else(|e| panic!("`{expr}` must compile and run, got: {e}"));
+    let v = out_value(&world);
+    integral(&world, &v)
+}
+
 /// The `Double` payload of a Strict-mode result.
 ///
 /// `data Double = D# Double#`, so a typed result is `Sum(D#, [Double#])`; the
@@ -336,34 +347,21 @@ mod no_silent_list_answers {
         // builds a lazy `Value::Cons` chain there. The old `length` reported 0
         // for every such chain. Strict already worked, so this test is
         // only meaningful in Complete — hence the explicit mode.
+        assert_eq!(length_of("", "length (cons 1.0 (cons 2.0 []))"), 2);
+        assert_eq!(length_of("", "length (cons 1.0 [])"), 1);
         assert_eq!(
-            complete("", "length (cons 1.0 (cons 2.0 []))").expect("must compile and run"),
-            Value::IntHash(2)
-        );
-        assert_eq!(
-            complete("", "length (cons 1.0 [])").expect("must compile and run"),
-            Value::IntHash(1)
-        );
-        assert_eq!(
-            complete("", "length (cons 1.0 (cons 2.0 (cons 3.0 [])))")
-                .expect("must compile and run"),
-            Value::IntHash(3)
+            length_of("", "length (cons 1.0 (cons 2.0 (cons 3.0 [])))"),
+            3
         );
         // `list` (the empty lazy list) is still 0.
-        assert_eq!(
-            complete("", "length []").expect("must compile and run"),
-            Value::IntHash(0)
-        );
+        assert_eq!(length_of("", "length []"), 0);
     }
 
     #[test]
     fn length_of_a_local_cons_chain_counts() {
         // The same rule reached through a lambda parameter and a handler, so
         // the fix is in `length`, not in one call site.
-        assert_eq!(
-            complete("n = length (cons 4.0 (cons 5.0 []));", "n").expect("must compile and run"),
-            Value::IntHash(2)
-        );
+        assert_eq!(length_of("n = length (cons 4.0 (cons 5.0 []));", "n"), 2);
     }
 
     #[test]
@@ -547,14 +545,8 @@ mod io_executable_path {
         // `([] ++ [1.0])` is legitimate conformant Haskell. Complete mode used
         // to produce no result (the empty lazy `Nil` had no flat element Vec);
         // it must now answer `[1.0]`, matching Strict.
-        assert_eq!(
-            complete("", "length ([] ++ [1.0])").expect("empty append must work in Complete"),
-            Value::IntHash(1),
-        );
+        assert_eq!(length_of("", "length ([] ++ [1.0])"), 1,);
         // Order-sensitive: the appended element is present and last.
-        assert_eq!(
-            complete("", "length ([1.0] ++ [])").expect("empty right operand must work"),
-            Value::IntHash(1),
-        );
+        assert_eq!(length_of("", "length ([1.0] ++ [])"), 1,);
     }
 }

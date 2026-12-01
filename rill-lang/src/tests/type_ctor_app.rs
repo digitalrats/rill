@@ -17,6 +17,16 @@ use crate::arena::Value32 as Value;
 use common::*;
 
 /// Run `expr` and return the arena value it produced.
+fn value_program(decls: &str, expr: &str) -> WorldState<f32, 256> {
+    eval_mode::<256>(
+        decls,
+        expr,
+        crate::ffi::ForeignRegistry::new(),
+        crate::mode::Mode::Strict,
+    )
+    .unwrap_or_else(|e| panic!("`{expr}` must compile and run, got: {e}"))
+}
+
 fn value_of(decls: &str, expr: &str) -> Value {
     let prog = eval_mode::<256>(
         decls,
@@ -128,11 +138,24 @@ fn list_of_int_and_list_of_bool_are_both_constructible() {
     // `Bool` does; both spell the same one `Con` application, so a list of
     // either element type type-checks. (Whether `List Int` and `List Bool` are
     // DISTINCT is OD-18, out of scope here.)
-    assert_eq!(value_of("", "length [1.0, 2.0]"), Value::IntHash(2));
+    // `length` is a LIFTED `Int` — `data Int = I# Int#`, so the value is
+    // `Sum(0, [Int#])`. `integral` reads the constructor and the bare word
+    // alike, which is what a test should assert: the NUMBER, not its spelling.
+    assert_eq!(
+        integral(
+            &value_program("", "length [1.0, 2.0]"),
+            &value_of("", "length [1.0, 2.0]")
+        ),
+        2,
+        "length must be 2"
+    );
     let decls = "data Color = Red | Green;";
     assert_eq!(
-        value_of(decls, "length [Red, Green, Red]"),
-        Value::IntHash(3),
+        integral(
+            &value_program(decls, "length [Red, Green, Red]"),
+            &value_of(decls, "length [Red, Green, Red]")
+        ),
+        3,
         "a list of a declared sum type is constructible through the same `Con`"
     );
 }

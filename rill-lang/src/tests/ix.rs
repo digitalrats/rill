@@ -879,9 +879,11 @@ fn array_from_buffer_round_trips_through_buffer_from_array() {
             (arrayFromBuffer (sine 440.0 0.5 0.0));";
     let (prog, v) = buffer_program(src);
     let (len, _buf) = pair_values(&prog, &v);
+    // `length` is a LIFTED `Int` (`I# n#`), so the payload is one projection
+    // down; `integral` reads either spelling.
     assert_eq!(
-        len,
-        Value::IntHash(256),
+        common::integral(&prog, &len),
+        256,
         "the block length becomes the array length"
     );
 }

@@ -30,8 +30,18 @@ fn compile_err(src: &str) -> String {
 }
 
 fn out_int(prog: &WorldState<f32, 256>) -> i64 {
-    match prog.arena().get(prog.result().unwrap()).unwrap() {
+    // A LIFTED `Int` is `I# n#` — `Sum(0, [IntHash])` — so the payload is one
+    // projection down. The bare spelling is still accepted because a few
+    // builtins have not been lifted yet.
+    let v = prog.arena().get(prog.result().unwrap()).unwrap();
+    match v {
         crate::arena::Value::IntHash(n) => *n,
+        crate::arena::Value::Sum(_, fields) => {
+            match fields.first().and_then(|r| prog.arena().get(*r)) {
+                Some(crate::arena::Value::IntHash(n)) => *n,
+                other => panic!("expected Int, got {other:?}"),
+            }
+        }
         other => panic!("expected Int, got {other:?}"),
     }
 }

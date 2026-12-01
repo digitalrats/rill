@@ -86,9 +86,11 @@ fn colon_is_cons_for_list_operands() {
     // associative for a List rhs: `1.0 : 2.0 : list` ≡ `1.0 : (2.0 : list)`.
     let prog = run("probe = length (1.0 : 2.0 : []);");
     let v = prog.result().unwrap();
+    // `length` is `I# n#` — a LIFTED `Int`, so read the payload through the
+    // value, not the word.
     assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &crate::arena::Value::IntHash(2),
+        common::integral(&prog, prog.arena().get(v).unwrap()),
+        2,
         "1.0 : 2.0 : [] must build a 2-element []"
     );
 }

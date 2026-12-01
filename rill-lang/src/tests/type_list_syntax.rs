@@ -196,10 +196,8 @@ fn a_list_signature_runs_end_to_end() {
     let prog = eval_with(decls, expr, ForeignRegistry::<f32>::new())
         .unwrap_or_else(|e| panic!("a list-typed program must compile and run: {e}"));
     let v = prog.result().expect("the run must produce a single result");
-    assert_eq!(
-        prog.arena().get(v).unwrap(),
-        &crate::arena::Value::IntHash(3)
-    );
+    // `length` is `I# n#` — a LIFTED `Int`, so read the payload through the value.
+    assert_eq!(common::integral(&prog, prog.arena().get(v).unwrap()), 3);
 }
 
 // ---------------------------------------------------------------------------

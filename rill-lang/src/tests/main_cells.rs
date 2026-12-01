@@ -25,7 +25,10 @@ fn actor_param_defaults_to_zero() {
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
-    assert_eq!(value_output(&prog), crate::arena::Value32::DoubleHash(0.0));
+    // A control parameter is a `Double` VALUE (`data Double = D# Double#`), so
+    // the result is `Sum(D#, [Double#])` and `un_double` reads the payload.
+    let v = value_output(&prog);
+    assert_eq!(common::un_double(&prog, &v), Some(0.0));
 }
 
 // NOTE — DELETED (re-run surface removed; `test_eval` cannot inject params):
