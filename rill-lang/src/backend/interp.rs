@@ -2640,9 +2640,6 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
             world.value_regs[dst + base] = alloc_integer(ir, world, out);
         }
         crate::ir::ValueTyTag::Double => {
-            if std::env::var("ZZ_FID").is_ok() {
-                eprintln!("ZZ_FID fromInteger target=Double HIT");
-            }
             let out = match v {
                 ArithmeticOperand::Int(i) => i as f64,
                 // Correctly rounded, saturating outside `f64`'s range — the
