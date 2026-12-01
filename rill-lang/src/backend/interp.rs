@@ -2615,7 +2615,13 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            world.value_regs[dst + base] = alloc_owned(ir, world, Value::IntHash(out));
+            // LIFTED: `I# out#` — `data Int = I# Int#`. `fromInteger`'s RESULT
+            // is a value of the target type, and a value carries its
+            // constructor. GHC measures `fromInteger @Double 3` as `D# 3.0##`
+            // at -O2 and as a call whose field body builds the constructor at
+            // -O0; rill builds that body here (`__from_integer_double`), so the
+            // constructor is this function's business.
+            world.value_regs[dst + base] = alloc_int(ir, world, out);
         }
         crate::ir::ValueTyTag::Integer => {
             let out = match v {
@@ -2634,6 +2640,9 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
             world.value_regs[dst + base] = alloc_integer(ir, world, out);
         }
         crate::ir::ValueTyTag::Double => {
+            if std::env::var("ZZ_FID").is_ok() {
+                eprintln!("ZZ_FID fromInteger target=Double HIT");
+            }
             let out = match v {
                 ArithmeticOperand::Int(i) => i as f64,
                 // Correctly rounded, saturating outside `f64`'s range — the
@@ -2654,7 +2663,8 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
                     return;
                 }
             };
-            world.value_regs[dst + base] = alloc_owned(ir, world, Value::DoubleHash(out));
+            // LIFTED: `D# out##`, for the same reason as the `Int` arm.
+            world.value_regs[dst + base] = alloc_double(ir, world, out);
         }
         crate::ir::ValueTyTag::Buffer => {
             let out = match v {
@@ -2727,7 +2737,7 @@ fn exec_value_from_rational<T: Transcendental, const BUF: usize>(
                 // so a `Rational` reaching it is a typing bug: keep the only
                 // honest answer rather than silently truncating.
                 _ => {
-                    world.value_regs[dst + base] = alloc_owned(ir, world, Value::DoubleHash(exact));
+                    world.value_regs[dst + base] = alloc_double(ir, world, exact);
                 }
             }
         }
@@ -2917,7 +2927,10 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
                     } else {
                         1
                     };
-                    world.value_regs[*dst + base] = alloc_owned(ir, world, Value::IntHash(tag));
+                    // `__integer_tag` is declared `Integer -> Int`, so its
+                    // result is a LIFTED `Int` (`I# tag#`) — a value carries
+                    // its constructor.
+                    world.value_regs[*dst + base] = alloc_int(ir, world, tag);
                 }
                 None => latch_fault(ir, world, "`integerTag` needs an Integer operand"),
             }
@@ -2935,8 +2948,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
             {
                 Some(big) => {
                     let bytes = big.bits().div_ceil(64) * 8;
-                    world.value_regs[*dst + base] =
-                        alloc_owned(ir, world, Value::IntHash(bytes as i64));
+                    world.value_regs[*dst + base] = alloc_int(ir, world, bytes as i64);
                 }
                 None => latch_fault(
                     ir,
