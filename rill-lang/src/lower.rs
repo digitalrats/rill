@@ -16369,7 +16369,7 @@ mod tests {
     fn gain_lowers_to_const_and_mul() {
         let ir = ir_of(
             r"module Test where
-entry = sine 440.0 1.0 0.0 * 0.5;",
+entry = bufferMul (sine 440.0 1.0 0.0) 0.5;",
         );
         assert!(has_instr(&ir, |i| matches!(
             i,

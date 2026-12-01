@@ -1298,7 +1298,32 @@ fn apply_args_curried(
                 }
             }
         }
-        let at = infer_method_value_vty_expected(ctx, a, "argument", Some(pt.clone()))?;
+        // A NUMERIC LITERAL IN A BUFFER POSITION IS THE BUFFER'S ELEMENT.
+        //
+        // `bufferMul b 0.5` declares `bufferMul :: FixedBuffer Double ->
+        // FixedBuffer Double -> FixedBuffer Double`, and the scalar operand is
+        // legal because lowering's `buffer_operand` FILLS the block with it. The
+        // literal must therefore be typed as the ELEMENT (`Double`), not as the
+        // buffer: typing it against `FixedBuffer Double` gives it a
+        // `Fractional (FixedBuffer Double)` demand, and no such instance exists
+        // (and must not — a buffer is not a number, so `(+)`'s "fresh value"
+        // contract cannot hold for it).
+        //
+        // MEASURED before this: `bufferMul (sine …) 0.5` failed with "no
+        // instance of `Fractional` for type `FixedBuffer Double`" while
+        // `bufferMul (sine …) (sine …)` compiled, so the scalar form was simply
+        // unreachable.
+        let elem_expected = |pt: &ValueTy| -> Option<ValueTy> {
+            let pt = ctx.subst.resolve_value(pt);
+            pt.buffer_element_ty(&ctx.env).cloned()
+        };
+        let lit_expected: Option<ValueTy> = match a {
+            Expr::IntegerLit(..) | Expr::FractionalLit(..) if rule == ArgUnify::BufferConstant => {
+                elem_expected(pt).or_else(|| Some(pt.clone()))
+            }
+            _ => Some(pt.clone()),
+        };
+        let at = infer_method_value_vty_expected(ctx, a, "argument", lit_expected)?;
         // A LITERAL argument's class variable is its `fromInteger` /
         // `fromRational` target, and this unification just decided it. Record
         // the decision AT ITS OWN SPAN so lowering converts the exact payload to
@@ -14165,8 +14190,14 @@ mod tests {
 
     #[test]
     fn gain_is_1_to_1() {
-        // A buffer-valued signal expression over a literal generator.
-        let t = ty_of(r"foo = sine 440.0 0.5 0.0 * 0.5;").unwrap();
+        // A buffer-valued signal expression over a literal generator, scaled by
+        // a SCALAR through `bufferMul`'s broadcast operand.
+        //
+        // `*` is NOT available: a buffer is not a `Num` (whole-block arithmetic
+        // writes in place, while `(+) :: a -> a -> a` promises a fresh value),
+        // so the operation has a name of its own and a `Double` argument fills
+        // the block.
+        let t = ty_of(r"foo = bufferMul (sine 440.0 0.5 0.0) 0.5;").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::buffer_ty(&t.type_env, ValueTy::double_ty(&t.type_env))
@@ -14288,7 +14319,7 @@ mod tests {
 
     #[test]
     fn scalar_param_broadcasts_to_buffer() {
-        let t = ty_of("foo = sine 440.0 0.5 0.0 * 0.5").unwrap();
+        let t = ty_of("foo = bufferMul (sine 440.0 0.5 0.0) 0.5").unwrap();
         // A buffer-valued main is the program's single signal output.
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
