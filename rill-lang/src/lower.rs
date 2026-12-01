@@ -8847,6 +8847,9 @@ impl<'a> Lowerer<'a> {
                 })
                 .unwrap_or_else(|| arg_vty.clone())
         };
+        // The caller's dictionary lookup keys on THIS, so it must survive the
+        // `InlineCall` below (which consumes `solved` by value).
+        let solved_for_caller = solved.clone();
         // An argument this site cannot name keeps its type UNKNOWN, and the
         // caller's own `arg_vty` is what the body is typed against instead.
         //
@@ -8977,7 +8980,14 @@ impl<'a> Lowerer<'a> {
         }
         self.dict_selections.extend(selections);
         let _ = (class_var, sig, span, body_ty);
-        Some((inst_key, ClassVarSubst::Ty(arg_vty.clone())))
+        // THE SOLVED CLASS VARIABLE, not the argument's type.
+        //
+        // `rangeSize :: Tuple2 i i -> Int` with the operand `Tuple2 Idx Idx` says
+        // `i := Idx`; returning the ARGUMENT made the caller's dictionary lookup
+        // ask for `Ix (Tuple2 Idx Idx)`, which no program ever builds. Measured:
+        // the caller then reported "no dict" for every site while `Ix Idx` sat in
+        // the table.
+        Some((inst_key, ClassVarSubst::Ty(solved_for_caller)))
     }
 
     fn method_body_fresh(
