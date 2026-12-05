@@ -4626,14 +4626,42 @@ impl<'a> Lowerer<'a> {
                             // definition" — measured, and GHC 9.10.3 accepts the
                             // same program.
                             let dispatch = self.recorded_selection(*span, &class_name);
-                            let selector_expected: Option<ValueTy> =
-                                dispatch.as_ref().map(|(key, subst)| match subst {
-                                    crate::types::infer::ClassVarSubst::Ty(t) => t.clone(),
-                                    _ => self
-                                        .env
-                                        .vty_of_name(key)
-                                        .unwrap_or(ValueTy::double_ty(&self.env)),
-                                });
+                            // THE POSITION'S EXPECTATION IS THE OPERAND'S TYPE
+                            // when the method's RESULT is the bare class
+                            // variable: `(+) :: a -> a -> a` means an expected
+                            // `Double` fixes BOTH operands, before either is
+                            // lowered.
+                            //
+                            // MEASURED without this: `g 0 + 2.5` at
+                            // `:: Double` reached the call with
+                            // `rec=None expected=Some(Double)`, but with no
+                            // DISPATCH the operand fell through to
+                            // `lower_value` and `g 0` was compiled with
+                            // `b := Integer`; the sum then became
+                            // `Integer + Double` and faulted at run time where
+                            // GHC answers `3.5`. Compiling a polymorphic body
+                            // before the expectation is threaded is the defect.
+                            let selector_expected: Option<ValueTy> = {
+                                let from_result = match expected {
+                                    Some(exp)
+                                        if crate::types::infer::sig_result_is_bare_class_var_public(
+                                            sig, &class_var,
+                                        ) =>
+                                    {
+                                        Some(exp.clone())
+                                    }
+                                    _ => None,
+                                };
+                                from_result.or_else(|| {
+                                    dispatch.as_ref().map(|(key, subst)| match subst {
+                                        crate::types::infer::ClassVarSubst::Ty(t) => t.clone(),
+                                        _ => self
+                                            .env
+                                            .vty_of_name(key)
+                                            .unwrap_or(ValueTy::double_ty(&self.env)),
+                                    })
+                                })
+                            };
                             let (arg_reg, arg_vty) = match selector_expected.as_ref() {
                                 Some(exp) => {
                                     self.lower_value_expected(&call_args[selector_idx], Some(exp))?

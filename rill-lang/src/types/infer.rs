@@ -2586,6 +2586,13 @@ pub(crate) fn class_var_pattern_vty(
 /// its expected type is an application of the class variable, not the variable
 /// itself, so taking it as the solved value would dispatch on the wrong key.
 /// `forall`/constraint wrappers are transparent (mirrors [`sig_result_directed`]).
+pub(crate) fn sig_result_is_bare_class_var_public(
+    sig: &crate::ast::TypeExpr,
+    class_var: &str,
+) -> bool {
+    sig_result_is_bare_class_var(sig, class_var)
+}
+
 fn sig_result_is_bare_class_var(sig: &crate::ast::TypeExpr, class_var: &str) -> bool {
     match sig {
         crate::ast::TypeExpr::TConstrained(_, inner) | crate::ast::TypeExpr::TForall(_, inner) => {
