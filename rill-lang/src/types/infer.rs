@@ -450,6 +450,17 @@ struct Residual {
     /// error), but it must not create a table entry, or `main = 1.0` would
     /// claim four dictionaries that nothing reads.
     literal: bool,
+    /// The DEFINITION this demand came from, when the demand entered through a
+    /// bare reference to a class-constrained binding (`g = at`).
+    ///
+    /// A reference INSTANTIATES the referent's scheme, so the residual's
+    /// variable is a fresh copy that appears in no `ctx.decls` entry — measured
+    /// for `g = at`: the reference made `Var(13)` while `at`'s scheme holds
+    /// `Var(8)`. Without this field a diagnostic can neither find the scheme nor
+    /// name the definition, and prints a lone `a` that says nothing about the
+    /// variable's POSITION. GHC prints the shape instead:
+    /// ``Relevant bindings include g :: Array i0 e -> i0 -> e``.
+    from: Option<String>,
 }
 
 impl Ctx {
@@ -7440,6 +7451,64 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
 ///
 /// A variable no candidate satisfies is genuinely ambiguous: it can neither be
 /// defaulted nor discharged, so it is reported.
+/// The definition a GENUINE reference was made to, when its scheme mentions the
+/// ambiguous variable `id`.
+///
+/// This exists so a diagnostic can print the WHOLE scheme: a single variable
+/// spelled alone always renders as `a` (the name generator starts there for a
+/// one-element map), so "Ambiguous type variable `a`" cannot say whether `a` is
+/// an index, an element or a container. GHC prints the shape —
+/// ``Relevant bindings include g :: Array i0 e -> i0 -> e`` — and so does this.
+///
+/// `None` when the variable comes from somewhere other than a reference
+/// (`at`'s body has no such binding), in which case the caller keeps its plain
+/// message.
+fn constrained_reference_of(
+    ctx: &Ctx,
+    id: TypeVarId,
+    group: &HashSet<String>,
+    classes: &[(String, Span, bool, Option<String>)],
+) -> Option<(String, String)> {
+    // A REFERENCE'S variable is a fresh instantiation, so it appears in no
+    // `ctx.decls` entry; the residual records which definition was named, and
+    // that is the scheme to print.
+    let named: Option<String> = ctx
+        .residual
+        .iter()
+        .find(|r| r.var == id)
+        .and_then(|r| r.from.clone());
+    if let Some(n) = named {
+        if let Some(scheme) = ctx.decls.get(&n) {
+            let mut ordering: HashMap<TypeVarId, String> = HashMap::new();
+            ordering.insert(id, "i".to_string());
+            let spelled = ctx
+                .env
+                .type_spelling_named_public(&scheme.ty.vty, &mut ordering);
+            let _ = classes;
+            return Some((n, spelled));
+        }
+    }
+    let mut names: Vec<&String> = group.iter().collect();
+    names.sort();
+    for name in names {
+        let Some(scheme) = ctx.decls.get(name) else {
+            continue;
+        };
+        if !scheme.vars.contains(&id) {
+            continue;
+        }
+        // Spell the scheme with THIS variable as its first letter, so the
+        // position it occupies is readable: `Array a b -> a -> b`.
+        let mut ordering: HashMap<TypeVarId, String> = HashMap::new();
+        ordering.insert(id, "i".to_string());
+        let spelled = ctx
+            .env
+            .type_spelling_named_public(&scheme.ty.vty, &mut ordering);
+        return Some((name.clone(), spelled));
+    }
+    None
+}
+
 fn default_residuals(
     ctx: &mut Ctx,
     group: &HashSet<String>,
@@ -7454,7 +7523,7 @@ fn default_residuals(
     // Group the residuals by variable, preserving first-seen order so a
     // diagnostic names the first use site.
     let mut order: Vec<TypeVarId> = Vec::new();
-    let mut by_var: HashMap<TypeVarId, Vec<(String, Span, bool)>> = HashMap::new();
+    let mut by_var: HashMap<TypeVarId, Vec<(String, Span, bool, Option<String>)>> = HashMap::new();
     // Constraints whose variable unification already solved to a STRUCTURE
     // (`[1.0, [1.0]]` binds the first literal's `a` to `List b`). They are not
     // this stage's business — there is no variable left to default — but they
@@ -7475,7 +7544,7 @@ fn default_residuals(
                 by_var
                     .entry(id)
                     .or_default()
-                    .push((r.class, r.span, r.literal));
+                    .push((r.class, r.span, r.literal, r.from));
             }
             // A dictionary witness needed no instance lookup (see stage 2).
             ValueTy::Dict(_) => {}
@@ -7493,6 +7562,7 @@ fn default_residuals(
             var: *id,
             span: Span::new(0, 0),
             literal: false,
+            from: None,
         });
     }
     for id in order {
@@ -7500,7 +7570,7 @@ fn default_residuals(
 
         let first_span = classes
             .first()
-            .map(|(_, s, _)| *s)
+            .map(|(_, s, _, _)| *s)
             .unwrap_or(Span::new(0, 0));
         // Rule 1: a variable the group's own types mention is not ambiguous.
         if fixed.contains(&id) {
@@ -7572,7 +7642,7 @@ fn default_residuals(
         // a type" was measured as 48 new test failures — the dictionary was
         // never choosing anything; it is only CHECKED against the candidate the
         // numeric class already picked.
-        let all_standard = classes.iter().all(|(c, _, _)| {
+        let all_standard = classes.iter().all(|(c, _, _, _)| {
             matches!(
                 c.as_str(),
                 "Num" | "Fractional" | "Eq" | "Ord" | "Show" | "Enum" | "Real" | "Integral" | "Ix"
@@ -7595,7 +7665,7 @@ fn default_residuals(
         // `Num`, so `{Eq}` is the whole set. The asymmetry is the rule — a
         // numeric class licenses the default, a non-numeric one does not.
         //
-        let any_numeric = classes.iter().any(|(c, _, _)| {
+        let any_numeric = classes.iter().any(|(c, _, _, _)| {
             matches!(
                 c.as_str(),
                 "Num" | "Fractional" | "Real" | "Integral" | "RealFrac" | "Floating" | "RealFloat"
@@ -7612,16 +7682,38 @@ fn default_residuals(
             .filter(|(n, _)| group.contains(n.as_str()))
             .any(|(_, sc)| sc.vars.contains(&id));
         if all_standard && !any_numeric && !fixed.contains(&id) && !generalised_here {
+            // NAME THE DEFINITION AND ITS SCHEME, not a lone variable.
+            //
+            // `type_spelling(&ValueTy::Var(id))` is asked about ONE id, so its
+            // name generator always starts at `a`: MEASURED, `spelling(8)` and
+            // `spelling(10)` of `at`'s `(Array i e)` are BOTH `"a"`, because
+            // each call gets a fresh `HashMap`. A message built that way cannot
+            // show which POSITION the variable occupies. GHC does show it:
+            //
+            //   Ambiguous type variable 'i0' arising from a use of 'at'
+            //   Relevant bindings include g :: Array i0 e -> i0 -> e
+            //
+            // `constrained_reference_of` recovers the definition whose scheme
+            // mentions this variable, so the message prints the whole shape
+            // with the variable seeded as `i` — its role becomes visible.
+            let about = match constrained_reference_of(ctx, id, group, &classes) {
+                Some((n, spelled)) => format!(
+                    " — arising from a use of `{n}`, whose scheme is `{spelled}`, so the \
+                     variable is the one marked `i`"
+                ),
+                None => String::new(),
+            };
             return Err(CompileError::Type {
                 msg: format!(
                     "Ambiguous type variable: `{}` is constrained by `{}` but none of those \
-                     classes is numeric, so no default applies",
+                     classes is numeric, so no default applies{}",
                     ctx.env.type_spelling(&ValueTy::Var(id)),
                     classes
                         .iter()
-                        .map(|(c, _, _)| c.as_str())
+                        .map(|(c, _, _, _)| c.as_str())
                         .collect::<Vec<_>>()
-                        .join("`, `")
+                        .join("`, `"),
+                    about
                 ),
                 span: first_span,
             });
@@ -7641,15 +7733,40 @@ fn default_residuals(
         // all": `Monoid`+`Fractional` both hold at `Double`, so
         // `mappend mempty 3.5` defaults instead of being refused.
         if !all_standard {
+            // NAME THE DEFINITION AND ITS SCHEME, not a lone variable.
+            //
+            // `type_spelling(&ValueTy::Var(id))` is asked about ONE id, so its
+            // name generator always starts at `a`: MEASURED, `spelling(8)` and
+            // `spelling(10)` of `at`'s `(Array i e)` are BOTH `"a"`, because
+            // each call gets a fresh `HashMap`. A diagnostic built that way
+            // cannot show which POSITION the variable occupies, and GHC does
+            // show it:
+            //
+            //   Ambiguous type variable 'i0' arising from a use of 'at'
+            //   Relevant bindings include g :: Array i0 e -> i0 -> e
+            //
+            // `constrained_reference_of` recovers the definition whose scheme
+            // mentions this variable, so the message can print the whole shape —
+            // where the variable's role is visible — instead of one letter.
+            let (context, scheme) = match constrained_reference_of(ctx, id, group, &classes) {
+                Some((n, sc)) => (
+                    format!(" arising from a use of `{n}`, whose scheme is `{sc}`"),
+                    n,
+                ),
+                None => (String::new(), String::new()),
+            };
+            let _ = scheme;
             return Err(CompileError::Type {
                 msg: format!(
-                    "Ambiguous type variable: `{}` is constrained by `{}` but no default applies",
+                    "Ambiguous type variable: `{}` is constrained by `{}` but no default applies{}\
+                     — nothing here fixes it, so apply the definition where its class variable can be solved",
                     ctx.env.type_spelling(&ValueTy::Var(id)),
                     classes
                         .iter()
-                        .map(|(c, _, _)| c.as_str())
+                        .map(|(c, _, _, _)| c.as_str())
                         .collect::<Vec<_>>()
-                        .join("`, `")
+                        .join("`, `"),
+                    context
                 ),
                 span: first_span,
             });
@@ -7661,7 +7778,7 @@ fn default_residuals(
                 .find(|cand| match ctx.env.vty_of_name(cand) {
                     Some(ty) => classes
                         .iter()
-                        .all(|(c, _, _)| ctx.env.instance_exists(c, &ty, ctx.module)),
+                        .all(|(c, _, _, _)| ctx.env.instance_exists(c, &ty, ctx.module)),
                     None => false,
                 });
         let Some(cand) = chosen else {
@@ -7693,7 +7810,7 @@ fn default_residuals(
         // `main = 1.0` advertise four dictionaries nothing reads. A variable
         // with at least one METHOD constraint keeps its entry — that is a real
         // use — and it is recorded under each class it must satisfy.
-        for (class, span, literal) in &classes {
+        for (class, span, literal, _) in &classes {
             if *literal {
                 continue;
             }
@@ -8728,6 +8845,7 @@ fn infer_literal(
         var: id,
         span,
         literal: true,
+        from: None,
     });
     Ok(ArrowTy::value(ctx.subst.resolve_value(&v)))
 }
@@ -9853,6 +9971,7 @@ fn infer_ref_owned(
                             var: id,
                             span,
                             literal: false,
+                            from: None,
                         });
                     }
                     // A deferred call is a POLYMORPHIC value: the method keeps
@@ -10342,6 +10461,7 @@ fn infer_ref_inner_owned(
                     var: cv_var,
                     span,
                     literal: false,
+                    from: None,
                 });
                 let mut fresh_ids: Vec<ValueTy> = Vec::new();
                 for _ in 0..8 {
@@ -10478,6 +10598,14 @@ fn infer_ref_inner_owned(
                 var,
                 span,
                 literal: false,
+                // THE DEFINITION THIS REFERENCE NAMED. The variable above is a
+                // FRESH copy made by instantiation — `g = at` produced
+                // `Var(13)` while `at`'s scheme holds `Var(8)` — so nothing
+                // downstream can find the scheme from it. Carrying the name
+                // lets a diagnostic print the SHAPE and show which position the
+                // variable occupies, as GHC does:
+                // ``Relevant bindings include g :: Array i0 e -> i0 -> e``.
+                from: Some(name.to_string()),
             });
         }
         return Ok(t);
@@ -11318,6 +11446,7 @@ fn infer_constrained_apply(
             var: id,
             span,
             literal: false,
+            from: None,
         });
     }
     Ok(at)
@@ -12245,6 +12374,7 @@ fn infer_apply_impl_scoped(
                         var: cv_var,
                         span,
                         literal: false,
+                        from: None,
                     });
                     let subst = ClassVarSubst::Var(cv_var);
                     let mut it = (0..8)
@@ -12315,6 +12445,7 @@ fn infer_apply_impl_scoped(
                             var: id,
                             span,
                             literal: false,
+                            from: None,
                         });
                     }
                     let subst = match &resolved_exp2 {
@@ -12577,6 +12708,7 @@ fn infer_apply_impl_scoped(
                         var: cv_var,
                         span,
                         literal: false,
+                        from: None,
                     });
                     let mut fresh_ids: Vec<ValueTy> = Vec::new();
                     for _ in 0..8 {
@@ -12838,6 +12970,7 @@ fn infer_apply_impl_scoped(
                             // A METHOD call's constraint, not a literal's.
                             literal: false,
                             span,
+                            from: None,
                         }),
                         concrete
                             if !matches!(concrete, ValueTy::Dict(_))
@@ -13037,6 +13170,7 @@ fn infer_apply_impl_scoped(
                     var: cv_var,
                     span,
                     literal: false,
+                    from: None,
                 });
                 let mut fresh_ids: Vec<ValueTy> = Vec::new();
                 for _ in 0..8 {
@@ -13490,6 +13624,7 @@ fn infer_apply_impl_scoped(
                         var,
                         span,
                         literal: false,
+                        from: None,
                     });
                 }
                 let (arg_tys, ret_tys) = match &inst.vty {
@@ -13617,6 +13752,7 @@ fn infer_apply_impl_scoped(
                         var,
                         span,
                         literal: false,
+                        from: None,
                     });
                 }
                 // A named definition applied to its full argument list: the
@@ -13732,6 +13868,7 @@ fn infer_apply_impl_scoped(
                 var,
                 span,
                 literal: false,
+                from: None,
             });
         }
         // Check every actual argument against the definition's formal parameter

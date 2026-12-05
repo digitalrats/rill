@@ -11182,6 +11182,17 @@ impl TypeEnv {
 
     /// [`Self::type_spelling`] with a shared variable-naming map, so the same
     /// variable keeps its letter throughout one rendered type.
+    /// [`Self::type_spelling_named`] for a caller that wants to SEED the naming
+    /// (`{"i"}` for the variable a diagnostic is about), so the printed shape
+    /// shows which position that variable occupies.
+    pub(crate) fn type_spelling_named_public(
+        &self,
+        t: &ValueTy,
+        names: &mut HashMap<TypeVarId, String>,
+    ) -> String {
+        self.type_spelling_named(t, names)
+    }
+
     fn type_spelling_named(&self, t: &ValueTy, names: &mut HashMap<TypeVarId, String>) -> String {
         let var_name = |id: TypeVarId, names: &mut HashMap<TypeVarId, String>| {
             let next = names.len();
