@@ -1072,7 +1072,11 @@ fn a_class_method_demand_inside_a_kernel_argument_is_seen_and_discharged() {
     // defaulting it to `Integer`, then `Ix Integer` holds.
     assert_eq!(
         run(
-            "at a i = gcd (a ! i) (16 :: Integer);\ng = at;\n\
+            // The array surface lives in `Data.Array` (Haskell 2010 §14): `!` and
+            // `listArray` are not Prelude names, and without the import the
+            // program is `unknown identifier '!'` before any `Ix` question can
+            // be asked.
+            "import Data.Array;\nat a i = gcd (a ! i) (16 :: Integer);\ng = at;\n\
              main = do { write (Just (show (g (listArray ((0, 2)) [(8 :: Integer), (8 :: Integer), (3 :: Integer)]) 1))) stdout; return () };"
         ),
         "8",
