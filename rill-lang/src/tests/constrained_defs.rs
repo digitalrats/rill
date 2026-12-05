@@ -104,11 +104,16 @@ fn constrained_def_registers_without_eager_body_inference() {
 
 #[test]
 fn unconstrained_defs_do_not_register_as_constrained() {
-    // The registry starts out holding the STANDARD PRELUDE's constrained array
-    // surface (`listArray`, `newArray`, `ixmap`, …) — those are `C v => T`
-    // definitions shipping with the language. The assertion here is that the
-    // USER's plain def did not join them.
-    let src = "g x = x + 1.0;\nprobe = g 1.0;";
+    // The array surface is a set of `C v => T` definitions, and they are
+    // visible through the module that DECLARES them: `listArray` lives in
+    // `Data.Array` (Haskell 2010 §14), not in the Prelude — the same rule that
+    // makes `rangeSize` `Variable not in scope` without `import Data.Ix`
+    // (measured on GHC 9.10.3). MEASURED here: with no import,
+    // `constrained_sig("listArray")` is `None` and `value_decl` finds nothing;
+    // with `import Data.Array` all four resolve.
+    //
+    // The assertion is that the USER's plain def did not join them.
+    let src = "import Data.Array;\ng x = x + 1.0;\nprobe = g 1.0;";
     let env = env_of(src);
     let from = env
         .module_named("Test")
