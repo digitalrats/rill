@@ -90,15 +90,17 @@ fn a_bare_reference_to_a_per_call_site_accessor_names_the_definition() {
     // 'at'"). The verdict must match, and the diagnostic must point at the
     // definition and say it has to be applied — NOT report the missing numeric
     // class, which is the ambiguity's cause but not the user's fix.
+    // The DECLARATION is what fails, not a use of it: `g = at` has no call
+    // site to solve `Ix i`, and that is the program GHC refuses.
     let msg = eval_importing_with(
         &["Data.Array"],
-        "at a i = a ! i;",
-        "g",
+        "at a i = a ! i; g = at;",
+        "1.0",
         ForeignRegistry::<f32>::new(),
     )
     .err()
     .map(|e| e.to_string().lines().next().unwrap_or("").to_string())
-    .unwrap_or_else(|| panic!("expected a compile failure for `g`"));
+    .unwrap_or_else(|| panic!("expected a compile failure for `g = at`"));
     assert!(msg.contains("`at`"), "must name the definition: {msg}");
     assert!(
         msg.contains("without applying it"),

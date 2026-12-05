@@ -7485,21 +7485,34 @@ fn constrained_reference_of(
     classes: &[(String, Span, bool, Option<String>)],
 ) -> Option<(String, String)> {
     // A REFERENCE'S variable is a fresh instantiation, so it appears in no
-    // `ctx.decls` entry; the residual records which definition was named, and
+    // `ctx.decls` entry; the DEMAND records which definition was named, and
     // that is the scheme to print.
-    let named: Option<String> = ctx
-        .residual
-        .iter()
-        .find(|r| r.var == id)
-        .and_then(|r| r.from.clone());
+    //
+    // `ctx.residual` is EMPTY here: the stage MOVED every demand into `classes`
+    // (`std::mem::take`) before this question is asked — measured, looking in
+    // `ctx.residual` answered `None` while `classes` carried `Some("at")`.
+    let named: Option<String> = classes.iter().find_map(|(_, _, _, from)| from.clone());
     if let Some(n) = named {
         if let Some(scheme) = ctx.decls.get(&n) {
+            // SEED THE REFERENT'S OWN VARIABLE, not the copy.
+            //
+            // `id` is the FRESH variable instantiation made (`Var(13)` for
+            // `at`'s `Var(8)`), so it occurs nowhere in the referent's scheme
+            // and seeding it spelled the whole thing from `a`. The scheme's
+            // CONSTRAINTS name the variable the demand is about — `at`'s is
+            // `[("Ix", 8)]` — so that is what gets the marker.
+            let about_var = scheme
+                .constraints
+                .iter()
+                .find(|(c, _)| classes.iter().any(|(cc, _, _, _)| cc == c))
+                .map(|(_, v)| *v);
             let mut ordering: HashMap<TypeVarId, String> = HashMap::new();
-            ordering.insert(id, "i".to_string());
+            if let Some(v) = about_var {
+                ordering.insert(v, "i".to_string());
+            }
             let spelled = ctx
                 .env
                 .type_spelling_named_public(&scheme.ty.vty, &mut ordering);
-            let _ = classes;
             return Some((n, spelled));
         }
     }
@@ -7713,8 +7726,8 @@ fn default_residuals(
             // with the variable seeded as `i` — its role becomes visible.
             let about = match constrained_reference_of(ctx, id, group, &classes) {
                 Some((n, spelled)) => format!(
-                    " — arising from a use of `{n}`, whose scheme is `{spelled}`, so the \
-                     variable is the one marked `i`"
+                    " — arising from a use of `{n}`, whose scheme is `{spelled}` (the \
+                     variable marked `i`), and `{n}` was used without applying it"
                 ),
                 None => String::new(),
             };
