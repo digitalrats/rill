@@ -287,6 +287,16 @@ pub(crate) struct Ctx {
     /// (`TypeEnv::register_prelude`), and an instance's bodies are typed under
     /// the instance's context.
     in_instance_body: bool,
+    /// The DEFINITION whose body is being typed, innermost last.
+    ///
+    /// A demand raised inside a body (`(!)`'s `Ix` in `at a i = a ! i`) has no
+    /// reference to name, so a diagnostic that wants to say WHERE the ambiguity
+    /// came from can only say "inside `at`". GHC says it the same way:
+    /// ``Ambiguous type variable 'i0' arising from a use of 'at'``.
+    ///
+    /// A stack, not a slot: an instance body is typed inside a declaration's
+    /// body, and the innermost name is the one the user wrote.
+    current_def: Vec<String>,
     /// The SCOPES an instance's CONTEXT is discharged in, innermost last.
     ///
     /// Haskell 2010 §4.3.2 makes instance selection GLOBAL: a call uses the one
@@ -578,6 +588,7 @@ impl Ctx {
             nested_group_depth: 0,
             given: Vec::new(),
             in_instance_body: false,
+            current_def: Vec::new(),
             ctx_scopes: Vec::new(),
             in_signed_body: false,
             dict_selections: Vec::new(),
@@ -6040,6 +6051,10 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     // borrow from the declaration.
     let params = decl_head_params(decl);
     let body = decl_head_body(decl);
+    // Name this body for any diagnostic raised INSIDE it: a demand the body
+    // itself raises (`(!)`'s `Ix` in `at a i = a ! i`) has no reference to
+    // point at, so this is the only thing that can say where it came from.
+    ctx.current_def.push(decl.name().to_string());
     let saved_locals = ctx.locals.clone();
     let saved_next = ctx.next.get();
     // The signature's declared context, as GIVEN witnesses. Empty for an
@@ -12964,14 +12979,22 @@ fn infer_apply_impl_scoped(
                     // stage 3's business, a concrete type is the registry's.
                     let resolved_cv = ctx.subst.resolve_value(&abstract_var);
                     match resolved_cv {
-                        ValueTy::Var(id) => ctx.residual.push(Residual {
-                            class: class_name.clone(),
-                            var: id,
-                            // A METHOD call's constraint, not a literal's.
-                            literal: false,
-                            span,
-                            from: None,
-                        }),
+                        ValueTy::Var(id) => {
+                            // The demand came from INSIDE this body, so the
+                            // definition is what a diagnostic can name — there
+                            // is no reference to point at. GHC says it the same
+                            // way: `Ambiguous type variable 'i0' arising from a
+                            // use of 'at'` for `at a i = a ! i`.
+                            let from = ctx.current_def.last().cloned();
+                            ctx.residual.push(Residual {
+                                class: class_name.clone(),
+                                var: id,
+                                // A METHOD call's constraint, not a literal's.
+                                literal: false,
+                                span,
+                                from,
+                            })
+                        }
                         concrete
                             if !matches!(concrete, ValueTy::Dict(_))
                                 && !contains_unresolved(&concrete, &ctx.subst) =>
@@ -14209,6 +14232,7 @@ mod tests {
             nested_group_depth: 0,
             given: Vec::new(),
             in_instance_body: false,
+            current_def: Vec::new(),
             ctx_scopes: Vec::new(),
             in_signed_body: false,
             dict_selections: Vec::new(),
