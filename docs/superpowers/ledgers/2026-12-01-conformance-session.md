@@ -5,12 +5,12 @@ Gate: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --no-fa
 
 ## Result
 
-| | session start | after OD-154 | after buffers | final |
-|---|---|---|---|---|
-| failing tests | 21 | 20 | 17 | **14** |
-| regressions | — | **0** | **0** | **0** |
-| completeness | 56/56 | 56/56 | 56/56 | 56/56 |
-| tree | — | clean | clean | clean |
+| | start | OD-154 | buffers | literals | **now** |
+|---|---|---|---|---|---|
+| failing tests | 21 | 20 | 17 | 14 | **12** |
+| regressions | — | **0** | **0** | **0** | **0** |
+| completeness | 56/56 | 56/56 | 56/56 | 56/56 | 56/56 |
+| tree | — | clean | clean | clean | clean |
 
 Fixed tests (7):
 
@@ -260,3 +260,65 @@ structure is meant.
 
 No regression occurred at any point in this session: each gate run was compared by
 the failing-name SET against the previous baseline (`comm -13`).
+
+## Third pass — the operand's expectation, and the ambiguity message
+
+Two more closed, both from OD-156: a container or a DEFAULT chosen where the
+context already determines the value.
+
+### An expected result fixes a bare-class-var method's OPERANDS
+
+`(+) :: a -> a -> a` has the class variable AS its result, so an expected
+`Double` fixes every operand. Measured at one site:
+`rec=None expected=Some(Double)` — the expectation was there, but with no recorded
+selection the operand fell through to `lower_value`, so `g 0`
+(`g :: Num b => Int -> b`) was compiled with `b := Integer`. The sum then became
+`Integer + Double` and faulted at RUN time where GHC answers `3.5`.
+
+Fixed by deriving the selector's expectation from the call's own result before any
+operand is lowered. Both `g 0 + 2.5` and `2.5 + g 0` answer (`3491dcb`).
+
+### The ambiguity message names the definition and prints its SCHEME
+
+`at a i = a ! i; g = at` now says which definition and shows the shape, as GHC
+does (`Ambiguous type variable 'i0' arising from a use of 'at'` plus
+`Relevant bindings include g :: Array i0 e -> i0 -> e`).
+
+Two measured mistakes on the way, both recorded in the code:
+
+* the lookup read `ctx.residual`, which the stage had already EMPTIED into
+  `classes` — it answered `None` while the demand carried `Some("at")`;
+* seeding the printing with the ambiguous id seeded the FRESH instantiation
+  (`Var(13)`), which occurs nowhere in `at`'s scheme; the seed must be the
+  scheme's own constrained variable (`at`'s `[("Ix", 8)]`).
+
+And the finding that redirected the fix: `Subst::rigid_name` — where a SIGNATURE
+records its letters — is EMPTY for `at`, which has no `::`. Its `a`/`i` are TERM
+parameters, so no source letter exists to preserve; a lone variable always prints
+as `a` because the generator starts there for a one-element map.
+
+A TEST WAS WRONG here too: it compiled `at a i = a ! i;` as the declarations and
+asked for the expression `g` (`unknown identifier g`). The program GHC refuses is
+the DECLARATION `g = at` (`3f99fe3`).
+
+### OD-156 status
+
+| part | state |
+|---|---|
+| (a) `g 0 + 2.5` → `Num Integer` | **closed**, `3491dcb` |
+| (b) `Eq (Array i e)` — one slot for two methods | open — §3.7 stages 4–5 |
+| (c) `g = at` naming/`from` | **closed**, `3f99fe3` |
+| (d) defaulting taken by inference | **closed**, `906f205` |
+
+## The 12 remaining failures
+
+| group | tests | measured cause |
+|---|---|---|
+| `Array` structural comparison | 2 | `Eq Array` carries one slot for two methods (OD-154, the `Array` instance) |
+| `instance_selection` | 1 | `Array head-keyed Eq` verdict |
+| `Arrow` / `Ratio` | 2 | value-track fault; a class-method demand in a kernel argument |
+| `Tuple2` as a name | 2 | a user `data Tuple2` collides with the builtin constructors |
+| assorted | 5 | `unconstrained_defs_do_not_register_as_constrained`; β-reduction not taken; a nested region reaching an outer cell; `Multiple declarations of probe` (the TEST is malformed); one run-time value-track fault |
+
+Every gate run in the session was compared by the failing-name SET (`comm -13`)
+against the previous baseline; no regression was introduced at any point.
