@@ -2743,6 +2743,77 @@ pub(crate) fn class_var_selector_index(
 ///
 /// Requires a concrete selector type: `None` when neither the solved type nor
 /// the head constructor is known.
+/// Raise the demands an instance's CONTEXT states, with the instance HEAD's
+/// arguments substituted in (Haskell 2010 §4.3.2/§4.3.4).
+///
+/// A contextual instance is a CONDITIONAL fact: `instance (Ix i, Eq e) => Eq
+/// (Array i e)` says "`Eq (Array i e)` holds given `Ix i` and `Eq e`". Selecting
+/// it therefore OBLIGES the caller to those demands — and they are what makes
+/// the instance's type arguments RECOVERABLE, which is exactly what was missing
+/// (OD-178).
+///
+/// MEASURED, and the reason this exists: GHC 9.10.3 compiles and answers `True`
+/// for `(listArray ((0,0),(0,0)) [1.0]) == (listArray …)`. The element literal's
+/// variable is not constrained by `arrayFromList` (`Ix i => (i,i) -> [e] -> Array
+/// i e` says nothing about `e`), so without these demands nothing ever mentions
+/// it. It is then not AMBIGUOUS — §4.3.4 would default that — it is never ASKED
+/// about. `Eq e` from this context becomes `Eq Var`, `Var` is the literal's own
+/// variable with a `Fractional Var`, and that set contains a numeric class, so
+/// §4.3.4(p2/p3) applies and the element defaults to `Double`. That is the whole
+/// route from the instance to the concrete record lowering needs.
+///
+/// The demands are pushed as RESIDUALS, not selections: the instance chosen here
+/// is concrete but its CONTEXT's variables may still be open, and a residual is
+/// how this pass keeps a demand alive until the substitution is final.
+fn raise_context_demands(
+    ctx: &mut Ctx,
+    inst: &crate::types::ty::InstanceInfo,
+    selected: Option<&ValueTy>,
+    span: Span,
+) {
+    if inst.constraints.is_empty() || inst.head_args.is_empty() {
+        return;
+    }
+    // The instance's head as a ValueTy, with its parameters as placeholders
+    // (`Array i e` → `Con(Array, [Var(1), Var(2)])`). `head_args` names those
+    // same parameters IN DECLARATION ORDER, which is the order this vector uses.
+    let head_ty = match selected {
+        // The call site already solved the head (`Array (Tuple2 Int Int) Var`):
+        // its arguments are the instantiated ones, which is what the context
+        // must be substituted at.
+        Some(ty) => ty.clone(),
+        None => inst.class_var_ty(&ctx.env),
+    };
+    let args: Vec<ValueTy> = match head_ty {
+        ValueTy::Con(_, a) => a,
+        _ => return,
+    };
+    if args.len() < inst.head_args.len() {
+        return;
+    }
+    for (sup_class, var) in &inst.constraints {
+        let Some(index) = inst.head_args.iter().position(|h| h == var) else {
+            continue;
+        };
+        let argument = ctx.subst.resolve_value(&args[index]);
+        // A CONTEXT VARIABLE IN PLACE OF A DICTIONARY is not a numeric literal's
+        // ambiguity: `instance (Eq a) => Eq (Box a)` used at an abstract `a`
+        // already has its dictionary as a parameter. The residual is only for a
+        // component the defaulting stage may still fix, so a bare `Var` is what
+        // is recorded — a concrete component needs no demand here (its own
+        // selection was recorded where it was used).
+        if let ValueTy::Var(id) = argument {
+            ctx.residual.push(Residual {
+                class: sup_class.clone(),
+                var: id,
+                span,
+                literal: false,
+                from: ctx.current_def.last().cloned(),
+            });
+        }
+    }
+}
+
 pub(crate) fn method_dispatch_key(
     env: &TypeEnv,
     from: ModuleId,
@@ -12659,6 +12730,21 @@ fn infer_apply_impl_scoped(
                     !matches!(selection_evidence(&ctx.env, cv_subst), ValueTy::Con(_, _))
                         || !cv_subst_is_head_only(cv_subst, ty_name)
                 });
+                // THE INSTANCE'S CONTEXT OBLIGES THE CALLER (§4.3.2), and those
+                // demands are what make its type arguments recoverable — see
+                // [`raise_context_demands`]. Raised HERE, where the instance is
+                // confirmed registered, so a deferred or rejected dispatch
+                // states nothing.
+                if let Some((ty_name, cv_subst)) = dispatch.as_ref() {
+                    if let Some(inst) = ctx
+                        .env
+                        .instance_of(class_name.as_str(), ty_name.as_str(), ctx.module)
+                        .cloned()
+                    {
+                        let evidence = selection_evidence(&ctx.env, cv_subst);
+                        raise_context_demands(ctx, &inst, Some(&evidence), span);
+                    }
+                }
                 let Some((ty_name, cv_subst)) = dispatch else {
                     let cv_subst = ClassVarSubst::Var(ctx.fresh_id());
                     let abstract_var = match cv_subst {
