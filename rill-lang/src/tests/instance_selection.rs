@@ -27,7 +27,14 @@ const ONE_INSTANCE: &str = "class C a where { c :: a -> String; }\n\
 
 /// An empty `Array Integer Integer` — the case where the structurally derived
 /// `Eq Array` (keyed by the bare HEAD) answers a fully applied request.
-const EMPTY_ARRAY: &str = "a :: Array Integer Integer;\n\
+///
+/// `import Data.Array` is REQUIRED: `Array`/`array` are that module's names, not
+/// the Prelude's, and `Data.Array` is a compiler-owned module but not an
+/// IMPLICIT one (`implicit_imports` is the Prelude alone, §5.6.1). Without the
+/// line the row measures `unknown identifier 'array'` rather than the instance
+/// question it exists to ask.
+const EMPTY_ARRAY: &str = "import Data.Array\n\
+                           a :: Array Integer Integer;\n\
                            a = array ((0, 0)) [];";
 
 /// The frozen matrix. Measured on `970c885`; `true` means the program typechecks.

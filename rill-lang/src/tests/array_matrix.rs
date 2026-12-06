@@ -411,7 +411,7 @@ fn structural_equality_compares_bounds_first_then_elements() {
 }
 
 #[test]
-fn structural_order_is_bounds_then_lexicographic_elements() {
+fn structural_order_is_lexicographic_over_assocs() {
     // Two arrays with the same bounds compare element by element,
     // lexicographically: [1,2,3,9] is greater than [1,2,3,4].
     let a = matrix_expr(2, 2, &[1.0, 2.0, 3.0, 4.0]);
@@ -419,18 +419,44 @@ fn structural_order_is_bounds_then_lexicographic_elements() {
     assert!(run_bool(&format!("main = {a} < {b};")));
     assert!(run_bool(&format!("main = {b} > {a};")));
     assert!(!run_bool(&format!("main = {b} < {a};")));
-    // An array is only ordered against arrays of the same shape through the
-    // bounds: `(0,0)..(1,1)` sorts before `(0,0)..(1,2)` because the upper
-    // bound pair compares first.
+    // THE ORDER IS "assocs, lexicographically" — NOT "bounds first, then
+    // elements", and the difference is observable.
+    //
+    // Haskell 2010 §14.6 writes the instance over the association list:
+    //
+    //     instance (Ix a, Ord b) => Ord (Array a b) where  a <= a' = assocs a <= assocs a'
+    //
+    // and `assocs` is a list of `(index, value)` PAIRS, so an index difference
+    // outranks a value difference anywhere in the list, and the bounds are its
+    // LAST entries, not a prefix. MEASURED on GHC 9.10.3 for the two arrays
+    // below: `narrower < wider` is `False` and `compare narrower wider` is `GT`,
+    // because the first difference is at position 2 — `((0,2),3.0)` for `wider`
+    // against `((1,0),3.0)` for `narrower`, and `(0,2) < (1,0)` makes `wider` the
+    // SMALLER array. Bounds-first would have answered the opposite way, which is
+    // what this assertion used to claim.
     let narrower = matrix_expr(2, 2, &[1.0, 2.0, 3.0, 4.0]);
     let wider = matrix_expr(2, 3, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-    assert!(run_bool(&format!("main = {narrower} < {wider};")));
-
-    // Bounds-first disagrees with element-first here: bounds say (1x1) < (1x2),
-    // while lexicographic elements would sort [9] after [1,0].
-    let bounds_first = matrix_expr(1, 1, &[9.0]);
-    let elements_first = matrix_expr(1, 2, &[1.0, 0.0]);
+    assert!(!run_bool(&format!("main = {narrower} < {wider};")));
+    assert!(run_bool(&format!("main = {wider} < {narrower};")));
+    // `compare` directly, both directions: `GT` for the first, `LT` back.
+    assert!(run_bool(&format!("main = {wider} < {narrower};")));
     assert!(run_bool(&format!(
-        "main = {bounds_first} < {elements_first};"
+        "main = compare {narrower} {wider} == GT;"
+    )));
+    assert!(run_bool(&format!(
+        "main = compare {wider} {narrower} == LT;"
+    )));
+
+    // The same shape, and it is where "bounds first" visibly disagrees with
+    // "assocs": the bounds say `(0,0)..(0,0)` < `(0,0)..(0,1)`, but the FIRST
+    // pair already differs — `((0,0),9.0)` against `((0,0),1.0)` — so the
+    // element decides and `[9.0]` is GREATER. GHC 9.10.3: `False`, `GT`.
+    let greater_first = matrix_expr(1, 1, &[9.0]);
+    let smaller_first = matrix_expr(1, 2, &[1.0, 0.0]);
+    assert!(!run_bool(&format!(
+        "main = {greater_first} < {smaller_first};"
+    )));
+    assert!(run_bool(&format!(
+        "main = compare {greater_first} {smaller_first} == GT;"
     )));
 }
