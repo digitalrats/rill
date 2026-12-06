@@ -16,6 +16,20 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
 
+/// Whether a value type still mentions a type VARIABLE anywhere.
+///
+/// Lowering has no substitution, so "unresolved" here means literally "contains a
+/// `Var`/`TyConVar`/`TyConApp`". A record carrying one is the answer of a phase
+/// that has not been specialised to this call (see `dispatch_from_body_typing`).
+fn contains_unresolved_vty(t: &ValueTy) -> bool {
+    match t {
+        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
+        ValueTy::Con(_, args) => args.iter().any(contains_unresolved_vty),
+        ValueTy::Thunk(a, r) => contains_unresolved_vty(a) || contains_unresolved_vty(r),
+        ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => false,
+    }
+}
+
 /// Match a concrete value type against a structural pattern that may contain
 /// fresh `Var` positions (a record's freshened field type), recording each
 /// fresh var → concrete-type binding positionally. A `TyConApp` pattern head
@@ -4723,6 +4737,45 @@ impl<'a> Lowerer<'a> {
                                     )
                                 }
                             };
+                            // THE BODY ANSWERS FOR ITSELF when this site has no
+                            // key of its own.
+                            //
+                            // This reference is a call INSIDE an inlined method
+                            // body — a body written in another module, which
+                            // lowering pastes in without ever typing it. Its free
+                            // calls therefore have no recorded selection, and the
+                            // operand's static type is all this site knows
+                            // (`return (f x)` inside an `Arrow` instance arrives
+                            // with the class variable still abstract).
+                            //
+                            // Typing the body under ITS OWN instance resolves
+                            // exactly those calls: the head binding and the
+                            // instance's CONTEXT are what make them resolvable
+                            // (§4.3.2 makes selection global, so the caller's
+                            // types count too). Nothing here re-decides the call —
+                            // the class, the instance and the substitution travel
+                            // from the reference's owner, which is where the body
+                            // was written (§5.5.2).
+                            //
+                            // GHC does not perform this "ask" because it compiles
+                            // the body ONCE against the abstract variable
+                            // (`$carr = \@m $dMonad @b @c f -> …`); typing the
+                            // body under the call's own types is how the same
+                            // information is recovered from this side.
+                            let dispatch = match dispatch {
+                                Some(d) => Some(d),
+                                None => self.dispatch_from_body_typing(
+                                    name,
+                                    &class_name,
+                                    &class_var,
+                                    sig,
+                                    resolve_from,
+                                    *span,
+                                    call_args,
+                                    &arg_vty,
+                                    expected,
+                                ),
+                            };
                             let Some((ty_name, cv_subst)) = dispatch else {
                                 return Err(CompileError::Type {
                                     msg: format!(
@@ -8659,6 +8712,333 @@ impl<'a> Lowerer<'a> {
     /// beside the body because a definition and a method keep them in the same
     /// place — the body's leading λ-nest (§4.4.3.1) — and `lambda_params` reads
     /// them from there.
+    ///
+    /// A call inside an inlined method body has no recorded selection: the body
+    /// was written in another module, and lowering pastes it in without typing
+    /// it. The operand's static type is then the only thing this site knows, and
+    /// inside an instance it is legitimately abstract (`a` in `Eq [a]`).
+    ///
+    /// Typing THAT body under ITS OWN instance is the answer: the head binding
+    /// and the given context are what make its nested calls resolvable (`inRange
+    /// of Ix (Tuple2 a b)` at `a := Int`). Everything this call needs travels
+    /// from the reference's owner — nothing is re-decided here.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_from_body_typing(
+        &mut self,
+        name: &str,
+        class_name: &str,
+        class_var: &str,
+        sig: &crate::ast::TypeExpr,
+        from: crate::types::ty::ModuleId,
+        span: Span,
+        call_args: &[Expr],
+        arg_vty: &ValueTy,
+        expected: Option<&ValueTy>,
+    ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
+        use crate::types::infer::ClassVarSubst;
+        // The instance this body belongs to is the one its OWN module selected
+        // for the call — asked exactly as every other site asks it.
+        //
+        // The VISIBILITY scope is the same one the reasoning above needs: a body
+        // pasted into this call must see the instances THIS call can see
+        // (§4.3.2 — selection is global; §5.5.2 scopes names, not instances).
+        // Asking only `from` made a nested `rangeSize` of `Ix (Tuple2 a b)` fall
+        // back to `Double` while its own container was `Tuple2 Idx Idx`.
+        // THE INSTANCE KEY, sharpest source first.
+        //
+        // An ARITY-0 class (`Ix i`) keys its instances by the FULL applied type
+        // — `instance Ix (Tuple2 a b)` answers `Ix (Tuple2 Idx Idx)`, and the
+        // USER's `Ix Idx` answers `Ix (Idx, Idx)`'s COMPONENTS. The registry
+        // tries both spellings (`value_type_key` then the head), exactly as
+        // `method_dispatch_key` and `discharge_def_constraints` do. Asking only
+        // the HEAD made `rangeSize (lo1, hi1)` inside `Ix (Tuple2 a b)`'s body
+        // select the TUPLE instance for an operand that is a pair of INDICES —
+        // measured as "cannot unify value type Idx with (Idx, Idx)".
+        //
+        // A constructor class (`Monad m`) keys by the head, which is what
+        // `type_name_of_vty` already answers.
+        let class_arity = self
+            .env
+            .class_of(class_name, from)
+            .map(|c| c.arity)
+            .unwrap_or(0);
+        let inst_key = if class_arity == 0 {
+            crate::types::ty::value_type_key(self.env, arg_vty)
+                .or_else(|| self.env.type_name_of_vty(arg_vty))?
+        } else {
+            self.env.type_name_of_vty(arg_vty)?
+        };
+        // What the registry ACTUALLY holds: `Ix (Tuple2 Idx Idx)` is registered
+        // under `Tuple2` (a polymorphic head), while `Ix Idx` is under `Idx`.
+        let registered_key = {
+            let direct = self.env.instance_of(class_name, &inst_key, from).is_some()
+                || self
+                    .env
+                    .instance_of(class_name, &inst_key, self.module)
+                    .is_some();
+            if direct {
+                Some(inst_key.clone())
+            } else if class_arity == 0 {
+                self.env.type_name_of_vty(arg_vty).filter(|h| {
+                    self.env.instance_of(class_name, h, from).is_some()
+                        || self.env.instance_of(class_name, h, self.module).is_some()
+                })
+            } else {
+                None
+            }
+        };
+        let inst_key = registered_key?;
+        let visible = |class: &str, key: &str| {
+            self.env.instance_of(class, key, from).is_some()
+                || self.env.instance_of(class, key, self.module).is_some()
+        };
+        if !visible(class_name, &inst_key) {
+            return None;
+        }
+        // The arguments' types, read from the record typing already made. A
+        // `Var(0)` placeholder is NOT the answer: id 0 is a perfectly valid
+        // type variable, so inventing one makes typing believe it knows
+        // something when it does not — and the body then reports "no instance
+        // of `Ix` for type `Double`" about a type nobody stated.
+        //
+        // The policy IS the mode's projection, and typing needs the mode. Asked
+        // from the one place that owns that mapping rather than re-decided.
+        let mode = if self.policy.allow_cycles {
+            crate::mode::Mode::Complete
+        } else {
+            crate::mode::Mode::Realtime
+        };
+        // HEAD ARGS AND CONTEXT, from the container that selected this instance.
+        //
+        // The body of `Ix (Tuple2 a b)` is written under `(Ix a, Ix b)`, and
+        // those are the instance's own context — nothing in the body says what
+        // `a` is. Binding them is what makes the body resolvable at a call site:
+        // measured on a user `Ix Idx`, `rangeSize (Idx 0.0 0.0, Idx 0.0 0.0)`
+        // typed the body with `a` still open and reported
+        // "no instance of `Ix` for type `Idx`" — the user instance EXISTS and
+        // was in scope; the body simply never learned that `a` IS `Idx`.
+        //
+        // The manual path (`inline_instance_body`) does this through
+        // `bind_constraint_instance`; a body-typing request must do the same,
+        // because typing a body is what RESOLVES its nested calls.
+        //
+        // The CONTAINER is the type that selected the instance (`arg_vty`), NOT
+        // the evidence inside `cv_subst` — the evidence is the call site's own
+        // argument type, and for a 2-D accessor that is the wider
+        // `Tuple2 (Tuple2 i i) (Tuple2 i i)`. Binding `a`/`b` from THAT made the
+        // body ask for `Ix (Tuple2 i i)` where the instance it is written for
+        // needs `Ix Idx`.
+        // THE CONTAINER IS THE INSTANCE TYPE, which is NOT the argument's type
+        // for a class whose selector CONTAINS the variable.
+        //
+        // `rangeSize :: Tuple2 i i -> Int` — the argument `Tuple2 Idx Idx` says
+        // `i := Idx`, and the instance selected is the USER's `Ix Idx`. Taking
+        // the argument as the container made `i` the argument (`Tuple2 Idx Idx`)
+        // and demanded `((Idx,Idx),(Idx,Idx))` of a `(Idx,Idx)` operand —
+        // measured as "cannot unify value type Idx with (Idx, Idx)".
+        //
+        // GHC settles the shape: `$fIxTuple2_$crangeSize :: (Ix a, Ix b) =>
+        // ((a, b), (a, b)) -> Int`, and the nested call inside the tuple body is
+        // `rangeSize (lo1, hi1)` at `Ix a` with `a := Idx` — the USER instance,
+        // folded to `I# 1#`.
+        //
+        // `class_var_solved_ty` is the rule that reads `i` out of the pattern;
+        // `arg_vty` is only the fallback for a class whose variable does not
+        // appear in the selector at all.
+        let container = {
+            let cv_var = self.next_tyvar;
+            self.next_tyvar += 1;
+            self.env
+                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                })
+                .unwrap_or_else(|| arg_vty.clone())
+        };
+        if let Err(e) = self.bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span) {
+            return None;
+        }
+        // THE CLASS VARIABLE IS SOLVED FROM THE SIGNATURE, not taken to be the
+        // argument.
+        //
+        // For an arity-0 class the variable IS a type (`Ix i`), and a method's
+        // selector parameter CONTAINS it: `rangeSize :: Tuple2 i i -> Int`, so
+        // the argument `Tuple2 Idx Idx` says `i := Idx`. Passing the argument as
+        // the substitution made `i` the whole pair, and the body's
+        // `rangeSize ((lo1, hi1))` then read as `rangeSize :: Tuple2 (Tuple2 Idx
+        // Idx) (Tuple2 Idx Idx) -> Int` — measured as
+        // "cannot unify value type Idx with (Idx, Idx)".
+        //
+        // Inference solves it exactly this way (`class_var_solved_ty`); asking
+        // the same helper here keeps one rule instead of two.
+        // THE CLASS VARIABLE IS SOLVED FROM THE SIGNATURE, for every arity.
+        //
+        // `rangeSize :: Tuple2 i i -> Int` with the operand `Tuple2 Idx Idx`
+        // says `i := Idx`, whatever the INSTANCE was written for. Solving it as
+        // the instance type instead (`instance Ix (Tuple2 a b)` → `i = Tuple2
+        // Idx Idx`) made this call site ask the dictionary table for
+        // `Ix (Tuple2 Idx Idx)` — measured, and there is no such entry, because
+        // the program never calls `rangeSize` at that type. The available
+        // dictionary is `Ix Idx`, which is exactly what `i = Idx` names.
+        //
+        // GHC's `.hi` is consistent with this reading: `$fIxTuple2_$crangeSize
+        // :: (Ix a, Ix b) => ((a, b), (a, b)) -> Int` takes the pair AS ITS
+        // PARAMETER, so the variable is solved from that parameter's type.
+        let solved = {
+            let cv_var = self.next_tyvar;
+            self.next_tyvar += 1;
+            self.env
+                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                })
+                .unwrap_or_else(|| arg_vty.clone())
+        };
+        // The caller's dictionary lookup keys on THIS, so it must survive the
+        // `InlineCall` below (which consumes `solved` by value).
+        let solved_for_caller = solved.clone();
+        // An argument this site cannot name keeps its type UNKNOWN, and the
+        // caller's own `arg_vty` is what the body is typed against instead.
+        //
+        // AN ARGUMENT WHOSE RECORDED TYPE STILL CONTAINS A VARIABLE IS NOT AN
+        // ANSWER, and it must not be handed to the body as one.
+        //
+        // `value_tys` is written by typing a body in ITS OWN module, where a
+        // library function's parameter is legitimately abstract (`rangeSize b`
+        // inside `Data.Array`'s `listArray` records `Tuple2 Var(304)
+        // Var(304)`). At a CALL the same parameter is the caller's concrete
+        // type, and the signature says which: `rangeSize :: Tuple2 i i -> Int`
+        // with `i := Idx` means the argument IS `(Idx, Idx)`.
+        //
+        // Measured: taking the record verbatim handed the body
+        // `Tuple2 Var(304) Var(304)` while `param_tys` already held
+        // `(Idx, Idx)` — the two phases disagreed and the body reported
+        // "cannot unify Idx with (Idx, Idx)".
+        //
+        // So a stale record falls back to the SIGNATURE's parameter type at the
+        // same position, which is the value the class variable was solved with.
+        let sig_params = crate::types::infer::signature_param_tys_conv(
+            self.env,
+            class_var,
+            &crate::types::infer::ClassVarSubst::Ty(solved.clone()),
+            sig,
+            || {
+                let v = self.next_tyvar;
+                self.next_tyvar += 1;
+                ValueTy::Var(v)
+            },
+        );
+        let arg_tys: Option<Vec<ValueTy>> = call_args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let span = a.span();
+                let recorded = self.value_ty_at((span.start, span.end));
+                match recorded {
+                    Some(t) if !contains_unresolved_vty(&t) => Some(t),
+                    // Stale or absent: the signature's parameter type is the
+                    // caller's answer, because `i` is already solved here.
+                    _ => sig_params.get(i).cloned(),
+                }
+            })
+            .collect();
+        // A SITE THAT COULD NOT NAME AN ARGUMENT at all keeps the selector's
+        // type: the body is then typed against the one type this call is ABOUT.
+        let fallback = [arg_vty.clone()];
+        let arg_tys: &[ValueTy] = match arg_tys.as_deref() {
+            Some(t) => t,
+            None => &fallback,
+        };
+
+        // THE INSTANCE'S OWN CONTEXT IS A SET OF DICTIONARY PARAMETERS.
+        //
+        // `instance (Ix a, Ix b) => Ix (Tuple2 a b)` receives `Ix a` and `Ix b`
+        // as GHC receives them — `$fIxTuple2 = \@a \@b ($dIx_a) ($dIx_b) -> …` —
+        // and its body's nested `rangeSize (lo1,hi1)` is an application to ONE
+        // of those, not a fresh selection. That is why GHC never has to know the
+        // component's type here.
+        //
+        // `current_slot` is exactly this data already: the instance's identity
+        // plus its ELEMENT dictionaries (`elements`), which `plan` builds from
+        // the same context. Recording it before typing the body lets
+        // `recorded_selection_for` resolve the nested call against a parameter
+        // instead of re-deriving an instance from a guessed type. MEASURED
+        // without it: `inlining_def` said `Ix = Idx` (the OUTER class variable)
+        // while the nested call asks about a COMPONENT, and `current_slot` was
+        // `None`.
+        let slot_elements: Vec<(String, String, ValueTy)> = {
+            let head_args = self
+                .env
+                .instance_of(class_name, &inst_key, from)
+                .map(|i| i.head_args.clone())
+                .unwrap_or_default();
+            let args = crate::dicts::type_arguments(&arg_vty);
+            let bound: HashMap<&str, &ValueTy> = head_args
+                .iter()
+                .zip(args.iter())
+                .map(|(n, t)| (n.as_str(), t))
+                .collect();
+            crate::dicts::instance_context_of(self.env, from, class_name, &inst_key)
+                .into_iter()
+                .filter_map(|(cclass, cvar)| {
+                    let t = bound.get(cvar.as_str())?;
+                    // The ELEMENT instance is looked up in the CALLER's scope,
+                    // not the body's: §4.3.2 makes selection global, and the
+                    // instance that satisfies `Ix a` at `a := Idx` is the one the
+                    // PROGRAM declared — `Data.Ix` neither imports it nor should.
+                    let key = crate::dicts::instance_key(self.env, self.module, &cclass, t)?;
+                    Some((cclass, key, (*t).clone()))
+                })
+                .collect()
+        };
+        let saved_slot = self.current_slot.replace((
+            class_name.to_string(),
+            inst_key.clone(),
+            arg_vty.clone(),
+            slot_elements,
+        ));
+        let r = crate::types::infer::dispatch_by_typing_body(
+            self.env,
+            from,
+            mode,
+            crate::types::infer::BodyTyping {
+                class_name,
+                ty_name: &inst_key,
+                method: name,
+                cv_subst: ClassVarSubst::Ty(solved),
+                // The APPLIED type the head is bound from — the selector
+                // argument itself, not the solved class variable.
+                container: arg_vty.clone(),
+                arg_vtys: arg_tys,
+                expected: expected.cloned(),
+                // The module the CALL was written in — the scope an instance's
+                // CONTEXT is discharged in alongside the body's own (§4.3.2).
+                call_site: self.module,
+            },
+        );
+        self.current_slot = saved_slot;
+        let (body_ty, record, selections) = r.ok()?;
+        // KEEP THE RECORD for the rest of this lowering pass: the body has been
+        // spliced in, so its subexpressions will be asked for a type — and for
+        // the INSTANCE their calls mean. The selections come first in that
+        // question, exactly as they do for the program's own.
+        for (span, ty) in record {
+            self.body_value_tys.insert(span, ty);
+        }
+        self.dict_selections.extend(selections);
+        let _ = (class_var, sig, span, body_ty);
+        // THE SOLVED CLASS VARIABLE, not the argument's type.
+        //
+        // `rangeSize :: Tuple2 i i -> Int` with the operand `Tuple2 Idx Idx` says
+        // `i := Idx`; returning the ARGUMENT made the caller's dictionary lookup
+        // ask for `Ix (Tuple2 Idx Idx)`, which no program ever builds. Measured:
+        // the caller then reported "no dict" for every site while `Ix Idx` sat in
+        // the table.
+        Some((inst_key, ClassVarSubst::Ty(solved_for_caller)))
+    }
+
     fn method_body_fresh(
         &mut self,
         class_name: &str,

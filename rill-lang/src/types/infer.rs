@@ -3646,15 +3646,189 @@ fn type_shape(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> Str
     }
 }
 
-/// Inline an instance body; see [`InlineCall`].
-/// Run `$e`, restoring the recursion guard's key on the ERROR path.
+/// Resolve the dictionary a METHOD call selects, by TYPING the instance body
+/// under the call's own types.
 ///
-/// The guard is a `HashSet` on the whole context, so a key left behind by a
-/// FAILED inlining makes every LATER, unrelated call of the same method report
-/// "recursive class method". MEASURED: `(1 :: Int) + (2 :: Integer)` fails to
-/// unify its operands inside the `Num` body and then reported
-/// `recursive class method '+' for type 'Int'` for that program, instead of the
-/// real `cannot unify Int with Integer` — and `Ratio`'s `Num` body poisoned
+/// This is the entry lowering asks for. It exists because the two passes are
+/// split by a snapshot that cannot answer this question: a body written in
+/// another module is lowered, not typed, so the types its free calls need were
+/// never computed — measured, `ixmap`'s `a ! f ix` reported "cannot resolve
+/// method `inRange` of `Ix`: the argument type is not concrete" from a program
+/// that imported `Data.Array`, while the SAME expression with its index
+/// annotated `:: Int` compiled.
+///
+/// The work is [`inline_instance_body`]'s, unchanged: bind the head arguments
+/// from `selector`, push the instance's context as a GIVEN, bind the method's
+/// parameters to `arg_vtys`, and type the body against `expected`. Nothing here
+/// is a second typing rule — a second rule is what the two passes already
+/// disagree about.
+///
+/// Returns the dictionary selector the body's own typing chose for `method`.
+pub(crate) fn dispatch_by_typing_body(
+    env: &TypeEnv,
+    from: ModuleId,
+    mode: Mode,
+    call: BodyTyping<'_>,
+) -> Result<
+    (
+        ValueTy,
+        Vec<((usize, usize), ValueTy)>,
+        Vec<crate::types::infer::DictSelection>,
+    ),
+    CompileError,
+> {
+    let BodyTyping {
+        class_name,
+        ty_name,
+        method,
+        cv_subst,
+        arg_vtys,
+        expected,
+        container,
+        call_site,
+    } = call;
+    // NOTHING HERE DECIDES WHAT THE CALL MEANS. The class, the instance and the
+    // class variable's substitution all come from whoever already selected this
+    // instance — the same values `infer_apply` hands `inline_instance_body`. A
+    // body-typing entry that re-derived them from the arguments would be a
+    // SECOND selection rule, and the two rules are what these two passes
+    // disagree about today.
+    let (class_var, sig) = {
+        let info = env
+            .class_owner_of(class_name)
+            .map(|(i, _)| i)
+            .ok_or_else(|| CompileError::Type {
+                msg: format!("class `{class_name}` is not declared"),
+                span: Span::new(0, 0),
+            })?;
+        let class_var = info.var.clone();
+        let sig = info
+            .methods
+            .iter()
+            .find(|(m, _)| m == method)
+            .map(|(_, s)| s.clone())
+            .ok_or_else(|| CompileError::Type {
+                msg: format!("class `{class_name}` declares no method `{method}`"),
+                span: Span::new(0, 0),
+            })?;
+        (class_var, sig)
+    };
+    let (_, params, body) =
+        env.resolve_method(method, ty_name, from)
+            .ok_or_else(|| CompileError::Type {
+                msg: format!("no instance of `{class_name}` for type `{ty_name}`"),
+                span: Span::new(0, 0),
+            })?;
+    let _ = selection_evidence(env, &cv_subst);
+    // `Ctx::for_module` shares the environment (`Rc`), so this costs a count
+    // bump rather than a copy of six symbol tables — which is what makes a
+    // per-body request affordable at all.
+    //
+    // THE CONTEXT IS THE TEXT'S. The body's free NAMES resolve in the module
+    // that WROTE it (§5.5.2) — `Tuple2`'s constructor `(,)` must be found in
+    // `Data.Ix`'s scope, not in whatever module happens to call it. Making the
+    // context the call site's broke exactly that: measured as
+    // ``unknown constructor `(,)` for `Idx` ``.
+    //
+    // The RECORD it produces still belongs to the CALLER, and that is handled by
+    // RETURNING it (see below) rather than by typing in the caller's scope.
+    let mut ctx = Ctx::for_module(std::rc::Rc::new(env.clone()), from, mode, &[], 0);
+    ctx.in_instance_body = true;
+    // THE INSTANCE IS ALREADY CHOSEN, so the SCOPES it was chosen in are what
+    // its context is asked of: the body's own module and the CALL SITE's. Both
+    // are explicit; nothing is inferred from a boolean, and a nested request
+    // inherits them (§4.3.2 — selection is global, the caller's types may be
+    // declared anywhere).
+    ctx.ctx_scopes = vec![call_site, ctx.module];
+    let outcome = inline_instance_body(
+        &mut ctx,
+        InlineCall {
+            class_name,
+            ty_name,
+            container: Some(&container),
+            method,
+            class_var: &class_var,
+            cv_subst,
+            sig: &sig,
+            body: &body,
+            params: &params,
+            arg_vtys,
+            param_bindings: ParamBindings::Arguments,
+            body_expected: expected,
+            span: body.span(),
+        },
+    );
+    // THE RECORD IS THE POINT OF THIS REQUEST.
+    //
+    // Typing the body is how its nested calls get resolved, and the ANSWER the
+    // caller needs is the span-keyed types it produced — lowering reads them to
+    // answer "what type is this subexpression" for the body it spliced in. The
+    // context above is the CALL SITE's for exactly this reason, but a `Ctx` is
+    // per-request and `env` is read-only here, so the record is RETURNED and the
+    // caller keeps it: measured, without this the index of a user `Ix` instance
+    // fell back to `concrete_or_double` and became `Double`.
+    //
+    // Only fully-resolved entries travel — a variable that was never solved
+    // names nothing to the caller.
+    let record: Vec<((usize, usize), ValueTy)> = ctx
+        .value_tys
+        .iter()
+        .filter_map(|(span, ty)| {
+            let resolved = ctx.subst.resolve_value(ty);
+            (!contains_unresolved(&resolved, &ctx.subst)).then_some((*span, resolved))
+        })
+        .collect();
+    // THE DICTIONARY SELECTIONS GO WITH THEM, and they are what LOWERING asks
+    // FIRST.
+    //
+    // `value_tys` is lowering's fallback ("what type is this span"); the
+    // decision of WHICH INSTANCE a call inside the body means is
+    // `dict_selections`, keyed by the same span, and lowering reads it before it
+    // ever consults a type (`recorded_selection` → `Self::value_ty_at`). Typing
+    // the body makes those decisions — `Ix` at `a := Idx`, `Ix` at `a := Idx`
+    // again for the nested `rangeSize` — and they were dropped with the context.
+    // Measured: the program's own selections (`234`, `243`) are recorded, the
+    // body's (`4536`) are not, so lowering re-derived the nested call from a
+    // type it had to guess.
+    //
+    // This is the mechanism rill already has: an instance is chosen where its
+    // type is concrete, and the CHOICE travels as data. Nothing here invents a
+    // second one.
+    let selections: Vec<crate::types::infer::DictSelection> = ctx.dict_selections.clone();
+    outcome.map(|ty| (ty, record, selections))
+}
+
+pub(crate) struct BodyTyping<'a> {
+    /// The class declaring the method.
+    pub class_name: &'a str,
+    /// The instance KEY that was selected (`Int`, `Tuple2`).
+    pub ty_name: &'a str,
+    pub method: &'a str,
+    /// How the class variable was solved at the call site.
+    pub cv_subst: ClassVarSubst,
+    /// The call-site type of each argument, in order.
+    pub arg_vtys: &'a [ValueTy],
+    /// The expected type of the body.
+    pub expected: Option<ValueTy>,
+    /// The type the CALL selects the instance with (its selector argument).
+    ///
+    /// NOT the same as `cv_subst`: for an arity-0 class the substitution solves
+    /// the class VARIABLE (`i := Idx`), while the instance head is bound from the
+    /// applied type the argument actually has (`Tuple2 Idx Idx` → `a := Idx,
+    /// b := Idx`). Passing the solved variable here made `bind_constraint_instance`
+    /// look for head argument `a` in a type that has none — measured as
+    /// "head argument `a` of `Tuple2` is not concrete at the call site".
+    pub container: ValueTy,
+    /// The module the CALL was written in.
+    ///
+    /// The instance's CONTEXT is discharged against this scope as well as the
+    /// body's own (§4.3.2: selection is global, so the caller's types may be
+    /// declared anywhere). Without it a body written in `Data.Ix` could not see
+    /// an `Ix` instance the PROGRAM declares — measured, and it is the only
+    /// reason this is not simply the body's module.
+    pub call_site: ModuleId,
+}
+
 /// `(1::Integer) + 2` the same way once the typed `Eq`/`Ord` bodies landed.
 macro_rules! guarded_inline {
     ($ctx:expr, $key:expr, $e:expr) => {
