@@ -7752,7 +7752,33 @@ fn contains_unresolved(t: &ValueTy, subst: &Subst) -> bool {
 /// resolve by picking a type.
 fn group_type_vars(ctx: &Ctx, group: &HashSet<String>) -> HashSet<TypeVarId> {
     let mut out = HashSet::new();
-    for (name, scheme) in ctx.decls.iter() {
+    // ONLY THIS GROUP'S schemes (Haskell 2010 §4.5.5: the variables FREE IN THE
+    // TYPES OF THE GROUP being generalised).
+    //
+    // `ctx.decls` is EVERY VISIBLE scheme — not just the group's. That includes
+    // the Prelude, which §5.6.1 imports into every module: its definitions are
+    // in scope and their schemes are legitimately part of the environment. So
+    // the distinction here is NOT "another module"; it is GROUP MEMBERSHIP, and
+    // an imported name is simply not a member.
+    //
+    // MEASURED, and the reason this filter exists: the Prelude's
+    // `flip :: (a -> b -> c) -> b -> a -> c` holds `vars=[129,128,130]`, and
+    // while the program was typed all three resolved through the shared
+    // substitution to the program's `Var(110)` — the element type its `==`
+    // compares. Counting them marked `Var(110)` "fixed" (present in the
+    // group's own types), so `default_residuals` skipped it, the
+    // `Eq (Array i e)` context's `Eq e` was never discharged, and the recorded
+    // evidence stayed `Eq (Array (Tuple2 Var Var) Var)` — the "argument type is
+    // not concrete" refusal (OD-178).
+    //
+    // The quantifiers of a scheme that is not a group member belong to whatever
+    // call site instantiated them; that they currently share an id with a live
+    // variable is an artefact of one substitution, not a statement that the
+    // variable is already determined. This keeps the OTHER direction intact: a
+    // group member's own generalisation (`foo x = x + x` → `Num a => a -> a`)
+    // still fixes its variable, which is what lets `bar = foo 42` default it to
+    // `Integer` at the use site instead of pinning it at the definition.
+    for (name, scheme) in ctx.decls.iter().filter(|(n, _)| group.contains(n.as_str())) {
         // A binder this group is generalizing is not yet part of the enclosing
         // environment: the group IS what is being typed, so its own inferred
         // type cannot make its variables unambiguous. Counting it would mean
