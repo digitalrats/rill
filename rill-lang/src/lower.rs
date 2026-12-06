@@ -4368,22 +4368,44 @@ impl<'a> Lowerer<'a> {
                             };
                             let cv_var = self.next_tyvar;
                             self.next_tyvar += 1;
-                            let Some((ty_name, cv_subst)) =
-                                crate::types::infer::method_dispatch_key(
-                                    self.env,
-                                    self.module,
+                            let dispatch = crate::types::infer::method_dispatch_key(
+                                self.env,
+                                self.module,
+                                &class_name,
+                                &class_var,
+                                sig,
+                                &exp,
+                                cv_var,
+                                || {
+                                    let v = self.next_tyvar;
+                                    self.next_tyvar += 1;
+                                    ValueTy::Var(v)
+                                },
+                            )
+                            // THE BODY ANSWERS FOR ITSELF when no key can be
+                            // built from the expectation.
+                            //
+                            // `exp` here is `m b` with `m` still a variable: the
+                            // instance's class variable is fixed by the ENCLOSING
+                            // context, not by anything this call carries. Typing
+                            // the body under its OWN instance is precisely the
+                            // missing judgement — `dispatch_from_body_typing`,
+                            // whose own doc calls it "the entry lowering asks
+                            // for".
+                            .or_else(|| {
+                                self.dispatch_from_body_typing(
+                                    name,
                                     &class_name,
                                     &class_var,
                                     sig,
+                                    self.module,
+                                    *span,
+                                    call_args,
                                     &exp,
-                                    cv_var,
-                                    || {
-                                        let v = self.next_tyvar;
-                                        self.next_tyvar += 1;
-                                        ValueTy::Var(v)
-                                    },
+                                    expected,
                                 )
-                            else {
+                            });
+                            let Some((ty_name, cv_subst)) = dispatch else {
                                 return Err(CompileError::Type {
                                     msg: format!(
                                         "cannot resolve method `{name}` of `{class_name}`: the expected type is not concrete"
