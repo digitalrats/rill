@@ -520,11 +520,19 @@ fn signal_input_builtin_legacy_call_style_sugar() {
     // headerless file IS `module Main` (Haskell 2010 §5.1), whose `main` owes
     // `IO t`, so the entry contract would answer about the entry instead of the
     // FFI typing these cases measure.
+    // A LOCALLY DECLARED `foreign fn` under a name of its own.
+    //
+    // It must not be `onepole`: `Rill` exports that name, so restating it here
+    // makes the occurrence AMBIGUOUS (§5.5.2), and GHC 9.10.3 refuses exactly
+    // that — measured: a local `foo` beside an imported `foo` is
+    // `Ambiguous occurrence 'foo'`, naming both. A distinct name keeps the
+    // question this test asks (does a program's OWN `foreign` declaration type a
+    // call?) while `square` still comes from the imported catalog.
     let src = r"
         module Test where
         import Rill;
-        foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
-        main = onepole 200.0 (square 0.0 1.0 0.0);
+        foreign my_ff : Double -> FixedBuffer Double -> FixedBuffer Double;
+        main = my_ff 200.0 (square 0.0 1.0 0.0);
     ";
     let toks = crate::lexer::tokenize(src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
