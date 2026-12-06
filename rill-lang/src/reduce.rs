@@ -473,9 +473,14 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
         Expr::Do { stmts, result, .. } => {
             for st in stmts {
                 match st {
-                    crate::ast::DoStmt::Bind(_, x)
-                    | crate::ast::DoStmt::Let(_, x)
-                    | crate::ast::DoStmt::Stmt(x) => f(x),
+                    crate::ast::DoStmt::Bind(_, x) | crate::ast::DoStmt::Stmt(x) => f(x),
+                    crate::ast::DoStmt::Let(ds) => {
+                        for d in ds {
+                            if !d.is_type_declaration() {
+                                f(d.body());
+                            }
+                        }
+                    }
                 }
             }
             f(result);
@@ -519,9 +524,12 @@ fn result_node_count(stmts: &[crate::ast::DoStmt]) -> usize {
     stmts
         .iter()
         .map(|st| match st {
-            crate::ast::DoStmt::Bind(_, e)
-            | crate::ast::DoStmt::Let(_, e)
-            | crate::ast::DoStmt::Stmt(e) => expr_nodes(e),
+            crate::ast::DoStmt::Bind(_, e) | crate::ast::DoStmt::Stmt(e) => expr_nodes(e),
+            crate::ast::DoStmt::Let(ds) => ds
+                .iter()
+                .filter(|d| !d.is_type_declaration())
+                .map(|d| expr_nodes(d.body()))
+                .sum(),
         })
         .sum()
 }
@@ -1653,17 +1661,6 @@ fn reduce_expr(
     }
 }
 
-fn merge_contexts(
-    outer: &HashMap<String, Decl>,
-    inner: &HashMap<String, Decl>,
-) -> HashMap<String, Decl> {
-    let mut merged = outer.clone();
-    for (k, v) in inner {
-        merged.insert(k.clone(), v.clone());
-    }
-    merged
-}
-
 /// β-reduce all user-defined function calls in the program, keeping references
 /// to closed top-level definitions (`cafs`) un-inlined.
 ///
@@ -1828,13 +1825,26 @@ mod tests {
     use crate::types::infer::infer_module;
 
     fn reduced_body(src: &str) -> Expr {
+        // THE MODE IS PART OF THE QUESTION.
+        //
+        // Inlining an arity-0 top-level definition is a REALTIME behaviour: the
+        // acyclic, thunk-free track has no reason to keep a shared reference. A
+        // CAF is DEFINED as a zero-λ binding, so under Haskell 2010 the same
+        // definition (`sq x = x * x` builds a λ) is NOT a CAF and is left alone.
+        // These tests are about the inlining decision, so they ask for the mode
+        // that makes the decision — asking for the default made them measure
+        // whichever mode happened to be default.
+        //
         // A headerless file IS `module Main` (Haskell 2010 §5.1), whose scalar
         // `main` owes `IO t` — the ENTRY contract trips before the rewriting
         // these tests exist to exercise. Declaring a LIBRARY module sidesteps it
         // for the same reason `caf_names` does.
-        let src = format!("module Test where\n{src}");
+        let src = fixture_src(src);
         let tokens = tokenize(&src).unwrap();
-        let program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        let mut program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        // `Rill` is an ordinary module the source IMPORTS (§5.3); these fixtures
+        // spell only their own declarations.
+        crate::add_catalog_import(&mut program);
         let typed = infer_module(&program, program.mode).unwrap();
         let reduced = reduce(&program, &typed.type_env, typed.module);
         let main = reduced.decl_named("main").unwrap();
@@ -1847,10 +1857,23 @@ mod tests {
     /// these tests: a file with none IS `module Main` (Haskell 2010 §5.1), so a
     /// scalar `main` in it owes `IO t` and every reduce test would trip the
     /// ENTRY contract before reaching the rewriting this module exists to do.
+    /// The source these fixtures parse: a LIBRARY module under `realtime`.
+    ///
+    /// The mode is part of the fixture because the inlining contract these tests
+    /// pin belongs to it (an arity-0 binding is a CAF only on the thunk-free
+    /// track). Built in ONE place so the CAF set and the program can never be
+    /// typed under different modes.
+    fn fixture_src(body: &str) -> String {
+        format!("{{-# MODE realtime #-}}\nmodule Test where\n{body}")
+    }
+
     fn caf_names(src: &str) -> std::collections::HashSet<String> {
-        let src = format!("module Test where\n{src}");
+        let src = fixture_src(src);
         let tokens = tokenize(&src).unwrap();
-        let program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        let mut program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        // `Rill` is an ordinary module the source IMPORTS (§5.3); these fixtures
+        // spell only their own declarations.
+        crate::add_catalog_import(&mut program);
         let typed = infer_module(&program, program.mode).unwrap();
         // The CAF set as a test fixture: a projection of THIS module's schemes.
         let names: Vec<String> = typed
@@ -1866,11 +1889,20 @@ mod tests {
     fn reduced_with_cafs(src: &str) -> Module {
         // Same LIBRARY module as `caf_names` — the CAF set and the program must
         // be typed in the SAME module, or every name in the set is unknown.
-        let src = format!("module Test where\n{src}");
+        // `realtime` for the same reason `reduced_body` asks for it: these tests
+        // pin the INLINING contract, and under Haskell 2010 an arity-0 binding is
+        // a lambda rather than a CAF.
+        let src = fixture_src(src);
         let tokens = tokenize(&src).unwrap();
-        let program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        let mut program = parser::parse(&tokens, src.as_bytes()).unwrap();
+        // `Rill` is an ordinary module the source IMPORTS (§5.3); these fixtures
+        // spell only their own declarations.
+        crate::add_catalog_import(&mut program);
         let typed = infer_module(&program, program.mode).unwrap();
-        let cafs = caf_names(src.strip_prefix("module Test where\n").unwrap_or(&src));
+        let cafs = caf_names(
+            src.strip_prefix("{-# MODE realtime #-}\nmodule Test where\n")
+                .unwrap_or(&src),
+        );
         reduce_with_cafs(&program, &typed.type_env, typed.module, &|n: &str| {
             cafs.contains(n)
         })

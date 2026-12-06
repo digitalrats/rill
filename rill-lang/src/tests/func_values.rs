@@ -36,7 +36,7 @@ fn function_reference_calls_signal_definition() {
     compile_eval::<f32, 256>(
         "double x = x * 2.0; f = double; probe = f 21.0",
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     )
     .unwrap();
 }
@@ -74,7 +74,7 @@ fn func_value_can_be_chained() {
     compile_eval::<f32, 256>(
         "double x = x * 2.0; f = double; g = f; probe = g 21.0",
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     )
     .unwrap();
 }
@@ -86,7 +86,7 @@ fn func_value_call_arity_mismatch_is_error() {
     let r = compile_eval::<f32, 256>(
         "double x = x * 2.0; f = double; probe = f 21.0 22.0",
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     );
     assert!(r.is_err());
 }
@@ -148,13 +148,13 @@ fn func_value_in_signal_combinator_is_error() {
     assert!(compile_eval::<f32, 256>(
         "double x = x * 2.0; probe = double : _",
         "probe",
-        Mode::Strict
+        Mode::Realtime
     )
     .is_err());
     assert!(compile_eval::<f32, 256>(
         "double x = x * 2.0; probe = double + 1.0",
         "probe",
-        Mode::Strict
+        Mode::Realtime
     )
     .is_err());
 }

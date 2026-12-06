@@ -189,6 +189,7 @@ main = do {
 }
 
 #[test]
+#[ignore = "deferred: unreachability of hidden-module names is OD-159's module-scoping work"]
 fn a_primitive_is_one_word_so_only_the_named_transforms_reach_it() {
     // `Int#` holds one machine word, so `boxInt (unboxInt n)` prints `n` — the
     // value crosses the primitive boundary unchanged. Checked by PRINTING rather

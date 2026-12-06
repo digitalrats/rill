@@ -541,15 +541,18 @@ A program selects its evaluation contract with a module pragma or an API key.
 from n = cons n (from (n + 1.0));
 ```
 
-- **`strict`** (default) — the current behavior: eager value track, recursion is
-  rejected at compile time, and only finite data exists. Existing programs are
-  unaffected.
-- **`complete`** — the lazy value track: call-by-need evaluation, Haskell-style
+- **`complete`** (**default**) — Haskell 2010 proper: call-by-need evaluation,
   recursion (all top-level definitions are recursive; mutual recursion and
-  `let`/`where` bindings included), and infinite structures.
+  `let`/`where` bindings included), and infinite structures. This is the
+  language rill implements, so a source that writes no pragma gets it.
+- **`realtime`** — the OPT-IN hard real-time restriction: eager value track, no
+  thunk cells on the hot path, a statically bounded call stack, and recursion
+  rejected at compile time. A program selects it when it needs those guarantees.
 
-The mode is selected by a `{-# MODE strict|complete #-}` pragma at the top of
-the source (the file's pragma wins over the API key), or via the compile API:
+The mode is selected by a `{-# MODE realtime|complete #-}` pragma at the top of
+the source (the file's pragma wins over the API key), or via the compile API.
+`realtime` is the only value that changes anything, because the language is the
+default; `complete` is accepted as an explicit way to say so.
 
 ```rust,no_run
 use rill_lang::compile_with_mode;

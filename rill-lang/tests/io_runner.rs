@@ -64,7 +64,10 @@ fn bounded_memory_overflow_is_a_clean_error() {
     // failure path (a fault, a missing `main`, an internal invariant) does not
     // satisfy it.
     let mut r = runner(
+        // A user `from` beside the Prelude's is `Ambiguous occurrence` (GHC
+        // 9.10.3, measured), so §5.6.2's `hiding` makes the redefinition legal.
         r"{-# MODE complete #-}
+import Prelude hiding (from);
 from n = cons n (from (n + 1.0));
 main = do { xs <- fromList (from 0.0); return () };
 ",

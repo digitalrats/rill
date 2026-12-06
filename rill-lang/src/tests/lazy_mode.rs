@@ -15,6 +15,13 @@ fn eval_complete(src: &str) -> (WorldState<f32, 256>, crate::arena::ArenaRef) {
         .rsplit_once("probe = ")
         .expect("the source must bind `probe` to the evaluated expression");
     let expr = expr.trim_end_matches(';').trim();
+    // NO explicit imports here: the auto-imports are what these tests exercise.
+    // Naming a module SUPPRESSES its automatic import (§5.6.1, "imported
+    // automatically … if and only if it is not imported with an explicit import
+    // declaration"), and naming `RLC.lazy` alone silently dropped the Prelude
+    // surface (measured: `unknown identifier 'from'`). A test that DECLARES a
+    // name the Prelude also declares is the one case that needs the §5.6.2
+    // escape hatch, and it writes `hiding` into its own source.
     let ffi = crate::ffi::ForeignRegistry::<f32>::new();
     let prog = eval_mode::<256>(decls, expr, ffi, Mode::Complete)
         .expect("the program must compile and run");
@@ -24,7 +31,7 @@ fn eval_complete(src: &str) -> (WorldState<f32, 256>, crate::arena::ArenaRef) {
 
 #[test]
 fn recursion_rejected_in_strict() {
-    assert!(compile_eval::<f32, 256>("a = a; probe = a", "probe", Mode::Strict).is_err());
+    assert!(compile_eval::<f32, 256>("a = a; probe = a", "probe", Mode::Realtime).is_err());
 }
 
 #[test]
@@ -91,6 +98,8 @@ fn complete_from_infinite_cons() {
     // `from` produces an infinite lazy cons list; `head`/`tail` force elements.
     // take 3 (from 10) -> [10, 11, 12]; head of the 3rd tail is 12.
     let src = r"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (from)
 from n = cons n (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 probe = headv (tail (tail (tail (from 10.0))));";
@@ -116,7 +125,7 @@ probe = case head (cons 1.0 []) of { Nothing -> 0.0; Just x -> x }";
 #[test]
 fn simple_headv_def_parses() {
     let src = "headv xs = head xs\nprobe = headv (cons 1.0 [])";
-    match compile_eval::<f32, 256>(src, "probe", Mode::Strict) {
+    match compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
         Ok(_) => {}
         Err(e) => panic!("simple headv def must parse, got: {e}"),
     }
@@ -126,7 +135,7 @@ fn simple_headv_def_parses() {
 fn headv_match_def_parses() {
     let src = r"headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x }
 probe = headv (cons 1.0 [])";
-    match compile_eval::<f32, 256>(src, "probe", Mode::Strict) {
+    match compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
         Ok(_) => {}
         Err(e) => panic!(r"headv case def must parse, got: {e}"),
     }
@@ -134,7 +143,10 @@ probe = headv (cons 1.0 [])";
 
 #[test]
 fn complete_from_produce_cons() {
-    let src = "{-# MODE complete #-}\nfrom n = cons n (from (n + 1.0));\nprobe = from 10.0;";
+    // A program's own `from` beside the Prelude's is `Ambiguous occurrence`
+    // (GHC 9.10.3, measured), so §5.6.2's escape hatch names the module it
+    // hides the name from: `import Prelude hiding (from)`.
+    let src = "{-# MODE complete #-}\nimport Prelude hiding (from)\nfrom n = cons n (from (n + 1.0));\nprobe = from 10.0;";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
@@ -158,7 +170,9 @@ fn complete_lazy_cons_finite() {
 
 #[test]
 fn complete_from_head() {
-    let src = "{-# MODE complete #-}\nfrom n = cons n (from (n + 1.0));\nprobe = head (from 10.0);";
+    // See `complete_from_produce_cons`: the program's own `from` needs the
+    // §5.6.2 `hiding` escape hatch.
+    let src = "{-# MODE complete #-}\nimport Prelude hiding (from)\nfrom n = cons n (from (n + 1.0));\nprobe = head (from 10.0);";
     let (prog, v) = eval_complete(src);
     // `Just` is tag 1 (§6.1.8 declaration order).
     match prog.arena().get(v).unwrap() {
@@ -229,6 +243,8 @@ fn complete_nth_with_list_param_recursive() {
     // thunk (complete mode never β-reduces calls — including calls from main),
     // so `nth (from 10.0) 2.0` suspends and recurses through the shared cell.
     let src = r"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (from)
 from n = cons n (from (n + 1.0));
 nth xs k = if k == 0.0 then case (head xs) of { Nothing -> 0.0; Just x -> x } else nth (tail xs) (k - 1.0);
 probe = nth (from 10.0) 2.0;";
@@ -246,6 +262,8 @@ fn complete_take_self_recursive_list() {
     // `take` recurses on a List param and produces a list result; the
     // recursive call suspends as a thunk.
     let src = r"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (from, take)
 from n = cons n (from (n + 1.0));
 take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
 probe = take 2.0 (from 10.0);";
@@ -263,6 +281,8 @@ fn complete_let_binding_is_lazy_thunk() {
     // A `let` binding in complete mode suspends as a thunk: xs = from 10 is
     // forced by headv/tail on demand.
     let src = r"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (from)
 from n = cons n (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 probe = let xs = from 10.0 in headv (tail (tail xs));";
@@ -311,6 +331,8 @@ probe = case (head (tail (tail (tail (tail fibs))))) of { Nothing -> 0.0; Just x
 #[test]
 fn complete_repeat_take() {
     let src = r"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (repeat, take)
 repeat x = cons x (repeat x);
 take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
 probe = take 3.0 (repeat 42.0);";
@@ -326,6 +348,8 @@ probe = take 3.0 (repeat 42.0);";
 #[test]
 fn complete_iterate_take() {
     let src = r"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (iterate, take)
 iterate f x = cons x (iterate f (f x));
 take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
 probe = take 4.0 (iterate (\x -> x + 1.0) 0.0);";
@@ -366,6 +390,8 @@ fn complete_shared_thunk_forced_once() {
     // x = from 10; body uses x twice — the shared let thunk is forced once and
     // memoized (call-by-need), so both uses observe the same list head.
     let src = r"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (from)
 from n = cons n (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 probe = headv (let x = from 10.0 in x);";

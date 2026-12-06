@@ -31,7 +31,7 @@ fn twice_applies_twice() {
 #[test]
 fn recursion_is_rejected() {
     // f = fn x -> f x  -> compile error (acyclic contract)
-    let res = compile_eval::<f32, 256>(r"f = \x -> f x; probe = f 1.0", "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(r"f = \x -> f x; probe = f 1.0", "probe", Mode::Realtime);
     assert!(res.is_err());
 }
 
@@ -41,7 +41,7 @@ fn mutual_recursion_is_rejected() {
     let res = compile_eval::<f32, 256>(
         r"g = \n -> h n; h = \m -> g m; probe = g 1.0",
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     );
     assert!(res.is_err());
 }
@@ -53,7 +53,7 @@ fn omega_combinator_is_compile_error() {
     // contract must reject it with a clean compile error, never a compiler
     // crash (regression: self-application cycled the value unification and
     // overflowed the stack).
-    let res = compile_eval::<f32, 256>(r"make = \f -> f f; probe = 1.0", "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(r"make = \f -> f f; probe = 1.0", "probe", Mode::Realtime);
     assert!(res.is_err());
 }
 
@@ -64,10 +64,16 @@ fn map_combinator_over_fixed_shape() {
     // A LIBRARY module: `main` below is a probe binding holding a record, not
     // the `Main` entry (`main :: IO t`, Haskell 2010 §5.1 — GHC rejects the
     // headerless form with «Couldn't match expected type 'IO t'»).
-    let prog = run(r"data Tuple2 = Tuple2 { x :: Double, y :: Double };
-         pair_map = \f -> \p -> Tuple2 { x = f p.x, y = f p.y };
+    // The record is named `Pair`, NOT `Tuple2`: GHC 9.10.3 has no `Tuple2` in
+    // scope (measured: `:i Tuple2` is `Not in scope`), so a program declaring
+    // one is fine THERE — but rill's pair type IS `Tuple2`, and a declaration of
+    // that name collides with it (OD-160's resolution reports the collision).
+    // What this test measures is the COMBINATOR, not the spelling, so the
+    // record takes a name the language does not already use.
+    let prog = run(r"data Pair = Pair { x :: Double, y :: Double };
+         pair_map = \f -> \p -> Pair { x = f p.x, y = f p.y };
          double = \x -> x * 2.0;
-         probe = pair_map double (Tuple2 { x = 1.0, y = 2.0 })");
+         probe = pair_map double (Pair { x = 1.0, y = 2.0 })");
     let v = prog.result().unwrap();
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Sum(_, fields) => {

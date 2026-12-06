@@ -133,17 +133,6 @@ pub fn is_unlifted_primitive(name: &str) -> bool {
     matches!(name, "Int#" | "Double#" | "Char#" | "ByteArray#")
 }
 
-/// Whether `name` is a REPRESENTATION name — an unlifted type or a primitive
-/// value constructor — as opposed to a lifted type the LANGUAGE gives a program.
-///
-/// Haskell 2010 §6.1 lets a program write `Int` and never `Int#`, so these names
-/// must not cross out of the compiler's own modules.
-pub fn is_representation_name(name: &str) -> bool {
-    name.ends_with('#')
-        || name.starts_with("__")
-        || matches!(name, "I#" | "D#" | "C#" | "IS" | "IP" | "IN")
-}
-
 impl Compiler {
     /// The `data` SHAPES the compiler supplies, by name.
     ///

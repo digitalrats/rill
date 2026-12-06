@@ -25,7 +25,7 @@ fn run(src: &str) -> String {
 /// ran each action twice (OD-1). Measured fixed: `do { write "a"; write "b" }`
 /// prints `["a","b"]` in BOTH modes, so an expectation is never doubled.
 fn run_strict(src: &str) -> String {
-    let src = format!("{{-# MODE strict #-}}\n{src}");
+    let src = format!("{{-# MODE realtime #-}}\n{src}");
     let mut prog = rill_lang::ProgramRunner::<f32, 256>::from_source(
         &src,
         rill_lang::WorldConfig {

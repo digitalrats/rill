@@ -35,7 +35,7 @@ fn stdout_of(src: &str) -> Vec<String> {
 #[test]
 fn a_do_block_writes_each_statement_once_in_strict_mode() {
     assert_eq!(
-        stdout_of("{-# MODE strict #-}\nmain = do { write (Just \"a\") stdout; write (Just \"b\") stdout; return () };"),
+        stdout_of("{-# MODE realtime #-}\nmain = do { write (Just \"a\") stdout; write (Just \"b\") stdout; return () };"),
         vec!["a".to_string(), "b".to_string()],
         "GHC: a do block writes each statement once"
     );
@@ -46,7 +46,7 @@ fn a_do_block_writes_each_statement_once_in_strict_mode() {
 #[test]
 fn both_modes_write_the_same_lines() {
     let strict =
-        stdout_of("{-# MODE strict #-}\nmain = do { write (Just \"x\") stdout; return () };");
+        stdout_of("{-# MODE realtime #-}\nmain = do { write (Just \"x\") stdout; return () };");
     let complete =
         stdout_of("{-# MODE complete #-}\nmain = do { write (Just \"x\") stdout; return () };");
     assert_eq!(strict, complete, "the modes must not differ in output");
@@ -61,7 +61,7 @@ fn a_let_used_twice_runs_its_rhs_once() {
     // `s` is bound once and used twice; if the binding inlined, the action
     // would run twice.
     assert_eq!(
-        stdout_of("{-# MODE strict #-}\nmain = do { let s = write (Just \"a\") stdout; s; s; return () };"),
+        stdout_of("{-# MODE realtime #-}\nmain = do { let { s = write (Just \"a\") stdout }; s; s; return () };"),
         vec!["a".to_string(), "a".to_string()],
         "two USES of `s` must run the bound action twice — but binding it must \
          not add a third run"
@@ -73,7 +73,7 @@ fn a_let_used_twice_runs_its_rhs_once() {
 fn a_three_statement_do_block_writes_three_lines() {
     assert_eq!(
         stdout_of(
-            "{-# MODE strict #-}\nmain = do { write (Just \"1\") stdout; write (Just \"2\") stdout; write (Just \"3\") stdout; return () };"
+            "{-# MODE realtime #-}\nmain = do { write (Just \"1\") stdout; write (Just \"2\") stdout; write (Just \"3\") stdout; return () };"
         ),
         vec!["1".to_string(), "2".to_string(), "3".to_string()]
     );

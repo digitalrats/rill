@@ -6,10 +6,15 @@ use rill_lang::ffi::ForeignRegistry;
 
 #[test]
 fn deep_non_tail_recursion_same_result() {
+    // §9 makes `take`'s count an `Int` (`take :: Int -> [a] -> [a]`; GHC rejects
+    // `take 3.0` with `No instance for Fractional Int`), and a user `take`
+    // beside the Prelude's is `Ambiguous occurrence` — so §5.6.2's `hiding` is
+    // required for the redefinition.
     let src = r#"{-# MODE complete #-}
-take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+import Prelude hiding (take, from);
+take n xs = if n == 0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1) (tail xs));
 from n = cons n (from (n + 1.0));
-main = do { xs <- fromList (take 3.0 (from 10.0));
+main = do { xs <- fromList (take 3 (from 10.0));
     ys <- toList xs;
     write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
     return () };

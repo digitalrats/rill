@@ -8,8 +8,7 @@ use common::*;
 
 /// The module a hand-built foreign signature is declared in: the FFI catalog.
 fn catalog(env: &TypeEnv) -> ModuleId {
-    env.module_named("foreign-catalog")
-        .expect("the FFI catalog exists")
+    env.module_named("Rill").expect("the FFI catalog exists")
 }
 
 #[test]
@@ -65,6 +64,7 @@ fn foreign_fn_in_brace_where_block_parses() {
     // fail with "expected Semi, found Ident(x)".
     let src = r"
         module Test where
+        import Rill;
         main = x where { foreign biquad : FixedBuffer Double -> FixedBuffer Double; x = 1.0; }
     ";
     let toks = crate::lexer::tokenize(src).unwrap();
@@ -238,6 +238,7 @@ fn foreign_fn_types_as_signal_arrow() {
     // FFI typing these cases measure.
     let src = r"
         module Test where
+        import Rill;
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -294,6 +295,7 @@ fn foreign_fn_lowers_to_callblock() {
     // FFI typing these cases measure.
     let src = r"
         module Test where
+        import Rill;
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -451,6 +453,7 @@ fn foreign_fn_runs_end_to_end() {
     // FFI typing these cases measure.
     let src = r"
         module Test where
+        import Rill;
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -476,6 +479,7 @@ fn foreign_fn_not_registered_is_compile_error() {
     // FFI typing these cases measure.
     let src = r"
         module Test where
+        import Rill;
         foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = gain 0.5 (square 0.0 1.0 0.0);
     ";
@@ -497,6 +501,7 @@ fn builtin_catalog_is_auto_registered() {
     // 0-input IO program.
     let src = r#"
         module Test where
+        import Rill;
         main = sine 440.0 1.0 0.0;
     "#;
     let toks = crate::lexer::tokenize(src).unwrap();
@@ -517,6 +522,7 @@ fn signal_input_builtin_legacy_call_style_sugar() {
     // FFI typing these cases measure.
     let src = r"
         module Test where
+        import Rill;
         foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = onepole 200.0 (square 0.0 1.0 0.0);
     ";
@@ -555,6 +561,7 @@ fn combinator_sugar_binds_both_seq_operands() {
     // as a value program (arity_in 0, arity_out 1).
     let src = r#"
         module Test where
+        import Rill;
         main = onepole 1000.0 (onepole 200.0 (square 0.0 1.0 0.0));
     "#;
     let toks = crate::lexer::tokenize(src).unwrap();
@@ -572,6 +579,7 @@ fn combinator_sugar_rewrites_where_block_defs() {
     // as a value program.
     let src = r#"
         module Test where
+        import Rill;
         main = x where { x = onepole 200.0 (square 0.0 1.0 0.0); }
     "#;
     let toks = crate::lexer::tokenize(src).unwrap();
@@ -590,6 +598,7 @@ fn combinator_sugar_lowers_positionally() {
 
     let src = r#"
         module Test where
+        import Rill;
         main = onepole 200.0 (square 0.0 1.0 0.0);
     "#;
     let toks = crate::lexer::tokenize(src).unwrap();
@@ -608,9 +617,7 @@ fn builtin_catalog_registers_record_data_types() {
     // needs register as `data` declarations, owned by the module that declares
     // them. The shape is read through OWNERSHIP: `data_of` from the catalog.
     let env = TypeEnv::with_builtins();
-    let catalog = env
-        .module_named("foreign-catalog")
-        .expect("the FFI catalog exists");
+    let catalog = env.module_named("Rill").expect("the FFI catalog exists");
     for name in ["EqBand", "EqConfig"] {
         assert!(
             env.data_of(name, catalog).is_some(),
@@ -757,6 +764,7 @@ fn record_default_ffi_applies() {
     // the legacy `EqBand` defaults (`freq: 1000.0`) — not silently 0.0.
     let src = r#"
         module Test where
+        import Rill;
         main = eq_parametric (EqConfig { bands = [ EqBand { q = 2.0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let toks = crate::lexer::tokenize(src).unwrap();
@@ -778,6 +786,7 @@ fn band_list_flattens_band_fields() {
     // order into the folded param list.
     let src = r#"
         module Test where
+        import Rill;
         main = eq_parametric (EqConfig { bands = [ EqBand { freq = 1000.0, q = 1.0, gain_db = 0.0, band_type = 0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let toks = crate::lexer::tokenize(src).unwrap();
@@ -840,6 +849,7 @@ fn eq_parametric_ffi_end_to_end() {
 
     let src = r#"
         module Test where
+        import Rill;
         main = eq_parametric (EqConfig { bands = [ EqBand { freq = 1000.0, q = 1.0, gain_db = 0.0, band_type = 0 } ] }) (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -926,6 +936,7 @@ fn digital_effects_ffi_end_to_end() {
 
     let src = r#"
         module Test where
+        import Rill;
         main = delay 0.1 0.3 0.5 (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -956,6 +967,7 @@ fn digital_effects_distortion_runs() {
 
     let src = r#"
         module Test where
+        import Rill;
         main = distortion 2.0 1.0 (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -994,6 +1006,7 @@ fn digital_effects_limiter_runs() {
 
     let src = r#"
         module Test where
+        import Rill;
         main = limiter (-6.0) 0.1 (square 0.0 1.0 0.0);
     "#;
     let (decls, expr) = src
@@ -1294,6 +1307,7 @@ fn eq_parametric_ffi_two_bands() {
 
     let src = r#"
         module Test where
+        import Rill;
         main = eq_parametric (EqConfig { bands = [
             EqBand { freq = 1000.0, q = 1.0, gain_db = 0.0, band_type = 0 },
             EqBand { freq = 3000.0, q = 1.0, gain_db = -3.0, band_type = 4 }

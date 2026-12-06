@@ -16,7 +16,7 @@ fn accepts(decls: &str, entry: &str, mode: Mode) -> bool {
 /// The verdict pair for one program: (`Strict`, `Complete`).
 fn verdict(decls: &str, entry: &str) -> (bool, bool) {
     (
-        accepts(decls, entry, Mode::Strict),
+        accepts(decls, entry, Mode::Realtime),
         accepts(decls, entry, Mode::Complete),
     )
 }
@@ -160,7 +160,7 @@ use crate::types::ty::{ModuleId, Selected, TypeEnv, ValueTy};
 /// The widest reading scope `with_builtins` builds.
 fn top_scope(env: &TypeEnv) -> ModuleId {
     env.module_named("lazy-prelude")
-        .or_else(|| env.module_named("prelude"))
+        .or_else(|| env.module_named("Prelude"))
         .expect("the registry has a top prelude module")
 }
 
@@ -171,7 +171,7 @@ fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
     let from = env
         .modules
         .iter()
-        .find(|(_, m)| m.name == "prelude")
+        .find(|(_, m)| m.name == "Prelude")
         .map(|(id, _)| *id)
         .expect("the prelude module exists");
     let info = env.class_of("Num", top_scope(&env)).expect("Num exists");
@@ -245,7 +245,7 @@ fn a_class_with_several_instances_selects_by_argument() {
         None,
         env.modules
             .iter()
-            .find(|(_, m)| m.name == "prelude")
+            .find(|(_, m)| m.name == "Prelude")
             .map(|(id, _)| *id)
             .expect("the prelude module exists"),
         || {

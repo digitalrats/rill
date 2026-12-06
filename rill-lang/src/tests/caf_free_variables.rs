@@ -190,7 +190,7 @@ fn user_function_captures_shared_free_variable() {
 /// A self-referential CAF is a compile error, not a crash.
 #[test]
 fn recursive_caf_is_a_compile_error() {
-    let res = compile_eval::<f32, 256>("a = a; main = a", "main", Mode::Strict);
+    let res = compile_eval::<f32, 256>("a = a; main = a", "main", Mode::Realtime);
     assert!(
         res.is_err(),
         "self-recursive CAF must be rejected, not crash"

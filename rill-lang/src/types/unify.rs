@@ -15,16 +15,6 @@ pub(crate) fn value_contains_var(subst: &Subst, ty: &ValueTy, v: TypeVarId) -> b
     value_contains_var_impl(subst, ty, v, false, &mut seen)
 }
 
-/// The same check for a KIND variable (`m :: * -> *`).
-///
-/// A constructor head can only be the variable itself when that variable is a
-/// kind variable; see the `TyConApp` arm for why the two spaces must not be
-/// compared.
-pub(crate) fn tycon_contains_var(subst: &Subst, ty: &ValueTy, v: TypeVarId) -> bool {
-    let mut seen = HashSet::new();
-    value_contains_var_impl(subst, ty, v, true, &mut seen)
-}
-
 fn value_contains_var_impl(
     subst: &Subst,
     ty: &ValueTy,

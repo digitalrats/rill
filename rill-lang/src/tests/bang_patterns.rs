@@ -31,7 +31,7 @@ fn run(src: &str) -> Result<f64, String> {
 /// value. Strict mode lowers a bang `let` through the inlined-def path, a
 /// different code path from the complete-mode thunk.
 fn run_strict(src: &str) -> Result<f64, String> {
-    run_with(src, Mode::Strict)
+    run_with(src, Mode::Realtime)
 }
 
 fn run_with(src: &str, mode: Mode) -> Result<f64, String> {
@@ -122,11 +122,11 @@ fn strict_bang_let_binding_forces_rhs() {
     // The strict path emits exactly one force for the bang form (recursion is
     // rejected in strict mode, so divergence is not the observable here).
     assert_eq!(
-        force_count("{-# MODE strict #-}\nmain = let !x = 2.0 in x + 1.0"),
+        force_count("{-# MODE realtime #-}\nmain = let !x = 2.0 in x + 1.0"),
         1
     );
     assert_eq!(
-        force_count("{-# MODE strict #-}\nmain = let x = 2.0 in x + 1.0"),
+        force_count("{-# MODE realtime #-}\nmain = let x = 2.0 in x + 1.0"),
         0
     );
 }
@@ -165,7 +165,7 @@ fn recursive_bang_binding_is_rejected() {
     // right-hand side cannot be the binding itself. Rejected with a
     // bang-specific diagnostic instead of a confusing "unknown `x`" (complete)
     // or "recursive value definition" (strict) error.
-    for mode in [Mode::Complete, Mode::Strict] {
+    for mode in [Mode::Complete, Mode::Realtime] {
         let err = run_with("main = let !x = x in 1.0", mode)
             .expect_err("a recursive bang binding must be rejected");
         assert!(
@@ -227,8 +227,8 @@ fn force_count(src: &str) -> usize {
     // The array surface is `Data.Array` (Haskell 2010 Part II, chapter 14), so
     // the module this probe builds writes the import a program writes. §5.1
     // orders a module `pragmas? header impdecls topdecls`.
-    let src = if let Some(rest) = src.strip_prefix("{-# MODE strict #-}\n") {
-        format!("{{-# MODE strict #-}}\nmodule Test where\nimport Data.Array\n{rest}")
+    let src = if let Some(rest) = src.strip_prefix("{-# MODE realtime #-}\n") {
+        format!("{{-# MODE realtime #-}}\nmodule Test where\nimport Data.Array\n{rest}")
     } else if let Some(rest) = src.strip_prefix("{-# MODE complete #-}\n") {
         format!("{{-# MODE complete #-}}\nmodule Test where\nimport Data.Array\n{rest}")
     } else {
@@ -275,7 +275,7 @@ fn the_bang_marker_and_the_infix_index_operator_stay_distinct() {
     // carries the array type without a `::`. This sig-typed form still pins
     // the bang contract: its closure path lowers to exactly one `ValueForce`,
     // the count asserted below.
-    let src = "{-# MODE strict #-}\n\
+    let src = "{-# MODE realtime #-}\n\
                at !a i :: Array Int Double -> Int -> Double = a ! i;\n\
                main = at (listArray ((0, 2)) [10.0, 20.0, 30.0]) 1";
     assert_eq!(run_strict(src).unwrap(), 20.0);

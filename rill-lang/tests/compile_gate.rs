@@ -78,7 +78,7 @@ fn a_buffer_main_is_rejected_at_compile() {
     // the GATE rather than an unresolvable built-in: registration is never
     // observable here, and the entry type alone rejects the program.
     let err = rejected(
-        "module Main where\nmain :: FixedBuffer Double\nmain = sine 440.0 0.5 0.0",
+        "module Main where\nimport Rill\nmain :: FixedBuffer Double\nmain = sine 440.0 0.5 0.0",
         ffi_with_generators(),
     );
 

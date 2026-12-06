@@ -44,7 +44,7 @@ fn compiles_with_deep_stack(src: &str) -> bool {
         std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn_scoped(scope, || {
-                compile_eval::<f32, 256>(src, "probe", Mode::Strict).is_ok()
+                compile_eval::<f32, 256>(src, "probe", Mode::Realtime).is_ok()
             })
             .expect("the compile thread must spawn")
             .join()
@@ -84,7 +84,7 @@ fn value_tuple_field_projection_is_first() {
 fn mixed_value_signal_tuple_is_error() {
     // `value , signal` in a tuple cannot share one track — the mixed case is a
     // compile error, not a silent fallback to the signal parallel composition.
-    assert!(compile_eval::<f32, 256>("probe = 1.0 , _;", "probe", Mode::Strict).is_err());
+    assert!(compile_eval::<f32, 256>("probe = 1.0 , _;", "probe", Mode::Realtime).is_err());
 }
 
 #[test]
@@ -195,14 +195,14 @@ fn parses_constraint_instance_head() {
         instance (Monad m) => Arrow (Kleisli m) where { arr f = f; }
         probe = 1.0;
     "#;
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
     assert!(res.is_ok() || matches!(res.err(), Some(crate::CompileError::Type { .. })));
 }
 
 #[test]
 fn apply_expr_non_function_callee_is_error() {
     // `(5.0) 3.0` — a non-function callee must be a compile error.
-    let res = compile_eval::<f32, 256>("probe = (5.0) 3.0;", "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>("probe = (5.0) 3.0;", "probe", Mode::Realtime);
     assert!(res.is_err(), "expected a compile error, got success");
 }
 
@@ -221,14 +221,16 @@ fn constraint_instance_resolves() {
     // (a def-call inside a match scrutinee is not β-reduced).
     let src = r"
         class Arrow a where { arr :: (b -> c) -> a b c; }
-        -- `Kleisli` is a PRELUDE type, so a program that re-declares it is
-        -- `Ambiguous occurrence` at every use (GHC 9.10.3). This test needs its
-        -- OWN constructor class, so it uses a private name.
+        -- A SELF-CONSISTENT shape, as GHC 9.10.3 requires: the instance is for
+        -- the type the test DECLARES (`MyKleisli`), and its body uses `return`
+        -- so it keeps the instance's `Monad m` polymorphic — `Just` would fix
+        -- `m := Maybe` inside an instance stated for EVERY `m`, which GHC
+        -- rejects with `Couldn't match type 'm' with 'Maybe'` (measured).
         data MyKleisli m a b = MyKleisli { unMyKleisli :: a -> m b };
-        instance (Monad m) => Arrow (Kleisli m) where {
-            arr f = Kleisli { unKleisli = \x -> Just (f x) };
+        instance (Monad m) => Arrow (MyKleisli m) where {
+            arr f = MyKleisli { unMyKleisli = \x -> return (f x) };
         }
-        apply k x = k.unKleisli x;
+        apply k x = k.unMyKleisli x;
         lifted = apply (arr (\x -> x * 2.0)) 3.0;
         probe = case lifted of { Just v -> v; Nothing -> 0.0; };
     ";
@@ -257,6 +259,7 @@ fn kleisli_arrow_end_to_end() {
     // and the instance bodies use `return`/`bind` (resolved via expected-type
     // threading) rather than a hardcoded `Just`.
     let src = r"
+        import Control.Arrow;
         apply k x = let u = k.unKleisli in u x;
         probe = case (apply (compose (arr (\x -> x + 1.0)) (arr (\y -> y * 2.0))) 3.0) of {
             Just v -> v; Nothing -> 0.0;
@@ -273,6 +276,7 @@ fn arrow_default_both_composes() {
     // that is NOT recursion (compose's body never calls compose). Regression:
     // the method_lifting recursion guard must only fire on BODY re-entry.
     let src = r"
+        import Control.Arrow;
         apply k x = let u = k.unKleisli in u x;
         probe = case (apply (both (arr (\x -> x + 1.0)) (arr (\y -> y * 2.0))) ((3.0, 4.0))) of {
             Just v -> fst v; Nothing -> 0.0;
@@ -304,6 +308,7 @@ fn arrow_default_fan_composes() {
     // `compose` through a NESTED method's default body. None of these bodies
     // call their own method; the recursion guard must not fire.
     let src = r"
+        import Control.Arrow;
         apply k x = let u = k.unKleisli in u x;
         probe = case (apply (fan (arr (\x -> x + 1.0)) (arr (\y -> y * 2.0))) 3.0) of {
             Just v -> fst v; Nothing -> 0.0;

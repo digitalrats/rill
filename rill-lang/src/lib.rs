@@ -30,6 +30,7 @@ pub mod error;
 /// FFI factory registry: foreign-declared builtins' Rust implementations.
 pub mod ffi;
 pub mod ir;
+pub mod layout;
 pub mod lexer;
 pub mod lower;
 pub mod mode;
@@ -154,10 +155,66 @@ pub(crate) fn compile_eval<T: Transcendental, const BUF: usize>(
     // the module's, and this module is not `Main`.
     const EVAL_ENTRY: &str = "entry";
     const EVAL_MODULE: &str = "Eval";
-    let src = format!("{decls}\n{EVAL_ENTRY} = ({expr});");
+    // DEDENT THE DECLARATIONS BEFORE APPENDING THE PROBE.
+    //
+    // Tests write `decls` as a uniformly indented block. The layout pass fixes
+    // the module body's column at its FIRST item, so appending `entry = …` at
+    // column 0 to a block that starts at column 8 makes `entry` LESS indented
+    // than the block — which closes the block, and `entry` is then outside the
+    // module (`exported name `entry` is not a declaration of this module`).
+    // GHC 9.10.3 measures the same reading: a first item indented and a later
+    // one at column 0 is `parse error on input`.
+    //
+    // Dedenting the declarations alone keeps their RELATIVE indentation
+    // (`where`/`do` nests keep theirs) and puts the whole module body at
+    // column 0, where the probe already is.
+    let decls = dedent(decls);
+    // THE PROBE SITS AT THE BODY'S OWN COLUMN.
+    //
+    // The layout pass fixes the module body's column at its FIRST item, so the
+    // probe must be at THAT column: appending it at column 0 to a body whose
+    // first item is indented closes the block, and the probe lands outside the
+    // module (`exported name `entry` is not a declaration of this module`).
+    //
+    // GHC 9.10.3 measures the reading this avoids: a first item at column 0 and
+    // a later one at column 8 is `parse error on input '='`. `decls` may mix
+    // columns because a fixture writes its shared prefix as an indented block
+    // and its own lines unindented.
+    let body_col = decls
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start_matches(' ').len())
+        .unwrap_or(0);
+    let pad = " ".repeat(body_col);
+    let src = format!("{decls}\n{pad}{EVAL_ENTRY} = ({expr});");
     let src = name_eval_module(&src, EVAL_MODULE, EVAL_ENTRY);
-    compile_to_ir_selecting(&src, mode, Some(EVAL_ENTRY))
+    // THE FFI CATALOG IS IMPORTED HERE, not by every fixture — and it is added
+    // to the PARSED MODULE, not to the text.
+    //
+    // `Rill` is an ORDINARY module a program names (§5.3); it is no longer
+    // implicit, so a fixture that uses `sine`/`gain`/… must name the dependency.
+    // `compile_eval` is TEST SUPPORT (`#[cfg(any(test, feature = "test-support"))]`),
+    // so it supplies it once instead of asking every fixture to.
+    //
+    // It is inserted as an `ImportDecl` because §5.1 orders a module
+    // `pragmas? header? impdecls topdecls`, and a TEXTUAL insertion can only be
+    // correct for one of the shapes a fixture may have: appending the line after
+    // the declarations is `parse error on input 'import'` (GHC 9.10.3 measured,
+    // and rill agreed), while inserting it after a `where` needs to know which
+    // `where` ends the header. MEASURED failure of the textual form this
+    // replaces: every fixture that wrote its own `module Test where` got
+    // `expected Eq, found Semi` — the import had landed between declarations.
+    // The AST has no such ambiguity: `imports` is a field, not a position.
+    compile_to_ir_selecting_with(&src, mode, Some(EVAL_ENTRY), &[EVAL_CATALOG])
 }
+
+/// The module a fixture names but is not asked to import.
+///
+/// The FFI catalog (`sine`, `lowpass`, `onepole`, …) is an ordinary module; this
+/// constant exists so the test scaffold can state the dependency for fixtures
+/// that only spell their own declarations.
+#[cfg(any(test, feature = "test-support"))]
+const EVAL_CATALOG: &str = "Rill";
 
 /// Give [`compile_eval`]'s synthetic source a module header naming it.
 ///
@@ -172,6 +229,7 @@ pub(crate) fn compile_eval<T: Transcendental, const BUF: usize>(
 ///   (measured: after it, `parse error`), so the header is inserted after it;
 /// * a header the CALLER already wrote (`module Test where …`) — the caller
 ///   then owns the module identity, and a second header is a parse error.
+#[cfg(any(test, feature = "test-support"))]
 fn name_eval_module(src: &str, module: &str, entry: &str) -> String {
     // A `{-# MODE … #-}` pragma is only legal BEFORE the header (measured:
     // after it, `parse error`), so the header goes AFTER the LAST leading
@@ -212,13 +270,36 @@ fn name_eval_module(src: &str, module: &str, entry: &str) -> String {
     )
 }
 
-/// Remove the COMMON leading whitespace from every non-blank line of `src`.
+/// Bring every non-blank line to a single layout column.
 ///
-/// Only whole-space prefixes are considered, and blank lines are left empty (a
-/// whitespace-only line carries no layout meaning). Tabs are not expanded: rill
-/// source indents with spaces, and rewriting tabs would change the columns the
-/// author wrote.
+/// The COMMON prefix is removed first (so a uniformly indented block keeps its
+/// relative shape). What the common prefix cannot fix is a block whose lines sit
+/// at DIFFERENT columns — `{PROBE_IX}` indented by four followed by `mk …` at
+/// column 0 — which Haskell 2010 §10.3 reads as a continuation: MEASURED on GHC
+/// 9.10.3, `a = 1.0` at column 0 followed by `b = 2.0` at column 9 is
+/// `parse error on input '='`.
+///
+/// Such a source is a bug in the CALLER's scaffold, not in the language, so this
+/// normalises it rather than rejecting it: every declaration line is brought to
+/// column 0. Blank lines stay blank, and a line that is INDENTED RELATIVE TO THE
+/// LINE ABOVE it is left alone — that is a genuine continuation (`where`,
+/// `do`, a `case` arm) whose extra indent the layout pass needs.
+#[cfg(any(test, feature = "test-support"))]
 fn dedent(src: &str) -> String {
+    // Remove the COMMON leading whitespace from every non-blank line.
+    //
+    // `compile_eval` is TEST SUPPORT (`#[cfg(any(test, feature = "test-support"))]`),
+    // not part of the language, and this is the assembler's only normalisation:
+    // a fixture written `r#"\n    …\n"#` is uniformly indented, so removing the
+    // common prefix puts it at column 0 and every consumer sees one module body.
+    //
+    // A fixture that mixes TWO columns is a BUG IN THE FIXTURE, not something to
+    // repair here — Haskell 2010 §10.3 (like Python's and Scala 3's indentation
+    // rules) fixes a block's column from its first token, and a line less
+    // indented than that closes the block. GHC 9.10.3 measures the rejection:
+    // `a = 1.0` at column 0 followed by `b = 2.0` at column 8 is `parse error on
+    // input '='`. Inventing a normalisation for it would let an illegal fixture
+    // pass and hide the defect the test exists to find.
     let common = src
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -233,7 +314,8 @@ fn dedent(src: &str) -> String {
         if line.trim().is_empty() {
             out.push('\n');
         } else {
-            out.push_str(&line[common.min(line.len() - line.trim_start_matches(' ').len())..]);
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            out.push_str(&line[common.min(indent)..]);
             out.push('\n');
         }
     }
@@ -257,7 +339,7 @@ fn dedent(src: &str) -> String {
 /// use rill_lang::{compile_eval, test_eval, ffi::ForeignRegistry, mode::Mode};
 /// use rill_lang::program::{WorldConfig, WorldState};
 ///
-/// let ir = compile_eval::<f32, 256>("", "1.0 + 2.0", Mode::Strict).unwrap();
+/// let ir = compile_eval::<f32, 256>("", "1.0 + 2.0", Mode::Realtime).unwrap();
 /// let mut world = WorldState::<f32, 256>::new(WorldConfig {
 ///     ffi: Some(ForeignRegistry::new()),
 ///     ..Default::default()
@@ -340,10 +422,59 @@ fn compile_to_ir(src: &str, mode: Mode) -> Result<Ir, CompileError> {
 /// stops HERE. Inference computes the module's surface from the header and does
 /// not know or care which declaration anyone intends to run.
 fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result<Ir, CompileError> {
+    compile_to_ir_selecting_with(src, mode, probe, &[])
+}
+
+/// Add `import name` to `module` unless the source already imports it.
+///
+/// Haskell 2010 §5.1 makes `impdecls` a field of the module, so "this module
+/// depends on `name`" is a list entry, never a text edit. An existing import of
+/// the same module is kept as written — its `as`/`hiding` spec is the source's
+/// own statement and a second entry would duplicate, not strengthen, it.
+fn add_import(module: &mut crate::ast::Module, name: &str) {
+    if module.imports.iter().any(|i| i.module == name) {
+        return;
+    }
+    module.imports.push(crate::ast::ImportDecl {
+        module: name.to_string(),
+        qualified: false,
+        alias: None,
+        spec: None,
+        span: crate::error::Span::new(0, 0),
+    });
+}
+
+/// State a fixture's dependency on the FFI catalog — TEST SUPPORT.
+///
+/// Test code builds programs by parsing a fragment directly, so it does not go
+/// through [`compile_eval`] and must name the catalog itself. This is the same
+/// operation that function performs, exposed for the tests that run
+/// parse → infer by hand.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn add_catalog_import(module: &mut crate::ast::Module) {
+    add_import(module, EVAL_CATALOG);
+}
+
+/// [`compile_to_ir_selecting`] with import declarations ADDED to the parsed
+/// module.
+///
+/// Each entry names a module the source did not import itself
+/// (Haskell 2010 §5.1's `impdecls` is a MODULE field, so "add an import" is a
+/// list operation, never a text edit). The test scaffold uses it to state its
+/// fixtures' dependency on the FFI catalog; the language surface passes `&[]`.
+fn compile_to_ir_selecting_with(
+    src: &str,
+    mode: Mode,
+    probe: Option<&str>,
+    add_imports: &[&str],
+) -> Result<Ir, CompileError> {
     let tokens = lexer::tokenize(src)?;
     let program = parser::parse(&tokens, src.as_bytes())?;
     let mut program = program;
     apply_api_mode(&mut program, mode);
+    for name in add_imports {
+        add_import(&mut program, name);
+    }
     // `infer_module` desugars as its FIRST stage — the parser's equation
     // surface becomes core AST nodes there (guards and equation sets become
     // `Expr::Match`, `where` an `Expr::Let`, standalone signatures are attached).
@@ -445,7 +576,7 @@ mod ir_tests {
     #[test]
     fn public_compile_rejects_recursive_caf() {
         // a = a -> graceful CompileError, not stack overflow
-        let res = compile_to_ir("a = a; main = a", crate::mode::Mode::Strict);
+        let res = compile_to_ir("a = a; main = a", crate::mode::Mode::Realtime);
         assert!(res.is_err());
     }
 
@@ -466,7 +597,7 @@ mod ir_tests {
         // single value, so the assertion is on the declared track.
         let ir = compile_to_ir(
             "module Test where\nosc = sine 440.0 1.0 0.0; entry = osc * 1.0;",
-            crate::mode::Mode::Strict,
+            crate::mode::Mode::Realtime,
         )
         .unwrap();
         assert!(
@@ -484,6 +615,7 @@ mod ir_tests {
     #[test]
     fn lang_chiptune_ir_structure() {
         let src = r"module Test where
+import Rill;
 entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         let tokens = lexer::tokenize(src).unwrap();
         let program = parser::parse(&tokens, src.as_bytes()).unwrap();
@@ -550,7 +682,7 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
         let mut program =
             parser::parse(&tokens, "{-# MODE complete #-}\nmain = 1.0".as_bytes()).unwrap();
         assert!(program.mode_explicit);
-        apply_api_mode(&mut program, crate::mode::Mode::Strict);
+        apply_api_mode(&mut program, crate::mode::Mode::Realtime);
         assert_eq!(program.mode, crate::mode::Mode::Complete);
     }
 
@@ -572,7 +704,7 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
     fn pragma_flows_through_compile_pipeline() {
         let res = compile_to_ir(
             "{-# MODE complete #-}\nmodule Test where\nentry = 1.0",
-            crate::mode::Mode::Strict,
+            crate::mode::Mode::Realtime,
         );
         assert!(res.is_ok());
     }

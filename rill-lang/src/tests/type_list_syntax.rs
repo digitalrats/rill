@@ -22,7 +22,7 @@ use common::*;
 /// The widest reading scope `with_builtins` builds.
 fn top_scope(env: &TypeEnv) -> ModuleId {
     env.module_named("lazy-prelude")
-        .or_else(|| env.module_named("prelude"))
+        .or_else(|| env.module_named("Prelude"))
         .expect("the registry has a top prelude module")
 }
 use crate::render::render;
@@ -49,7 +49,7 @@ fn sig_of(src: &str, name: &str) -> TypeExpr {
 
 /// The error text of a compile attempt, or `Ok`.
 fn try_compile(src: &str) -> Result<(), String> {
-    match crate::compile_eval::<f32, 256>(src, "probe", Mode::Strict) {
+    match crate::compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("{e}")),
     }
@@ -372,14 +372,14 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
         let src = format!(
             // A LIBRARY module: `probe = 1.0` is a probe binding, not the
             // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
-            "module Test where\n\
+            "module Test where\nimport Rill;\n\
              data MyBand = MyBand {{ freq :: Double }}\n\
              data Cfg = Cfg {{ bands :: {field_ty} }}\n\
              probe = 1.0"
         );
         let toks = tokenize(&src).unwrap();
         let prog = parse(&toks, src.as_bytes()).unwrap();
-        let typed = crate::types::infer::infer_module(&prog, Mode::Strict)
+        let typed = crate::types::infer::infer_module(&prog, Mode::Realtime)
             .expect("the record declarations must typecheck");
         let schema = crate::types::ffi::ffi_record_schema(&typed.type_env, "Cfg", typed.module)
             .expect("the record schema must be readable");
@@ -446,7 +446,7 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
                     &env,
                     "merge",
                     sig,
-                    env.module_named("foreign-catalog").expect("the catalog"),
+                    env.module_named("Rill").expect("the catalog"),
                 ))
             }
             _ => None,
@@ -469,7 +469,7 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
     let error_of = |text: &str| {
         let toks = tokenize(text).unwrap();
         let prog = parse(&toks, text.as_bytes()).unwrap();
-        crate::types::infer::infer_module(&prog, Mode::Strict)
+        crate::types::infer::infer_module(&prog, Mode::Realtime)
             .err()
             .map(|e| e.to_string())
     };

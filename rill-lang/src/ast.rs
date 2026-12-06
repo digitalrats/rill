@@ -172,10 +172,20 @@ pub struct MatchArm {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum DoStmt {
-    /// `x <- e` — a monadic bind: `x` is bound for the rest of the block.
-    Bind(String, Box<Expr>),
-    /// `let x = e` — an inline binding for the rest of the block.
-    Let(String, Box<Expr>),
+    /// `p <- e` — a monadic bind. The LEFT side is a PATTERN (Haskell 2010
+    /// §3.17): `x <- e` binds a variable, `Just y <- e` destructures, `_ <- e`
+    /// binds nothing. Carrying `Pattern` rather than a name is what makes the
+    /// three the one form the Report gives them.
+    Bind(Pattern, Box<Expr>),
+    /// `let decls` — an inline binding GROUP for the rest of the block.
+    ///
+    /// The declarations are carried as written, exactly like a `where` block:
+    /// `let` is `let decls in …` with the block's tail as the body, so a
+    /// pattern binding, a local function and a plain name are all just
+    /// declarations. Carrying a name beside an expression was a NARROWER form
+    /// than the language's, and it is what made `let (q, r) = e` unparseable in
+    /// a `do` block.
+    Let(Vec<Decl>),
     /// `e` — a bare statement whose value the bind discards.
     Stmt(Box<Expr>),
 }
@@ -537,7 +547,12 @@ impl Expr {
             Expr::Do { stmts, result, .. } => {
                 for stmt in stmts.iter_mut() {
                     match stmt {
-                        DoStmt::Bind(_, e) | DoStmt::Let(_, e) | DoStmt::Stmt(e) => e.adopt(id),
+                        DoStmt::Bind(_, e) | DoStmt::Stmt(e) => e.adopt(id),
+                        DoStmt::Let(ds) => {
+                            for d in ds.iter_mut() {
+                                d.adopt(id);
+                            }
+                        }
                     }
                 }
                 result.adopt(id);
@@ -918,7 +933,16 @@ pub enum Decl {
         /// modules declaring one name are two entities, and `PartialEq`
         /// below is STRUCTURAL — no resolution decision may consult it.
         module: ModuleId,
-        /// Definition name.
+        /// The LEFT-HAND SIDE. Empty for a pattern binding
+        /// (`(q, r) = quotRem n d`), which binds its names through
+        /// `equations[0].patterns` instead of naming one function.
+        ///
+        /// A pattern binding is not a special case of a function: it is the
+        /// GENERAL one. `x = e` binds the variable pattern `x`, `f p = e` is a
+        /// function whose argument is `p`, and `(q, r) = e` binds the pattern
+        /// `(q, r)` — Haskell 2010 §4.4.3 gives all three the one Translation.
+        /// `crate::desugar` rewrites it before anything else reads the
+        /// declaration, so no consumer below the desugarer needs the distinction.
         name: String,
         /// The equations of this name, in source order (at least one).
         equations: Vec<Equation>,
@@ -928,6 +952,25 @@ pub enum Decl {
         /// [`crate::desugar`].
         sig: Option<TypeExpr>,
         /// Span of the whole equation.
+        span: Span,
+    },
+    /// `(q, r) = e;` — a PATTERN BINDING (Haskell 2010 §4.4.3, `pat = rhs`).
+    ///
+    /// The binder is a pattern rather than a name, so it may be a constructor,
+    /// a tuple, a literal or a variable — `x = e` is this variant with
+    /// `Pattern::Var`. A GROUP of pattern bindings is one declaration
+    /// (`(a, b) = e; c = f a` shares a group), so the equations are carried as
+    /// written.
+    ///
+    /// [`crate::desugar`] rewrites it: the right-hand side is bound ONCE to a
+    /// fresh name, and each variable the pattern binds is projected out with a
+    /// `case` over that name. Nothing below the desugarer sees this variant.
+    PatternBinding {
+        /// The module that declared this.
+        module: ModuleId,
+        /// The patterns, one per binding in the group.
+        bindings: Vec<(Pattern, Expr)>,
+        /// Span of the whole group.
         span: Span,
     },
     /// `f :: T;` — a standalone Haskell 2010 type signature. It carries no body
@@ -1217,6 +1260,7 @@ impl Decl {
         match self {
             Decl::Eval { module, .. }
             | Decl::Equations { module, .. }
+            | Decl::PatternBinding { module, .. }
             | Decl::Signature { module, .. }
             | Decl::Data { module, .. }
             | Decl::Abstract { module, .. }
@@ -1275,6 +1319,11 @@ impl Decl {
                     body.adopt(id);
                 }
             }
+            Decl::PatternBinding { bindings, .. } => {
+                for (_, e) in bindings.iter_mut() {
+                    e.adopt(id);
+                }
+            }
             Decl::Signature { .. }
             | Decl::Data { .. }
             | Decl::Abstract { .. }
@@ -1289,6 +1338,7 @@ impl Decl {
         match self {
             Decl::Eval { module, .. }
             | Decl::Equations { module, .. }
+            | Decl::PatternBinding { module, .. }
             | Decl::Signature { module, .. }
             | Decl::Data { module, .. }
             | Decl::Abstract { module, .. }
@@ -1305,6 +1355,10 @@ impl Decl {
         match self {
             Decl::Eval { name, .. } => name,
             Decl::Equations { name, .. } => name,
+            // A PATTERN BINDING names nothing, so it answers the empty string.
+            // The desugarer runs before every consumer of `name`, so a caller
+            // that sees this is asking a question the variant does not have.
+            Decl::PatternBinding { .. } => "",
             Decl::Signature { name, .. } => name,
             Decl::Data { name, .. } => name,
             Decl::Abstract { name, .. } => name,

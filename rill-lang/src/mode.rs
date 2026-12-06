@@ -1,9 +1,23 @@
-//! Evaluation mode: the strict/complete contract.
+//! Evaluation mode: the realtime/Haskell-2010 contract.
 //!
-//! [`Mode`] is the SURFACE name a program selects (`{-# MODE strict #-}`); it
+//! [`Mode`] is the SURFACE name a program selects (`{-# MODE realtime #-}`); it
 //! maps 1:1 onto [`EvalPolicy`], which is what the implementation reads. Splitting
 //! them makes the two decisions explicit: rill has ONE evaluator with two
 //! policies, not two evaluators.
+//!
+//! **`Complete` is the DEFAULT, because rill IS Haskell 2010.** The restriction
+//! is the thing a program OPTS INTO, so the pragma names the restriction
+//! (`realtime`) and there is no pragma for "the language" — a source that says
+//! nothing gets the language. `{-# MODE complete #-}` is still ACCEPTED as an
+//! explicit way to say "the default"; the old spelling of the restriction,
+//! `{-# MODE strict #-}`, is NOT — two names for one mode would reintroduce the
+//! ambiguity this rename removed.
+//!
+//! The name `realtime` is a CONTRACT, not a label: it promises a statically
+//! bounded call stack and no thunk cells on the hot path (see
+//! [`EvalPolicy::REALTIME`]). A program under it that allocates a structure
+//! whose size is only known at run time breaks that promise — `listRange` and
+//! `concatMap` do today, which is why `ListRange` is scheduled for deletion.
 //!
 //! Measured on `10827c3`: after OD-1 (`9a33f36`, a Strict `let` binds once) and
 //! OD-76 (`e801a15`, local recursion is rejected instead of crashing) the modes
@@ -17,10 +31,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Mode {
-    /// Current behavior: eager value track, recursion banned.
+    /// Eager value track, recursion banned — the opt-in hard real-time
+    /// restriction. NOT the default: rill IS Haskell 2010, so the full language
+    /// is the baseline and this is what a program opts INTO when it needs the
+    /// guarantees.
+    Realtime,
+    /// Lazy (call-by-need) value track, Haskell-style recursion — Haskell 2010
+    /// proper, and therefore the DEFAULT.
     #[default]
-    Strict,
-    /// Lazy (call-by-need) value track, Haskell-style recursion.
     Complete,
 }
 
@@ -33,7 +51,7 @@ impl Mode {
     /// recursion without thunks) does not need a new variant.
     pub fn policy(self) -> EvalPolicy {
         match self {
-            Mode::Strict => EvalPolicy::STRICT,
+            Mode::Realtime => EvalPolicy::REALTIME,
             Mode::Complete => EvalPolicy::COMPLETE,
         }
     }
@@ -62,7 +80,7 @@ pub struct EvalPolicy {
 
 impl EvalPolicy {
     /// Eager calls, no cycles — the RT contract.
-    pub const STRICT: Self = Self {
+    pub const REALTIME: Self = Self {
         lazy_calls: false,
         allow_cycles: false,
     };
@@ -78,22 +96,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_strict() {
-        assert_eq!(Mode::default(), Mode::Strict);
+    fn the_default_is_the_language() {
+        assert_eq!(Mode::default(), Mode::Complete);
     }
 
     /// The two flags are the whole difference between the modes; this pins the
     /// mapping so a new variant cannot silently inherit the wrong policy.
     #[test]
     fn each_mode_selects_its_policy() {
-        assert_eq!(Mode::Strict.policy(), EvalPolicy::STRICT);
+        assert_eq!(Mode::Realtime.policy(), EvalPolicy::REALTIME);
         assert_eq!(Mode::Complete.policy(), EvalPolicy::COMPLETE);
     }
 
     /// `Strict` must never suspend a call: that is the RT guarantee.
     #[test]
     fn the_strict_policy_emits_no_thunks() {
-        assert!(!EvalPolicy::STRICT.lazy_calls);
-        assert!(!EvalPolicy::STRICT.allow_cycles);
+        assert!(!EvalPolicy::REALTIME.lazy_calls);
+        assert!(!EvalPolicy::REALTIME.allow_cycles);
     }
 }

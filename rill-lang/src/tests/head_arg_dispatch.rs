@@ -20,7 +20,7 @@ use common::*;
 fn env_of(src: &str) -> TypeEnv {
     let toks = crate::lexer::tokenize(src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-    infer_module(&prog, Mode::Strict).unwrap().type_env
+    infer_module(&prog, Mode::Realtime).unwrap().type_env
 }
 
 /// Compile and evaluate the `main` expression of `src` in a single run,

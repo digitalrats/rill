@@ -31,7 +31,8 @@ fn an_unknown_builtin_compiles_but_fails_at_seat() {
     // `mystery` is declared `foreign` but never registered. `square` IS
     // registered by `register_foreign_generators`, so the failure can only be
     // the unknown name — not a missing generator.
-    let decls = "foreign mystery : Double -> FixedBuffer Double -> FixedBuffer Double;";
+    let decls =
+        "import Rill;\nforeign mystery : Double -> FixedBuffer Double -> FixedBuffer Double;";
     let ir = compile_eval::<f32, 256>(decls, "mystery 0.5 (square 0.0 1.0 0.0)", Mode::Complete)
         .expect("lowering does not resolve built-in names, so this must compile");
     assert!(
@@ -70,7 +71,7 @@ fn a_faulted_payload_reports_the_latch_instead_of_aborting_the_run() {
     // faults must therefore surface as a run error, in BOTH evaluation modes.
     let decls = "";
     let expr = "sine 440.0 0.5 0.0";
-    for mode in [Mode::Strict, Mode::Complete] {
+    for mode in [Mode::Realtime, Mode::Complete] {
         let ir =
             compile_eval::<f32, 256>(decls, expr, mode).expect("lowering does not resolve names");
         // An EMPTY registry (not a missing one) is what exercises the runtime
@@ -95,7 +96,7 @@ fn a_faulted_io_payload_reports_the_latch_instead_of_aborting_the_run() {
     // The same fault reached as `main`'s payload, i.e. through the production
     // `compile`/`run` entry. `run_main_io` forces the payload; before the fix
     // that force hit the env-split assertion and panicked in debug builds.
-    let src = "main = do { write (Just \"a\") stdout; return (sine 440.0 0.5 0.0) };";
+    let src = "import Rill\nmain = do { write (Just \"a\") stdout; return (sine 440.0 0.5 0.0) };";
     let mut runner = crate::ProgramRunner::<f32, 256>::from_source(
         src,
         crate::WorldConfig {
@@ -119,7 +120,7 @@ fn copy_buffer_is_false_and_writes_nothing_for_a_scalar_result() {
     // A `Double` run result is not a whole-buffer value: `copy_buffer` reports
     // `false` and leaves the destination untouched (the caller distinguishes
     // "scalar result" from "zero-filled block").
-    let ir = compile_eval::<f32, 256>("", "1.0 + 2.0", Mode::Strict).expect("compile");
+    let ir = compile_eval::<f32, 256>("", "1.0 + 2.0", Mode::Realtime).expect("compile");
     let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
     crate::test_eval(&ir, &mut world).expect("eval");
 

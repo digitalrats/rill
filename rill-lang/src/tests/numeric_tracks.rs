@@ -58,7 +58,7 @@ fn ratio_arithmetic_still_works() {
 #[test]
 fn every_instance_method_has_a_body() {
     let ir =
-        crate::compile_eval::<f32, 256>("", "1 + 2 :: Int", crate::mode::Mode::Strict).unwrap();
+        crate::compile_eval::<f32, 256>("", "1 + 2 :: Int", crate::mode::Mode::Realtime).unwrap();
     for d in &ir.dicts {
         for slot in &d.methods {
             assert!(
@@ -107,7 +107,7 @@ fn the_source_body_survives_reduction() {
     let toks = crate::lexer::tokenize(src).unwrap();
     let mut p = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     crate::desugar::desugar_program(&mut p, crate::types::ty::ModuleId::default()).unwrap();
-    let mut typed = crate::types::infer::infer_module(&p, Mode::Strict).unwrap();
+    let mut typed = crate::types::infer::infer_module(&p, Mode::Realtime).unwrap();
 
     let before: Vec<String> = typed
         .type_env

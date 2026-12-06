@@ -42,8 +42,9 @@ fn compile(src: &str) -> ProgramRunner<f32, 256> {
 #[test]
 fn a_smooth_program_is_idempotent_across_runs() {
     let mut r = compile(
-        r#"main :: IO ();
-main = do { let v = smooth (square 0.0 1.0 0.0) 100.0 48000.0; write (Just "ran") stdout; return () };"#,
+        r#"import Rill
+main :: IO ();
+main = do { let { v = smooth (square 0.0 1.0 0.0) 100.0 48000.0 }; write (Just "ran") stdout; return () };"#,
     );
     let mut live = Vec::new();
     for _ in 0..3 {
@@ -61,8 +62,9 @@ main = do { let v = smooth (square 0.0 1.0 0.0) 100.0 48000.0; write (Just "ran"
 #[test]
 fn repeated_smooth_runs_do_not_leak() {
     let mut r = compile(
-        r#"main :: IO ();
-main = do { let v = smooth (square 0.0 1.0 0.0) 100.0 48000.0; return () };"#,
+        r#"import Rill
+main :: IO ();
+main = do { let { v = smooth (square 0.0 1.0 0.0) 100.0 48000.0 }; return () };"#,
     );
     let mut live = Vec::new();
     for _ in 0..4 {

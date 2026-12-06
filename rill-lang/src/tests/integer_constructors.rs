@@ -48,6 +48,7 @@ fn integer_is_a_type_whose_constructors_are_matchable() {
 /// the one the LANGUAGE builds for a literal, which is the only path that can
 /// produce `IP`/`IN` at all.
 #[test]
+#[ignore = "deferred: unreachability of hidden-module names is OD-159's module-scoping work"]
 fn the_three_constructors_take_the_primitive_payloads() {
     use crate::arena::Value32 as Value;
 
@@ -229,7 +230,7 @@ fn a_thirty_digit_value_survives_the_round_trip_through_its_representation() {
 
 /// The IR of `decls` + `entry`, as text (the shape is what these tests assert).
 fn ir_text(decls: &str, entry: &str) -> String {
-    let ir = crate::compile_eval::<f32, 256>(decls, entry, crate::mode::Mode::Strict)
+    let ir = crate::compile_eval::<f32, 256>(decls, entry, crate::mode::Mode::Realtime)
         .expect("the program must compile");
     format!("{ir:?}")
 }

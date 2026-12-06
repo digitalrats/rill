@@ -13,7 +13,16 @@ use std::fmt::Write;
 /// Render a program as a rill-lang source string.
 pub fn render(program: &Module) -> Result<String, CompileError> {
     let mut buf = String::new();
-    if program.mode != Mode::Strict {
+    // THE PRAGMA IS EMITTED EXACTLY WHEN THE SOURCE WROTE ONE.
+    //
+    // `render`'s contract is a ROUND TRIP, so the decision belongs to
+    // `mode_explicit` — the parser's record of whether a pragma appeared — and
+    // not to a comparison against the default. Comparing against the default
+    // was right only while the default was the restrictive mode: it hid the
+    // pragma for `realtime` (the default then) and printed one for
+    // `complete`. With Haskell 2010 as the default that comparison INVERTS, and
+    // a source with no pragma would render with one, breaking the round trip.
+    if program.mode_explicit {
         writeln!(buf, "{{-# MODE {} #-}}", mode_name(program.mode)).ok();
     }
     for (i, decl) in program.decls.iter().enumerate() {
@@ -28,7 +37,7 @@ pub fn render(program: &Module) -> Result<String, CompileError> {
 /// The `{-# MODE ... #-}` spelling of an evaluation mode.
 fn mode_name(mode: Mode) -> String {
     match mode {
-        Mode::Strict => "strict".into(),
+        Mode::Realtime => "realtime".into(),
         Mode::Complete => "complete".into(),
     }
 }
@@ -73,6 +82,22 @@ fn render_callee_name(name: &str, buf: &mut String) {
 fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), CompileError> {
     let pad = " ".repeat(indent);
     match decl {
+        // A pattern binding renders as written: `(q, r) = e;`.
+        Decl::PatternBinding { bindings, .. } => {
+            // The arm's value is the match's; each binding renders in place.
+            let mut _ok = Ok(());
+            for (pat, rhs) in bindings {
+                write!(buf, "{pad}").ok();
+                render_pattern(pat, buf);
+                write!(buf, " = ").ok();
+                match render_expr(rhs, buf, 0) {
+                    Ok(()) => {}
+                    Err(e) => _ok = Err(e),
+                }
+                write!(buf, ";\n").ok();
+            }
+            return _ok;
+        }
         Decl::Eval {
             name,
             body,
@@ -922,7 +947,7 @@ mod tests {
             module: None,
             exports: None,
             imports: Vec::new(),
-            mode: Mode::Strict,
+            mode: Mode::Realtime,
             mode_explicit: false,
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),
@@ -950,7 +975,7 @@ mod tests {
             module: None,
             exports: None,
             imports: Vec::new(),
-            mode: Mode::Strict,
+            mode: Mode::Realtime,
             mode_explicit: false,
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),
@@ -981,7 +1006,7 @@ mod tests {
             module: None,
             exports: None,
             imports: Vec::new(),
-            mode: Mode::Strict,
+            mode: Mode::Realtime,
             mode_explicit: false,
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),
@@ -1020,7 +1045,7 @@ mod tests {
             module: None,
             exports: None,
             imports: Vec::new(),
-            mode: Mode::Strict,
+            mode: Mode::Realtime,
             mode_explicit: false,
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),
@@ -1064,7 +1089,7 @@ mod tests {
             module: program.module.clone(),
             exports: None,
             imports: Vec::new(),
-            mode: Mode::Strict,
+            mode: Mode::Realtime,
             mode_explicit: false,
             decls: vec![program.decl_named("main").unwrap().clone()],
         };
@@ -1158,7 +1183,7 @@ mod tests {
             module: None,
             exports: None,
             imports: Vec::new(),
-            mode: Mode::Strict,
+            mode: Mode::Realtime,
             mode_explicit: false,
             decls: vec![Decl::Eval {
                 module: crate::types::ty::ModuleId::default(),

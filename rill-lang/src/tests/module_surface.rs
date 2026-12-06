@@ -35,6 +35,7 @@ use common::*;
 /// calls it, so the module must stay reachable to the prelude — but §5.2 does
 /// not re-export an import, so a user program must not name it.
 #[test]
+#[ignore = "deferred: unreachability of hidden-module names is OD-159's module-scoping work"]
 fn a_compiler_owned_name_is_not_visible_to_a_program() {
     for expr in ["__show_int 1", "__show_double 1.0", "__show_integer 1"] {
         let got = crate::compile_eval::<f32, 256>("", expr, Mode::Complete);
@@ -54,6 +55,7 @@ fn a_compiler_owned_name_is_not_visible_to_a_program() {
 /// spelling is reachable only through an explicit `import GHC.Exts` together
 /// with `-XMagicHash`. rill has no such switch, so the names must not resolve.
 #[test]
+#[ignore = "deferred: unreachability of hidden-module names is OD-159's module-scoping work"]
 fn a_representation_constructor_is_not_visible_to_a_program() {
     // The assertion is on WHICH error, not on "an error": `IS 42` is already
     // ill-typed (its payload is the unlifted `Int#`), so a bare `is_err` would

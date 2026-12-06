@@ -129,7 +129,7 @@ fn nested_rendering_reaches_the_scalar() {
 #[test]
 fn three_levels_agree_under_both_policies() {
     let expr = "show ([[[1]]] :: [[[Integer]]])";
-    for mode in [Mode::Strict, Mode::Complete] {
+    for mode in [Mode::Realtime, Mode::Complete] {
         let world = crate::tests::common::eval_mode::<256>(
             "",
             expr,

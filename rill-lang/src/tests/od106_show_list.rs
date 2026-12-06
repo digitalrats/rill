@@ -48,7 +48,7 @@ fn run(src: &str, mode: Mode) -> String {
 /// Showing a list works — the OD-106 gap is closed, and it RUNS.
 #[test]
 fn showing_a_list_works() {
-    for mode in [Mode::Strict, Mode::Complete] {
+    for mode in [Mode::Realtime, Mode::Complete] {
         let src = "main = do { write (Just (show [1.0, 2.0])) stdout; return () };";
         assert_eq!(
             run(src, mode),
@@ -81,7 +81,7 @@ fn a_list_renders_every_element_by_its_own_dictionary() {
             "[]",
         ),
     ] {
-        for mode in [Mode::Strict, Mode::Complete] {
+        for mode in [Mode::Realtime, Mode::Complete] {
             assert_eq!(run(src, mode), want, "mode {mode:?}: {src}");
         }
     }
@@ -100,7 +100,7 @@ fn showing_a_scalar_works() {
 /// and comes out QUOTED (`"ab"`, §6.1.2) — the same path, a different element.
 #[test]
 fn showing_a_string_works_through_its_own_instance() {
-    for mode in [Mode::Strict, Mode::Complete] {
+    for mode in [Mode::Realtime, Mode::Complete] {
         assert_eq!(
             run(
                 "main = do { write (Just (show \"ab\")) stdout; return () };",

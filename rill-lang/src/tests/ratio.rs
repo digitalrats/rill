@@ -377,7 +377,7 @@ fn division_normalises_the_sign() {
     let err = match crate::compile_eval::<f32, 256>(
         "module Test where\na :: Ratio Double;\na = Ratio { __ratioNum = 1.0, __ratioDen = 2.0 };\nq = recip a;\nmain = 0.0;",
         "main",
-        crate::mode::Mode::Strict,
+        crate::mode::Mode::Realtime,
     ) {
         Ok(_) => panic!("`recip` at `Ratio Double` must be rejected (GHC rejects it)"),
         Err(e) => e.to_string(),
@@ -535,11 +535,11 @@ fn gcd_is_an_ordinary_shadowable_prelude_binding() {
     // a PRELUDE DEFINITION over the reserved `__gcd` kernel, not a builtin (a
     // builtin would have reserved the spelling, which H2010 does not allow).
     assert_eq!(
-        run("gcd a b = (99 :: Integer);\nmain = do { write (Just (show (gcd (4 :: Integer) (6 :: Integer)))) stdout; return () };"),
+        run("import Prelude hiding (gcd);\ngcd a b = (99 :: Integer);\nmain = do { write (Just (show (gcd (4 :: Integer) (6 :: Integer)))) stdout; return () };"),
         "99"
     );
     assert_eq!(
-        run("gcd a b = (99 :: Integer);\nf x = gcd x (6 :: Integer);\nmain = do { write (Just (show (f (4 :: Integer)))) stdout; return () };"),
+        run("import Prelude hiding (gcd);\ngcd a b = (99 :: Integer);\nf x = gcd x (6 :: Integer);\nmain = do { write (Just (show (f (4 :: Integer)))) stdout; return () };"),
         "99"
     );
     // The kernel is NOT shadowable: it is spelled `__gcd` and resolved by
@@ -694,12 +694,12 @@ fn a_user_percent_cannot_hijack_the_arithmetic_normalisation() {
     // the bodies called `%`, a program's own definition would answer them.
     // MEASURED with the surface spelling: `a / b` answered `7/1`.
     assert_eq!(
-        run("(%) a b = Ratio { __ratioNum = (7 :: Integer), __ratioDen = (1 :: Integer) };\na = Ratio { __ratioNum = (1 :: Integer), __ratioDen = (2 :: Integer) };\nb = Ratio { __ratioNum = (3 :: Integer), __ratioDen = (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
+        run("import Prelude hiding ((%));\n(%) a b = Ratio { __ratioNum = (7 :: Integer), __ratioDen = (1 :: Integer) };\na = Ratio { __ratioNum = (1 :: Integer), __ratioDen = (2 :: Integer) };\nb = Ratio { __ratioNum = (3 :: Integer), __ratioDen = (4 :: Integer) };\nq = a / b;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; write (Just \"/\") stdout; write (Just (show ((denominator q) :: Integer))) stdout; return () };"),
         "2/3"
     );
     // ... and the zero-denominator fault still faults under that shadow, so the
     // bottom is not reachable through the operator either.
-    let msg = run_faults("(%) a b = Ratio { __ratioNum = (7 :: Integer), __ratioDen = (1 :: Integer) };\na = Ratio { __ratioNum = (0 :: Integer), __ratioDen = (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };");
+    let msg = run_faults("import Prelude hiding ((%));\n(%) a b = Ratio { __ratioNum = (7 :: Integer), __ratioDen = (1 :: Integer) };\na = Ratio { __ratioNum = (0 :: Integer), __ratioDen = (1 :: Integer) };\nq = recip a;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };");
     assert!(
         msg.contains("Ratio has zero denominator"),
         "the reduction kernel must not be reachable through a user `%`, got: {msg}"
@@ -727,7 +727,7 @@ fn a_user_percent_cannot_hijack_the_arithmetic_normalisation() {
     // function, not a keyword), so a program's own `(%)` DOES replace what
     // `3 % 6` means — while still not reaching the arithmetic above.
     assert_eq!(
-        run("(%) a b = Ratio { __ratioNum = (7 :: Integer), __ratioDen = (1 :: Integer) };\nq = (3 :: Integer) % (6 :: Integer);\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };"),
+        run("import Prelude hiding ((%));\n(%) a b = Ratio { __ratioNum = (7 :: Integer), __ratioDen = (1 :: Integer) };\nq = (3 :: Integer) % (6 :: Integer);\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };"),
         "7"
     );
 }

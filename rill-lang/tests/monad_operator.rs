@@ -46,7 +46,7 @@ fn bind_operator_applies_prefix() {
     // `show (Maybe a)` does not exist yet (OD-106), so the value is unpacked
     // with a `case` and printed as a number.
     assert_eq!(
-        run("main = do { let r = (>>=) (Just 1.0) (\\x -> Just x); write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
+        run("main = do { let { r = (>>=) (Just 1.0) (\\x -> Just x) }; write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
         "1.0"
     );
 }
@@ -54,7 +54,7 @@ fn bind_operator_applies_prefix() {
 #[test]
 fn bind_operator_works_infix() {
     assert_eq!(
-        run("main = do { let r = (Just 1.0) >>= (\\x -> Just x); write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
+        run("main = do { let { r = (Just 1.0) >>= (\\x -> Just x) }; write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
         "1.0"
     );
 }
@@ -62,7 +62,7 @@ fn bind_operator_works_infix() {
 #[test]
 fn then_operator_is_a_monad_method() {
     assert_eq!(
-        run("main = do { let r = (Just 1.0) >> (Just 2.0); write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
+        run("main = do { let { r = (Just 1.0) >> (Just 2.0) }; write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
         "2.0"
     );
 }
@@ -71,11 +71,11 @@ fn then_operator_is_a_monad_method() {
 fn applicative_then_and_then_follow_the_defaults() {
     // `(*>)` keeps the right operand, `(<*)` the left — `infixl 4`.
     assert_eq!(
-        run("main = do { let r = (Just 1.0) *> (Just 2.0); write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
+        run("main = do { let { r = (Just 1.0) *> (Just 2.0) }; write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
         "2.0"
     );
     assert_eq!(
-        run("main = do { let r = (Just 1.0) <* (Just 2.0); write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
+        run("main = do { let { r = (Just 1.0) <* (Just 2.0) }; write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
         "1.0"
     );
 }
@@ -83,7 +83,7 @@ fn applicative_then_and_then_follow_the_defaults() {
 #[test]
 fn lift_a2_is_available() {
     assert_eq!(
-        run("main = do { let r = liftA2 (\\x -> \\y -> x + y) (Just 1.0) (Just 2.0); write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
+        run("main = do { let { r = liftA2 (\\x -> \\y -> x + y) (Just 1.0) (Just 2.0) }; write (Just (show (case r of { Nothing -> 0.0; Just v -> v }))) stdout; return () };"),
         "3.0"
     );
 }

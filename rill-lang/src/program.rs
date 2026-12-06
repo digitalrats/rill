@@ -721,11 +721,6 @@ fn max_drops(ir: &Ir) -> usize {
             .sum::<usize>()
 }
 
-/// A seat-time arena failure, named so the diagnostic says which table ran out.
-fn seat_arena_error(what: &str, e: crate::arena::ArenaError) -> CompileError {
-    CompileError::Unsupported(format!("{what} allocation failed at seat: {e:?}"))
-}
-
 impl<T: Transcendental, const BUF: usize> Default for WorldState<T, BUF> {
     fn default() -> Self {
         Self::new(WorldConfig::default())

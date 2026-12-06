@@ -110,7 +110,7 @@ fn guarded_arm_without_unguarded_fallback_is_compile_error() {
     assert!(compile_eval::<f32, 256>(
         r"probe = case Just 5.0 of { Just x | x > 10.0 -> 1.0; Nothing -> 2.0; };",
         "probe",
-        Mode::Strict
+        Mode::Realtime
     )
     .is_err());
 }

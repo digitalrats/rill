@@ -29,13 +29,13 @@ use common::*;
 /// The widest reading scope `with_builtins` builds.
 fn top_scope(env: &TypeEnv) -> ModuleId {
     env.module_named("lazy-prelude")
-        .or_else(|| env.module_named("prelude"))
+        .or_else(|| env.module_named("Prelude"))
         .expect("the registry has a top prelude module")
 }
 
 /// Compile a program whose entry is `main`; report the error text or `Ok`.
 fn try_compile(src: &str) -> Result<(), String> {
-    match crate::compile_eval::<f32, 256>(src, "main", Mode::Strict) {
+    match crate::compile_eval::<f32, 256>(src, "main", Mode::Realtime) {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("{e}")),
     }
@@ -428,7 +428,11 @@ fn the_prelude_loads_with_every_head_kind_checked() {
     // covers every compiler module, so `Data.Ix`'s instances are still counted;
     // asserting them under `prelude` would demand they live somewhere they
     // must not.
-    for class in ["Functor", "Monad", "Monoid", "Num", "Buffer", "Arrow"] {
+    // `Arrow` is NOT in the Prelude either (Haskell 2010 §9 declares neither
+    // `Arrow` nor `Kleisli`; they are `Control.Arrow`). rill keeps them in
+    // `Control.Arrow`, which a program imports explicitly, so the Prelude does not
+    // declare an `Arrow` instance and must not be asked for one.
+    for class in ["Functor", "Monad", "Monoid", "Num", "Buffer"] {
         assert!(
             env.instance_classes(from).contains(&class.to_string()),
             "the prelude must declare at least one `{class}` instance"
@@ -452,7 +456,7 @@ fn a_variable_headed_instance_kind_checks() {
     // chain, so the reading scope is its top.
     let from = env
         .module_named("lazy-prelude")
-        .or_else(|| env.module_named("prelude"))
+        .or_else(|| env.module_named("Prelude"))
         .expect("the registry has a top prelude module");
     // `instance Monoid [a]`: the class variable `m` is a TYPE (Monoid's arity
     // is 0), and the head is `List a`, a type applied to a variable.

@@ -28,7 +28,7 @@ use common::*;
 
 /// Compile `src`'s `main` and return the IR (no world, no run).
 fn ir_of(src: &str) -> Ir {
-    compile_eval::<f32, 256>(src, "main", Mode::Strict)
+    compile_eval::<f32, 256>(src, "main", Mode::Realtime)
         .unwrap_or_else(|e| panic!("program must compile: {e}\nsource:\n{src}"))
 }
 
@@ -261,7 +261,7 @@ fn a_mixed_int_and_double_operand_is_a_type_error_not_a_wrong_answer() {
             "GHC: No instance for `Fractional Int`",
         ),
     ] {
-        let err = compile_eval::<f32, 256>(src, "main", Mode::Strict)
+        let err = compile_eval::<f32, 256>(src, "main", Mode::Realtime)
             .err()
             .unwrap_or_else(|| panic!("`{src}` must be a type error ({why})"));
         let msg = err.to_string();
@@ -481,7 +481,7 @@ fn a_polymorphic_literal_target_needs_fractional() {
         compile_eval::<f32, 256>(
             "f :: Num a => a;\nf = 1.0;\nmain = f :: Double;",
             "main",
-            Mode::Strict
+            Mode::Realtime
         )
         .is_err(),
         "GHC rejects `f :: Num a => a; f = 1.0`; a literal at a variable target \
@@ -740,7 +740,7 @@ instance B Double where { bm x = x; }
 call x :: Double -> Double = am x;
 main = 1.0;
 "#;
-    let err = compile_eval::<f32, 256>(src, "main", Mode::Strict)
+    let err = compile_eval::<f32, 256>(src, "main", Mode::Realtime)
         .err()
         .expect("a superclass cycle must be rejected");
     let msg = err.to_string();
@@ -921,7 +921,7 @@ fn every_method_slot_is_a_body_because_there_are_no_kernels() {
     // it. So every slot in every dictionary is a compiled body, and the
     // "missing kernel" report has nothing left to describe.
     let ir = ir_of(
-        "div a b :: Double -> Double -> Double = (/) a b;\n\
+        "import Prelude hiding (div);\ndiv a b :: Double -> Double -> Double = (/) a b;\n\
          lt a b :: Double -> Double -> Bool = (<) a b;\n\
          main = div 1.0 2.0;",
     );
@@ -975,7 +975,7 @@ fn every_method_is_attributed_to_the_class_that_declares_it() {
     // gone this is no longer about which KERNEL a slot names, but about which
     // CLASS's table the method appears in — the property a user can observe.
     let ir = ir_of(
-        "div a b :: Double -> Double -> Double = (/) a b;\n\
+        "import Prelude hiding (div);\ndiv a b :: Double -> Double -> Double = (/) a b;\n\
          le a b :: Double -> Double -> Bool = (<) a b;\n\
          main = div 1.0 2.0;",
     );
@@ -1035,7 +1035,7 @@ fn a_scalar_abs_is_a_body_and_a_buffer_has_no_abs_at_all() {
     let err = match compile_eval::<f32, 256>(
         "f x :: FixedBuffer Double -> FixedBuffer Double = abs x;\nmain = 1.0;",
         "main",
-        Mode::Strict,
+        Mode::Realtime,
     ) {
         Ok(_) => panic!("a buffer must have no `abs`: a block is not a number"),
         Err(e) => e.to_string(),
@@ -1316,7 +1316,7 @@ fn a_constrained_instance_is_built_as_a_dictionary_function() {
         r#"
         class Arrow a where { arr :: (b -> c) -> a b c; }
         data K m a b = K { unK :: a -> m b };
-        instance (Monad m) => Arrow (K m) where { arr f = K { unK = \x -> Just (f x) }; }
+        instance (Monad m) => Arrow (K m) where { arr f = K { unK = \x -> return (f x) }; }
         ap k x = k.unK x;
         "#,
         "case (ap (arr (\\x -> x * 2.0)) 3.0) of { Just v -> v; Nothing -> 0.0 }",
@@ -1426,25 +1426,34 @@ fn every_instantiation_of_a_polymorphic_instance_selects_its_own_dictionary() {
     //
     // TWO component instances are what make this a soundness check rather than
     // a spot check: with one, the collapse is invisible.
+    // Unindented: a `{-# MODE … #-}` pragma is prepended at column 0, and a
+    // module body's column comes from its first item (§10.3) — mixing 0 with 8
+    // is `parse error` on GHC, so the fixture must name one column.
     let decls = "
-        data Box a = Box a;
-        class T a where { t :: a -> Int; }
-        instance T Int where { t x = 1; }
-        instance T Bool where { t x = 2; }
-        instance (T a) => T (Box a) where { t p = case p of { Box x -> t x }; }";
+data Box a = Box a;
+class T a where { t :: a -> Int; }
+instance T Int where { t x = 1; }
+instance T Bool where { t x = 2; }
+instance (T a) => T (Box a) where { t p = case p of { Box x -> t x }; }";
     // BOTH instantiations, one program each — and a THIRD compile that mentions
     // both, so the planner cannot be blamed for seeing only one of them.
+    // `instance (T a) => T (Box a)` reaches `t` from `t`, so its call graph has
+    // a cycle — legal recursion in Haskell 2010, and refused by `realtime` at
+    // every level (a method is an ordinary function). The dictionary question
+    // this test is about is independent of that, so the program is asked in
+    // `Mode::Complete`.
+    let decls = format!("{{-# MODE complete #-}}\n{decls}");
     for (expr, want) in [("t (Box (5::Int))", 1), ("t (Box True)", 2)] {
-        let world = eval(decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
+        let world = eval(&decls, expr).unwrap_or_else(|e| panic!("`{expr}` must typecheck: {e}"));
         assert_eq!(un_int(&world, &out_value(&world)), Some(want));
     }
     // The same program with both, so the failure mode this pins — every
     // instantiation collapsing onto the FIRST one — is reachable in one pass.
-    compile_eval::<f32, 256>(decls, "t (Box (5::Int)) + t (Box True)", Mode::Strict)
+    compile_eval::<f32, 256>(&decls, "t (Box (5::Int)) + t (Box True)", Mode::Complete)
         .expect("a program that uses BOTH instantiations must typecheck");
     // The plan holds BOTH instantiations as separate descriptors, which is what
     // makes the choice above expressible at all.
-    let ir = compile_eval::<f32, 256>(decls, "t (Box (5::Int))", Mode::Strict)
+    let ir = compile_eval::<f32, 256>(&decls, "t (Box (5::Int))", Mode::Complete)
         .expect("one instantiation must typecheck");
     let boxes: Vec<&str> = ir
         .dicts

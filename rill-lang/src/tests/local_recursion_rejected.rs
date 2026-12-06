@@ -29,7 +29,7 @@ fn reject_msg(src: &str, mode: Mode) -> Option<String> {
 }
 
 fn strict_rejects(src: &str) {
-    let msg = reject_msg(src, Mode::Strict)
+    let msg = reject_msg(src, Mode::Realtime)
         .unwrap_or_else(|| panic!("Strict must REJECT this program:\n{src}"));
     assert!(
         msg.contains("recursive"),
@@ -79,7 +79,7 @@ fn complete_mode_still_accepts_a_recursive_let_function() {
 fn a_non_recursive_where_helper_still_compiles_in_strict_mode() {
     let msg = reject_msg(
         "f n = g n where g x = x + 1.0;\nprobe = f 5.0",
-        Mode::Strict,
+        Mode::Realtime,
     );
     assert!(
         msg.is_none(),

@@ -109,7 +109,7 @@ fn a_zero_denominator_faults() {
 #[test]
 fn a_fractional_literal_has_the_constructor_then_the_transformer() {
     // A `Double` target: the fused unlifted constant, exactly as GHC emits.
-    let ir = crate::compile_eval::<f32, 256>("", "(1.5 :: Double)", crate::mode::Mode::Strict)
+    let ir = crate::compile_eval::<f32, 256>("", "(1.5 :: Double)", crate::mode::Mode::Realtime)
         .expect("must compile");
     let names: Vec<String> = ir
         .entry_body()
@@ -142,7 +142,7 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
     // `:% (IS 1#) (IS 1#)` there too, and needs no transformer because
     // `fromRational` is the identity at `Ratio`.
     let ir =
-        crate::compile_eval::<f32, 256>("", "(1.5 :: Ratio Integer)", crate::mode::Mode::Strict)
+        crate::compile_eval::<f32, 256>("", "(1.5 :: Ratio Integer)", crate::mode::Mode::Realtime)
             .expect("must compile");
     let names: Vec<String> = ir
         .entry_body()
@@ -175,7 +175,7 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
 /// makes a future change that fuses the INTEGER literal deliberately visible.
 #[test]
 fn an_integer_literal_has_the_same_two_piece_shape() {
-    let ir = crate::compile_eval::<f32, 256>("", "(42 :: Int)", crate::mode::Mode::Strict)
+    let ir = crate::compile_eval::<f32, 256>("", "(42 :: Int)", crate::mode::Mode::Realtime)
         .expect("must compile");
     let names: Vec<String> = ir
         .entry_body()

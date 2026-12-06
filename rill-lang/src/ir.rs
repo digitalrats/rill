@@ -951,6 +951,18 @@ pub const VALUE_FAULT_PRIMITIVE: &str = "__fault";
 /// the PRELUDE and is not part of the language's surface.
 pub const RATIO_PERCENT_PRIMITIVE: &str = "__ratio_percent";
 
+/// The spelling that stands in for a dictionary slot being built RIGHT NOW.
+///
+/// A dictionary's row exists before its slots compile (`build_dict_descriptors`
+/// pushes the row first), which is what lets a body dispatch through the
+/// dictionary being built — GHC's `$fMonadIO` names itself. The METHOD does not
+/// exist yet at that moment, so a re-entered method has nothing to call and no
+/// inlining is possible either (that would expand the body forever — MEASURED
+/// as a compiler stack overflow). It is therefore compiled to a call of THIS
+/// name, which faults with the method it names: the same honest answer GHC
+/// gives for a missing method, at the first call rather than at compile time.
+pub const PENDING_SLOT_PRIMITIVE: &str = "__pending_slot";
+
 /// The Prelude-internal spelling of the integer gcd kernel
 /// ([`ValueBuiltinOp::Gcd`]).
 ///

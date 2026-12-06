@@ -112,10 +112,158 @@ fn desugar_decls(
                     span,
                 });
             }
+            Decl::PatternBinding {
+                module,
+                bindings,
+                span,
+            } => {
+                out.extend(desugar_pattern_binding(module, &bindings, span, owner)?);
+            }
             other => out.push(desugar_decl(other, owner)?),
         }
     }
     Ok(out)
+}
+
+/// `pat = rhs` as ORDINARY bindings (Haskell 2010 §4.4.3).
+///
+/// The Report gives the translation once, for every pattern:
+///
+/// ```text
+/// pat = rhs   ⇒   fresh = rhs;  v = case fresh of { pat -> v }   (each v in pat)
+/// ```
+///
+/// `rhs` is evaluated ONCE into a fresh name, and each variable the pattern
+/// binds is projected out of it. That is the GENERAL form of which `x = e`
+/// (a variable pattern: the projection is the identity) and `f p = e` (a
+/// function: the pattern is an argument) are the two familiar shapes — so there
+/// is one rule here, not a special case for tuples.
+///
+/// The projection is a `Match` over the fresh name rather than `fst`/`snd`
+/// because a pattern may be ANY constructor (`Just x`, `[a, b]`, a record), and
+/// `fst`/`snd` only ever describe a pair.
+fn desugar_pattern_binding(
+    module: crate::types::ty::ModuleId,
+    bindings: &[(Pattern, Expr)],
+    span: Span,
+    owner: crate::types::ty::ModuleId,
+) -> Result<Vec<Decl>, CompileError> {
+    let mut out: Vec<Decl> = Vec::with_capacity(bindings.len() * 2);
+    for (i, (pat, rhs)) in bindings.iter().enumerate() {
+        // The fresh name the pattern is matched against. It is spelled with a
+        // character no source identifier can contain, so it cannot capture or
+        // be captured.
+        let fresh = format!("$pat{i}");
+        let rhs = desugar_expr(rhs.clone(), owner)?;
+        out.push(Decl::Eval {
+            module,
+            name: fresh.clone(),
+            body: rhs,
+            where_decls: Vec::new(),
+            sig: None,
+            bang: false,
+            wrote_params: false,
+            span,
+        });
+        // A VARIABLE pattern needs no projection: the fresh name IS the
+        // binding, so it is renamed instead of matched.
+        if let Pattern::Var(v) = pat {
+            let mut renamed = out.pop().expect("the fresh binding was just pushed");
+            if let Decl::Eval { name, .. } = &mut renamed {
+                *name = v.clone();
+            }
+            out.push(renamed);
+            continue;
+        }
+        let vars = bound_pattern_vars(pat);
+        // A pattern that binds NO variable (`Q = 1.0` with a bare constructor)
+        // still produces a binding: the projection below is what makes inference
+        // CHECK the pattern, and dropping it silently made `Q = 1.0` compile with
+        // `Q` absent where GHC 9.10.3 reports `Illegal term-level use of the type
+        // constructor 'Q'`.
+        //
+        // One declaration carries the match even when it binds nothing, so the
+        // pattern reaches the checker under the fresh name:
+        //     $pat0 = rhs;   Q = case $pat0 of { Q -> Q }   -- `Q` is checked here
+        // A legal NULLARY data constructor (`data B = T | F; T = 1.0`) passes
+        // that check on GHC 9.10.3, so the decision belongs to the registry, not
+        // to this stage.
+        if vars.is_empty() {
+            // The pattern binds nothing: REPLACE the fresh binding with the
+            // checked match, so inference judges whether the constructor exists
+            // in the VALUE space (a type constructor does not; a nullary data
+            // constructor does).
+            out.pop();
+            let body = crate::ast::Expr::Match {
+                scrutinee: Box::new(crate::ast::Expr::Ref(fresh.clone(), module, span)),
+                arms: vec![crate::ast::MatchArm {
+                    pattern: pat.clone(),
+                    guards: vec![(None, crate::ast::Expr::Ref(fresh.clone(), module, span))],
+                    span,
+                }],
+                span,
+            };
+            out.push(Decl::Eval {
+                module,
+                name: fresh.clone(),
+                body,
+                where_decls: Vec::new(),
+                sig: None,
+                bang: false,
+                wrote_params: false,
+                span,
+            });
+            continue;
+        }
+        for v in vars {
+            let arm = crate::ast::MatchArm {
+                pattern: pat.clone(),
+                guards: vec![(None, crate::ast::Expr::Ref(v.clone(), module, span))],
+                span,
+            };
+            let body = crate::ast::Expr::Match {
+                scrutinee: Box::new(crate::ast::Expr::Ref(fresh.clone(), module, span)),
+                arms: vec![arm],
+                span,
+            };
+            out.push(Decl::Eval {
+                module,
+                name: v,
+                body,
+                where_decls: Vec::new(),
+                sig: None,
+                bang: false,
+                wrote_params: false,
+                span,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Every variable a pattern binds, in source order.
+fn bound_pattern_vars(p: &Pattern) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_bound_vars(p, &mut out);
+    out
+}
+
+fn collect_bound_vars(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Var(n) => out.push(n.clone()),
+        Pattern::Wild
+        | Pattern::IntegerLit(_)
+        | Pattern::FractionalLit(_, _)
+        | Pattern::LitStr(_)
+        | Pattern::LitCh(_) => {}
+        Pattern::Ctor(_, ps) => {
+            for p in ps {
+                collect_bound_vars(p, out);
+            }
+        }
+        Pattern::Bang(inner) => collect_bound_vars(inner, out),
+        _ => {}
+    }
 }
 
 /// `name → signature` for the standalone `::` declarations in `decls`.
@@ -714,16 +862,47 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
                 // `(>>)` — a real method with a `(*>)` default — unused by
                 // every `do` block in the language.
                 let action = match stmt {
-                    DoStmt::Bind(name, e) => {
+                    DoStmt::Bind(pattern, e) => {
+                        // `do { p <- e; stmts } ≡ e >>= \p -> do { stmts }`
+                        // (Haskell 2010 §3.14). A VARIABLE pattern is the λ the
+                        // Report writes; any other pattern is a λ whose binder
+                        // is destructured, which is the same `>>=` with a
+                        // `case`-shaped body.
                         let action = desugar_expr(*e, owner)?;
-                        let lam = Expr::Lambda {
-                            param: Box::new(Param {
-                                name,
+                        let body = Box::new(tail);
+                        let lam = match pattern {
+                            Pattern::Var(name) => Expr::Lambda {
+                                param: Box::new(Param {
+                                    name,
+                                    span,
+                                    bang: false,
+                                }),
+                                body,
                                 span,
-                                bang: false,
-                            }),
-                            body: Box::new(tail),
-                            span,
+                            },
+                            // `p <- e`: bind the whole result to a fresh name and
+                            // match `p` in the body.
+                            other => {
+                                let fresh = "$bind".to_string();
+                                let inner = Expr::Lambda {
+                                    param: Box::new(Param {
+                                        name: fresh.clone(),
+                                        span,
+                                        bang: false,
+                                    }),
+                                    body: Box::new(Expr::Match {
+                                        scrutinee: Box::new(Expr::Ref(fresh, owner, span)),
+                                        arms: vec![crate::ast::MatchArm {
+                                            pattern: other,
+                                            guards: vec![(None, *body)],
+                                            span,
+                                        }],
+                                        span,
+                                    }),
+                                    span,
+                                };
+                                inner
+                            }
                         };
                         tail = Expr::apply_chain(">>=", vec![action, lam], owner, span);
                         continue;
@@ -737,19 +916,14 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
                         tail = Expr::apply_chain(">>", vec![action, tail], owner, span);
                         continue;
                     }
-                    DoStmt::Let(name, e) => {
-                        // `let x = e` scopes over the REST of the block: wrap it.
+                    DoStmt::Let(decls) => {
+                        // `let decls` scopes over the REST of the block: the
+                        // block's tail is the `in` body. The declarations take
+                        // the SAME path a `where` block does, so every binding
+                        // form the language has works here too — including a
+                        // pattern binding (`let (q, r) = e`).
                         tail = Expr::Let {
-                            decls: vec![Decl::Eval {
-                                module: crate::types::ty::ModuleId::default(),
-                                name,
-                                body: desugar_expr(*e, owner)?,
-                                where_decls: vec![],
-                                sig: None,
-                                bang: false,
-                                wrote_params: false,
-                                span,
-                            }],
+                            decls: desugar_decls(decls, owner)?,
                             body: Box::new(tail),
                             span,
                         };
@@ -867,13 +1041,6 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
         | Expr::Ch(..)
         | Expr::Ref(..)) => other,
     })
-}
-
-fn desugar_exprs(
-    exprs: Vec<Expr>,
-    owner: crate::types::ty::ModuleId,
-) -> Result<Vec<Expr>, CompileError> {
-    exprs.into_iter().map(|e| desugar_expr(e, owner)).collect()
 }
 
 #[cfg(test)]

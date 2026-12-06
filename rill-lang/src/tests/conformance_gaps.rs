@@ -312,7 +312,7 @@ mod append_is_monomorphic_to_lists {
         // must be a list, so `[1.0,2.0]` (a list of Double) cannot be appended
         // to `list` (a list of List). Both modes must be LOUD — the old
         // behaviour was a silent `0` once the absent result reached `length`.
-        for mode in [Mode::Strict, Mode::Complete] {
+        for mode in [Mode::Realtime, Mode::Complete] {
             let msg = loud(mode, "", "foldl (++) [] [1.0,2.0]");
             assert!(
                 !msg.is_empty(),
@@ -322,7 +322,7 @@ mod append_is_monomorphic_to_lists {
         }
         // The same rule at the direct-append spelling, which used to reach the
         // runtime and answer `None`.
-        for mode in [Mode::Strict, Mode::Complete] {
+        for mode in [Mode::Realtime, Mode::Complete] {
             assert!(
                 !loud(mode, "", "[] ++ 1.0").is_empty(),
                 "{mode:?}: `[] ++ 1.0` must be rejected — `++` is [a] -> [a] -> [a]"
@@ -369,7 +369,7 @@ mod no_silent_list_answers {
         // `length :: [a] -> Int`. A Double/Bool/String/record has no length, so
         // the audit's `0` was a silent wrong answer. Both modes must reject it
         // or fault — never answer.
-        for mode in [Mode::Strict, Mode::Complete] {
+        for mode in [Mode::Realtime, Mode::Complete] {
             assert!(
                 !loud(mode, "", "length 1.0").is_empty(),
                 "{mode:?}: `length 1.0` must not answer"
@@ -392,7 +392,7 @@ mod no_silent_list_answers {
         // expression whose result is not a list in `length`. `mappend` on two
         // Floats yields a Double, so `length` of it is a type error — the same
         // rule as G8, one root.
-        for mode in [Mode::Strict, Mode::Complete] {
+        for mode in [Mode::Realtime, Mode::Complete] {
             assert!(
                 !loud(mode, "", "length (1.0 `mappend` 2.0)").is_empty(),
                 "{mode:?}: `length (mappend 1.0 2.0)` must not answer 0"
@@ -410,7 +410,7 @@ mod no_silent_list_answers {
         // `map`, `filter`, `concat_map` and `fold` all need a list source. A
         // non-list / absent source must fault instead of producing an empty
         // result (which then reads as `0` everywhere downstream).
-        for mode in [Mode::Strict, Mode::Complete] {
+        for mode in [Mode::Realtime, Mode::Complete] {
             assert!(
                 !loud(mode, "", "map (\\x -> x) 1.0").is_empty(),
                 "{mode:?}: `map` over a Double must not answer"
@@ -494,11 +494,11 @@ mod io_executable_path {
             "Complete must compute the real fold ((0+1+2) * 2.0), not a coerced 0.0"
         );
         // Strict mode is the reference answer for the same program. The
-        // duplicate line is an UNRELATED pre-existing defect in `MODE strict`
+        // duplicate line is an UNRELATED pre-existing defect in `MODE realtime`
         // + `do` (it reproduces on the base commit; see the report's open
         // defects), so the assertion is on the printed VALUE, not the count.
         let strict_out = stdout_of(
-            "{-# MODE strict #-}\n\
+            "{-# MODE realtime #-}\n\
              main = do { write (Just (show (((foldl (\\a -> \\x -> a + x) 0.0 \
              (cons 1.0 (cons 2.0 []))) * 2.0) :: Double))) stdout; return () };",
         );

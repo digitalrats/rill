@@ -269,7 +269,7 @@ fn escaping_starray_is_a_compile_error() {
             new_array_0_to_2("1.0")
         ),
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     ) {
         Ok(_) => panic!("an escaping STArray must be a compile error"),
         Err(err) => err,
@@ -291,7 +291,7 @@ fn runst_array_rejects_a_non_starray_result() {
             new_array_0_to_2("1.0")
         ),
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     ) {
         Ok(_) => panic!("a non-STArray runSTArray body must be a compile error"),
         Err(err) => err,
@@ -362,7 +362,7 @@ fn wrong_kind_handles_are_rejected_at_compile_time() {
         // `readSTRef` on an `STArray`.
         "{-# MODE complete #-}\nprobe = runST (do { a <- newArrayFlat ((0, 2)) 3 0.0; x <- readSTRef a; x });",
     ] {
-        let err = match compile_eval::<f32, 256>(src, "probe", Mode::Strict) {
+        let err = match compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
             Ok(_) => panic!("a mis-kinded handle must be a compile error: {src}"),
             Err(err) => err,
         };
@@ -385,7 +385,7 @@ fn a_fractional_flat_offset_is_rejected_at_compile_time() {
         "{-# MODE complete #-}\nprobe = runST (do { a <- newArrayFlat ((0, 2)) 3 0.0; readArrayFlat a 1.5 });",
         "{-# MODE complete #-}\nprobe = runST (do { a <- newArrayFlat ((0, 2)) 3.0 0.0; readArrayFlat a 0 });",
     ] {
-        let err = match compile_eval::<f32, 256>(src, "probe", Mode::Strict) {
+        let err = match compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
             Ok(_) => panic!("a Double flat size/offset must be a compile error: {src}"),
             Err(err) => err,
         };

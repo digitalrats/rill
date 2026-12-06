@@ -222,9 +222,14 @@ fn do_notation_binds_and_returns() {
 
 #[test]
 fn do_notation_let_and_bare_statement() {
+    // `let` in a BRACED `do` needs its OWN braces: `do { x <- mx; let y = 2.0;
+    // … }` is `parse error on input '}'` on GHC 9.10.3 (measured), because the
+    // `let` opens a block that the `}` closes before any statement follows it.
+    // The bare `let y = 2.0;` form this test used is a rill extension the
+    // layout pass correctly stopped accepting.
     let src = r"
         mx = Just 1.0;
-        main = case (do { x <- mx; let y = 2.0; Just 0.0; pure (x + y); }) of { Nothing -> 0.0; Just z -> z; };
+        main = case (do { x <- mx; let { y = 2.0 }; Just 0.0; pure (x + y); }) of { Nothing -> 0.0; Just z -> z; };
     ";
     let prog = run(src);
     assert_eq!(out_float(&prog), 3.0);

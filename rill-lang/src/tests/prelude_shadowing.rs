@@ -15,7 +15,7 @@ use crate::ffi::ForeignRegistry;
 fn strict_mode_still_rejects_user_recursion() {
     // `compile` defaults to COMPLETE mode (recursion allowed), so Strict mode
     // must be pinned explicitly — otherwise this assertion could never fail.
-    let src = r#"{-# MODE strict #-}
+    let src = r#"{-# MODE realtime #-}
 loop n = loop n; main = do { write (Just "x") stdout; return () };"#;
     assert!(compile(src, crate::mode::Mode::Complete,).is_err());
 }
@@ -25,7 +25,7 @@ fn user_recursion_is_rejected_even_when_it_shadows_a_prelude_name() {
     // Scoping the recursion check to user decls must not create a hole: a user
     // definition named like a Prelude one is still a USER definition, so its
     // recursion is rejected on its own body, not excused by the Prelude.
-    let src = r#"{-# MODE strict #-}
+    let src = r#"{-# MODE realtime #-}
 from n = cons n (from (n + 1.0));
 main = do { write (Just "x") stdout; return () };"#;
     let err = compile(src, crate::mode::Mode::Complete)
@@ -60,12 +60,19 @@ fn recursive_prelude_def_does_not_fail_strict_mode() {
 
 #[test]
 fn user_definition_shadows_a_prelude_definition() {
-    // The user's `from` takes TWO arguments; the Prelude's takes one. If
-    // inference kept the Prelude scheme for the name (its old filter excluded
-    // user decls named like Prelude decls) this call would be rejected with an
-    // arity error even though lowering runs the user's body. Shadowing means
-    // the user's ARITY and body both win.
-    let src = r#"from a b = a + b;
+    // The user's `from` takes TWO arguments; the Prelude's takes one. The
+    // USER's arity and body must both win — but only once the Prelude's `from`
+    // is out of scope, because a redefinition does NOT shadow it: MEASURED on
+    // GHC 9.10.3,
+    //
+    //   head :: [Int] -> Int; head _ = 999; g = head [1,2]
+    //     -> Ambiguous occurrence 'head'
+    //
+    // and §5.6.2 names the escape hatch. Without the hiding the call below is
+    // rejected as ambiguous, not as an arity mismatch.
+    let src = r#"import Prelude
+import Prelude hiding (from)
+from a b = a + b;
 main = do { write (Just (show ((from 1.0 2.0) :: Double))) stdout; return () };"#;
     let mut r = crate::ProgramRunner::<f32, 256>::from_source(
         src,
@@ -85,7 +92,13 @@ fn user_recursive_from_still_shadows_prelude_from_in_complete_mode() {
     // head. Complete mode allows the user recursion. If lowering ran the
     // Prelude body (or inference typed the Prelude scheme for the user's
     // definition), the value would be the Prelude's 10/11/12 chain.
+    //
+    // The `hiding` is §5.6.2's requirement: a redefinition is AMBIGUOUS with
+    // the Prelude's own `from` until the import hides it (GHC 9.10.3,
+    // measured).
     let src = r#"{-# MODE complete #-}
+import Prelude
+import Prelude hiding (from)
 from n = cons (n + 100.0) (from (n + 1.0));
 first_two xs = cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (cons (case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) []);
 main = do { xs <- fromList (first_two (from 10.0));
@@ -112,7 +125,7 @@ fn strict_mode_does_not_expose_recursive_prelude_definitions() {
     // a Strict program's reference to it a clean "unknown identifier" instead
     // of an unbounded lowering recursion (which overflowed the compiler stack
     // when the def was merged in unconditionally).
-    let src = r#"{-# MODE strict #-}
+    let src = r#"{-# MODE realtime #-}
 main = case head (from 1.0) of { Nothing -> 0.0; Just x -> x };"#;
     let err = compile(src, crate::mode::Mode::Complete)
         .err()
@@ -151,8 +164,13 @@ fn capacity_bound_does_not_count_prelude_definition_bodies() {
     // `take n (from 1)` compiles to the SAME capacity for every `n`.
     fn capacity(n: usize) -> (usize, usize) {
         let src = format!(
-            r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) (take (k - 1.0) (tail xs));
-main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
+            r#"import Prelude hiding (take)
+-- ONE import: it supplies everything the Prelude has EXCEPT `take`, which this
+-- program redefines. A second `import Prelude` would replace this edge rather
+-- than add to it, putting `take` back and making the redefinition ambiguous
+-- (§5.6.2 requires the hiding).
+take k xs = if k == 0 then [] else cons (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) (take (k - 1) (tail xs));
+main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- toList xs; write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
         );
         let ir = crate::compile_eval::<f32, 256>(&src, "main", crate::mode::Mode::Complete)
             .expect("program must compile");
@@ -167,8 +185,11 @@ main = do {{ xs <- fromList (take {n}.0 (from 1.0)); ys <- toList xs; write (Jus
     // demand-independent. Pinning both is what keeps the `lower.rs` capacity
     // comment honest about which expression owns which numbers.
     fn length_capacity(n: usize) -> (usize, usize) {
-        let decls = r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));"#;
-        let expr = format!("length (take {n}.0 (from 1.0))");
+        // Same two rules as above: the user `take` needs §5.6.2's `hiding`, and
+        // §9 makes `take`'s count an `Int`, so the argument is `{n}` — not
+        // `{n}.0`, which GHC rejects with `No instance for Fractional Int`.
+        let decls = r#"import Prelude hiding (take); take k xs = if k == 0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1) (tail xs));"#;
+        let expr = format!("length (take {n} (from 1.0))");
         let ir = crate::compile_eval::<f32, 256>(decls, &expr, crate::mode::Mode::Complete)
             .expect("program must compile");
         (ir.value_state.capacity, ir.value_state.buffer_budget)

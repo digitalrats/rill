@@ -134,7 +134,7 @@ fn no_lifted_value_exists_without_its_constructor() {
     // scope it builds is `lazy-prelude`, which reaches `primitives`.
     let main = env
         .module_named("lazy-prelude")
-        .or_else(|| env.module_named("prelude"))
+        .or_else(|| env.module_named("Prelude"))
         .expect("the compiler registry has a top prelude module");
     assert_eq!(
         env.vty_of_name("Integer"),

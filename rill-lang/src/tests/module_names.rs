@@ -137,9 +137,22 @@ fn a_type_and_a_value_may_share_a_name() {
     // this rule cannot be exercised with a constructor's spelling.
     //
     // The rule as §1.4 states it — a TYPE name and a VALUE name may coincide —
-    // needs a value that is not also a constructor.
+    // needs a lower-case value name, because a term binding may not be spelled
+    // with an upper-case initial (§4.1.2: `varid` starts lower-case, `conid`
+    // upper-case).
+    //
+    // MEASURED on GHC 9.10.3: `data Q = Mk Double; Q = 1.0` is
+    // `Illegal term-level use of the type constructor 'Q'` — so `Q = 1.0` is
+    // NOT a legal value binding, and this assertion used to demand that rill
+    // accept a program GHC rejects.
     assert!(
-        err("data Q = Mk Double;\nQ = 1.0;\nmain = 1.0;").is_empty(),
+        !err("data Q = Mk Double;\nQ = 1.0;\nmain = 1.0;").is_empty(),
+        "an upper-case term binding is the type constructor, not a value"
+    );
+    // The same rule with a legal spelling: `q` and the type `Q` are one name in
+    // two spaces, which §1.4 allows.
+    assert!(
+        err("data Q = Mk Double;\nq = 1.0;\nmain = 1.0;").is_empty(),
         "Haskell 2010 §1.4 keeps types and values in separate spaces"
     );
     // And the constructor's own spelling is NOT free: it is the constructor.
@@ -251,13 +264,13 @@ fn an_unused_colliding_declaration_is_legal() {
 fn an_ir_names_the_module_it_is() {
     use crate::mode::Mode;
 
-    let ir = crate::compile_eval::<f32, 256>("", "1 + 2 :: Int", Mode::Strict)
+    let ir = crate::compile_eval::<f32, 256>("", "1 + 2 :: Int", Mode::Realtime)
         .expect("`1 + 2 :: Int` must compile");
     let typed = {
         let src = "module M where\nmain = 1.0;";
         let toks = crate::lexer::tokenize(src).expect("tokenize");
         let p = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-        crate::types::infer::infer_module(&p, Mode::Strict).expect("infer")
+        crate::types::infer::infer_module(&p, Mode::Realtime).expect("infer")
     };
     assert_eq!(
         ir.module, typed.module,
@@ -424,7 +437,9 @@ fn a_closed_module_holds_no_transient_state() {
 #[test]
 fn a_local_name_is_not_closed_because_an_import_is() {
     let typed = {
-        let src = "module Test where\notherwise = 5.0;\nspin x = otherwise + x;\nmain = 1.0;";
+        // A user `otherwise` beside the Prelude's is `Ambiguous occurrence`
+        // in GHC 9.10.3 (measured); §5.6.2's `hiding` is the way to redefine it.
+        let src = "module Test where\nimport Prelude hiding (otherwise);\notherwise = 5.0;\nspin x = otherwise + x;\nmain = 1.0;";
         let toks = crate::lexer::tokenize(src).unwrap();
         let p = crate::parser::parse(&toks, src.as_bytes()).unwrap();
         crate::types::infer::infer_module(&p, crate::mode::Mode::Complete)
@@ -456,7 +471,7 @@ fn caf_ness_is_answered_by_the_declaring_module() {
     };
     let prelude = typed
         .type_env
-        .module_named("prelude")
+        .module_named("Prelude")
         .expect("the prelude is a module");
     // The module's `otherwise` takes a λ, so from THIS module it is open.
     assert!(

@@ -59,7 +59,7 @@ fn a_strict_program_never_contains_a_suspended_call() {
         ),
     ];
     for (label, src) in cases {
-        let ir = compile(src, Mode::Strict);
+        let ir = compile(src, Mode::Realtime);
         let lazy = suspended_instrs(&ir);
         assert!(
             lazy.is_empty(),
@@ -98,7 +98,7 @@ fn strict_rejects_recursion_that_complete_accepts() {
     let (decls, expr) = src.rsplit_once("probe = ").unwrap();
     let expr = expr.trim().trim_end_matches(';').trim();
     assert!(
-        crate::compile_eval::<f32, 256>(decls, expr, Mode::Strict).is_err(),
+        crate::compile_eval::<f32, 256>(decls, expr, Mode::Realtime).is_err(),
         "Strict must reject recursion"
     );
     assert!(

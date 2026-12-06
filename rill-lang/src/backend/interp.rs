@@ -501,20 +501,6 @@ fn world_token_ref<T: Transcendental, const BUF: usize>(
     world.arena.copy(t).ok()
 }
 
-/// The REGION an `IO`/`ST` application runs in.
-///
-/// A `newtype` carries no runtime node, and `World`/`STState` is the ARENA
-/// ITSELF: GHC measures `State# RealWorld :: ZeroBitType` (zero bits — no
-/// storage, and nothing at the value level accepts one). rill expresses the
-/// same fact as a REGION: applying an `IO`/`ST` computation opens a closed
-/// region and leaving it releases everything the action allocated. So the
-/// token is never a heap node — allocating one would be the extra slot GHC
-/// does not have.
-///
-/// `None` is the token's value: it is not a value. The region id travels in
-/// [`WorldState::region_ids`], which is where the runtime reads it from.
-const NO_TOKEN: Option<crate::arena::ArenaRef> = None;
-
 /// A program whose `main` is not an executable `IO` value, or whose effects
 /// exhaust the fixed arena, yields a clean [`ProcessError`].
 pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
@@ -725,15 +711,6 @@ const INT_I_HASH: u32 = 0;
 /// The `Double` sum's constructor tag: `data Double = D# Double#`.
 const DOUBLE_D_HASH: u32 = 0;
 
-/// The `Char` sum's constructor tag: `data Char = C# Char#`.
-const CHAR_C_HASH: u32 = 0;
-
-/// `data Ordering = LT | EQ | GT` — the tags FOLLOW the declaration order and
-/// therefore encode the order itself (`LT` is 0, `GT` is 2).
-const ORDERING_LT: u32 = 0;
-const ORDERING_EQ: u32 = 1;
-const ORDERING_GT: u32 = 2;
-
 /// The UNIT value `()` — the declared nullary constructor `Sum(0, [])`.
 ///
 /// `Compiler::shapes` declares `data () = ()`, one constructor with no fields,
@@ -781,23 +758,6 @@ fn alloc_double<T: Transcendental, const BUF: usize>(
 ) -> Option<ArenaRef> {
     let payload = alloc_owned(ir, world, Value::DoubleHash(v))?;
     match alloc_owned(ir, world, Value::Sum(DOUBLE_D_HASH, vec![payload])) {
-        Some(s) => Some(s),
-        None => {
-            world.arena.drop_ref(payload);
-            None
-        }
-    }
-}
-
-/// The `Char#` payload of a code point, WITHOUT the `C#` constructor: a `Char`
-/// cell owns one `Sum(C#, …)`, and a cons chain needs the payload it wraps.
-fn alloc_char<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    c: char,
-) -> Option<ArenaRef> {
-    let payload = alloc_owned(ir, world, Value::CharHash(c as u32))?;
-    match alloc_owned(ir, world, Value::Sum(CHAR_C_HASH, vec![payload])) {
         Some(s) => Some(s),
         None => {
             world.arena.drop_ref(payload);
@@ -920,24 +880,6 @@ fn un_char_hash<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Opti
         },
         _ => None,
     }
-}
-
-/// Build an `Ordering` value: `data Ordering = LT | EQ | GT`.
-///
-/// The tags 0/1/2 ARE the order (declaration order fixes them, exactly as
-/// `False`/`True` fix `Bool`'s), so `Ord`'s `case compare x y of LT -> …`
-/// matches the same constructor this builds, and no encoding is invented.
-fn alloc_ordering<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    o: std::cmp::Ordering,
-) -> Option<ArenaRef> {
-    let tag = match o {
-        std::cmp::Ordering::Less => ORDERING_LT,
-        std::cmp::Ordering::Equal => ORDERING_EQ,
-        std::cmp::Ordering::Greater => ORDERING_GT,
-    };
-    alloc_owned(ir, world, Value::Sum(tag, Vec::new()))
 }
 
 /// A binary primitive that answers a `Bool`.
@@ -2518,28 +2460,6 @@ fn take_buffer_page<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// Haskell 2010's `signum` for a floating operand (§6.4.4), which is **not**
-/// Rust's `f64::signum`.
-///
-/// GHC 9.10.3, measured: `signum 0.0 = 0.0`, `signum (-0.0) = -0.0`, `signum
-/// NaN = NaN`, `signum INFINITY = 1.0`, `signum (-INFINITY) = -1.0`. Rust's
-/// `f64::signum` answers `1.0` for `+0.0` and `-1.0` for `-0.0`, which would
-/// make `signum 0.0` print `1.0` — a silent wrong value.
-///
-/// The shape is GHC's own:
-/// `x < 0 → -1; x == 0 → x; x > 0 → 1; otherwise → x` (the `otherwise` arm is
-/// NaN, which must stay NaN rather than becoming `1`).
-fn signum_f64(x: f64) -> f64 {
-    if x < 0.0 {
-        -1.0
-    } else if x > 0.0 {
-        1.0
-    } else {
-        // Zero keeps its sign bit (`-0.0` stays `-0.0`) and NaN stays NaN.
-        x
-    }
-}
-
 /// [`signum_f64`] on the generic sample type, so the buffer path agrees with
 /// the scalar path element for element (the `f32::signum` Rust provides would
 /// answer `1.0` for a zero sample).
@@ -3920,30 +3840,6 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// The sorted position at which `key` belongs among the sorted `keys`, via
-/// binary search over the total `value_cmp` order — the first index whose key
-/// is not less than `key` (a lower bound). Map/Set entries are kept sorted by
-/// this derived order, so `insert` splices here, and `lookup`/`member` test
-/// `value_cmp(key, keys[pos]) == 0` to distinguish hit from insert point.
-fn sorted_insert_pos<T: Transcendental, const BUF: usize>(
-    _ir: &Ir,
-    world: &WorldState<T, BUF>,
-    key: ArenaRef,
-    keys: &[ArenaRef],
-) -> usize {
-    let mut lo = 0;
-    let mut hi = keys.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if value_cmp(&world.arena, key, keys[mid]) > 0 {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
-}
-
 /// Copy a slot's List/Set element refs into a freshly pooled buffer.
 ///
 /// Returns an OWNED copy of the refs (no borrow of `world.arena` survives), so
@@ -4262,213 +4158,6 @@ fn indexed_assoc<T: Transcendental, const BUF: usize>(
         _ => return Err("association is not a Tuple2"),
     };
     Ok((fields[0], fields[1]))
-}
-
-/// The run-time shape of an array's bounds — the interpreter-side mirror of the
-/// prelude `Ix` instances for the two supported index types (`Int`,
-/// `Tuple2 Int Int`). Everything else is a clean "unsupported index type" fault
-/// (Q1): construction/update offsets are resolved HERE against the bounds
-/// shape instead of being computed in the language, so the supported surface is
-/// exactly the two prelude shapes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArrayShape {
-    /// One-dimensional: `bounds = Tuple2 lo hi` over `Int` indices.
-    Dim1 { lo: i64, hi: i64 },
-    /// Row-major 2-D: `bounds = Tuple2 (Tuple2 lo1 lo2) (Tuple2 hi1 hi2)`.
-    Dim2 {
-        lo1: i64,
-        lo2: i64,
-        hi1: i64,
-        hi2: i64,
-    },
-}
-
-/// Discriminate the bounds VALUE of an array (or construction bounds pair)
-/// into its shape. Each field is forced to WHNF before matching, so lazy
-/// bounds values in Complete mode read correctly. Any shape other than the two
-/// prelude index types is `Err` (a clean "unsupported index type" fault).
-fn array_shape<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    bounds: ArenaRef,
-    drops: &mut Vec<ArenaRef>,
-) -> Result<ArrayShape, &'static str> {
-    // Copy the two bound field refs out of the borrow before any `&mut world`
-    // call below.
-    let (b0, b1) = match world.arena.get(bounds) {
-        Some(Value::Sum(_, fields)) if fields.len() == 2 => (fields[0], fields[1]),
-        _ => return Err("unsupported index type"),
-    };
-    let f0 = force(ir, world, b0, drops);
-    let f1 = force(ir, world, b1, drops);
-    // Dim1: both sides are integral SCALARS. Dim2: both sides are 2-field
-    // records of integral scalars (nested order: `lo = (lo1, lo2)`,
-    // `hi = (hi1, hi2)`).
-    //
-    // "Integral" covers `Int` AND `Integer`: `default (Integer, Double)` types an
-    // unconstrained bounds literal `Integer` (Haskell 2010 §4.3.4, and exactly
-    // what GHC 9.10.3 answers), so the standard `Ix Integer` /
-    // `Ix (Tuple2 Integer Integer)` instances reach here. Both tracks denote the
-    // same number for any bounds an arena can hold.
-    //
-    // Deciding by the value's SHAPE is not enough: a product (`Tuple2`) is
-    // `Sum(0, …)` just like an `Integer` is `Sum(tag, …)`, so "is a Sum" cannot
-    // mean "is a number". The DECISIVE question is whether the field reads as
-    // an integer at all, which is what `forced_i64` answers.
-    if let (Some(lo), Some(hi)) = (
-        forced_i64(ir, world, f0, drops),
-        forced_i64(ir, world, f1, drops),
-    ) {
-        return Ok(ArrayShape::Dim1 { lo, hi });
-    }
-    {
-        let kind0 = world.arena.get(f0).map(|v| {
-            format!(
-                "{}",
-                match v {
-                    Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
-                    Value::IntHash(i) => format!("Int({i})"),
-                    other => format!("OTHER-{other:?}").chars().take(20).collect(),
-                }
-            )
-        });
-        let kind1 = world.arena.get(f1).map(|v| {
-            format!(
-                "{}",
-                match v {
-                    Value::Sum(t, f) => format!("Sum{}/{}", t, f.len()),
-                    Value::IntHash(i) => format!("Int({i})"),
-                    other => format!("OTHER-{other:?}").chars().take(20).collect(),
-                }
-            )
-        });
-    }
-    match (world.arena.get(f0), world.arena.get(f1)) {
-        // A `Tuple2` is a product — constructor 0 of its type — so it may arrive
-        // as a TAGLESS `Record` or as a `Sum(0, …)`, INDEPENDENTLY on each side.
-        // Every combination is spelled out: the tuple whose fields are
-        // positional (`Tuple2`) is built as a `Record`, so `(Record, Record)`
-        // is the ORDINARY 2-D bounds shape now. Omitting it made every 2-D
-        // `update`/`accum` fault with "unsupported index type" while 1-D and
-        // `listArray` kept working.
-        (Some(Value::Sum(_, lf)), Some(Value::Sum(_, hf)))
-        | (Some(Value::Sum(_, lf)), Some(Value::Sum(_, hf)))
-            if lf.len() == 2 && hf.len() == 2 =>
-        {
-            // Copy the four nested field refs out of the borrow, then resolve.
-            let (lf0, lf1, hf0, hf1) = (lf[0], lf[1], hf[0], hf[1]);
-            let l1 = forced_i64(ir, world, lf0, drops);
-            let l2 = forced_i64(ir, world, lf1, drops);
-            let h1 = forced_i64(ir, world, hf0, drops);
-            let h2 = forced_i64(ir, world, hf1, drops);
-            let (Some(lo1), Some(lo2), Some(hi1), Some(hi2)) = (l1, l2, h1, h2) else {
-                return Err("unsupported index type");
-            };
-            Ok(ArrayShape::Dim2 { lo1, lo2, hi1, hi2 })
-        }
-        _ => Err("unsupported index type"),
-    }
-}
-
-impl ArrayShape {
-    /// The flat element count of the shape. The arithmetic wraps i64 exactly
-    /// like the language's unchecked `Ix` methods: an INVERTED bounds pair
-    /// yields a negative size, meaning a VALID EMPTY array (Q3); a huge
-    /// wrapping size is bounded by the arena capacity at construction.
-    fn size(&self) -> i64 {
-        match self {
-            ArrayShape::Dim1 { lo, hi } => hi.wrapping_sub(*lo).wrapping_add(1),
-            ArrayShape::Dim2 { lo1, lo2, hi1, hi2 } => hi1
-                .wrapping_sub(*lo1)
-                .wrapping_add(1)
-                .wrapping_mul(hi2.wrapping_sub(*lo2).wrapping_add(1)),
-        }
-    }
-
-    /// The flat offset of `index` under this shape, or `None` when the index is
-    /// OUT OF the bounded rectangle — checked BEFORE any arithmetic (Q3: an
-    /// out-of-rectangle cell with an accidentally in-range flat offset must
-    /// fault). Reproduces the prelude instances' `inRange`/`index` bodies
-    /// exactly. Called by the index-typed construction/update arms
-    /// (`arrayFromAssocs`, `arrayUpdate`, `arrayAccum`) for every association.
-    fn offset<T: Transcendental, const BUF: usize>(
-        &self,
-        ir: &Ir,
-        world: &mut WorldState<T, BUF>,
-        index: ArenaRef,
-        drops: &mut Vec<ArenaRef>,
-    ) -> Option<i64> {
-        let i = forced_i64(ir, world, index, drops);
-        match (self, i) {
-            (ArrayShape::Dim1 { .. }, None) => None,
-            (ArrayShape::Dim1 { lo, hi }, Some(i)) => {
-                if *lo <= i && i <= *hi {
-                    Some(i.wrapping_sub(*lo))
-                } else {
-                    None
-                }
-            }
-            // A 2-D index is a `Tuple2 i1 i2` record. Non-record / non-Int
-            // fields are simply out of the supported surface (=> `None`, so the
-            // caller reports an out-of-range / unsupported fault).
-            (ArrayShape::Dim2 { lo1, lo2, hi1, hi2 }, _) => {
-                let (x0, x1) = match world.arena.get(index) {
-                    Some(Value::Sum(_, f)) if f.len() == 2 => (f[0], f[1]),
-                    _ => return None,
-                };
-                let i1 = forced_i64(ir, world, x0, drops);
-                let i2 = forced_i64(ir, world, x1, drops);
-                let (Some(i1), Some(i2)) = (i1, i2) else {
-                    return None;
-                };
-                if *lo1 <= i1 && i1 <= *hi1 && *lo2 <= i2 && i2 <= *hi2 {
-                    Some(
-                        i1.wrapping_sub(*lo1)
-                            .wrapping_mul(hi2.wrapping_sub(*lo2).wrapping_add(1))
-                            .wrapping_add(i2.wrapping_sub(*lo2)),
-                    )
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// The cause string for an association index that `offset` rejected: a
-    /// structurally-wrong index (a non-`Int`, or a non-`Tuple2`-of-`Int`s for the
-    /// 2-D shape) is reported with a shape-specific cause, and an index inside
-    /// the right structure but outside the bounded rectangle is plain
-    /// "index out of range".
-    fn index_rejection_cause<T: Transcendental, const BUF: usize>(
-        &self,
-        ir: &Ir,
-        world: &mut WorldState<T, BUF>,
-        index: ArenaRef,
-        drops: &mut Vec<ArenaRef>,
-    ) -> &'static str {
-        match self {
-            ArrayShape::Dim1 { .. } => {
-                if forced_i64(ir, world, index, drops).is_some() {
-                    "index out of range"
-                } else {
-                    "association index is not an Int"
-                }
-            }
-            ArrayShape::Dim2 { .. } => {
-                let fields = match world.arena.get(index) {
-                    Some(Value::Sum(_, f)) if f.len() == 2 => [f[0], f[1]],
-                    _ => return "association index is not a Tuple2 of Ints",
-                };
-                if forced_i64(ir, world, fields[0], drops).is_some()
-                    && forced_i64(ir, world, fields[1], drops).is_some()
-                {
-                    "index out of range"
-                } else {
-                    "association index is not a Tuple2 of Ints"
-                }
-            }
-        }
-    }
 }
 
 /// Whether `offset` is a valid flat index into an array of `len` elements.
@@ -6319,10 +6008,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // order (`NaN` sorts greatest and `NaN ≡ NaN`), so the relation is
             // transitive and a buffer stays usable as a sorted-collection key —
             // the same reason the `DoubleHash` arm of `value_cmp` uses it.
+            // The declaration's `1` (`EQ`) is the value used when `with_data`
+            // never runs its closure; the dependency-order default is the same
+            // answer. The closure ALWAYS leaves `tag` set on its own path, so it
+            // must not re-assign the default first — that write was dead.
             let mut tag = 1u32; // EQ
             xa.with_data(|xs| {
                 ya.with_data(|ys| {
-                    tag = 1;
                     for (x, y) in xs.iter().zip(ys.iter()) {
                         let c = x.to_f64().total_cmp(&y.to_f64());
                         if c != std::cmp::Ordering::Equal {
@@ -9113,7 +8805,7 @@ fn memoize_bottom<T: Transcendental, const BUF: usize>(
 /// values. MEASURED before this: `onepole 200.0 (square 0.0 1.0 0.0)` under
 /// `ProgramRunner` (which always compiles `Mode::Complete`) faulted with
 /// "foreign operand is not a sample value" while the same expression under
-/// `Mode::Strict` ran — the same missing force `apply_callable` already does.
+/// `Mode::Realtime` ran — the same missing force `apply_callable` already does.
 #[allow(clippy::too_many_arguments)]
 fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     ir: &Ir,
@@ -9817,55 +9509,6 @@ mod value_track_tests {
             "a fractional flat offset must not be truncated"
         );
         assert_eq!(forced_i64(&ir, &mut world, text, &mut drops), None);
-    }
-
-    #[test]
-    fn array_shape_size_and_offset_follow_the_prelude_ix_instances() {
-        // The interpreter-side shape mirror must reproduce the prelude `Ix Int`
-        // and `Ix (Tuple2 Int Int)` bodies exactly (Sharing the shape helper).
-        let (ir, mut world) = prog_with(vec![], 0, 0);
-        // Dim1 (0..=2): size 3; offset of 1 is 1; out-of-range 3 is None.
-        let dim1 = ArrayShape::Dim1 { lo: 0, hi: 2 };
-        assert_eq!(dim1.size(), 3);
-        let idx1 = world.arena.alloc(Value::IntHash(1)).unwrap();
-        let idx3 = world.arena.alloc(Value::IntHash(3)).unwrap();
-        let mut drops = Vec::new();
-        assert_eq!(dim1.offset(&ir, &mut world, idx1, &mut drops), Some(1));
-        assert_eq!(dim1.offset(&ir, &mut world, idx3, &mut drops), None);
-        // Dim2 ((0,0)..(2,1)): a 3x2 grid, size 6, row-major.
-        let dim2 = ArrayShape::Dim2 {
-            lo1: 0,
-            lo2: 0,
-            hi1: 2,
-            hi2: 1,
-        };
-        assert_eq!(dim2.size(), 6);
-        let (a, b) = (
-            world.arena.alloc(Value::IntHash(1)).unwrap(),
-            world.arena.alloc(Value::IntHash(1)).unwrap(),
-        );
-        let cell = world.arena.alloc(Value::Sum(0, vec![a, b])).unwrap();
-        assert_eq!(
-            dim2.offset(&ir, &mut world, cell, &mut drops),
-            Some(3),
-            "row 1, column 1 of a 3x2 grid is flat offset 3"
-        );
-        // Out-of-rectangle cell whose FLAT offset lies in range: `(0, 2)` on
-        // `((0,0)..(2,1))` (the flat offset 2 is inside the 6-slot buffer, but
-        // column 2 exceeds the bounded rectangle).
-        let (c1, c2) = (
-            world.arena.alloc(Value::IntHash(0)).unwrap(),
-            world.arena.alloc(Value::IntHash(2)).unwrap(),
-        );
-        let bad = world.arena.alloc(Value::Sum(0, vec![c1, c2])).unwrap();
-        assert_eq!(
-            dim2.offset(&ir, &mut world, bad, &mut drops),
-            None,
-            "the rectangle check fires before flat-offset arithmetic"
-        );
-        // Inverted bounds: a valid EMPTY array (size negative).
-        let empty = ArrayShape::Dim1 { lo: 4, hi: 2 };
-        assert!(empty.size() < 0);
     }
 
     #[test]

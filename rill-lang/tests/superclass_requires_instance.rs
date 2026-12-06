@@ -78,7 +78,7 @@ fn the_prelude_tower_is_explicit_not_derived() {
     for c in ["Functor", "Applicative", "Monad"] {
         let from = env
             .module_named("lazy-prelude")
-            .or_else(|| env.module_named("prelude"))
+            .or_else(|| env.module_named("Prelude"))
             .expect("the registry has a top prelude module");
         let mut ks: Vec<String> = env
             .instances_of(c, from)

@@ -61,7 +61,7 @@ fn kind_mismatch_is_compile_error() {
         instance BumpF Tuple2 where { bump g p = p; }
         probe = 1.0;
     "#;
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
     let msg = format!("{}", res.err().expect("`BumpF Tuple2` must be rejected"));
     assert!(
         msg.contains("`BumpF` expects a type constructor of kind `* -> *`")
@@ -88,7 +88,7 @@ fn parameterized_user_sum_instance_is_accepted() {
         }
         probe = case bump (\ x -> x + 1.0) (Some 1.0) of { Some y -> y; None -> 0.0; };
     "#;
-    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Strict)
+    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Realtime)
         .expect("a parameterized user sum instance is a legal Haskell 2010 program");
     let mut world = WorldState::<f32, 256>::new(crate::program::WorldConfig {
         ffi: Some(crate::ffi::ForeignRegistry::new()),

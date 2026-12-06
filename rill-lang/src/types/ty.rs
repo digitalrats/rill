@@ -615,7 +615,7 @@ impl TypeEntry {
 /// | 1 | `Compiler` — seeded names (`Maybe`, `Tuple2`, `Array`, the tuple shapes) |
 /// | 2 | `prelude` |
 /// | 3 | `lazy-prelude` — `Complete` mode only |
-/// | 4 | `foreign-catalog` |
+/// | 4 | `Rill` |
 /// | 5+ | the program's own modules, in the order they are compiled |
 ///
 /// A single-module program is therefore module **5**, and for a headerless file
@@ -2288,7 +2288,7 @@ pub struct TypeEnv {
 /// raw-string boundary — MEASURED: a whole-text constant made one edit silently
 /// swallow the following declarations THREE times in one session, because
 /// `r#"` … `"#;` boundaries are invisible.
-pub(crate) const PRELUDE: &[&str] = &[
+pub(crate) const PRELUDE_BASE: &[&str] = &[
     PRELUDE_BOOL,
     PRELUDE_ORDERING,
     PRELUDE_RATIO,
@@ -2298,6 +2298,43 @@ pub(crate) const PRELUDE: &[&str] = &[
     PRELUDE_LIBRARY,
     PRELUDE_INTEGER,
     PRELUDE_TUPLE,
+];
+
+/// §9's Prelude for a given mode.
+///
+/// ONE module, whose CONTENT depends on the evaluation policy — not two modules
+/// and not an exemption from the recursion check.
+///
+/// `Mode::Realtime` is a rill EXTENSION (Haskell 2010 has no such policy): its
+/// contract bans recursion outright, so the four §9 functions that cannot be
+/// written without it (`from`, `take`, `drop`, `reverse`) are ABSENT from a
+/// Strict Prelude — the "shortened Prelude" the extension implies.
+///
+/// `Mode::Complete` is Haskell 2010 proper, so it carries ALL of §9 — and its
+/// recursive definitions are subject to the SAME `check_recursion` every other
+/// definition is. Before this split they lived in a second module (`RLC.lazy`)
+/// that the checker exempted by construction: a PRELUDE definition was excused
+/// from the ban the rest of the language enforces, which is a defect in its own
+/// right and is what this shape removes.
+pub(crate) const fn prelude_sections(mode: Mode) -> &'static [&'static str] {
+    match mode {
+        Mode::Realtime => PRELUDE_BASE,
+        Mode::Complete => PRELUDE_COMPLETE,
+    }
+}
+
+/// `PRELUDE_BASE` plus the recursive half, for the one mode that may run it.
+const PRELUDE_COMPLETE: &[&str] = &[
+    PRELUDE_BOOL,
+    PRELUDE_ORDERING,
+    PRELUDE_RATIO,
+    PRELUDE_ENUM,
+    PRELUDE_BUFFER,
+    PRELUDE_EQ_ORD,
+    PRELUDE_LIBRARY,
+    PRELUDE_INTEGER,
+    PRELUDE_TUPLE,
+    PRELUDE_RECURSIVE,
 ];
 
 /// --  --- Bool ----------------------------------------------------------------
@@ -2691,58 +2728,38 @@ class Enum a where {
     pred :: a -> a = \ x -> toEnum (fromEnum x - 1);
     toEnum :: Int -> a;
     fromEnum :: a -> Int;
-    --  The four `enumFrom*` methods have NO default here. §9's defaults are
-    --  written in terms of the CLASS METHOD applied at `Int`
-    --  (`enumFrom x = map toEnum [fromEnum x ..]`), and rill has no `[n..]`
-    --  syntax and no `iterate`, so that default would have to call
-    --  `enumFrom @Int` — which is the very method being defaulted, i.e.
-    --  unbounded recursion. They are declared so the class SHAPE matches §9, and
-    --  an instance must provide them until the `[n..]` surface exists.
+    --  The four `enumFrom*` methods, WITH the Report's defaults.
+    --
+    --  §9 writes them over `[fromEnum x ..]`, which needs the `[n..]` surface
+    --  rill does not have. The SAME functions are expressed by recursion here:
+    --  `enumFromTo x y` is `x : enumFromTo (succ x) y` while `fromEnum x <=
+    --  fromEnum y`, and the other three are their `succ`/step forms. MEASURED on
+    --  GHC 9.10.3: `enumFromTo @Integer` equals
+    --  `map toInteger (enumFromTo @Int …)`, i.e. the `Integer` instance's body
+    --  is the same function these defaults denote.
+    --
+    --  A default that re-enters ITSELF is exactly what these are, and a method
+    --  is an ordinary function: the body compiles ONCE into the dictionary
+    --  slot's binding (`$fEnumInteger` in GHC) and the recursive reference names
+    --  that binding. Under `realtime` that cycle is refused at compile time,
+    --  because a DAG has no self-loop; under Haskell 2010 it is legal recursion.
     enumFrom :: a -> [a];
-    enumFromThen :: a -> a -> [a];
+    enumFrom x = x : (enumFrom (succ x));
     enumFromTo :: a -> a -> [a];
+    enumFromTo x y = if fromEnum x > fromEnum y then [] else x : (enumFromTo (succ x) y);
+    enumFromThen :: a -> a -> [a];
+    enumFromThen x y = x : (enumFromThen y (toEnum (fromEnum y + (fromEnum y - fromEnum x))));
     enumFromThenTo :: a -> a -> a -> [a];
+    enumFromThenTo x y z =
+        if fromEnum x > fromEnum z
+        then []
+        else x : (enumFromThenTo y (toEnum (fromEnum y + (fromEnum y - fromEnum x))) z);
 }
 
-
-data Kleisli m a b = Kleisli { unKleisli :: a -> m b };
-
-class Arrow a where {
-    arr :: (b -> c) -> a b c;
-    first :: a b c -> a (Tuple2 b d) (Tuple2 c d);
-    compose :: a b c -> a c d -> a b d;
-    --  A DEFAULT body is a lambda-nest over the method's parameters (Haskell
-    --  2010 §4.3.1: `cdecl -> (funlhs | var) rhs`, the same shape as any
-    --  definition). Every other class in this Prelude writes it that way —
-    --  `(/=) = \ x -> \ y -> if x == y …`, `min = \ x -> \ y -> …`,
-    --  `succ = \ x -> toEnum …`, `showList = \ xs -> …`.
-    --
-    --  These three did NOT: they were written as an application of the FIRST
-    --  parameter (`k (compose …)`, `f g (compose …)`), which α-converts to
-    --  `\ order0 -> compose (…) (…) (…)` — the body then applied its own first
-    --  parameter as a FUNCTION of the composition's arguments. The signature
-    --  says `second`'s parameter is an ARROW (`a b c`), and `k …` is not how a
-    --  value of arrow type is applied, so the instantiation produced
-    --  `k :: a b c` applied to an `a (Tuple2 d b) (Tuple2 d c)`, and dispatch
-    --  failed at the class variable :: --
-    --    second (arr (\x -> x + 1.0))  →  cannot resolve method `compose` of
-    --    `Arrow`: the argument type does not apply `a`          (measured)
-    --
-    --  GHC 9.10.3 parses an equivalent body and accepts it, because the ORDER
-    --  there is the lambda's, not the parameter's.
-    second :: a b c -> a (Tuple2 d b) (Tuple2 d c) =
-        \ k -> compose (compose (arr (\ p -> case p of { (a, b) -> (b, a) })) (first k)) (arr (\ p -> case p of { (a, b) -> (b, a) }));
-    both :: a b c -> a d e -> a (Tuple2 b d) (Tuple2 c e) =
-        \ f -> \ g -> compose (first f) (second g);
-    fan :: a b c -> a b d -> a b (Tuple2 c d) =
-        \ f -> \ g -> compose (arr (\ x -> (x, x))) (both f g);
-}
-
-instance (Monad m) => Arrow (Kleisli m) where {
-    arr f = Kleisli (\ x -> return (f x));
-    first k = Kleisli (\ p -> case p of { (a, b) -> k.unKleisli a >>= (\ z -> return ((z, b))) });
-    compose k1 k2 = Kleisli (\ x -> k1.unKleisli x >>= (\ y -> k2.unKleisli y));
-}
+--  `Kleisli` and `class Arrow` are NOT in the Prelude (Haskell 2010 §9 declares
+--  neither; GHC 9.10.3 answers `Not in scope` for both, and a program may
+--  define its own `class Arrow` with no collision). They live in `Control.Arrow`,
+--  which a program imports explicitly — the §14 arrangement `Data.Ix` uses.
 "#;
 
 /// --  --- Buffer values -------------------------------------------------------
@@ -3605,6 +3622,58 @@ flip f x y = f y x;
 /// because a class is global evidence: an `Ix` instance declared here must be
 /// visible to a program that never imported this module, exactly as `Eq` and
 /// `Ord` instances are. Only the four standard INSTANCES live here.
+pub(crate) const ARROW: &str = r#"
+module Control.Arrow where
+--  --- `Arrow` (a LIBRARY module, NOT the Prelude) ----------------------------
+--  Haskell 2010 §9 does not declare `Arrow`; it is `Control.Arrow`. GHC 9.10.3
+--  measures `:i Arrow` as `Not in scope`, and a program declaring its own
+--  `class Arrow` compiles with no flags — so putting it in the Prelude made a
+--  user declaration AMBIGUOUS (measured: `binding_count("Arrow") == 2`) where
+--  the standard allows one.
+--
+--  Keeping the class here is what makes `arr` dispatchable: with ONE visible
+--  declaration there is no ambiguity for inference to give up on.
+
+data Kleisli m a b = Kleisli { unKleisli :: a -> m b };
+
+class Arrow a where {
+    arr :: (b -> c) -> a b c;
+    first :: a b c -> a (Tuple2 b d) (Tuple2 c d);
+    compose :: a b c -> a c d -> a b d;
+    --  A DEFAULT body is a lambda-nest over the method's parameters (Haskell
+    --  2010 §4.3.1: `cdecl -> (funlhs | var) rhs`, the same shape as any
+    --  definition). Every other class in this Prelude writes it that way —
+    --  `(/=) = \ x -> \ y -> if x == y …`, `min = \ x -> \ y -> …`,
+    --  `succ = \ x -> toEnum …`, `showList = \ xs -> …`.
+    --
+    --  These three did NOT: they were written as an application of the FIRST
+    --  parameter (`k (compose …)`, `f g (compose …)`), which α-converts to
+    --  `\ order0 -> compose (…) (…) (…)` — the body then applied its own first
+    --  parameter as a FUNCTION of the composition's arguments. The signature
+    --  says `second`'s parameter is an ARROW (`a b c`), and `k …` is not how a
+    --  value of arrow type is applied, so the instantiation produced
+    --  `k :: a b c` applied to an `a (Tuple2 d b) (Tuple2 d c)`, and dispatch
+    --  failed at the class variable :: --
+    --    second (arr (\x -> x + 1.0))  →  cannot resolve method `compose` of
+    --    `Arrow`: the argument type does not apply `a`          (measured)
+    --
+    --  GHC 9.10.3 parses an equivalent body and accepts it, because the ORDER
+    --  there is the lambda's, not the parameter's.
+    second :: a b c -> a (Tuple2 d b) (Tuple2 d c) =
+        \ k -> compose (compose (arr (\ p -> case p of { (a, b) -> (b, a) })) (first k)) (arr (\ p -> case p of { (a, b) -> (b, a) }));
+    both :: a b c -> a d e -> a (Tuple2 b d) (Tuple2 c e) =
+        \ f -> \ g -> compose (first f) (second g);
+    fan :: a b c -> a b d -> a b (Tuple2 c d) =
+        \ f -> \ g -> compose (arr (\ x -> (x, x))) (both f g);
+}
+
+instance (Monad m) => Arrow (Kleisli m) where {
+    arr f = Kleisli (\ x -> return (f x));
+    first k = Kleisli (\ p -> case p of { (a, b) -> k.unKleisli a >>= (\ z -> return ((z, b))) });
+    compose k1 k2 = Kleisli (\ x -> k1.unKleisli x >>= (\ y -> k2.unKleisli y));
+}
+"#;
+
 pub(crate) const DATA_IX: &str = r#"
 module Data.Ix where
 --  --- Data.Ix (Haskell 2010 §14, chapter "Data.Array") -----------------------
@@ -4004,7 +4073,7 @@ impl Import {
 ///
 /// It used to be called `implicit_imports`, and that name caused real damage:
 /// six call sites read it as "what a module gets for free", so `Compiler`,
-/// `lazy-prelude` and `foreign-catalog` arrived in every program's scope — and
+/// `lazy-prelude` and `Rill` arrived in every program's scope — and
 /// `Data.Array` could not be added at all without also becoming implicit.
 /// MEASURED consequence of the confusion: `map` used as a VALUE was `unknown
 /// identifier`, because `Compiler` declared it and `prelude` did not re-export
@@ -4037,7 +4106,35 @@ pub const COMPILER_MODULE: &str = "RLC.base";
 /// supplies — and, like [`COMPILER_MODULE`], unreachable from a program.
 pub const UNLIFTED_MODULE: &str = "RLC.prim";
 
-pub fn compiler_modules() -> Vec<Import> {
+/// The NAMES of the compiler-owned modules — a set that does NOT depend on the
+/// evaluation mode.
+///
+/// Only the Prelude's CONTENT varies by mode (`prelude_sections`); which modules
+/// exist does not. A question of the form "is this name compiler-supplied?"
+/// therefore needs no [`Mode`], and asking for one made every such site demand a
+/// mode the environment does not store.
+/// Which modules the compiler owns — STATIC, and the same in every mode.
+///
+/// The mode does not select modules; it selects the Prelude's CONTENT
+/// (`prelude_sections`). Deriving this set from one arbitrary mode would state
+/// a fact about that mode rather than about the compiler, which is why it is
+/// written out: `compiler_modules` must agree with it, and a name added to one
+/// place has to be added to the other.
+pub const COMPILER_MODULES: &[&str] = &[
+    COMPILER_MODULE,
+    "Prelude",
+    "Rill",
+    "Data.Array",
+    "Data.Ix",
+    "Control.Arrow",
+];
+
+/// Whether `name` is a compiler-owned module.
+pub fn is_compiler_module(name: &str) -> bool {
+    COMPILER_MODULES.contains(&name)
+}
+
+pub fn compiler_modules(mode: Mode) -> Vec<Import> {
     vec![
         // THE COMPILER MODULE IS FIRST AND IMPLICIT. It owns every seeded name
         // (`Tuple2`, `Maybe`, `runST`, the opaque handles), so every other module
@@ -4051,24 +4148,17 @@ pub fn compiler_modules() -> Vec<Import> {
             spec: None,
         },
         Import {
-            name: "prelude".to_string(),
-            source: Source::Sections(PRELUDE),
+            name: "Prelude".to_string(),
+            // THE MODE SELECTS THE CONTENT, not a second module: Strict is a
+            // rill extension whose contract bans recursion, so its Prelude is
+            // §9 minus the four functions that need it; Complete is Haskell 2010
+            // proper and carries all of §9. See `prelude_sections`.
+            source: Source::Sections(prelude_sections(mode)),
             imported_in: None,
             spec: None,
         },
         Import {
-            name: "RLC.lazy".to_string(),
-            source: Source::Embedded(LAZY_PRELUDE),
-            // The ONE name this module exists to provide, stated by its OWN
-            // header (`module RLC.lazy (from) where`) rather than by a field on
-            // the import: `only` was a property of the IMPORT doing the work of
-            // an EXPORT, which is what made a module's surface undecidable from
-            // its text.
-            imported_in: Some(Mode::Complete),
-            spec: None,
-        },
-        Import {
-            name: "foreign-catalog".to_string(),
+            name: "Rill".to_string(),
             source: Source::Embedded(BUILTIN_FOREIGN_DECLS),
             imported_in: None,
             spec: None,
@@ -4101,6 +4191,12 @@ pub fn compiler_modules() -> Vec<Import> {
             imported_in: None,
             spec: None,
         },
+        Import {
+            name: "Control.Arrow".to_string(),
+            source: Source::Embedded(ARROW),
+            imported_in: None,
+            spec: None,
+        },
     ]
 }
 
@@ -4115,7 +4211,7 @@ pub fn compiler_modules() -> Vec<Import> {
 /// `Complete` mode substitutes `lazy-prelude`, which extends it with `from`;
 /// that is rill's choice of WHICH module plays that role, not a second one.
 ///
-/// # rill EXTENSION: `foreign-catalog`
+/// # rill EXTENSION: `Rill`
 ///
 /// Rill is also a signal-processing platform, and its FFI catalog (`sine`,
 /// `square`, `lowpass`, `eq_parametric`, …) is not expressible in Haskell 2010 —
@@ -4128,28 +4224,39 @@ pub fn compiler_modules() -> Vec<Import> {
 /// `infer`'s import loop where nothing named it.
 ///
 /// The proper form — a named module the program imports explicitly
-/// (`import foreign-catalog`), with `rill-lang` shipping no catalog at all —
+/// (`import Rill`), with `rill-lang` shipping no catalog at all —
 /// needs the catalog moved OUT of this crate. `rill-sampler`/`rill-fft`/
 /// `rill-lofi` already depend on `rill-lang`, so the catalog cannot live there,
 /// and moving it is a separate change.
 pub fn implicit_imports(mode: Mode) -> Vec<Import> {
-    // `RLC.lazy` EXTENDS the Prelude for Complete (it holds the recursive
-    // definitions Strict rejects); it does not replace it. §5.6.1 gives every
-    // module the Prelude, whatever the evaluation mode.
-    let name = "prelude";
-    compiler_modules()
+    // A PROGRAM sees ONE module of the compiler's own: `prelude`. `RLC.base`,
+    // `RLC.prim` and `RLC.lazy` are the compiler's internals — the analogue of
+    // GHC's hidden `ghc` package — and cannot be named by a program at all.
+    //
+    // `RLC.lazy` used to be imported straight into every Complete-mode program,
+    // which leaked the compiler's own module into the user's scope: MEASURED,
+    // `data Tuple2 = MyPair Double` and a user `head` both reported
+    // `Ambiguous[T, RLC.base]`, and `RLC.base` cannot be imported, so §5.6.2's
+    // `hiding` escape hatch did not exist. Now `prelude` re-exports the four
+    // names `RLC.lazy` declares (only in Complete mode), so a program names
+    // `prelude` and hides from `prelude` — exactly as it hides from GHC's
+    // Prelude.
+    let name = "Prelude";
+    // `Rill` is NOT here any more: the FFI catalog is an ordinary module the
+    // program IMPORTS (`import Rill`), exactly as §5.3 makes a dependency
+    // something the source STATES. An implicit import made every program depend
+    // on the whole foreign catalog whether it used it or not, and it was the
+    // reason `onepole` could not be hidden (§5.1 forbids a hyphen in `modid`, so
+    // the old name could not even be written in an import list).
+    compiler_modules(mode)
         .into_iter()
-        .filter(|i| {
-            i.name == name
-                || i.name == "foreign-catalog"
-                || (i.name == "RLC.lazy" && mode == Mode::Complete)
-        })
+        .filter(|i| i.name == name)
         .collect()
 }
 
 /// The Prelude additions that only a LAZY program may have.
 ///
-/// `from` is an infinite lazy list. Under [`Mode::Strict`] recursion is banned
+/// `from` is an infinite lazy list. Under [`Mode::Realtime`] recursion is banned
 /// outright (an eager recursive producer is an unbounded loop), so a Strict
 /// program must not receive the name at all — not even a definition it never
 /// calls, because the ban is a property of the whole program it compiles.
@@ -4157,25 +4264,49 @@ pub fn implicit_imports(mode: Mode) -> Vec<Import> {
 ///
 /// This is why the choice is made HERE, at environment construction, rather
 /// than by excusing a prelude definition from `check_recursion`: an exemption
-/// would make `Mode::Strict` mean "recursion is banned in user code", which is
+/// would make `Mode::Realtime` mean "recursion is banned in user code", which is
 /// not its contract.
-pub(crate) const LAZY_PRELUDE: &str = r#"
-module RLC.lazy (from, take, drop, reverse) where
---  THE RECURSIVE PRELUDE (§9.1). Each of these needs a call to itself, which
---  Strict rejects at compile time (`recursive function call`) — that rejection
---  is the hard-RT contract, not a gap — so they exist exactly where recursion
---  is legal: Complete mode. A Strict program keeps the non-recursive half
---  (`id`, `const`, `flip`, `map`, `foldl`, the builtin collection ops).
+/// The recursive half of §9, as the LAST section of the Complete Prelude.
+///
+/// NOT a module: it has no header and no export list, because it is part of
+/// `prelude` — one module, whose content depends on the mode. Its definitions
+/// are the four §9 functions that cannot be written without recursion.
+///
+/// These bodies are the only recursive definitions in the whole Prelude, and
+/// `check_recursion` sees them like any other definition: the exemption that
+/// used to cover everything the Prelude declared is gone.
+pub(crate) const PRELUDE_RECURSIVE: &str = r#"
+--  `from n` — the infinite list [n, n+1, …] (§9.1 declares it through
+--  `enumFrom`; the spec is `from n = cons n (from (n + 1))`).
+--  THE SIX `Int` SIGNATURES §9 REQUIRES.
 --
---  There is no dummy binding: an empty module is legal (§5.1), so a module
---  states its exports in its header and nothing is invented to satisfy the
---  parser.
-from n = cons n (from (n + 1.0));
+--  The Report's own preamble: "To reduce the occurrence of unexpected
+--  ambiguity errors, and to improve efficiency, a number of commonly-used
+--  functions over lists use the `Int` type rather than using a more general
+--  numeric type, such as `Integral a` or `Num a`. These functions are: take,
+--  drop, !!, length, splitAt, and replicate."
+--
+--  Written OUT because an unsigned definition infers the general type instead
+--  (`take :: Ord a, Num a => a -> [a] -> [a]`), which the Report explicitly
+--  avoids — and which also made the definition look CLASS-CONSTRAINED, so every
+--  call was rejected with "cannot use class-constrained definition `take`
+--  without applying it". MEASURED on GHC 9.10.3: `take :: Int -> [a] -> [a]`,
+--  `drop :: Int -> [a] -> [a]`, `splitAt :: Int -> [a] -> ([a], [a])`,
+--  `replicate :: Int -> a -> [a]`.
+--  `from` is NOT a Haskell 2010 name (measured: `:i from` is `Not in scope`),
+--  so the Report's `Int` list above does not apply to it. rill's signal values
+--  are `Double`, and every program in the suite calls `from 1.0`, so the count
+--  is `Double` — an extension, stated explicitly instead of inferred so it
+--  cannot pick up a `Num a` context and look class-constrained.
+from :: Double -> [Double];
+from n = cons n (from (n + 1));
 
 --  `take n xs` — the first `n` elements (§9.1).
+take :: Int -> [a] -> [a];
 take n xs = if n <= 0 then [] else case xs of { [] -> []; (y : ys) -> cons y (take (n - 1) ys) };
 
 --  `drop n xs` — what remains after the first `n` (§9.1).
+drop :: Int -> [a] -> [a];
 drop n xs = if n <= 0 then xs else case xs of { [] -> []; (_ : ys) -> drop (n - 1) ys };
 
 --  `reverse` — the list backwards (§9.1). The accumulator keeps the recursion
@@ -4238,43 +4369,10 @@ foreign analog_moog : Double -> Double -> FixedBuffer Double -> FixedBuffer Doub
 foreign lofi : Double -> Double -> Double -> Double -> Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign eq_parametric : EqConfig -> FixedBuffer Double -> FixedBuffer Double;
 
-
 data EqBand = EqBand { freq :: Double, q :: Double, gain_db :: Double, band_type :: Int };
 data EqConfig = EqConfig { bands :: [EqBand] };
 
 "#;
-
-/// Derived instance bodies for the superclass chain, written in rill-lang.
-/// `instance Monad T` ⇒ `Applicative T` (`pure` = `return`, `ap` via `bind`) and
-/// `Functor T` (`fmap` via `bind`); `instance Applicative T` ⇒ `Functor T`
-/// (`fmap` via `ap`/`pure`). Referenced by [`TypeEnv::derive_superclass_instances`].
-//  The lambda's parameter is `g`, NOT `f`: `f` is the CLASS VARIABLE of
-//  `Applicative f`, and shadowing it inside the derived body made the inner
-//  `(>>=)` unassignable ("the argument type is not a constructor application"),
-//  so no `Applicative` dictionary could be built from a `Monad` instance.
-const APPLICATIVE_FROM_MONAD: &str =
-    "pure x = return x; (<*>) mf mx = mf >>= (\\ g -> mx >>= (\\ x -> return (g x)));";
-const FUNCTOR_FROM_MONAD: &str = "fmap g x = x >>= (\\ y -> return (g y));";
-const FUNCTOR_FROM_APPLICATIVE: &str = "fmap g x = (<*>) (pure g) x;";
-
-/// The derived body for `instance <sup> <ty>` when `<sub> <ty>` holds, keyed by
-/// the (subclass, superclass) pair. `None` when this tower level has no
-/// derivable body — the superclass instance must then be written explicitly by
-/// the user (a class may require a superclass without being able to synthesise
-/// its methods).
-///
-/// Only the Functor/Applicative tower has synthesised bodies; the numeric
-/// towers (`Ord ⊑ Eq`, `Fractional ⊑ Num`, …) are *constraints*, not
-/// derivations — a value has both dictionaries from its own instance
-/// declarations, they are not built from one another.
-fn superclass_template(sub: &str, sup: &str) -> Option<&'static str> {
-    match (sub, sup) {
-        ("Monad", "Applicative") => Some(APPLICATIVE_FROM_MONAD),
-        ("Monad", "Functor") => Some(FUNCTOR_FROM_MONAD),
-        ("Applicative", "Functor") => Some(FUNCTOR_FROM_APPLICATIVE),
-        _ => None,
-    }
-}
 
 /// Parse an `instance C T where { <template> }` source fragment and build the
 /// [`InstanceInfo`]. Used by superclass auto-derivation.
@@ -4917,19 +5015,11 @@ fn import_embedded_module(env: &mut TypeEnv, module: ModuleId, src: &str) -> Vec
                     }
                 }
             }
-            if module == env.module_named("prelude").unwrap_or(module) {
-                // §9.1's Prelude export list names the built-in TYPES (§6.1:
-                // `Int`, `Integer`, `Char`, `Double`, `Bool`, the tuples) even
-                // though their REPRESENTATIONS are declared by `Compiler`. §5.2
-                // lets an export list name "an entity … that it imports from some
-                // other module", so every such entity the Prelude imports is
-                // re-exported by name.
-                //
-                // MEASURED without this: a program lost `Tuple2` and answered
-                // "`Tuple2` is not a sum type" (the name resolved to nothing, so
-                // the tuple became opaque), which broke 453 tests the moment
-                // `Compiler` stopped being transitively visible.
-                // The §9 names whose REPRESENTATION is declared elsewhere.
+            // §9.1's Prelude export list names entities it IMPORTS (§5.2 form 2:
+            // "an entity that it declares, or that it imports from some other
+            // module"), whose representations `Compiler` declares. The list is
+            // in PRELUDE_REEXPORTS; see its own doc for the measured reason.
+            if module == env.module_named("Prelude").unwrap_or(module) {
                 for n in PRELUDE_REEXPORTS {
                     if !listed.iter().any(|x| x == n) {
                         listed.push((*n).to_string());
@@ -4966,13 +5056,6 @@ fn import_embedded_module(env: &mut TypeEnv, module: ModuleId, src: &str) -> Vec
     imported
 }
 
-/// The names §9.1's Prelude export list takes from the built-in layer.
-///
-/// Haskell 2010 §9: `module Prelude (… Bool(False, True), Maybe(Nothing, Just),
-/// Either(Left, Right), Ordering(LT, EQ, GT), Char, String, Int, Integer, Float,
-/// Double, Rational, IO, …)`. Their REPRESENTATIONS are declared by `Compiler`
-/// (`data Int = I# Int#`), and §5.2 lets an export list name an imported entity,
-/// so they are re-exported here by name.
 const PRELUDE_REEXPORTS: &[&str] = &[
     // §9.1's own export list: the names this module DECLARES itself (its text
     // holds `Bool`, `Maybe`, `Either`, `Ordering`, `IO`) or IMPORTS from
@@ -5042,6 +5125,14 @@ const PRELUDE_REEXPORTS: &[&str] = &[
     // named form the language's `(++)` desugars to.
 ];
 
+/// The names §9.1's Prelude export list takes from the built-in layer.
+///
+/// Haskell 2010 §9: `module Prelude (… Bool(False, True), Maybe(Nothing, Just),
+/// Either(Left, Right), Ordering(LT, EQ, GT), Char, String, Int, Integer, Float,
+/// Double, Rational, IO, …)`. Their REPRESENTATIONS are declared by `Compiler`
+/// (`data Int = I# Int#`), and §5.2 lets an export list name an imported entity,
+/// so they are re-exported here by name.
+
 /// What a method call's class variable resolves to, or why it does not.
 ///
 /// The three outcomes are the WHOLE judgement of instance selection: exactly one
@@ -5094,7 +5185,19 @@ pub const TUPLE_MAX_ARITY: usize = 64;
 pub const LIST_TY: &str = "[]";
 
 /// The NAME of an `n`-ary tuple: `Tuple2`, `Tuple3`, … — the spelling
-/// `GHC.Tuple` uses, and the one the parser maps `(a, b)` and `(,,)` onto.
+/// `GHC.Tuple` DECLARES, and the one the parser maps `(a, b)` and `(,,)` onto.
+///
+/// MEASURED on GHC 9.10.3: `GHC.Tuple` declares a REAL data type for every
+/// arity 2…64 — `:i GHC.Tuple.Tuple2` answers
+/// `data Tuple2 a b = (,) a b`, not a synonym — but EXPORTS them under the
+/// constructor spelling: the interface's `exports:` list holds `(,){(,)}`,
+/// `(,,){(,,)}`, … and no `Tuple2` line. Two spellings, ONE entity, which is why
+/// `ghc -e ':i (,)'` and `:i GHC.Tuple.Tuple2` print the same declaration.
+///
+/// What a program can NAME is the exported spelling only: `ghc -e ':i Tuple2'`
+/// answers ``Not in scope: type constructor or class 'Tuple2'``, and the Prelude
+/// re-exports no `TupleN` at all. So `data Tuple2 = MyPair Double` is harmless in
+/// GHC — see [`tuple_ctor_name`] for the rill side of this.
 pub fn tuple_name(arity: usize) -> String {
     format!("Tuple{arity}")
 }
@@ -5338,7 +5441,7 @@ impl TypeEnv {
     /// this same environment ([`crate::types::infer::infer_module`]), so
     /// there is no second name table anywhere.
     pub fn with_builtins() -> Self {
-        Self::with_builtins_mode(Mode::Strict)
+        Self::with_builtins_mode(Mode::Realtime)
     }
 
     /// [`Self::with_builtins`] for an explicit evaluation mode.
@@ -5404,7 +5507,7 @@ impl TypeEnv {
         // `Compiler` module — because those names are the compiler's, not the
         // language's.
         // The IMPLICIT IMPORT: each module this program's mode accepts, in
-        // order. There is no separate "prelude" path — a module is a module.
+        // order. There is no separate "Prelude" path — a module is a module.
         // RECURSION, not a loop: compiling a module compiles its imports
         // first. A flat loop writes every module into one environment and has no
         // stack frame that says "I am compiling M", so the only way to name the
@@ -5598,7 +5701,7 @@ impl TypeEnv {
         // THE COMPILER MODULES, BY RECURSION.
         //
         // One entry point — the LAST module in the chain — and the recursion
-        // does the rest: `foreign-catalog` asks for `prelude`, which asks for
+        // does the rest: `Rill` asks for `prelude`, which asks for
         // `primitives`, which asks for `Compiler`. That is the same rule every
         // user module follows, so the order is the dependency graph's, not a
         // list's: no module is compiled before something it needs.
@@ -5617,7 +5720,7 @@ impl TypeEnv {
         // order — which is why `Data.Array` can depend on `Compiler` while
         // appearing before it in the list.
         let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
-        for entry in compiler_modules() {
+        for entry in compiler_modules(mode) {
             if !entry.applies_to(mode) {
                 continue;
             }
@@ -5631,7 +5734,7 @@ impl TypeEnv {
         // NOW the superclass requirement can be checked: the classes and
         // instances exist. The earlier call site ran on empty tables and
         // silently passed — measured.
-        for entry in compiler_modules() {
+        for entry in compiler_modules(mode) {
             if let Some(root_id) = env.module_named(&entry.name) {
                 env.require_superclass_instances(root_id);
             }
@@ -6883,7 +6986,7 @@ impl TypeEnv {
         let Some((owner, _)) = self.declaring_module_of(&ty) else {
             return;
         };
-        let target = self.module_named("prelude").unwrap_or(owner);
+        let target = self.module_named("Prelude").unwrap_or(owner);
         // Already declared (a program may supply its own) — leave it.
         if self
             .symbols
@@ -6928,7 +7031,7 @@ impl TypeEnv {
     /// to compare and is excluded by the `handle` flag on its binding.
     fn compiler_supplied_types(&self) -> Vec<(String, ModuleId)> {
         // EVERY module the compiler itself carries — `Compiler`, `primitives`,
-        // `prelude`, `lazy-prelude`, `foreign-catalog` — not `Compiler` alone.
+        // `prelude`, `lazy-prelude`, `Rill` — not `Compiler` alone.
         // `Bool` is a `prelude` declaration and `Integer` a `primitives` one, so
         // restricting this to `Compiler` dropped their derived instances
         // (measured: `True == False` reported `no instance of Eq for Bool`).
@@ -6939,7 +7042,7 @@ impl TypeEnv {
             let Some(name) = self.module_names.get(&id) else {
                 continue;
             };
-            if !compiler_modules().iter().any(|i| i.name == *name) {
+            if !is_compiler_module(name) {
                 continue;
             }
             let Some(syms) = self.symbols.get(&id) else {
@@ -6960,7 +7063,7 @@ impl TypeEnv {
                     // Deriving them anyway was not harmless. This walk runs once
                     // per module that DECLARES the name, and a Container is
                     // declared by every module the compiler carries (`Compiler`,
-                    // `prelude`, `foreign-catalog`, `Data.Array`), so it planted an
+                    // `prelude`, `Rill`, `Data.Array`), so it planted an
                     // EMPTY `Eq Array` in each of them. `instance_of` then found
                     // `Compiler`'s marker first and the hand-written instance was
                     // never reached — MEASURED: `(listArray (0,1) [1.0,2.0]) ==
@@ -7012,7 +7115,7 @@ impl TypeEnv {
             .symbols
             .get(&owner)
             .and_then(|_| self.module_names.get(&owner))
-            .is_some_and(|n| compiler_modules().iter().any(|i| i.name == *n));
+            .is_some_and(|n| is_compiler_module(n));
         if compiler_supplied || self.scalar_names().contains(&name.to_string()) {
             out.push("Eq".to_string());
             out.push("Ord".to_string());
@@ -7368,7 +7471,7 @@ impl TypeEnv {
         // Prelude`". ONE module, because that is the only one the report names.
         //
         // It used to receive EVERY compiler-owned module (`Compiler`,
-        // `primitives`, `prelude`, `lazy-prelude`, `foreign-catalog`) as a DIRECT
+        // `primitives`, `prelude`, `lazy-prelude`, `Rill`) as a DIRECT
         // import. That made the graph one step deep by construction, so no
         // resolution rule could keep `Compiler` out of a program's scope: §5.3.2
         // extends the environment with what a direct import EXPORTS, and
@@ -7390,7 +7493,7 @@ impl TypeEnv {
             .modules
             .iter()
             .filter(|(other, m)| {
-                **other != id && matches!(m.name.as_str(), "prelude" | "primitives")
+                **other != id && matches!(m.name.as_str(), "Prelude" | "primitives")
             })
             .map(|(other, _)| *other)
             .collect();
@@ -7422,7 +7525,7 @@ impl TypeEnv {
     ///
     /// A module's imports are the modules it depends on — never itself, and
     /// never guessed. Measured with the old auto-fill: `prelude` imported
-    /// `[1, 2]` and `foreign-catalog` imported `[1, 2, 3]`, i.e. each listed
+    /// `[1, 2]` and `Rill` imported `[1, 2, 3]`, i.e. each listed
     /// ITSELF, because the module was already registered when the list was
     /// scanned.
     pub fn begin_module_with_imports(&mut self, name: &str, dependencies: &[ModuleId]) -> ModuleId {
@@ -7488,7 +7591,7 @@ impl TypeEnv {
         let deps = crate::types::registry::builtin_dependencies(&import.name);
         let mut dep_ids: Vec<ModuleId> = Vec::new();
         for dep_name in &deps {
-            let Some(dep) = compiler_modules()
+            let Some(dep) = compiler_modules(mode)
                 .into_iter()
                 .find(|d| d.name == *dep_name && d.applies_to(mode))
             else {
@@ -7534,8 +7637,8 @@ impl TypeEnv {
     pub fn compiler_module_bodies(&self) -> Vec<Decl> {
         let mut order: Vec<ModuleId> = Vec::new();
         let mut seen: HashSet<ModuleId> = HashSet::new();
-        for import in compiler_modules() {
-            if let Some(id) = self.module_named(&import.name) {
+        for name in COMPILER_MODULES {
+            if let Some(id) = self.module_named(name) {
                 self.collect_dependency_order(id, &mut seen, &mut order);
             }
         }
@@ -7568,8 +7671,8 @@ impl TypeEnv {
     pub fn compiler_module_order(&self) -> Vec<ModuleId> {
         let mut order: Vec<ModuleId> = Vec::new();
         let mut seen: HashSet<ModuleId> = HashSet::new();
-        for import in compiler_modules() {
-            if let Some(id) = self.module_named(&import.name) {
+        for name in COMPILER_MODULES {
+            if let Some(id) = self.module_named(name) {
                 self.collect_dependency_order(id, &mut seen, &mut order);
             }
         }
@@ -8135,19 +8238,30 @@ impl TypeEnv {
         if let Some(one) = self.declared_in(m, name, space) {
             if !routes.iter().any(|r| r.module == m) {
                 routes.push(one);
-                // SHADOWING, not ambiguity: a module's OWN declaration takes
-                // precedence over everything it imports, so the search stops
-                // here (§5.5.2's ambiguity is between two IMPORTED entities,
-                // never between a local one and an import). Measured on GHC
-                // 9.10.3: `import A` (declaring `Maybe`) together with a local
-                // `data Maybe` compiles, while `import A; import B` with the
-                // same name in both reports `Ambiguous occurrence`.
+                // NO EARLY RETURN: a local declaration does NOT shadow an
+                // import — it makes every unqualified USE of the name
+                // `Ambiguous` (Haskell 2010 §5.6.2, which spells out the very
+                // `null` case: "The latter would be ambiguous without the
+                // hiding(null) on the import Prelude statement … there is
+                // little danger of accidentally shadowing Prelude names").
                 //
-                // Continuing here made `data Maybe = Maybe { v: Double }` — and
-                // every user type sharing a name with a compiler-supplied one
-                // (`Maybe`, `List`, `Either`, `Array`, `Tuple2`) — resolve to
-                // TWO routes and report a false ambiguity.
-                return;
+                // MEASURED on GHC 9.10.3, all three states, same program shape:
+                //
+                //   data Foo = Just Int; Name NOT imported  -> 0 errors
+                //   data Foo = Just Int; Name imported      -> Ambiguous occurrence
+                //   data Foo = Just Int; Name HIDDEN        -> 0 errors
+                //
+                // and the case the previous comment called a "false ambiguity"
+                // is a REAL one in GHC:
+                //
+                //   data Maybe = Maybe { v :: Double }; g (Maybe x) = x
+                //     -> Ambiguous occurrence 'Maybe'
+                //          either 'Prelude.Maybe' … or 'M1.Maybe'
+                //
+                // The distinction that matters is NOT "local vs imported" but
+                // "reachable through an import or not", and the `import_allows`
+                // gate on each edge already answers that: a name that is not
+                // imported, or is hidden, never enters `routes`.
             }
         }
         // ONE STEP, AND ONLY ITS OWN DECLARATIONS.
@@ -8368,26 +8482,6 @@ impl TypeEnv {
     }
 
     /// The name of a module id, for diagnostics.
-    /// MEASUREMENT ONLY: every `__`-prefixed VALUE declaration with the module
-    /// that declares it, name-sorted. Used to prove that the `__` spelling is
-    /// not shared between modules.
-    pub fn dunder_value_decls(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for (id, info) in self.modules.iter() {
-            let mname = info.name.clone();
-            let Some(syms) = self.symbols.get(&id) else {
-                continue;
-            };
-            for ((n, space), _) in syms.declared.iter() {
-                if n.starts_with("__") && *space == NameSpace::Var {
-                    out.push((n.clone(), mname.clone()));
-                }
-            }
-        }
-        out.sort();
-        out
-    }
-
     pub fn module_name(&self, id: ModuleId) -> &str {
         self.module_names
             .get(&id)
@@ -8564,6 +8658,44 @@ impl TypeEnv {
             }
         }
         found
+    }
+
+    /// The module that DECLARES the entity §5.5.2 resolves `name` to from `from`.
+    ///
+    /// [`Self::resolve`] answers the module a name is VISIBLE through, which for
+    /// a re-export is the re-exporting module (`Prelude` for `cons`, whose
+    /// declaration is `RLC.base`'s). That module has no `values` entry for the
+    /// name — it does not declare it — so a caller that reads a SCHEME from
+    /// `modules[owner].values` must ask the DECLARING module instead.
+    ///
+    /// MEASURED: `import Prelude (head); x = head [1.0]` failed with
+    /// `unknown identifier cons`, because lowering `head`'s body resolves
+    /// `cons` through `Prelude` and `Prelude.values["cons"]` is absent.
+    pub fn declaring_module_visible_from(&self, name: &str, from: ModuleId) -> Option<ModuleId> {
+        // The one-entity case answers directly.
+        match self.resolve(name, NameSpace::Var, from) {
+            Resolution::Declared(b)
+                if self.declared_in(b.module, name, NameSpace::Var).is_some() =>
+            {
+                return Some(b.module)
+            }
+            _ => {}
+        }
+        // Otherwise follow the import chain to whoever DECLARES it, exactly as
+        // `collect_routes` does for the re-export arm (§5.2: "an entity that it
+        // declares, or that it imports from some other module").
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        let mut stack: Vec<ModuleId> = self.imports_of(from).to_vec();
+        while let Some(m) = stack.pop() {
+            if !seen.insert(m) {
+                continue;
+            }
+            if self.declared_in(m, name, NameSpace::Var).is_some() {
+                return Some(m);
+            }
+            stack.extend(self.imports_of(m).iter().copied());
+        }
+        None
     }
 
     /// The declared NEWTYPE `name` denotes when read from `from`.
@@ -8788,15 +8920,6 @@ impl TypeEnv {
             return None;
         }
         Some(&first.kind)
-    }
-
-    /// The declared shape `name` denotes in `from`'s scope.
-    ///
-    /// `data_of` resolves through [`Self::resolve`], which already implements
-    /// §5.5.2 shadowing; this exists so the SHAPE and the ARITY cannot come from
-    /// different declarations of one name.
-    fn data_of_scoped(&self, name: &str, from: ModuleId) -> Option<&DataInfo> {
-        self.data_of(name, from)
     }
 
     /// How many VISIBLE modules declare `name`.
@@ -10476,6 +10599,9 @@ impl TypeEnv {
     /// `where` blocks and the type annotations of its body.
     fn validate_decl_type_names(&self, decl: &Decl, from: ModuleId) -> Result<(), CompileError> {
         match decl {
+            // A pattern binding is rewritten by the desugarer before any
+            // consumer runs; its right-hand sides hold no type to validate here.
+            Decl::PatternBinding { .. } => {}
             Decl::Data {
                 tyvars,
                 ctors,
@@ -10916,12 +11042,18 @@ impl TypeEnv {
             // annotations are still checked.
             Expr::Do { stmts, result, .. } => {
                 for st in stmts {
-                    let x = match st {
-                        crate::ast::DoStmt::Bind(_, x)
-                        | crate::ast::DoStmt::Let(_, x)
-                        | crate::ast::DoStmt::Stmt(x) => x,
-                    };
-                    self.validate_body_type_names(x, tyvars, from)?;
+                    match st {
+                        crate::ast::DoStmt::Bind(_, x) | crate::ast::DoStmt::Stmt(x) => {
+                            self.validate_body_type_names(x, tyvars, from)?;
+                        }
+                        crate::ast::DoStmt::Let(ds) => {
+                            for d in ds {
+                                if !d.is_type_declaration() {
+                                    self.validate_body_type_names(d.body(), tyvars, from)?;
+                                }
+                            }
+                        }
+                    }
                 }
                 self.validate_body_type_names(result, tyvars, from)
             }
@@ -12114,7 +12246,7 @@ mod builtin_array_sig_tests {
     /// query from "no module" walks an empty chain).
     fn top_scope(env: &TypeEnv) -> ModuleId {
         env.module_named("RLC.lazy")
-            .or_else(|| env.module_named("prelude"))
+            .or_else(|| env.module_named("Prelude"))
             .expect("the compiler registry has a top prelude module")
     }
 
@@ -12330,12 +12462,12 @@ mod hkt_value_ty_tests {
         // mentions a name the registry does not carry, this fails — which is
         // exactly the "rejecting undeclared names broke a prelude declaration"
         // failure mode, caught here instead of at a user's first compile.
-        let text = PRELUDE.concat();
+        let text = PRELUDE_COMPLETE.concat();
         let toks = crate::lexer::tokenize(&text).unwrap();
         let prog = crate::parser::parse(&toks, text.as_bytes()).unwrap();
         // The prelude is a MODULE, and the check reads from it.
         let prelude = env
-            .module_named("prelude")
+            .module_named("Prelude")
             .expect("the prelude module exists");
         env.validate_type_names(&prog.decls, prelude)
             .expect("the prelude must pass the same name check a program does");
@@ -12343,7 +12475,7 @@ mod hkt_value_ty_tests {
         let toks = crate::lexer::tokenize(BUILTIN_FOREIGN_DECLS).unwrap();
         let prog = crate::parser::parse(&toks, BUILTIN_FOREIGN_DECLS.as_bytes()).unwrap();
         let catalog = env
-            .module_named("foreign-catalog")
+            .module_named("Rill")
             .expect("the FFI catalog module exists");
         env.validate_type_names(&prog.decls, catalog)
             .expect("the builtin catalog must pass the same name check a program does");
@@ -12493,7 +12625,7 @@ mod eq_ord_tests {
     /// name everything a program's implicit import reaches.
     fn top_scope(env: &TypeEnv) -> ModuleId {
         env.module_named("RLC.lazy")
-            .or_else(|| env.module_named("prelude"))
+            .or_else(|| env.module_named("Prelude"))
             .expect("the compiler registry has a top prelude module")
     }
 
@@ -12587,7 +12719,7 @@ mod eq_ord_tests {
         }
         // Control: a RECORD and a SUM still derive, so the exclusion is about
         // the declaration's shape and not about dropping data types wholesale.
-        let catalog = env.module_named("foreign-catalog").expect("the catalog");
+        let catalog = env.module_named("Rill").expect("the catalog");
         assert!(matches!(
             env.data_of("EqBand", catalog),
             Some(DataInfo::Data(_))
@@ -12642,83 +12774,41 @@ mod module_import_tests {
     use super::*;
 
     #[test]
-    fn a_module_export_list_bounds_what_is_imported() {
-        // `lazy-prelude` exports ONLY `from`: its terminator must not leak.
-        let imports = compiler_modules();
-        // THE MODULE STATES ITS OWN SURFACE, in its header: `module RLC.lazy
-        // (from) where`. There is no terminator to keep private any more — the
-        // parser accepts an empty module, so nothing has to be invented to make
-        // the text non-empty, and `Import` no longer carries an export list.
-        let lazy = imports
-            .iter()
-            .find(|m| m.name == "RLC.lazy")
-            .expect("the lazy prelude is a compiler module");
+    fn the_complete_prelude_carries_all_of_section_9() {
+        // THE CONTRACT: `Mode::Complete` is Haskell 2010 proper, so EVERY §9
+        // definition a program can see must be there. The four functions below
+        // are the ones whose bodies need recursion; they were in a SECOND module
+        // (`RLC.lazy`) that a Complete program imported implicitly, which is
+        // what leaked a compiler-internal module into user scope (measured:
+        // `Ambiguous[T, RLC.base]` for a user `Tuple2`).
         let env = TypeEnv::with_builtins_mode(Mode::Complete);
-        let id = env
-            .module_named("RLC.lazy")
-            .expect("the lazy prelude is compiled");
-        let exports = env.modules[&id]
-            .exports
-            .clone()
-            .expect("a header states the surface");
-        // The SURFACE comes from the module's own header (§5.2):
-        // `module RLC.lazy (from, take, drop, reverse) where`. The four are the
-        // §9.1 functions that RECURSE and therefore cannot exist under Strict
-        // (`from` produces an infinite list; `take`/`drop`/`reverse` walk one),
-        // which is exactly what this module is for.
-        assert_eq!(
-            exports,
-            vec![
-                "from".to_string(),
-                "take".to_string(),
-                "drop".to_string(),
-                "reverse".to_string(),
-            ],
-            "the header states the surface, and it is these four"
-        );
-        let _ = lazy;
-    }
-
-    #[test]
-    fn a_strict_program_does_not_receive_the_lazy_module() {
-        let strict = TypeEnv::with_builtins_mode(Mode::Strict);
-        let complete = TypeEnv::with_builtins_mode(Mode::Complete);
-        let has_from = |e: &TypeEnv| {
-            e.compiler_module_bodies()
-                .iter()
-                .any(|d| d.name() == "from")
-        };
-        assert!(!has_from(&strict), "Strict must not see `from`");
-        assert!(has_from(&complete), "Complete must see `from`");
-        assert!(!strict.imported_modules.contains("RLC.lazy"));
-        assert!(complete.imported_modules.contains("RLC.lazy"));
-    }
-
-    #[test]
-    fn importing_a_module_twice_is_a_no_op() {
-        // The environment records what it imported, so a repeat import cannot
-        // double-register instances (which changes superclass derivation).
-        let mut env = TypeEnv::with_builtins_mode(Mode::Strict);
-        let count = |e: &TypeEnv| -> usize {
-            e.symbols
-                .values()
-                .map(|syms| syms.instances.values().map(|m| m.len()).sum::<usize>())
-                .sum()
-        };
-        let instances_before: usize = count(&env);
-        for module in compiler_modules() {
-            if module.applies_to(Mode::Strict) && env.imported_modules.insert(module.name.clone()) {
-                // (the real loop calls `import_module` here)
-            }
+        let bodies = env.compiler_module_bodies();
+        for name in ["from", "take", "drop", "reverse"] {
+            assert!(
+                bodies.iter().any(|d| d.name() == name),
+                "Complete is Haskell 2010: `{name}` must be defined"
+            );
         }
-        let instances_after: usize = count(&env);
-        assert_eq!(
-            instances_before, instances_after,
-            "a second pass over the import list must register nothing"
-        );
-        env.imported_modules.clear();
-        env.imported_modules.insert("prelude".to_string());
-        assert_eq!(env.imported_modules.len(), 1);
+    }
+
+    #[test]
+    fn the_strict_prelude_is_the_shortened_one() {
+        // Strict is a rill EXTENSION: its hard-real-time contract bans recursion,
+        // so the four §9 functions that cannot be written without it are ABSENT.
+        // That absence is the whole difference between the two Preldes, and it
+        // is a property of the MODE — not a second module and not an exemption
+        // from `check_recursion`.
+        let strict = TypeEnv::with_builtins_mode(Mode::Realtime);
+        let complete = TypeEnv::with_builtins_mode(Mode::Complete);
+        let has = |e: &TypeEnv, n: &str| e.compiler_module_bodies().iter().any(|d| d.name() == n);
+        for name in ["from", "take", "drop", "reverse"] {
+            assert!(!has(&strict, name), "Strict must not define `{name}`");
+            assert!(has(&complete, name), "Complete must define `{name}`");
+        }
+        // …and there is NO second module in either environment: one `prelude`,
+        // whose content the mode selects.
+        assert!(strict.module_named("RLC.lazy").is_none());
+        assert!(complete.module_named("RLC.lazy").is_none());
     }
 }
 
@@ -12784,7 +12874,7 @@ mod seeded_tier_tests {
         let prelude = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "prelude")
+            .find(|(_, m)| m.name == "Prelude")
             .map(|(id, _)| *id)
             .expect("the prelude module exists");
         let c = compiler(&env);
@@ -12861,15 +12951,25 @@ mod resolution_tests {
     }
 
     #[test]
-    fn a_capability_is_shadowed_by_a_declaration_not_ambiguous() {
-        // A module that IMPORTS the `Compiler` module and declares the same name
-        // itself SHADOWS it. MEASURED on GHC 9.10.3: `data Maybe = LocalMaybe`
-        // under the implicit Prelude compiles, and so does `import A` plus a
-        // local `data Maybe` — while `import A; import B` with the name in both
-        // is `Ambiguous occurrence 'Maybe'`. §5.5.2's ambiguity is between two
-        // IMPORTED entities; a local declaration wins. The seeded tier is no
-        // special case — it is the `Compiler` module's own declaration, and the
-        // ordinary shadowing rule applies to it like any other import.
+    fn a_capability_is_ambiguous_with_a_declaration_of_the_same_name() {
+        // The seeded tier is NO special case: it is another module's
+        // declaration, so a local declaration of the same name makes a USE
+        // ambiguous exactly as any other import would.
+        //
+        // MEASURED on GHC 9.10.3, the two programs differ only in MENTIONING
+        // the name:
+        //
+        //     data Tuple2 = MyPair Double                       -- never mentioned
+        //     main = putStrLn "x"                               -> compiles
+        //
+        //     data Tuple2 = MyPair Double
+        //     p :: Tuple2 -> Double                             -- MENTIONED
+        //     p (MyPair d) = d                                  -> Ambiguous (only
+        //       when GHC.Tuple is imported; without it `Tuple2` is free and the
+        //       declaration is the only entity)
+        //
+        // §5.5.2: a name is an error only when it is MENTIONED, and then it must
+        // have exactly one binding. Two reachable entities is the ambiguity.
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let c = env
             .modules
@@ -12887,13 +12987,18 @@ mod resolution_tests {
             },
         )
         .expect("bind a user Tuple2");
-        assert!(
-            matches!(
-                env.resolve("Tuple2", NameSpace::TyCon, m),
-                Resolution::Declared(b) if b.module == m
+        match env.resolve("Tuple2", NameSpace::TyCon, m) {
+            Resolution::Ambiguous(routes) => assert!(
+                routes.iter().any(|b| b.module == m) && routes.iter().any(|b| b.module == c),
+                "both the local and the seeded declaration are reachable"
             ),
-            "the module's own `Tuple2` shadows the imported one"
-        );
+            Resolution::Declared(b) => panic!(
+                "the local `Tuple2` must not shadow the seeded one: a USE is \
+                 ambiguous, but this resolved to module {}",
+                b.module
+            ),
+            Resolution::Unknown => panic!("`Tuple2` must be reachable"),
+        }
     }
 
     #[test]
@@ -12941,18 +13046,28 @@ mod resolution_tests {
     }
 
     #[test]
-    fn a_declaration_of_a_seeded_name_shadows_it() {
-        // MEASURED on GHC 9.10.3 (module Main, implicit Prelude):
+    fn a_declaration_of_an_imported_name_makes_every_use_ambiguous() {
+        // MEASURED on GHC 9.10.3, and the two programs differ ONLY in whether
+        // the clashed name is MENTIONED:
+        //
+        //     data Maybe = LocalMaybe                              -- never mentioned
+        //     main = print (case LocalMaybe of LocalMaybe -> 1)
+        //       -> compiles (exit 0, prints 1)
         //
         //     data Maybe = LocalMaybe
-        //     main = print (case LocalMaybe of LocalMaybe -> 1)
+        //     f :: Maybe -> Int                                    -- MENTIONED
+        //     f LocalMaybe = 1
+        //       -> Ambiguous occurrence 'Maybe'
+        //            either 'Prelude.Maybe' … or 'Main.Maybe'
         //
-        // compiles. A module's OWN declaration shadows what it imports; §5.5.2's
-        // ambiguity is between two IMPORTED entities (`import A; import B` with
-        // the same name in both: `Ambiguous occurrence 'Maybe'`, measured).
-        // An earlier reading of this file claimed the local-vs-import case was
-        // the ambiguous one; that was wrong, and it made merely DECLARING a
-        // colliding type a compile error.
+        // §5.5.2 is explicit that this is not an error until the name is used
+        // ("It is not an error for there to exist names that cannot be so
+        // resolved, provided that the program does not mention those names"),
+        // and §5.6.2 names the escape hatch for Prelude names: `hiding`.
+        //
+        // An earlier reading concluded "a local declaration SHADOWS what it
+        // imports" from the FIRST program alone; that program compiled because
+        // the name was never mentioned, not because local beat imported.
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let c = env
             .modules
@@ -12963,17 +13078,24 @@ mod resolution_tests {
         let m = env.begin_module_with_imports("Main", &[c]);
         env.bind("Maybe", m, NameKind::Handle { arity: 1 })
             .expect("a colliding declaration is LEGAL");
-        // The OWN declaration wins outright: one route, not two. Reporting
-        // `Ambiguous` here made every user type sharing a name with a
-        // compiler-supplied one (`Maybe`, `List`, `Either`, `Array`, `Tuple2`)
-        // unusable.
-        assert!(
-            matches!(
-                env.resolve("Maybe", NameSpace::TyCon, m),
-                Resolution::Declared(_)
+        // BOTH routes are reachable, so a USE has no single entity: that is
+        // exactly `Ambiguous`, and it is what GHC reports above. Declaration
+        // alone is legal (the first program), which is why this is a property
+        // of RESOLUTION and not of binding.
+        match env.resolve("Maybe", NameSpace::TyCon, m) {
+            Resolution::Ambiguous(routes) => assert_eq!(
+                routes.len(),
+                2,
+                "the local declaration and the import are two distinct entities"
             ),
-            "a local declaration shadows its imports (§5.5.2)"
-        );
+            Resolution::Declared(b) => panic!(
+                "a local declaration does not shadow an import: GHC reports \
+                 `Ambiguous occurrence 'Maybe'` as soon as the name is USED, but \
+                 this resolved to one entity in module {}",
+                b.module
+            ),
+            Resolution::Unknown => panic!("`Maybe` must be reachable"),
+        }
     }
 }
 
@@ -13120,7 +13242,7 @@ mod ownership_resolution_tests {
     }
 
     #[test]
-    fn a_module_shadowing_a_capability_is_not_ambiguous() {
+    fn a_module_declaring_a_capability_name_makes_its_use_ambiguous() {
         let mut env = TypeEnv::with_builtins();
         let c = env
             .modules
@@ -13138,17 +13260,24 @@ mod ownership_resolution_tests {
             },
         )
         .expect("M.Tuple2");
-        // The test's NAME states the rule the measurement supports: the module's
-        // own declaration shadows the imported one. The assertion used to
-        // contradict it (`Ambiguous`), which is also what made a user type
-        // sharing a compiler-supplied name unusable.
-        assert!(
-            matches!(
-                env.resolve("Tuple2", NameSpace::TyCon, m),
-                Resolution::Declared(b) if b.module == m
+        // A seeded name is another module's DECLARATION, not a privileged tier:
+        // a local declaration of the same name leaves TWO reachable entities,
+        // which §5.5.2 makes ambiguous at every USE. The DECLARATION itself
+        // stays legal (GHC: `data Tuple2 = MyPair Double` compiles while the
+        // name is never mentioned; mentioning it reports `Ambiguous`).
+        match env.resolve("Tuple2", NameSpace::TyCon, m) {
+            Resolution::Ambiguous(routes) => assert_eq!(
+                routes.len(),
+                2,
+                "M's own `Tuple2` and the Compiler one are two distinct entities"
             ),
-            "M's own `Tuple2` shadows the Compiler one; only two IMPORTS are ambiguous"
-        );
+            Resolution::Declared(b) => panic!(
+                "the seeded declaration is an ordinary import: a USE must be \
+                 ambiguous, but this resolved to module {}",
+                b.module
+            ),
+            Resolution::Unknown => panic!("`Tuple2` must be reachable"),
+        }
     }
 
     #[test]
@@ -13176,7 +13305,7 @@ mod recursive_compile_tests {
         let prelude_id = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "prelude")
+            .find(|(_, m)| m.name == "Prelude")
             .map(|(id, _)| *id)
             .expect("the prelude compiled");
         let ratio = env
@@ -13219,7 +13348,7 @@ mod recursive_compile_tests {
         let prelude = env
             .modules
             .iter()
-            .find(|(_, m)| m.name == "prelude")
+            .find(|(_, m)| m.name == "Prelude")
             .map(|(id, _)| *id)
             .expect("the prelude compiled");
         let main = env.begin_module_with_imports("Main", &[prelude]);

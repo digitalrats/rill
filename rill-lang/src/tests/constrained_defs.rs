@@ -33,13 +33,18 @@ use common::*;
 /// Probe index class: `Int` (1-D) and `Tuple2 Int Int` (2-D) instances. Each
 /// instance's `probeSize` returns a distinct marker so the test can tell which
 /// one a call site specialized to.
+// UNINDENTED on purpose: it is concatenated with lines written at column 0
+// (`format!("{PROBE_IX}\nmk p …")`), and Haskell 2010 §10.3 fixes a module
+// body's column from its FIRST token — a second, shallower column would close
+// the block. GHC 9.10.3 rejects that shape (`parse error on input '='`), so an
+// indented constant here would make the fixture illegal, not the compiler wrong.
 const PROBE_IX: &str = r#"
-    data Ix2 = Ix2 { lo2 :: Int, hi2 :: Int };
-    data Ix4 = Ix4 { a4 :: Ix2, b4 :: Ix2 };
-    class ProbeIx i where { probeSize :: i -> Double; }
-    instance ProbeIx Int where { probeSize b = 1.0; }
-    instance ProbeIx Ix2 where { probeSize b = 2.0; }
-    instance ProbeIx Ix4 where { probeSize b = 3.0; }
+data Ix2 = Ix2 { lo2 :: Int, hi2 :: Int };
+data Ix4 = Ix4 { a4 :: Ix2, b4 :: Ix2 };
+class ProbeIx i where { probeSize :: i -> Double; }
+instance ProbeIx Int where { probeSize b = 1.0; }
+instance ProbeIx Ix2 where { probeSize b = 2.0; }
+instance ProbeIx Ix4 where { probeSize b = 3.0; }
 "#;
 
 /// A constrained definition whose body calls the `ProbeIx` method: it can only be
@@ -55,7 +60,7 @@ fn env_of(src: &str) -> TypeEnv {
     let src = format!("module Test where\n{src}");
     let toks = crate::lexer::tokenize(&src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-    infer_module(&prog, Mode::Strict).unwrap().type_env
+    infer_module(&prog, Mode::Realtime).unwrap().type_env
 }
 
 /// Compile and evaluate the `main` expression of `src` in a single run,
@@ -159,7 +164,7 @@ fn every_call_site_specializes_independently() {
     // annotated: the literal pair alone leaves `i` open at each site.
     let src = format!(
         "{PROBE_IX}\n{PROBE_DEF}\nprobe = mk (Ix2 {{ lo2 = 0, hi2 = 9 }}) 0.0 \
-         + mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
++ mk (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }}) 0.0;"
     );
     assert_eq!(run(&src), 5.0);
 }
@@ -172,7 +177,7 @@ fn non_instanced_index_type_is_a_compile_error() {
     // Annotated, so the failure is the MISSING INSTANCE and not an unsolved
     // class variable — exactly the error GHC reports for this source.
     let src = format!("{PROBE_IX}\n{PROBE_DEF}\nprobe = mk true 0.0;");
-    let err = match compile_eval::<f32, 256>(&src, "probe", Mode::Strict) {
+    let err = match compile_eval::<f32, 256>(&src, "probe", Mode::Realtime) {
         Ok(_) => panic!("`ProbeIx Bool` has no instance, so the program must not compile"),
         Err(e) => e,
     };
@@ -188,7 +193,7 @@ fn unconstrained_defs_are_still_inferred_eagerly() {
     // Deferral is only for constrained signatures: an ordinary def with a
     // garbage body must still fail at load, not silently compile.
     let err =
-        match compile_eval::<f32, 256>("g x = missing x;\nprobe = 1.0;", "probe", Mode::Strict) {
+        match compile_eval::<f32, 256>("g x = missing x;\nprobe = 1.0;", "probe", Mode::Realtime) {
             Ok(_) => panic!("an unconstrained body is still type-checked eagerly"),
             Err(e) => e,
         };
@@ -230,7 +235,7 @@ fn where_block_of_a_constrained_def_is_in_scope() {
 
 /// Compile `src`, expecting an error; return its rendered message.
 fn compile_err(src: &str) -> String {
-    match compile_eval::<f32, 256>(src, "probe", Mode::Strict) {
+    match compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
         Ok(_) => panic!("expected a compile error, but the program compiled"),
         Err(e) => format!("{e}"),
     }
@@ -244,9 +249,9 @@ fn constrained_def_can_call_another_constrained_def() {
     // inner call (its argument is the outer definition's `Tuple2 i i` parameter).
     let src = format!(
         "{PROBE_IX}\n\
-         inner p :: ProbeIx i => i -> Double = probeSize p;\n\
-         outer q :: ProbeIx i => i -> Double = inner q;\n\
-         probe = outer (Ix2 {{ lo2 = 0, hi2 = 9 }}) + outer (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }});"
+inner p :: ProbeIx i => i -> Double = probeSize p;\n\
+outer q :: ProbeIx i => i -> Double = inner q;\n\
+probe = outer (Ix2 {{ lo2 = 0, hi2 = 9 }}) + outer (Ix4 {{ a4 = Ix2 {{ lo2 = 0, hi2 = 0 }}, b4 = Ix2 {{ lo2 = 2, hi2 = 2 }} }});"
     );
     assert_eq!(run(&src), 5.0);
 }
@@ -263,16 +268,18 @@ fn the_position_solves_a_class_variable_the_arguments_leave_open() {
     // VARIANT (no `Con`), so the class variable was unified with nothing, its
     // `ProbeIx` residual stayed open, and the program was rejected as ambiguous
     // although the annotation determines the instance.
+    // Unindented: glued to lines at column 0 below, so the module body's column
+    // must be 0 (§10.3; GHC rejects a shallower second column).
     let ix = r#"
-        class LabIx i where { labSize :: Double -> i; }
-        instance LabIx Int where { labSize x = 7; }
-    "#;
+class LabIx i where { labSize :: Double -> i; }
+instance LabIx Int where { labSize x = 7; }
+"#;
     // Positive: the annotation determines the instance, so this must compile.
     let pinned = format!(
         "module Test where\n{ix}\nlab3 :: LabIx i => Double -> i\nlab3 v = labSize v\nx :: Int\nx = lab3 0.0\nprobe = 0.0;"
     );
     assert!(
-        compile_eval::<f32, 256>(&pinned, "probe", Mode::Strict).is_ok(),
+        compile_eval::<f32, 256>(&pinned, "probe", Mode::Realtime).is_ok(),
         "an annotated position must solve the class variable: {pinned}"
     );
     // Negative: an UNAPPLIED definition is legal (the constraint is a parameter
@@ -396,7 +403,7 @@ fn bare_reference_to_a_constrained_def_is_ambiguous_only_without_a_use() {
             format!("module Test where\n{with_use}").as_bytes(),
         )
         .unwrap(),
-        Mode::Strict,
+        Mode::Realtime,
     )
     .unwrap_or_else(|e| panic!("a USE that fixes `i` must compile (GHC accepts it): {e}"));
     // `f :: Ix2 -> Double -> Double`, exactly as GHC reports it.

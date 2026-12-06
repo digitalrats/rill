@@ -88,7 +88,7 @@ fn compile_err(src: &str) -> String {
 
 /// The number of instructions in the program's entry value block.
 fn entry_instrs(expr: &str) -> usize {
-    let ir = compile_eval::<f32, 256>("", expr, Mode::Strict)
+    let ir = compile_eval::<f32, 256>("", expr, Mode::Realtime)
         .unwrap_or_else(|e| panic!("`{expr}` must compile: {e}"));
     ir.entry_body().expect("entry track").blocks_ref()
         [ir.entry_body().expect("entry track").entry()]

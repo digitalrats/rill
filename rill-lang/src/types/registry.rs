@@ -160,9 +160,7 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // `import Data.Ix` brings the class in. The Prelude re-exports nothing
         // of it, so a program that enumerates or offsets an index imports that
         // module — chapter 14's own arrangement.
-        "prelude" => vec!["RLC.base".to_string()],
-        // The lazy prelude extends the prelude's `from`.
-        "RLC.lazy" => vec!["RLC.base".to_string(), "prelude".to_string()],
+        "Prelude" => vec!["RLC.base".to_string()],
         // The FFI catalog names prelude types.
         // The storage library: its signatures name `Array`, `Tuple2`, `Int`,
         // which `RLC.base` declares.
@@ -170,11 +168,10 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // The index instances name `listRange` (`RLC.base`) and the tuple
         // constructors (`RLC.base`'s seeded shapes).
         "Data.Ix" => vec!["RLC.base".to_string()],
-        "foreign-catalog" => vec![
-            "RLC.base".to_string(),
-            "prelude".to_string(),
-            "RLC.lazy".to_string(),
-        ],
+        // The Arrow vocabulary names `Tuple2` and `Monad`, both of which the
+        // Prelude declares.
+        "Control.Arrow" => vec!["RLC.base".to_string(), "Prelude".to_string()],
+        "Rill" => vec!["RLC.base".to_string(), "Prelude".to_string()],
         _ => Vec::new(),
     }
 }

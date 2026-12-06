@@ -57,7 +57,8 @@ fn a_constrained_scheme_carries_its_constraint() {
     let src = "import Data.Ix\nmk p :: Ix i => Tuple2 i i -> Int = rangeSize p;\nunused = 0.0;";
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    let typed = infer_module(&prog, Mode::Strict).expect("a constrained signature must typecheck");
+    let typed =
+        infer_module(&prog, Mode::Realtime).expect("a constrained signature must typecheck");
 
     let scheme = &typed.decl_schemes["mk"];
     assert_eq!(
@@ -99,7 +100,7 @@ fn a_constrained_scheme_carries_its_constraint() {
     let toks = tokenize(multi).unwrap();
     let prog = parse(&toks, multi.as_bytes()).unwrap();
     let typed =
-        infer_module(&prog, Mode::Strict).expect("a two-constraint signature must typecheck");
+        infer_module(&prog, Mode::Realtime).expect("a two-constraint signature must typecheck");
     let scheme = &typed.decl_schemes["two"];
     assert_eq!(
         scheme
@@ -128,7 +129,8 @@ fn a_constrained_scheme_carries_its_constraint() {
         "module Test where\nimport Data.Ix\nmk2 p :: forall i. Ix i => Tuple2 i i -> Int = rangeSize p;\nmain = 0.0;";
     let toks = tokenize(foralled).unwrap();
     let prog = parse(&toks, foralled.as_bytes()).unwrap();
-    let typed = infer_module(&prog, Mode::Strict).expect("a forall-wrapped context must typecheck");
+    let typed =
+        infer_module(&prog, Mode::Realtime).expect("a forall-wrapped context must typecheck");
     let scheme = &typed.decl_schemes["mk2"];
     assert_eq!(
         scheme
@@ -289,14 +291,14 @@ fn typed(src: &str) -> crate::types::infer::TypedModule {
     };
     let toks = tokenize(&src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    infer_module(&prog, Mode::Strict).unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"))
+    infer_module(&prog, Mode::Realtime).unwrap_or_else(|e| panic!("`{src}` must typecheck: {e}"))
 }
 
 /// Infer `src`, expecting a rejection; return the rendered message.
 fn type_err(src: &str) -> String {
     let toks = tokenize(src).unwrap();
     let prog = parse(&toks, src.as_bytes()).unwrap();
-    match infer_module(&prog, Mode::Strict) {
+    match infer_module(&prog, Mode::Realtime) {
         Ok(_) => panic!("`{src}` must be rejected at load"),
         Err(e) => e.to_string(),
     }
@@ -465,7 +467,7 @@ fn an_ix_body_still_compiles() {
     let body = "import Data.Array\nx = (listArray ((0, 2)) [1.0, 2.0, 3.0]) ! 1;";
     let toks = tokenize(body).unwrap();
     let prog = parse(&toks, body.as_bytes()).unwrap();
-    infer_module(&prog, Mode::Strict)
+    infer_module(&prog, Mode::Realtime)
         .expect("the prelude's Ix bodies must typecheck under their given constraints");
 
     // ... and they still RUN. The value exercises `listArray` (whose body calls

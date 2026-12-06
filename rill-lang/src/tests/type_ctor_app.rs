@@ -22,7 +22,7 @@ fn value_program(decls: &str, expr: &str) -> WorldState<f32, 256> {
         decls,
         expr,
         crate::ffi::ForeignRegistry::new(),
-        crate::mode::Mode::Strict,
+        crate::mode::Mode::Realtime,
     )
     .unwrap_or_else(|e| panic!("`{expr}` must compile and run, got: {e}"))
 }
@@ -32,7 +32,7 @@ fn value_of(decls: &str, expr: &str) -> Value {
         decls,
         expr,
         crate::ffi::ForeignRegistry::new(),
-        crate::mode::Mode::Strict,
+        crate::mode::Mode::Realtime,
     )
     .unwrap_or_else(|e| panic!("`{expr}` must compile and run, got: {e}"));
     out_value(&prog)

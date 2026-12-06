@@ -117,30 +117,6 @@ fn numeric_leaf_of(ty: &crate::ast::TypeExpr, env: &crate::types::ty::TypeEnv) -
     }
 }
 
-/// Whether a value type is fully concrete — no unresolved type variable, no
-/// type-constructor variable, no function type, no dictionary. Exactly the
-/// types [`crate::types::ty::value_type_key`] can spell as an
-/// instance-registry key.
-/// Whether a method's RESULT is the class variable itself.
-///
-/// Decided from the signature, so the rule has ONE source: `(==) :: a -> a ->
-/// Bool` answers `false` (its result is `Bool`, which cannot name `a`), while
-/// `(+) :: a -> a -> a` and `fromInteger :: Integer -> a` answer `true`.
-fn result_is_class_var(
-    _env: &crate::types::ty::TypeEnv,
-    class_var: &str,
-    sig: &crate::ast::TypeExpr,
-) -> bool {
-    match sig {
-        crate::ast::TypeExpr::TFunc(_, ret) => {
-            matches!(ret.as_ref(), crate::ast::TypeExpr::TName(n) if n == class_var)
-        }
-        crate::ast::TypeExpr::TForall(_, inner) => result_is_class_var(_env, class_var, inner),
-        crate::ast::TypeExpr::TConstrained(_, inner) => result_is_class_var(_env, class_var, inner),
-        _ => false,
-    }
-}
-
 /// Record, for each type VARIABLE in `pat`, the type `actual` puts there.
 ///
 /// The structural match a signature-less call site needs: `pat` is the callee's
@@ -305,20 +281,6 @@ enum Local {
     /// pattern binds it. This variant is that fact: binding `x` records where
     /// it lives, and `read_local` emits the projection at the use site.
     Proj { base: usize, field: usize },
-    /// A DEFERRED value: the fragment that computes it, plus the registers it
-    /// captures. Reading it materialises a lazy closure and forces it once.
-    ///
-    /// MEASURED on GHC 9.10.3: `let v = 2 + 3 in v + v` binds `v` ONCE
-    /// (`let { v = +# 2# 3# }`) and reads the result twice — so a `let` whose
-    /// RHS is not a lambda is a SHARED thunk, not a substitution. rill inlined
-    /// the RHS into every use, which ran the arithmetic twice and, for an
-    /// `error`, faulted twice.
-    Thunk {
-        /// The fragment that computes the value.
-        fragment: usize,
-        /// The registers the fragment's frame is built from.
-        captures: Vec<usize>,
-    },
 }
 
 /// Whether a value instruction allocates a fresh arena slot when executed.
@@ -404,48 +366,6 @@ fn lazy_call_arg_slots(f: &crate::ir::FragmentIr) -> usize {
         .flat_map(|b| &b.instrs)
         .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
         .count()
-}
-
-/// The host boolean a condition expression statically IS, when it is written as
-/// a bare constructor reference (`True` / `False`, or the lowercase aliases the
-/// parser resolves into the same references).
-///
-/// This is a compile-time constant-folding convenience, not a boolean case in
-/// the IR: a literal `if True then a else b` selects `a` without leaving a dead
-/// branch in the program.
-fn static_bool_ctor(e: &Expr) -> Option<bool> {
-    match e {
-        Expr::Ref(name, _, _) => match name.as_str() {
-            "True" => Some(true),
-            "False" => Some(false),
-            _ => None,
-        },
-        // An annotation is erased at lowering: `True :: Bool` is `True`.
-        Expr::Annot { expr, .. } => static_bool_ctor(expr),
-        _ => None,
-    }
-}
-
-/// Structurally match a signature parameter type against the actual argument
-/// type, recording the signature's fresh variables (`Var(id)` from
-/// `signature_param_tys_conv`) in `out`. First binding wins; a mismatch binds
-/// nothing (lowering never fails on a type it cannot pattern-match).
-///
-/// This is the one-directional, non-failing cousin of the unifier: it exists so
-/// an inlined method body sees the concrete types its earlier arguments
-/// revealed (`bind m f`: `f`'s parameter is `m`'s payload).
-/// Whether a value type still mentions a type VARIABLE anywhere.
-///
-/// Lowering has no substitution, so "unresolved" here means literally "contains a
-/// `Var`/`TyConVar`/`TyConApp`". A record carrying one is the answer of a phase
-/// that has not been specialised to this call (see `dispatch_from_body_typing`).
-fn contains_unresolved_vty(t: &ValueTy) -> bool {
-    match t {
-        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
-        ValueTy::Con(_, args) => args.iter().any(contains_unresolved_vty),
-        ValueTy::Thunk(a, r) => contains_unresolved_vty(a) || contains_unresolved_vty(r),
-        ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => false,
-    }
 }
 
 fn bind_pattern_vars(
@@ -601,13 +521,13 @@ fn is_collection_op(name: &str) -> bool {
     )
 }
 
-fn uncurry_apply_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
-    uncurry_apply_chain_owned(e).map(|(n, a, _)| (n, a))
-}
-
-/// [`uncurry_apply_chain`] WITH the head reference's QUALIFIER.
+/// The head NAME and ARGUMENTS of an application chain, with the head
+/// reference's QUALIFIER.
 ///
-/// The qualifier is what a body copied out of another module carries, and losing
+/// A multi-argument source call is `Apply(Apply(f, a), b)` (Haskell 2010 §4.3.3
+/// makes application curried), so every name-dispatched arm reads the flattened
+/// chain from here. The qualifier is what a body copied out of another module
+/// carries, and losing
 /// it here made every name-dispatched arm resolve the callee from the CALLER's
 /// module instead of the body's — the defect the `__`-prefix reservation was
 /// covering.
@@ -842,11 +762,9 @@ struct Lowerer<'a> {
     dict_selections: Vec<crate::types::infer::DictSelection>,
     /// Span-keyed types produced by typing an INLINED BODY during lowering.
     ///
-    /// The body of an instance method is pasted in without having been typed in
-    /// its own right, so its subexpressions have no entry in the module's
-    /// `value_tys`. Lowering asks the body for them (`dispatch_from_body_typing`)
-    /// and the answer is recorded HERE — the record belongs to this lowering
-    /// pass, which is the only reader. A `Lowerer` never outlives its
+    /// Some bodies reach lowering without their subexpressions having an entry
+    /// in the module's `value_tys`; the record written HERE belongs to this
+    /// lowering pass, which is the only reader. A `Lowerer` never outlives its
     /// compilation, so nothing stale can be observed later.
     body_value_tys: HashMap<(usize, usize), ValueTy>,
     dict_index: HashMap<(String, String), usize>,
@@ -952,6 +870,7 @@ struct Lowerer<'a> {
     /// Compiled function bodies (lambda literals), indexed by
     /// [`ValueInstr::ValueMakeClosure`]'s `fragment` field.
     fragments: Vec<std::sync::Arc<FragmentIr>>,
+
     /// Free-variable names of the lambda currently being lowered into a
     /// fragment (empty at the program level). A `Ref` to one of these inside
     /// the fragment emits a `ValueReadCell { cell: capture_index }` reading the
@@ -3036,7 +2955,7 @@ impl<'a> Lowerer<'a> {
                 // source call is a chain `Apply(Apply(f, a), b)` and the list
                 // every name-dispatched arm below needs (builtin signature,
                 // class method, user scheme, constructor, FFI) comes from
-                // flattening that chain. `uncurry_apply_chain` is that read for
+                // flattening that chain. `uncurry_apply_chain_owned` is that read for
                 // a NAMED head; a non-name callee has no name to dispatch on, so
                 // it keeps the one application it is.
                 // THE CALLEE'S QUALIFIER travels with the name. A body copied
@@ -3073,7 +2992,15 @@ impl<'a> Lowerer<'a> {
                 // β-reduction) keeps the argument's static type intact, so a
                 // field of a parameterised record resolves through the ordinary
                 // projection path.
-                if call_args.len() == 1
+                // A SELECTOR takes exactly ONE argument — the record — and
+                // anything after it applies to the PROJECTED VALUE. `unK g 3.5`
+                // is `(unK g) 3.5` (Haskell 2010 §4.3.3), so the surplus is
+                // split off here exactly as the method arm below splits a
+                // method's surplus. Requiring `call_args.len() == 1` made every
+                // such chain miss the projection path entirely and lower `unK`
+                // as an ordinary function of two arguments, which reported
+                // ``no field `unK` in `Double` `` (OD-165; GHC answers 3.5).
+                if !call_args.is_empty()
                     && !self.lookup(&name, self.module).is_some()
                     && !self.env.is_newtype(&name)
                     && self.data_of(&name).is_none()
@@ -3111,7 +3038,20 @@ impl<'a> Lowerer<'a> {
                             }
                             _ => fty,
                         };
-                        return Ok((dst, ret_ty));
+                        // The REST of the chain applies to the projected value:
+                        // `(unK g) 3.5` is projection then ONE application
+                        // (Haskell 2010 §4.3.3). Each surplus argument is
+                        // lowered lazily and applied through the ordinary unary
+                        // call path, so a partial result keeps the same shape a
+                        // separate binding would (`h = unK g; h 3.5`).
+                        let mut cur = dst;
+                        for extra in &call_args[1..] {
+                            let ar = self.lower_lazy_arg(extra)?;
+                            let out = self.fresh_value_reg();
+                            self.emit_call(out, cur, vec![ar]);
+                            cur = out;
+                        }
+                        return Ok((cur, ret_ty));
                     }
                 }
                 // A METHOD is applied to its DECLARED arguments, and a SURPLUS
@@ -4464,13 +4404,29 @@ impl<'a> Lowerer<'a> {
                                 None,
                                 &cv_subst,
                             );
+                            // RULE A: a RE-ENTERED method goes through its
+                            // dictionary slot. Inlining it again would expand
+                            // the same body forever (MEASURED: compiler stack
+                            // overflow on a terminating recursive default).
+                            //
+                            // The selector argument is lowered once and shared
+                            // with the rest, exactly as the slot path does.
                             if self.method_lifting.contains(&key) {
-                                return Err(CompileError::Type {
-                                    msg: format!(
-                                        "recursive class method `{name}` for type `{ty_name}` key={key:?}"
-                                    ),
-                                    span: *span,
-                                });
+                                let arg_regs: Vec<usize> = call_args
+                                    .iter()
+                                    .map(|a| self.lower_value(a))
+                                    .collect::<Result<Vec<_>, _>>()?
+                                    .into_iter()
+                                    .map(|(r, _)| r)
+                                    .collect();
+                                return self.recursive_method_call(
+                                    &class_name,
+                                    name,
+                                    &ty_name,
+                                    &cv_subst,
+                                    &arg_regs,
+                                    *span,
+                                );
                             }
                             self.method_lifting.insert(key.clone());
                             let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
@@ -4717,26 +4673,32 @@ impl<'a> Lowerer<'a> {
                                     // all standard classes, so all of them default
                                     // (`\a -> \b -> a <= b` applied at two
                                     // literals is GHC's `Ord Integer`).
-                                    let arg_dispatch_vty = if matches!(arg_vty, ValueTy::Var(_)) {
-                                        ["Integer", "Double"]
-                                            .into_iter()
-                                            .filter_map(|n| self.env.vty_of_name(n))
-                                            .find(|t| {
-                                                // The instance is asked WHERE THE TEXT
-                                                // WAS WRITTEN (§5.5.2): an inlined
-                                                // `Data.Array` body resolves `Ix`
-                                                // in that module, not in the
-                                                // program's.
-                                                self.env.instance_exists(
-                                                    &class_name,
-                                                    t,
-                                                    resolve_from,
-                                                )
-                                            })
-                                            .unwrap_or(ValueTy::double_ty(&self.env))
-                                    } else {
-                                        arg_vty.clone()
-                                    };
+                                    // NO DEFAULTS HERE. This is a STRICTLY
+                                    // TYPED system: a type is either INFERRED
+                                    // or it is not, and an ambiguous variable is
+                                    // settled by the type checker's defaulting
+                                    // stage (Haskell 2010 §4.3.4,
+                                    // `default_residuals`), never by lowering.
+                                    //
+                                    // Lowering used to carry its own hard-coded
+                                    // `["Integer", "Double"]` candidate list and
+                                    // take the first class instance among them —
+                                    // a SECOND defaulting implementation, whose
+                                    // order is not the program's `default (…)`
+                                    // declaration and whose choice could differ
+                                    // from the one inference made. MEASURED: the
+                                    // `*` inside an inlined `arr` body got
+                                    // `Integer` here while inference had selected
+                                    // `Num@Double` for the whole program, and the
+                                    // run faulted with
+                                    // "`Integer` arithmetic needs `Integer`
+                                    // operands".
+                                    //
+                                    // The operand type is what inference said it
+                                    // is. If that is still a variable, no instance
+                                    // can be named here, and the dispatch below
+                                    // reports that honestly instead of guessing.
+                                    let arg_dispatch_vty = arg_vty.clone();
                                     let cv_var = self.next_tyvar;
                                     self.next_tyvar += 1;
                                     // THE SCOPE IS THE TEXT'S, not the module being
@@ -4758,42 +4720,6 @@ impl<'a> Lowerer<'a> {
                                             self.next_tyvar += 1;
                                             ValueTy::Var(v)
                                         },
-                                    )
-                                }
-                            };
-                            let dispatch = match dispatch {
-                                Some(d) => Some(d),
-                                None => {
-                                    // THE BODY ANSWERS FOR ITSELF.
-                                    //
-                                    // This reference is a call INSIDE an
-                                    // inlined method body — a body written in
-                                    // another module, which lowering pastes in
-                                    // without ever typing it. Its free calls
-                                    // therefore have no recorded selection, and
-                                    // the operand's static type is all this
-                                    // site knows (`x == y` inside `Eq [a]` may
-                                    // arrive with `a` still abstract).
-                                    //
-                                    // Typing the body under ITS OWN instance
-                                    // resolves exactly those calls: the head
-                                    // binding and the instance's context are
-                                    // what make `inRange` of `Ix (Tuple2 a b)`
-                                    // resolvable at `a := Int`. Nothing here
-                                    // re-decides the call — the class, the
-                                    // instance and the substitution travel
-                                    // from the reference's owner, which is where
-                                    // the body was written (§5.5.2).
-                                    self.dispatch_from_body_typing(
-                                        name,
-                                        &class_name,
-                                        &class_var,
-                                        sig,
-                                        resolve_from,
-                                        *span,
-                                        call_args,
-                                        &arg_vty,
-                                        expected,
                                     )
                                 }
                             };
@@ -4909,13 +4835,28 @@ impl<'a> Lowerer<'a> {
                                 Some(&arg_vty),
                                 &cv_subst,
                             );
+                            // RULE A: a RE-ENTERED method is a CALL of its
+                            // dictionary slot, never a second inlining. This
+                            // branch is reached when `dict_slot_available`
+                            // declined (a capturing slot, for example), so the
+                            // slot may not be usable — and then there is no
+                            // representation, which is an error.
                             if self.method_lifting.contains(&key) {
-                                return Err(CompileError::Type {
-                                    msg: format!(
-                                        "recursive class method `{name}` for type `{ty_name}`"
-                                    ),
-                                    span: *span,
-                                });
+                                let arg_regs: Vec<usize> = call_args
+                                    .iter()
+                                    .map(|a| self.lower_value(a))
+                                    .collect::<Result<Vec<_>, _>>()?
+                                    .into_iter()
+                                    .map(|(r, _)| r)
+                                    .collect();
+                                return self.recursive_method_call(
+                                    &class_name,
+                                    name,
+                                    &ty_name,
+                                    &cv_subst,
+                                    &arg_regs,
+                                    *span,
+                                );
                             }
                             self.method_lifting.insert(key.clone());
                             let (param_tys, res_ty) =
@@ -8718,334 +8659,6 @@ impl<'a> Lowerer<'a> {
     /// beside the body because a definition and a method keep them in the same
     /// place — the body's leading λ-nest (§4.4.3.1) — and `lambda_params` reads
     /// them from there.
-    /// Ask TYPING for a selection lowering could not derive on its own.
-    ///
-    /// A call inside an inlined method body has no recorded selection: the body
-    /// was written in another module, and lowering pastes it in without typing
-    /// it. The operand's static type is then the only thing this site knows, and
-    /// inside an instance it is legitimately abstract (`a` in `Eq [a]`).
-    ///
-    /// Typing THAT body under ITS OWN instance is the answer: the head binding
-    /// and the given context are what make its nested calls resolvable (`inRange
-    /// of Ix (Tuple2 a b)` at `a := Int`). Everything this call needs travels
-    /// from the reference's owner — nothing is re-decided here.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_from_body_typing(
-        &mut self,
-        name: &str,
-        class_name: &str,
-        class_var: &str,
-        sig: &crate::ast::TypeExpr,
-        from: crate::types::ty::ModuleId,
-        span: Span,
-        call_args: &[Expr],
-        arg_vty: &ValueTy,
-        expected: Option<&ValueTy>,
-    ) -> Option<(String, crate::types::infer::ClassVarSubst)> {
-        use crate::types::infer::ClassVarSubst;
-        // The instance this body belongs to is the one its OWN module selected
-        // for the call — asked exactly as every other site asks it.
-        //
-        // The VISIBILITY scope is the same one the reasoning above needs: a body
-        // pasted into this call must see the instances THIS call can see
-        // (§4.3.2 — selection is global; §5.5.2 scopes names, not instances).
-        // Asking only `from` made a nested `rangeSize` of `Ix (Tuple2 a b)` fall
-        // back to `Double` while its own container was `Tuple2 Idx Idx`.
-        // THE INSTANCE KEY, sharpest source first.
-        //
-        // An ARITY-0 class (`Ix i`) keys its instances by the FULL applied type
-        // — `instance Ix (Tuple2 a b)` answers `Ix (Tuple2 Idx Idx)`, and the
-        // USER's `Ix Idx` answers `Ix (Idx, Idx)`'s COMPONENTS. The registry
-        // tries both spellings (`value_type_key` then the head), exactly as
-        // `method_dispatch_key` and `discharge_def_constraints` do. Asking only
-        // the HEAD made `rangeSize (lo1, hi1)` inside `Ix (Tuple2 a b)`'s body
-        // select the TUPLE instance for an operand that is a pair of INDICES —
-        // measured as "cannot unify value type Idx with (Idx, Idx)".
-        //
-        // A constructor class (`Monad m`) keys by the head, which is what
-        // `type_name_of_vty` already answers.
-        let class_arity = self
-            .env
-            .class_of(class_name, from)
-            .map(|c| c.arity)
-            .unwrap_or(0);
-        let inst_key = if class_arity == 0 {
-            crate::types::ty::value_type_key(self.env, arg_vty)
-                .or_else(|| self.env.type_name_of_vty(arg_vty))?
-        } else {
-            self.env.type_name_of_vty(arg_vty)?
-        };
-        // What the registry ACTUALLY holds: `Ix (Tuple2 Idx Idx)` is registered
-        // under `Tuple2` (a polymorphic head), while `Ix Idx` is under `Idx`.
-        let registered_key = {
-            let direct = self.env.instance_of(class_name, &inst_key, from).is_some()
-                || self
-                    .env
-                    .instance_of(class_name, &inst_key, self.module)
-                    .is_some();
-            if direct {
-                Some(inst_key.clone())
-            } else if class_arity == 0 {
-                self.env.type_name_of_vty(arg_vty).filter(|h| {
-                    self.env.instance_of(class_name, h, from).is_some()
-                        || self.env.instance_of(class_name, h, self.module).is_some()
-                })
-            } else {
-                None
-            }
-        };
-        let inst_key = registered_key?;
-        let visible = |class: &str, key: &str| {
-            self.env.instance_of(class, key, from).is_some()
-                || self.env.instance_of(class, key, self.module).is_some()
-        };
-        if !visible(class_name, &inst_key) {
-            return None;
-        }
-        // The arguments' types, read from the record typing already made. A
-        // `Var(0)` placeholder is NOT the answer: id 0 is a perfectly valid
-        // type variable, so inventing one makes typing believe it knows
-        // something when it does not — and the body then reports "no instance
-        // of `Ix` for type `Double`" about a type nobody stated.
-        //
-        // The policy IS the mode's projection, and typing needs the mode. Asked
-        // from the one place that owns that mapping rather than re-decided.
-        let mode = if self.policy.allow_cycles {
-            crate::mode::Mode::Complete
-        } else {
-            crate::mode::Mode::Strict
-        };
-        // HEAD ARGS AND CONTEXT, from the container that selected this instance.
-        //
-        // The body of `Ix (Tuple2 a b)` is written under `(Ix a, Ix b)`, and
-        // those are the instance's own context — nothing in the body says what
-        // `a` is. Binding them is what makes the body resolvable at a call site:
-        // measured on a user `Ix Idx`, `rangeSize (Idx 0.0 0.0, Idx 0.0 0.0)`
-        // typed the body with `a` still open and reported
-        // "no instance of `Ix` for type `Idx`" — the user instance EXISTS and
-        // was in scope; the body simply never learned that `a` IS `Idx`.
-        //
-        // The manual path (`inline_instance_body`) does this through
-        // `bind_constraint_instance`; a body-typing request must do the same,
-        // because typing a body is what RESOLVES its nested calls.
-        //
-        // The CONTAINER is the type that selected the instance (`arg_vty`), NOT
-        // the evidence inside `cv_subst` — the evidence is the call site's own
-        // argument type, and for a 2-D accessor that is the wider
-        // `Tuple2 (Tuple2 i i) (Tuple2 i i)`. Binding `a`/`b` from THAT made the
-        // body ask for `Ix (Tuple2 i i)` where the instance it is written for
-        // needs `Ix Idx`.
-        // THE CONTAINER IS THE INSTANCE TYPE, which is NOT the argument's type
-        // for a class whose selector CONTAINS the variable.
-        //
-        // `rangeSize :: Tuple2 i i -> Int` — the argument `Tuple2 Idx Idx` says
-        // `i := Idx`, and the instance selected is the USER's `Ix Idx`. Taking
-        // the argument as the container made `i` the argument (`Tuple2 Idx Idx`)
-        // and demanded `((Idx,Idx),(Idx,Idx))` of a `(Idx,Idx)` operand —
-        // measured as "cannot unify value type Idx with (Idx, Idx)".
-        //
-        // GHC settles the shape: `$fIxTuple2_$crangeSize :: (Ix a, Ix b) =>
-        // ((a, b), (a, b)) -> Int`, and the nested call inside the tuple body is
-        // `rangeSize (lo1, hi1)` at `Ix a` with `a := Idx` — the USER instance,
-        // folded to `I# 1#`.
-        //
-        // `class_var_solved_ty` is the rule that reads `i` out of the pattern;
-        // `arg_vty` is only the fallback for a class whose variable does not
-        // appear in the selector at all.
-        let container = {
-            let cv_var = self.next_tyvar;
-            self.next_tyvar += 1;
-            self.env
-                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
-                    let v = self.next_tyvar;
-                    self.next_tyvar += 1;
-                    ValueTy::Var(v)
-                })
-                .unwrap_or_else(|| arg_vty.clone())
-        };
-        if let Err(e) = self.bind_head_args_and_discharge(class_name, &inst_key, arg_vty, span) {
-            return None;
-        }
-        // THE CLASS VARIABLE IS SOLVED FROM THE SIGNATURE, not taken to be the
-        // argument.
-        //
-        // For an arity-0 class the variable IS a type (`Ix i`), and a method's
-        // selector parameter CONTAINS it: `rangeSize :: Tuple2 i i -> Int`, so
-        // the argument `Tuple2 Idx Idx` says `i := Idx`. Passing the argument as
-        // the substitution made `i` the whole pair, and the body's
-        // `rangeSize ((lo1, hi1))` then read as `rangeSize :: Tuple2 (Tuple2 Idx
-        // Idx) (Tuple2 Idx Idx) -> Int` — measured as
-        // "cannot unify value type Idx with (Idx, Idx)".
-        //
-        // Inference solves it exactly this way (`class_var_solved_ty`); asking
-        // the same helper here keeps one rule instead of two.
-        // THE CLASS VARIABLE IS SOLVED FROM THE SIGNATURE, for every arity.
-        //
-        // `rangeSize :: Tuple2 i i -> Int` with the operand `Tuple2 Idx Idx`
-        // says `i := Idx`, whatever the INSTANCE was written for. Solving it as
-        // the instance type instead (`instance Ix (Tuple2 a b)` → `i = Tuple2
-        // Idx Idx`) made this call site ask the dictionary table for
-        // `Ix (Tuple2 Idx Idx)` — measured, and there is no such entry, because
-        // the program never calls `rangeSize` at that type. The available
-        // dictionary is `Ix Idx`, which is exactly what `i = Idx` names.
-        //
-        // GHC's `.hi` is consistent with this reading: `$fIxTuple2_$crangeSize
-        // :: (Ix a, Ix b) => ((a, b), (a, b)) -> Int` takes the pair AS ITS
-        // PARAMETER, so the variable is solved from that parameter's type.
-        let solved = {
-            let cv_var = self.next_tyvar;
-            self.next_tyvar += 1;
-            self.env
-                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
-                    let v = self.next_tyvar;
-                    self.next_tyvar += 1;
-                    ValueTy::Var(v)
-                })
-                .unwrap_or_else(|| arg_vty.clone())
-        };
-        // The caller's dictionary lookup keys on THIS, so it must survive the
-        // `InlineCall` below (which consumes `solved` by value).
-        let solved_for_caller = solved.clone();
-        // An argument this site cannot name keeps its type UNKNOWN, and the
-        // caller's own `arg_vty` is what the body is typed against instead.
-        //
-        // AN ARGUMENT WHOSE RECORDED TYPE STILL CONTAINS A VARIABLE IS NOT AN
-        // ANSWER, and it must not be handed to the body as one.
-        //
-        // `value_tys` is written by typing a body in ITS OWN module, where a
-        // library function's parameter is legitimately abstract (`rangeSize b`
-        // inside `Data.Array`'s `listArray` records `Tuple2 Var(304)
-        // Var(304)`). At a CALL the same parameter is the caller's concrete
-        // type, and the signature says which: `rangeSize :: Tuple2 i i -> Int`
-        // with `i := Idx` means the argument IS `(Idx, Idx)`.
-        //
-        // Measured: taking the record verbatim handed the body
-        // `Tuple2 Var(304) Var(304)` while `param_tys` already held
-        // `(Idx, Idx)` — the two phases disagreed and the body reported
-        // "cannot unify Idx with (Idx, Idx)".
-        //
-        // So a stale record falls back to the SIGNATURE's parameter type at the
-        // same position, which is the value the class variable was solved with.
-        let sig_params = crate::types::infer::signature_param_tys_conv(
-            self.env,
-            class_var,
-            &crate::types::infer::ClassVarSubst::Ty(solved.clone()),
-            sig,
-            || {
-                let v = self.next_tyvar;
-                self.next_tyvar += 1;
-                ValueTy::Var(v)
-            },
-        );
-        let arg_tys: Option<Vec<ValueTy>> = call_args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let span = a.span();
-                let recorded = self.value_ty_at((span.start, span.end));
-                match recorded {
-                    Some(t) if !contains_unresolved_vty(&t) => Some(t),
-                    // Stale or absent: the signature's parameter type is the
-                    // caller's answer, because `i` is already solved here.
-                    _ => sig_params.get(i).cloned(),
-                }
-            })
-            .collect();
-        // A SITE THAT COULD NOT NAME AN ARGUMENT at all keeps the selector's
-        // type: the body is then typed against the one type this call is ABOUT.
-        let fallback = [arg_vty.clone()];
-        let arg_tys: &[ValueTy] = match arg_tys.as_deref() {
-            Some(t) => t,
-            None => &fallback,
-        };
-
-        // THE INSTANCE'S OWN CONTEXT IS A SET OF DICTIONARY PARAMETERS.
-        //
-        // `instance (Ix a, Ix b) => Ix (Tuple2 a b)` receives `Ix a` and `Ix b`
-        // as GHC receives them — `$fIxTuple2 = \@a \@b ($dIx_a) ($dIx_b) -> …` —
-        // and its body's nested `rangeSize (lo1,hi1)` is an application to ONE
-        // of those, not a fresh selection. That is why GHC never has to know the
-        // component's type here.
-        //
-        // `current_slot` is exactly this data already: the instance's identity
-        // plus its ELEMENT dictionaries (`elements`), which `plan` builds from
-        // the same context. Recording it before typing the body lets
-        // `recorded_selection_for` resolve the nested call against a parameter
-        // instead of re-deriving an instance from a guessed type. MEASURED
-        // without it: `inlining_def` said `Ix = Idx` (the OUTER class variable)
-        // while the nested call asks about a COMPONENT, and `current_slot` was
-        // `None`.
-        let slot_elements: Vec<(String, String, ValueTy)> = {
-            let head_args = self
-                .env
-                .instance_of(class_name, &inst_key, from)
-                .map(|i| i.head_args.clone())
-                .unwrap_or_default();
-            let args = crate::dicts::type_arguments(&arg_vty);
-            let bound: HashMap<&str, &ValueTy> = head_args
-                .iter()
-                .zip(args.iter())
-                .map(|(n, t)| (n.as_str(), t))
-                .collect();
-            crate::dicts::instance_context_of(self.env, from, class_name, &inst_key)
-                .into_iter()
-                .filter_map(|(cclass, cvar)| {
-                    let t = bound.get(cvar.as_str())?;
-                    // The ELEMENT instance is looked up in the CALLER's scope,
-                    // not the body's: §4.3.2 makes selection global, and the
-                    // instance that satisfies `Ix a` at `a := Idx` is the one the
-                    // PROGRAM declared — `Data.Ix` neither imports it nor should.
-                    let key = crate::dicts::instance_key(self.env, self.module, &cclass, t)?;
-                    Some((cclass, key, (*t).clone()))
-                })
-                .collect()
-        };
-        let saved_slot = self.current_slot.replace((
-            class_name.to_string(),
-            inst_key.clone(),
-            arg_vty.clone(),
-            slot_elements,
-        ));
-        let r = crate::types::infer::dispatch_by_typing_body(
-            self.env,
-            from,
-            mode,
-            crate::types::infer::BodyTyping {
-                class_name,
-                ty_name: &inst_key,
-                method: name,
-                cv_subst: ClassVarSubst::Ty(solved),
-                // The APPLIED type the head is bound from — the selector
-                // argument itself, not the solved class variable.
-                container: arg_vty.clone(),
-                arg_vtys: arg_tys,
-                expected: expected.cloned(),
-                // The module the CALL was written in — the scope an instance's
-                // CONTEXT is discharged in alongside the body's own (§4.3.2).
-                call_site: self.module,
-            },
-        );
-        self.current_slot = saved_slot;
-        let (body_ty, record, selections) = r.ok()?;
-        // KEEP THE RECORD for the rest of this lowering pass: the body has been
-        // spliced in, so its subexpressions will be asked for a type — and for
-        // the INSTANCE their calls mean. The selections come first in that
-        // question, exactly as they do for the program's own.
-        for (span, ty) in record {
-            self.body_value_tys.insert(span, ty);
-        }
-        self.dict_selections.extend(selections);
-        let _ = (class_var, sig, span, body_ty);
-        // THE SOLVED CLASS VARIABLE, not the argument's type.
-        //
-        // `rangeSize :: Tuple2 i i -> Int` with the operand `Tuple2 Idx Idx` says
-        // `i := Idx`; returning the ARGUMENT made the caller's dictionary lookup
-        // ask for `Ix (Tuple2 Idx Idx)`, which no program ever builds. Measured:
-        // the caller then reported "no dict" for every site while `Ix Idx` sat in
-        // the table.
-        Some((inst_key, ClassVarSubst::Ty(solved_for_caller)))
-    }
-
     fn method_body_fresh(
         &mut self,
         class_name: &str,
@@ -9464,6 +9077,122 @@ impl<'a> Lowerer<'a> {
             .map(|(_, s)| s.sig_arg_count())
             .unwrap_or(n_args);
         n_args == arity
+    }
+
+    /// RULE A: a re-entered class method is lowered through its DICTIONARY SLOT,
+    /// never inlined.
+    ///
+    /// A recursive method body is ordinary Haskell 2010 recursion — the Report's
+    /// own `enumFromTo` default re-enters itself. A method body is normally
+    /// INLINED at its call site, so re-entering one inlines forever: MEASURED as
+    /// a compiler stack overflow on
+    /// `eft x y = if le x y then x : (eft (next x) y) else []` in
+    /// `Mode::Complete`.
+    ///
+    /// A slot is the one representation that breaks the cycle: it is compiled
+    /// ONCE (see `compile_dict_method`'s own guard) and a call inside it is an
+    /// APPLICATION of that fragment. The slot may still be UNDER CONSTRUCTION —
+    /// a body always reaches itself before `compile_dict_method` returns — so the
+    /// call is emitted against the row's fragment index, which `run_call`
+    /// resolves AT CALL TIME. A slot that ends up empty faults with the method it
+    /// names ([`crate::ir::PENDING_SLOT_PRIMITIVE`]) instead of the compiler
+    /// looping.
+    fn recursive_method_call(
+        &mut self,
+        class_name: &str,
+        name: &str,
+        ty_name: &str,
+        cv_subst: &crate::types::infer::ClassVarSubst,
+        arg_regs: &[usize],
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let Some(dict) = self.dict_for(class_name, ty_name, cv_subst) else {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "recursive class method `{name}` for type `{ty_name}` has no dictionary \
+                     to call: a method is lowered through its dictionary, and a recursive body \
+                     cannot be inlined"
+                ),
+                span,
+            });
+        };
+        let Some(slot_reg) = self.available_slot_reg(dict, name) else {
+            return Err(CompileError::Type {
+                msg: format!(
+                    "recursive class method `{name}` for type `{ty_name}` has no slot to call"
+                ),
+                span,
+            });
+        };
+        let cv = self
+            .class_of(class_name)
+            .map(|c| c.var.clone())
+            .ok_or(CompileError::Type {
+                msg: format!("class `{class_name}` is not declared"),
+                span,
+            })?;
+        let sig = self
+            .class_of(class_name)
+            .and_then(|c| c.methods.iter().find(|(m, _)| m == name))
+            .map(|(_, s)| s.clone());
+        let ret = match sig.as_ref() {
+            Some(sig) => crate::types::infer::signature_param_and_result_tys_conv(
+                self.env,
+                &cv,
+                cv_subst,
+                sig,
+                || {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    ValueTy::Var(v)
+                },
+            )
+            .1
+            .unwrap_or_else(|| ValueTy::double_ty(self.env)),
+            None => ValueTy::double_ty(self.env),
+        };
+        let mut callee = slot_reg;
+        let mut result = callee;
+        for a in arg_regs.iter() {
+            let out = self.fresh_value_reg();
+            self.emit_value(crate::ir::ValueInstr::ValueApply {
+                dst: out,
+                closure_slot: callee,
+                arg: Some(*a),
+                lazy: self.policy.lazy_calls,
+            });
+            callee = out;
+            result = out;
+        }
+        Ok((result, ret))
+    }
+
+    /// The register holding the callable for `(dict, method)`'s slot.
+    ///
+    /// The descriptor may already name a compiled fragment; when the slot is the
+    /// one being built it does not, and the call is seated against the row's
+    /// reserved fragment instead (see `recursive_method_call`).
+    fn available_slot_reg(&mut self, dict: usize, method: &str) -> Option<usize> {
+        let fragment = {
+            let desc = self.pending_dicts.get(dict)?;
+            let slot = desc.method_names.iter().position(|m| m == method)?;
+            match desc.methods.get(slot) {
+                // The row reserves EVERY slot before any body compiles (see
+                // `build_dict_descriptors`), so a re-entered method always has a
+                // fragment id to call — possibly the reservation, which
+                // `adopt_reserved_fragment` replaces in place.
+                Some(crate::arena::DictSlot::Fragment { fragment }) => *fragment,
+                None => return None,
+            }
+        };
+        let reg = self.fresh_value_reg();
+        self.emit_value(crate::ir::ValueInstr::ValueMakeClosure {
+            dst: reg,
+            env_fields: Vec::new(),
+            fragment: fragment as usize,
+            lazy: false,
+        });
+        Some(reg)
     }
 
     /// Whether THIS method of THIS instance is a compiler kernel.
@@ -9964,7 +9693,9 @@ impl<'a> Lowerer<'a> {
                 });
                 continue;
             }
-            let mut methods = Vec::with_capacity(entry.method_names.len());
+            // Built below from `reserved_all` in one assignment; there is no
+            // partial state to start from.
+            let mut methods: Vec<crate::arena::DictSlot>;
             let mut failure: Option<String> = None;
             // RESERVE EVERY SLOT OF THIS DICTIONARY BEFORE ANY BODY COMPILES.
             //
@@ -9987,10 +9718,27 @@ impl<'a> Lowerer<'a> {
             let reserved_all: Vec<u32> = (0..entry.method_names.len())
                 .map(|_| self.reserve_fragment())
                 .collect();
-            self.pending_dicts[own_row].methods = reserved_all
+            // EVERY slot is published at once, with its reserved fragment id.
+            //
+            // Publishing a slot only when its OWN body finished left the LATER
+            // slots absent while an EARLIER body ran — MEASURED on a default
+            // `upto` that reaches itself: the row held 2 of 3 slots, so the
+            // recursive call found no slot to name and was refused as "no slot
+            // to call" even though the id had been reserved for it.
+            //
+            // The reservation is the identity the slot WILL have
+            // (`adopt_reserved_fragment` writes the compiled body into this very
+            // index), so naming it early is exactly what makes a body able to
+            // reach its own method and its siblings.
+            // BOTH the local vector and the visible snapshot: the descriptor
+            // that ships is built from `methods`, and a body that runs during
+            // THIS entry's compilation reads `pending_dicts`. Letting the two
+            // disagree made a body see a shorter slot list than the row owned.
+            methods = reserved_all
                 .iter()
                 .map(|f| crate::arena::DictSlot::Fragment { fragment: *f })
                 .collect();
+            self.pending_dicts[own_row].methods = methods.clone();
             for (idx, method) in entry.method_names.iter().enumerate() {
                 // RESERVE THIS SLOT'S FRAGMENT ID BEFORE ITS BODY COMPILES.
                 //
@@ -10028,7 +9776,7 @@ impl<'a> Lowerer<'a> {
                 // (GHC 9.10.3 measures rc=0 for it) and diverges at RUN TIME,
                 // where the value track latches a fault; the second runs.
                 //
-                // It is therefore not a mode switch: `Mode::Strict` forbids a
+                // It is therefore not a mode switch: `Mode::Realtime` forbids a
                 // CYCLIC CALL GRAPH, and this is not one — the dictionary is a
                 // table entry, and a slot names it by index.
                 let reserved = reserved_all[idx];
@@ -10048,7 +9796,9 @@ impl<'a> Lowerer<'a> {
                     // Revoke the reservation's SLOT: the row is withdrawn
                     // below, and a provisional slot left behind would let a
                     // later body dispatch to a placeholder body.
-                    self.pending_dicts[own_row].methods = methods.clone();
+                    // Keep the reservations: the row is withdrawn below, and
+                    // the ids stay valid for anything that already references
+                    // them.
                     break;
                 };
                 // The reserved id BECOMES the compiled body, so every recursive
@@ -10057,9 +9807,10 @@ impl<'a> Lowerer<'a> {
                     self.adopt_reserved_fragment(reserved, fragment);
                     reserved
                 };
-                methods.push(crate::arena::DictSlot::Fragment {
+                // The slot already EXISTS (reserved above); this fills it in.
+                methods[idx] = crate::arena::DictSlot::Fragment {
                     fragment: slot_fragment,
-                });
+                };
                 // PUBLISH AS WE GO. The row is visible to its own bodies, and a
                 // slot that is not in it yet is a slot a nested call cannot use
                 // — which is the whole reason the row is visible early. Writing
@@ -10496,7 +10247,7 @@ impl<'a> Lowerer<'a> {
     /// -> Bool` — the enclosing expectation is that result's type and says
     /// nothing about `a`: reading it overrode `Eq Int` with `Eq Bool` and
     /// converted the operands to `Bool` (OD-62, `a == -100` answered `False`).
-    /// `result_is_class_var` is that distinction, computed from the signature.
+    /// The distinction is computed from the signature by the caller.
     fn instance_from_expectation(
         &self,
         class_name: &str,
@@ -10579,28 +10330,6 @@ impl<'a> Lowerer<'a> {
                     field: *field,
                 });
                 Ok(dst)
-            }
-            Local::Thunk { fragment, captures } => {
-                // ONE lazy closure, then ONE force: `lazy: true` suspends the
-                // application and the runtime memoises the result in the
-                // closure's own cell, so a SECOND read of the same thunk sees
-                // the value already computed. MEASURED on GHC 9.10.3: a `let`
-                // read twice computes its RHS once.
-                let closure = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueMakeClosure {
-                    dst: closure,
-                    env_fields: captures.clone(),
-                    fragment: *fragment,
-                    lazy: true,
-                });
-                let forced = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueApply {
-                    dst: forced,
-                    closure_slot: closure,
-                    arg: None,
-                    lazy: true,
-                });
-                Ok(forced)
             }
         }
     }
@@ -11609,10 +11338,15 @@ impl<'a> Lowerer<'a> {
             Expr::Do { stmts, result, .. } => {
                 for st in stmts {
                     match st {
-                        crate::ast::DoStmt::Bind(_, x)
-                        | crate::ast::DoStmt::Let(_, x)
-                        | crate::ast::DoStmt::Stmt(x) => {
+                        crate::ast::DoStmt::Bind(_, x) | crate::ast::DoStmt::Stmt(x) => {
                             self.free_vars_impl(x, bound, out, seen);
+                        }
+                        crate::ast::DoStmt::Let(ds) => {
+                            for d in ds {
+                                if !d.is_type_declaration() {
+                                    self.free_vars_impl(d.body(), bound, out, seen);
+                                }
+                            }
                         }
                     }
                 }
@@ -14664,21 +14398,25 @@ fn qualify_refs(
             let stmts = stmts
                 .iter()
                 .map(|st| match st {
-                    crate::ast::DoStmt::Bind(n, x) => {
+                    crate::ast::DoStmt::Bind(p, x) => {
                         let out = crate::ast::DoStmt::Bind(
-                            n.clone(),
+                            p.clone(),
                             Box::new(qualify_refs(x, owner, env, &inner)),
                         );
-                        inner.insert(n.clone());
+                        if let crate::ast::Pattern::Var(n) = p {
+                            inner.insert(n.clone());
+                        }
                         out
                     }
-                    crate::ast::DoStmt::Let(n, x) => {
-                        let out = crate::ast::DoStmt::Let(
-                            n.clone(),
-                            Box::new(qualify_refs(x, owner, env, &inner)),
-                        );
-                        inner.insert(n.clone());
-                        out
+                    crate::ast::DoStmt::Let(ds) => {
+                        let ds: Vec<crate::ast::Decl> =
+                            ds.iter().map(|d| qualify_decl(d, owner, env)).collect();
+                        for d in &ds {
+                            if !d.is_type_declaration() {
+                                inner.insert(d.name().to_string());
+                            }
+                        }
+                        crate::ast::DoStmt::Let(ds)
                     }
                     crate::ast::DoStmt::Stmt(x) => {
                         crate::ast::DoStmt::Stmt(Box::new(qualify_refs(x, owner, env, &inner)))
@@ -14826,12 +14564,12 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
             stmts: stmts
                 .iter()
                 .map(|st| match st {
-                    crate::ast::DoStmt::Bind(n, x) => {
-                        crate::ast::DoStmt::Bind(n.clone(), Box::new(rename_bound(x, renames)))
+                    crate::ast::DoStmt::Bind(p, x) => {
+                        crate::ast::DoStmt::Bind(p.clone(), Box::new(rename_bound(x, renames)))
                     }
-                    crate::ast::DoStmt::Let(n, x) => {
-                        crate::ast::DoStmt::Let(n.clone(), Box::new(rename_bound(x, renames)))
-                    }
+                    crate::ast::DoStmt::Let(ds) => crate::ast::DoStmt::Let(
+                        ds.iter().map(|d| rename_bound_def(d, renames)).collect(),
+                    ),
                     crate::ast::DoStmt::Stmt(x) => {
                         crate::ast::DoStmt::Stmt(Box::new(rename_bound(x, renames)))
                     }
@@ -15421,69 +15159,6 @@ pub(crate) fn lower_with_cafs_mode_exports(
     exports: &[String],
 ) -> Result<Ir, CompileError> {
     lower_module(tp, mode, exports)
-}
-
-/// Whether a declaration's body lowers WITHOUT a call site.
-///
-/// A declaration stands alone when every free variable in its type is quantified
-/// by its own scheme AND it carries no class context: the body is then
-/// parameterised by nothing a caller supplies. A MONOMORPHISED class variable
-/// (`g :: Num a => a; g = fromInteger 5`) and a signature-less body whose
-/// parameter shapes are recovered from a call (`at1 = (! 1)`) both fail — each
-/// raises a lowering error when lowered alone — while `f x = x * 2.0`,
-/// `g = 1.5` and a SIGNED `f :: Num b => b -> b` all succeed (all measured).
-fn is_standalone_decl(scheme: &crate::types::ty::Scheme) -> bool {
-    let quantified: std::collections::HashSet<crate::types::TypeVarId> =
-        scheme.vars.iter().copied().collect();
-    // Every free variable of the type must be one the scheme QUANTIFIES, and
-    // every class constraint must ride such a variable. A constraint on a
-    // quantified variable is fine — it becomes a dictionary parameter the
-    // declaration carries itself, so `f :: Num b => b -> b` lowers alone. A
-    // constraint on a variable the scheme does NOT quantify is the
-    // monomorphism restriction's monomorphic variable, solved only at a call
-    // site (`g :: Num a => a; g = fromInteger 5`).
-    free_value_vars(&scheme.ty.vty)
-        .into_iter()
-        .all(|v| quantified.contains(&v))
-        && scheme
-            .constraints
-            .iter()
-            .all(|(_, v)| quantified.contains(v))
-}
-
-/// Every free VALUE type variable in `t`, with no substitution applied (a
-/// scheme's type is already resolved, so there is nothing left to substitute).
-fn free_value_vars(t: &ValueTy) -> Vec<crate::types::TypeVarId> {
-    let mut out = Vec::new();
-    fn go(t: &ValueTy, out: &mut Vec<crate::types::TypeVarId>) {
-        match t {
-            ValueTy::Var(v) | ValueTy::TyConVar(v) => {
-                if !out.contains(v) {
-                    out.push(*v);
-                }
-            }
-            ValueTy::TyConApp(f, args) => {
-                if !out.contains(f) {
-                    out.push(*f);
-                }
-                for a in args {
-                    go(a, out);
-                }
-            }
-            ValueTy::Thunk(a, r) => {
-                go(a, out);
-                go(r, out);
-            }
-            ValueTy::Con(_, xs) => {
-                for x in xs {
-                    go(x, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    go(t, &mut out);
-    out
 }
 
 /// Lower one MODULE: every top-level declaration gets its own value track, and
@@ -16184,8 +15859,22 @@ mod tests {
     use crate::reduce::reduce_with_cafs;
     use crate::types::infer::infer_module;
 
+    /// Prefix a fixture with the FFI catalog's import.
+    ///
+    /// `Rill` is an ORDINARY module (Haskell 2010 §5.3): a program that uses
+    /// `onepole`/`smooth`/… names it in an import, exactly as it names any other
+    /// dependency. These fixtures are written as bare declarations, so the
+    /// helper supplies the line — the alternative is a fixture that compiles
+    /// only because a name leaked into scope.
+    /// Put `import Rill;` where a module's imports belong: AFTER the header.
+    ///
+    /// §5.1 puts `impdecls` after `module … where` and before the declarations,
+    /// so a fixture that already carries a header gets the line inserted after
+    /// `where`; a headerless one (which is `module Main`, §5.1) gets it in front.
+
     fn ir_of(src: &str) -> Ir {
-        let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        let mut p = parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap();
+        crate::add_catalog_import(&mut p);
         let tp = infer_module(&p, p.mode).unwrap();
         lower(&tp).unwrap()
     }
@@ -16206,7 +15895,8 @@ mod tests {
     }
 
     fn ir_with_cafs(src: &str) -> Ir {
-        let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        crate::add_catalog_import(&mut p);
         let typed = infer_module(&p, p.mode).unwrap();
         let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
@@ -16290,7 +15980,7 @@ mod tests {
             value_locals: Vec::new(),
             value_local_ctors: Vec::new(),
             env,
-            policy: Mode::Strict.policy(),
+            policy: Mode::Realtime.policy(),
             value_inline: HashSet::new(),
             method_lifting: HashSet::new(),
             constrained_lifting: HashSet::new(),
@@ -16332,7 +16022,8 @@ mod tests {
         // in inference, for unrelated `Int`/`Integer` reasons), so the walker is
         // pinned directly rather than through a golden value.
         let src = r"main = let { f = __gcd f 1; } in f";
-        let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        crate::add_catalog_import(&mut p);
         let decls: HashMap<String, Decl> = {
             let main = p.decl_named("main").unwrap();
             let Expr::Let { decls, .. } = main.body() else {
@@ -16396,7 +16087,8 @@ mod tests {
         // binder for them. `\m -> m` inside it rebinds `m` locally; `f` is the
         // method's other parameter and is free in the body.
         let src = r"t = (\m -> m) 1.0 + 2.0; main = 1.0";
-        let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        crate::add_catalog_import(&mut p);
         let decl = p.decl_named("t").unwrap();
         let mut renames = HashMap::new();
         renames.insert("m".to_string(), "$m0_0".to_string());
@@ -16566,7 +16258,8 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         // run time — `caf_const` cannot fold it, which is exactly the shape
         // this test exists for.
         let src = r"x = param 1.0; osc = x; entry = lowpass osc 0.7 (sine 440.0 1.0 0.0);";
-        let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        crate::add_catalog_import(&mut p);
         let typed = infer_module(&p, p.mode).unwrap();
         let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
@@ -16619,15 +16312,18 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         // a = b; b = a; entry = lowpass a 0.7
         // The cycle is reached through a BUILTIN PARAM, exercising caf_const_impl's
         // visited-set guard (not the caf_lifting guard in lower_ref).
-        let p = parse(
-            &tokenize(
-                "module Test where\na = b; b = a; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
-            )
-            .unwrap(),
-            "module Test where\na = b; b = a; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);"
-                .as_bytes(),
-        )
-        .unwrap();
+        let src = "module Test where\na = b; b = a; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);";
+        let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        // This test drives parse + infer directly (it measures the CAF cycle
+        // guard, not the compile pipeline), so it states the catalog dependency
+        // itself: `Rill` is an ordinary module (§5.3), not an implicit one.
+        p.imports.push(crate::ast::ImportDecl {
+            module: "Rill".to_string(),
+            qualified: false,
+            alias: None,
+            spec: None,
+            span: crate::error::Span::new(0, 0),
+        });
         let typed = infer_module(&p, p.mode).unwrap();
         let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
@@ -16811,7 +16507,8 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         // to runtime BranchCtor dispatch instead of the static fast path.
         let src = "module Test where\ndata Shape = Circle Double | Rect Double Double; entry = case (Circle 1.5) of { Circle r | r > 0.0 -> r; Circle r -> r; Rect w h -> w; };";
         let toks = tokenize(src).unwrap();
-        let p = parse(&toks, src.as_bytes()).unwrap();
+        let mut p = parse(&toks, src.as_bytes()).unwrap();
+        crate::add_catalog_import(&mut p);
         let tp = infer_module(&p, p.mode).unwrap();
         let ir = lower(&tp).unwrap();
         assert!(
@@ -16827,7 +16524,8 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
     fn lower_match_literal_and_wildcard() {
         let src = "module Test where\nentry = case 0 of { 0 -> 1.0; _ -> 2.0; };";
         let toks = tokenize(src).unwrap();
-        let p = parse(&toks, src.as_bytes()).unwrap();
+        let mut p = parse(&toks, src.as_bytes()).unwrap();
+        crate::add_catalog_import(&mut p);
         let tp = infer_module(&p, p.mode).unwrap();
         let ir = lower(&tp).unwrap();
         assert!(
@@ -17122,8 +16820,9 @@ mod gap_od64_double_is_a_constructor {
     /// its literal must be WRAPPED, so that "a value of type `Double`" and
     /// "a machine `f64`" are not the same thing (the wrapper is load-bearing:
     /// `D# ⊥ ≠ ⊥`, and an unlifted primitive cannot be a type variable).
+
     fn ir_of(src: &str) -> crate::ir::Ir {
-        let tokens = crate::lexer::tokenize(src).unwrap();
+        let tokens = crate::lexer::tokenize(&src).unwrap();
         let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
         let mut typed = crate::types::infer::infer_module(&program, Mode::Complete).unwrap();
         typed.ast = crate::reduce::reduce(&typed.ast, &typed.type_env, typed.module);

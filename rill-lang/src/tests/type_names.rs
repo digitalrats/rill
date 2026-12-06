@@ -108,7 +108,7 @@ fn env_of(decls: &str) -> TypeEnv {
     let src = format!("module Test where\n{decls}\nmain = 1.0;");
     let toks = crate::lexer::tokenize(&src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-    crate::types::infer::infer_module(&prog, crate::mode::Mode::Strict)
+    crate::types::infer::infer_module(&prog, crate::mode::Mode::Realtime)
         .expect("the probe program must infer")
         .type_env
 }
@@ -552,7 +552,7 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
         &env,
         "probe",
         &sig_te,
-        env.module_named("foreign-catalog").expect("catalog"),
+        env.module_named("Rill").expect("catalog"),
     )
     .expect("a synonym must not hide a signal signature");
     assert_eq!(
@@ -751,7 +751,7 @@ fn the_registry_is_the_single_source() {
     let has = |e: &TypeEnv, n: &str| {
         let from = e
             .module_named("lazy-prelude")
-            .or_else(|| e.module_named("prelude"))
+            .or_else(|| e.module_named("Prelude"))
             .expect("the registry has a top prelude module");
         e.instance_of("Eq", n, from).is_some()
     };
@@ -810,7 +810,7 @@ fn the_registry_is_the_single_source() {
         &env,
         "probe",
         &te,
-        env.module_named("foreign-catalog").expect("catalog"),
+        env.module_named("Rill").expect("catalog"),
     )
     .expect("FFI sig");
     assert_eq!(
@@ -837,7 +837,7 @@ fn the_registry_is_the_single_source() {
             &env,
             "probe",
             &old_te,
-            env.module_named("foreign-catalog").expect("catalog")
+            env.module_named("Rill").expect("catalog")
         )
         .is_some(),
         "the compiler's spelling still classifies as a Scalar"
@@ -860,7 +860,7 @@ fn the_registry_is_the_single_source() {
             &env,
             "probe",
             &bad_elem,
-            env.module_named("foreign-catalog").expect("catalog")
+            env.module_named("Rill").expect("catalog")
         )
         .is_none(),
         "an undeclared buffer element must not convert"

@@ -23,7 +23,7 @@ use crate::mode::Mode;
 fn a_signature_whose_result_is_an_arrow_accepts_two_arguments() {
     let src = "f :: Double -> (Double -> Double); f x = \\y -> x + y; main = f 1.0 2.0";
     assert!(
-        compile_eval::<f32, 256>(src, "main", Mode::Strict).is_ok(),
+        compile_eval::<f32, 256>(src, "main", Mode::Realtime).is_ok(),
         "the type has two arrows, so two arguments are legal"
     );
 }
@@ -34,7 +34,7 @@ fn a_genuinely_over_applied_definition_is_rejected() {
     // what a surplus argument against a non-function result IS.
     let src = "h x y = x + y; main = h 1.0 2.0 3.0";
     assert!(
-        compile_eval::<f32, 256>(src, "main", Mode::Strict).is_err(),
+        compile_eval::<f32, 256>(src, "main", Mode::Realtime).is_err(),
         "a surplus argument must not be swallowed"
     );
 }
@@ -44,7 +44,7 @@ fn arrow_arity_counts_the_nest() {
     // `Double -> Double -> Double` is two arrows, so it takes two arguments.
     let src = "f :: Double -> Double -> Double; f x y = x + y; main = f 1.0 2.0";
     assert!(
-        compile_eval::<f32, 256>(src, "main", Mode::Strict).is_ok(),
+        compile_eval::<f32, 256>(src, "main", Mode::Realtime).is_ok(),
         "a flat two-argument signature takes two arguments"
     );
 }
@@ -62,7 +62,7 @@ fn a_surplus_argument_may_instantiate_an_unknown_result_as_a_function() {
         "ap g = g; main = ap (\\x -> x) (\\y -> y)",
     ] {
         assert!(
-            compile_eval::<f32, 256>(src, "main", Mode::Strict).is_ok(),
+            compile_eval::<f32, 256>(src, "main", Mode::Realtime).is_ok(),
             "the result is an unresolved variable, so the surplus may make it a function: {src}"
         );
     }

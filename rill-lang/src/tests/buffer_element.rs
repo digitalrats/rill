@@ -21,8 +21,7 @@ use common::*;
 /// which is what a program imports implicitly. A signature's parameter names
 /// resolve from where it was WRITTEN, not from the caller.
 fn catalog(env: &TypeEnv) -> ModuleId {
-    env.module_named("foreign-catalog")
-        .expect("the FFI catalog exists")
+    env.module_named("Rill").expect("the FFI catalog exists")
 }
 
 /// Compile + run a whole-buffer program and return the run's samples.

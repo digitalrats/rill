@@ -53,7 +53,7 @@ fn nesting_still_works() {
     assert!(
         runs(
             "runST (do { a <- newSTRef 1.0; \
-             let i = runST (do { b <- newSTRef 2.0; readSTRef b }); \
+             let { i = runST (do { b <- newSTRef 2.0; readSTRef b }) }; \
              readSTRef a })"
         ),
         "a region nested inside another must work"
@@ -63,11 +63,11 @@ fn nesting_still_works() {
     assert!(
         runs(
             "runST (do { a <- newSTRef 1.0; \
-             let i1 = runST (do { b <- newSTRef 2.0; \
-               let i2 = runST (do { c <- newSTRef 3.0; \
-                 let i3 = runST (do { d <- newSTRef 4.0; readSTRef d }); \
-                 readSTRef c }); \
-               readSTRef b }); \
+             let { i1 = runST (do { b <- newSTRef 2.0; \
+                 let { i2 = runST (do { c <- newSTRef 3.0; \
+                     let { i3 = runST (do { d <- newSTRef 4.0; readSTRef d }) }; \
+                 readSTRef c }) }; \
+               readSTRef b }) }; \
              readSTRef a })"
         ),
         "four simultaneously live regions must work"
@@ -81,7 +81,7 @@ fn a_nested_region_owns_its_builtin() {
     assert!(
         runs(
             "runST (do { a <- newSTRef 1.0; \
-             let i = runST (do { b <- newSTRef (onepole 200.0); readSTRef b }); \
+             let { i = runST (do { b <- newSTRef (onepole 200.0); readSTRef b }) }; \
              readSTRef a })"
         ),
         "a built-in created in a nested region must be usable there and freed \

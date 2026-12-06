@@ -152,7 +152,7 @@ fn fold_rejects_wrong_arity_closure_at_compile_time() {
     let err = match compile_eval::<f32, 256>(
         r"probe = foldl (\a -> a) 0.0 [1.0, 2.0, 3.0];",
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     ) {
         Ok(_) => panic!("wrong-arity fold closure must not compile"),
         Err(e) => e,
@@ -246,7 +246,7 @@ fn map_result_element_type_comes_from_the_whole_expression() {
         compile_eval::<f32, 256>(
             r"probe = cons 4.0 (map (\x -> if x > 0 then 1.0 else 0.0) [1, 2, 3]);",
             "probe",
-            Mode::Strict,
+            Mode::Realtime,
         )
         .is_ok(),
         "a type-changing map followed by a Double cons must compile"
@@ -257,7 +257,7 @@ fn map_result_element_type_comes_from_the_whole_expression() {
         compile_eval::<f32, 256>(
             r"probe = cons 4.0 (map (\x -> x + 0.5) [1, 2, 3]);",
             "probe",
-            Mode::Strict,
+            Mode::Realtime,
         )
         .is_ok(),
         "an unannotated [] literal is fixed by the closure's Fractional \
@@ -269,7 +269,7 @@ fn map_result_element_type_comes_from_the_whole_expression() {
         compile_eval::<f32, 256>(
             r"probe = cons 4.0 (map (\x -> x + 0.5) ([1, 2, 3] :: [Int]));",
             "probe",
-            Mode::Strict,
+            Mode::Realtime,
         )
         .is_err(),
         "`x + 0.5` over an ANNOTATED `[Int]` element is `Fractional Int` \

@@ -40,7 +40,7 @@ pub const RATE: f32 = 44_100.0;
 /// Compile `expr` against `decls` with an empty foreign registry, run it once in
 /// a fresh `Strict`-mode world, and return that world.
 pub fn eval(decls: &str, expr: &str) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Strict)
+    eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Realtime)
 }
 
 /// [`eval`] with EXPLICIT IMPORT DECLARATIONS prepended to `decls`.
@@ -88,6 +88,18 @@ fn with_imports(imports: &[&str], decls: &str) -> String {
         }
         break;
     }
+    // §5.1 orders a module `pragmas? header? impdecls topdecls`, so a HEADER
+    // the fixture wrote comes before the imports too.
+    let trimmed = rest.trim_start();
+    if trimmed.starts_with("module ") {
+        if let Some(i) = trimmed.find("where") {
+            let skipped_ws = rest.len() - trimmed.len();
+            let end = skipped_ws + i + "where".len();
+            out.push_str(&rest[..end]);
+            out.push('\n');
+            rest = &rest[end..];
+        }
+    }
     for m in imports {
         out.push_str("import ");
         out.push_str(m);
@@ -130,7 +142,7 @@ pub fn eval_with(
     expr: &str,
     ffi: ForeignRegistry<f32>,
 ) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(decls, expr, ffi, Mode::Strict)
+    eval_mode::<256>(decls, expr, ffi, Mode::Realtime)
 }
 
 /// Like [`eval_with`], under an explicit evaluation mode and block size.
@@ -324,7 +336,7 @@ pub fn declared_ty_name(decls: &str, expr: &str) -> Option<String> {
     let src = format!("module Test where\n{decls}\n{name} = {body};");
     let toks = crate::lexer::tokenize(&src).ok()?;
     let prog = crate::parser::parse(&toks, src.as_bytes()).ok()?;
-    let typed = crate::types::infer::infer_module(&prog, Mode::Strict).ok()?;
+    let typed = crate::types::infer::infer_module(&prog, Mode::Realtime).ok()?;
     let scheme = typed.decl_schemes.get(name)?;
     match &scheme.ty.vty {
         crate::types::ty::ValueTy::Con(n, args) if args.is_empty() => {

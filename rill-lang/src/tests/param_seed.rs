@@ -41,8 +41,11 @@ fn compile_ir(src: &str) -> Ir {
     let src = format!("module Test where\n{src}");
     let tokens = crate::lexer::tokenize(&src).expect("lex");
     let mut program = crate::parser::parse(&tokens, src.as_bytes()).expect("parse");
-    program.mode = Mode::Strict;
-    let mut typed = crate::types::infer::infer_module(&program, Mode::Strict).expect("infer");
+    // A catalog name in a fixture states its dependency here (§5.3); `Rill` is
+    // an ordinary module, not an implicit one.
+    crate::add_catalog_import(&mut program);
+    program.mode = Mode::Realtime;
+    let mut typed = crate::types::infer::infer_module(&program, Mode::Realtime).expect("infer");
     typed.ast = crate::reduce::reduce_with_cafs_mode(
         &typed.ast,
         &typed.type_env,
@@ -69,7 +72,7 @@ fn seated_world(src: &str, sample_rate: f32) -> WorldState<f32, BUF> {
 fn eval_block(expr: &str, sample_rate: f32) -> WorldState<f32, BUF> {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let ir = compile_eval::<f32, BUF>("", expr, Mode::Strict)
+    let ir = compile_eval::<f32, BUF>("", expr, Mode::Realtime)
         .unwrap_or_else(|e| panic!("`{expr}` must compile: {e}"));
     let mut world = WorldState::<f32, BUF>::new(WorldConfig {
         ffi: Some(ffi),

@@ -122,13 +122,12 @@ impl TyCtxt {
         // a shared `data_types` table, which held every module's shapes.
         // §5.6.1: ONE implicit Prelude, whatever the mode; `RLC.lazy` EXTENDS
         // it for Complete. See the fuller note in `types::infer`.
-        for name in ["prelude", "foreign-catalog", "RLC.lazy"] {
-            if name == "RLC.lazy" && mode != crate::mode::Mode::Complete {
-                continue;
-            }
-            if let Some(id) = self.env.module_named(name) {
-                self.env.add_import(module, id);
-            }
+        // §5.6.1: ONE implicit Prelude, whose IMPLEMENTATION the mode selects.
+        // ONLY the Prelude. `Rill` (the FFI catalog) is imported by the source
+        // that uses it — an incremental module names its dependencies like any
+        // other (§5.3).
+        if let Some(id) = self.env.module_named("Prelude") {
+            self.env.add_import(module, id);
         }
         self.env.register_decls_into(module, decls)?;
         self.env.derive_eq_ord();
@@ -200,10 +199,10 @@ mod incremental_tests {
     fn a_later_module_sees_an_earlier_modules_scheme() {
         // Module A defines `double_it`; module B calls it. B must resolve A's
         // name through the accumulated schemes, not by re-inferring A's body.
-        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Realtime);
         let a = decls_of("double_it x = x * 2.0\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, &ModuleOut::default())
+            .compile_module(&a, Mode::Realtime, &ModuleOut::default())
             .expect("module A must type");
         assert!(
             out_a.schemes.iter().any(|(n, _, _)| n == "double_it"),
@@ -212,21 +211,21 @@ mod incremental_tests {
 
         let b = decls_of("main = do { write (Just \"x\") stdout; return () }\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, &out_a)
+            .compile_module(&b, Mode::Realtime, &out_a)
             .expect("module B must type with A's schemes seeded");
         assert!(out_b.schemes.iter().any(|(n, _, _)| n == "main"));
     }
 
     #[test]
     fn a_module_boundary_does_not_drop_the_earlier_schemes() {
-        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Realtime);
         let a = decls_of("one = 1.0\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, &ModuleOut::default())
+            .compile_module(&a, Mode::Realtime, &ModuleOut::default())
             .expect("A types");
         let b = decls_of("two = 2.0\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, &out_a)
+            .compile_module(&b, Mode::Realtime, &out_a)
             .expect("B types");
         let names: Vec<&str> = out_b.schemes.iter().map(|(n, _, _)| n.as_str()).collect();
         assert!(names.contains(&"one"), "got {names:?}");
@@ -238,29 +237,29 @@ mod incremental_tests {
         // Module A declares a data type and a value of it; module B names the
         // type in a signature. B must see A's declaration, which is only true if
         // the module boundary carries registrations forward.
-        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Realtime);
         let a = decls_of("data Color = Red | Green\nred = Red\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, &ModuleOut::default())
+            .compile_module(&a, Mode::Realtime, &ModuleOut::default())
             .expect("module A must type");
         let b = decls_of("paint :: Color -> Color\npaint c = c\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, &out_a)
+            .compile_module(&b, Mode::Realtime, &out_a)
             .expect("module B must see A's data type");
         assert!(out_b.schemes.iter().any(|(n, _, _)| n == "paint"));
     }
 
     #[test]
     fn the_id_counter_advances_across_modules() {
-        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Strict);
+        let mut ctxt = TyCtxt::with_builtins_mode(Mode::Realtime);
         let a = decls_of("f x = x + 1.0\n");
         let out_a = ctxt
-            .compile_module(&a, Mode::Strict, &ModuleOut::default())
+            .compile_module(&a, Mode::Realtime, &ModuleOut::default())
             .expect("A types");
         assert!(out_a.next > 0, "typing a module allocates type variables");
         let b = decls_of("g y = y + 2.0\n");
         let out_b = ctxt
-            .compile_module(&b, Mode::Strict, &out_a)
+            .compile_module(&b, Mode::Realtime, &out_a)
             .expect("B types");
         assert!(
             out_b.next >= out_a.next,

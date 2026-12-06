@@ -235,6 +235,34 @@ correctness requirement, not an aspiration.
   workaround is the defect. If implementing it is genuinely too large for one
   change, split it into its own task and block the original on it; never ship the
   narrowed version silently.
+- **A misspelled standard name is a defect, not a "rill extension".** If Haskell
+  2010 (or the GHC Prelude) has a function with the same meaning under a
+  different spelling, rill MUST provide the standard spelling. The rill spelling
+  may exist as an alias, but it may never be the ONLY name, and it must never be
+  offered as the reason a name "cannot" be standard.
+
+  A name may be called a **rill extension** only when it denotes something the
+  standard does not have AT ALL — not when the same operation exists under
+  another spelling. Measured examples of the wrong classification:
+
+  | rill name | standard spelling | verdict |
+  |---|---|---|
+  | `concat_map` | `concatMap` (§9.1 `PreludeList`) | **defect** — standard spelling missing |
+  | `append_list` | `(++)` (§9.1) | **defect** — `(++)` is the standard name |
+  | `concat_string` | `(++)` on `[Char]` / `unwords` | **defect** — same operation, standard spelling |
+  | `cons` | `(:)` (§3.7, built-in syntax) | **defect** — `(:)` is the standard constructor |
+  | `from`, `RLC.*` modules | — | genuine extension (no standard counterpart) |
+
+  Consequences that must hold:
+
+  - The standard spelling is the canonical one; `PRELUDE_REEXPORTS` and any
+    export list must contain it.
+  - Re-exporting a non-standard alias makes it collide with a user's own
+    definition, forcing `hiding` for a name the standard never reserved — that
+    is a defect introduced by the alias, not a user error.
+  - A test that pins the non-standard spelling must be corrected to the standard
+    one, not treated as a contract.
+
 - **A failing baseline test does not license a new failure.** `--all-targets`
   currently fails on `lang_bench` (it does not compile against the current API).
   That is an open defect in its own right, not permission to leave any other
@@ -305,6 +333,22 @@ every uncommitted edit in it, including work from earlier in the same branch. On
 this branch that destroyed the kernel-removal work in four files, and no copy
 existed to recover from — `git stash` was older than the loss and `git fsck`
 found no blob.
+
+**A CORRECT CHANGE IS NOT "FIXED" BY UNDOING IT.** When a change is measured to
+be right (it matches the Report and the reference implementation) but opens
+tests that encode the old reading, the change stays and the TESTS are the work
+queue. Reverting the change to make the gate green converts a known defect back
+into an unknown one and destroys the evidence. This happened on this branch with
+the OD-160 resolver change: it was measured correct against GHC, it opened 18
+tests that pin the shadowing reading, and it was reverted anyway — without
+permission, and without the tests being rewritten. The correct next action after
+such a measurement is to report the opened set and ask, never to edit the
+`return` back in.
+
+**That includes reverting your OWN change made in the same session.** "I just
+made it, so I can just take it out" is the exact rationalisation the rule above
+names. A change that has been measured is a finding; taking it out needs the
+same approval as any other rollback — even when the diff is one keyword.
 
 The cheap rule, which needs no backup discipline: **undo a mechanical edit with
 another mechanical edit.** The script that broke the file can usually be run
@@ -528,6 +572,31 @@ Rill is a **universal signal processing platform**, not exclusively audio. The t
 > **Exception:** «cellular automata» is a well-established mathematical term (Conway, Wolfram).
 > The compound phrase `cellular automata` (both words together) is exempt.
 > Standalone `automata` as a generic plural is still forbidden.
+
+## Evaluation modes: `realtime` is the opt-in restriction
+
+`rill-lang` has ONE evaluator with two policies, selected by a
+`{-# MODE … #-}` pragma:
+
+| mode | pragma | contract |
+|---|---|---|
+| **`Complete`** | `{-# MODE complete #-}` | **the DEFAULT** — Haskell 2010 proper: call-by-need, recursion, infinite structures. This is the language rill implements, so a source that writes nothing gets it. |
+| **`Realtime`** | `{-# MODE realtime #-}` | OPT-IN restriction: eager value track, no thunk cells on the hot path, statically bounded call stack, recursion rejected at compile time. |
+
+Rules:
+
+- **The restriction is opt-in, never the default.** A default that forbids
+  recursion would make rill not-Haskell-2010 by default, which is backwards.
+- **`realtime` is a CONTRACT, not a label.** It promises a statically bounded
+  call stack and no thunk cells. An operation that allocates a structure whose
+  size is only known at RUN time breaks it — `listRange` and `concatMap`
+  (`out.push` with no bound) do today. When such an operation is reachable from
+  a `realtime` program, that is a violation to fix, not a licence to widen the
+  contract.
+- **`strict` is gone.** It was the old name of `Realtime`, and two names for one
+  mode is an ambiguity. `{-# MODE strict #-}` is a compile error naming
+  `realtime`.
+- `complete` is still accepted as an explicit spelling of the default.
 
 ## Real-time safety
 

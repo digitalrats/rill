@@ -210,7 +210,7 @@ pub fn declared_ty_name(decls: &str, expr: &str) -> Option<String> {
     let src = format!("module Test where\n{decls}\n{name} = {body};");
     let toks = rill_lang::lexer::tokenize(&src).ok()?;
     let prog = rill_lang::parser::parse(&toks, src.as_bytes()).ok()?;
-    let typed = rill_lang::types::infer::infer_module(&prog, Mode::Strict).ok()?;
+    let typed = rill_lang::types::infer::infer_module(&prog, Mode::Realtime).ok()?;
     let scheme = typed.decl_schemes.get(name)?;
     match &scheme.ty.vty {
         rill_lang::types::ty::ValueTy::Con(n, args) if args.is_empty() => {

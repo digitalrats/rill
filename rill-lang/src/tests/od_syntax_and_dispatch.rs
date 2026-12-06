@@ -116,7 +116,7 @@ fn a_user_type_shadows_only_its_own_name_not_the_builtin_constructors() {
         "data Tuple2 = MyPair Double;\np = (1, 2);\nmain = 1.0;",
     ] {
         assert!(
-            crate::compile_eval::<f32, 256>(src, "main", crate::mode::Mode::Strict).is_ok(),
+            crate::compile_eval::<f32, 256>(src, "main", crate::mode::Mode::Realtime).is_ok(),
             "a user type must not break the builtin constructors: {src}"
         );
     }

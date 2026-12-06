@@ -78,15 +78,15 @@ fn application_in_fanout_lowers_correctly() {
 
 #[test]
 fn type_error_is_reported() {
-    assert!(compile_eval::<f32, 256>("probe = !", "probe", Mode::Strict).is_err());
+    assert!(compile_eval::<f32, 256>("probe = !", "probe", Mode::Realtime).is_err());
 }
 
 #[test]
 fn parse_error_is_reported() {
-    assert!(compile_eval::<f32, 256>("_", "probe", Mode::Strict).is_err());
+    assert!(compile_eval::<f32, 256>("_", "probe", Mode::Realtime).is_err());
 }
 
 #[test]
 fn plain_expression_rejected() {
-    assert!(compile_eval::<f32, 256>("_ * 0.5", "probe", Mode::Strict).is_err());
+    assert!(compile_eval::<f32, 256>("_ * 0.5", "probe", Mode::Realtime).is_err());
 }

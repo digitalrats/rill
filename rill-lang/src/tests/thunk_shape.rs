@@ -77,8 +77,11 @@ fn flattening_a_non_thunk_yields_no_arguments() {
 #[test]
 fn a_bare_named_reference_is_a_function_value() {
     // `main = double` yields a callable, not a constant.
-    let w =
-        crate::compile_eval::<f32, 256>("double x = x * 2.0;", "double", crate::mode::Mode::Strict);
+    let w = crate::compile_eval::<f32, 256>(
+        "double x = x * 2.0;",
+        "double",
+        crate::mode::Mode::Realtime,
+    );
     assert!(w.is_ok(), "a bare named reference must compile: {w:?}");
 }
 
@@ -87,7 +90,7 @@ fn a_partial_application_keeps_the_remaining_parameter() {
     // `g = f 1.0` of a two-parameter `f` is still a function: `g 2.0` is 3.
     let src = "f x y = x + y; g = f 1.0; main = g 2.0";
     assert!(
-        crate::compile_eval::<f32, 256>(src, "main", crate::mode::Mode::Strict).is_ok(),
+        crate::compile_eval::<f32, 256>(src, "main", crate::mode::Mode::Realtime).is_ok(),
         "a partial application must stay callable"
     );
 }
@@ -98,7 +101,7 @@ fn a_surplus_constructor_argument_is_rejected() {
     // — the surplus argument meets a non-function result.
     let src = "data T = J Int; main = J 1 2";
     assert!(
-        crate::compile_eval::<f32, 256>(src, "main", crate::mode::Mode::Strict).is_err(),
+        crate::compile_eval::<f32, 256>(src, "main", crate::mode::Mode::Realtime).is_err(),
         "a constructor applied to a surplus argument must not compile"
     );
 }

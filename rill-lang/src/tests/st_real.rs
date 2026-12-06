@@ -92,7 +92,7 @@ fn stref_escaping_region_is_compile_error() {
     let err = match compile_eval::<f32, 256>(
         "{-# MODE complete #-}\nprobe = runST (do { r <- newSTRef 0.0; return r });",
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     ) {
         Ok(_) => panic!("an escaping STRef must be a compile error"),
         Err(err) => err,
@@ -113,7 +113,7 @@ fn nested_region_cannot_use_an_outer_region_cell() {
     // instantiated independently for the parameter and the result, the inner
     // `writeSTRef r 99.0` would type-check against region B while mutating
     // region A's cell (the cell table is global).
-    let err = match compile_eval::<f32, 256>("{-# MODE complete #-}\nprobe = runST (do { r <- newSTRef 1.0; c <- newSTRef (runST (writeSTRef r 99.0)); v <- readSTRef r; return v });", "probe", Mode::Strict) {
+    let err = match compile_eval::<f32, 256>("{-# MODE complete #-}\nprobe = runST (do { r <- newSTRef 1.0; c <- newSTRef (runST (writeSTRef r 99.0)); v <- readSTRef r; return v });", "probe", Mode::Realtime) {
         Ok(_) => panic!("a nested region must not be able to use an outer region's cell"),
         Err(err) => err,
     };

@@ -9,20 +9,12 @@ use crate::mode::Mode;
 /// operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InfixOp {
-    /// `:` — list cons (right-associative).
     Cons,
     Add,
     Sub,
     Mul,
     Div,
-    /// `%` — Data.Ratio's ratio constructor (`infixl 7`), NOT a remainder
-    /// operator: Haskell 2010's remainder functions are `mod`/`rem`/`div`/
-    /// `quot`, and `%` is `Data.Ratio.%`.
     Percent,
-    /// `#` — an ordinary user-definable operator. Haskell 2010 report §2.2
-    /// lists `#` in `ascSymbol`, so `(#) a b = …` is a definition and `a # b`
-    /// an application. The default fixity is `infixl 9` (§4.4.2) until a
-    /// `fixity` declaration says otherwise.
     Hash,
     CmpEq,
     CmpNe,
@@ -30,27 +22,17 @@ enum InfixOp {
     CmpGt,
     CmpLe,
     CmpGe,
-    /// `>>=` — the `Monad` bind method (Haskell 2010 §4.4.2, `infixl 1`).
     Bind,
-    /// `>>` — the `Monad` sequence method (`infixl 1`).
     Then,
-    /// `*>` — the `Applicative` "keep the right" method (`infixl 4`).
     StarGt,
-    /// `<*` — the `Applicative` "keep the left" method (`infixl 4`).
     LtStar,
-    /// `<*>` — the `Applicative` application method (`infixl 4`).
     Ap,
-    /// `<+>` — the `Arrow`-vocabulary operator.
     LtPlusGt,
     LogicAnd,
     LogicOr,
-    /// `!` — infix array access (`a ! i` ≡ `(!) a i`, GHC's `Ix` accessor).
     Index,
-    /// `++` — list append (`a ++ b` ≡ `++ a b`, the Prelude `++` function).
     AppendList,
-    /// `<>` — Semigroup append (`a <> b` ≡ `<> a b`, Haskell 2010 `infixr 6`).
     AppendSemigroup,
-    /// `` `f` `` — backtick infix application (`` a `f` b `` ≡ `f a b`).
     Backtick,
 }
 
@@ -121,12 +103,7 @@ impl InfixOp {
 
 struct Parser<'a> {
     toks: &'a [Token],
-    src: &'a [u8],
     pos: usize,
-    /// Token index the Pratt loop must not consume past — set while parsing the
-    /// operand of a LEFT section `(e op)`, whose trailing operator belongs to
-    /// the section rather than to `e` (Haskell 2010 §3.5). `None` outside a
-    /// section operand.
     section_stop: Option<usize>,
     /// The module this parse is producing, stamped onto every `Decl`.
     ///
@@ -135,31 +112,8 @@ struct Parser<'a> {
     /// carries that one id. Named `module_id` because `Module::module` already
     /// means the module's NAME.
     module_id: crate::types::ty::ModuleId,
-    /// Offside column of a top-level `::` signature, when one is being parsed.
-    /// A juxtaposed type application (`Double f x`) would otherwise swallow the
-    /// NEXT declaration's head, so the type parser stops at a line indented less
-    /// than the declaration that owns the signature (Haskell layout).
-    type_layout_col: Option<usize>,
-    /// How many bracket groups (`(`/`[`/`{`) enclose the cursor.
-    ///
-    /// Inside a group a line break is WHITESPACE (Haskell 2010 §3 governs
-    /// layout STRUCTURES, not bracketed expressions), so a juxtaposed argument
-    /// may start on the next line. Outside one, a break ends the expression: a
-    /// `do` statement must not swallow the next statement.
     group_depth: usize,
-    /// True only inside a construct that already supplied the type: a record
-    /// FIELD's value (`mixer { ch: { vol: 0.8 } }`) and a LIST literal's
-    /// element (`[ { freq: 0.0 } ]`). Everywhere else a brace literal is a
-    /// SUFFIX of a constructor application (Haskell 2010 §3.15), so
-    /// `z = { x: 1.0 }` is a parse error — which is what GHC 9.10.3 answers
-    /// for that program with or without a signature (OD-110).
-    ///
-    /// A licence is good for ONE atom: [`Self::parse_expr`] converts it into
-    /// [`Self::brace_atom_licensed`] and clears it, so `R { x: { y: 1.0 } }`
-    /// (a nested constructorless record) stays a parse error, as in GHC.
     brace_value_ok: bool,
-    /// A one-shot licence handed to the NEXT atom by [`Self::parse_expr`].
-    /// Cleared as soon as it is consumed, so it never reaches a nested expr.
     brace_atom_licensed: bool,
 }
 
@@ -444,7 +398,6 @@ fn is_juxtaposition_arg_start(toks: &[Token], pos: usize, in_group: bool) -> boo
     //
     // The `Newline` tokens reach this predicate only inside a bracket group:
     // `peek`/`bump` already skip them elsewhere, and the layout paths test
-    // `at_line_start` before calling here.
     let mut i = pos;
     if in_group {
         while i < toks.len() && toks[i].tok == Tok::Newline {
@@ -486,15 +439,6 @@ fn is_pattern_start(tok: &Tok) -> bool {
 fn is_type_var(te: &TypeExpr) -> bool {
     matches!(te, TypeExpr::TName(n) if n.chars().next().is_some_and(char::is_lowercase))
 }
-
-/// The registry key and bound type arguments of an instance head.
-///
-/// A head that binds type variables is a PARTIAL instance: it keys by its
-/// constructor (`(Kleisli m)` → `Kleisli`) and lists the bound slots in
-/// `head_args`. A head whose arguments are all concrete types is keyed by the
-/// FULL applied type (`(Tuple2 Int Int)` → `Tuple2 Int Int`), which is what lets
-/// `Ix Int`, `Ix (Tuple2 Int Int)` and `Ix (Tuple2 Int (Tuple2 Int Int))` coexist
-/// without colliding on the `Tuple2` constructor.
 pub(crate) fn instance_head_key(head: &TypeExpr) -> (String, Vec<String>) {
     let ctor = match head {
         TypeExpr::TName(n) => n.clone(),
@@ -512,11 +456,8 @@ pub(crate) fn instance_head_key(head: &TypeExpr) -> (String, Vec<String>) {
 
 /// One statement inside a `do { … }` block.
 enum DoStmt {
-    /// `x <- e` — monadic bind: `bind e (fn x -> rest)`.
-    Bind(String, Expr),
-    /// `let x = e` — inline binding: `let x = e in rest`.
-    Let(String, Expr),
-    /// `e;` — bare statement: `bind e (fn _ -> rest)`.
+    Bind(crate::ast::Pattern, Expr),
+    Let(Vec<crate::ast::Decl>),
     Stmt(Expr),
 }
 
@@ -563,14 +504,12 @@ fn plain_definition(
 }
 
 impl<'a> Parser<'a> {
-    fn new(toks: &'a [Token], src: &'a [u8]) -> Self {
+    fn new(toks: &'a [Token], _src: &'a [u8]) -> Self {
         Self {
             toks,
-            src,
             pos: 0,
             section_stop: None,
             module_id: 0,
-            type_layout_col: None,
             group_depth: 0,
             brace_value_ok: false,
             brace_atom_licensed: false,
@@ -920,16 +859,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn cur_col(&self) -> usize {
-        let off = self.peek().span.start.min(self.src.len());
-        let line_start = self.src[..off]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        off - line_start
-    }
-
     /// Parse one λ-parameter: the `Param` the λ binds, plus the PATTERN when
     /// the parameter is not a bare variable.
     ///
@@ -1003,22 +932,13 @@ impl<'a> Parser<'a> {
     /// consumed token, i.e. the next non-newline token begins a new line. The
     /// offside rule compares that token's column against the enclosing layout
     /// context to decide whether it continues the block or closes it.
-    fn at_line_start(&self) -> bool {
-        self.pos < self.toks.len() && self.toks[self.pos].tok == Tok::Newline
-    }
 
     /// True when the next token opens a fresh layout item in an offside block
     /// whose first item starts at `layout_col`: it begins a new line at the
     /// same column (or deeper).
-    fn layout_continues(&self, layout_col: usize) -> bool {
-        self.peek().tok != Tok::Eof && self.at_line_start() && self.cur_col() >= layout_col
-    }
 
     /// True when an offside block's layout context closes before the next
     /// token: a line indented less than the block's column.
-    fn layout_closes(&self, layout_col: usize) -> bool {
-        self.at_line_start() && self.cur_col() < layout_col
-    }
 
     /// Whether the next token closes the enclosing layout context because it
     /// starts a new line indented less than the declaration's offside column.
@@ -1028,12 +948,6 @@ impl<'a> Parser<'a> {
     /// application (`Double f x` out of `f :: Double` followed by `f x = …`) must
     /// not swallow that declaration's head. Inside one source LINE a type may
     /// still continue (`Tuple2 Int\n    Int` stays one application).
-    fn type_arg_closes_layout(&self) -> bool {
-        match self.type_layout_col {
-            Some(col) => self.at_line_start() && self.cur_col() <= col,
-            None => false,
-        }
-    }
 
     fn span_from(&self, start: usize) -> Span {
         if self.pos > 0 {
@@ -1050,7 +964,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_program(&mut self) -> Result<Module, CompileError> {
+    fn parse_module(&mut self) -> Result<Module, CompileError> {
         let mut mode = Mode::default();
         let mut mode_explicit = false;
         loop {
@@ -1062,17 +976,26 @@ impl<'a> Parser<'a> {
                 Tok::Pragma { name, value } => {
                     if name == "MODE" {
                         mode_explicit = true;
-                        if value == "strict" {
-                            mode = Mode::Strict;
-                        } else if value == "complete" {
-                            mode = Mode::Complete;
-                        } else {
-                            return Err(CompileError::Pragma {
-                                msg: format!(
-                                    "unknown MODE value `{value}` (expected `strict` or `complete`)"
-                                ),
-                                span: token.span,
-                            });
+                        // `realtime` turns the hard real-time restrictions ON;
+                        // it is the ONLY pragma that changes anything, because
+                        // Haskell 2010 (no restrictions) is the default.
+                        //
+                        // `complete` is accepted as an explicit way to say "the
+                        // default". `strict` is NOT: it was the old name of the
+                        // restriction, and keeping it would name one mode two
+                        // ways — the ambiguity this rename exists to remove.
+                        match value.as_str() {
+                            "realtime" => mode = Mode::Realtime,
+                            "complete" => mode = Mode::Complete,
+                            other => {
+                                return Err(CompileError::Pragma {
+                                    msg: format!(
+                                        "unknown MODE value `{other}` (expected `realtime` or \
+                                         `complete`)"
+                                    ),
+                                    span: token.span,
+                                })
+                            }
                         }
                     } else {
                         return Err(CompileError::Pragma {
@@ -1211,6 +1134,17 @@ impl<'a> Parser<'a> {
         // rather than as `Decl`s: §5.3 forbids one inside a `let`/`where`, and
         // keeping them out of `Decl` means no walk over declarations must skip
         // them.
+        // THE MODULE BODY IS A BRACED BLOCK by now (Haskell 2010 §10.3): the
+        // layout pass inserted `{`/`;`/`}` for it whether the file had a
+        // `module … where` header or not, so this reads ONE form.
+        //
+        // The brace comes BEFORE the imports: §5.1 puts `impdecls` INSIDE the
+        // module body, so the layout context opens first and its items are the
+        // imports followed by the declarations.
+        let body_braced = self.peek().tok == Tok::LBrace;
+        if body_braced {
+            self.bump();
+        }
         let mut imports: Vec<crate::ast::ImportDecl> = Vec::new();
         while self.peek_import_keyword() {
             imports.push(self.parse_import_decl()?);
@@ -1219,14 +1153,14 @@ impl<'a> Parser<'a> {
             }
         }
         let mut decls = Vec::new();
-        while self.peek().tok != Tok::Eof {
+        while self.peek().tok != Tok::Eof && self.peek().tok != Tok::RBrace {
             decls.push(self.parse_top_def()?);
             if self.peek().tok == Tok::Semi {
                 self.bump();
             }
-            if self.peek().tok == Tok::Eof {
-                break;
-            }
+        }
+        if body_braced && self.peek().tok == Tok::RBrace {
+            self.bump();
         }
         // AN EMPTY MODULE IS LEGAL (Haskell 2010 §5.1: a module declares what it
         // declares, and declaring nothing is not an error). This check used to
@@ -1289,7 +1223,30 @@ impl<'a> Parser<'a> {
             let mut items: Vec<crate::ast::ImportItem> = Vec::new();
             if self.peek().tok != Tok::RParen {
                 loop {
-                    let (name, _) = self.expect_ident()?;
+                    // §5.2/§5.3.1: an import or export item is a `qvarid`, and
+                    // a `qvarid` includes a SYMBOLIC name in parentheses —
+                    // `hiding ((%))`, `(++)`. Only `expect_ident` was consulted,
+                    // so an operator could not be named at all: MEASURED,
+                    // `import Prelude hiding ((%))` was `expected identifier,
+                    // found Percent`, which left no way for a program to hide
+                    // the `%` it redefines (this is the very case §5.6.2's
+                    // `hiding (null)` prescribes for ordinary names).
+                    let name = if self.peek().tok == Tok::LParen {
+                        self.bump();
+                        let op = match bare_operator_name(&self.peek().tok) {
+                            Some(op) => op,
+                            None => {
+                                return Err(
+                                    self.error("an import/export list may name an operator here")
+                                )
+                            }
+                        };
+                        self.bump();
+                        self.eat(&Tok::RParen)?;
+                        op.to_string()
+                    } else {
+                        self.expect_ident()?.0
+                    };
                     let mut all_members = false;
                     let mut members: Vec<String> = Vec::new();
                     // `T(..)` or `T(C1, C2)`: the members are §5.2's subordinate
@@ -1382,6 +1339,87 @@ impl<'a> Parser<'a> {
             false
         };
         let mut head_was_parenthesized_op = false;
+        // A PATTERN BINDING: the left-hand side is a pattern, not a name.
+        //
+        // Haskell 2010 §4.4.3 makes `pat = rhs` one of the two forms a binding
+        // takes, and the general one: `x = e` binds the variable pattern `x`,
+        // `f p = e` is a name applied to a pattern, and `(q, r) = e` binds a
+        // constructor pattern. Only the third was not expressible, and it is
+        // what the Report's `Integral` defaults use
+        // (`where (q, r) = quotRem n d`).
+        //
+        // Decided by LOOKAHEAD because `(a, b)` and `(++)` start alike: an
+        // operator head closes its parens right after the operator
+        // (`(++) x y = e`), while a pattern head has a separator or an
+        // argument after the first name (`(q, r) = e`). Only `Tok::LParen`
+        // needs the decision; every other pattern form (a constructor, a
+        // literal) cannot be confused with an operator head.
+        // A PATTERN BINDING: `pat = rhs` where `pat` is a CONSTRUCTOR
+        // application (`Just x`, `R { f = g }`) or a parenthesized pattern.
+        // A VAR pattern (`x = e`) is the ordinary function/value form handled
+        // below, so only a non-variable head reaches here.
+        //
+        // Decided by LOOKAHEAD: `Just x = e` and `just x = e` are identical in
+        // shape, so the HEAD'S SPELLING decides — an upper-case head is a
+        // CONSTRUCTOR (Haskell 2010 §4.1.2), and a constructor cannot be the
+        // name of a binding.
+        // A CONSTRUCTOR head means the binding's pattern is the whole head:
+        // `Just x = e`. Everything after the constructor name is the pattern's
+        // own arguments, so no separate decision is needed.
+        //
+        // A lower-case head stays a definition (`f x = e`), even though `f x`
+        // is ALSO a valid pattern — the two are distinguished by §4.1.2's
+        // constructor convention, which is the only thing that can tell them
+        // apart.
+        let is_ctor_head = matches!(&self.peek().tok, Tok::Ident(n)
+            if n.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+        if (self.peek().tok == Tok::LParen && !self.looks_like_operator_head()) || is_ctor_head {
+            // ONE binding per call: the enclosing block loop (`where`, `let`,
+            // a top level) owns the separator, exactly as it does for an
+            // equation. Consuming `;` here as well would eat the next
+            // declaration's lead.
+            let start = self.peek().span.start;
+            // The WHOLE pattern, with a constructor's arguments: `Just x` is
+            // `Ctor("Just", [Var "x"])`, and stopping at one `apat` left the
+            // `x` to be read as an EQUATION argument (which is how
+            // `let Just x = e` used to become a function named `Just`).
+            let pat = self.parse_pattern()?;
+            // The right-hand side stops at `in`: a `let` body is delimited by
+            // it, and `parse_expr` would otherwise keep consuming (`in` is not
+            // an operator, but the CST's application chain reads it as an
+            // argument position). `false` keeps the top-level tuple operator.
+            let eq = self.parse_one_equation(Vec::new(), self.peek().span.start)?;
+            // The RHS is an ordinary equation body — `= e`, guarded
+            // alternatives, a `where` block. A guard can fail, so the body is
+            // the `Match` those alternatives denote; an unconditional body has
+            // exactly one `None` guard and needs no match at all.
+            let rhs = if eq.guards.len() == 1 && eq.guards[0].0.is_none() {
+                let mut body = eq.guards[0].1.clone();
+                if !eq.where_decls.is_empty() {
+                    body = crate::ast::Expr::Let {
+                        decls: eq.where_decls.clone(),
+                        body: Box::new(body),
+                        span: eq.span,
+                    };
+                }
+                body
+            } else {
+                crate::ast::Expr::Match {
+                    scrutinee: Box::new(crate::ast::Expr::Void(Span::new(0, 0))),
+                    arms: vec![crate::ast::MatchArm {
+                        pattern: crate::ast::Pattern::Wild,
+                        guards: eq.guards.clone(),
+                        span: eq.span,
+                    }],
+                    span: eq.span,
+                }
+            };
+            return Ok(Decl::PatternBinding {
+                module: self.module_id,
+                bindings: vec![(pat, rhs)],
+                span: self.span_from(start),
+            });
+        }
         let name = match &self.peek().tok {
             Tok::Ident(n) => {
                 let n = n.clone();
@@ -1509,11 +1547,7 @@ impl<'a> Parser<'a> {
             // A signature ends where the next declaration begins (Haskell
             // layout). Track the declaration's offside column so a juxtaposed
             // type application cannot swallow the following head.
-            let saved_col = self.type_layout_col;
-            self.type_layout_col = Some(self.cur_col());
-            let parsed = self.parse_sig_type();
-            self.type_layout_col = saved_col;
-            sig = Some(parsed?);
+            sig = Some(self.parse_sig_type()?);
             // A STANDALONE signature — `f :: T;` with no `=` — declares the type
             // of the binding(s) that follow. It carries no body, so it is
             // recorded separately and attached to its group by the desugar pass
@@ -1741,7 +1775,7 @@ impl<'a> Parser<'a> {
         }
         let mut equations = vec![self.parse_one_equation(patterns, start)?];
         // Following equations of the SAME name continue the group:
-        // `f 0.0 = 1.0; f x = x`. `parse_program` consumes the separating `;`,
+        // `f 0.0 = 1.0; f x = x`. `parse_module` consumes the separating `;`,
         // so the lookahead starts at the next definition head.
         while let Some(next) = self.peek_equation_continuation(&name) {
             self.seek(next);
@@ -1780,6 +1814,43 @@ impl<'a> Parser<'a> {
             sig,
             span,
         })
+    }
+
+    /// Whether the `(` at the cursor opens a parenthesized OPERATOR head
+    /// (`(++) x y = e`) rather than a pattern (`(q, r) = e`).
+    ///
+    /// An operator head is `( <operator> )` with nothing between the operator
+    /// and the closing paren; a pattern head has a separator, a constructor
+    /// argument, or an argument pattern after its first name. Deciding by the
+    /// token AFTER the first name is what keeps `(q, r)` and `(++)` apart
+    /// without a full parse-and-backtrack.
+    fn looks_like_operator_head(&self) -> bool {
+        // `(` `Ident` `)` — a section would be `(op arg)`, not this.
+        // `(` `op` `)` — an operator head.
+        // SKIP LAYOUT NEWLINES: `self.pos` may stand on one before the `(` (a
+        // module header ends with `where`, and the first declaration starts on
+        // the next line). Reading `pos + 1` raw then looked at the wrong token
+        // and answered "operator head" for `(&&)` only in a headerless file —
+        // MEASURED: `(&&) True y = y` parsed alone but `expected a pattern,
+        // found AndAnd` after `module M where`.
+        let mut i = self.pos;
+        while i < self.toks.len() && self.toks[i].tok == Tok::Newline {
+            i += 1;
+        }
+        let after_lparen = match self.toks.get(i + 1).map(|t| &t.tok) {
+            Some(t) => t,
+            None => return false,
+        };
+        // An operator token is never an Ident here: a parenthesized operator is
+        // spelled with the operator's own token (`++`, `:`, …). An Ident after
+        // `(` with a `)` immediately after is `(x)` — a variable pattern in
+        // parens, NOT an operator head.
+        let is_op_token = bare_operator_name(after_lparen).is_some();
+        if !is_op_token {
+            return false;
+        }
+        // Operator head: the very next token closes the parens.
+        matches!(self.toks.get(i + 2).map(|t| &t.tok), Some(Tok::RParen))
     }
 
     /// Parse one equation body: `= e [where { … }]` or the guarded form
@@ -1946,12 +2017,12 @@ impl<'a> Parser<'a> {
                 // name: a payload may be a parenthesized tuple (`Mk (Int,
                 // Double)`) or a list (`Mk [Int]`), which are ordinary type atoms
                 // (Haskell 2010 §4.1.2).
-                while !self.at_line_start()
-                    && matches!(
-                        self.peek().tok,
-                        Tok::Ident(_) | Tok::Int(_) | Tok::Bang | Tok::LParen | Tok::LBracket
-                    )
-                {
+                // A POSITIONAL payload ends at the declaration's boundary, which
+                // the layout pass made a `;`/`|`/`}` — the old test was
+                while matches!(
+                    self.peek().tok,
+                    Tok::Ident(_) | Tok::Int(_) | Tok::Bang | Tok::LParen | Tok::LBracket
+                ) {
                     let strict = if self.peek().tok == Tok::Bang {
                         self.bump();
                         true
@@ -2189,11 +2260,9 @@ impl<'a> Parser<'a> {
                 if let TypeExpr::TName(n) = &head {
                     if crate::types::ty::is_tuple_name(n)
                         && matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
-                        && !self.type_arg_closes_layout()
                     {
                         let mut args = Vec::new();
                         while matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
-                            && !self.type_arg_closes_layout()
                         {
                             args.push(self.parse_type_single()?);
                         }
@@ -2213,11 +2282,9 @@ impl<'a> Parser<'a> {
                 if let TypeExpr::TName(n) = &head {
                     if n == crate::types::ty::LIST_TY
                         && matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
-                        && !self.type_arg_closes_layout()
                     {
                         let mut args = Vec::new();
                         while matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
-                            && !self.type_arg_closes_layout()
                         {
                             args.push(self.parse_type_single()?);
                         }
@@ -2230,9 +2297,7 @@ impl<'a> Parser<'a> {
             Tok::Ident(name) => {
                 self.bump();
                 let mut args = Vec::new();
-                while matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
-                    && !self.type_arg_closes_layout()
-                {
+                while matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket) {
                     args.push(self.parse_type_single()?);
                 }
                 if args.is_empty() {
@@ -2412,11 +2477,7 @@ impl<'a> Parser<'a> {
         // layout): the same offside guard a `::` signature uses keeps `type
         // IntBox = Box Int` followed by `f :: IntBox -> Int` from reading the
         // next declaration's head as a further type argument.
-        let saved_col = self.type_layout_col;
-        self.type_layout_col = Some(self.cur_col());
-        let parsed = self.parse_type_expr();
-        self.type_layout_col = saved_col;
-        let target = parsed?;
+        let target = self.parse_type_expr()?;
         Ok(Decl::TypeAlias {
             module: self.module_id,
             name,
@@ -2607,7 +2668,21 @@ impl<'a> Parser<'a> {
                         bang: false,
                     });
                 }
-                let body = self.parse_expr(0, true)?;
+                let mut body = self.parse_expr(0, true)?;
+                // A DEFAULT may carry a `where` block, exactly as an equation
+                // can (Haskell 2010 §4.4.3.3): the Report's own `Integral`
+                // defaults are `n `quot` d = q where (q, r) = quotRem n d`.
+                // The block is attached as a `Let` inside the body, which is
+                // the same shape `attach_where` produces for a definition.
+                let wh = self.parse_trailing_where()?;
+                if !wh.is_empty() {
+                    let span = body.span();
+                    body = crate::ast::Expr::Let {
+                        decls: wh,
+                        body: Box::new(body),
+                        span,
+                    };
+                }
                 // The parameters become the body's leading λ-nest — the ONE
                 // representation of a multi-parameter binding (Haskell 2010
                 // §4.4.3.1), exactly as `parse_equations` curries a definition.
@@ -2888,7 +2963,7 @@ impl<'a> Parser<'a> {
     /// language. Parsed by the standard type parser; the carried arrow's `FixedBuffer`
     /// channels are ordinary buffer arguments. Like every sibling decl parser
     /// (data/sum/typeclass/instance/alias/newtype), leaves the trailing `;` for the
-    /// caller (`parse_program` / `parse_where_block`) to consume.
+    /// caller (`parse_module` / `parse_where_block`) to consume.
     fn parse_foreign_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
         let (name, _) = self.expect_ident()?;
@@ -2903,39 +2978,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_where_block(&mut self) -> Result<Vec<Decl>, CompileError> {
+        // The layout pass has already braced the block (Haskell 2010 §10.3), so
+        // there is ONE form here — a `{ d; d; … }` — whether the program wrote
+        // the braces or the offside rule supplied them.
+        self.eat(&Tok::LBrace)?;
         let mut decls = Vec::new();
-        if self.peek().tok == Tok::LBrace {
-            self.bump();
-            loop {
-                if self.peek().tok == Tok::RBrace {
-                    break;
-                }
-                let d = self.parse_def()?;
-                self.eat(&Tok::Semi)?;
-                decls.push(d);
-                if self.peek().tok == Tok::RBrace {
-                    break;
-                }
+        loop {
+            if self.peek().tok == Tok::RBrace {
+                break;
             }
-            self.eat(&Tok::RBrace)?;
-        } else {
-            let layout_col = self.cur_col();
-            while self.peek().tok != Tok::Eof
-                && self.peek().tok != Tok::KwIn
-                && self.cur_col() >= layout_col
-            {
-                let d = self.parse_def()?;
-                decls.push(d);
-                if self.peek().tok == Tok::Semi {
-                    self.bump();
-                } else if self.peek().tok == Tok::Eof
-                    || self.peek().tok == Tok::KwIn
-                    || self.cur_col() < layout_col
-                {
-                    break;
-                }
+            decls.push(self.parse_def()?);
+            if self.peek().tok == Tok::Semi {
+                self.bump();
             }
         }
+        self.eat(&Tok::RBrace)?;
         Ok(decls)
     }
 
@@ -2980,7 +3037,6 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let rhs = self.parse_expr(r_bp, no_comma)?;
-
             // Haskell 2010 §4.4.2 gives the comparisons `infix 4`:
             // NON-associative, so `a == b == c` (and any other chain or mix at
             // that level, e.g. `a < b == c`) is a precedence error rather than
@@ -3019,21 +3075,14 @@ impl<'a> Parser<'a> {
         // Int` reports `No instance for ‘Fractional Int’` on the literal
         // `1.0` — i.e. it read `(1.0 + 2) :: Int`, not `1.0 + (2 :: Int)`.
         //
-        // The layout guard below (`type_layout_col`) makes the type end at the
-        // next declaration, so an annotation that continues onto the following
-        // line (`f x = x` / `  :: Int`) does not swallow the next binding.
+        // The type ends at the declaration boundary, which the LAYOUT PASS made
+        // a `;`/`}` (Haskell 2010 §10.3): an annotation that continues onto the
+        // following line (`f x = x` / `  :: Int`) cannot swallow the next
+        // binding, because that binding is a separate item in the stream.
         if min_bp == 0 && self.peek().tok == Tok::DoubleColon {
             self.bump();
             let start = lhs.span().start;
-            // A signature ends where the next declaration begins (Haskell
-            // layout): the annotation is parsed under the same offside guard
-            // the definition-signature parser uses, so a following `name = …`
-            // line is not absorbed as a juxtaposed type application.
-            let saved_col = self.type_layout_col;
-            self.type_layout_col = Some(self.cur_col());
-            let parsed = self.parse_sig_type();
-            self.type_layout_col = saved_col;
-            let ty = parsed?;
+            let ty = self.parse_sig_type()?;
             let span = Span::new(start, self.span_from(start).end);
             // Nothing may follow the annotation in this expression: in Haskell
             // 2010 the `exp :: type` production is complete once the type is
@@ -3102,21 +3151,13 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let scrutinee = self.parse_expr(0, false)?;
                 self.eat(&Tok::KwOf)?;
-                // Both spellings are accepted: `case x of { … }` with explicit
-                // braces, or the offside form where the first alternative's
-                // column opens the layout context.
-                let braced = self.peek().tok == Tok::LBrace;
-                if braced {
-                    self.bump();
-                }
-                let layout_col = self.cur_col();
+                // The alternatives are a BRACED block by now: the layout pass
+                // braced the offside form (Haskell 2010 §10.3), so this reads one
+                // shape.
+                self.eat(&Tok::LBrace)?;
                 let mut arms = Vec::new();
                 loop {
-                    if braced {
-                        if self.peek().tok == Tok::RBrace {
-                            break;
-                        }
-                    } else if self.peek().tok == Tok::Eof || self.layout_closes(layout_col) {
+                    if self.peek().tok == Tok::RBrace {
                         break;
                     }
                     let pat_span = self.peek().span;
@@ -3156,9 +3197,7 @@ impl<'a> Parser<'a> {
                         self.bump();
                     }
                 }
-                if braced {
-                    self.eat(&Tok::RBrace)?;
-                }
+                self.eat(&Tok::RBrace)?;
                 // Span from the `case` keyword through the last arm (an empty
                 // arm list falls back to the keyword alone).
                 let span = arms.last().map(|a| t.span.merge(a.span)).unwrap_or(t.span);
@@ -3335,23 +3374,14 @@ impl<'a> Parser<'a> {
     /// once, in the desugaring pass.
     fn parse_do_block(&mut self) -> Result<Expr, CompileError> {
         let start = self.bump().span.start; // consume `do`
-        let braced = self.peek().tok == Tok::LBrace;
-        if braced {
-            self.bump();
-        }
-        // Offside context: the column of the block's first statement (unused
-        // in the brace form, where `;` delimits statements).
-        let layout_col = self.cur_col();
+                                            // The block is BRACED by now — the program's braces or the layout pass's
+                                            // (Haskell 2010 §10.3) — so the offside column is gone.
+        let braced = true;
+        self.eat(&Tok::LBrace)?;
         let mut stmts: Vec<DoStmt> = Vec::new();
         let mut result: Option<Expr> = None;
         loop {
-            // Block end: `}` (brace form) or a line indented less than the
-            // layout column / end of input (offside form).
-            if braced {
-                if self.peek().tok == Tok::RBrace {
-                    break;
-                }
-            } else if self.peek().tok == Tok::Eof || self.layout_closes(layout_col) {
+            if self.peek().tok == Tok::RBrace {
                 break;
             }
             // `Wire` is `_`: a legal bind TARGET (`_ <- e` binds nothing,
@@ -3372,7 +3402,7 @@ impl<'a> Parser<'a> {
                     if self.peek().tok == Tok::LArrow {
                         self.bump();
                         let e = self.parse_expr(0, true)?;
-                        stmts.push(DoStmt::Bind("_".to_string(), e));
+                        stmts.push(DoStmt::Bind(crate::ast::Pattern::Wild, e));
                         if braced {
                             self.eat(&Tok::Semi)?;
                         }
@@ -3385,7 +3415,7 @@ impl<'a> Parser<'a> {
                     if self.peek().tok == Tok::LArrow {
                         self.bump();
                         let e = self.parse_expr(0, true)?;
-                        stmts.push(DoStmt::Bind(n, e));
+                        stmts.push(DoStmt::Bind(crate::ast::Pattern::Var(n), e));
                         if braced {
                             self.eat(&Tok::Semi)?;
                         }
@@ -3396,43 +3426,36 @@ impl<'a> Parser<'a> {
             }
             if matches!(self.peek().tok, Tok::KwLet) {
                 self.bump();
-                let (n, _) = self.expect_ident()?;
-                self.eat(&Tok::Eq)?;
-                let e = self.parse_expr(0, true)?;
-                stmts.push(DoStmt::Let(n, e));
-                if braced {
-                    self.eat(&Tok::Semi)?;
+                // `let decls` is a DECLARATION BLOCK, and the layout pass has
+                // already braced it (Haskell 2010 §10.3) — so this is the SAME
+                // block reader a `where` clause uses, and every binding form
+                // (`x = e`, `f p = e`, `(q, r) = e`, `Just x = e`) comes for
+                // free. The `;` that follows belongs to the `do` block, so it is
+                // consumed here: the statement loop expects the next statement
+                // to start.
+                let decls = self.parse_where_block()?;
+                stmts.push(DoStmt::Let(decls));
+                if self.peek().tok == Tok::Semi {
+                    self.bump();
                 }
                 continue;
             }
             let e = self.parse_expr(0, true)?;
-            if braced {
-                if self.peek().tok == Tok::Semi {
-                    self.bump();
-                    // A trailing `;` before `}`: the statement is the block's
-                    // result expression (`do { x <- mx; pure x; }`).
-                    if self.peek().tok == Tok::RBrace {
-                        result = Some(e);
-                        break;
-                    }
-                    stmts.push(DoStmt::Stmt(e));
-                } else {
+            if self.peek().tok == Tok::Semi {
+                self.bump();
+                // A trailing `;` before `}`: the statement is the block's
+                // result expression (`do { x <- mx; pure x; }`).
+                if self.peek().tok == Tok::RBrace {
                     result = Some(e);
                     break;
                 }
-            } else if self.layout_continues(layout_col) {
-                // Another statement follows on a line at the layout column; this
-                // one is a `bind`-once statement (`Stmt`).
                 stmts.push(DoStmt::Stmt(e));
             } else {
-                // The block's final expression.
                 result = Some(e);
                 break;
             }
         }
-        if braced {
-            self.eat(&Tok::RBrace)?;
-        }
+        self.eat(&Tok::RBrace)?;
         let result = result.ok_or_else(|| self.error("do block must end with an expression"))?;
         // `do` stays a FIRST-CLASS node: the block's length must not become tree
         // depth, and no pass may recognise a desugared `bind` by name. The
@@ -3441,8 +3464,8 @@ impl<'a> Parser<'a> {
         let stmts = stmts
             .into_iter()
             .map(|s| match s {
-                DoStmt::Bind(n, e) => crate::ast::DoStmt::Bind(n, Box::new(e)),
-                DoStmt::Let(n, e) => crate::ast::DoStmt::Let(n, Box::new(e)),
+                DoStmt::Bind(p, e) => crate::ast::DoStmt::Bind(p, Box::new(e)),
+                DoStmt::Let(ds) => crate::ast::DoStmt::Let(ds),
                 DoStmt::Stmt(e) => crate::ast::DoStmt::Stmt(Box::new(e)),
             })
             .collect();
@@ -3924,9 +3947,17 @@ pub fn parse_with_module(
     src: &[u8],
     module: crate::types::ty::ModuleId,
 ) -> Result<Module, CompileError> {
-    let mut parser = Parser::new(tokens, src);
+    // THE LAYOUT PASS IS PART OF PARSING (Haskell 2010 §10.3), so it runs HERE
+    // and every caller gets it — the compile pipeline, the compiler's own
+    // embedded modules, and `render`'s round trip alike. A caller that ran it
+    // itself would be a second, divergent entry point; MEASURED: `render`'s
+    // round trip parsed RAW tokens and failed with `expected definition name,
+    // found Eq`, because the braces it expected had never been inserted.
+    let src_text = String::from_utf8_lossy(src);
+    let laid = crate::layout::apply_layout(&src_text, tokens.to_vec());
+    let mut parser = Parser::new(&laid, src);
     parser.module_id = module;
-    let mut program = parser.parse_program()?;
+    let mut program = parser.parse_module()?;
     desugar_program(&mut program);
     // A COMPILATION UNIT IS ONE MODULE: the caller issued `module` for this
     // text, so every reference in it is that module's. Recorded once, here,
@@ -3934,25 +3965,9 @@ pub fn parse_with_module(
     program.adopt(module);
     Ok(program)
 }
-
-/// Currying desugar (Task 6): multi-argument applications become nested unary
-/// applications. This is the single point where the surface syntax `f a b c` is
-/// reduced to the unary core `((f a) b) c`. Runs once, at the end of [`parse`],
-/// before inference or lowering see the AST.
-///
-/// A definition's PARAMETERS need no rewrite here: Haskell 2010 §4.4.3.1 makes
-/// `f x = e` SHORTENING for `f = \x -> e`, and [`Parser::parse_equations`]
-/// already wraps them as the body's leading λ-nest ([`Param::lambda_wrap`]).
 pub(crate) fn desugar_program(p: &mut Module) {
     curry_program(p);
 }
-
-/// Re-run the currying pass over a whole program.
-///
-/// Called by the parser (where the surface syntax first becomes core nodes) and
-/// again by [`crate::desugar::desugar_program`], which BUILDS applications of its
-/// own (`do` → `bind action (\x -> …)`, sections → lambdas, equations → matches).
-/// Both callers need the same normalization, so it lives in one place.
 pub(crate) fn curry_program(p: &mut Module) {
     curry_decls_in(&mut p.decls);
 }
@@ -4132,18 +4147,45 @@ mod tests {
     }
 
     #[test]
-    fn pragma_strict_is_default() {
+    fn pragma_haskell2010_is_default() {
+        // rill IS Haskell 2010, so the DEFAULT is the unrestricted mode and
+        // `realtime` is the opt-in restriction. This test used to assert the
+        // opposite; the assertion was measuring a default that contradicted the
+        // language rill implements.
         let src = "main = 1.0";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        assert_eq!(p.mode, crate::mode::Mode::Strict);
+        assert_eq!(p.mode, crate::mode::Mode::Complete);
         assert!(!p.mode_explicit);
     }
 
     #[test]
-    fn pragma_overrides_previous() {
-        let src = "{-# MODE complete #-}\n{-# MODE strict #-}\nmain = 1.0";
+    fn pragma_realtime_turns_the_restriction_on() {
+        let src = "{-# MODE realtime #-}\nmain = 1.0";
         let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        assert_eq!(p.mode, crate::mode::Mode::Strict);
+        assert_eq!(p.mode, crate::mode::Mode::Realtime);
+        assert!(p.mode_explicit);
+    }
+
+    #[test]
+    fn the_old_strict_spelling_is_gone() {
+        // `strict` and `realtime` were two names for one mode; keeping both
+        // would leave the ambiguity the rename removes. A source still writing
+        // it must be told the current name, not silently accepted.
+        let src = "{-# MODE strict #-}\nmain = 1.0";
+        let err = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("unknown MODE value"), "{msg}");
+        assert!(
+            msg.contains("realtime"),
+            "the error must name the replacement: {msg}"
+        );
+    }
+
+    #[test]
+    fn pragma_overrides_previous() {
+        let src = "{-# MODE complete #-}\n{-# MODE realtime #-}\nmain = 1.0";
+        let p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
+        assert_eq!(p.mode, crate::mode::Mode::Realtime);
     }
 
     #[test]
@@ -4716,7 +4758,9 @@ mod tests {
         let b = body("main = do\n    x <- fromList list\n    toList x\n");
         match &b {
             Expr::Do { stmts, .. } => match stmts.as_slice() {
-                [crate::ast::DoStmt::Bind(name, _)] => assert_eq!(name, "x"),
+                [crate::ast::DoStmt::Bind(crate::ast::Pattern::Var(name), _)] => {
+                    assert_eq!(name, "x")
+                }
                 other => panic!("expected one `x <- e` binding, got {other:?}"),
             },
             other => panic!("expected a `do` block, got {other:?}"),

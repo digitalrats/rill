@@ -26,8 +26,12 @@ use common::*;
 fn smooth_compiles_with_square_input() {
     let mut ffi = ForeignRegistry::<f32>::new();
     register::register_foreign_generators(&mut ffi);
-    let ir = compile_eval::<f32, 256>("", "smooth (square 0.0 1.0 0.0) 5.0 48000.0", Mode::Strict)
-        .expect("smooth over a square generator must compile");
+    let ir = compile_eval::<f32, 256>(
+        "",
+        "smooth (square 0.0 1.0 0.0) 5.0 48000.0",
+        Mode::Realtime,
+    )
+    .expect("smooth over a square generator must compile");
     let mut world = WorldState::<f32, 256>::new(WorldConfig {
         ffi: Some(ffi),
         params: rill_core::Params::new(48_000.0),

@@ -167,7 +167,7 @@ fn the_registry_holds_only_heads_the_standard_allows() {
     // §6.1.5 and Data.Ix require are present in their LEGAL spelling.
     let env = TypeEnv::with_builtins();
     let from = env
-        .module_named("prelude")
+        .module_named("Prelude")
         .expect("the prelude is registered");
     // `instance Monoid [a]` — saturated, because `Monoid`'s variable is `*`.
     assert!(

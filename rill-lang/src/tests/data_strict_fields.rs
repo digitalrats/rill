@@ -164,11 +164,11 @@ fn strict_sum_payload_emits_value_force() {
 
 #[test]
 fn strict_fields_are_behavioral_noop_in_strict_mode() {
-    // `MODE strict` with strict data fields is behaviorally identical to no
+    // `MODE realtime` with strict data fields is behaviorally identical to no
     // `!`: the emitted force is a VM no-op (registers already hold WHNF).
     let (prog, v) = eval_main(
         "data P = P { x :: !Double, y :: Double }; p = P { x = 1.0, y = 2.0 }; main = p.y",
-        Mode::Strict,
+        Mode::Realtime,
     );
     assert_eq!(
         un_double(&prog, prog.arena().get(v).unwrap()),
@@ -177,7 +177,7 @@ fn strict_fields_are_behavioral_noop_in_strict_mode() {
     );
     let (prog, v) = eval_main(
         "data T = C !Double; main = case C 2.0 of { C x -> x }",
-        Mode::Strict,
+        Mode::Realtime,
     );
     assert_eq!(
         un_double(&prog, prog.arena().get(v).unwrap()),

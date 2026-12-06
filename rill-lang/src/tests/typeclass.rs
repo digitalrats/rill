@@ -132,18 +132,33 @@ fn a_self_recursive_method_compiles_without_pasting_its_body() {
     //
     // Lowering compiles the body ONCE, into the dictionary slot's binding; the
     // recursive reference names that binding rather than re-inlining, exactly as
-    // GHC compiles `$fSInt`. MEASURED: this returns `Ok` and terminates.
+    // GHC compiles `$fSInt`. MEASURED: in `Mode::Complete` this compiles and the
+    // run diverges.
+    //
+    // THE MODE IS THE POINT. A method is an ordinary function, so `sh` calling
+    // `sh` is a cyclic call graph — which `Mode::Realtime` forbids at EVERY
+    // level, and this test previously asserted the opposite for this one level.
+    // The slot is what makes the cycle EXPRESSIBLE (one binding, not a paste),
+    // not what makes it legal: `realtime` promises a DAG, and a DAG has no
+    // self-loop whatever the representation. MEASURED: `realtime` now refuses
+    // this source with `recursive method call: sh calls itself`, and
+    // `Mode::Complete` still compiles it.
     let src = r#"
         class S a where { sh :: a -> a; }
         instance S Double where { sh f = sh f; }
         probe = sh (1.0 :: Double);
     "#;
-    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Strict)
-        .expect("the body must compile to ONE slot binding, not a rejection");
+    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Complete)
+        .expect("Complete mode is Haskell 2010: the body compiles to ONE slot binding");
     assert!(
         ir.dict_gaps.is_empty(),
         "the slot must be expressible: {:?}",
         ir.dict_gaps
+    );
+    let refused = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
+    assert!(
+        matches!(&refused, Err(e) if e.to_string().contains("recursive method call")),
+        "realtime promises a DAG, so a self-recursive method is refused: {refused:?}"
     );
 }
 
@@ -153,17 +168,28 @@ fn mutually_recursive_methods_compile_without_pasting_their_bodies() {
     // case one level out: the two bodies are two bindings that name each other,
     // so nothing is pasted and the compiler terminates. GHC 9.10.3 measures
     // rc=0 for this program.
+    // SAME judgement as the self-recursive case: `a -> b -> a` is a cycle in the
+    // call graph, and `realtime` forbids a cyclic call graph at every level. The
+    // two slots make the cycle expressible, not legal.
     let src = r#"
         class C a where { a :: a -> a; b :: a -> a; }
         instance C Double where { a f = b f; b f = a f; }
         probe = a (1.0 :: Double);
     "#;
-    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Strict)
+    let ir = compile_eval::<f32, 256>(src, "probe", Mode::Complete)
         .expect("two mutually recursive slots must compile as two bindings");
     assert!(
         ir.dict_gaps.is_empty(),
         "both slots must be expressible: {:?}",
         ir.dict_gaps
+    );
+    // A two-node cycle is found by the graph DFS, not by the self-loop scan, so
+    // the diagnostic names the two calls rather than "calls itself". Both are
+    // the same judgement: the graph has a cycle, which `realtime` forbids.
+    let refused = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
+    assert!(
+        matches!(&refused, Err(e) if e.to_string().contains("cyclic call graph")),
+        "realtime promises a DAG, so a method cycle is refused: {refused:?}"
     );
 }
 
@@ -173,16 +199,15 @@ fn recursive_constructor_class_method_is_compile_error() {
     // (`f k = f k`) must be a compile error — never a stack overflow in the
     // compiler.
     //
-    // The diagnostic is NOT a dedicated "recursive class method" message any
-    // more. A body that re-enters itself at the SAME instance is now legal
-    // recursion (that is what makes `instance Eq a => Eq [a]` work, §6.1.3), so
-    // the recursion guard DEFERS instead of erroring. What still refuses this
-    // program is the TYPE: `f k = f k` applies `K m a b` where `K m a b c` is
-    // wanted, and unification says so at the argument. That is the honest
-    // diagnosis, and it is also what GHC gives.
+    // The diagnostic is the CALL-GRAPH one. A method is an ordinary function,
+    // so `f k = f k` is a self-loop in the graph, and `realtime` forbids a
+    // cyclic call graph at every level — the same rule that refuses a top-level
+    // `f x = f x`. Nothing about the type is being judged here any more: the
+    // cycle is refused before lowering, which is what keeps the compiler live.
     //
-    // The assertion below therefore states the PROPERTY (the program is
-    // rejected, with a message naming the mismatch), not one message's wording.
+    // (The TYPE mismatch this test used to rely on — `K m a b` applied where
+    // `K m a b c` is wanted — is still a real error, but it is no longer what
+    // refuses this program, so asserting it would pin the wrong thing.)
     let src = r"
         class A a where { f :: a b c -> a b c; }
         data K m a b = K { unK :: a -> m b };
@@ -190,13 +215,13 @@ fn recursive_constructor_class_method_is_compile_error() {
         apply k x = let u = k.unK in u x;
         probe = case (apply (f (K { unK = \x -> Just x })) 3.0) of { Just v -> v; Nothing -> 0.0; };
     ";
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
     assert!(res.is_err(), "expected a compile error, got success");
     match res.expect_err("compile failed") {
         crate::CompileError::Type { msg, .. } => {
             assert!(
-                msg.contains("does not match") || msg.contains("cannot unify"),
-                "expected a type-mismatch diagnostic, got: {msg}",
+                msg.contains("recursive method call"),
+                "expected the call-graph diagnostic, got: {msg}",
             );
         }
         other => panic!("expected a Type error, got {other:?}"),
@@ -214,7 +239,7 @@ fn instance_body_accepts_value_expression() {
         instance Show Double where { show f = sin 1.0; }
         probe = 1.0;
     "#;
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
     assert!(res.is_ok(), "expected success");
 }
 
@@ -246,7 +271,7 @@ fn user_instance_for_a_prelude_class_is_a_duplicate() {
         instance Monad IO where { return x = return x; (>>=) a k = (>>=) a k; }
         probe = 1.0;
     "#;
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
     assert!(
         res.is_err(),
         "a user instance for a Prelude (class, type) is a duplicate, got success"
@@ -519,7 +544,7 @@ fn a_let_binding_is_not_defaulted_while_the_position_can_solve_it() {
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
         crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
             .expect("desugar");
-        crate::types::infer::infer_module(&prog, Mode::Strict)
+        crate::types::infer::infer_module(&prog, Mode::Realtime)
     };
     let run = |src: &str| {
         let (decls, expr) = src
@@ -595,7 +620,7 @@ fn from_integral_is_from_integer_of_to_integer() {
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
         crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
             .expect("desugar");
-        crate::types::infer::infer_module(&prog, Mode::Strict)
+        crate::types::infer::infer_module(&prog, Mode::Realtime)
     };
     let run = |src: &str| {
         let (decls, expr) = src
@@ -690,7 +715,7 @@ fn integral_division_satisfies_the_report_sign_laws() {
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
         crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
             .expect("desugar");
-        crate::types::infer::infer_module(&prog, Mode::Strict)
+        crate::types::infer::infer_module(&prog, Mode::Realtime)
     };
     assert!(
         infer(
@@ -763,7 +788,7 @@ fn a_signature_context_restricts_its_body() {
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
         crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
             .expect("desugar");
-        crate::types::infer::infer_module(&prog, Mode::Strict)
+        crate::types::infer::infer_module(&prog, Mode::Realtime)
     };
     // REJECTED: `(<)` needs `Ord`, which no context supplies.
     for (why, src) in [
@@ -953,8 +978,12 @@ fn a_literal_does_not_widen_into_a_buffer_parameter() {
     let mut ffi = ForeignRegistry::<f32>::new();
     crate::register::register_foreign_generators(&mut ffi);
     assert!(
-        crate::compile_eval::<f32, 256>("probe = sine 440.0 0.5 0.0 * 0.5;", "probe", Mode::Strict)
-            .is_ok(),
+        crate::compile_eval::<f32, 256>(
+            "probe = sine 440.0 0.5 0.0 * 0.5;",
+            "probe",
+            Mode::Realtime
+        )
+        .is_ok(),
         "a literal operand of a Buffer operator must still be accepted"
     );
 }
@@ -971,7 +1000,7 @@ fn a_literal_at_a_builtin_buffer_parameter_is_that_buffers_constant() {
     let ir = crate::compile_eval::<f32, 256>(
         "probe = length (elems (arrayFromBuffer 1));",
         "probe",
-        Mode::Strict,
+        Mode::Realtime,
     )
     .expect("a literal at a buffer parameter is that buffer's constant");
     let mut world = WorldState::<f32, 256>::new(crate::program::WorldConfig {
@@ -1059,7 +1088,7 @@ fn a_point_free_definition_is_its_remaining_function() {
         let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
         crate::desugar::desugar_program(&mut prog, crate::types::ty::ModuleId::default())
             .expect("desugar");
-        crate::types::infer::infer_module(&prog, Mode::Strict)
+        crate::types::infer::infer_module(&prog, Mode::Realtime)
     };
     let run_out = |src: &str| {
         let mut prog = crate::ProgramRunner::<f32, 256>::from_source(

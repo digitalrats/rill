@@ -321,7 +321,7 @@ fn buffer_compare_uses_the_same_order_as_eq() {
     register::register_foreign_generators(&mut ffi);
     // Two identical blocks compare EQ; a block against a different one does not.
     let mut prog = crate::ProgramRunner::<f32, 256>::from_source(
-        "main = do { write (Just (show (compare (sine 440.0 0.5 0.0) (sine 440.0 0.5 0.0)))) stdout; return () };",
+        "import Rill\nmain = do { write (Just (show (compare (sine 440.0 0.5 0.0) (sine 440.0 0.5 0.0)))) stdout; return () };",
         crate::WorldConfig {
             ffi: Some(ffi),
             ..Default::default()
@@ -395,6 +395,7 @@ fn recip_is_rejected_at_int_and_integer() {
     // Both halves are asserted below so the test cannot pass by rejecting
     // everything.
     for src in [
+        // No catalog name here: `Rill` was inserted by a script, not needed.
         "module Test where\nx :: Int;\nx = recip 3;\nmain = 0.0;",
         "module Test where\nx :: Integer;\nx = recip 3;\nmain = 0.0;",
         "module Test where\nf :: Int -> Int;\nf x = recip x;\nmain = 0.0;",

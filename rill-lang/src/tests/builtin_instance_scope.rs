@@ -65,8 +65,8 @@ fn a_handle_held_as_a_value_keeps_its_instance_alive() {
 /// A built-in created and consumed INSIDE a `runST` region must not outlive it.
 #[test]
 fn a_region_releases_the_instances_it_created() {
-    let local = "runST (do { r <- newSTRef 1.0; let b = onepole \
-                 200.0 (square 0.0 1.0 0.0); readSTRef r })";
+    let local = "runST (do { r <- newSTRef 1.0; let { b = onepole \
+                 200.0 (square 0.0 1.0 0.0) }; readSTRef r })";
     assert_eq!(
         counts(&format!("main = {local};")),
         (0, 0),
@@ -107,7 +107,10 @@ fn a_repeated_seat_does_not_accumulate_instances() {
     let e = e.trim().trim_end_matches(';');
 
     // A LIBRARY module: `main = <expr>` is an ordinary probe binding here.
-    let src = format!("module Test where\n{d}main = {e};");
+    let src = format!(
+        "module Test where
+        import Rill;\n{d}main = {e};"
+    );
     let toks = crate::lexer::tokenize(&src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();

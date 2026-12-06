@@ -14,7 +14,7 @@ use rill_lang::types::ty::{ModuleId, TypeEnv};
 /// program is compiled.
 fn top_scope(env: &TypeEnv) -> ModuleId {
     env.module_named("lazy-prelude")
-        .or_else(|| env.module_named("prelude"))
+        .or_else(|| env.module_named("Prelude"))
         .expect("the registry has a top prelude module")
 }
 

@@ -132,7 +132,7 @@ fn forall_two_arg_method_compiles() {
         instance C Int where { f x y = x; }
         probe = f (1 :: Int) (2 :: Integer);
     "#;
-    let res = compile_eval::<f32, 256>(src, "probe", Mode::Strict);
+    let res = compile_eval::<f32, 256>(src, "probe", Mode::Realtime);
     assert!(
         res.is_ok(),
         "2-arg forall method must compile (arity mis-report regression): {:?}",

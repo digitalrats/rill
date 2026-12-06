@@ -43,7 +43,7 @@ fn compile(src: &str) -> Ir {
     // crate-private, so the tests drive the same sequence it does.
     let toks = crate::lexer::tokenize(src).expect("lex");
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
-    prog.mode = crate::mode::Mode::Strict;
+    prog.mode = crate::mode::Mode::Realtime;
     let mut typed = crate::types::infer::infer_module(&prog, prog.mode).expect("infer");
     typed.ast = crate::reduce::reduce(&typed.ast, &typed.type_env, typed.module);
     crate::lower::lower_with_cafs(&typed).expect("lower")

@@ -57,7 +57,7 @@ fn the_list_type_declares_its_two_constructors() {
     // widest scope it builds is `lazy-prelude`, which reaches `Compiler`.
     let main = env
         .module_named("lazy-prelude")
-        .or_else(|| env.module_named("prelude"))
+        .or_else(|| env.module_named("Prelude"))
         .expect("the compiler registry has a top prelude module");
     assert!(
         env.is_declared_data(rill_lang::types::ty::LIST_TY, main),

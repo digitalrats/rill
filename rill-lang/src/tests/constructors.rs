@@ -98,10 +98,12 @@ fn a_constructor_checks_its_arity() {
     );
     // And a partial application still yields a usable value: `Just 1.0` is
     // `Maybe Double`.
-    assert!(
-        crate::compile_eval::<f32, 256>("main = Just 1.0;", "main", crate::mode::Mode::Strict)
-            .is_ok()
-    );
+    assert!(crate::compile_eval::<f32, 256>(
+        "main = Just 1.0;",
+        "main",
+        crate::mode::Mode::Realtime
+    )
+    .is_ok());
 }
 
 #[test]

@@ -66,7 +66,8 @@ fn partial_application_keeps_scalars_folded() {
     // `Main` entry (`main :: IO t`, Haskell 2010 §5.1).
     let src = "module Test where\nfp = onepole 200.0; main = fp (square 0.0 1.0 0.0);";
     let toks = crate::lexer::tokenize(src).unwrap();
-    let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
+    let mut prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
+    crate::add_catalog_import(&mut prog);
     let mut typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     // The compile pipeline reduces before lowering: `fp` is inlined at its use
     // site, so `main = fp (…)` is an ordinary buffer application.

@@ -809,8 +809,15 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
                 // `where` among the reserved identifiers.
                 "where" => Tok::KwWhere,
                 "module" if !followed_by_paren => Tok::KwModule,
-                "let" if !followed_by_paren => Tok::KwLet,
-                "in" if !followed_by_paren => Tok::KwIn,
+                // `let`/`in` take NO call-guard: `let` is a RESERVED word
+                // (Haskell 2010 §2.4), so it can never be a term name, and the
+                // guard was actively wrong — it demoted `let` exactly when a
+                // PATTERN BINDING followed (`let (q, r) = …`), which is the
+                // Report's own form and what its `Integral` defaults use.
+                // MEASURED on GHC 9.10.3: `let x = 5` as a top-level binding is
+                // a parse error, while `let (q, r) = (1, 2) in q` answers `1`.
+                "let" => Tok::KwLet,
+                "in" => Tok::KwIn,
                 "data" if !followed_by_paren => Tok::KwData,
                 // `deriving` has NO call-guard, unlike `data`/`where`: it is a
                 // declaration keyword with no expression form, and the
@@ -1312,16 +1319,22 @@ mod tests {
     }
 
     #[test]
-    fn let_is_not_keyword_when_followed_by_paren() {
+    fn let_is_always_a_keyword() {
+        // `let` is RESERVED (Haskell 2010 §2.4), so a call-guard must not turn
+        // it into a name. MEASURED on GHC 9.10.3: `let x = 5` as a top-level
+        // binding is a parse error, and the guard's real effect was to demote
+        // `let (q, r) = …` — a PATTERN BINDING — to a function call.
         assert_eq!(
-            kinds("let(x, y)"),
+            kinds("let (q, r) = e"),
             vec![
-                Tok::Ident("let".into()),
+                Tok::KwLet,
                 Tok::LParen,
-                Tok::Ident("x".into()),
+                Tok::Ident("q".into()),
                 Tok::Comma,
-                Tok::Ident("y".into()),
+                Tok::Ident("r".into()),
                 Tok::RParen,
+                Tok::Eq,
+                Tok::Ident("e".into()),
                 Tok::Eof,
             ]
         );
