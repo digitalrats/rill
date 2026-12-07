@@ -720,7 +720,7 @@ impl<'a> Parser<'a> {
         if self.peek().tok == Tok::Colon {
             self.bump();
             let tail = self.parse_pattern()?;
-            return Ok(Pattern::Ctor(":".to_string(), vec![head, tail]));
+            return Ok(Pattern::Ctor(":".to_string(), 0, vec![head, tail]));
         }
         Ok(head)
     }
@@ -761,7 +761,7 @@ impl<'a> Parser<'a> {
                     while is_pattern_start(&self.peek().tok) {
                         args.push(self.parse_pattern()?);
                     }
-                    Ok(Pattern::Ctor(name.to_string(), args))
+                    Ok(Pattern::Ctor(name.to_string(), 0, args))
                 } else {
                     Ok(Pattern::Var(name.to_string()))
                 }
@@ -773,7 +773,7 @@ impl<'a> Parser<'a> {
                 // `case () of { () -> … }` matches as `Just x` does.
                 if self.peek().tok == Tok::RParen {
                     self.bump();
-                    return Ok(Pattern::Ctor("()".to_string(), Vec::new()));
+                    return Ok(Pattern::Ctor("()".to_string(), 0, Vec::new()));
                 }
                 // `((:) x xs)` — an OPERATOR used in PREFIX position as a
                 // CONSTRUCTOR. Haskell 2010 §4.4.1 lets any operator stand in
@@ -800,7 +800,7 @@ impl<'a> Parser<'a> {
                     while is_pattern_start(&self.peek().tok) {
                         args.push(self.parse_pattern()?);
                     }
-                    return Ok(Pattern::Ctor(op.to_string(), args));
+                    return Ok(Pattern::Ctor(op.to_string(), 0, args));
                 }
                 let p = self.parse_pattern()?;
                 // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3). It is a
@@ -828,6 +828,7 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(Pattern::Ctor(
                         crate::types::ty::tuple_ctor_name(arity),
+                        0,
                         items,
                     ));
                 }
@@ -840,7 +841,7 @@ impl<'a> Parser<'a> {
             Tok::LBracket => {
                 self.bump();
                 self.eat(&Tok::RBracket)?;
-                Ok(Pattern::Ctor("[]".to_string(), Vec::new()))
+                Ok(Pattern::Ctor("[]".to_string(), 0, Vec::new()))
             }
             Tok::Bang => {
                 // A bang pattern is always written attached: `!x`, `!Just y`.
@@ -1644,7 +1645,7 @@ impl<'a> Parser<'a> {
                 // and `\(), y) -> …` were rejected with "expected a pattern".
                 if self.peek().tok == Tok::RParen {
                     self.bump();
-                    return Ok(Pattern::Ctor("()".to_string(), Vec::new()));
+                    return Ok(Pattern::Ctor("()".to_string(), 0, Vec::new()));
                 }
                 let p = self.parse_pattern()?;
                 // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3), the
@@ -1671,6 +1672,7 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(Pattern::Ctor(
                         crate::types::ty::tuple_ctor_name(arity),
+                        0,
                         items,
                     ));
                 }
@@ -1680,7 +1682,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                     let tail = self.parse_pattern()?;
                     self.eat(&Tok::RParen)?;
-                    return Ok(Pattern::Ctor(":".to_string(), vec![p, tail]));
+                    return Ok(Pattern::Ctor(":".to_string(), 0, vec![p, tail]));
                 }
                 self.eat(&Tok::RParen)?;
                 Ok(p)
@@ -1689,7 +1691,7 @@ impl<'a> Parser<'a> {
             Tok::LBracket => {
                 self.bump();
                 self.eat(&Tok::RBracket)?;
-                Ok(Pattern::Ctor("[]".to_string(), Vec::new()))
+                Ok(Pattern::Ctor("[]".to_string(), 0, Vec::new()))
             }
             Tok::Int(_) | Tok::FractionalLit(..) | Tok::Str(_) | Tok::Ch(_) | Tok::Wire => {
                 self.parse_pattern()
@@ -1704,7 +1706,7 @@ impl<'a> Parser<'a> {
                 let is_ctor = name.chars().next().is_some_and(|c| c.is_uppercase());
                 self.bump();
                 if is_ctor {
-                    Ok(Pattern::Ctor(name.to_string(), Vec::new()))
+                    Ok(Pattern::Ctor(name.to_string(), 0, Vec::new()))
                 } else {
                     Ok(Pattern::Var(name.to_string()))
                 }
@@ -2901,7 +2903,7 @@ impl<'a> Parser<'a> {
     fn ident_as_apat(first: &str) -> Pattern {
         let name = ctor_alias(first).to_string();
         if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-            Pattern::Ctor(name, Vec::new())
+            Pattern::Ctor(name, 0, Vec::new())
         } else {
             Pattern::Var(name)
         }
@@ -3134,12 +3136,12 @@ impl<'a> Parser<'a> {
                     scrutinee: Box::new(cond),
                     arms: vec![
                         crate::ast::MatchArm {
-                            pattern: crate::ast::Pattern::Ctor("True".to_string(), Vec::new()),
+                            pattern: crate::ast::Pattern::Ctor("True".to_string(), 0, Vec::new()),
                             guards: vec![(None, then)],
                             span,
                         },
                         crate::ast::MatchArm {
-                            pattern: crate::ast::Pattern::Ctor("False".to_string(), Vec::new()),
+                            pattern: crate::ast::Pattern::Ctor("False".to_string(), 0, Vec::new()),
                             guards: vec![(None, els)],
                             span,
                         },
@@ -5424,7 +5426,7 @@ mod tests {
         assert_eq!(arms.len(), 4, "mixed ctor/literal/wildcard/var arms");
         assert!(matches!(
             &arms[0].pattern,
-            Pattern::Ctor(c, args)
+            Pattern::Ctor(c, _, args)
                 if c == "Circle"
                     && args.len() == 1
                     && matches!(&args[0], Pattern::Var(v) if v == "r")
@@ -5754,7 +5756,7 @@ mod tests {
         match body("main = case Just 1.0 of { Just !x -> x; Nothing -> 0.0 }") {
             Expr::Match { arms, .. } => {
                 assert!(
-                    matches!(&arms[0].pattern, Pattern::Ctor(c, args)
+                    matches!(&arms[0].pattern, Pattern::Ctor(c, _, args)
                         if c == "Just"
                             && matches!(args.as_slice(), [Pattern::Bang(_)])),
                     "expected Ctor(Just, [Bang …]), got {:?}",

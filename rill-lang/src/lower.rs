@@ -594,8 +594,15 @@ fn builtin_param_tys(env: &TypeEnv, name: &str, from: crate::types::ty::ModuleId
     sig.arg_types()
         .iter()
         .map(|te| {
-            crate::types::infer::sig_ty_to_vty(env, te, &HashMap::new(), &mut vars, &mut fresh)
-                .unwrap_or(ValueTy::Var(u32::MAX))
+            crate::types::infer::sig_ty_to_vty(
+                env,
+                from,
+                te,
+                &HashMap::new(),
+                &mut vars,
+                &mut fresh,
+            )
+            .unwrap_or(ValueTy::Var(u32::MAX))
         })
         .collect()
 }
@@ -2663,7 +2670,7 @@ impl<'a> Lowerer<'a> {
                 // as unknown. Same precedence as inference's `pre_expected`.
                 let pre_newtype: Option<ValueTy> =
                     arms.iter().find_map(|a| match a.pattern.strip_bang() {
-                        Pattern::Ctor(name, _) if self.env.newtype_of_ctor(name).is_some() => {
+                        Pattern::Ctor(name, _, _) if self.env.newtype_of_ctor(name).is_some() => {
                             let wrapper = self.env.newtype_of_ctor(name).unwrap().to_string();
                             let arity = self.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
                             let v = self.next_tyvar;
@@ -2676,7 +2683,7 @@ impl<'a> Lowerer<'a> {
                 let pre_sum: Option<String> = if pre_newtype.is_none()
                     && arms
                         .iter()
-                        .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
+                        .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
                 {
                     self.resolve_match_sum(arms, *span).ok()
                 } else {
@@ -2754,10 +2761,10 @@ impl<'a> Lowerer<'a> {
                     ValueTy::Con(..) => None,
                     _ if arms
                         .iter()
-                        .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
+                        .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
                         && !arms.iter().any(|a| {
                             matches!(a.pattern.strip_bang(),
-                                     Pattern::Ctor(n, _) if self.env.newtype_of_ctor(n).is_some())
+                                     Pattern::Ctor(n, _, _) if self.env.newtype_of_ctor(n).is_some())
                         }) =>
                     {
                         Some(self.resolve_match_sum(arms, *span)?)
@@ -2829,7 +2836,7 @@ impl<'a> Lowerer<'a> {
                         // extraction, so it is routed to runtime dispatch.
                         let statically_lowerable =
                             arms.iter().all(|arm| match arm.pattern.strip_bang() {
-                                Pattern::Ctor(_, args) => args.iter().all(|a| {
+                                Pattern::Ctor(_, _, args) => args.iter().all(|a| {
                                     matches!(a.strip_bang(), Pattern::Var(_) | Pattern::Wild)
                                 }),
                                 Pattern::Var(_) | Pattern::Wild => true,
@@ -4475,6 +4482,7 @@ impl<'a> Lowerer<'a> {
                             // stays a record, not Double).
                             let arg_param_tys = crate::types::infer::signature_param_tys_conv(
                                 self.env,
+                                self.module,
                                 &class_var,
                                 &cv_subst,
                                 sig,
@@ -4848,6 +4856,7 @@ impl<'a> Lowerer<'a> {
                                         }
                                         let exp = crate::types::infer::signature_param_tys_conv(
                                             self.env,
+                                            self.module,
                                             &class_var,
                                             &cv_subst,
                                             sig,
@@ -4937,6 +4946,7 @@ impl<'a> Lowerer<'a> {
                             let (param_tys, res_ty) =
                                 crate::types::infer::signature_param_and_result_tys_conv(
                                     self.env,
+                                    self.module,
                                     &class_var,
                                     &cv_subst,
                                     sig,
@@ -5156,6 +5166,7 @@ impl<'a> Lowerer<'a> {
                         // param type as expected, then bind all params.
                         let mut param_tys = crate::types::infer::signature_param_tys_conv(
                             self.env,
+                            self.module,
                             &class_var,
                             &crate::types::infer::ClassVarSubst::Ctor(
                                 ctor.as_str(&self.env),
@@ -7233,9 +7244,14 @@ impl<'a> Lowerer<'a> {
                 ValueTy::Var(v)
             };
             let env = self.env;
-            if let Ok(pat) =
-                crate::types::infer::sig_ty_to_vty(env, te, &HashMap::new(), &mut vars, &mut fresh)
-            {
+            if let Ok(pat) = crate::types::infer::sig_ty_to_vty(
+                env,
+                self.module,
+                te,
+                &HashMap::new(),
+                &mut vars,
+                &mut fresh,
+            ) {
                 let mut s2 = Subst::default();
                 let _ = crate::types::unify::unify_value(
                     self.env,
@@ -7678,6 +7694,7 @@ impl<'a> Lowerer<'a> {
                     let mut vars: HashMap<String, ValueTy> = HashMap::new();
                     let vty = crate::types::infer::sig_ty_to_vty(
                         env,
+                        self.module,
                         te,
                         &bindings,
                         &mut vars,
@@ -7719,10 +7736,14 @@ impl<'a> Lowerer<'a> {
         // substituted. Variables the call site left unsolved (a genuinely
         // polymorphic result) become fresh lowerer type variables.
         let mut vars: HashMap<String, ValueTy> = HashMap::new();
-        let ret =
-            crate::types::infer::sig_ty_to_vty(env, ret_te, &bindings, &mut vars, &mut || {
-                self.fresh_sig_var()
-            })?;
+        let ret = crate::types::infer::sig_ty_to_vty(
+            env,
+            self.module,
+            ret_te,
+            &bindings,
+            &mut vars,
+            &mut || self.fresh_sig_var(),
+        )?;
         // THE INSTANTIATED CLASS CONTEXT: class name → the type its variable
         // became here. A GIVEN witness (`Dict`) inside this body names a
         // dictionary the caller supplies, and this is what resolves it —
@@ -7780,11 +7801,18 @@ impl<'a> Lowerer<'a> {
             // polymorphic parameter) keeps the argument's type, which is the
             // only concrete thing there is.
             let sig_ty = arg_tes.get(i).and_then(|te| {
-                crate::types::infer::sig_ty_to_vty(env, te, &bindings, &mut sig_vars, &mut || {
-                    let v = self.next_tyvar;
-                    self.next_tyvar += 1;
-                    ValueTy::Var(v)
-                })
+                crate::types::infer::sig_ty_to_vty(
+                    env,
+                    self.module,
+                    te,
+                    &bindings,
+                    &mut sig_vars,
+                    &mut || {
+                        let v = self.next_tyvar;
+                        self.next_tyvar += 1;
+                        ValueTy::Var(v)
+                    },
+                )
                 .ok()
             });
             let bound_ty = match &sig_ty {
@@ -7806,9 +7834,14 @@ impl<'a> Lowerer<'a> {
             let remaining_tys: Vec<ValueTy> = arg_tes[call_args.len()..]
                 .iter()
                 .map(|te| {
-                    crate::types::infer::sig_ty_to_vty(env, te, &bindings, &mut vars, &mut || {
-                        self.fresh_sig_var()
-                    })
+                    crate::types::infer::sig_ty_to_vty(
+                        env,
+                        self.module,
+                        te,
+                        &bindings,
+                        &mut vars,
+                        &mut || self.fresh_sig_var(),
+                    )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             self.value_locals.push(scope);
@@ -8620,6 +8653,7 @@ impl<'a> Lowerer<'a> {
                     let arg_reg = self.fresh_value_reg();
                     let param_tys = crate::types::infer::signature_param_tys_conv(
                         self.env,
+                        self.module,
                         &class_var,
                         &cv_subst,
                         sig,
@@ -8871,7 +8905,7 @@ impl<'a> Lowerer<'a> {
             let cv_var = self.next_tyvar;
             self.next_tyvar += 1;
             self.env
-                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                .class_var_solved_ty(self.module, sig, class_var, arg_vty, cv_var, || {
                     let v = self.next_tyvar;
                     self.next_tyvar += 1;
                     ValueTy::Var(v)
@@ -8911,7 +8945,7 @@ impl<'a> Lowerer<'a> {
             let cv_var = self.next_tyvar;
             self.next_tyvar += 1;
             self.env
-                .class_var_solved_ty(sig, class_var, arg_vty, cv_var, || {
+                .class_var_solved_ty(self.module, sig, class_var, arg_vty, cv_var, || {
                     let v = self.next_tyvar;
                     self.next_tyvar += 1;
                     ValueTy::Var(v)
@@ -8943,6 +8977,7 @@ impl<'a> Lowerer<'a> {
         // same position, which is the value the class variable was solved with.
         let sig_params = crate::types::infer::signature_param_tys_conv(
             self.env,
+            self.module,
             class_var,
             &crate::types::infer::ClassVarSubst::Ty(solved.clone()),
             sig,
@@ -9253,6 +9288,7 @@ impl<'a> Lowerer<'a> {
         let cv_subst = crate::types::infer::ClassVarSubst::Ty(cand_ty.clone());
         let param_tys = crate::types::infer::signature_param_tys_conv(
             self.env,
+            self.module,
             &self
                 .class_of(class_name)
                 .map(|c| c.var.clone())
@@ -9540,6 +9576,7 @@ impl<'a> Lowerer<'a> {
         let ret = match sig.as_ref() {
             Some(sig) => crate::types::infer::signature_param_and_result_tys_conv(
                 self.env,
+                self.module,
                 &cv,
                 cv_subst,
                 sig,
@@ -9703,6 +9740,7 @@ impl<'a> Lowerer<'a> {
         };
         let vty = crate::types::infer::signature_param_and_result_tys_conv(
             self.env,
+            self.module,
             &cv,
             &crate::types::infer::ClassVarSubst::Ty(solved),
             &sig,
@@ -9874,6 +9912,7 @@ impl<'a> Lowerer<'a> {
         let (param_tys, result_ty) = match &sig {
             Some(sig) => crate::types::infer::signature_param_and_result_tys_conv(
                 self.env,
+                self.module,
                 &plan.class_var,
                 &subst,
                 sig,
@@ -11510,8 +11549,15 @@ impl<'a> Lowerer<'a> {
             next += 1;
             ValueTy::Var(u32::MAX - next)
         };
-        crate::types::infer::sig_ty_to_vty(self.env, sig, &HashMap::new(), &mut vars, &mut fresh)
-            .ok()
+        crate::types::infer::sig_ty_to_vty(
+            self.env,
+            self.module,
+            sig,
+            &HashMap::new(),
+            &mut vars,
+            &mut fresh,
+        )
+        .ok()
     }
 
     /// The numeric leaf a definition's own signature declares as its RESULT
@@ -12978,7 +13024,7 @@ impl<'a> Lowerer<'a> {
                 // result constructor.
                 let scrut_ctor = self.static_scrutinee_ctor_impl(scrutinee, visited)?;
                 for arm in arms {
-                    if let Pattern::Ctor(c, _) = arm.pattern.strip_bang() {
+                    if let Pattern::Ctor(c, _, _) = arm.pattern.strip_bang() {
                         if c == &scrut_ctor {
                             // A guarded arm's result constructor is NOT
                             // statically known (the guard may fail at runtime),
@@ -13159,7 +13205,7 @@ impl<'a> Lowerer<'a> {
             let ctor = match arm.pattern.strip_bang() {
                 // A newtype constructor belongs to no sum: it must not enter the
                 // candidate intersection (and must not be reported as unknown).
-                Pattern::Ctor(c, _) if self.env.newtype_of_ctor(c).is_none() => c,
+                Pattern::Ctor(c, _, _) if self.env.newtype_of_ctor(c).is_none() => c,
                 _ => continue,
             };
             let per_ctor: Vec<String> = self
@@ -13214,7 +13260,7 @@ impl<'a> Lowerer<'a> {
         let selected = arms
             .iter()
             .position(|arm| match arm.pattern.strip_bang() {
-                Pattern::Ctor(c, _) => c == cname,
+                Pattern::Ctor(c, _, _) => c == cname,
                 Pattern::Var(_) | Pattern::Wild => true,
                 _ => false,
             })
@@ -13252,7 +13298,7 @@ impl<'a> Lowerer<'a> {
                 self.lower_value(body)
             }
             Pattern::Wild => self.lower_value(body),
-            Pattern::Ctor(ctor, args) => {
+            Pattern::Ctor(ctor, _, args) => {
                 let ctor_idx = ctors.iter().position(|(c, _)| c == ctor).ok_or_else(|| {
                     CompileError::Type {
                         msg: format!("unknown constructor `{ctor}` for `{sum_name}`"),
@@ -13465,7 +13511,7 @@ impl<'a> Lowerer<'a> {
                 let lit_reg = self.emit_lift_literal(lit_reg);
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
-            Pattern::Ctor(name, args) => {
+            Pattern::Ctor(name, _, args) => {
                 // A NEWTYPE constructor pattern is an unconditional UNWRAP: the
                 // wrapper has one constructor, so there is no tag to compare and
                 // no failure branch. `ValueUnwrap` is the same instruction the
@@ -13698,7 +13744,7 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         match arm.pattern.strip_bang() {
-            Pattern::Ctor(name, args) if args.len() == 1 => {
+            Pattern::Ctor(name, _, args) if args.len() == 1 => {
                 let wrapper = self.env.newtype_of_ctor(name)?;
                 Some((wrapper.to_string(), args[0].strip_bang().clone()))
             }

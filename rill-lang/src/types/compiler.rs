@@ -173,11 +173,12 @@ pub fn st_family_instances() -> Vec<crate::ast::Decl> {
     let pair_pat = |x: &str, y: &str| {
         Pattern::Ctor(
             crate::types::ty::tuple_ctor_name(2),
+            0,
             vec![Pattern::Var(x.to_string()), Pattern::Var(y.to_string())],
         )
     };
     let con_pat =
-        |c: &str, v: &str| Pattern::Ctor(c.to_string(), vec![Pattern::Var(v.to_string())]);
+        |c: &str, v: &str| Pattern::Ctor(c.to_string(), 0, vec![Pattern::Var(v.to_string())]);
 
     // fmap g m = case m of { ST run -> ST (\s -> case run s of { (st,a) -> (st, g a) }) }
     let fmap_body = lam(

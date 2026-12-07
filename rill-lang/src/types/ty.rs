@@ -6761,7 +6761,11 @@ impl TypeEnv {
             let head_ty = self.instance_head_vty(instance, &mut fresh);
             let subst = crate::types::infer::ClassVarSubst::Ty(head_ty.clone());
             let (params, ret) = crate::types::infer::signature_param_and_result_tys_conv(
-                self, class_var, &subst, sig, &mut fresh,
+                self,
+                // The reader's module: the signature text is being instantiated
+                // AT this call, and every name in it resolves where the call is
+                // made — the same scope `instances_of(class, from)` selects in.
+                from, class_var, &subst, sig, &mut fresh,
             );
             let mut unify = crate::types::Subst::default();
             let mut ok = true;
@@ -6874,6 +6878,7 @@ impl TypeEnv {
 
     pub(crate) fn class_var_solved_ty(
         &self,
+        from: ModuleId,
         sig: &crate::ast::TypeExpr,
         class_var: &str,
         selector_ty: &ValueTy,
@@ -6890,8 +6895,14 @@ impl TypeEnv {
             crate::ast::TypeExpr::TFunc(args, _) => args.get(idx)?,
             _ => return None,
         };
-        let pattern =
-            crate::types::infer::class_var_pattern_vty(self, class_var, class_var_var, arg, fresh);
+        let pattern = crate::types::infer::class_var_pattern_vty(
+            self,
+            from,
+            class_var,
+            class_var_var,
+            arg,
+            fresh,
+        );
         let mut subst = Subst::default();
         // The value side spells a concrete constructor application `App`
         // (builtin ctor) or `Data`/`Newtype` (declared shape), while an instance
@@ -8743,6 +8754,86 @@ impl TypeEnv {
         }
     }
 
+    /// The SUM a constructor belongs to, as declared in `owner` — the module
+    /// whose text wrote the pattern.
+    ///
+    /// A constructor pattern DENOTES an entity (§5.5.2), so the declaration that
+    /// owns it is the one in the module that wrote it. Resolving the spelling in
+    /// the reader's scope instead let a user `data Tuple2 = MyPair Double`
+    /// answer for the Prelude's own `(st, a)` — measured, and the reason every
+    /// method with a pair pattern failed.
+    ///
+    /// `owner` is `ModuleId::default()` when the node carries no stamp (a
+    /// compiler-built tree before adoption), in which case there is nothing to
+    /// honour and the caller falls back to its own scoped walk.
+    pub fn own_ctor_sum(&self, ctor: &str, owner: ModuleId) -> Option<(String, ValueTy)> {
+        let syms = self.symbols.get(&owner)?;
+        let keys: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
+        for key in keys {
+            let Ok(binding) = syms.declared.get(key).ok_or(()) else {
+                continue;
+            };
+            if key.1 != NameSpace::TyCon {
+                continue;
+            }
+            let NameKind::Sum { data, .. } = &binding.kind else {
+                continue;
+            };
+            if data.constructor(ctor).is_some() {
+                return Some((key.0.clone(), ValueTy::Con(self.intern(&key.0), Vec::new())));
+            }
+        }
+        None
+    }
+
+    /// The payload types of `ctor` as declared in `owner`.
+    pub fn constructor_payload_at(&self, ctor: &str, owner: ModuleId) -> Option<Vec<ValueTy>> {
+        let syms = self.symbols.get(&owner)?;
+        for ((name, space), binding) in &syms.declared {
+            let _ = name;
+            if *space != NameSpace::TyCon {
+                continue;
+            }
+            let NameKind::Sum { data, .. } = &binding.kind else {
+                continue;
+            };
+            if let Some(fields) = data.fields_of(ctor) {
+                return Some(fields.iter().map(|f| f.ty.clone()).collect());
+            }
+        }
+        None
+    }
+
+    /// The declared shape a TYPED NAME denotes, looked up by the module the
+    /// name was WRITTEN in.
+    ///
+    /// `data_of(name, from)` re-resolves the SPELLING in `from`'s scope, so a
+    /// user declaration of the same name can answer for a type the caller
+    /// already had in hand. A `ValueTy::Con` is such a handle: it names a
+    /// constructor application, and the module that wrote THAT type is the one
+    /// whose declaration it denotes (Haskell 2010 §5.5.2 — `<module>.<name>` is
+    /// the entity identity).
+    ///
+    /// MEASURED, and this is the whole OD-158 family: with
+    /// `data Tuple2 = MyPair Double` in a program, the Prelude's own
+    /// `Monad IO` body — `case p of { (st, a) -> … }` — was read against the
+    /// USER's one-field type and reported `cannot unify Tuple2 with (State#
+    /// World, a)`; the ST bind and `fmap` failed the same way. Every METHOD
+    /// carrying a pair pattern broke, not just `(>>=)`: the lookup was by
+    /// spelling, and the spelling was overloaded.
+    pub fn data_of_at(&self, name: &str, owner: ModuleId) -> Option<&DataInfo> {
+        match &self
+            .symbols
+            .get(&owner)?
+            .declared
+            .get(&(name.to_string(), NameSpace::TyCon))?
+            .kind
+        {
+            NameKind::Sum { data: d, .. } => Some(d),
+            _ => None,
+        }
+    }
+
     /// The declared DATA shape `name` has in the module that DECLARES it.
     ///
     /// A single-module lookup: it never follows imports. Used when a caller
@@ -9096,6 +9187,16 @@ impl TypeEnv {
     /// Whether `name` declares a signature.
     pub fn is_signature(&self, name: &str) -> bool {
         self.signature(name).is_some()
+    }
+
+    /// [`Self::alias_target`] as `from` sees the name.
+    pub fn alias_target_in<'a>(&'a self, name: &'a str, from: ModuleId) -> Option<&'a TypeExpr> {
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .find_map(|b| match &b.kind {
+                NameKind::Alias(t) => Some(t),
+                _ => None,
+            })
     }
 
     pub fn alias_target<'a>(&'a self, name: &'a str) -> Option<&'a TypeExpr> {
@@ -11281,6 +11382,92 @@ impl TypeEnv {
     /// declared type is a TYPE VARIABLE and also returns `None` here: it
     /// resolves to a fresh unification variable, which is the caller's job
     /// (see [`Self::is_type_name`], the predicate that separates the two cases).
+    /// [`Self::vty_of_name`], resolved in `from`'s SCOPE.
+    ///
+    /// The plain version asks [`Self::type_entry`], which is the name-space
+    /// answer for the whole compilation rather than for one module's scope — so
+    /// with two declarations of one spelling it can answer either. A type
+    /// EXPRESSION belongs to the module that wrote it (Haskell 2010 §5.5.2), so
+    /// a signature converted on behalf of `from` must ask there.
+    ///
+    /// MEASURED: `newtype IO a = IO (State# World -> Tuple2 (State# World) a)`
+    /// is written in the Prelude; converting that field's `Tuple2` through the
+    /// unscoped lookup answered a USER's `data Tuple2 = MyPair Double` (arity 0,
+    /// so `Con(Tuple2, [])`), and the Prelude's own `(>>=)` then failed with
+    /// `cannot unify Tuple2 with (State# World, a)`.
+    pub fn vty_of_name_in(&self, name: &str, from: ModuleId) -> Option<ValueTy> {
+        // A synonym denotes whatever its target denotes; the chain is followed
+        // in ONE scope, since the alias and its target were written together.
+        if let Some(target) = self.alias_target_in(name, from) {
+            return self.vty_of_expr_at_in(target, 0, from);
+        }
+        match self.type_entry_in(name, from)? {
+            TypeEntry::Scalar(vty) => Some(vty),
+            TypeEntry::Alias(target) => self.vty_of_name_in(&target, from),
+            TypeEntry::Newtype => {
+                let args: Vec<ValueTy> = match self.type_ctor_arity_in(name, from) {
+                    Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
+                    _ => Vec::new(),
+                };
+                Some(ValueTy::Con(self.intern(name), args))
+            }
+            // THE ARITY COMES FROM THE DECLARATION IN `from`'s SCOPE.
+            //
+            // This is the measured defect: a bare type name answered
+            // `Con(name, [])` regardless of the type's arity, so the Prelude's
+            // `Tuple2 (State# World) a` collapsed to `Con(Tuple2, [])` and the
+            // right-hand side of the same unification was the real pair.
+            TypeEntry::TypeCtor { .. } => {
+                let arity = self.type_ctor_arity_in(name, from);
+                let args: Vec<ValueTy> = match arity {
+                    Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
+                    _ => Vec::new(),
+                };
+                Some(ValueTy::Con(self.intern(name), args))
+            }
+            TypeEntry::Variable => None,
+        }
+    }
+
+    /// [`Self::vty_of_expr_at`] in `from`'s scope.
+    fn vty_of_expr_at_in(&self, te: &TypeExpr, depth: usize, from: ModuleId) -> Option<ValueTy> {
+        if depth > MAX_VALUE_RESOLVE_DEPTH {
+            return None;
+        }
+        match te {
+            TypeExpr::TName(n) => {
+                if !self.is_alias(n) {
+                    return self.vty_of_name_in(n, from);
+                }
+                let target = self.alias_final_expr(n)?;
+                match target {
+                    TypeExpr::TName(final_name) => self.vty_of_name_in(final_name, from),
+                    other => self.vty_of_expr_at_in(other, depth + 1, from),
+                }
+            }
+            TypeExpr::TApp(head, args) => {
+                let head_ty = self.vty_of_name_in(head, from)?;
+                let arg_tys: Vec<ValueTy> = args
+                    .iter()
+                    .map(|a| self.vty_of_expr_at_in(a, depth + 1, from))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(match head_ty {
+                    ValueTy::Con(sym, _) => ValueTy::Con(sym, arg_tys),
+                    other => other,
+                })
+            }
+            TypeExpr::TFunc(args, ret) => {
+                let mut cur = self.vty_of_expr_at_in(ret, depth + 1, from)?;
+                for a in args.iter().rev() {
+                    let at = self.vty_of_expr_at_in(a, depth + 1, from)?;
+                    cur = ValueTy::thunk(at, cur);
+                }
+                Some(cur)
+            }
+            _ => None,
+        }
+    }
+
     pub fn vty_of_name(&self, name: &str) -> Option<ValueTy> {
         // A synonym denotes whatever its target EXPRESSION denotes, so a
         // parameterized target resolves as an application (`type Rational =

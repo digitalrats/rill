@@ -16,7 +16,7 @@ pub(crate) fn pattern_vars(p: &Pattern) -> Vec<String> {
     let mut out = Vec::new();
     match p {
         Pattern::Var(n) => out.push(n.clone()),
-        Pattern::Ctor(_, args) => {
+        Pattern::Ctor(_, _, args) => {
             for a in args {
                 out.extend(pattern_vars(a));
             }
@@ -225,7 +225,7 @@ fn pattern_binds(pattern: &crate::ast::Pattern, name: &str) -> bool {
     match pattern {
         crate::ast::Pattern::Var(n) => n == name,
         crate::ast::Pattern::Bang(inner) => pattern_binds(inner, name),
-        crate::ast::Pattern::Ctor(_, args) => args.iter().any(|a| pattern_binds(a, name)),
+        crate::ast::Pattern::Ctor(_, _, args) => args.iter().any(|a| pattern_binds(a, name)),
         _ => false,
     }
 }

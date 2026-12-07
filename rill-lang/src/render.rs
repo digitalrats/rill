@@ -887,7 +887,7 @@ fn render_pattern(p: &Pattern, buf: &mut String) {
         Pattern::LitCh(c) => {
             write!(buf, "'{c}'").ok();
         }
-        Pattern::Ctor(n, args) => {
+        Pattern::Ctor(n, _, args) => {
             write!(buf, "{n}").ok();
             for a in args {
                 write!(buf, " ").ok();
@@ -910,7 +910,7 @@ fn render_pattern(p: &Pattern, buf: &mut String) {
 /// because an unparenthesized `Just !Left y` would attach the bang to the whole
 /// `Left` application at re-parse.
 fn render_pattern_nested(p: &Pattern, buf: &mut String) {
-    if let Pattern::Ctor(_, args) = p.strip_bang() {
+    if let Pattern::Ctor(_, _, args) = p.strip_bang() {
         if !args.is_empty() {
             write!(buf, "(").ok();
             render_pattern(p, buf);

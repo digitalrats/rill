@@ -1143,6 +1143,7 @@ fn given_routes_to_method(ctx: &Ctx, name: &str, selector_ty: &ValueTy) -> bool 
         let mut next = 0u32;
         let pattern = crate::types::infer::class_var_pattern_vty(
             &ctx.env,
+            ctx.module,
             &class_var,
             id,
             arg_te,
@@ -1191,10 +1192,14 @@ fn infer_method_under_given(
     span: Span,
 ) -> Result<ArrowTy, CompileError> {
     let cv_subst = ClassVarSubst::Ty(given.abstract_ty(&ctx.env));
-    let (param_tys, ret) =
-        signature_param_and_result_tys_conv(&ctx.env, class_var, &cv_subst, sig, || {
-            ValueTy::Var(ctx.bump())
-        });
+    let (param_tys, ret) = signature_param_and_result_tys_conv(
+        &ctx.env,
+        ctx.module,
+        class_var,
+        &cv_subst,
+        sig,
+        || ValueTy::Var(ctx.bump()),
+    );
     let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
     apply_args_curried(ctx, &param_tys, &ret, args, span, "method", ArgUnify::Exact)
 }
@@ -2696,6 +2701,7 @@ pub enum ClassVarSubst {
 /// `Tuple2 Int Int` → `i := Int`).
 pub(crate) fn class_var_pattern_vty(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     class_var: &str,
     class_var_var: TypeVarId,
     te: &crate::ast::TypeExpr,
@@ -2704,6 +2710,7 @@ pub(crate) fn class_var_pattern_vty(
     let mut vars: HashMap<String, ValueTy> = HashMap::new();
     conv(
         env,
+        from,
         class_var,
         &ClassVarSubst::Var(class_var_var),
         &mut vars,
@@ -2892,7 +2899,7 @@ pub(crate) fn method_dispatch_key(
     let class_arity = env.class_of(class_name, from).map(|c| c.arity).unwrap_or(0);
     if class_arity == 0 {
         let solved = env
-            .class_var_solved_ty(sig, class_var, selector_ty, class_var_var, fresh)
+            .class_var_solved_ty(from, sig, class_var, selector_ty, class_var_var, fresh)
             .or_else(|| {
                 // No parameter mentions the class variable, so the variable can
                 // only be the method's RESULT — and only when the result IS the
@@ -3035,14 +3042,21 @@ pub(crate) fn first_arg_solves_class_var(
         ValueTy::Var(next)
     };
     let key = if info.arity == 0 {
-        env.class_var_solved_ty(&sig, &class_var, selector_ty, CLASS_VAR_MARKER, &mut fresh)
-            .and_then(|solved| {
-                debug_assert!(
-                    !value_has_var(&solved, CLASS_VAR_MARKER),
-                    "the class-variable marker leaked into a method dispatch key"
-                );
-                crate::types::ty::value_type_key(env, &solved)
-            })
+        env.class_var_solved_ty(
+            from,
+            &sig,
+            &class_var,
+            selector_ty,
+            CLASS_VAR_MARKER,
+            &mut fresh,
+        )
+        .and_then(|solved| {
+            debug_assert!(
+                !value_has_var(&solved, CLASS_VAR_MARKER),
+                "the class-variable marker leaked into a method dispatch key"
+            );
+            crate::types::ty::value_type_key(env, &solved)
+        })
     } else {
         // A constructor class (`Functor f`) dispatches by the container head.
         env.type_name_of_vty(selector_ty)
@@ -3066,7 +3080,9 @@ fn signature_param_tys(
     sig: &crate::ast::TypeExpr,
 ) -> Vec<ValueTy> {
     let env = &ctx.env;
-    signature_param_tys_conv(env, class_var, subst, sig, || ValueTy::Var(ctx.bump()))
+    signature_param_tys_conv(env, ctx.module, class_var, subst, sig, || {
+        ValueTy::Var(ctx.bump())
+    })
 }
 
 /// [`signature_param_tys`] usable from lowering (no `Ctx`): `fresh` supplies
@@ -3074,12 +3090,13 @@ fn signature_param_tys(
 /// method-call arguments (`bind mx (fn x -> return x)`).
 pub(crate) fn signature_param_tys_conv(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     class_var: &str,
     subst: &ClassVarSubst,
     sig: &crate::ast::TypeExpr,
     fresh: impl FnMut() -> ValueTy,
 ) -> Vec<ValueTy> {
-    signature_param_and_result_tys_conv(env, class_var, subst, sig, fresh).0
+    signature_param_and_result_tys_conv(env, from, class_var, subst, sig, fresh).0
 }
 
 /// [`signature_param_tys_conv`] plus the method's RESULT type, computed in the
@@ -3092,6 +3109,7 @@ pub(crate) fn signature_param_tys_conv(
 /// `None` when the signature is not a function type (a nullary method).
 pub(crate) fn signature_param_and_result_tys_conv(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     class_var: &str,
     subst: &ClassVarSubst,
     sig: &crate::ast::TypeExpr,
@@ -3112,13 +3130,15 @@ pub(crate) fn signature_param_and_result_tys_conv(
         crate::ast::TypeExpr::TFunc(args, ret) if !args.is_empty() => {
             let params: Vec<ValueTy> = args
                 .iter()
-                .map(|a| conv(env, class_var, subst, &mut vars, &mut fresh, a))
+                .map(|a| conv(env, from, class_var, subst, &mut vars, &mut fresh, a))
                 .collect();
-            let result = conv(env, class_var, subst, &mut vars, &mut fresh, ret);
+            let result = conv(env, from, class_var, subst, &mut vars, &mut fresh, ret);
             (params, Some(result))
         }
         other => (
-            vec![conv(env, class_var, subst, &mut vars, &mut fresh, other)],
+            vec![conv(
+                env, from, class_var, subst, &mut vars, &mut fresh, other,
+            )],
             None,
         ),
     }
@@ -3136,6 +3156,7 @@ pub(crate) fn signature_param_and_result_tys_conv(
 /// field keeps for a free lowercase name.
 fn conv(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     class_var: &str,
     class_var_subst: &ClassVarSubst,
     vars: &mut HashMap<String, ValueTy>,
@@ -3161,7 +3182,7 @@ fn conv(
             ClassVarSubst::Ty(t) => t.clone(),
             ClassVarSubst::Var(id) => ValueTy::Var(*id),
         },
-        crate::ast::TypeExpr::TName(n) => match env.type_entry(n) {
+        crate::ast::TypeExpr::TName(n) => match env.type_entry_in(n, from) {
             Some(TypeEntry::Variable) | None => vars.entry(n.clone()).or_insert_with(fresh).clone(),
             // A DECLARED name resolves to its registered SHAPE, and a shape's
             // parameters are PLACEHOLDERS — `List` is `Con(crate::types::ty::LIST_TY, [Var(1)])`.
@@ -3178,7 +3199,7 @@ fn conv(
             // read, which is what "a shape is a template" has to mean; the
             // placeholder ids never reach the unifier.
             Some(_) => {
-                let shape = resolve_type_name(env, n);
+                let shape = resolve_type_name(env, from, n);
                 let mut bindings: HashMap<u32, ValueTy> = HashMap::new();
                 freshen_placeholders(&shape, &mut bindings, fresh)
             }
@@ -3186,7 +3207,7 @@ fn conv(
         crate::ast::TypeExpr::TApp(head, args) if head == class_var => {
             let vargs: Vec<ValueTy> = args
                 .iter()
-                .map(|a| conv(env, class_var, class_var_subst, vars, fresh, a))
+                .map(|a| conv(env, from, class_var, class_var_subst, vars, fresh, a))
                 .collect();
             match class_var_subst {
                 ClassVarSubst::Ctor(ctor, lead) => {
@@ -3202,7 +3223,7 @@ fn conv(
                         // `Newtype` against a `Con` and fail.
                         env.ctor_application(ctor, lead.iter().cloned().chain(vargs).collect())
                     } else {
-                        resolve_type_name(env, ctor)
+                        resolve_type_name(env, from, ctor)
                     }
                 }
                 // The class variable is a fully applied type used as a
@@ -3262,7 +3283,7 @@ fn conv(
                 };
                 let vargs: Vec<ValueTy> = args
                     .iter()
-                    .map(|a| conv(env, class_var, class_var_subst, vars, fresh, a))
+                    .map(|a| conv(env, from, class_var, class_var_subst, vars, fresh, a))
                     .collect();
                 return ValueTy::TyConApp(id, vargs);
             }
@@ -3275,25 +3296,25 @@ fn conv(
             let (head, args) = env.expand_alias_head(head, args.clone());
             let vargs: Vec<ValueTy> = args
                 .iter()
-                .map(|a| conv(env, class_var, class_var_subst, vars, fresh, a))
+                .map(|a| conv(env, from, class_var, class_var_subst, vars, fresh, a))
                 .collect();
             // A buffer CHANNEL constructor is the buffer value type — the one
             // representation, carrying the checked element.
             env.ctor_application(&head, vargs)
         }
         crate::ast::TypeExpr::TFunc(args, ret) => {
-            let mut ty = conv(env, class_var, class_var_subst, vars, fresh, ret);
+            let mut ty = conv(env, from, class_var, class_var_subst, vars, fresh, ret);
             for a in args.iter().rev() {
-                let arg = conv(env, class_var, class_var_subst, vars, fresh, a);
+                let arg = conv(env, from, class_var, class_var_subst, vars, fresh, a);
                 ty = ValueTy::thunk(arg, ty);
             }
             ty
         }
         crate::ast::TypeExpr::TForall(_, inner) => {
-            conv(env, class_var, class_var_subst, vars, fresh, inner)
+            conv(env, from, class_var, class_var_subst, vars, fresh, inner)
         }
         crate::ast::TypeExpr::TConstrained(_, inner) => {
-            conv(env, class_var, class_var_subst, vars, fresh, inner)
+            conv(env, from, class_var, class_var_subst, vars, fresh, inner)
         }
     }
 }
@@ -3301,8 +3322,16 @@ fn conv(
 /// The value type a registry-confirmed type name denotes. The name is already
 /// known to be a type ([`TypeEnv::type_entry`]); a registry hit that cannot be
 /// spelled as a value type degrades to its nominal form rather than panicking.
-fn resolve_type_name(env: &TypeEnv, name: &str) -> ValueTy {
-    env.vty_of_name(name)
+/// The value type a registry-confirmed name denotes, IN `from`'s SCOPE.
+///
+/// A type expression belongs to the module whose text holds it (Haskell 2010
+/// §5.5.2), so a signature converted on behalf of `from` must ask THERE.
+/// MEASURED: the Prelude's own `newtype IO a = IO (State# World -> Tuple2
+/// (State# World) a)` collapsed to `Con(Tuple2, [])` when a program declared
+/// `data Tuple2 = MyPair Double`, and the Prelude's `(>>=)` then failed with
+/// `cannot unify Tuple2 with (State# World, a)`.
+fn resolve_type_name(env: &TypeEnv, from: crate::types::ty::ModuleId, name: &str) -> ValueTy {
+    env.vty_of_name_in(name, from)
         .unwrap_or_else(|| ValueTy::Con(env.intern(name), vec![]))
 }
 
@@ -4011,10 +4040,14 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
             &ctx.type_var_bindings,
             || ValueTy::Var(ctx.bump()),
         );
-        let (_, ret) =
-            signature_param_and_result_tys_conv(&ctx.env, class_var, &cv_subst, sig, || {
-                ValueTy::Var(ctx.bump())
-            });
+        let (_, ret) = signature_param_and_result_tys_conv(
+            &ctx.env,
+            ctx.module,
+            class_var,
+            &cv_subst,
+            sig,
+            || ValueTy::Var(ctx.bump()),
+        );
         return Ok(ret.unwrap_or_else(|| ctx.fresh_vty()));
     }
     ctx.method_lifting.insert(key.clone());
@@ -4025,6 +4058,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // dies with it, so two inlinings at the same nesting level (or a nested one
     // sharing a name like `a`/`s`) can no longer overwrite each other.
     ctx.push_head_bindings();
+
     let saved_locals = ctx.locals.clone();
     // The instance body's OWN bindings (`let p = …`, `let q = …`) are LOCAL to
     // this inline. Without this save/restore they stay in `ctx.decls` after the
@@ -4113,6 +4147,7 @@ fn inline_instance_body(ctx: &mut Ctx, call: InlineCall<'_>) -> Result<ValueTy, 
     // `return ()` the signature says `a` and the argument says `Void`; the body's
     // result is `m a`, so without this unification `IO (Var)` is produced where
     // the program means `IO ()`.
+
     if param_bindings == ParamBindings::Signature {
         for (i, av) in arg_vtys.iter().enumerate() {
             if let Some(p) = params.get(i) {
@@ -4406,13 +4441,15 @@ type DefSigTys = (Vec<ValueTy>, ValueTy, HashMap<String, ValueTy>);
 /// Returns the variable map too: it is where the constraint discharge reads the
 /// solved class variable (`i → Int`).
 fn decl_sig_tys(ctx: &mut Ctx, sig: &crate::ast::TypeExpr) -> Result<DefSigTys, CompileError> {
+    let module = ctx.module;
     let env = &ctx.env;
-    decl_sig_tys_conv(env, sig, || ValueTy::Var(ctx.bump()))
+    decl_sig_tys_conv(env, module, sig, || ValueTy::Var(ctx.bump()))
 }
 
 /// [`decl_sig_tys`] without a `Ctx`: `fresh` supplies fresh variables.
 fn decl_sig_tys_conv(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     sig: &crate::ast::TypeExpr,
     mut fresh: impl FnMut() -> ValueTy,
 ) -> Result<DefSigTys, CompileError> {
@@ -4427,9 +4464,9 @@ fn decl_sig_tys_conv(
     let subst = ClassVarSubst::Ctor(String::new(), Vec::new());
     let params: Vec<ValueTy> = arg_tes
         .iter()
-        .map(|a| conv(env, "", &subst, &mut vars, &mut fresh, a))
+        .map(|a| conv(env, from, "", &subst, &mut vars, &mut fresh, a))
         .collect();
-    let ret = conv(env, "", &subst, &mut vars, &mut fresh, ret_te);
+    let ret = conv(env, from, "", &subst, &mut vars, &mut fresh, ret_te);
     Ok((params, ret, vars))
 }
 
@@ -4693,17 +4730,19 @@ pub(crate) fn bind_sig_type_vars(
 /// unification variables, shared by name through `vars`.
 pub(crate) fn sig_ty_to_vty(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     te: &crate::ast::TypeExpr,
     bindings: &HashMap<String, ValueTy>,
     vars: &mut HashMap<String, ValueTy>,
     fresh: &mut dyn FnMut() -> ValueTy,
 ) -> Result<ValueTy, CompileError> {
     env.check_type_kind(te, Span::new(0, 0))?;
-    Ok(sig_ty_to_vty_inner(env, te, bindings, vars, fresh))
+    Ok(sig_ty_to_vty_inner(env, from, te, bindings, vars, fresh))
 }
 
 fn sig_ty_to_vty_inner(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     te: &crate::ast::TypeExpr,
     bindings: &HashMap<String, ValueTy>,
     vars: &mut HashMap<String, ValueTy>,
@@ -4739,7 +4778,7 @@ fn sig_ty_to_vty_inner(
     } else {
         ClassVarSubst::Ctor(String::new(), Vec::new())
     };
-    conv(env, "", &subst, vars, fresh, te)
+    conv(env, from, "", &subst, vars, fresh, te)
 }
 
 /// Validate every instance's method bodies at compile time, even when the
@@ -4931,7 +4970,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
                 (Some(cv), Some(sig)) => signature_param_tys(ctx, &cv, &cv_subst, &sig),
                 _ => params
                     .iter()
-                    .map(|_| resolve_type_name(&ctx.env, &ty_name))
+                    .map(|_| resolve_type_name(&ctx.env, ctx.module, &ty_name))
                     .collect(),
             };
             // The method body's EXPECTED result type (from the signature's
@@ -4939,9 +4978,14 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // calls inside (`pure x = return x`) resolve by it.
             let body_expected = match (class_var, method_sig) {
                 (Some(cv), Some(crate::ast::TypeExpr::TFunc(_, ret))) => Some(
-                    signature_param_tys_conv(&ctx.env, &cv, &cv_subst, ret.as_ref(), || {
-                        ValueTy::Var(ctx.bump())
-                    })
+                    signature_param_tys_conv(
+                        &ctx.env,
+                        ctx.module,
+                        &cv,
+                        &cv_subst,
+                        ret.as_ref(),
+                        || ValueTy::Var(ctx.bump()),
+                    )
                     .first()
                     .cloned()
                     .unwrap_or(ValueTy::double_ty(&ctx.env)),
@@ -8521,7 +8565,7 @@ fn bind_pattern(
             Ok(())
         }
         Pattern::Wild => Ok(()),
-        Pattern::Ctor(name, args) => {
+        Pattern::Ctor(name, owner, args) => {
             // A NEWTYPE constructor is not a sum constructor: `newtype N = P`
             // has exactly one constructor, so matching it is an unconditional
             // UNWRAP, not a tag comparison. Resolving it through
@@ -8569,6 +8613,7 @@ fn bind_pattern(
             // it is itself a sum, else the caller's fallback (top-level wire
             // scrutinees whose type is still a fresh var).
             let resolved = ctx.subst.resolve_value(vty);
+
             let sum_name = match &resolved {
                 // ANY declared type can be pattern-matched, including a
                 // product: its single constructor is a constructor like any
@@ -8802,7 +8847,7 @@ fn check_scalar_pattern(
             &mut ctx.subst,
             arm_span,
         ),
-        Pattern::Ctor(_, _) => Err(CompileError::Type {
+        Pattern::Ctor(_, _, _) => Err(CompileError::Type {
             msg: "constructor pattern requires a sum scrutinee".into(),
             span: arm_span,
         }),
@@ -8854,7 +8899,7 @@ fn check_exhaustive_sum(
     let mentioned: Vec<&str> = arms
         .iter()
         .filter_map(|a| match a.pattern.strip_bang() {
-            Pattern::Ctor(n, _) => Some(n.as_str()),
+            Pattern::Ctor(n, _, _) => Some(n.as_str()),
             _ => None,
         })
         .collect();
@@ -8882,7 +8927,7 @@ fn check_exhaustive_sum(
             continue;
         }
         match a.pattern.strip_bang() {
-            Pattern::Ctor(name, _) => {
+            Pattern::Ctor(name, _, _) => {
                 covered.insert(name.as_str());
             }
             Pattern::Wild | Pattern::Var(_) => has_wild = true,
@@ -8923,13 +8968,14 @@ fn check_exhaustive_sum(
 /// types but wrong for an annotation — `e :: a` mentions a type variable, not
 /// a type `a`.
 fn annot_type_vty(ctx: &mut Ctx, te: &crate::ast::TypeExpr) -> ValueTy {
+    let module = ctx.module;
     let env = &ctx.env;
     let mut vars: HashMap<String, ValueTy> = HashMap::new();
     // No class variable is special in an expression annotation: a context's
     // variables are ordinary type variables until a call site solves them.
     let subst = ClassVarSubst::Ctor(String::new(), Vec::new());
     let mut fresh = || ValueTy::Var(ctx.bump());
-    conv(env, "", &subst, &mut vars, &mut fresh, te)
+    conv(env, module, "", &subst, &mut vars, &mut fresh, te)
 }
 
 fn infer_expr(ctx: &mut Ctx, e: &Expr) -> Result<ArrowTy, CompileError> {
@@ -9617,7 +9663,7 @@ fn infer_expr_expected(
             // instead of failing before the Newtype arm can run.
             let pre_newtype: Option<ValueTy> =
                 arms.iter().find_map(|a| match a.pattern.strip_bang() {
-                    Pattern::Ctor(name, _) if ctx.env.newtype_of_ctor(name).is_some() => {
+                    Pattern::Ctor(name, _, _) if ctx.env.newtype_of_ctor(name).is_some() => {
                         // The wrapper applied to FRESH variables: a parameterised
                         // newtype (`Box a`) must unify with any payload, not only
                         // with the monomorphic `Box`.
@@ -9630,12 +9676,12 @@ fn infer_expr_expected(
                 });
             let pre_sum: Option<String> = if arms
                 .iter()
-                .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
+                .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
             {
                 let mut candidates: Option<Vec<String>> = None;
                 let mut ok = true;
                 for a in arms {
-                    if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
+                    if let Pattern::Ctor(name, _, _) = a.pattern.strip_bang() {
                         // A newtype constructor is not a sum constructor; it
                         // must not disqualify the sum candidate set.
                         if ctx.env.newtype_of_ctor(name).is_some() {
@@ -9779,7 +9825,7 @@ fn infer_expr_expected(
                 ValueTy::Var(_) => {
                     let mut found: Option<ValueTy> = None;
                     for a in arms {
-                        if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
+                        if let Pattern::Ctor(name, _, _) = a.pattern.strip_bang() {
                             if let Some(wrapper) =
                                 ctx.env.newtype_of_ctor(name).map(|w| w.to_string())
                             {
@@ -9818,12 +9864,12 @@ fn infer_expr_expected(
             // not fall through to the sum resolver, whose `data_types` scan
             // cannot see a newtype and would report it as unknown.
             let has_newtype_arm = arms.iter().any(|a| {
-                matches!(a.pattern.strip_bang(), Pattern::Ctor(n, _) if ctx.env.newtype_of_ctor(n).is_some())
+                matches!(a.pattern.strip_bang(), Pattern::Ctor(n, _, _) if ctx.env.newtype_of_ctor(n).is_some())
             });
             if !has_newtype_arm
                 && arms
                     .iter()
-                    .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _)))
+                    .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
             {
                 // A constructor pattern requires a sum scrutinee. Derive the
                 // sum name from the scrutinee, else from the constructor
@@ -9835,7 +9881,7 @@ fn infer_expr_expected(
                     None => {
                         let mut candidates: Option<Vec<String>> = None;
                         for a in arms {
-                            if let Pattern::Ctor(name, _) = a.pattern.strip_bang() {
+                            if let Pattern::Ctor(name, _, _) = a.pattern.strip_bang() {
                                 // The CANDIDATE SET is names only: this walk asks which
                                 // sums could the arm belong to, so the declaring module
                                 // is not part of the question here.
@@ -9888,18 +9934,33 @@ fn infer_expr_expected(
                 // Builtin sums keep their concrete type args (fresh when the
                 // scrutinee carries none); user sums pin to the monomorphic
                 // `Data`.
-                let pin_ty = match ctx.m().type_ctor_arity(&sum_name) {
-                    Some(arity) => {
-                        let mut args: Vec<ValueTy> = match &scrutinee_vty {
-                            ValueTy::Con(_, a) => a.clone(),
-                            _ => vec![],
-                        };
-                        while args.len() < arity {
-                            args.push(ctx.fresh_vty());
-                        }
-                        ValueTy::Con(ctx.env.intern(&sum_name), args)
+                // THE SCRUTINEE'S OWN ARGUMENTS, never an arity resolved
+                // through a scope that may hold a DIFFERENT declaration of the
+                // same spelling.
+                //
+                // `type_ctor_arity(&sum_name)` asks the READER's scope; with a
+                // program that declares its own `Tuple2`, the Prelude's own
+                // `case p of { (st, a) -> … }` got the USER's arity 0, so the
+                // pin was `Con(Tuple2, [])` against a real `Con(Tuple2, [State#
+                // World, a])` and the error was `cannot unify Tuple2 with
+                // (State# World, a)`.
+                //
+                // The scrutinee is already typed, so its argument list IS the
+                // answer; padding covers a builtin shape that carries fewer.
+                let pin_ty = {
+                    let mut args: Vec<ValueTy> = match &scrutinee_vty {
+                        ValueTy::Con(_, a) => a.clone(),
+                        _ => vec![],
+                    };
+                    let arity = args.len().max(
+                        ctx.env
+                            .type_ctor_arity_in(&sum_name, ctx.module)
+                            .unwrap_or(args.len()),
+                    );
+                    while args.len() < arity {
+                        args.push(ctx.fresh_vty());
                     }
-                    None => ValueTy::Con(ctx.env.intern(&sum_name), vec![]),
+                    ValueTy::Con(ctx.env.intern(&sum_name), args)
                 };
                 unify_value(&ctx.env, &scrutinee_vty, &pin_ty, &mut ctx.subst, *span)?;
                 let result =
@@ -10170,6 +10231,7 @@ fn infer_ref_owned(
                         .into_iter();
                     let (first, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &subst,
                         sig,
@@ -10245,6 +10307,7 @@ fn infer_ref_owned(
                     let mut it = fresh_ids.into_iter();
                     let (_, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &cv_subst,
                         sig,
@@ -10351,6 +10414,7 @@ fn infer_ref_owned(
                         let mut it = fresh_ids.into_iter();
                         let (param_tys, ret) = signature_param_and_result_tys_conv(
                             &ctx.env,
+                            ctx.module,
                             &class_var,
                             &cv_subst0,
                             sig,
@@ -10412,6 +10476,7 @@ fn infer_ref_owned(
                     let cv_subst = ClassVarSubst::Ty(cand_ty);
                     let (arg_tys, ret_ty) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &cv_subst,
                         sig,
@@ -10633,6 +10698,7 @@ fn infer_ref_inner_owned(
                 let mut it = fresh_ids.into_iter();
                 let (param_tys, ret) = signature_param_and_result_tys_conv(
                     &ctx.env,
+                    ctx.module,
                     &class_var,
                     &ClassVarSubst::Var(cv_var),
                     &sig,
@@ -10925,10 +10991,12 @@ fn type_expr_to_vty_inner(
     // `bump` allocates from a `Cell` through a SHARED borrow, so the id supply
     // and `&ctx.env` can be held at once — `fresh_vty` needs `&mut ctx` and
     // would make the two borrows overlap.
+    let module = ctx.module;
     let env: &TypeEnv = &ctx.env;
     let mut fresh = || ValueTy::Var(ctx.bump());
     Ok(conv(
         env,
+        module,
         "",
         &ClassVarSubst::Ctor(String::new(), Vec::new()),
         &mut vars,
@@ -12487,6 +12555,7 @@ fn infer_apply_impl_scoped(
                             let cv_var = ctx.fresh_id();
                             let mut next = ctx.next.get();
                             let solved = ctx.env.class_var_solved_ty(
+                                ctx.module,
                                 sig,
                                 &class_var,
                                 &at_ty,
@@ -12572,6 +12641,7 @@ fn infer_apply_impl_scoped(
                         .into_iter();
                     let (param_tys, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &subst,
                         sig,
@@ -12647,6 +12717,7 @@ fn infer_apply_impl_scoped(
                         .into_iter();
                     let (param_tys, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &subst,
                         sig,
@@ -12758,6 +12829,7 @@ fn infer_apply_impl_scoped(
                     let mut it = fresh_ids.into_iter();
                     let (sig_param_tys, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &cv_subst,
                         sig,
@@ -12906,6 +12978,7 @@ fn infer_apply_impl_scoped(
                     let mut it = fresh_ids.into_iter();
                     let (param_tys, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &ClassVarSubst::Var(cv_var),
                         sig,
@@ -13106,6 +13179,7 @@ fn infer_apply_impl_scoped(
                     };
                     let (param_tys, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &cv_subst,
                         sig,
@@ -13229,6 +13303,7 @@ fn infer_apply_impl_scoped(
                     let mut it = fresh_ids.into_iter();
                     let (param_tys, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &cv_subst,
                         sig,
@@ -13321,6 +13396,7 @@ fn infer_apply_impl_scoped(
                 let body_expected = {
                     let (_p_tys, ret) = signature_param_and_result_tys_conv(
                         &ctx.env,
+                        ctx.module,
                         &class_var,
                         &cv_subst,
                         sig,
@@ -13402,6 +13478,7 @@ fn infer_apply_impl_scoped(
                 let mut it = fresh_ids.into_iter();
                 let (param_tys, ret) = signature_param_and_result_tys_conv(
                     &ctx.env,
+                    ctx.module,
                     &class_var,
                     &ClassVarSubst::Var(cv_var),
                     sig,
@@ -13587,6 +13664,7 @@ fn infer_apply_impl_scoped(
                 .collect();
             let (mut param_tys, result_ty) = signature_param_and_result_tys_conv(
                 &ctx.env,
+                ctx.module,
                 &class_var,
                 &ClassVarSubst::Ctor(ctor.clone(), head_arg_tys),
                 sig,

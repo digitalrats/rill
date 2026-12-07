@@ -256,7 +256,7 @@ fn collect_bound_vars(p: &Pattern, out: &mut Vec<String>) {
         | Pattern::FractionalLit(_, _)
         | Pattern::LitStr(_)
         | Pattern::LitCh(_) => {}
-        Pattern::Ctor(_, ps) => {
+        Pattern::Ctor(_, _, ps) => {
             for p in ps {
                 collect_bound_vars(p, out);
             }
