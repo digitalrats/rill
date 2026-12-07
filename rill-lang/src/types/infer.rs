@@ -10304,7 +10304,28 @@ fn infer_ref_owned(
                     // Keep the class variable live as the expected type itself,
                     // so every later unification of that variable is the
                     // method's class variable.
-                    if let ValueTy::Var(id) = resolved_exp {
+                    // A CONSTRAINT ON A PARTIALLY APPLIED CLASS VARIABLE IS
+                    // STILL A CONSTRAINT.
+                    //
+                    // `arr :: (b -> c) -> a b c` leaves `a` as the HEAD of an
+                    // application, so `resolved_exp` is `TyConApp(a, [b, c])`,
+                    // not a bare `Var`. Recording only the bare form meant no
+                    // residual existed for `Arrow`, and section 4.5.5 — which
+                    // refuses to generalise a constrained, parameterless
+                    // binding — had nothing to refuse.
+                    //
+                    // MEASURED: `lifted = apply (arr (\x -> x * 2.0)) 3.0`
+                    // stayed generalised (`vars = [41, 43]`) with
+                    // `dict_selections` holding `Arrow@MyKleisli(41)` and NO
+                    // residual, so its `m` was open when the body was inlined.
+                    // GHC infers `lifted :: MyKleisli Maybe Double Double` from
+                    // `probe`'s `case`.
+                    let head_var = match &resolved_exp {
+                        ValueTy::Var(id) | ValueTy::TyConVar(id) => Some(*id),
+                        ValueTy::TyConApp(f, _) => Some(*f),
+                        _ => None,
+                    };
+                    if let Some(id) = head_var {
                         ctx.residual.push(Residual {
                             class: class_name.clone(),
                             var: id,
