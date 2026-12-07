@@ -2255,7 +2255,7 @@ impl<'a> Lowerer<'a> {
             // type is erased, so `\x -> x :: T` and `x :: T` must take the same
             // no-thunk path as their inner expression, not spawn a fragment
             // that suspends a value.
-            Expr::Annot { expr, .. } => match expr.as_ref() {
+            Expr::Annot { expr, ty, .. } => match expr.as_ref() {
                 Expr::Ref(..)
                 | Expr::Lambda { .. }
                 | Expr::FractionalLit(_, _, _)
@@ -2264,7 +2264,39 @@ impl<'a> Lowerer<'a> {
                     let (r, _) = self.lower_value_expected(e, expected)?;
                     return Ok(r);
                 }
-                _ => {}
+                // THE ANNOTATION IS THE BODY'S EXPECTATION.
+                //
+                // `x = (f a) :: T` states what the body produces, and the body
+                // is a COMPOUND expression that becomes a fragment. Lowering it
+                // through the thunk path above passed `expected` only to the
+                // lazy forms, so a compound body was suspended with NO expected
+                // type at all.
+                //
+                // MEASURED (`lifted = (apply (arr (\x -> x * 2.0)) 3.0) ::
+                // Maybe Double`, with `instance (Monad m) => Arrow (MyKleisli
+                // m)`): the inline of `arr`'s body arrived with `expected =
+                // None`, so the `return` inside it had no concrete type to name
+                // — while the SAME expression under a `case … of { Just v -> }`
+                // scrutinee arrives with `Some(Maybe Var)` and compiles. GHC
+                // settles the body from the annotation the same way.
+                _ => {
+                    let annotated = crate::types::infer::sig_ty_to_vty(
+                        self.env,
+                        self.module,
+                        ty,
+                        &HashMap::new(),
+                        &mut HashMap::new(),
+                        &mut || {
+                            let v = self.next_tyvar;
+                            self.next_tyvar += 1;
+                            ValueTy::Var(v)
+                        },
+                    )
+                    .ok();
+                    let inner = annotated.or_else(|| expected.cloned());
+                    let (r, _) = self.lower_value_expected(expr, inner.as_ref())?;
+                    return Ok(r);
+                }
             },
             _ => {}
         }
@@ -7865,6 +7897,40 @@ impl<'a> Lowerer<'a> {
                 })
                 .collect()
         };
+        // THE ENCLOSING INSTANCE'S CONTEXT BELONGS TO ITS METHOD'S BODY.
+        //
+        // A method's SIGNATURE does not carry the instance's context:
+        // `arr :: (b -> c) -> a b c` says nothing about `Monad m`, which
+        // `instance (Monad m) => Arrow (MyKleisli m)` declares. So a method
+        // body inlined outside its dictionary slot got an EMPTY map, and a
+        // `return` inside it had no dictionary to name.
+        //
+        // MEASURED (`lifted = (apply (arr (\x -> x * 2.0)) 3.0) :: Maybe
+        // Double`): the slot itself compiled with
+        // `inlining_def = {"Monad": Maybe}` and resolved `return` to `Maybe`,
+        // while this second inline — the `apply` body reaching `arr`'s body —
+        // arrived here with `inlining_def = None` and failed. GHC passes
+        // `$dMonad` as a PARAMETER of the method's body, which is the same fact
+        // expressed once; here the slot's own context is that parameter.
+        let mut inlined_constraints = inlined_constraints;
+        if let Some((_, slot_key, _, elements)) = &self.current_slot {
+            let _ = slot_key;
+            for (eclass, ekey, ety) in elements {
+                if !is_concrete_ty(ety) {
+                    continue;
+                }
+                if self
+                    .env
+                    .instance_of(eclass, ekey.as_str(), self.module)
+                    .is_none()
+                {
+                    continue;
+                }
+                inlined_constraints
+                    .entry(eclass.clone())
+                    .or_insert_with(|| ety.clone());
+            }
+        }
         let saved_inlining = self.inlining_def.replace(inlined_constraints);
         let mut sig_vars: HashMap<String, ValueTy> = HashMap::new();
         let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
