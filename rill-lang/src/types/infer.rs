@@ -7252,15 +7252,21 @@ fn infer_decl_group_inner(
             ctx.push_scope();
             infer_decl_group_scoped(ctx, decl.where_decls(), false)?;
         }
+        // The SELECTIONS this declaration's body made. A selection records the
+        // dictionary a call site chose, and a choice made under a free variable
+        // is not a solution — §4.5.5 must not quantify over it (see
+        // `quantified_vars`).
+        let sel_from = ctx.dict_selections.len();
         let body_ty = infer_decl_body(ctx, decl);
         if where_scope {
             ctx.pop_scope();
         }
         let body_ty = body_ty?;
+        let sel_to = ctx.dict_selections.len().max(sel_from);
         let lam_count = decl_scheme_arity(decl);
         let (vty, constraints) = decl_scheme(ctx, decl, &body_ty, lam_count)?;
         let resolved = ctx.subst.apply(&ArrowTy { vty });
-        let vars = quantified_vars(ctx, decl, &resolved);
+        let vars = quantified_vars(ctx, decl, &resolved, &ctx.dict_selections[sel_from..sel_to]);
         // A constraint is a DICTIONARY PARAMETER, so it needs a variable the
         // scheme actually carries. `decl_scheme` reads the residuals before
         // resolution, where a literal's target may still look free; by the time
@@ -7441,7 +7447,12 @@ fn infer_decl_group_inner(
 /// A FUNCTION binding (`add2 a b = a + b`) has a parameter list and is
 /// generalized normally, so it stays `Num a => a -> a -> a` and applies at
 /// whatever type its call sites demand.
-fn quantified_vars(ctx: &Ctx, decl: &Decl, resolved: &ArrowTy) -> Vec<TypeVarId> {
+fn quantified_vars(
+    ctx: &Ctx,
+    decl: &Decl,
+    resolved: &ArrowTy,
+    selections: &[DictSelection],
+) -> Vec<TypeVarId> {
     let mut vars = free_vars_quantified(ctx, resolved);
     // §4.5.5 applies ONLY to a binding with no explicit signature. The Report
     // states the restriction for a group whose bindings have none: an
@@ -7476,7 +7487,7 @@ fn quantified_vars(ctx: &Ctx, decl: &Decl, resolved: &ArrowTy) -> Vec<TypeVarId>
         // nothing (measured: `double = \x -> x * 2.0` kept a quantified `Var(7)`
         // and generalised, which §4.5.5 forbids).
         let own = value_free_vars(&resolved.vty, &ctx.subst);
-        let constrained: HashSet<TypeVarId> = ctx
+        let mut constrained: HashSet<TypeVarId> = ctx
             .residual
             .iter()
             .filter_map(|r| match ctx.subst.resolve_value(&ValueTy::Var(r.var)) {
@@ -7485,6 +7496,27 @@ fn quantified_vars(ctx: &Ctx, decl: &Decl, resolved: &ArrowTy) -> Vec<TypeVarId>
             })
             .filter(|v| own.contains(v))
             .collect();
+        // A SELECTION UNDER A FREE VARIABLE IS A CONSTRAINT TOO.
+        //
+        // §4.5.5's point is that a monomorphic binding's variables are shared
+        // with the group, so one dictionary choice serves every use. A deferred
+        // call states that in `ctx.residual`, but a call whose dictionary WAS
+        // found does not: `arr :: (b -> c) -> a b c` dispatches immediately at
+        // `Arrow (MyKleisli m)`, recording `Con(MyKleisli, [Var(m)])` while `m`
+        // is still open. Generalising `m` there makes the choice look final.
+        //
+        // MEASURED (OD-179): `lifted = apply (arr (\x -> x * 2.0)) 3.0` had
+        // exactly that selection and was generalised as `vars = [41, 43]`;
+        // GHC 9.10.3 infers `lifted :: MyKleisli Maybe Double Double` from
+        // `probe`'s `case`, i.e. the two declarations SHARE `m`.
+        for v in selections
+            .iter()
+            .flat_map(|sel| value_free_vars(&sel.evidence, &ctx.subst))
+        {
+            if own.contains(&v) {
+                constrained.insert(v);
+            }
+        }
         vars.retain(|v| !constrained.contains(v));
     }
     vars
