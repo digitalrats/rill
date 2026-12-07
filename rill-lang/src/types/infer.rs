@@ -1786,6 +1786,18 @@ fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<(String, crate::types::ty::
     ) {
         return Vec::new();
     }
+    // ONLY THE DECLARATION THAT ACTUALLY DECLARES `ctor`.
+    //
+    // Several declarations may share a TYPE name (`data Tuple2` in a program and
+    // the Prelude's own), which is legal — §5.5.2 reports the ambiguity at the
+    // USE. A CONSTRUCTOR, though, belongs to exactly one of them, and this walk
+    // already filters on `constructor(ctor).is_some()`; what it must NOT do is
+    // let a same-named declaration that does not have the constructor be a
+    // candidate. MEASURED: the Prelude's own `(>>=)` for `IO` matches
+    // `(st, a)` — `(,)` of the Prelude's `Tuple2` — and with a user
+    // `data Tuple2 = MyPair Double` in the program the pair's shape was read
+    // from the user's declaration, failing the Prelude's own body with
+    // `cannot unify value type Tuple2 with (State# World, a)`.
     ctx.env
         .data_entries_from_module(ctx.module)
         .into_iter()
@@ -1809,6 +1821,13 @@ fn sum_types_with_ctor(ctx: &Ctx, ctor: &str) -> Vec<(String, crate::types::ty::
 /// are one entity, so the lookup must find the declaration that HAS the
 /// constructor, not the one whose name happens to match.
 fn sum_ctor_payload(ctx: &Ctx, sum_name: &str, ctor: &str) -> Option<Vec<ValueTy>> {
+    // THE DECLARATION THAT DECLARES `ctor`, among those named `sum_name`.
+    //
+    // Filtering on the NAME alone is not enough: several declarations may share
+    // a type name, which is legal (§5.5.2 reports the ambiguity at the use), and
+    // then the walk could return the shape of one that does NOT declare the
+    // constructor — an empty payload. Filtering on `fields_of(ctor)` keeps only
+    // the owner, which is what §5.5.2 makes a constructor's identity.
     ctx.env
         .data_entries_from_module(ctx.module)
         .into_iter()
@@ -1826,8 +1845,21 @@ fn sum_ctor_payload_from(
     ctor: &str,
     module: crate::types::ty::ModuleId,
 ) -> Option<Vec<ValueTy>> {
+    // FULLY QUALIFIED: `(module, sum_name)` names ONE declaration.
+    //
+    // `data_of(sum_name, module)` RE-RESOLVES the type name in that module's
+    // scope, which is a different question and can answer a different entity.
+    // MEASURED: with `data Maybe = MyM Double` in the program, the constructor's
+    // owner is `(Maybe, 9)` and this was asked for `("Maybe", "MyM", 9)`;
+    // `data_of` resolved `Maybe` in module 9's imports and answered the PRELUDE's
+    // `Maybe` (`Nothing`, `Just`), where `MyM` does not exist — so the payload
+    // came back empty and the scheme had zero parameters, reported as
+    // "`constructor `MyM`` is applied to more arguments than its type takes".
+    //
+    // §5.5.2 makes `<module>.<name>` the entity identity, so the shape is read
+    // from the declaration named, never through a scope walk.
     ctx.env
-        .data_of(sum_name, module)?
+        .data_of_owned(sum_name, module)?
         .fields_of(ctor)
         .map(|fields| fields.iter().map(|f| f.ty.clone()).collect())
 }
@@ -12176,10 +12208,19 @@ fn infer_apply_impl_scoped(
         None => data_name.clone(),
     };
     let ctor_owner_module = ctor_owner.as_ref().map(|(_, m)| *m);
+    // FULLY QUALIFIED. `data_of(t, owner)` re-resolves the TYPE name inside the
+    // owner's scope, which can answer a different entity than the one the
+    // constructor belongs to; `data_of_owned` reads `(module, name)` directly,
+    // which §5.5.2 makes the identity. MEASURED: with
+    // `data Tuple2 = MyPair Double` in a program, the PRELUDE's own `(>>=)` for
+    // `IO` matches on the tuple pair `(st, a)` — a `(,)` constructor of the
+    // Prelude's `Tuple2` — and the re-resolving lookup reached the USER's
+    // `Tuple2` instead, so the Prelude's own body failed to type with
+    // `cannot unify value type Tuple2 with (State# World, a)`.
     if let Some(info) = data_name_owned
         .as_deref()
         .and_then(|t| match ctor_owner_module {
-            Some(m) => ctx.env.data_of(t, m),
+            Some(m) => ctx.env.data_of_owned(t, m),
             None => ctx.data_of(t),
         })
         .cloned()
