@@ -1985,10 +1985,35 @@ pub(crate) fn data_field_vty_with_free(
     te: &crate::ast::TypeExpr,
     free: &mut Vec<String>,
 ) -> ValueTy {
+    data_field_vty_scoped(env, tyvars, te, free, crate::types::ty::ModuleId::default())
+}
+
+/// [`data_field_vty_with_free`] resolving names in `owner`'s scope.
+///
+/// A `data` declaration's FIELD TYPES belong to the module that wrote them
+/// (Haskell 2010 §5.5.2), so converting them in the reader's scope can pick a
+/// different declaration of the same spelling. MEASURED, and it is the other
+/// half of the `Tuple2` defect: this is where a field's `TApp("Tuple2", …)`
+/// becomes a `ValueTy`, and an unscoped lookup made the Prelude's own
+/// `Tuple2 (State# World) a` depend on whichever module was registering.
+pub(crate) fn data_field_vty_scoped(
+    env: &TypeEnv,
+    tyvars: &[String],
+    te: &crate::ast::TypeExpr,
+    free: &mut Vec<String>,
+    owner: crate::types::ty::ModuleId,
+) -> ValueTy {
+    let resolve = |n: &str| -> Option<ValueTy> {
+        if owner == crate::types::ty::ModuleId::default() {
+            env.vty_of_name(n)
+        } else {
+            env.vty_of_name_in(n, owner)
+        }
+    };
     match te {
         crate::ast::TypeExpr::TName(n) => match tyvars.iter().position(|t| t == n) {
             Some(k) => ValueTy::Var((k + 1) as u32),
-            None => match env.vty_of_name(n) {
+            None => match resolve(n) {
                 Some(t) => t,
                 // An unbound name is a free type variable: give it the next
                 // placeholder position after the declaration's own parameters.
@@ -2010,7 +2035,7 @@ pub(crate) fn data_field_vty_with_free(
             let (head, args) = env.expand_alias_head(head, args.clone());
             let vargs: Vec<ValueTy> = args
                 .iter()
-                .map(|a| data_field_vty_with_free(env, tyvars, a, free))
+                .map(|a| data_field_vty_scoped(env, tyvars, a, free, owner))
                 .collect();
             // A type PARAMETER applied as a constructor (`m b` in
             // `data K m a b`) becomes a type-constructor application whose head
@@ -2022,18 +2047,18 @@ pub(crate) fn data_field_vty_with_free(
             }
         }
         crate::ast::TypeExpr::TFunc(args, ret) => {
-            let mut ty = data_field_vty_with_free(env, tyvars, ret, free);
+            let mut ty = data_field_vty_scoped(env, tyvars, ret, free, owner);
             for a in args.iter().rev() {
-                let arg = data_field_vty_with_free(env, tyvars, a, free);
+                let arg = data_field_vty_scoped(env, tyvars, a, free, owner);
                 ty = ValueTy::thunk(arg, ty);
             }
             ty
         }
         crate::ast::TypeExpr::TForall(_, inner) => {
-            data_field_vty_with_free(env, tyvars, inner, free)
+            data_field_vty_scoped(env, tyvars, inner, free, owner)
         }
         crate::ast::TypeExpr::TConstrained(_, inner) => {
-            data_field_vty_with_free(env, tyvars, inner, free)
+            data_field_vty_scoped(env, tyvars, inner, free, owner)
         }
     }
 }

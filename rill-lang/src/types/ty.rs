@@ -6494,8 +6494,12 @@ impl TypeEnv {
                                 .iter()
                                 .map(|(fname, t, strict)| ConstructorField {
                                     name: fname.clone(),
-                                    ty: crate::types::infer::data_field_vty_with_free(
-                                        self, tyvars, t, &mut free,
+                                    // THE DECLARATION'S OWN SCOPE. A field type
+                                    // is this module's text (Haskell 2010
+                                    // §5.5.2), so its names resolve HERE and not
+                                    // in whoever registers or reads.
+                                    ty: crate::types::infer::data_field_vty_scoped(
+                                        self, tyvars, t, &mut free, module,
                                     ),
                                     strict: *strict,
                                 })
@@ -8872,20 +8876,26 @@ impl TypeEnv {
     /// compiler-built tree before adoption), in which case there is nothing to
     /// honour and the caller falls back to its own scoped walk.
     pub fn own_ctor_sum(&self, ctor: &str, owner: ModuleId) -> Option<(String, ValueTy)> {
+        // The `ValueTy` never carried the sum's arguments, so it was always a
+        // type CONSTRUCTOR used where a TYPE belongs — `Con(Tuple2, [])`. It is
+        // kept only for the queries that read the NAME; see
+        // `own_ctor_sum_name`, which is what a scope-honouring caller wants.
+        self.own_ctor_sum_name(ctor, owner)
+            .map(|n| (n.clone(), ValueTy::Con(self.intern(&n), Vec::new())))
+    }
+
+    /// The sum NAME a constructor belongs to, as declared in `owner`.
+    pub fn own_ctor_sum_name(&self, ctor: &str, owner: ModuleId) -> Option<String> {
         let syms = self.symbols.get(&owner)?;
-        let keys: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
-        for key in keys {
-            let Ok(binding) = syms.declared.get(key).ok_or(()) else {
-                continue;
-            };
-            if key.1 != NameSpace::TyCon {
+        for ((name, space), binding) in &syms.declared {
+            if *space != NameSpace::TyCon {
                 continue;
             }
             let NameKind::Sum { data, .. } = &binding.kind else {
                 continue;
             };
             if data.constructor(ctor).is_some() {
-                return Some((key.0.clone(), ValueTy::Con(self.intern(&key.0), Vec::new())));
+                return Some(name.clone());
             }
         }
         None
