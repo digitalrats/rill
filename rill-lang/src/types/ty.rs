@@ -1565,6 +1565,18 @@ pub struct NewtypeInfo {
     pub ctor: String,
     /// The constructor's single field type.
     pub target: TypeExpr,
+    /// The module whose text DECLARED this newtype.
+    ///
+    /// The field type is a [`TypeExpr`], whose names are SPELLINGS — so
+    /// resolving them needs a scope, and the only correct one is the module that
+    /// wrote them (Haskell 2010 §5.5.2: `<module>.<name>` is the identity).
+    /// Resolving in the READER's scope instead picked a different declaration
+    /// whenever a program shadowed a name: MEASURED, the Prelude's own
+    /// `newtype IO a = IO (State# World -> Tuple2 (State# World) a)` collapsed
+    /// `Tuple2` to `Con(Tuple2, [])` under a program declaring
+    /// `data Tuple2 = MyPair Double`, and the Prelude's `(>>=)` then failed with
+    /// `cannot unify Tuple2 with (State# World, a)`.
+    pub owner: ModuleId,
     /// The field's name for a record declaration
     /// (`newtype Age = Age { unAge :: Int }`); `None` when positional.
     pub field: Option<String>,
@@ -1582,7 +1594,7 @@ impl NewtypeInfo {
         let placeholders: Vec<ValueTy> = (0..self.arity())
             .map(|i| ValueTy::Var((i + 1) as u32))
             .collect();
-        substitute_tyvars(&self.target, &self.tyvars, &placeholders, env)
+        substitute_tyvars_in(&self.target, &self.tyvars, &placeholders, env, self.owner)
     }
 
     /// The field's source spelling, used where a NAME-shaped answer is required
@@ -1627,7 +1639,7 @@ impl TypeEnv {
         let probes: Vec<ValueTy> = (0..info.arity())
             .map(|k| ValueTy::Var(u32::MAX - k as u32))
             .collect();
-        let probed = substitute_tyvars(&info.target, &info.tyvars, &probes, self);
+        let probed = substitute_tyvars_in(&info.target, &info.tyvars, &probes, self, info.owner);
         (0..info.arity())
             .map(|i| {
                 probe_slot(&probed, field, u32::MAX - i as u32)
@@ -1874,7 +1886,13 @@ impl TypeEnv {
         for (i, _) in info.tyvars.iter().enumerate() {
             bound.push(args.get(i).cloned().unwrap_or(ValueTy::Var((i + 1) as u32)));
         }
-        Some(substitute_tyvars(&info.target, &info.tyvars, &bound, self))
+        Some(substitute_tyvars_in(
+            &info.target,
+            &info.tyvars,
+            &bound,
+            self,
+            info.owner,
+        ))
     }
 }
 
@@ -1911,15 +1929,42 @@ fn substitute_tyvars(
     bound: &[ValueTy],
     env: &TypeEnv,
 ) -> ValueTy {
+    substitute_tyvars_in(te, tyvars, bound, env, 0)
+}
+
+/// [`substitute_tyvars`] resolving names in `owner`'s scope.
+///
+/// `owner` is the module whose text wrote `te` — the newtype's declaring module
+/// for its FIELD type (see [`NewtypeInfo::owner`]). `ModuleId::default()` is a
+/// COMPILER-BUILT type: it has no source text, so the unscoped name space is the
+/// best available answer and the behaviour is unchanged.
+///
+/// MEASURED, and why this exists: the Prelude's `newtype IO a = IO (State# World
+/// -> Tuple2 (State# World) a)` field was resolved in whatever module happened to
+/// be typing, so a program declaring `data Tuple2 = MyPair Double` collapsed it
+/// to `Con(Tuple2, [])` and the Prelude's own `(>>=)` failed with
+/// `cannot unify Tuple2 with (State# World, a)`.
+fn substitute_tyvars_in(
+    te: &TypeExpr,
+    tyvars: &[String],
+    bound: &[ValueTy],
+    env: &TypeEnv,
+    owner: ModuleId,
+) -> ValueTy {
+    let resolve = |n: &str| -> Option<ValueTy> {
+        if owner == ModuleId::default() {
+            env.vty_of_name(n)
+        } else {
+            env.vty_of_name_in(n, owner)
+        }
+    };
     match te {
         TypeExpr::TName(n) => match tyvars.iter().position(|t| t == n) {
             Some(k) => bound
                 .get(k)
                 .cloned()
                 .unwrap_or(ValueTy::Var((k + 1) as u32)),
-            None => env
-                .vty_of_name(n)
-                .unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new())),
+            None => resolve(n).unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new())),
         },
         TypeExpr::TApp(head, args) => {
             let head_is_param = tyvars.iter().position(|t| t == head);
@@ -1928,11 +1973,17 @@ fn substitute_tyvars(
                     .get(k)
                     .cloned()
                     .unwrap_or(ValueTy::Var((k + 1) as u32)),
-                None => ValueTy::Con(env.intern(head), Vec::new()),
+                // THE ARITY OF THE DECLARATION THE OWNER SEES, so
+                // `Tuple2 (State# World) a` keeps its two arguments.
+                None => match resolve(head) {
+                    Some(ValueTy::Con(sym, _)) => ValueTy::Con(sym, Vec::new()),
+                    Some(other) => other,
+                    None => ValueTy::Con(env.intern(head), Vec::new()),
+                },
             };
             let arg_tys: Vec<ValueTy> = args
                 .iter()
-                .map(|a| substitute_tyvars(a, tyvars, bound, env))
+                .map(|a| substitute_tyvars_in(a, tyvars, bound, env, owner))
                 .collect();
             match head_ty {
                 // A parameter used as a head (`m a`) keeps its arguments.
@@ -1942,14 +1993,14 @@ fn substitute_tyvars(
             }
         }
         TypeExpr::TFunc(args, ret) => {
-            let mut ty = substitute_tyvars(ret, tyvars, bound, env);
+            let mut ty = substitute_tyvars_in(ret, tyvars, bound, env, owner);
             for a in args.iter().rev() {
-                ty = ValueTy::thunk(substitute_tyvars(a, tyvars, bound, env), ty);
+                ty = ValueTy::thunk(substitute_tyvars_in(a, tyvars, bound, env, owner), ty);
             }
             ty
         }
         TypeExpr::TForall(_, inner) | TypeExpr::TConstrained(_, inner) => {
-            substitute_tyvars(inner, tyvars, bound, env)
+            substitute_tyvars_in(inner, tyvars, bound, env, owner)
         }
     }
 }
@@ -5716,7 +5767,20 @@ impl TypeEnv {
             if !crate::types::compiler::is_st_family(name) {
                 continue;
             }
-            env.bind(name, internal_st_module, kind.clone())
+            // STAMP THE OWNER AT THE BINDING SITE.
+            //
+            // `ST`'s field type is `State# s -> Tuple2 (State# s) a`, written by
+            // NO source text — it is built in Rust and then BOUND here. This is
+            // therefore the moment its provenance becomes a fact: the module
+            // that declares it is the scope its own field must resolve in, and
+            // leaving it at `ModuleId::default()` sent that resolution to
+            // "whoever is reading" — measured as `data Tuple2 = MyPair Double`
+            // collapsing the field to `Con(Tuple2, [])`.
+            let mut kind = kind.clone();
+            if let NameKind::Newtype(info) = &mut kind {
+                info.owner = internal_st_module;
+            }
+            env.bind(name, internal_st_module, kind)
                 .unwrap_or_else(|e| panic!("`RLC.Internal.ST` declares `{name}` twice: {e}"));
         }
         let compiler_module = env.begin_named_module(COMPILER_MODULE);
@@ -5734,7 +5798,13 @@ impl TypeEnv {
             {
                 continue;
             }
-            env.bind(name, compiler_module, kind.clone())
+            // Same rule one module down: `RLC.base` declares the types whose
+            // field types name `RLC.base`'s and `RLC.prim`'s vocabulary.
+            let mut kind = kind.clone();
+            if let NameKind::Newtype(info) = &mut kind {
+                info.owner = compiler_module;
+            }
+            env.bind(name, compiler_module, kind)
                 .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
         }
         // The compiler's own DEFINITIONS, assembled in Rust (see
@@ -5955,6 +6025,9 @@ impl TypeEnv {
                     ..
                 } => {
                     let info = NewtypeInfo {
+                        // The module whose text holds this declaration — the scope its
+                        // field type must be resolved in.
+                        owner: module,
                         tyvars: tyvars.clone(),
                         ctor: ctor.clone(),
                         target: target.clone(),
@@ -9593,7 +9666,13 @@ impl TypeEnv {
         for (i, _) in info.tyvars.iter().enumerate() {
             bound.push(args.get(i).cloned().unwrap_or(ValueTy::Var((i + 1) as u32)));
         }
-        Some(substitute_tyvars(&info.target, &info.tyvars, &bound, self))
+        Some(substitute_tyvars_in(
+            &info.target,
+            &info.tyvars,
+            &bound,
+            self,
+            info.owner,
+        ))
     }
 
     /// The TYPE a constructor builds, and the module that declares it.

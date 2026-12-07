@@ -1382,6 +1382,9 @@ impl Compiler {
         kinds.push((
             "ST".to_string(),
             NameKind::Newtype(NewtypeInfo {
+                // Compiler-built: no source text, so no owner yet. `RLC.Internal.ST`
+                // re-stamps it when it binds the name (see `set_module`).
+                owner: 0,
                 tyvars: vec!["s".to_string(), "a".to_string()],
                 ctor: "ST".to_string(),
                 target: crate::ast::TypeExpr::TFunc(
@@ -1410,6 +1413,7 @@ impl Compiler {
             kinds.push((
                 name.to_string(),
                 NameKind::Newtype(NewtypeInfo {
+                    owner: 0,
                     tyvars: vec!["a".to_string()],
                     ctor: name.to_string(),
                     target: crate::ast::TypeExpr::TFunc(
