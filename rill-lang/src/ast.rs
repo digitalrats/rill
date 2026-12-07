@@ -134,6 +134,37 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// Stamp `id` on every constructor pattern in this tree that has no owner.
+    ///
+    /// The counterpart of [`Expr::adopt`] for the PATTERN side. An earlier note
+    /// here said "a pattern binds names, it never references an entity", which
+    /// is wrong: `Ctor` references `Just`, `(,)`, `:` — an entity with an owner
+    /// (Haskell 2010 §5.5.2). Not recording it is why a prelude body's
+    /// `(st, a)` was resolved in the READER's scope, so a user
+    /// `data Tuple2 = MyPair Double` broke every method with a pair pattern.
+    ///
+    /// An ALREADY-stamped subtree keeps its owner: adoption states whose text
+    /// the tree is, and a subtree generated elsewhere carries that stamp.
+    pub fn adopt(&mut self, id: ModuleId) {
+        match self {
+            Pattern::Ctor(_, owner, args) => {
+                if *owner == ModuleId::default() {
+                    *owner = id;
+                }
+                for a in args.iter_mut() {
+                    a.adopt(id);
+                }
+            }
+            Pattern::Bang(inner) => inner.adopt(id),
+            Pattern::Var(_)
+            | Pattern::Wild
+            | Pattern::IntegerLit(_)
+            | Pattern::FractionalLit(_, _)
+            | Pattern::LitStr(_)
+            | Pattern::LitCh(_) => {}
+        }
+    }
+
     /// This pattern with any leading bang markers stripped: `!x` → `x`,
     /// `!!x` → `x`. Shape-based analyses (constructor/variable tests,
     /// exhaustiveness) look through the markers; lowering re-emits the force.
@@ -534,6 +565,10 @@ impl Expr {
             } => {
                 scrutinee.adopt(id);
                 for arm in arms.iter_mut() {
+                    // THE ARM'S PATTERN IS A REFERENCE TOO: `case x of { Just y
+                    // -> … }` names a constructor entity, so it carries the
+                    // module whose text wrote it.
+                    arm.pattern.adopt(id);
                     for (guard, body) in arm.guards.iter_mut() {
                         if let Some(g) = guard {
                             g.adopt(id);
@@ -821,11 +856,16 @@ pub struct Equation {
 }
 
 impl Equation {
-    /// Stamp `id` on this equation's guards and bodies — see [`Decl::adopt`].
+    /// Stamp `id` on this equation's PATTERNS, guards and bodies — see
+    /// [`Decl::adopt`].
     ///
-    /// PATTERNS ARE NOT TOUCHED: a pattern binds names, it never references an
-    /// entity, so there is no owner to record in one.
+    /// Patterns are stamped too: a constructor pattern DENOTES an entity
+    /// (Haskell 2010 §5.5.2), so it carries the same provenance a reference
+    /// does — [`Pattern::adopt`] is where that is recorded.
     pub fn adopt(&mut self, id: ModuleId) {
+        for p in self.patterns.iter_mut() {
+            p.adopt(id);
+        }
         for (guard, body) in self.guards.iter_mut() {
             if let Some(g) = guard {
                 g.adopt(id);

@@ -13208,15 +13208,41 @@ impl<'a> Lowerer<'a> {
                 Pattern::Ctor(c, _, _) if self.env.newtype_of_ctor(c).is_none() => c,
                 _ => continue,
             };
-            let per_ctor: Vec<String> = self
-                .env
-                .data_entries_from(self.module)
-                .into_iter()
-                .filter_map(|(tname, info)| match info {
-                    info if info.constructor(ctor).is_some() => Some(tname),
-                    _ => None,
-                })
-                .collect();
+            // THE DECLARATION THAT HAS THE CONSTRUCTOR — asked of the pattern's
+            // OWNER first.
+            //
+            // A constructor pattern carries the module whose text wrote it
+            // (`Pattern::Ctor(_, owner, _)`), because a constructor DENOTES an
+            // entity (Haskell 2010 §5.5.2). Walking `data_entries_from(reader)`
+            // instead answered with whatever declaration the READER's scope
+            // selected, so a program declaring `data Tuple2 = MyPair Double`
+            // made the Prelude's own `(st, a)` resolve to a type that does not
+            // have `(,)`. MEASURED as `` `Tuple2` is not a sum type ``.
+            let owner = match arm.pattern.strip_bang() {
+                Pattern::Ctor(_, o, _) if *o != crate::types::ty::ModuleId::default() => Some(*o),
+                _ => None,
+            };
+            let mut per_ctor: Vec<String> = Vec::new();
+            if let Some(o) = owner {
+                // `data_entries_from_module` is the single-module walk, so this
+                // asks the OWNER's own declarations only — no scope involved.
+                for (tname, info, _) in self.env.data_entries_from_module(o) {
+                    if info.constructor(ctor).is_some() {
+                        per_ctor.push(tname);
+                    }
+                }
+            }
+            if per_ctor.is_empty() {
+                per_ctor = self
+                    .env
+                    .data_entries_from(self.module)
+                    .into_iter()
+                    .filter_map(|(tname, info)| match info {
+                        info if info.constructor(ctor).is_some() => Some(tname),
+                        _ => None,
+                    })
+                    .collect();
+            }
             if per_ctor.is_empty() {
                 return Err(CompileError::Type {
                     msg: format!("unknown constructor `{ctor}`"),

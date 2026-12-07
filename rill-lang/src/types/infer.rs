@@ -11940,6 +11940,9 @@ fn infer_apply_impl_scoped(
         // through the `monad` chain) to this region.
         let body_vty = bt.vty.clone();
         let resolved_body = ctx.subst.resolve_value(&body_vty);
+        if std::env::var("ZZ_RB").is_ok() {
+            eprintln!("ZZ_RB runST body resolved = {resolved_body:?}");
+        }
         // The argument MUST be `ST s a`: that is what the signature says
         // (`(forall s. ST s a) -> a`), and GHC 9.10.3 rejects anything else
         // ("Couldn't match expected type 'ST s a0' with actual type 'Double'").
