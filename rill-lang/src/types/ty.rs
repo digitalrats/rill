@@ -12694,7 +12694,25 @@ impl Subst {
                     // container.
                     ValueTy::TyConVar(w) => ValueTy::TyConApp(w, resolved_args),
                     ValueTy::Var(w) => ValueTy::TyConApp(w, resolved_args),
-                    ValueTy::Con(c, _) => ValueTy::Con(c, resolved_args),
+                    // A HEAD BOUND TO A PARTIAL APPLICATION KEEPS ITS OWN
+                    // ARGUMENTS.
+                    //
+                    // `w := MyK m` makes `w a` mean `MyK m a` — the bound
+                    // head's arguments come FIRST, because the application
+                    // supplies the arguments the constructor still wants.
+                    // Dropping them (this arm returned `Con(c, resolved_args)`
+                    // for any bound head) turned `w a` into `MyK a`, so the
+                    // `m` vanished and a class variable over an applied instance
+                    // head could never be solved.
+                    //
+                    // MEASURED: `w := Con(MyK, [Var(20)])` resolved `w a` to
+                    // `Con(MyK, [Var(12)])` — `MyK a` — instead of
+                    // `Con(MyK, [Var(20), Var(12)])`.
+                    ValueTy::Con(c, bound) => {
+                        let mut all = bound;
+                        all.extend(resolved_args);
+                        ValueTy::Con(c, all)
+                    }
                     _other => ValueTy::TyConApp(*f, resolved_args),
                 }
             }

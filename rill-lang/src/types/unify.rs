@@ -278,26 +278,77 @@ pub fn unify_value(
         // What identifies the constructor is its FULLY QUALIFIED name — see
         // `Symbol`, which is one symbol per spelling. That is the identity
         // §5.5.2 gives `<module>.<name>`, and it is what the guard tests.
-        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y && ax.len() == ay.len() => {
+        // A PARTIAL AND A FULLER APPLICATION OF ONE CONSTRUCTOR UNIFY.
+        //
+        // `Con(MyK, [m])` is `MyK m` — the constructor applied to ONE of the two
+        // arguments it takes — and `Con(MyK, [m, a])` is `MyK m a`. They are the
+        // same type at the first, and unifying them states exactly that.
+        //
+        // MEASURED, and the reason this is a fix and not a relaxation: `w a ~
+        // MyK m a` binds `w := MyK m` (the `(TyConApp, Con)` arm above now does
+        // it), and the NEXT step compares that partial `MyK m` against the
+        // record pattern's full `MyK m a`. Refusing it reported "constructor
+        // `MyK` is applied to 1 argument(s) on one side and 2 on the other" for
+        // a program GHC 9.10.3 evaluates.
+        //
+        // The prefix rule is positional, exactly as the equal-arity case is: the
+        // arguments both applications NAME must agree, and the surplus belongs to
+        // the longer one. Nothing about a constructor's DECLARED arity is
+        // contradicted — a `Con` never carries more arguments than the
+        // declaration allows, which is checked where the declaration is read.
+        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y => {
+            // PARTIAL vs FULL is legal only WITHIN THE DECLARED ARITY.
+            //
+            // `MyK m` (1 of 2) against `MyK m a` (2 of 2) is the same type at
+            // the first. `FixedBuffer` takes NONE, so `Con(FixedBuffer, [])`
+            // against `Con(FixedBuffer, [Double])` is not a partial application
+            // — it is one argument too many, and the test that pins it
+            // (`a_buffer_never_unifies_with_a_non_buffer`) is right.
+            //
+            // The declaration is the authority, and it is available: a name the
+            // registry does not know answers `None`, which imposes no bound and
+            // keeps the old permissive answer.
+            // The name is already a RESOLVED symbol (this arm matched on it), so
+            // the question is only "how many arguments does it declare" — a
+            // property of the declaration, not of a use scope. An ambiguous
+            // spelling answers `None` and the rule imposes no bound.
+            let declared = env.type_ctor_arity(&x.as_str(env));
+            let longer = ax.len().max(ay.len());
+            let shorter = ax.len().min(ay.len());
+            if let Some(arity) = declared {
+                // A BARE HEAD IS NOT A PARTIAL APPLICATION.
+                //
+                // `Con(FixedBuffer, [])` is the CONSTRUCTOR with no arguments,
+                // while `FixedBuffer` declares one — so it is not a type at all,
+                // and `a_buffer_never_unifies_with_a_non_buffer` is right to
+                // refuse it against `FixedBuffer Double`. The partial case that
+                // IS legal has a non-empty shorter side (`MyK m` = 1 of 2).
+                // An unknown name (`declared == None`) keeps the permissive
+                // answer: nothing declares it, so nothing bounds it.
+                // The partial case needs the two sides to DIFFER in length: two
+                // EQUAL lengths are simply two applications, and a bare head on
+                // BOTH sides (`Con(Maybe, [])` ~ `Con(Maybe, [])`) is one type
+                // written twice — not a claim about arity.
+                let partial = ax.len() != ay.len();
+                if longer > arity || (partial && shorter == 0 && arity > 0) {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "constructor `{}` is applied to {} argument(s) on one side and {} \
+                             on the other: its declared arity is {}",
+                            env.name_of(*x),
+                            ax.len(),
+                            ay.len(),
+                            arity
+                        ),
+                        span,
+                    });
+                }
+            }
             for (m, n) in ax.iter().zip(ay.iter()) {
                 unify_value(env, m, n, subst, span)?;
             }
             Ok(())
         }
-        // Same constructor, DIFFERENT arities: a shape error about the DECLARED
-        // arity, spelled as such rather than as a general mismatch.
-        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y => Err(CompileError::Type {
-            msg: {
-                format!(
-                "constructor `{}` is applied to {} argument(s) on one side and {} on the other: \
-                 its declared arity must agree",
-                env.name_of(*x),
-                ax.len(),
-                ay.len()
-            )
-            },
-            span,
-        }),
         // A class-var (kind variable) unifies with a concrete constructor
         // application head, checking nothing here beyond the binding — arity is
         // checked at instance-resolution time (Phase 8).
