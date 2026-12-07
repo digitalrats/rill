@@ -7326,6 +7326,33 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // A METHOD'S CONTEXT IS ITS INSTANCE'S, NOT ITS SIGNATURE'S.
+        //
+        // `arr :: (b -> c) -> a b c` declares no constraint; the constraint
+        // belongs to `instance (Monad m) => Arrow (MyKleisli m)`. Inlining the
+        // body through this path therefore produced an EMPTY map, and a
+        // `return` inside it had no dictionary to name.
+        //
+        // MEASURED (OD-179): `lifted = apply (arr (\x -> x * 2.0)) 3.0` reached
+        // `arr`'s body here with `inlining_def = None` while the slot that
+        // compiles the SAME body holds `Monad -> Maybe`. GHC passes `$dMonad`
+        // into the body, so the instance's context is exactly what must travel.
+        let is_method = self.env.class_of_method(name, self.module).is_some();
+        if is_method {
+            if let Some((_, _, _, elements)) = &self.current_slot {
+                for (eclass, ekey, ety) in elements {
+                    if !is_concrete_ty(ety)
+                        || self
+                            .env
+                            .instance_of(eclass, ekey.as_str(), self.module)
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    ctx_map.entry(eclass.clone()).or_insert_with(|| ety.clone());
+                }
+            }
+        }
         let saved_inlining = self.inlining_def.replace(ctx_map);
         let res = self.apply_decl_body(
             name,
