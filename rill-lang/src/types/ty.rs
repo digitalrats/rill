@@ -1928,25 +1928,15 @@ fn probe_slot(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueT
 }
 
 /// Substitute a declaration's type parameters into a source type expression and
-/// resolve it against `env`.
+/// resolve it against `env`, in `owner`'s SCOPE.
 ///
 /// A name that is one of `tyvars` becomes the corresponding `bound` type; a name
 /// outside the list resolves through the environment exactly as a signature
 /// would. This is the one place a parameterised DECLARATION's field becomes a
 /// value type, so a `data` field and a `newtype` field agree by construction.
-fn substitute_tyvars(
-    te: &TypeExpr,
-    tyvars: &[String],
-    bound: &[ValueTy],
-    env: &TypeEnv,
-) -> ValueTy {
-    substitute_tyvars_in(te, tyvars, bound, env, 0)
-}
-
-/// [`substitute_tyvars`] resolving names in `owner`'s scope.
 ///
-/// `owner` is the module whose text wrote `te` — the newtype's declaring module
-/// for its FIELD type (see [`NewtypeInfo::owner`]). `ModuleId::default()` is a
+/// `owner` is the module whose text wrote `te` — the declaring module for a
+/// field type (see [`NewtypeInfo::owner`]). `ModuleId::default()` is a
 /// COMPILER-BUILT type: it has no source text, so the unscoped name space is the
 /// best available answer and the behaviour is unchanged.
 ///
@@ -1975,7 +1965,13 @@ fn substitute_tyvars_in(
                 .get(k)
                 .cloned()
                 .unwrap_or(ValueTy::Var((k + 1) as u32)),
-            None => resolve(n).unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new())),
+            None => {
+                let r = resolve(n).unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new()));
+                if std::env::var("ZZ_SN").is_ok() && n == "Tuple2" {
+                    eprintln!("ZZ_SN TName Tuple2 owner={owner} -> {r:?}");
+                }
+                r
+            }
         },
         TypeExpr::TApp(head, args) => {
             let head_is_param = tyvars.iter().position(|t| t == head);
