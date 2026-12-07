@@ -107,19 +107,31 @@ fn stref_escaping_region_is_compile_error() {
 #[test]
 fn nested_region_cannot_use_an_outer_region_cell() {
     // Region isolation: a cell created in region A must not be reachable from a
-    // NESTED region B. `writeSTRef`'s `STRef s a` parameter and its `ST s ()`
-    // result must share ONE region phantom — that shared `s` is what links the
-    // operation to the region it runs in. If the signature's `s` were
-    // instantiated independently for the parameter and the result, the inner
-    // `writeSTRef r 99.0` would type-check against region B while mutating
-    // region A's cell (the cell table is global).
+    // NESTED region B.
+    //
+    // The mechanism is the TOKEN, not the result: `ST s a` carries `State# s` in
+    // its body, so a computation built at one region has that region in its type
+    // and `runST :: (forall s. ST s a) -> a` supplies a FRESH one. When
+    // `writeSTRef r 99.0` is reached from the inner region, the inner
+    // computation's region IS the enclosing one — one region with two runners,
+    // which is exactly what the rule refuses.
+    //
+    // GHC says the same thing structurally (measured on this program's shape):
+    // `Couldn't match type 's1' with 's'` between the inner
+    // `forall s1. ST s1 ()` and the outer `forall s. ST s Double`.
+    //
+    // WHAT THE MESSAGE MUST NOT BE: an assertion that read like the ESCAPE check
+    // ("ST region result escapes the phantom type s"). That check answers a
+    // different question — whether the RESULT is a handle — and this program's
+    // result is a plain `Double`, so pinning that text would have been pinning
+    // the wrong mechanism.
     let err = match compile_eval::<f32, 256>("{-# MODE complete #-}\nprobe = runST (do { r <- newSTRef 1.0; c <- newSTRef (runST (writeSTRef r 99.0)); v <- readSTRef r; return v });", "probe", Mode::Realtime) {
         Ok(_) => panic!("a nested region must not be able to use an outer region's cell"),
         Err(err) => err,
     };
     let msg = format!("{err}");
     assert!(
-        msg.contains("ST region result escapes the phantom type s"),
+        msg.contains("already being run by an ENCLOSING"),
         "expected the region-isolation type error, got: {msg}"
     );
 }

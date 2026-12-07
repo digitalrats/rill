@@ -161,6 +161,23 @@ pub(crate) struct Ctx {
     /// `&mut Ctx`. Before this, such call sites cloned the whole `TypeEnv`
     /// (measured: ~174 µs per clone) only to satisfy the borrow checker.
     next: std::cell::Cell<TypeVarId>,
+    /// The regions the `runST` calls of the FINAL pass are running, as
+    /// `(call span, region)`.
+    ///
+    /// ONE REGION HAS ONE RUNNER. `runST :: (forall s. ST s a) -> a` supplies a
+    /// fresh region, so two `runST`s running the same region means one of them
+    /// was built inside the other — an outer `STRef` reached into a nested
+    /// region. GHC refuses that statically (`Couldn't match type 's1' with
+    /// 's'; 's1' is a rigid type variable bound by a type expected by the
+    /// context: forall s1. ST s1 Double`).
+    ///
+    /// The ORDER is what makes the check work: typing is depth-first, so the
+    /// INNER call reaches this ledger first and claims the region; the ENCLOSING
+    /// call then arrives at the region its own body already carries and finds it
+    /// taken. MEASURED on the violating program — outer `do`-block and inner
+    /// `readSTRef r` are BOTH `TyConVar(66)` — while the legal nested program
+    /// gives the two blocks distinct regions (`86` and `103`).
+    region_runs: Vec<(Span, ValueTy)>,
     subst: Subst,
     decls: HashMap<String, Scheme>,
     /// Names that came from an already-compiled MODULE (the schemes seeded by
@@ -565,6 +582,7 @@ impl Ctx {
     ) -> Ctx {
         let mut ctx = Ctx {
             next: std::cell::Cell::new(next),
+            region_runs: Vec::new(),
             subst: Subst::default(),
             decls: HashMap::new(),
             imported_names: HashSet::new(),
@@ -7097,6 +7115,9 @@ fn infer_decl_group_inner(
     // program does not carry; drop them so only the final pass's constraints are
     // discharged and defaulted.
     ctx.residual.clear();
+    // The placeholder pass's regions are not the finished program's, so the
+    // ledger starts empty here — the same reason `residual` is cleared.
+    ctx.region_runs.clear();
     ctx.final_pass = true;
     for decl in decls {
         if decl.is_type_declaration() {
@@ -11788,6 +11809,39 @@ fn infer_apply_impl_scoped(
         // `runST (outer Double)` compile here and nowhere else.
         let (ret_vty, is_st) = match &resolved_body {
             ValueTy::Con(n, st_args) if n.is(&ctx.env, "ST") && st_args.len() == 2 => {
+                // ONE REGION HAS ONE RUNNER.
+                //
+                // This call is about to supply a region for the computation it
+                // runs. The computation's own region must therefore be NEW — if
+                // it is already claimed by another `runST`, that run is nested
+                // inside this one and reached into its region. Typing is
+                // depth-first, so the INNER call claims first and the ENCLOSING
+                // one finds it taken; MEASURED on the violating program, the
+                // outer `do`-block and the inner `readSTRef r` are the SAME
+                // `TyConVar(66)`, while the legal nested program gives `86` and
+                // `103`.
+                //
+                // FINAL pass only: a definition group types every body twice and
+                // the placeholder pass's variables die with it, so its claims
+                // describe regions that no longer exist. Never against the same
+                // span either: one call is typed more than once within the final
+                // pass (a probe, then the real application — see `literal_vars`).
+                let region = ctx.subst.resolve_value(&st_args[0]);
+                let taken = ctx.final_pass
+                    && ctx.region_runs.iter().any(|(other, claimed)| {
+                        other != &span && ctx.subst.resolve_value(claimed) == region
+                    });
+                if taken {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "`{name}`: this region is already being run by an ENCLOSING \
+                             `{name}`. A region belongs to one runner — the outer cell would \
+                             otherwise be reachable from the nested computation, which \
+                             `runST :: (forall s. ST s a) -> a` exists to prevent"
+                        ),
+                        span,
+                    });
+                }
                 unify_value(
                     &ctx.env,
                     &st_args[0],
@@ -11795,6 +11849,14 @@ fn infer_apply_impl_scoped(
                     &mut ctx.subst,
                     span,
                 )?;
+                if ctx.final_pass {
+                    // One claim per CALL, not per typing of it.
+                    if let Some(slot) = ctx.region_runs.iter_mut().find(|(sp, _)| sp == &span) {
+                        slot.1 = region;
+                    } else {
+                        ctx.region_runs.push((span, region));
+                    }
+                }
                 (st_args[1].clone(), true)
             }
             other => {
@@ -14309,6 +14371,7 @@ mod tests {
         };
         let mut ctx = Ctx {
             next: std::cell::Cell::new(0),
+            region_runs: Vec::new(),
             subst: Subst::default(),
             decls: HashMap::new(),
             imported_names: HashSet::new(),
