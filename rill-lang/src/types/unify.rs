@@ -329,16 +329,39 @@ pub fn unify_value(
             let ValueTy::Con(c, ay) = other else {
                 unreachable!()
             };
-            if ax.len() != ay.len() {
+            // A PARTIAL APPLICATION IS NOT AN ERROR.
+            //
+            // `w a ~ MyK m a` says `w := MyK m` — a type constructor applied to
+            // one of the two arguments it takes. Requiring EQUAL arity rejected
+            // that, and binding the head to the BARE constructor threw the `m`
+            // away, so a class variable whose instance head is applied
+            // (`instance (Monad m) => W (MyK m)`) could not be solved at all.
+            //
+            // MEASURED on the primitive:
+            //
+            //     unify(TyConApp(w, [a]), Con(MyK, [m, a]))   -> ERR, w unbound
+            //
+            // while GHC accepts the same program (`f = wrap 1.0; probe = case f
+            // of { MyK z -> … }` prints its value). The CONCRETE side gives the
+            // answer: the head variable stands for the constructor applied to
+            // whatever arguments this application does NOT consume — the
+            // LEADING ones, because `w a` applies `w` to the LAST argument.
+            let (extra, matched) = if ay.len() >= ax.len() {
+                (
+                    ay[..ay.len() - ax.len()].to_vec(),
+                    ay[ay.len() - ax.len()..].to_vec(),
+                )
+            } else {
                 return Err(CompileError::Type {
-                    msg: format!("cannot unify type-constructor application {a:?} with {b:?}"),
+                    msg: format!(
+                        "cannot unify type-constructor application {a:?} with {b:?}: the \
+                         application has more arguments than the constructor takes"
+                    ),
                     span,
                 });
-            }
-            // Bind the head variable to the bare constructor
-            // (`TyConVar ~ Con`-head).
-            subst.value_map.insert(*f, ValueTy::Con(c.clone(), vec![]));
-            for (x, y) in ax.iter().zip(ay.iter()) {
+            };
+            subst.value_map.insert(*f, ValueTy::Con(c.clone(), extra));
+            for (x, y) in ax.iter().zip(matched.iter()) {
                 unify_value(env, x, y, subst, span)?;
             }
             Ok(())
