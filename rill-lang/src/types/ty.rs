@@ -1987,7 +1987,16 @@ fn substitute_tyvars_in(
                 // THE ARITY OF THE DECLARATION THE OWNER SEES, so
                 // `Tuple2 (State# World) a` keeps its two arguments.
                 None => match resolve(head) {
-                    Some(ValueTy::Con(sym, _)) => ValueTy::Con(sym, Vec::new()),
+                    // KEEP THE ARGUMENTS THE DECLARATION GIVES.
+                    //
+                    // This used to discard them (`Con(sym, Vec::new())`) and
+                    // rely on the arms below to re-apply the syntactic
+                    // arguments — but those arms only fire when the collected
+                    // list is NON-empty, so a bare `TName` head left
+                    // `Con(Tuple2, [])`, a TYPE CONSTRUCTOR used as a type.
+                    // MEASURED: that is the `Con(#12, [])` that broke every
+                    // prelude body mentioning the pair.
+                    Some(ValueTy::Con(sym, declared)) => ValueTy::Con(sym, declared),
                     Some(other) => other,
                     None => ValueTy::Con(env.intern(head), Vec::new()),
                 },
@@ -1997,9 +2006,21 @@ fn substitute_tyvars_in(
                 .map(|a| substitute_tyvars_in(a, tyvars, bound, env, owner))
                 .collect();
             match head_ty {
-                // A parameter used as a head (`m a`) keeps its arguments.
-                ValueTy::Con(h, existing) if existing.is_empty() => ValueTy::Con(h, arg_tys),
-                ValueTy::Con(n, existing) if existing.is_empty() => ValueTy::Con(n, arg_tys),
+                // THE SYNTACTIC ARGUMENTS WIN when there are any: `Tuple2 X Y`
+                // means those two parameters, so the slots take them in order.
+                // A BARE head (`TName`) has none, and then the DECLARED slots
+                // stay — an empty list here is what made `Con(Tuple2, [])`, a
+                // type constructor used as a type.
+                ValueTy::Con(h, declared) if !arg_tys.is_empty() => {
+                    let mut filled = declared;
+                    for (slot, actual) in filled.iter_mut().zip(arg_tys.iter()) {
+                        *slot = actual.clone();
+                    }
+                    if filled.len() < arg_tys.len() {
+                        filled.extend(arg_tys.iter().skip(filled.len()).cloned());
+                    }
+                    ValueTy::Con(h, filled)
+                }
                 other => other,
             }
         }
