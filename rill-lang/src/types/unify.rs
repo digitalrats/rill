@@ -264,20 +264,56 @@ pub fn unify_value(
             Err(lifted_unlifted_error(env, &a, &b, span))
         }
         // THE constructor-application rule: `Con(x, ax)` ~ `Con(y, ay)` when the
-        // heads name the same constructor and the arguments unify positionally.
-        // There is exactly one such arm because there is exactly one
-        // representation of a constructor application (GHC's `TyConApp`).
+        // heads are the SAME CONSTRUCTOR and the arguments unify positionally.
+        //
+        // THE ARGUMENT COUNT IS NOT A CRITERION. It used to be a `guard`
+        // (`ax.len() == ay.len()`), which made two applications of one
+        // constructor with different arities fall through to "cannot unify" —
+        // reporting a mismatch in the middle of a type instead of where the
+        // arity actually disagreed. A constructor's arity is a fact of its
+        // DECLARATION (Haskell 2010 §4.1.2), so the shapes must agree; when they
+        // do not, the honest answer is the ARITY mismatch below, not a silent
+        // refusal to even compare the heads.
+        //
+        // What identifies the constructor is its FULLY QUALIFIED name — see
+        // `Symbol`, which is one symbol per spelling. That is the identity
+        // §5.5.2 gives `<module>.<name>`, and it is what the guard tests.
         (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y && ax.len() == ay.len() => {
             for (m, n) in ax.iter().zip(ay.iter()) {
                 unify_value(env, m, n, subst, span)?;
             }
             Ok(())
         }
-        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y && ax.len() == ay.len() => {
-            for (m, n) in ax.iter().zip(ay.iter()) {
-                unify_value(env, m, n, subst, span)?;
+        // Same constructor, DIFFERENT arities: a shape error about the DECLARED
+        // arity, spelled as such rather than as a general mismatch.
+        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y => {
+            if std::env::var("ZZ_A").is_ok() {
+                eprintln!(
+                    "ZZ_A ARITY-MISMATCH x={} left={} right={}",
+                    env.name_of(*x),
+                    ax.len(),
+                    ay.len()
+                );
+                for line in std::backtrace::Backtrace::force_capture()
+                    .to_string()
+                    .lines()
+                    .skip(2)
+                {
+                    if line.contains("rill_lang") {
+                        eprintln!("ZZ_A  {}", line.trim());
+                    }
+                }
             }
-            Ok(())
+            Err(CompileError::Type {
+                msg: format!(
+                "constructor `{}` is applied to {} argument(s) on one side and {} on the other: \
+                 its declared arity must agree",
+                env.name_of(*x),
+                ax.len(),
+                ay.len()
+            ),
+                span,
+            })
         }
         // A class-var (kind variable) unifies with a concrete constructor
         // application head, checking nothing here beyond the binding — arity is

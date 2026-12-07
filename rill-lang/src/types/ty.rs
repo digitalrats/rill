@@ -1879,6 +1879,17 @@ impl TypeEnv {
     /// parameter. `args` shorter than the parameter list fills the rest from the
     /// `Var(k)` placeholder scheme.
     pub fn newtype_field_vty_with(&self, name: &str, args: &[ValueTy]) -> Option<ValueTy> {
+        // THE DECLARATION'S OWN SCOPE, not the whole environment.
+        //
+        // This is the order-free entry point, so it cannot take a reader's
+        // module — but it does not need one: a newtype's FIELD belongs to the
+        // module that declared the wrapper, and `NewtypeInfo::owner` is exactly
+        // that. Resolving the field's names in "whoever is reading" is what let
+        // a program's `data Tuple2 = MyPair Double` collapse the Prelude's own
+        // `Tuple2 (State# World) a` field to `Con(Tuple2, [])` (measured).
+        if let Some(info) = self.newtype_info(name).filter(|i| i.owner != 0) {
+            return self.newtype_field_vty_from(name, args, info.owner);
+        }
         let info = self.newtype_info(name)?;
         // Bind each declared parameter to the caller's argument, defaulting to
         // its placeholder position.
@@ -8854,6 +8865,33 @@ impl TypeEnv {
             };
             if data.constructor(ctor).is_some() {
                 return Some((key.0.clone(), ValueTy::Con(self.intern(&key.0), Vec::new())));
+            }
+        }
+        None
+    }
+
+    /// The DECLARED ARITY of the sum that `ctor` belongs to, read from the
+    /// declaration that HAS the constructor rather than by re-resolving the
+    /// type's spelling.
+    ///
+    /// `arity_of(sum_name, from)` resolves the NAME in `from`'s scope, which is
+    /// a different question and can answer a different declaration. MEASURED,
+    /// and this is why the tuple broke while every other constructor did not:
+    /// the arity is used as `(0..arity).map(fresh)`, so a wrong answer of 0 is
+    /// INVISIBLE for a type with arity 0 (`Int`, `Double`, `Char`, `Integer`,
+    /// `Bool` — every non-parameterised type) and only shows up for a
+    /// PARAMETERISED one, where 0 produces `Con(Tuple2, [])` instead of
+    /// `Con(Tuple2, [a, b])`.
+    pub fn ctor_sum_arity_at(&self, ctor: &str, owner: ModuleId) -> Option<usize> {
+        let syms = self.symbols.get(&owner)?;
+        for ((_, space), binding) in &syms.declared {
+            if *space != NameSpace::TyCon {
+                continue;
+            }
+            if let NameKind::Sum { data, arity } = &binding.kind {
+                if data.constructor(ctor).is_some() {
+                    return Some(*arity);
+                }
             }
         }
         None

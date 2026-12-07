@@ -1904,10 +1904,22 @@ fn sum_ctor_scheme_from(
     module: crate::types::ty::ModuleId,
 ) -> (Vec<ValueTy>, ValueTy) {
     let payload = sum_ctor_payload_from(ctx, sum_name, ctor, module).unwrap_or_default();
-    // The OWNER's arity, read in the OWNER's module: `Maybe` is a `Compiler`
-    // declaration, so asking from a module that merely imports it answered 0
-    // and `Just` typed as a non-function.
-    let arity = ctx.env.arity_of(sum_name, module).unwrap_or(0);
+    // THE ARITY OF THE DECLARATION THAT HAS THIS CONSTRUCTOR, never a
+    // re-resolution of the type's SPELLING.
+    //
+    // `arity_of(sum_name, module)` asks `module`'s scope, which can answer a
+    // different declaration of the same name. MEASURED, and it explains why one
+    // constructor of 1500 broke: the arity feeds `(0..arity).map(fresh)`, so a
+    // wrong 0 is INVISIBLE for every non-parameterised type (`Int`, `Double`,
+    // `Char`, `Integer`, `Bool` — arity 0 either way) and only bites a
+    // PARAMETERISED one, where 0 yields `Con(Tuple2, [])` instead of
+    // `Con(Tuple2, [a, b])`. `Tuple2` is the only such type appearing in the
+    // FIELD of `IO`/`ST`/`STM`, which is why only those paths saw it.
+    let arity = ctx
+        .env
+        .ctor_sum_arity_at(ctor, module)
+        .or_else(|| ctx.env.arity_of(sum_name, module))
+        .unwrap_or(0);
     let result_args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
     // One substitution list shared by every payload entry, so a placeholder
     // that appears twice in one constructor still means ONE type. Positions past
@@ -8649,7 +8661,18 @@ fn bind_pattern(
                     }
                 }
             };
-            let is_builtin = ctx.m().type_ctor_arity(&sum_name).is_some();
+            // THE CONSTRUCTOR'S OWN DECLARATION, not the spelling's scope.
+            //
+            // `type_ctor_arity(&sum_name)` asks `ctx.module` — whoever is typing —
+            // which MEASURED `data Tuple2 = MyPair Double` answering arity 0 for
+            // the Prelude's own `case p of { (st, a) -> … }`, because the
+            // program's module is the reader. The pattern node CARRIES its owner
+            // since a constructor denotes an entity (§5.5.2), so the declaration
+            // is the one in THAT module.
+            let is_builtin = match ctx.env.ctor_sum_arity_at(name, *owner) {
+                Some(_) => true,
+                None => ctx.m().type_ctor_arity(&sum_name).is_some(),
+            };
             let scrutinee_args: Vec<ValueTy> = match &resolved {
                 ValueTy::Con(_, a) => a.clone(),
                 _ => vec![],
@@ -9946,7 +9969,17 @@ fn infer_expr_expected(
                 // (State# World, a)`.
                 //
                 // The scrutinee is already typed, so its argument list IS the
-                // answer; padding covers a builtin shape that carries fewer.
+                // answer — and NOTHING ELSE IS CONSULTED.
+                //
+                // This used to pad to `type_ctor_arity(&sum_name)` as well, and
+                // that second source is what broke: it resolves the SPELLING in
+                // the reader's scope, so a program's `data Tuple2 = MyPair
+                // Double` answered arity 0 for the Prelude's own
+                // `case p of { (st, a) -> … }` and the pin became
+                // `Con(Tuple2, [])`, failing against the real pair. An arity is a
+                // property of the DECLARATION, and the scrutinee was built from
+                // that declaration — padding it with a DIFFERENT declaration's
+                // answer can only be wrong.
                 let pin_ty = {
                     let mut args: Vec<ValueTy> = match &scrutinee_vty {
                         ValueTy::Con(_, a) => a.clone(),
@@ -11883,7 +11916,13 @@ fn infer_apply_impl_scoped(
         // (which is the payload type `a`, a different shape). A legacy body
         // that is not `ST`-headed is the erased region value itself; its
         // expected type is threaded below.
+        if std::env::var("ZZ_RS").is_ok() {
+            eprintln!("ZZ_RS runST body typing in ctx={:?}", ctx.module);
+        }
         let bt = infer_expr_expected(ctx, body, None);
+        if std::env::var("ZZ_RS").is_ok() {
+            eprintln!("ZZ_RS body -> {:?}", bt.as_ref().map(|a| &a.vty));
+        }
         ctx.locals = saved;
         ctx.method_lifting = saved_lifting;
         let bt = bt?;
@@ -12056,6 +12095,11 @@ fn infer_apply_impl_scoped(
     // and STArray effects included: `newSTRef`, `getBounds`, `getElems`, …) is a
     // PERMANENTLY RESERVED identifier that shadows a user definition of the same
     // name. Lowering reserves exactly the same set; the two must stay in step.
+    if std::env::var("ZZ_BS").is_ok()
+        && (name == "runST" || name == "readSTRef" || name == "writeSTRef")
+    {
+        eprintln!("ZZ_BS builtin {name}");
+    }
     let builtin_sig = ctx.env.signature(name).cloned().map(|sig| {
         let mut binders = Vec::new();
         collect_forall_binders(&sig, &mut binders);
@@ -12371,9 +12415,23 @@ fn infer_apply_impl_scoped(
         // `Maybe`, which is not a newtype at all, and `MyM 1.0` then reported
         // "`MyM` is applied to more arguments than its type takes: `Maybe` is not
         // a function".
+        // THE FIELD IS RESOLVED IN THE MODULE THAT DECLARED THE WRAPPER.
+        //
+        // `ctx.module` is whoever is TYPING — MEASURED: the Prelude's own
+        // `ST`/`IO` bodies are typed with `ctx.module` = the program's module,
+        // so a `data Tuple2 = MyPair Double` there made this ask THAT scope for
+        // `Tuple2` and answer arity 0. The wrapper's `NewtypeInfo.owner` is the
+        // module whose text holds the declaration, which §5.5.2 makes the
+        // identity of every name in it.
+        let wrapper_owner = ctx
+            .env
+            .newtype_info(&name)
+            .map(|i| i.owner)
+            .filter(|o| *o != 0)
+            .unwrap_or(ctx.module);
         let field_shape = ctx
             .env
-            .newtype_field_vty_from(&name, &[], ctx.module)
+            .newtype_field_vty_from(&name, &[], wrapper_owner)
             .unwrap_or_else(|| ValueTy::double_ty(&ctx.env));
         let mut field_bindings: HashMap<u32, ValueTy> = HashMap::new();
         let inner = freshen_placeholders(&field_shape, &mut field_bindings, &mut || {
