@@ -8973,6 +8973,40 @@ impl<'a> Lowerer<'a> {
             .class_of(class_name, from)
             .map(|c| c.arity)
             .unwrap_or(0);
+        // A RESULT-DIRECTED METHOD'S `arg_vty` IS ITS RESULT, NOT A CONTAINER.
+        //
+        // `return :: a -> m a` carriers the class variable in the RESULT, so
+        // `arg_vty` here is `TyConApp(m, [a])` and names no constructor — the
+        // head is the variable itself. The dictionary is not in the operand; it
+        // is the one this body was INSTANTIATED with, which the slot already
+        // holds concretely (`Arrow (MyKleisli Maybe)` gives `Monad -> Maybe`).
+        //
+        // MEASURED on OD-179: the body of `arr` was reached with
+        // `current_slot = ("Arrow","MyKleisli Maybe")` and
+        // `arg_vty = TyConApp(60, [Var(3)])`, and this function returned `None`
+        // at exactly the two lines below because the head was a variable.
+        let slot_class_ty = self
+            .current_slot
+            .as_ref()
+            .and_then(|(_, _, _, elements)| {
+                elements
+                    .iter()
+                    .find(|(c, _, _)| c == class_name)
+                    .map(|(_, _, t)| t.clone())
+            })
+            .or_else(|| {
+                self.inlining_def
+                    .as_ref()
+                    .and_then(|m| m.get(class_name).cloned())
+            });
+        let operand_ty = if self.env.type_name_of_vty(arg_vty).is_some()
+            || crate::types::ty::value_type_key(self.env, arg_vty).is_some()
+        {
+            arg_vty.clone()
+        } else {
+            slot_class_ty.unwrap_or_else(|| arg_vty.clone())
+        };
+        let arg_vty = &operand_ty;
         let inst_key = if class_arity == 0 {
             crate::types::ty::value_type_key(self.env, arg_vty)
                 .or_else(|| self.env.type_name_of_vty(arg_vty))?
