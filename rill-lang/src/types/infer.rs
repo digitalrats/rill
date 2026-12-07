@@ -12157,7 +12157,33 @@ fn infer_apply_impl_scoped(
             .type_of_ctor(name, ctx.module)
             .filter(|t| ctx.env.ctor_is_record(t, name, ctx.module))
     };
-    if let Some(info) = data_name.as_deref().and_then(|t| ctx.data_of(t)).cloned() {
+    // THE DECLARATION THAT OWNS THIS CONSTRUCTOR, not the one the READER's
+    // scope selects for the TYPE name.
+    //
+    // `data_of("Maybe")` answers the reader's `Maybe` — for a program that wrote
+    // `data Maybe = MyM Double` the answer is the PRELUDE's, whose first
+    // constructor is `Nothing` with no fields. Applying `MyM` then took
+    // `Nothing`'s empty field list and reported "`MyM` is applied to more
+    // arguments than its type takes: `Maybe` is not a function".
+    //
+    // §5.5.2 makes a name denote ONE entity: the constructor `MyM` belongs to
+    // the user's declaration, so the shape must be read from THERE. The owner is
+    // what `resolve` already answers for the constructor in the CON space.
+    let ctor_owner: Option<(String, crate::types::ty::ModuleId)> =
+        ctx.env.constructor_owner_of(name, ctx.module);
+    let data_name_owned: Option<String> = match &ctor_owner {
+        Some((of, _)) => Some(of.clone()),
+        None => data_name.clone(),
+    };
+    let ctor_owner_module = ctor_owner.as_ref().map(|(_, m)| *m);
+    if let Some(info) = data_name_owned
+        .as_deref()
+        .and_then(|t| match ctor_owner_module {
+            Some(m) => ctx.env.data_of(t, m),
+            None => ctx.data_of(t),
+        })
+        .cloned()
+    {
         match info {
             DataInfo::Data(ctors_all) => {
                 // Whether the constructor the program SPELLS is a record. A sum's
@@ -12202,8 +12228,11 @@ fn infer_apply_impl_scoped(
         }
     }
     // Newtype constructor: `Hz 440.0` wraps its single argument in the wrapper.
-    if ctx.env.newtype_of_ctor(name).is_some() {
-        let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
+    if let Some(wrapper) = ctx
+        .env
+        .newtype_of_ctor_from(name, ctx.module)
+        .map(str::to_string)
+    {
         let name = wrapper;
         if args.len() != 1 {
             return Err(CompileError::Type {
@@ -12226,10 +12255,17 @@ fn infer_apply_impl_scoped(
         // argument's expected type they must be FRESH copies: passing them in
         // place pinned the wrapper's payload to whatever those ids already
         // meant, so `IO (\w -> …)` rejected an `IO ()` payload as `Double`.
+        // THE DECLARATION THE READER'S SCOPE SELECTS, not the first module that
+        // happens to declare the name. `newtype_field_vty` resolves through a
+        // flat scan (module-id order = creation order), so with a user
+        // `data Maybe = MyM Double` in the program it answered the PRELUDE's
+        // `Maybe`, which is not a newtype at all, and `MyM 1.0` then reported
+        // "`MyM` is applied to more arguments than its type takes: `Maybe` is not
+        // a function".
         let field_shape = ctx
             .env
-            .newtype_field_vty(&name, &[])
-            .unwrap_or(ValueTy::double_ty(&ctx.env));
+            .newtype_field_vty_from(&name, &[], ctx.module)
+            .unwrap_or_else(|| ValueTy::double_ty(&ctx.env));
         let mut field_bindings: HashMap<u32, ValueTy> = HashMap::new();
         let inner = freshen_placeholders(&field_shape, &mut field_bindings, &mut || {
             ValueTy::Var(ctx.bump())

@@ -1831,6 +1831,38 @@ impl TypeEnv {
         self.newtype_field_vty_with(name, args)
     }
 
+    /// The wrapper type a CONSTRUCTOR builds, as the module `from` can see it.
+    ///
+    /// [`Self::newtype_of_ctor`] scans every module that declares a newtype and
+    /// answers the first by MODULE ID — creation order, not visibility. That is
+    /// wrong in the same way [`Self::newtype_info`] was: it finds only the
+    /// declarations the COMPILER happened to register first, so a user
+    /// `data Maybe = MyM Double` was not found at all and `MyM 1.0` fell through
+    /// to the sum path, which reported "`MyM` is applied to more arguments than
+    /// its type takes: `Maybe` is not a function".
+    ///
+    /// This walks the IMPORT GRAPH instead, which is what §5.5.2 makes the
+    /// reader's scope. A newtype and its constructor are one entity, so the
+    /// constructor is found exactly where the type would be.
+    pub fn newtype_of_ctor_from(&self, ctor: &str, from: ModuleId) -> Option<&str> {
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        let mut order: Vec<ModuleId> = Vec::new();
+        self.collect_dependency_order(from, &mut seen, &mut order);
+        for id in order {
+            let Some(syms) = self.symbols.get(&id) else {
+                continue;
+            };
+            for ((declared, _space), b) in &syms.declared {
+                if let NameKind::Newtype(n) = &b.kind {
+                    if n.ctor == ctor {
+                        return Some(declared.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// [`Self::newtype_field_vty`] with an explicit binding for every declared
     /// parameter. `args` shorter than the parameter list fills the rest from the
     /// `Var(k)` placeholder scheme.
@@ -9425,6 +9457,42 @@ impl TypeEnv {
             NameKind::Newtype(info) => Some(info),
             _ => None,
         })
+    }
+
+    /// [`Self::newtype_info`] as the module `from` SEES the name.
+    ///
+    /// The plain version scans every module that declares `name` and answers the
+    /// first in MODULE-ID order, which is creation order — so with the Prelude's
+    /// `newtype …` and a user module's declaration of the same name, it answered
+    /// the PRELUDE's for a program that wrote its own.
+    pub fn newtype_info_from<'a>(&'a self, name: &str, from: ModuleId) -> Option<&'a NewtypeInfo> {
+        self.declarations_of_graph(name, from)
+            .into_iter()
+            .find_map(|b| match &b.kind {
+                NameKind::Newtype(info) => Some(info),
+                _ => None,
+            })
+    }
+
+    /// The constructor's field type, resolved through the module `from`'s scope.
+    ///
+    /// [`Self::newtype_field_vty`] asks a flat name scan, so with a user
+    /// declaration of the same name it can answer the Prelude's shape instead of
+    /// the program's. A constructor belongs to the declaration that DECLARES it,
+    /// which is what §5.5.2's shadowing decides — the same rule the reader's
+    /// scope applies to every other name.
+    pub fn newtype_field_vty_from(
+        &self,
+        name: &str,
+        args: &[ValueTy],
+        from: ModuleId,
+    ) -> Option<ValueTy> {
+        let info = self.newtype_info_from(name, from)?;
+        let mut bound: Vec<ValueTy> = Vec::with_capacity(info.tyvars.len());
+        for (i, _) in info.tyvars.iter().enumerate() {
+            bound.push(args.get(i).cloned().unwrap_or(ValueTy::Var((i + 1) as u32)));
+        }
+        Some(substitute_tyvars(&info.target, &info.tyvars, &bound, self))
     }
 
     /// The TYPE a constructor builds, and the module that declares it.
