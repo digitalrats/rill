@@ -1438,7 +1438,11 @@ impl InstanceInfo {
         // and reverted (21 regressions).
         match bare {
             ValueTy::Con(name, args) if self.head_quantified && args.is_empty() => {
-                let arity = env.type_ctor_arity(&name.as_str(env)).unwrap_or(0);
+                // IN THE HEAD'S OWN SCOPE. `type_ctor_arity` asks the whole
+                // compilation, so a program's `data Tuple2 = MyPair Double`
+                // can answer arity 0 for the INSTANCE's `Tuple2` and leave the
+                // empty list in place (measured: `Con(Tuple2, [])`).
+                let arity = env.type_ctor_arity_in(&name.as_str(env), from).unwrap_or(0);
                 if arity == 0 {
                     return ValueTy::Con(name, args);
                 }

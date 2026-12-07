@@ -9788,7 +9788,25 @@ fn infer_expr_expected(
                 };
                 known.or(pre_newtype).or_else(|| {
                     pre_sum.as_ref().and_then(|n| {
-                        ctx.m().type_ctor_arity(n).map(|arity| {
+                        // THE SUM'S OWN DECLARATION, not the reader's scope
+                        // (`ctx.m()` is the module typing). A wrong 0 here pads
+                        // NOTHING and leaves `Con(Tuple2, [])` — measured.
+                        let owner = arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                            Pattern::Ctor(_, o, _)
+                                if *o != crate::types::ty::ModuleId::default() =>
+                            {
+                                Some(*o)
+                            }
+                            _ => None,
+                        });
+                        let arity = owner
+                            .zip(arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                                Pattern::Ctor(c, _, _) => Some(c.as_str()),
+                                _ => None,
+                            }))
+                            .and_then(|(o, c)| ctx.env.ctor_sum_arity_at(c, o))
+                            .or_else(|| ctx.env.type_ctor_arity_in(n, ctx.module));
+                        arity.map(|arity| {
                             let mut args: Vec<ValueTy> = Vec::new();
                             while args.len() < arity {
                                 args.push(ctx.fresh_vty());
