@@ -2079,8 +2079,28 @@ pub(crate) fn substitute_field_params(fty: &ValueTy, args: &[ValueTy]) -> ValueT
                 let head = args.get((*f).saturating_sub(1) as usize).cloned();
                 let sub_args = xs.iter().map(|x| sub(x, args)).collect();
                 match head {
-                    Some(ValueTy::Con(c, _)) => ValueTy::Con(c, sub_args),
-                    Some(ValueTy::Con(c, _)) => ValueTy::Con(c, sub_args),
+                    // THE HEAD'S OWN ARGUMENTS COME FIRST.
+                    //
+                    // `m b` is `TyConApp(m, [b])`; with `m := MyK Maybe` the
+                    // whole thing is `MyK Maybe b`, not `MyK b`. Dropping the
+                    // bound head's arguments also deleted them from the
+                    // CONSTRUCTION's result type, which is how a record with
+                    // arity 3 came back with ONE argument.
+                    //
+                    // MEASURED (`data MyK m a b = MyK { unMyK :: a -> m b }`,
+                    // `v = MyK { unMyK = \x -> Just x }`, `v.unMyK 3.0`):
+                    // the projection reported `Con(MyK, [Maybe])` where GHC
+                    // gives `Maybe Double`.
+                    Some(ValueTy::Con(c, bound)) => {
+                        let mut all = bound;
+                        all.extend(sub_args);
+                        ValueTy::Con(c, all)
+                    }
+                    Some(ValueTy::TyConApp(h, bound)) => {
+                        let mut all = bound;
+                        all.extend(sub_args);
+                        ValueTy::TyConApp(h, all)
+                    }
                     // An unresolved head (a fresh record type arg) carries the
                     // LIVE var id, not the placeholder id — so the substituted
                     // field type participates in live unification (`m := Maybe`)
