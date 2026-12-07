@@ -1418,6 +1418,18 @@ pub struct InstanceInfo {
     /// fresh `InstanceInfo` with `from_prelude: false`, so it is validated like
     /// any other user instance.
     pub from_prelude: bool,
+    /// The module that WROTE the instance head and body (Haskell 2010 §5.5.2:
+    /// a name in a declaration resolves where the declaration is written).
+    ///
+    /// Required to type the body: an instance body must be typed in ITS OWN
+    /// module, not the caller's. MEASURED without it — the Prelude's
+    /// `Monad IO` bodies were typed in the caller's module, and a user
+    /// `data Tuple2 = MyPair Double` (arity 0) then answered the arity question
+    /// for the Prelude's own `(,)` (arity 2), because `Symbol` is keyed by
+    /// SPELLING: both declarations are `#12`. The body then produced
+    /// `Con(Tuple2, [])` and every `do`/`>>=` failed with "applied to 0
+    /// argument(s) on one side and 2 on the other".
+    pub owner: ModuleId,
 }
 
 impl InstanceInfo {
@@ -1969,9 +1981,6 @@ fn substitute_tyvars_in(
                 .unwrap_or(ValueTy::Var((k + 1) as u32)),
             None => {
                 let r = resolve(n).unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new()));
-                if std::env::var("ZZ_SN").is_ok() && n == "Tuple2" {
-                    eprintln!("ZZ_SN TName Tuple2 owner={owner} -> {r:?}");
-                }
                 r
             }
         },
@@ -4654,6 +4663,7 @@ fn instance_from_template_with(
         // A template-derived instance has a real body, so it is not a primitive.
         primitive: false,
         from_prelude,
+        owner,
     }
 }
 
@@ -5828,6 +5838,17 @@ impl TypeEnv {
         // `Compiler` names `Unlifted`'s types in its own declarations, so the
         // edge is an ordinary import.
         env.add_import(compiler_module, unlifted_module);
+        // `RLC.Internal.ST` NAMES `Tuple2` IN ITS INSTANCE BODIES.
+        //
+        // The three bodies are `case run s of { (st, a) -> … }`, so the pair
+        // pattern and the pair type resolve in THIS module's scope. Its only
+        // edge was to `Unlifted`, which declares no pair at all — measured: the
+        // arity query answered `None` 100 times from `RLC.Internal.ST`, an
+        // empty declaration graph, and every call site then fell back to
+        // `unwrap_or(0)` and produced `Con(Tuple2, [])`. `Tuple2` is the
+        // `Compiler` module's declaration, so the edge is real and acyclic
+        // (`Compiler` imports `Unlifted`; nothing imports upward).
+        env.add_import(internal_st_module, compiler_module);
         for (name, kind) in compiler.kinds.iter() {
             // The UNLIFTED types live one layer below (`Unlifted`); everything
             // else — the lifted types AND the operations — is declared here —
@@ -6264,6 +6285,8 @@ impl TypeEnv {
                         // preserves the `Num`/`Fractional` meaning.
                         primitive: methods.is_empty(),
                         methods,
+                        // Written by the module declaring it (§5.5.2).
+                        owner: module,
                         // A declaration registered here comes from user
                         // source; `register_prelude` flips the flag for the
                         // prelude fragments it registers.
@@ -7517,6 +7540,7 @@ impl TypeEnv {
                 methods,
                 primitive: false,
                 from_prelude: true,
+                owner,
             });
     }
 
@@ -13241,6 +13265,7 @@ mod eq_ord_tests {
                     methods: HashMap::new(),
                     primitive: false,
                     from_prelude: false,
+                    owner: compiler,
                 },
             );
         env.derive_eq_ord();

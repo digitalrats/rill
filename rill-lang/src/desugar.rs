@@ -944,8 +944,14 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
             span,
         },
         Expr::Neg(inner, span) => Expr::Neg(Box::new(desugar_expr(*inner, owner)?), span),
-        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
+        Expr::Ctor {
             ctor,
+            owner: ctor_owner,
+            fields,
+            span,
+        } => Expr::Ctor {
+            ctor,
+            owner: ctor_owner,
             fields: fields
                 .into_iter()
                 .map(|(n, v)| Ok((n, desugar_expr(v, owner)?)))

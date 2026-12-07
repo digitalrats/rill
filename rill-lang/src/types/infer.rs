@@ -9268,7 +9268,23 @@ fn infer_expr_expected(
         // without help from the position — the node carries what the old
         // detached `Record` had to guess at, and the `Double` fallback below
         // existed only because it could not.
-        Expr::Ctor { ctor, fields, span } => {
+        Expr::Ctor {
+            ctor,
+            owner,
+            fields,
+            span,
+        } => {
+            // THE CONSTRUCTOR'S NAME RESOLVES WHERE ITS TEXT WAS WRITTEN
+            // (§5.5.2). `ctx.module` is whoever is typing, which for an inlined
+            // instance body is the CALLER — measured: the Prelude's
+            // `Monad IO` body `IO (\w -> (w, x))`, typed in a program that
+            // declares `data Tuple2 = MyPair Double`, resolved `(w, x)` through
+            // the PROGRAM's `Tuple2` (arity 0), producing `Con(Tuple2, [])`.
+            let ctor_scope = if *owner == crate::types::ty::ModuleId::default() {
+                ctx.module
+            } else {
+                *owner
+            };
             // The DECLARED fields of this constructor, with the type parameters
             // freshened so a parameterized record (`Tuple2 a b`,
             // `data Kleisli m a b`) unifies against the values instead of
@@ -9280,8 +9296,8 @@ fn infer_expr_expected(
             // NAME, but `(,)` still belongs to the builtin `Tuple2`.
             let (ty_name, ty_owner) = ctx
                 .env
-                .type_owner_of_ctor(ctor, ctx.module)
-                .unwrap_or_else(|| (ctor.to_string(), ctx.module));
+                .type_owner_of_ctor(ctor, ctor_scope)
+                .unwrap_or_else(|| (ctor.to_string(), ctor_scope));
             let info = ctx.env.data_of(&ty_name, ty_owner).cloned();
             // EVERY declared field, in DECLARATION ORDER. A positional
             // constructor (`data P = P Int Int`, and every tuple) has fields
@@ -9385,7 +9401,18 @@ fn infer_expr_expected(
             // x: a }` makes `Mk` build an `R`, and `type_ctor_arity("Mk")` knows
             // nothing. Asking the constructor name left the result a nullary
             // `R`, which then failed to unify with the annotated `A = R Int`.
-            let arity = ctx.m().type_ctor_arity(&ty_name).unwrap_or(0);
+            // THE DECLARING MODULE'S ARITY, not the reader's (`ctx.m()`).
+            //
+            // `type_owner_of_ctor` above already names the module that declares
+            // the TYPE (`(,)` → `("Tuple2", Compiler)`), so asking the READER
+            // gives a different declaration of one spelling: measured in the
+            // Prelude's `Monad IO` body reached from a program with
+            // `data Tuple2 = MyPair Double`, `ctx.m().type_ctor_arity("Tuple2")`
+            // answered 0 while `type_ctor_arity_in("Tuple2", 3)` answers 2 — so
+            // the construction produced `Con(Tuple2, [])` and every `do`/`>>=`
+            // failed with "applied to 0 argument(s) on one side and 2 on the
+            // other".
+            let arity = ctx.env.type_ctor_arity_in(&ty_name, ty_owner).unwrap_or(0);
             let mut args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
             // `data P a = P { x: a }` vs `P { x: 1.0 }`: unify the declaration's
             // placeholder parameters against the freshened slots, then let each

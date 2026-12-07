@@ -287,13 +287,15 @@ pub fn unify_value(
         // Same constructor, DIFFERENT arities: a shape error about the DECLARED
         // arity, spelled as such rather than as a general mismatch.
         (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y => Err(CompileError::Type {
-            msg: format!(
+            msg: {
+                format!(
                 "constructor `{}` is applied to {} argument(s) on one side and {} on the other: \
                  its declared arity must agree",
                 env.name_of(*x),
                 ax.len(),
                 ay.len()
-            ),
+            )
+            },
             span,
         }),
         // A class-var (kind variable) unifies with a concrete constructor

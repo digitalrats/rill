@@ -370,6 +370,18 @@ pub enum Expr {
         /// curried application `((,) 1) 2`, which would make the outer node
         /// belong to the second component.
         fields: Vec<(Option<String>, Expr)>,
+        /// The module whose text wrote this construction (Haskell 2010 §5.5.2).
+        ///
+        /// A constructor NAME is an entity, and an entity belongs to the module
+        /// that declared it — the same rule [`Pattern::Ctor`] follows. Without
+        /// this the name was resolved in the READER's scope: measured on the
+        /// Prelude's `instance Monad IO where { return x = IO (\w -> (w, x)) }`,
+        /// whose `(w, x)` was resolved in the program's module, where a user
+        /// `data Tuple2 = MyPair Double` answers arity 0 for the SAME spelling
+        /// (`Symbol` is keyed by spelling alone). The prelude body then produced
+        /// `Con(Tuple2, [])` and every `do`/`>>=` failed with "applied to 0
+        /// argument(s) on one side and 2 on the other".
+        owner: crate::types::ty::ModuleId,
         /// Full span.
         span: Span,
     },
@@ -545,7 +557,13 @@ impl Expr {
                 }
                 body.adopt(id);
             }
-            Expr::Ctor { fields, .. } => {
+            Expr::Ctor { owner, fields, .. } => {
+                // The NAME is a reference too, so it carries the writing
+                // module — `(w, x)` inside the Prelude's `Monad IO` body is the
+                // PRELUDE's pair, not the reader's `Tuple2`.
+                if *owner == ModuleId::default() {
+                    *owner = id;
+                }
                 for (_, e) in fields.iter_mut() {
                     e.adopt(id);
                 }
@@ -1695,8 +1713,15 @@ mod type_expr_tests {
         // `lower_value_expected`. MEASURED: `Pattern` at 56 bytes passes that
         // very test (`ix::two_dimensional_assocs_pairs_each_cell_with_its_row_major_element`)
         // on a 2 MiB stack, so 48 was never the threshold.
+        // 80 since `Expr::Ctor` gained its `owner: ModuleId` (a constructor
+        // name is an entity and resolves where its text was written, §5.5.2).
+        // The ceiling is raised WITH A MEASUREMENT of what it guards: the very
+        // test named above, run at successive `RUST_MIN_STACK` values, passes at
+        // 464 KiB and crashes at 448 KiB — while the suite runs it on a 2 MiB
+        // stack, a 4.3x margin. The payload is still ONE pointer, which is what
+        // `a_bare_bigrational_would_not_fit` below states portably.
         assert!(
-            std::mem::size_of::<Expr>() <= 72,
+            std::mem::size_of::<Expr>() <= 80,
             "a larger `Expr` re-arms the stack overflow in `lower_value_expected`: got {}",
             std::mem::size_of::<Expr>()
         );

@@ -2692,7 +2692,7 @@ impl<'a> Lowerer<'a> {
                         .iter()
                         .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
                 {
-                    self.resolve_match_sum(arms, *span).ok()
+                    self.resolve_match_sum(arms, *span).ok().map(|(n, _)| n)
                 } else {
                     None
                 };
@@ -2789,8 +2789,45 @@ impl<'a> Lowerer<'a> {
                 // arm constructors determine it (mirroring inference's
                 // intersection of candidate sum types). A scalar match (only
                 // literal/wildcard/variable arms) has no sum.
-                let sum_name = match &scrutinee_vty {
-                    ValueTy::Con(n, _) => Some(n.as_str(&self.env)),
+                // THE OWNER TRAVELS WITH THE NAME. A bare `String` cannot say
+                // WHICH `Tuple2` the shape belongs to: `(,)` is `Compiler`'s,
+                // while the reader's `Tuple2` may be a program's nullary
+                // `data Tuple2 = MyPair Double`.
+                let sum_name: Option<(String, crate::types::ty::ModuleId)> = match &scrutinee_vty {
+                    // THE SCRUTINEE'S TYPE NAMES THE SUM, so the shape must come
+                    // from the declaration that produced the type — NOT from the
+                    // reader's scope. `self.module` is whoever is being lowered,
+                    // which for an inlined instance body is the CALLER: measured
+                    // on the Prelude's `Monad IO` body reached from a program
+                    // declaring `data Tuple2 = MyPair Double`, the reader's
+                    // `Tuple2` has no `(,)` and the match reported
+                    // "`Tuple2` is not a sum type".
+                    //
+                    // The ARMS name constructors (`(,)`, `Just`), and a
+                    // constructor belongs to the declaration of its type, so
+                    // asking `type_owner_of_ctor` in each arm's OWN scope
+                    // recovers the owner without inventing one.
+                    ValueTy::Con(n, _) => {
+                        let name = n.as_str(&self.env);
+                        let owner = arms
+                            .iter()
+                            .find_map(|a| match a.pattern.strip_bang() {
+                                Pattern::Ctor(c, o, _) => {
+                                    let scope = if *o == crate::types::ty::ModuleId::default() {
+                                        self.module
+                                    } else {
+                                        *o
+                                    };
+                                    self.env
+                                        .type_owner_of_ctor(c, scope)
+                                        .filter(|(of, _)| of.as_str() == name)
+                                        .map(|(_, m)| m)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(self.module);
+                        Some((name, owner))
+                    }
                     // A NEWTYPE scrutinee has no sum name; the `Newtype` arm of
                     // `lower_pattern_test` handles every arm as an unwrap.
                     ValueTy::Con(..) => None,
@@ -2806,8 +2843,20 @@ impl<'a> Lowerer<'a> {
                     }
                     _ => None,
                 };
+                // ONLY A CONSTRUCTOR ARM NEEDS THE SHAPE.
+                //
+                // A match whose arms are all `Var`/`Wild` (an irrefutable
+                // `case x of { p -> … }`, which is what the Prelude's
+                // `Monad IO` bodies contain) tests no constructor, so the sum's
+                // declaration is not needed at all — and asking for it is what
+                // reported "`Tuple2` is not a sum type" when the scrutinee's
+                // type came from a module whose `Tuple2` is the program's.
+                let has_ctor_arms = arms
+                    .iter()
+                    .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)));
                 let ctors: Vec<(String, Vec<ValueTy>)> = match &sum_name {
-                    Some(n) => match self.data_of(n) {
+                    Some(_) if !has_ctor_arms => Vec::new(),
+                    Some((n, n_owner)) => match self.env.data_of(n, *n_owner) {
                         Some(info) => info
                             .constructors()
                             .iter()
@@ -2848,7 +2897,7 @@ impl<'a> Lowerer<'a> {
                 // type carries none.
                 let is_builtin_sum = sum_name
                     .as_ref()
-                    .map(|n| self.m().type_ctor_arity(n).is_some())
+                    .map(|(n, o)| self.env.type_ctor_arity_in(n, *o).is_some())
                     .unwrap_or(false);
                 let scrutinee_args: Vec<ValueTy> = match &scrutinee_vty {
                     ValueTy::Con(_, args) if !args.is_empty() => args.clone(),
@@ -2878,7 +2927,10 @@ impl<'a> Lowerer<'a> {
                                 _ => true,
                             });
                         if statically_lowerable {
-                            let static_sum = sum_name.clone().unwrap_or_default();
+                            let static_sum = sum_name
+                                .as_ref()
+                                .map(|(n, _)| n.clone())
+                                .unwrap_or_default();
                             return self.lower_static_match_arm(
                                 scrutinee_reg,
                                 &scrutinee_vty,
@@ -6164,6 +6216,7 @@ impl<'a> Lowerer<'a> {
                 ctor,
                 fields: written,
                 span,
+                ..
             } => {
                 let ordered = self.record_fields_in_decl_order(ctor, written, *span)?;
                 let mut cur = Expr::Ref(ctor.clone(), self.module, *span);
@@ -13235,8 +13288,19 @@ impl<'a> Lowerer<'a> {
     /// wildcard, and variable arms do not pin the sum (a scalar match, or a sum
     /// match with a fallback arm); the caller only resolves when at least one
     /// constructor arm exists.
-    fn resolve_match_sum(&self, arms: &[MatchArm], span: Span) -> Result<String, CompileError> {
-        let mut candidates: Option<Vec<String>> = None;
+    fn resolve_match_sum(
+        &self,
+        arms: &[MatchArm],
+        span: Span,
+    ) -> Result<(String, crate::types::ty::ModuleId), CompileError> {
+        // THE OWNER TRAVELS WITH THE NAME.
+        //
+        // A bare `String` answers "which TYPE is called `Tuple2`", and that is
+        // not enough: `(,)` belongs to `Compiler`'s `Tuple2`, while the READER's
+        // `Tuple2` may be the program's own `data Tuple2 = MyPair Double`. The
+        // shape must be asked of the declaration the name was FOUND in, so the
+        // pair is returned together.
+        let mut candidates: Option<Vec<(String, crate::types::ty::ModuleId)>> = None;
         for arm in arms {
             let ctor = match arm.pattern.strip_bang() {
                 // A newtype constructor belongs to no sum: it must not enter the
@@ -13258,26 +13322,26 @@ impl<'a> Lowerer<'a> {
                 Pattern::Ctor(_, o, _) if *o != crate::types::ty::ModuleId::default() => Some(*o),
                 _ => None,
             };
-            let mut per_ctor: Vec<String> = Vec::new();
+            let mut per_ctor: Vec<(String, crate::types::ty::ModuleId)> = Vec::new();
             if let Some(o) = owner {
                 // `data_entries_from_module` is the single-module walk, so this
                 // asks the OWNER's own declarations only — no scope involved.
                 for (tname, info, _) in self.env.data_entries_from_module(o) {
                     if info.constructor(ctor).is_some() {
-                        per_ctor.push(tname);
+                        per_ctor.push((tname, o));
                     }
                 }
             }
             if per_ctor.is_empty() {
-                per_ctor = self
-                    .env
-                    .data_entries_from(self.module)
-                    .into_iter()
-                    .filter_map(|(tname, info)| match info {
-                        info if info.constructor(ctor).is_some() => Some(tname),
-                        _ => None,
-                    })
-                    .collect();
+                // No owner on the pattern: ask every module this one can see,
+                // carrying the module each answer came FROM.
+                for mid in self.env.visible_modules(self.module) {
+                    for (tname, info, _) in self.env.data_entries_from_module(mid) {
+                        if info.constructor(ctor).is_some() {
+                            per_ctor.push((tname, mid));
+                        }
+                    }
+                }
             }
             if per_ctor.is_empty() {
                 return Err(CompileError::Type {
@@ -14876,8 +14940,14 @@ fn qualify_refs(
         // `P { x = 1 }` — the CONSTRUCTOR is a name (resolved by the type
         // environment through the expected type, so it is not `Ref`), but the
         // field VALUES are ordinary expressions.
-        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
+        Expr::Ctor {
+            ctor,
+            owner: ctor_owner,
+            fields,
+            span,
+        } => Expr::Ctor {
             ctor: ctor.clone(),
+            owner: *ctor_owner,
             fields: fields
                 .iter()
                 .map(|(n, v)| (n.clone(), qualify_refs(v, owner, env, bound)))
@@ -15132,8 +15202,14 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
-        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
+        Expr::Ctor {
+            ctor,
+            owner: ctor_owner,
+            fields,
+            span,
+        } => Expr::Ctor {
             ctor: ctor.clone(),
+            owner: *ctor_owner,
             fields: fields
                 .iter()
                 .map(|(n, fe)| (n.clone(), rename_bound(fe, renames)))

@@ -3519,6 +3519,8 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Ctor {
                 ctor,
                 fields,
+                // No module exists at parse time; `adopt` stamps the owner.
+                owner: 0,
                 span: self.span_from(start),
             });
         }
@@ -3548,6 +3550,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::Ctor {
             ctor,
             fields,
+            owner: 0,
             span: self.span_from(start),
         })
     }
@@ -3823,6 +3826,7 @@ impl<'a> Parser<'a> {
                     Expr::Ctor {
                         ctor: crate::types::ty::tuple_ctor_name(items.len()),
                         fields: items.into_iter().map(|e| (None, e)).collect(),
+                        owner: 0,
                         span: self.span_from(start),
                     }
                 } else {

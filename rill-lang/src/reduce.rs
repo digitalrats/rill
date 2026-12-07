@@ -163,8 +163,14 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                 span: *span,
             }
         }
-        Expr::Ctor { ctor, fields, span } => Expr::Ctor {
+        Expr::Ctor {
+            ctor,
+            owner,
+            fields,
+            span,
+        } => Expr::Ctor {
             ctor: ctor.clone(),
+            owner: *owner,
             fields: fields
                 .iter()
                 .map(|(n, e)| (n.clone(), substitute(e, subst)))
