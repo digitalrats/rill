@@ -5783,7 +5783,18 @@ impl TypeEnv {
         // `ST` reported `cannot resolve method '>>='`).
         let mut internal_st_bodies = crate::types::compiler::st_family_instances();
         for d in internal_st_bodies.iter_mut() {
-            d.set_module(internal_st_module);
+            // ADOPT, not `set_module`: the difference is the PATTERNS.
+            //
+            // `set_module` stamps `Decl::module` and nothing else, while `adopt`
+            // also walks the tree and gives each constructor pattern the module
+            // whose text wrote it (Haskell 2010 §5.5.2). MEASURED, and it is the
+            // whole `IO`-works-but-`ST`-does-not asymmetry: `instance Monad IO`
+            // is written in the Prelude TEXT and reaches `adopt` through
+            // `import_module`, while these three instances are built in RUST —
+            // so their `(st, a)` patterns carried `owner = 0` and were resolved
+            // in the READER's scope, where a program's
+            // `data Tuple2 = MyPair Double` answered with arity 0.
+            d.adopt(internal_st_module);
         }
         env.register_decls_into(internal_st_module, &internal_st_bodies)
             .unwrap_or_else(|e| panic!("`RLC.Internal.ST` is ill-formed: {e}"));
@@ -10297,13 +10308,24 @@ impl TypeEnv {
     /// order of creation — is arity 1. Answering 1 typed `Just 1.0` against a
     /// one-parameter type the program never declared.
     pub fn type_ctor_arity_in(&self, name: &str, from: ModuleId) -> Option<usize> {
-        // DECLARED types answer from their OWN declaration, not from a second
-        // table: every `NameKind` variant carries its arity.
-        if let Some(arity) = self
-            .declarations_of_graph(name, from)
-            .into_iter()
-            .find_map(|b| b.kind.arity())
-        {
+        // THE AMBIGUITY IS THE ANSWER.
+        //
+        // Two visible declarations of one spelling is `Ambiguous occurrence`
+        // (Haskell 2010 §5.5.2), which GHC reports AT THE USE — so no single
+        // arity is right and answering one silently is how a user
+        // `data Tuple2 = MyPair Double` gave the Prelude's own `Tuple2` an arity
+        // of 0 (MEASURED: `arity_in(Eval) = Some(0)` for the `(st, a)` inside
+        // `Monad ST`, whose section was written in another module).
+        //
+        // `None` here means "this scope cannot answer", which is exactly what a
+        // caller needs to know to look somewhere else (the declaration that
+        // OWNS the thing it is resolving).
+        let visible = self.declarations_of_graph(name, from);
+        let declared: Vec<usize> = visible.into_iter().filter_map(|b| b.kind.arity()).collect();
+        if declared.len() > 1 {
+            return None;
+        }
+        if let Some(arity) = declared.first().copied() {
             return Some(arity);
         }
         // A newtype's arity is its parameter list, and a monomorphic one takes
